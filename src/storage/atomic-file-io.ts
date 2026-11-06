@@ -1,0 +1,46 @@
+import { lstat, open, rename, unlink } from "node:fs/promises";
+
+export interface AtomicFileStat {
+	readonly size: number;
+	readonly isFile: () => boolean;
+	readonly isSymbolicLink: () => boolean;
+}
+
+export interface AtomicFileHandle {
+	readonly stat: () => Promise<AtomicFileStat>;
+	readonly read: (
+		buffer: Readonly<Uint8Array>,
+		offset: number,
+		length: number,
+		position: number,
+	) => Promise<{ readonly bytesRead: number }>;
+	readonly write: (
+		buffer: Readonly<Uint8Array>,
+		offset: number,
+		length: number,
+		position: number,
+	) => Promise<{ readonly bytesWritten: number }>;
+	readonly close: () => Promise<void>;
+}
+
+export interface AtomicFileIo {
+	readonly lstat: (path: string) => Promise<AtomicFileStat>;
+	readonly open: (path: string, flags: number, mode?: number) => Promise<AtomicFileHandle>;
+	readonly rename: (source: string, destination: string) => Promise<void>;
+	readonly unlink: (path: string) => Promise<void>;
+}
+
+export const nodeAtomicFileIo: AtomicFileIo = {
+	lstat,
+	open: async (path, flags, mode) => {
+		const handle = await open(path, flags, mode);
+		return {
+			stat: () => handle.stat(),
+			read: (buffer, offset, length, position) => handle.read(buffer, offset, length, position),
+			write: (buffer, offset, length, position) => handle.write(buffer, offset, length, position),
+			close: () => handle.close(),
+		};
+	},
+	rename,
+	unlink,
+};
