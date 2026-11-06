@@ -75,9 +75,12 @@ describe("packed kernel locks", () => {
 			const driverDirectory = join(packaged, "tests", "package");
 			await mkdir(driverDirectory, { recursive: true });
 			await Promise.all(
-				["kernel-lock-smoke.ts", "sealed-captures-smoke.ts", "version-envelopes-smoke.ts"].map((file) =>
-					copyFile(join(repository, "tests", "package", file), join(driverDirectory, file)),
-				),
+				[
+					"kernel-lock-smoke.ts",
+					"sealed-captures-smoke.ts",
+					"version-envelopes-smoke.ts",
+					"library-bundles-smoke.ts",
+				].map((file) => copyFile(join(repository, "tests", "package", file), join(driverDirectory, file))),
 			);
 			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
 			await copyFile(join(repository, "pnpm-lock.yaml"), join(packaged, "pnpm-lock.yaml"));
@@ -123,8 +126,16 @@ describe("packed kernel locks", () => {
 				cwd: packaged,
 				env: environment,
 			});
-			expect({ capture, envelope }).toStrictEqual({
+			const bundle = await execute(process.execPath, ["tests/package/library-bundles-smoke.ts", storage], {
+				cwd: packaged,
+				env: environment,
+			});
+			expect({ capture, envelope, bundle }).toStrictEqual({
 				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },
+				bundle: {
+					stdout: `${JSON.stringify({ paths: ["café/binary", "empty", "sealed.json"], totalBytes: 19 })}\n`,
+					stderr: "",
+				},
 				envelope: {
 					stdout: `${JSON.stringify({ names: ["files", "installed.json", "intent.json"], files: ["café/binary", "empty", "intent.json"], totalBytes: 11 })}\n`,
 					stderr: "",

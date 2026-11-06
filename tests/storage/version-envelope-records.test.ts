@@ -31,7 +31,7 @@ function failVerificationRead(primary: Readonly<Error>, secondary: Readonly<Erro
 	const metadata = envelopeMetadataIo();
 	const state = { path: "" };
 	const handles: FileHandle[] = [];
-	const readers = new Set<FileHandle>();
+	const readers = new Set<Pick<FileHandle, "stat">>();
 	return {
 		arm: (path: string) => {
 			state.path = path;
@@ -54,7 +54,8 @@ function failVerificationRead(primary: Readonly<Error>, secondary: Readonly<Erro
 			},
 			metadata: {
 				...metadata,
-				stat: (handle: FileHandle) => (readers.has(handle) ? Promise.reject(primary) : metadata.stat(handle)),
+				stat: (handle: Pick<FileHandle, "stat">) =>
+					readers.has(handle) ? Promise.reject(primary) : metadata.stat(handle),
 			},
 		},
 	};

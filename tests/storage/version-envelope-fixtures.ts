@@ -8,6 +8,7 @@ import { expect } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { AllocationClaim, OperationKey } from "../../src/domain/storage-model.ts";
+import type { CheckedRecordMetadataIo } from "../../src/storage/checked-json-record.ts";
 import type { FileTreeIo } from "../../src/storage/file-tree.ts";
 import type { LockScope } from "../../src/storage/kernel-lock.ts";
 import { SealedCaptures, sealedCaptureInfo } from "../../src/storage/sealed-captures.ts";
@@ -15,7 +16,6 @@ import type { SealedCapture } from "../../src/storage/sealed-captures.ts";
 import type { TreeReadIo } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionAllocations } from "../../src/storage/version-allocations.ts";
-import type { EnvelopeRecordMetadataIo } from "../../src/storage/version-envelope-evidence.ts";
 import type { VersionEnvelopeWriter } from "../../src/storage/version-envelope-io.ts";
 import { VersionEnvelopes } from "../../src/storage/version-envelopes.ts";
 import type { PreparedVersion, VersionEnvelopeDependencies } from "../../src/storage/version-envelopes.ts";
@@ -103,7 +103,7 @@ export function envelopeReadIo(): TreeReadIo {
 	return { openRead: (path) => open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) };
 }
 
-export function envelopeMetadataIo(): EnvelopeRecordMetadataIo {
+export function envelopeMetadataIo(): CheckedRecordMetadataIo {
 	return { lstat, stat: (handle) => handle.stat() };
 }
 
