@@ -74,6 +74,12 @@
 	},
 	"overrides": [
 		{
+			"files": ["src/storage/kernel-lock.ts"],
+			"rules": {
+				"eslint/no-await-in-loop": "off"
+			}
+		},
+		{
 			"files": ["**/*.test.ts"],
 			"plugins": ["vitest"],
 			"rules": {

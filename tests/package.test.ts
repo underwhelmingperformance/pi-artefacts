@@ -1,8 +1,30 @@
+import { readdir } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+
+import nativeManifest from "fs-native-extensions/package.json" with { type: "json" };
 import { describe, expect, it } from "vitest";
 
 import manifest from "../package.json" with { type: "json" };
 
 describe("the package contract", () => {
+	it("pins a prebuilt native runtime dependency without an install script", async () => {
+		const require = createRequire(import.meta.url);
+		const directory = dirname(require.resolve("fs-native-extensions/package.json"));
+		const platforms = await readdir(join(directory, "prebuilds"));
+		expect({
+			version: nativeManifest.version,
+			license: nativeManifest.license,
+			hasInstall: Object.hasOwn(nativeManifest.scripts, "install"),
+			desktopPrebuilds: platforms.filter((platform) => /^(?:darwin|linux)-(?:arm64|x64)$/u.test(platform)).toSorted(),
+		}).toStrictEqual({
+			version: "1.5.3",
+			license: "Apache-2.0",
+			hasInstall: false,
+			desktopPrebuilds: ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"],
+		});
+	});
+
 	it("declares an unpublished ESM package with explicit resource discovery", () => {
 		expect({
 			name: manifest.name,
@@ -12,7 +34,8 @@ describe("the package contract", () => {
 			license: manifest.license,
 			keywords: manifest.keywords,
 			pi: manifest.pi,
-			runtimeDependenciesDeclared: Object.hasOwn(manifest, "dependencies"),
+			files: manifest.files,
+			dependencies: manifest.dependencies,
 		}).toStrictEqual({
 			name: "pi-artefacts",
 			type: "module",
@@ -21,7 +44,8 @@ describe("the package contract", () => {
 			license: "MIT",
 			keywords: ["pi-package"],
 			pi: { extensions: [], skills: [], prompts: [], themes: [] },
-			runtimeDependenciesDeclared: false,
+			files: ["src", "LICENSE", "README.md"],
+			dependencies: { "fs-native-extensions": "1.5.3" },
 		});
 	});
 });

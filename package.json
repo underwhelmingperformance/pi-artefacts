@@ -6,6 +6,11 @@
 		"pi-package"
 	],
 	"license": "MIT",
+	"files": [
+		"src",
+		"LICENSE",
+		"README.md"
+	],
 	"type": "module",
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json",
@@ -15,6 +20,9 @@
 		"test": "vitest run",
 		"check": "pnpm typecheck && pnpm lint && pnpm lint:markdown && pnpm format:check && pnpm test",
 		"lint:markdown": "markdownlint-cli2"
+	},
+	"dependencies": {
+		"fs-native-extensions": "1.5.3"
 	},
 	"devDependencies": {
 		"@types/node": "24.19.2",

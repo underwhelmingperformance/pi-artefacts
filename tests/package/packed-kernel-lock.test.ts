@@ -1,0 +1,120 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { copyFile, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+import { createTestProcess } from "../harness/process.ts";
+
+async function execute(
+	command: string,
+	args: readonly string[],
+	options: { readonly cwd?: string; readonly env?: Readonly<Record<string, string | undefined>> } = {},
+): Promise<{ stdout: string; stderr: string }> {
+	const child = createTestProcess(() => spawn(command, args, options));
+	const exited: Promise<readonly unknown[]> = once(child, "close");
+	const [status, stdout, stderr] = await Promise.all([exited, text(child.stdout), text(child.stderr)]);
+	const [code] = status;
+	if (code !== 0) {
+		throw new Error(`${command} exited with ${String(code)}\n${stdout}\n${stderr}`);
+	}
+	return { stdout, stderr };
+}
+
+function runningPnpm(): string {
+	// The pinned pnpm 12 exports its running native executable, not the Corepack shim.
+	const executable = process.env["npm_execpath"];
+	if (executable === undefined || executable === "") {
+		throw new Error("Run the packed test through the pinned pnpm executable");
+	}
+	return executable;
+}
+
+const repository = fileURLToPath(new URL("../../", import.meta.url));
+
+describe("packed kernel locks", () => {
+	it("loads production-installed native locks offline with an empty Corepack cache", async () => {
+		const temporary = await mkdtemp(join(tmpdir(), "artefacts-packed-"));
+		const directory = await realpath(temporary);
+		const corepackHome = join(directory, "corepack");
+		const environment = {
+			...process.env,
+			COREPACK_HOME: corepackHome,
+			COREPACK_ENABLE_NETWORK: "0",
+			NODE_PATH: "",
+			NODE_OPTIONS: "",
+		};
+		try {
+			const pnpm = runningPnpm();
+			await mkdir(corepackHome);
+			const version = await execute(pnpm, ["--version"], { cwd: repository, env: environment });
+			expect({ stdout: version.stdout.trim(), stderr: version.stderr }).toStrictEqual({
+				stdout: "12.11.2",
+				stderr: "",
+			});
+			const archives = join(directory, "archives");
+			const unpacked = join(directory, "unpacked");
+			const storage = join(directory, "storage");
+			await Promise.all([mkdir(archives), mkdir(unpacked), mkdir(storage)]);
+			await execute(pnpm, ["pack", "--pack-destination", archives], {
+				cwd: repository,
+				env: environment,
+			});
+			const tarballs = await readdir(archives);
+			expect(tarballs).toStrictEqual(["pi-artefacts-0.0.0.tgz"]);
+			const inventory = await execute("tar", ["-tzf", join(archives, "pi-artefacts-0.0.0.tgz")]);
+			const entries = inventory.stdout.trim().split("\n");
+			const entryMatcher: unknown = expect.stringMatching(/^package\/(?:src\/.+|package\.json|README\.md|LICENSE)$/u);
+			expect(entries).toStrictEqual(entries.map(() => entryMatcher));
+			await execute("tar", ["-xzf", join(archives, "pi-artefacts-0.0.0.tgz"), "-C", unpacked]);
+			const packaged = join(unpacked, "package");
+			const driverDirectory = join(packaged, "tests", "package");
+			await mkdir(driverDirectory, { recursive: true });
+			await copyFile(
+				join(repository, "tests", "package", "kernel-lock-smoke.ts"),
+				join(driverDirectory, "kernel-lock-smoke.ts"),
+			);
+			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
+			await copyFile(join(repository, "pnpm-lock.yaml"), join(packaged, "pnpm-lock.yaml"));
+			const store = await execute(pnpm, ["store", "path"], {
+				cwd: repository,
+				env: environment,
+			});
+			await execute(
+				pnpm,
+				[
+					"install",
+					"--prod",
+					"--offline",
+					"--frozen-lockfile",
+					"--ignore-scripts",
+					"--store-dir",
+					dirname(store.stdout.trim()),
+				],
+				{ cwd: packaged, env: environment },
+			);
+			const installed = await readdir(join(packaged, "node_modules"));
+			expect(installed.filter((entry) => !entry.startsWith("."))).toStrictEqual(["fs-native-extensions"]);
+			// Node strips TypeScript outside node_modules; installed Pi-loader support is a separate milestone.
+			const result = await execute(process.execPath, ["tests/package/kernel-lock-smoke.ts", storage], {
+				cwd: packaged,
+				env: environment,
+			});
+			expect({
+				stdout: result.stdout.trim(),
+				stderr: result.stderr,
+				corepackCache: await readdir(corepackHome),
+			}).toStrictEqual({
+				stdout: JSON.stringify({ nativeVersion: "1.5.3", exclusion: true, probes: ["held", "free"] }),
+				stderr: "",
+				corepackCache: [],
+			});
+		} finally {
+			await rm(temporary, { recursive: true, force: true });
+		}
+	});
+});
