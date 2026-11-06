@@ -38,21 +38,23 @@ if (typeof typedArrayPrototype !== "object" || typedArrayPrototype === null) {
 const bufferDescriptor = Object.getOwnPropertyDescriptor(typedArrayPrototype, "buffer");
 const byteLengthDescriptor = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength");
 
-function parseLimits(value: unknown): FileInputLimits {
-	const fields = fixedDataFields(value, [["files", "versionBytes"]]);
-	const files = fields.get("files");
-	const versionBytes = fields.get("versionBytes");
-	if (
-		typeof files !== "number" ||
-		!Number.isSafeInteger(files) ||
-		files <= 0 ||
-		typeof versionBytes !== "number" ||
-		!Number.isSafeInteger(versionBytes) ||
-		versionBytes <= 0
-	) {
-		throw new InputValidationError("File input limits must be positive safe integers.");
-	}
-	return { files, versionBytes };
+export function parseFileInputLimits(value: unknown): FileInputLimits {
+	return validateInput(() => {
+		const fields = fixedDataFields(value, [["files", "versionBytes"]]);
+		const files = fields.get("files");
+		const versionBytes = fields.get("versionBytes");
+		if (
+			typeof files !== "number" ||
+			!Number.isSafeInteger(files) ||
+			files <= 0 ||
+			typeof versionBytes !== "number" ||
+			!Number.isSafeInteger(versionBytes) ||
+			versionBytes <= 0
+		) {
+			throw new InputValidationError("File input limits must be positive safe integers.");
+		}
+		return { files, versionBytes };
+	});
 }
 
 function byteView(value: unknown): { readonly data: Uint8Array; readonly bytes: number } {
@@ -109,7 +111,7 @@ function captureContent(value: unknown, remaining: number, maximum: number, prev
 }
 
 function capture(input: unknown, limitsInput: unknown): readonly CapturedFile[] {
-	const limits = parseLimits(limitsInput);
+	const limits = parseFileInputLimits(limitsInput);
 	const entries = arrayValues(input, limits.files);
 	if (entries.length === 0) {
 		throw new InputValidationError("Expected at least one complete file.");
@@ -168,6 +170,13 @@ export class OwnedFiles {
 		}
 		// Read the private slot directly: subclasses can override public accessors.
 		return value.#files.map(({ info }) => ({ ...info }));
+	}
+
+	static filesOf(value: unknown): readonly CapturedFile[] {
+		if (typeof value !== "object" || value === null || !(#files in value)) {
+			throw new InputValidationError("Expected owned files.");
+		}
+		return value.#files.map(({ info, data }) => ({ info: { ...info }, data: new Uint8Array(data) }));
 	}
 
 	get inventory(): readonly CapturedFileInfo[] {

@@ -37,7 +37,7 @@ function runningPnpm(): string {
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 
 describe("packed kernel locks", () => {
-	it("loads production-installed native locks offline with an empty Corepack cache", async () => {
+	it("loads production-installed storage primitives offline with an empty Corepack cache", async () => {
 		const temporary = await mkdtemp(join(tmpdir(), "artefacts-packed-"));
 		const directory = await realpath(temporary);
 		const corepackHome = join(directory, "corepack");
@@ -74,9 +74,10 @@ describe("packed kernel locks", () => {
 			const packaged = join(unpacked, "package");
 			const driverDirectory = join(packaged, "tests", "package");
 			await mkdir(driverDirectory, { recursive: true });
-			await copyFile(
-				join(repository, "tests", "package", "kernel-lock-smoke.ts"),
-				join(driverDirectory, "kernel-lock-smoke.ts"),
+			await Promise.all(
+				["kernel-lock-smoke.ts", "sealed-captures-smoke.ts"].map((file) =>
+					copyFile(join(repository, "tests", "package", file), join(driverDirectory, file)),
+				),
 			);
 			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
 			await copyFile(join(repository, "pnpm-lock.yaml"), join(packaged, "pnpm-lock.yaml"));
@@ -98,7 +99,6 @@ describe("packed kernel locks", () => {
 				{ cwd: packaged, env: environment },
 			);
 			const installed = await readdir(join(packaged, "node_modules"));
-			expect(installed.filter((entry) => !entry.startsWith("."))).toStrictEqual(["fs-native-extensions"]);
 			// Node strips TypeScript outside node_modules; installed Pi-loader support is a separate milestone.
 			const result = await execute(process.execPath, ["tests/package/kernel-lock-smoke.ts", storage], {
 				cwd: packaged,
@@ -108,10 +108,20 @@ describe("packed kernel locks", () => {
 				stdout: result.stdout.trim(),
 				stderr: result.stderr,
 				corepackCache: await readdir(corepackHome),
+				productionDependencies: installed.filter((entry) => !entry.startsWith(".")),
 			}).toStrictEqual({
 				stdout: JSON.stringify({ nativeVersion: "1.5.3", exclusion: true, probes: ["held", "free"] }),
 				stderr: "",
 				corepackCache: [],
+				productionDependencies: ["fs-native-extensions", "p-map"],
+			});
+			const capture = await execute(process.execPath, ["tests/package/sealed-captures-smoke.ts", storage], {
+				cwd: packaged,
+				env: environment,
+			});
+			expect(capture).toStrictEqual({
+				stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`,
+				stderr: "",
 			});
 		} finally {
 			await rm(temporary, { recursive: true, force: true });

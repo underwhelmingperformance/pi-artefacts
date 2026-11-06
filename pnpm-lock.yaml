@@ -169,6 +169,9 @@ importers:
       fs-native-extensions:
         specifier: 1.5.3
         version: 1.5.3
+      p-map:
+        specifier: 7.1.1
+        version: 7.1.1
     devDependencies:
       '@types/node':
         specifier: 24.19.2
@@ -185,9 +188,6 @@ importers:
       oxlint-tsgolint:
         specifier: 7.0.2004
         version: 7.0.2004
-      p-map:
-        specifier: 7.1.1
-        version: 7.1.1
       typescript:
         specifier: 7.0.2
         version: 7.0.2

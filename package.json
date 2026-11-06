@@ -22,7 +22,8 @@
 		"lint:markdown": "markdownlint-cli2"
 	},
 	"dependencies": {
-		"fs-native-extensions": "1.5.3"
+		"fs-native-extensions": "1.5.3",
+		"p-map": "7.1.1"
 	},
 	"devDependencies": {
 		"@types/node": "24.19.2",
@@ -30,7 +31,6 @@
 		"oxfmt": "0.72.0",
 		"oxlint": "1.87.0",
 		"oxlint-tsgolint": "7.0.2004",
-		"p-map": "7.1.1",
 		"typescript": "7.0.2",
 		"vitest": "5.0.4"
 	},

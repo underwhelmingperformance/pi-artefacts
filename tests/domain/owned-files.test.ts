@@ -114,6 +114,25 @@ describe(normaliseFilePath, () => {
 });
 
 describe(OwnedFiles, () => {
+	it("returns privately branded detached byte snapshots without virtual dispatch", () => {
+		class HostileFiles extends OwnedFiles {
+			override readFiles(): never {
+				throw new Error("Untrusted read");
+			}
+		}
+		const owned = new HostileFiles([textFile("index", "safe")]);
+		const files = OwnedFiles.filesOf(owned);
+		for (const file of files) {
+			file.data.fill(0);
+			Object.defineProperty(file.info, "path", { value: "changed" });
+		}
+		expect(OwnedFiles.filesOf(owned)).toStrictEqual([
+			{ info: { path: "index", bytes: 4, sha256: digest("safe") }, data: new TextEncoder().encode("safe") },
+		]);
+		expect(() => OwnedFiles.filesOf(new Proxy(owned, {}))).toThrow(InputValidationError);
+		expect(() => OwnedFiles.filesOf({ readFiles: () => files })).toThrow(InputValidationError);
+	});
+
 	it("captures document bytes and metadata synchronously, preserving subarray offsets", async () => {
 		const backing = new Uint8Array([99, 0, 255, 10, 88]);
 		const input = [{ path: "./Asset.bin", content: { kind: "bytes", data: backing.subarray(1, 4) } }];
