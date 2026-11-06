@@ -1,0 +1,893 @@
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import {
+	chmod,
+	lstat,
+	mkdir,
+	mkdtemp,
+	readFile,
+	readdir,
+	realpath,
+	rename,
+	rm,
+	stat,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it, vi } from "vitest";
+
+import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import { LeaseClosedError, StorageIoError, UnsupportedFilesystemError } from "../../src/storage/errors.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLock, KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
+import type { StoreRootDirectoryIo } from "../../src/storage/store-root.ts";
+import { allocation, operation } from "../domain/storage-model-fixtures.ts";
+import { createTestProcess } from "../harness/process.ts";
+import { storageIoFailure } from "./kernel-lock-fixtures.ts";
+
+class ControlledStoreRootDirectoryIo implements StoreRootDirectoryIo {
+	#failure: { readonly method: keyof StoreRootDirectoryIo; readonly path: string; readonly cause: Error } | undefined;
+	#deviceMismatchPath: string | undefined;
+
+	fail(method: keyof StoreRootDirectoryIo, path: string, cause: Readonly<Error>): void {
+		this.#failure = { method, path, cause };
+	}
+
+	mismatchDevice(path: string): void {
+		this.#deviceMismatchPath = path;
+	}
+
+	readonly lstat: StoreRootDirectoryIo["lstat"] = async (path) => {
+		this.#checkFailure("lstat", path);
+		const info = await lstat(path);
+		if (path !== this.#deviceMismatchPath) {
+			return info;
+		}
+		return {
+			dev: info.dev + 1,
+			ino: info.ino,
+			mode: info.mode,
+			nlink: info.nlink,
+			isDirectory: () => info.isDirectory(),
+			isFile: () => info.isFile(),
+			isSymbolicLink: () => info.isSymbolicLink(),
+		};
+	};
+
+	readonly mkdir: StoreRootDirectoryIo["mkdir"] = async (path, options) => {
+		this.#checkFailure("mkdir", path);
+		await mkdir(path, options);
+	};
+
+	readonly realpath: StoreRootDirectoryIo["realpath"] = async (path) => {
+		this.#checkFailure("realpath", path);
+		const canonical = await realpath(path);
+		return canonical;
+	};
+
+	readonly readdir: StoreRootDirectoryIo["readdir"] = async (path) => {
+		this.#checkFailure("readdir", path);
+		const names = await readdir(path);
+		return names;
+	};
+
+	#checkFailure(method: keyof StoreRootDirectoryIo, path: string): void {
+		if (method === this.#failure?.method && path === this.#failure.path) {
+			throw this.#failure.cause;
+		}
+	}
+}
+
+async function temporaryDirectory(test: (directory: string) => Promise<void>): Promise<void> {
+	const directory = await mkdtemp(join(tmpdir(), "artefacts-store-"));
+	try {
+		await test(directory);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}
+
+async function aggregateFailure(pending: Promise<unknown>): Promise<AggregateError> {
+	try {
+		await pending;
+	} catch (error) {
+		if (error instanceof AggregateError) {
+			return error;
+		}
+		throw error;
+	}
+	throw new Error("Expected an aggregate failure");
+}
+
+function expectBootstrapFailure(actual: unknown, expected: Readonly<AtomicFileError | UnsafeStoreEntryError>): void {
+	if (!(actual instanceof AtomicFileError || actual instanceof UnsafeStoreEntryError)) {
+		throw new Error("Expected the typed bootstrap failure", { cause: actual });
+	}
+	expect({ type: actual.constructor, path: actual.path }).toStrictEqual({
+		type: expected.constructor,
+		path: expected.path,
+	});
+	expect(actual.cause).toBe(expected.cause);
+}
+
+async function expectReleased(locks: KernelLocks, path: string): Promise<void> {
+	await expect(new KernelLocks().probe(path)).resolves.toBe("free");
+	const before = await stat(path);
+	const reacquired = await locks.acquire(path, { waitMs: 0 });
+	await reacquired.close();
+	const after = await stat(path);
+	expect(after.ino).toBe(before.ino);
+}
+
+async function bootstrapFailureIo(
+	stage: "read" | "install" | "directories",
+	directory: string,
+	cause: Readonly<Error>,
+): Promise<{ readonly io: AtomicFileIo; readonly expected: AtomicFileError | UnsafeStoreEntryError }> {
+	const identityPath = join(directory, "identity.json");
+	if (stage === "read") {
+		await writeFile(identityPath, JSON.stringify({ schemaVersion: 1, storageId: operation.storageId }));
+		return {
+			io: { ...nodeAtomicFileIo, open: () => Promise.reject(cause) },
+			expected: new AtomicFileError("io", identityPath, { cause }),
+		};
+	}
+	if (stage === "install") {
+		return {
+			io: { ...nodeAtomicFileIo, rename: () => Promise.reject(cause) },
+			expected: new AtomicFileError("io", identityPath, { cause }),
+		};
+	}
+	return {
+		io: {
+			...nodeAtomicFileIo,
+			rename: async (source, destination) => {
+				await nodeAtomicFileIo.rename(source, destination);
+				await mkdir(join(directory, "caches"), { mode: 0o755 });
+				await chmod(join(directory, "caches"), 0o755);
+			},
+		},
+		expected: new UnsafeStoreEntryError(join(directory, "caches")),
+	};
+}
+
+function postLeaseFailureProvider(
+	locks: KernelLocks,
+	directory: string,
+	acquired: (path: string) => void | Promise<void>,
+	close: (lock: KernelLock) => Promise<void>,
+): KernelLockProvider {
+	return {
+		probe: (path) => locks.probe(path),
+		acquire: async (path, options) => {
+			const lock = await locks.acquire(path, options);
+			if (path === join(directory, "bootstrap.lock")) {
+				return lock;
+			}
+			await acquired(path);
+			return {
+				run: (callback, signal) => lock.run(callback, signal),
+				close: () => close(lock),
+			};
+		},
+	};
+}
+
+function expectValidationFailure(actual: unknown, primary: Readonly<UnsafeStoreEntryError>): void {
+	if (!(actual instanceof UnsafeStoreEntryError)) {
+		throw new Error("Expected the actual unsafe entry error", { cause: actual });
+	}
+	expect({ path: actual.path, cause: actual.cause }).toStrictEqual({ path: primary.path, cause: undefined });
+}
+
+describe("admitted store roots", () => {
+	it.each(["lstat", "mkdir", "realpath", "readdir"] as const)(
+		"preserves directory %s failure causes during open",
+		async (method) => {
+			await temporaryDirectory(async (configured) => {
+				const directory = await realpath(configured);
+				const cause = new Error(`${method} failed`);
+				const directoryIo = new ControlledStoreRootDirectoryIo();
+				directoryIo.fail(method, directory, cause);
+				const error = await storageIoFailure(StoreRoot.open(directory, { directoryIo }));
+				expect(error).toStrictEqual(new StorageIoError(directory, cause));
+				expect(error.cause).toBe(cause);
+			});
+		},
+	);
+
+	it.each([
+		{ entry: "root", name: "." },
+		{ entry: "managed", name: "caches" },
+	])("retains instance-local metadata for $entry verification without affecting another open", async ({ name }) => {
+		await temporaryDirectory(async (configured) => {
+			const directory = await realpath(configured);
+			const target = join(directory, name);
+			const primary = new UnsafeStoreEntryError(target);
+			const directoryIo = new ControlledStoreRootDirectoryIo();
+			const controlled = await StoreRoot.open(directory, { directoryIo });
+			const independent = await StoreRoot.open(directory);
+			try {
+				await expect(controlled.run(() => Promise.resolve({ admitted: true }))).resolves.toStrictEqual({
+					admitted: true,
+				});
+				directoryIo.fail("lstat", target, primary);
+				const callback = vi.fn<() => Promise<{ admitted: boolean }>>(() => Promise.resolve({ admitted: true }));
+				const rejected = controlled.run(callback);
+				const unaffected = independent.run(() => Promise.resolve({ admitted: true }));
+				await expect(Promise.allSettled([rejected, unaffected])).resolves.toStrictEqual([
+					{ status: "rejected", reason: primary },
+					{ status: "fulfilled", value: { admitted: true } },
+				]);
+				await expect(rejected).rejects.toBe(primary);
+				expect(callback).not.toHaveBeenCalled();
+			} finally {
+				await Promise.all([controlled.close(), independent.close()]);
+			}
+		});
+	});
+
+	it.each(["read", "install", "directories"] as const)(
+		"preserves the actual bootstrap %s error and release error after releasing the real lock",
+		async (stage) => {
+			await temporaryDirectory(async (configured) => {
+				const directory = await realpath(configured);
+				const locks = new KernelLocks();
+				const bootstrapPath = join(directory, "bootstrap.lock");
+				const cause = new Error("identity I/O failed");
+				const releaseError = new Error("bootstrap release failed");
+				const { io, expected } = await bootstrapFailureIo(stage, directory, cause);
+				const primaries: unknown[] = [];
+				let closes = 0;
+				const close = async (lock: KernelLock): Promise<void> => {
+					await lock.close();
+					closes += 1;
+					throw releaseError;
+				};
+				const provider: KernelLockProvider = {
+					probe: (path) => locks.probe(path),
+					acquire: async (path, options) => {
+						const lock = await locks.acquire(path, options);
+						return {
+							run: (callback, signal) =>
+								lock.run(callback, signal).catch((error: unknown) => {
+									primaries.push(error);
+									throw error;
+								}),
+							close: () => close(lock),
+						};
+					},
+				};
+				const error = await aggregateFailure(StoreRoot.open(directory, { locks: provider, identityIo: io }));
+				expect(error).toStrictEqual(
+					new AggregateError([expected, releaseError], "Store bootstrap and lock release failed", {
+						cause: expected,
+					}),
+				);
+				expect(error.errors[0]).toBe(primaries[0]);
+				expectBootstrapFailure(primaries[0], expected);
+				expect(error.errors[1]).toBe(releaseError);
+				expect(error.cause).toBe(primaries[0]);
+				expect(closes).toBe(1);
+				await expectReleased(locks, bootstrapPath);
+			});
+		},
+	);
+
+	it("preserves post-lease validation and release failures after a real permissions failure", async () => {
+		await temporaryDirectory(async (configured) => {
+			const directory = await realpath(configured);
+			const locks = new KernelLocks();
+			const primary = new UnsafeStoreEntryError(join(directory, "caches"));
+			const releaseError = new Error("runtime lease release failed");
+			let leasePath = "";
+			let closes = 0;
+			const close = async (lock: KernelLock): Promise<void> => {
+				await lock.close();
+				closes += 1;
+				throw releaseError;
+			};
+			const provider = postLeaseFailureProvider(
+				locks,
+				directory,
+				async (path) => {
+					leasePath = path;
+					await chmod(primary.path, 0o755);
+				},
+				close,
+			);
+			const error = await aggregateFailure(StoreRoot.open(directory, { locks: provider }));
+			expect(error).toStrictEqual(
+				new AggregateError([primary, releaseError], "Store validation and runtime lease release failed", {
+					cause: primary,
+				}),
+			);
+			expect(error.errors[1]).toBe(releaseError);
+			expect(error.cause).toBe(error.errors[0]);
+			expectValidationFailure(error.errors[0], primary);
+			expect(closes).toBe(1);
+			await expectReleased(locks, leasePath);
+			await chmod(primary.path, 0o700);
+			const recovered = await StoreRoot.open(directory);
+			await recovered.close();
+		});
+	});
+
+	it("preserves the exact injected post-lease validation error and release failure", async () => {
+		await temporaryDirectory(async (configured) => {
+			const directory = await realpath(configured);
+			const locks = new KernelLocks();
+			const primary = new UnsafeStoreEntryError(join(directory, "caches"));
+			const releaseError = new Error("runtime lease release failed");
+			const directoryIo = new ControlledStoreRootDirectoryIo();
+			let leasePath = "";
+			let closes = 0;
+			const close = async (lock: KernelLock): Promise<void> => {
+				await lock.close();
+				closes += 1;
+				throw releaseError;
+			};
+			const provider = postLeaseFailureProvider(
+				locks,
+				directory,
+				(path) => {
+					leasePath = path;
+					directoryIo.fail("lstat", primary.path, primary);
+				},
+				close,
+			);
+			const error = await aggregateFailure(StoreRoot.open(directory, { locks: provider, directoryIo }));
+			expect(error).toStrictEqual(
+				new AggregateError([primary, releaseError], "Store validation and runtime lease release failed", {
+					cause: primary,
+				}),
+			);
+			expect(error.errors[1]).toBe(releaseError);
+			expect(error.cause).toBe(error.errors[0]);
+			expectValidationFailure(error.errors[0], primary);
+			expect(error.errors[0]).toBe(primary);
+			expect(closes).toBe(1);
+			await expectReleased(locks, leasePath);
+			await chmod(primary.path, 0o700);
+			const recovered = await StoreRoot.open(directory);
+			await recovered.close();
+		});
+	});
+
+	it("reports bootstrap release failure alone after successful initialisation", async () => {
+		await temporaryDirectory(async (configured) => {
+			const directory = await realpath(configured);
+			const locks = new KernelLocks();
+			const releaseError = new Error("bootstrap release failed");
+			const provider: KernelLockProvider = {
+				probe: (path) => locks.probe(path),
+				acquire: async (path, options) => {
+					const lock = await locks.acquire(path, options);
+					return {
+						run: (callback, signal) => lock.run(callback, signal),
+						close: async () => {
+							await lock.close();
+							throw releaseError;
+						},
+					};
+				},
+			};
+			await expect(Promise.allSettled([StoreRoot.open(directory, { locks: provider })])).resolves.toStrictEqual([
+				{ status: "rejected", reason: releaseError },
+			]);
+			await expectReleased(locks, join(directory, "bootstrap.lock"));
+			const installed: unknown = JSON.parse(await readFile(join(directory, "identity.json"), "utf8"));
+			const recovered = await StoreRoot.open(directory);
+			try {
+				expect(recovered.identity).toStrictEqual(installed);
+			} finally {
+				await recovered.close();
+			}
+		});
+	});
+
+	it("reports callback and runtime release failures to their respective callers after real release", async () => {
+		await temporaryDirectory(async (configured) => {
+			const directory = await realpath(configured);
+			const locks = new KernelLocks();
+			const primary = new Error("callback failed");
+			const releaseError = new Error("runtime release failed");
+			const provider = postLeaseFailureProvider(
+				locks,
+				directory,
+				() => Promise.resolve(),
+				async (lock) => {
+					await lock.close();
+					throw releaseError;
+				},
+			);
+			const root = await StoreRoot.open(directory, { locks: provider });
+			const work = root.run(() => Promise.reject(primary));
+			const closing = root.close();
+			await expect(Promise.allSettled([work, closing])).resolves.toStrictEqual([
+				{ status: "rejected", reason: primary },
+				{ status: "rejected", reason: releaseError },
+			]);
+			await expect(work).rejects.toBe(primary);
+			await expect(closing).rejects.toBe(releaseError);
+			await expectReleased(locks, join(root.paths.leases, `runtime-${root.leaseId}.lock`));
+		});
+	});
+
+	it("retains the bootstrap lock while the first identity is being initialised", async () => {
+		await temporaryDirectory(async (directory) => {
+			const locks = new KernelLocks();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const waiting = Promise.withResolvers<void>();
+			const firstProvider: KernelLockProvider = {
+				probe: (path) => locks.probe(path),
+				acquire: async (path, options) => {
+					const lock = await locks.acquire(path, options);
+					entered.resolve();
+					await release.promise;
+					return lock;
+				},
+			};
+			const contender = new KernelLocks();
+			const secondProvider: KernelLockProvider = {
+				probe: (path) => contender.probe(path),
+				acquire: (path, options) => {
+					waiting.resolve();
+					return contender.acquire(path, options);
+				},
+			};
+			const firstOpen = StoreRoot.open(directory, { locks: firstProvider });
+			await entered.promise;
+			const secondOpen = StoreRoot.open(directory, { locks: secondProvider });
+			await waiting.promise;
+			await expect(lstat(join(directory, "identity.json"))).rejects.toMatchObject({ code: "ENOENT" });
+			release.resolve();
+			const [first, second] = await Promise.all([firstOpen, secondOpen]);
+			try {
+				expect(first.identity).toStrictEqual(second.identity);
+			} finally {
+				await Promise.all([first.close(), second.close()]);
+			}
+		});
+	});
+
+	it("canonicalises configured aliases while keeping distinct roots independent", async () => {
+		await temporaryDirectory(async (directory) => {
+			const target = join(directory, "target");
+			const alias = join(directory, "alias");
+			await mkdir(target, { mode: 0o700 });
+			await symlink(target, alias);
+			const [first, second, other] = await Promise.all([
+				StoreRoot.open(target),
+				StoreRoot.open(alias),
+				StoreRoot.open(join(directory, "other")),
+			]);
+			try {
+				expect({ path: second.path, identity: second.identity }).toStrictEqual({
+					path: first.path,
+					identity: first.identity,
+				});
+				expect(first.identity.storageId).not.toBe(other.identity.storageId);
+			} finally {
+				await Promise.all([first.close(), second.close(), other.close()]);
+			}
+		});
+	});
+
+	it("preserves filesystem probe errors as typed I/O causes", async () => {
+		await temporaryDirectory(async (directory) => {
+			const cause = new Error("probe failure");
+			const error = await storageIoFailure(StoreRoot.open(directory, { probe: () => Promise.reject(cause) }));
+			expect(error).toBeInstanceOf(StorageIoError);
+			expect(error.cause).toBe(cause);
+		});
+	});
+
+	it("rejects an ordinary file as the configured root", async () => {
+		await temporaryDirectory(async (directory) => {
+			const path = join(directory, "file");
+			await writeFile(path, "keep");
+			await expect(StoreRoot.open(path)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			await expect(readFile(path, "utf8")).resolves.toBe("keep");
+		});
+	});
+
+	it("rejects public root permissions without changing them", async () => {
+		await temporaryDirectory(async (directory) => {
+			await chmod(directory, 0o755);
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			const info = await stat(directory);
+			expect(info.mode & 0o777).toBe(0o755);
+		});
+	});
+
+	it("creates a canonical private namespace and retains identity and bootstrap inode across concurrent opens and restart", async () => {
+		await temporaryDirectory(async (parent) => {
+			const directory = join(parent, "new", "store");
+			const [first, second] = await Promise.all([StoreRoot.open(directory), StoreRoot.open(directory)]);
+			try {
+				expect(first.path).toBe(await realpath(directory));
+				expect(first.identity).toStrictEqual(second.identity);
+				const snapshot = first.identity;
+				Object.assign(snapshot, { storageId: "mutated" });
+				expect(first.identity).toStrictEqual(second.identity);
+				const permissions = await stat(first.paths.locks);
+				expect(permissions.mode & 0o777).toBe(0o700);
+				const bootstrap = await stat(join(first.path, "bootstrap.lock"));
+				await first.close();
+				const restarted = await StoreRoot.open(directory);
+				try {
+					expect(restarted.identity).toStrictEqual(second.identity);
+					const restartedBootstrap = await stat(join(first.path, "bootstrap.lock"));
+					expect(restartedBootstrap.ino).toBe(bootstrap.ino);
+				} finally {
+					await restarted.close();
+				}
+			} finally {
+				await first.close();
+				await second.close();
+			}
+		});
+	});
+
+	it("shares permanent identity between independent processes", async () => {
+		await temporaryDirectory(async (directory) => {
+			const children = [0, 1].map(() =>
+				createTestProcess(() => fork(new URL("store-root-owner.ts", import.meta.url), [directory], { execArgv: [] })),
+			);
+			const exits = children.map((child) => once(child, "exit"));
+			try {
+				const messages = await Promise.all(children.map((child) => once(child, "message")));
+				expect(messages[0]).toStrictEqual(messages[1]);
+				const root = await StoreRoot.open(directory);
+				try {
+					expect(messages[0]).toStrictEqual([root.identity, undefined]);
+				} finally {
+					await root.close();
+				}
+			} finally {
+				children.forEach((child) => {
+					child.send("close");
+				});
+				await Promise.all(exits);
+			}
+		});
+	});
+
+	it.each(["relative", "", "/tmp/invalid\u0000root"])("rejects invalid explicit root %j", async (directory) => {
+		await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(InvalidStorePathError);
+	});
+
+	it("rejects unsupported filesystems before creating the requested root", async () => {
+		await temporaryDirectory(async (directory) => {
+			const target = join(directory, "new");
+			await expect(
+				StoreRoot.open(target, { probe: () => Promise.resolve({ platform: "linux", filesystem: "nfs" }) }),
+			).rejects.toBeInstanceOf(UnsupportedFilesystemError);
+			await expect(lstat(target)).rejects.toMatchObject({ code: "ENOENT" });
+		});
+	});
+
+	it.each([
+		"locks",
+		"artefacts",
+		"operations",
+		"leases",
+		"libraries",
+		"references",
+		"drafts",
+		"reviews",
+		"temporary",
+		"trash",
+		"tombstones",
+		"exports",
+		"caches",
+	])("rejects managed namespace symlinks: %s", async (name) => {
+		await temporaryDirectory(async (directory) => {
+			await temporaryDirectory(async (outside) => {
+				const root = await StoreRoot.open(directory);
+				await root.close();
+				await rm(join(root.path, name), { recursive: true });
+				await symlink(outside, join(root.path, name));
+				await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			});
+		});
+	});
+
+	it.each(["{", JSON.stringify({ schemaVersion: 2, storageId: "bad" }), "null"])(
+		"fails closed without replacing corrupt identity %s",
+		async (text) => {
+			await temporaryDirectory(async (directory) => {
+				await writeFile(join(directory, "identity.json"), text);
+				await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(StorageRecordError);
+				await expect(readFile(join(directory, "identity.json"), "utf8")).resolves.toBe(text);
+			});
+		},
+	);
+
+	it("rejects unrelated contents and managed data without an identity without deleting either", async () => {
+		await temporaryDirectory(async (directory) => {
+			await writeFile(join(directory, "unrelated.txt"), "keep");
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			await expect(readFile(join(directory, "unrelated.txt"), "utf8")).resolves.toBe("keep");
+			await expect(lstat(join(directory, "identity.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		});
+	});
+
+	it("does not re-identify a store whose identity is missing", async () => {
+		await temporaryDirectory(async (directory) => {
+			await mkdir(join(directory, "artefacts"), { mode: 0o700 });
+			await writeFile(join(directory, "artefacts", "evidence"), "keep");
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			await expect(readFile(join(directory, "artefacts", "evidence"), "utf8")).resolves.toBe("keep");
+		});
+	});
+
+	it.each(Array.from({ length: 14 }, (_value, index) => index))(
+		"recovers partial directory initialisation after %i managed directories with its installed identity",
+		async (count) => {
+			await temporaryDirectory(async (directory) => {
+				const identity = { schemaVersion: 1, storageId: "11111111-1111-4111-8111-111111111111" };
+				await writeFile(join(directory, "identity.json"), JSON.stringify(identity));
+				const names = [
+					"artefacts",
+					"drafts",
+					"reviews",
+					"libraries",
+					"operations",
+					"references",
+					"tombstones",
+					"exports",
+					"caches",
+					"temporary",
+					"trash",
+					"locks",
+					"leases",
+				];
+				await Promise.all(names.slice(0, count).map((name) => mkdir(join(directory, name), { mode: 0o700 })));
+				const root = await StoreRoot.open(directory);
+				try {
+					expect(root.identity).toStrictEqual(identity);
+				} finally {
+					await root.close();
+				}
+			});
+		},
+	);
+
+	it("retries a failed identity installation without replacing its bootstrap lock inode", async () => {
+		await temporaryDirectory(async (directory) => {
+			const cause = new Error("rename failed");
+			await expect(
+				StoreRoot.open(directory, { identityIo: { ...nodeAtomicFileIo, rename: () => Promise.reject(cause) } }),
+			).rejects.toBeInstanceOf(AtomicFileError);
+			const before = await stat(join(directory, "bootstrap.lock"));
+			await expect(lstat(join(directory, "identity.json"))).rejects.toMatchObject({ code: "ENOENT" });
+			const root = await StoreRoot.open(directory);
+			await root.close();
+			const after = await stat(join(directory, "bootstrap.lock"));
+			expect(after.ino).toBe(before.ino);
+		});
+	});
+
+	it("recovers the installed identity after failure between identity rename and directory setup", async () => {
+		await temporaryDirectory(async (directory) => {
+			const cause = new Error("lost rename response");
+			await expect(
+				StoreRoot.open(directory, {
+					identityIo: {
+						...nodeAtomicFileIo,
+						rename: async (source, destination) => {
+							await nodeAtomicFileIo.rename(source, destination);
+							throw cause;
+						},
+					},
+				}),
+			).rejects.toBeInstanceOf(AtomicFileError);
+			const text = await readFile(join(directory, "identity.json"), "utf8");
+			const installed: unknown = JSON.parse(text);
+			const root = await StoreRoot.open(directory);
+			try {
+				expect(root.identity).toStrictEqual(installed);
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("leaves uncommitted identity staging bytes untouched when recovering before rename", async () => {
+		await temporaryDirectory(async (directory) => {
+			const temporary = join(directory, ".atomic-11111111-1111-4111-8111-111111111111.tmp");
+			await writeFile(temporary, "partial staging bytes");
+			const root = await StoreRoot.open(directory);
+			await root.close();
+			await expect(readFile(temporary, "utf8")).resolves.toBe("partial staging bytes");
+		});
+	});
+
+	it("refuses symlink/nonregular identity and bootstrap lock records", async () => {
+		await temporaryDirectory(async (directory) => {
+			await mkdir(join(directory, "identity.json"));
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			await rm(join(directory, "identity.json"), { recursive: true });
+			await writeFile(join(directory, "bootstrap.lock"), "unchanged");
+			await symlink(join(directory, "bootstrap.lock"), join(directory, "identity.json"));
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			await expect(readFile(join(directory, "bootstrap.lock"), "utf8")).resolves.toBe("unchanged");
+		});
+	});
+
+	it("derives validated artefact/version/operation/lock paths and checks embedded storage scope", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				const key = { ...operation, storageId: root.identity.storageId };
+				expect(root.artefactPaths(allocation.ref.artefactId)).toStrictEqual({
+					directory: join(root.paths.artefacts, allocation.ref.artefactId),
+					manifest: join(root.paths.artefacts, allocation.ref.artefactId, "manifest.json"),
+					versions: join(root.paths.artefacts, allocation.ref.artefactId, "versions"),
+					allocations: join(root.paths.artefacts, allocation.ref.artefactId, "allocations"),
+					lock: join(root.paths.locks, `artefact-${allocation.ref.artefactId}.lock`),
+				});
+				expect(root.operationPaths(key)).toStrictEqual(root.operationPaths({ ...key }));
+				expect(root.operationPaths(key).record).not.toBe(root.operationPaths({ ...key, sessionId: "other" }).record);
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("rejects mismatched operation scope and unsafe identifiers before deriving paths", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				const key = { ...operation, storageId: root.identity.storageId };
+				expect(() => root.operationPaths({ ...key, storageId: "22222222-2222-4222-8222-222222222222" })).toThrow(
+					StorageRecordError,
+				);
+				expect(() => root.artefactPaths("../escape")).toThrow(StorageRecordError);
+				expect(() => root.versionPath({ ...allocation.ref, version: 0 })).toThrow(StorageRecordError);
+				expect(root.versionPath(allocation.ref)).toBe(
+					join(root.paths.artefacts, allocation.ref.artefactId, "versions", "1"),
+				);
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("keeps its lease until admitted callbacks and detached registered I/O drain", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			const started = Promise.withResolvers<void>();
+			const write = Promise.withResolvers<void>();
+			const work = root.run((scope) => {
+				void scope.track(() => write.promise);
+				started.resolve();
+				return Promise.resolve({ committed: true });
+			});
+			await started.promise;
+			const closing = root.close();
+			await expect(root.run(() => Promise.resolve())).rejects.toBeInstanceOf(LeaseClosedError);
+			await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+			write.resolve();
+			await expect(work).resolves.toStrictEqual({ committed: true });
+			await closing;
+			await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+		});
+	});
+
+	it.each(["libraries", "identity.json"])("rejects a managed child on a different device: %s", async (name) => {
+		await temporaryDirectory(async (directory) => {
+			const initial = await StoreRoot.open(directory);
+			await initial.close();
+			const target = join(initial.path, name);
+			const directoryIo = new ControlledStoreRootDirectoryIo();
+			directoryIo.mismatchDevice(target);
+			await expect(StoreRoot.open(directory, { directoryIo })).rejects.toStrictEqual(new UnsafeStoreEntryError(target));
+		});
+	});
+
+	it("drains tracked writes after callback rejection and preserves both typed errors", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			const started = Promise.withResolvers<void>();
+			const write = Promise.withResolvers<void>();
+			const callbackError = new Error("callback failed");
+			const writeError = new Error("write failed");
+			const work = root.run((scope) => {
+				void scope.track(() => write.promise);
+				started.resolve();
+				return Promise.reject(callbackError);
+			});
+			const observed = Promise.allSettled([work]);
+			await started.promise;
+			const closing = root.close();
+			await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+			write.reject(writeError);
+			await expect(observed).resolves.toStrictEqual([
+				{
+					status: "rejected",
+					reason: new AggregateError([callbackError, writeError], "Lock callback and tracked I/O failed", {
+						cause: callbackError,
+					}),
+				},
+			]);
+			await closing;
+			await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+		});
+	});
+
+	it("admits concurrent lifetime callbacks without treating the lease as a mutation mutex", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+			const release = Promise.withResolvers<void>();
+			const work = entered.map((barrier) =>
+				root.run(async () => {
+					barrier.resolve();
+					await release.promise;
+					return "finished";
+				}),
+			);
+			await Promise.all(entered.map((barrier) => barrier.promise));
+			const closing = root.close();
+			await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+			release.resolve();
+			await expect(Promise.all(work)).resolves.toStrictEqual(["finished", "finished"]);
+			await closing;
+		});
+	});
+
+	it("rejects replaced managed directories before running ordinary work", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				await rename(root.paths.operations, join(directory, "moved"));
+				await mkdir(root.paths.operations, { mode: 0o700 });
+				await expect(root.run(() => Promise.resolve("not admitted"))).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("rejects oversized and invalid UTF-8 identity bytes without replacing them", async () => {
+		await temporaryDirectory(async (directory) => {
+			const bytes = new Uint8Array(4097);
+			await writeFile(join(directory, "identity.json"), bytes);
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(AtomicFileError);
+			await expect(readFile(join(directory, "identity.json"))).resolves.toStrictEqual(Buffer.from(bytes));
+			await writeFile(join(directory, "identity.json"), new Uint8Array([255]));
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(AtomicFileError);
+		});
+	});
+
+	it("refuses bootstrap-lock symlinks without altering the target", async () => {
+		await temporaryDirectory(async (directory) => {
+			const target = join(directory, "identity.json");
+			await writeFile(target, "keep");
+			await symlink(target, join(directory, "bootstrap.lock"));
+			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+			await expect(readFile(target, "utf8")).resolves.toBe("keep");
+		});
+	});
+
+	it("consumes the native provider without replacing the permanent bootstrap inode", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory, { locks: new KernelLocks() });
+			await root.close();
+			const bootstrap = await stat(join(directory, "bootstrap.lock"));
+			expect(bootstrap.nlink).toBe(1);
+		});
+	});
+});

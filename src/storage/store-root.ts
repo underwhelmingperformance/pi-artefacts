@@ -1,0 +1,477 @@
+import { randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
+import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import { isAbsolute, join, parse, resolve } from "node:path";
+
+import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
+import { InputValidationError } from "../domain/input-errors.ts";
+import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import { decodeStorageIdentity, operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
+import type { StorageIdentity } from "../domain/storage-model.ts";
+import { hasFileErrorCode } from "./atomic-errors.ts";
+import type { AtomicFileIo } from "./atomic-file-io.ts";
+import { readAtomicText, replaceAtomicText } from "./atomic-file.ts";
+import { errorCause, StorageIoError, UnsupportedFilesystemError } from "./errors.ts";
+import { admitLocalFilesystem, probeFilesystem } from "./filesystem.ts";
+import type { FilesystemProbe } from "./filesystem.ts";
+import { KernelLocks } from "./kernel-lock.ts";
+import type { KernelLockProvider, LockOptions, LockScope } from "./kernel-lock.ts";
+import { RuntimeLease } from "./runtime-lease.ts";
+
+export interface StoreRootDirectoryIo {
+	readonly lstat: (
+		path: string,
+	) => Promise<Pick<Stats, "dev" | "ino" | "mode" | "nlink" | "isDirectory" | "isFile" | "isSymbolicLink">>;
+	readonly mkdir: (path: string, options: { readonly mode: number; readonly recursive?: boolean }) => Promise<void>;
+	readonly realpath: (path: string) => Promise<string>;
+	readonly readdir: (path: string) => Promise<readonly string[]>;
+}
+
+const nodeStoreRootDirectoryIo: StoreRootDirectoryIo = {
+	lstat: (path) => lstat(path),
+	mkdir: async (path, options) => {
+		await mkdir(path, options);
+	},
+	realpath: (path) => realpath(path),
+	readdir: (path) => readdir(path),
+};
+
+export interface StoreRootOptions extends LockOptions {
+	readonly locks?: KernelLockProvider;
+	readonly probe?: FilesystemProbe;
+	readonly identityIo?: AtomicFileIo;
+	readonly directoryIo?: StoreRootDirectoryIo;
+}
+
+export interface StorePaths {
+	readonly artefacts: string;
+	readonly drafts: string;
+	readonly reviews: string;
+	readonly libraries: string;
+	readonly operations: string;
+	readonly references: string;
+	readonly tombstones: string;
+	readonly exports: string;
+	readonly caches: string;
+	readonly temporary: string;
+	readonly trash: string;
+	readonly locks: string;
+	readonly leases: string;
+}
+
+export interface ArtefactPaths {
+	readonly directory: string;
+	readonly manifest: string;
+	readonly versions: string;
+	readonly allocations: string;
+	readonly lock: string;
+}
+
+export interface OperationPaths {
+	readonly record: string;
+	readonly capture: string;
+	readonly lock: string;
+}
+
+interface DirectoryIdentity {
+	readonly path: string;
+	readonly device: number;
+	readonly inode: number;
+	readonly private: boolean;
+}
+
+function storePaths(root: string): StorePaths {
+	return {
+		artefacts: join(root, "artefacts"),
+		drafts: join(root, "drafts"),
+		reviews: join(root, "reviews"),
+		libraries: join(root, "libraries"),
+		operations: join(root, "operations"),
+		references: join(root, "references"),
+		tombstones: join(root, "tombstones"),
+		exports: join(root, "exports"),
+		caches: join(root, "caches"),
+		temporary: join(root, "temporary"),
+		trash: join(root, "trash"),
+		locks: join(root, "locks"),
+		leases: join(root, "leases"),
+	};
+}
+
+function absolutePath(value: unknown): string {
+	if (typeof value !== "string" || !value || !value.isWellFormed() || value.includes("\0") || !isAbsolute(value)) {
+		throw new InvalidStorePathError();
+	}
+	return resolve(value);
+}
+
+async function directoryIdentity(
+	path: string,
+	io: StoreRootDirectoryIo,
+	expectedDevice?: number,
+	requirePrivate = false,
+): Promise<DirectoryIdentity> {
+	try {
+		const info = await io.lstat(path);
+		if (
+			!info.isDirectory() ||
+			info.isSymbolicLink() ||
+			(expectedDevice !== undefined && info.dev !== expectedDevice) ||
+			(requirePrivate && (info.mode & 0o077) !== 0)
+		) {
+			throw new UnsafeStoreEntryError(path);
+		}
+		return { path, device: info.dev, inode: info.ino, private: requirePrivate };
+	} catch (error) {
+		if (error instanceof UnsafeStoreEntryError) {
+			throw error;
+		}
+		throw new StorageIoError(path, errorCause(error));
+	}
+}
+
+async function verifyDirectory(admitted: DirectoryIdentity, io: StoreRootDirectoryIo): Promise<void> {
+	const current = await directoryIdentity(admitted.path, io, admitted.device, admitted.private);
+	if (current.inode !== admitted.inode) {
+		throw new UnsafeStoreEntryError(admitted.path);
+	}
+}
+
+async function verifyDirectories(directories: readonly DirectoryIdentity[], io: StoreRootDirectoryIo): Promise<void> {
+	const results = await Promise.allSettled(directories.map((directory) => verifyDirectory(directory, io)));
+	for (const result of results) {
+		if (result.status === "rejected") {
+			throw errorCause(result.reason);
+		}
+	}
+}
+
+async function privateDirectory(path: string, device: number, io: StoreRootDirectoryIo): Promise<DirectoryIdentity> {
+	try {
+		await io.mkdir(path, { mode: 0o700 });
+	} catch (error) {
+		if (!hasFileErrorCode(error, "EEXIST")) {
+			throw new StorageIoError(path, errorCause(error));
+		}
+	}
+	return directoryIdentity(path, io, device, true);
+}
+
+async function regularEntry(path: string, device: number, io: StoreRootDirectoryIo): Promise<void> {
+	try {
+		const info = await io.lstat(path);
+		if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.dev !== device) {
+			throw new UnsafeStoreEntryError(path);
+		}
+	} catch (error) {
+		if (hasFileErrorCode(error, "ENOENT")) {
+			return;
+		}
+		if (error instanceof UnsafeStoreEntryError) {
+			throw error;
+		}
+		throw new StorageIoError(path, errorCause(error));
+	}
+}
+
+async function existingAncestor(path: string, io: StoreRootDirectoryIo): Promise<string> {
+	// Inspect independent candidates together; no managed writes precede filesystem admission.
+	const { root } = parse(path);
+	const components = path.slice(root.length).split("/").filter(Boolean);
+	const candidates = [root, ...components.map((_component, index) => join(root, ...components.slice(0, index + 1)))];
+	const existing = await Promise.all(
+		candidates.map(async (candidate) => {
+			try {
+				return { status: "found", path: await io.realpath(candidate) };
+			} catch (error) {
+				if (hasFileErrorCode(error, "ENOENT")) {
+					return { status: "missing" };
+				}
+				throw new StorageIoError(candidate, errorCause(error));
+			}
+		}),
+	);
+	const ancestor = existing.findLast((candidate) => candidate.status === "found");
+	if (ancestor?.path === undefined) {
+		throw new InvalidStorePathError();
+	}
+	return ancestor.path;
+}
+
+async function admitRoot(path: string, probe: FilesystemProbe, io: StoreRootDirectoryIo): Promise<DirectoryIdentity> {
+	try {
+		const ancestor = await existingAncestor(path, io);
+		const admittedAncestor = await directoryIdentity(ancestor, io);
+		await admitLocalFilesystem(ancestor, probe);
+		await verifyDirectory(admittedAncestor, io);
+		await io.mkdir(path, { recursive: true, mode: 0o700 });
+		const canonical = await io.realpath(path);
+		const admitted = await directoryIdentity(canonical, io, admittedAncestor.device, true);
+		await admitLocalFilesystem(canonical, probe);
+		await verifyDirectory(admitted, io);
+		return admitted;
+	} catch (error) {
+		if (
+			error instanceof StorageIoError ||
+			error instanceof UnsupportedFilesystemError ||
+			error instanceof UnsafeStoreEntryError ||
+			error instanceof InvalidStorePathError
+		) {
+			throw error;
+		}
+		throw new StorageIoError(path, errorCause(error));
+	}
+}
+
+async function readStorageIdentity(
+	root: DirectoryIdentity,
+	options: StoreRootOptions,
+	io: StoreRootDirectoryIo,
+): Promise<StorageIdentity | undefined> {
+	await regularEntry(join(root.path, "identity.json"), root.device, io);
+	const stored = await readAtomicText(root.path, "identity.json", 4096, options, options.identityIo);
+	if (stored.status === "found") {
+		try {
+			const value: unknown = JSON.parse(stored.text);
+			return decodeStorageIdentity(value);
+		} catch (error) {
+			if (error instanceof StorageRecordError) {
+				throw error;
+			}
+			throw new StorageRecordError("storage identity", errorCause(error));
+		}
+	}
+	return undefined;
+}
+
+async function directoryNames(path: string, io: StoreRootDirectoryIo): Promise<readonly string[]> {
+	try {
+		return await io.readdir(path);
+	} catch (error) {
+		throw new StorageIoError(path, errorCause(error));
+	}
+}
+
+async function validateNamespace(
+	root: DirectoryIdentity,
+	paths: StorePaths,
+	hasIdentity: boolean,
+	io: StoreRootDirectoryIo,
+): Promise<void> {
+	const names = await directoryNames(root.path, io);
+	const directories = new Set(Object.values({ ...paths }));
+	await Promise.all(
+		names.map(async (name) => {
+			const path = join(root.path, name);
+			if (directories.has(path)) {
+				await directoryIdentity(path, io, root.device, true);
+				if (!hasIdentity) {
+					throw new UnsafeStoreEntryError(path);
+				}
+				return;
+			}
+			if (
+				name === "identity.json" ||
+				name === "bootstrap.lock" ||
+				/^\.atomic-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.tmp$/u.test(name)
+			) {
+				// Atomic staging is not authoritative metadata. Preserve it, never adopt or delete its bytes.
+				await regularEntry(path, root.device, io);
+				return;
+			}
+			throw new UnsafeStoreEntryError(path);
+		}),
+	);
+}
+
+async function initialiseDirectories(
+	paths: StorePaths,
+	device: number,
+	io: StoreRootDirectoryIo,
+): Promise<readonly DirectoryIdentity[]> {
+	const results = await Promise.allSettled(
+		Object.values({ ...paths }).map((path) => privateDirectory(path, device, io)),
+	);
+	const directories: DirectoryIdentity[] = [];
+	const failures: Error[] = [];
+	for (const result of results) {
+		if (result.status === "fulfilled") {
+			directories.push(result.value);
+		} else {
+			failures.push(errorCause(result.reason));
+		}
+	}
+	const [failure] = failures;
+	if (failures.length === 1 && failure !== undefined) {
+		throw failure;
+	}
+	if (failures.length > 1) {
+		throw new AggregateError(failures, "Managed directory initialisation failed");
+	}
+	return directories;
+}
+
+function storeReleaseFailure(primaryFailure: unknown, releaseFailure: unknown, message: string): AggregateError {
+	const primary = errorCause(primaryFailure);
+	return new AggregateError([primary, errorCause(releaseFailure)], message, { cause: primary });
+}
+
+async function initialise(
+	root: DirectoryIdentity,
+	paths: StorePaths,
+	locks: KernelLockProvider,
+	options: StoreRootOptions,
+	io: StoreRootDirectoryIo,
+): Promise<{ readonly identity: StorageIdentity; readonly directories: readonly DirectoryIdentity[] }> {
+	const bootstrapPath = join(root.path, "bootstrap.lock");
+	await regularEntry(bootstrapPath, root.device, io);
+	const bootstrap = await locks.acquire(bootstrapPath, options);
+	const [result] = await Promise.allSettled([
+		Promise.try(() =>
+			bootstrap.run(async () => {
+				await verifyDirectory(root, io);
+				const stored = await readStorageIdentity(root, options, io);
+				await validateNamespace(root, paths, stored !== undefined, io);
+				const identity = stored ?? decodeStorageIdentity({ schemaVersion: 1, storageId: randomUUID() });
+				if (stored === undefined) {
+					await replaceAtomicText(root.path, "identity.json", JSON.stringify(identity), options, options.identityIo);
+				}
+				const directories = await initialiseDirectories(paths, root.device, io);
+				await verifyDirectory(root, io);
+				return { identity, directories };
+			}, options.signal),
+		),
+	]);
+	try {
+		await bootstrap.close();
+	} catch (error) {
+		if (result.status === "rejected") {
+			throw storeReleaseFailure(result.reason, error, "Store bootstrap and lock release failed");
+		}
+		throw error;
+	}
+	if (result.status === "rejected") {
+		throw errorCause(result.reason);
+	}
+	return result.value;
+}
+
+/**
+ * Operator paths are absolute; configured aliases are canonicalised, managed children are not.
+ * Bootstrap precedes runtime admission. run() admits/drains lifetime work, not mutual exclusion:
+ * callers stabilise artefact descendants and acquire mutation locks inside that callback.
+ */
+export class StoreRoot {
+	readonly path: string;
+	readonly paths: StorePaths;
+	readonly locks: KernelLockProvider;
+	readonly #identity: StorageIdentity;
+	readonly #lease: RuntimeLease;
+	readonly #directories: readonly DirectoryIdentity[];
+	readonly #directoryIo: StoreRootDirectoryIo;
+
+	private constructor(
+		root: DirectoryIdentity,
+		identity: StorageIdentity,
+		paths: StorePaths,
+		locks: KernelLockProvider,
+		lease: RuntimeLease,
+		directories: readonly DirectoryIdentity[],
+		directoryIo: StoreRootDirectoryIo,
+	) {
+		this.path = root.path;
+		this.paths = Object.freeze(paths);
+		this.locks = locks;
+		this.#identity = identity;
+		this.#lease = lease;
+		this.#directories = [root, ...directories];
+		this.#directoryIo = directoryIo;
+	}
+
+	static async open(path: unknown, options: StoreRootOptions = {}): Promise<StoreRoot> {
+		const absolute = absolutePath(path);
+		const probe = options.probe ?? probeFilesystem;
+		const locks = options.locks ?? new KernelLocks(probe);
+		const directoryIo = options.directoryIo ?? nodeStoreRootDirectoryIo;
+		const root = await admitRoot(absolute, probe, directoryIo);
+		const paths = storePaths(root.path);
+		await validateNamespace(root, paths, true, directoryIo);
+		const { identity, directories } = await initialise(root, paths, locks, options, directoryIo);
+		await verifyDirectories([root, ...directories], directoryIo);
+		const lease = await RuntimeLease.open(paths.leases, locks, options);
+		try {
+			await verifyDirectories([root, ...directories], directoryIo);
+			return new StoreRoot(root, identity, paths, locks, lease, directories, directoryIo);
+		} catch (error) {
+			try {
+				await lease.close();
+			} catch (releaseError) {
+				throw storeReleaseFailure(error, releaseError, "Store validation and runtime lease release failed");
+			}
+			throw error;
+		}
+	}
+
+	get identity(): StorageIdentity {
+		return { ...this.#identity };
+	}
+
+	get leaseId(): string {
+		return this.#lease.id;
+	}
+
+	run<Value>(operation: (scope: LockScope) => Promise<Value>, signal?: Readonly<AbortSignal>): Promise<Value> {
+		return this.#lease.run(async (scope) => {
+			await verifyDirectories(this.#directories, this.#directoryIo);
+			return operation(scope);
+		}, signal);
+	}
+
+	close(): Promise<void> {
+		return this.#lease.close();
+	}
+
+	artefactPaths(value: unknown): ArtefactPaths {
+		const parsed = parseIdentifier("artefact", value);
+		if (!parsed.ok) {
+			throw new StorageRecordError("artefact path", new InputValidationError("Invalid artefact identifier"));
+		}
+		const directory = join(this.paths.artefacts, parsed.value);
+		return {
+			directory,
+			manifest: join(directory, "manifest.json"),
+			versions: join(directory, "versions"),
+			allocations: join(directory, "allocations"),
+			lock: join(this.paths.locks, `artefact-${parsed.value}.lock`),
+		};
+	}
+
+	versionPath(value: unknown): string {
+		const parsed = parseVersionRef(value);
+		if (!parsed.ok) {
+			throw new StorageRecordError("version path", new InputValidationError("Invalid version reference"));
+		}
+		return join(this.artefactPaths(parsed.value.artefactId).versions, String(parsed.value.version));
+	}
+
+	allocationPath(value: unknown): string {
+		const parsed = parseVersionRef(value);
+		if (!parsed.ok) {
+			throw new StorageRecordError("allocation path", new InputValidationError("Invalid version reference"));
+		}
+		return join(this.artefactPaths(parsed.value.artefactId).allocations, `${parsed.value.version}.json`);
+	}
+
+	operationPaths(value: unknown): OperationPaths {
+		const key = parseOperationKey(value);
+		if (key.storageId !== this.#identity.storageId) {
+			throw new StorageRecordError("operation path", new InputValidationError("Operation belongs to another store"));
+		}
+		const digest = operationKeyDigest(key);
+		return {
+			record: join(this.paths.operations, `${digest}.json`),
+			capture: join(this.paths.operations, `${digest}.capture`),
+			lock: join(this.paths.locks, `operation-${digest}.lock`),
+		};
+	}
+}
