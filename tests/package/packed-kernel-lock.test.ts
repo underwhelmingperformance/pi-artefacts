@@ -75,7 +75,7 @@ describe("packed kernel locks", () => {
 			const driverDirectory = join(packaged, "tests", "package");
 			await mkdir(driverDirectory, { recursive: true });
 			await Promise.all(
-				["kernel-lock-smoke.ts", "sealed-captures-smoke.ts"].map((file) =>
+				["kernel-lock-smoke.ts", "sealed-captures-smoke.ts", "version-envelopes-smoke.ts"].map((file) =>
 					copyFile(join(repository, "tests", "package", file), join(driverDirectory, file)),
 				),
 			);
@@ -119,9 +119,16 @@ describe("packed kernel locks", () => {
 				cwd: packaged,
 				env: environment,
 			});
-			expect(capture).toStrictEqual({
-				stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`,
-				stderr: "",
+			const envelope = await execute(process.execPath, ["tests/package/version-envelopes-smoke.ts", storage], {
+				cwd: packaged,
+				env: environment,
+			});
+			expect({ capture, envelope }).toStrictEqual({
+				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },
+				envelope: {
+					stdout: `${JSON.stringify({ names: ["files", "installed.json", "intent.json"], files: ["café/binary", "empty", "intent.json"], totalBytes: 11 })}\n`,
+					stderr: "",
+				},
 			});
 		} finally {
 			await rm(temporary, { recursive: true, force: true });
