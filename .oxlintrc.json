@@ -74,6 +74,12 @@
 	},
 	"overrides": [
 		{
+			"files": ["src/storage/managed-descendants.ts"],
+			"rules": {
+				"eslint/no-await-in-loop": "off"
+			}
+		},
+		{
 			"files": ["src/storage/kernel-lock.ts"],
 			"rules": {
 				"eslint/no-await-in-loop": "off"
