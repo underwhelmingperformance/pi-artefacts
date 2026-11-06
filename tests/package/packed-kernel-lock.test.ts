@@ -113,7 +113,12 @@ describe("packed kernel locks", () => {
 				corepackCache: await readdir(corepackHome),
 				productionDependencies: installed.filter((entry) => !entry.startsWith(".")),
 			}).toStrictEqual({
-				stdout: JSON.stringify({ nativeVersion: "1.5.3", exclusion: true, probes: ["held", "free"] }),
+				stdout: JSON.stringify({
+					nativeVersion: "1.5.3",
+					exclusion: true,
+					probes: ["held", "free"],
+					strictProbes: ["missing", "held", "free"],
+				}),
 				stderr: "",
 				corepackCache: [],
 				productionDependencies: ["fs-native-extensions", "p-map"],

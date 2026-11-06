@@ -38,6 +38,13 @@ export interface KernelLock {
 
 export type LockState = "held" | "free";
 
+export type ExistingLockState = "missing" | LockState;
+
+export interface ExistingLockProbe {
+	/** Only "free" proves acquisition through an independently opened existing descriptor. */
+	readonly probeExisting: (path: string) => Promise<ExistingLockState>;
+}
+
 export interface KernelLockProvider {
 	readonly acquire: (path: string, options?: LockOptions) => Promise<KernelLock>;
 	readonly probe: (path: string) => Promise<LockState>;
@@ -179,7 +186,7 @@ class HeldKernelLock implements KernelLock {
 	}
 }
 
-export class KernelLocks implements KernelLockProvider {
+export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 	readonly #probeFilesystem: FilesystemProbe;
 	readonly #nativeLocks: NativeLocks;
 	readonly #io: KernelLockIo;
@@ -362,6 +369,11 @@ export class KernelLocks implements KernelLockProvider {
 	}
 
 	async probe(path: string): Promise<LockState> {
+		const state = await this.probeExisting(path);
+		return state === "missing" ? "free" : state;
+	}
+
+	async probeExisting(path: string): Promise<ExistingLockState> {
 		const admitted = await this.#path(path);
 		const { path: canonical } = admitted;
 		let handle: KernelLockHandle | undefined = undefined;
@@ -380,7 +392,7 @@ export class KernelLocks implements KernelLockProvider {
 				} catch (error) {
 					if (!handle && error instanceof Error && "code" in error && error.code === "ENOENT") {
 						await verifyParent(admitted, this.#io);
-						return "free";
+						return "missing";
 					}
 					if (error instanceof StorageIoError) {
 						throw error;

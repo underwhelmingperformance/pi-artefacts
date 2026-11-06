@@ -2,7 +2,15 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import { KernelLocks } from "./kernel-lock.ts";
-import type { KernelLock, KernelLockProvider, LockOptions, LockScope, LockState } from "./kernel-lock.ts";
+import type {
+	ExistingLockProbe,
+	ExistingLockState,
+	KernelLock,
+	KernelLockProvider,
+	LockOptions,
+	LockScope,
+	LockState,
+} from "./kernel-lock.ts";
 
 export class RuntimeLease {
 	readonly id: string;
@@ -39,8 +47,16 @@ export function probeRuntimeLease(
 	return Promise.try(() => locks.probe(leasePath(directory, id)));
 }
 
+export function probeExistingRuntimeLease(
+	directory: string,
+	id: string,
+	locks: ExistingLockProbe = new KernelLocks(),
+): Promise<ExistingLockState> {
+	return Promise.try(() => locks.probeExisting(leasePath(directory, id)));
+}
+
 function leasePath(directory: string, id: string): string {
-	if (!/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/u.test(id)) {
+	if (typeof id !== "string" || !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/u.test(id)) {
 		throw new TypeError("Invalid runtime lease identity");
 	}
 	return join(directory, `runtime-${id}.lock`);

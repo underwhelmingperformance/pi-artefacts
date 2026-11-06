@@ -175,7 +175,7 @@ async function delayedDescriptorMetadata(
 	}
 }
 
-type LockOperation = "acquire" | "probe";
+type LockOperation = "acquire" | "probe" | "probeExisting";
 type DescriptorOpening = "before" | "after";
 
 function pauseDescriptorOpening(
@@ -227,7 +227,9 @@ async function replaceLockParent(
 }
 
 function runLockOperation(operation: LockOperation, locks: Readonly<KernelLocks>, path: string): Promise<unknown> {
-	return operation === "probe" ? locks.probe(path) : locks.withLock(path, { waitMs: 1000 }, () => Promise.resolve());
+	return operation === "acquire"
+		? locks.withLock(path, { waitMs: 1000 }, () => Promise.resolve())
+		: locks[operation](path);
 }
 
 async function rejection(operation: Promise<unknown>): Promise<Error> {
@@ -317,6 +319,198 @@ function callbackAndTrackedFailure(error: unknown): {
 }
 
 describe("kernel locks", () => {
+	it("distinguishes a missing existing lock without creating it and keeps generic missing probes free", async () => {
+		await temporaryDirectory(async (directory) => {
+			const path = join(directory, "missing.lock");
+			const tryLock = vi.fn<typeof native.tryLock>(native.tryLock);
+			const locks = new KernelLocks(probeFilesystem, { tryLock });
+			expect({
+				strict: await locks.probeExisting(path),
+				generic: await locks.probe(path),
+				files: await readdir(directory),
+				attempts: tryLock.mock.calls.length,
+			}).toStrictEqual({ strict: "missing", generic: "free", files: [], attempts: 0 });
+		});
+	});
+
+	it("reports free only after native acquisition excludes an independent contender and closes the probe", async () => {
+		await temporaryDirectory(async (directory, dependencies) => {
+			const io = vi.mocked(dependencies);
+			const path = join(directory, "inactive.lock");
+			await writeFile(path, "");
+			const before = await stat(path);
+			const contender = await open(path, "r+");
+			const handle = await open(path, "r+");
+			io.open.mockResolvedValueOnce(handle);
+			const evidence: boolean[] = [];
+			const locks = new KernelLocks(
+				probeFilesystem,
+				{
+					tryLock: (descriptor) => {
+						const acquired = native.tryLock(descriptor);
+						evidence.push(acquired, native.tryLock(contender.fd));
+						return acquired;
+					},
+				},
+				io,
+			);
+			try {
+				const state = await locks.probeExisting(path);
+				const after = await stat(path);
+				expect({
+					state,
+					evidence,
+					descriptor: handle.fd,
+					contender: native.tryLock(contender.fd),
+					inode: after.ino,
+					device: after.dev,
+				}).toStrictEqual({
+					state: "free",
+					evidence: [true, false],
+					descriptor: -1,
+					contender: true,
+					inode: before.ino,
+					device: before.dev,
+				});
+			} finally {
+				io.open.mockReset();
+				await handle.close();
+				await contender.close();
+			}
+		});
+	});
+
+	it("independently probes the same provider's owner without releasing its lock", async () => {
+		await temporaryDirectory(async (directory, dependencies) => {
+			const io = vi.mocked(dependencies);
+			const path = join(directory, "owner.lock");
+			const locks = new KernelLocks(probeFilesystem, native, io);
+			const owner = await locks.acquire(path);
+			const handle = await open(path, "r+");
+			io.open.mockResolvedValueOnce(handle);
+			try {
+				expect({ state: await locks.probeExisting(path), descriptor: handle.fd }).toStrictEqual({
+					state: "held",
+					descriptor: -1,
+				});
+				await expect(new KernelLocks().probeExisting(path)).resolves.toBe("held");
+				await expect(new KernelLocks().acquire(path, { waitMs: 0 })).rejects.toBeInstanceOf(LockTimeoutError);
+				await owner.close();
+				await expect(locks.probeExisting(path)).resolves.toBe("free");
+			} finally {
+				io.open.mockReset();
+				await handle.close();
+				await owner.close();
+			}
+		});
+	});
+
+	it.each([
+		{ phase: "device", precedingReads: [] },
+		{ phase: "inode", precedingReads: [1] },
+	])(
+		"preserves the actual $phase read failure before a close failure and releases the descriptor",
+		async ({ precedingReads }) => {
+			await temporaryDirectory(async (directory, dependencies) => {
+				const io = vi.mocked(dependencies);
+				const path = join(directory, "read-failure.lock");
+				const handle = await open(path, "a+");
+				const info = await handle.stat();
+				const primary = Object.assign(new Error("Descriptor read failed"), { code: "ENOENT" });
+				const release = new Error("Descriptor close failed");
+				const metadata = vi.spyOn(handle, "stat");
+				precedingReads.forEach(() => {
+					metadata.mockResolvedValueOnce(info);
+				});
+				metadata.mockRejectedValueOnce(primary);
+				const close = handle.close.bind(handle);
+				const closing = vi.spyOn(handle, "close").mockImplementationOnce(async () => {
+					await close();
+					throw release;
+				});
+				io.open.mockResolvedValueOnce(handle);
+				try {
+					const failure = await descriptorReleaseFailure(
+						new KernelLocks(probeFilesystem, native, io).probeExisting(path),
+					);
+					expectFailures(failure.error, [failure.primary, failure.release]);
+					expect(failure.primary.cause).toBe(primary);
+					expect(failure.release.cause).toBe(release);
+					expect(handle.fd).toBe(-1);
+					await expect(new KernelLocks().probeExisting(path)).resolves.toBe("free");
+				} finally {
+					metadata.mockRestore();
+					closing.mockRestore();
+					io.open.mockReset();
+					await close();
+				}
+			});
+		},
+	);
+
+	it.each(["EACCES", "EIO", "ENOTDIR"])(
+		"preserves actual strict open failure %s rather than missing evidence",
+		async (code) => {
+			await temporaryDirectory(async (directory, dependencies) => {
+				const io = vi.mocked(dependencies);
+				const primary = Object.assign(new Error("Open failed"), { code });
+				io.open.mockRejectedValueOnce(primary);
+				try {
+					const failure = await storageIoFailure(
+						new KernelLocks(probeFilesystem, native, io).probeExisting(join(directory, "open.lock")),
+					);
+					expect(failure.cause).toBe(primary);
+				} finally {
+					io.open.mockReset();
+				}
+			});
+		},
+	);
+
+	it("rejects replacement of the probed inode after native acquisition and closes the acquired descriptor", async () => {
+		await temporaryDirectory(async (directory, dependencies) => {
+			const io = vi.mocked(dependencies);
+			const path = join(directory, "replaced.lock");
+			const moved = join(directory, "original.lock");
+			const handle = await open(path, "a+");
+			const started = barrier();
+			const resume = barrier();
+			const restore = await pauseFinalDescriptorMetadata(handle, started.resolve, resume.promise);
+			io.open.mockResolvedValueOnce(handle);
+			const pending = storageIoFailure(new KernelLocks(probeFilesystem, native, io).probeExisting(path));
+			try {
+				await started.promise;
+				await rename(path, moved);
+				await writeFile(path, "");
+				resume.resolve();
+				await pending;
+				expect(handle.fd).toBe(-1);
+				await expect(new KernelLocks().probeExisting(moved)).resolves.toBe("free");
+			} finally {
+				resume.resolve();
+				restore();
+				io.open.mockReset();
+				await handle.close();
+			}
+		});
+	});
+
+	it.each([
+		{ kind: "symbolic alias", create: symlink },
+		{ kind: "hard alias", create: link },
+		{ kind: "directory", create: (_original: string, path: string) => mkdir(path) },
+	])("rejects strict evidence from a $kind", async ({ create }) => {
+		await temporaryDirectory(async (directory) => {
+			const original = join(directory, "original.lock");
+			const path = join(directory, "alias");
+			await writeFile(original, "");
+			await create(original, path);
+			await expect(new KernelLocks().probeExisting(path)).rejects.toBeInstanceOf(StorageIoError);
+			await rm(path, { recursive: true });
+			await expect(new KernelLocks().probeExisting(original)).resolves.toBe("free");
+		});
+	});
+
 	it("preserves callback failure when actual lock closure releases ownership then fails", async () => {
 		await temporaryDirectory(async (directory) => {
 			const path = join(directory, "release.lock");
@@ -360,7 +554,7 @@ describe("kernel locks", () => {
 		});
 	});
 
-	it.each(["acquire", "probe"] as const)(
+	it.each(["acquire", "probe", "probeExisting"] as const)(
 		"preserves %s failure when closing the real descriptor also fails",
 		async (operation) => {
 			await temporaryDirectory(async (directory, dependencies) => {
@@ -414,6 +608,7 @@ describe("kernel locks", () => {
 
 	it.each([
 		{ operation: "probe", run: (locks: Readonly<KernelLocks>, path: string) => locks.probe(path) },
+		{ operation: "probeExisting", run: (locks: Readonly<KernelLocks>, path: string) => locks.probeExisting(path) },
 		{
 			operation: "withLock",
 			run: (locks: Readonly<KernelLocks>, path: string) => locks.withLock(path, {}, () => Promise.resolve("completed")),
@@ -498,6 +693,10 @@ describe("kernel locks", () => {
 			name: "probe",
 			run: (locks: Readonly<KernelLocks>, path: string): Promise<unknown> => locks.probe(path),
 		},
+		{
+			name: "probeExisting",
+			run: (locks: Readonly<KernelLocks>, path: string): Promise<unknown> => locks.probeExisting(path),
+		},
 	])("rejects a differently-deviced descriptor before native $name", async ({ run }) => {
 		await temporaryDirectory(async (directory, dependencies) => {
 			const io = vi.mocked(dependencies);
@@ -540,6 +739,12 @@ describe("kernel locks", () => {
 			replace: rename,
 		},
 		{
+			operation: "probeExisting",
+			replacementKind: "directory",
+			run: (locks: Readonly<KernelLocks>, path: string): Promise<unknown> => locks.probeExisting(path),
+			replace: rename,
+		},
+		{
 			operation: "probe",
 			replacementKind: "directory",
 			run: (locks: Readonly<KernelLocks>, path: string): Promise<unknown> => locks.probe(path),
@@ -550,6 +755,12 @@ describe("kernel locks", () => {
 			replacementKind: "symlink",
 			run: (locks: Readonly<KernelLocks>, path: string): Promise<unknown> =>
 				locks.withLock(path, {}, () => Promise.resolve()),
+			replace: symlink,
+		},
+		{
+			operation: "probeExisting",
+			replacementKind: "symlink",
+			run: (locks: Readonly<KernelLocks>, path: string): Promise<unknown> => locks.probeExisting(path),
 			replace: symlink,
 		},
 		{
@@ -605,6 +816,9 @@ describe("kernel locks", () => {
 		{ operation: "probe", opening: "before", replacementFile: true },
 		{ operation: "probe", opening: "after", replacementFile: true },
 		{ operation: "probe", opening: "before", replacementFile: false },
+		{ operation: "probeExisting", opening: "before", replacementFile: true },
+		{ operation: "probeExisting", opening: "after", replacementFile: true },
+		{ operation: "probeExisting", opening: "before", replacementFile: false },
 	])(
 		"rejects parent replacement $opening descriptor opening for $operation (replacement file: $replacementFile)",
 		async ({ operation, opening, replacementFile }) => {
@@ -650,7 +864,7 @@ describe("kernel locks", () => {
 		},
 	);
 
-	it.each<LockOperation>(["acquire", "probe"])(
+	it.each<LockOperation>(["acquire", "probe", "probeExisting"])(
 		"rejects parent replacement after native %s even with the same lock inode",
 		async (operation) => {
 			await temporaryDirectory(async (directory, dependencies) => {
@@ -999,7 +1213,7 @@ describe("kernel locks", () => {
 		});
 	});
 
-	it.each(["acquire", "probe"] as const)(
+	it.each(["acquire", "probe", "probeExisting"] as const)(
 		"retains single native failures from %s as typed causes",
 		async (operation) => {
 			await temporaryDirectory(async (directory) => {

@@ -1,16 +1,20 @@
 import { fork, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { LeaseClosedError } from "../../src/storage/errors.ts";
-import { RuntimeLease, probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { ExistingLockProbe } from "../../src/storage/kernel-lock.ts";
+import { RuntimeLease, probeExistingRuntimeLease, probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { createTestProcess } from "../harness/process.ts";
+
+const nullValue: unknown = JSON.parse("null");
 
 async function processState(ownerPid: number | undefined): Promise<string> {
 	const process = createTestProcess(() => spawn("ps", ["-o", "state=", "-p", String(ownerPid)]));
@@ -67,6 +71,63 @@ async function stopOwner(
 }
 
 describe("runtime lifetime leases", () => {
+	it("distinguishes missing lease evidence without creating a lease or changing generic probes", async () => {
+		await temporaryDirectory(async (directory) => {
+			const id = "9e3c5739-3f65-499d-946d-aee68e57cda2";
+			expect({
+				strict: await probeExistingRuntimeLease(directory, id),
+				generic: await probeRuntimeLease(directory, id),
+				files: await readdir(directory),
+			}).toStrictEqual({ strict: "missing", generic: "free", files: [] });
+		});
+	});
+
+	it("uses the narrow strict capability with the raw nonce-derived path and preserves failures", async () => {
+		const id = "9e3c5739-3f65-499d-946d-aee68e57cda2";
+		const failure = new Error("Strict probe failed");
+		const probeExisting = vi
+			.fn<ExistingLockProbe["probeExisting"]>()
+			.mockResolvedValueOnce("missing")
+			.mockRejectedValueOnce(failure);
+		const locks: ExistingLockProbe = { probeExisting };
+		await expect(probeExistingRuntimeLease(tmpdir(), id, locks)).resolves.toBe("missing");
+		await expect(probeExistingRuntimeLease(tmpdir(), id, locks)).rejects.toBe(failure);
+		expect(probeExisting.mock.calls).toStrictEqual([
+			[join(tmpdir(), `runtime-${id}.lock`)],
+			[join(tmpdir(), `runtime-${id}.lock`)],
+		]);
+	});
+
+	it("probes a live lease using its owner's provider independently, then acquires its drained lease", async () => {
+		await temporaryDirectory(async (directory) => {
+			const locks = new KernelLocks();
+			const lease = await RuntimeLease.open(directory, locks);
+			try {
+				await expect(probeExistingRuntimeLease(directory, lease.id, locks)).resolves.toBe("held");
+				await expect(probeExistingRuntimeLease(directory, lease.id)).resolves.toBe("held");
+				await lease.close();
+				await expect(probeExistingRuntimeLease(directory, lease.id, locks)).resolves.toBe("free");
+			} finally {
+				await lease.close();
+			}
+		});
+	});
+
+	it.each([
+		undefined,
+		nullValue,
+		"",
+		"../escape",
+		"9e3c5739-3f65-599d-946d-aee68e57cda2",
+		{ toString: () => "9e3c5739-3f65-499d-946d-aee68e57cda2" },
+	])("rejects bogus strict lease identity %s before I/O", async (id) => {
+		const probeExisting = vi.fn<ExistingLockProbe["probeExisting"]>();
+		await expect(
+			Reflect.apply(probeExistingRuntimeLease, undefined, [tmpdir(), id, { probeExisting }]),
+		).rejects.toBeInstanceOf(TypeError);
+		expect(probeExisting).not.toHaveBeenCalled();
+	});
+
 	it("drains every active operation and closes idempotently", async () => {
 		await temporaryDirectory(async (directory) => {
 			const lease = await RuntimeLease.open(directory);
@@ -144,26 +205,32 @@ describe("runtime lifetime leases", () => {
 		});
 	});
 
-	it("retains a suspended process lease, resumes it and frees its pins only after owner death", async ({ signal }) => {
-		await temporaryDirectory(async (directory) => {
-			const { child, id, exited } = await owner(directory);
-			try {
-				await expect(probeRuntimeLease(directory, id)).resolves.toBe("held");
-				child.kill("SIGSTOP");
-				await waitForSuspension(child.pid, signal);
-				await expect(probeRuntimeLease(directory, id)).resolves.toBe("held");
-				const resumed = once(child, "message");
-				child.kill("SIGCONT");
-				child.send("ping");
-				await expect(resumed).resolves.toStrictEqual([id, undefined]);
-				await expect(probeRuntimeLease(directory, id)).resolves.toBe("held");
-				await stopOwner(child, exited);
-				await expect(probeRuntimeLease(directory, id)).resolves.toBe("free");
-			} finally {
-				await stopOwner(child, exited);
-			}
-		});
-	});
+	it.for([
+		{ kind: "generic", probe: probeRuntimeLease },
+		{ kind: "strict", probe: probeExistingRuntimeLease },
+	])(
+		"retains a suspended process lease and observes $kind free evidence only after death",
+		async ({ probe }, { signal }) => {
+			await temporaryDirectory(async (directory) => {
+				const { child, id, exited } = await owner(directory);
+				try {
+					await expect(probe(directory, id)).resolves.toBe("held");
+					child.kill("SIGSTOP");
+					await waitForSuspension(child.pid, signal);
+					await expect(probe(directory, id)).resolves.toBe("held");
+					const resumed = once(child, "message");
+					child.kill("SIGCONT");
+					child.send("ping");
+					await expect(resumed).resolves.toStrictEqual([id, undefined]);
+					await expect(probe(directory, id)).resolves.toBe("held");
+					await stopOwner(child, exited);
+					await expect(probe(directory, id)).resolves.toBe("free");
+				} finally {
+					await stopOwner(child, exited);
+				}
+			});
+		},
+	);
 
 	it("rejects malformed externally supplied lease identities", async () => {
 		await expect(probeRuntimeLease(tmpdir(), "../escape")).rejects.toBeInstanceOf(TypeError);
