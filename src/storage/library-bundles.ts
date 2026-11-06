@@ -15,11 +15,14 @@ import { errorCause, StorageIoError } from "./errors.ts";
 import { FileTreeDestination } from "./file-tree.ts";
 import type { FileTreeIo } from "./file-tree.ts";
 import type { LockScope } from "./kernel-lock.ts";
+import { decodeLibraryBundleDescriptor, LibraryBundleEvidenceError } from "./library-bundle-evidence.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
 import { checkTreeCancellation, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
 import type { TreeReadIo } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
+
+export { LibraryBundleEvidenceError } from "./library-bundle-evidence.ts";
 
 const bundleToken = Symbol("verified library bundle");
 
@@ -63,17 +66,6 @@ export class BundlePreparationLimitError extends Error {
 	}
 }
 
-export class LibraryBundleEvidenceError extends Error {
-	override readonly name = "LibraryBundleEvidenceError";
-	readonly kind: "missing" | "unsealed" | "corrupt" | "mismatch";
-	readonly path: string;
-	constructor(kind: LibraryBundleEvidenceError["kind"], path: string, cause?: Readonly<Error>) {
-		super("Library bundle evidence is missing, invalid or conflicting", cause ? { cause } : undefined);
-		this.kind = kind;
-		this.path = path;
-	}
-}
-
 function bundleReleaseFailure(primaryFailure: unknown, releaseFailure: unknown): AggregateError {
 	const primary = errorCause(primaryFailure);
 	return new AggregateError([primary, errorCause(releaseFailure)], "Bundle operation and lock release failed", {
@@ -110,29 +102,6 @@ export type VerifiedLibraryBundle = VerifiedBundle;
 
 export function libraryBundleInfo(value: unknown): LibraryBundleInfo {
 	return VerifiedBundle.infoOf(value);
-}
-
-function descriptor(value: unknown, id: LibraryBundleId, path: string, limits: FileInputLimits): CaptureInventory {
-	try {
-		const fields = fixedDataFields(value, [["schemaVersion", "files", "totalBytes", "digest"]]);
-		const inventory = parseCaptureInventory(fields.get("files"), limits);
-		if (
-			fields.get("schemaVersion") !== 1 ||
-			fields.get("totalBytes") !== inventory.totalBytes ||
-			fields.get("digest") !== inventory.digest
-		) {
-			throw new LibraryBundleEvidenceError("corrupt", path);
-		}
-		if (inventory.digest !== id) {
-			throw new LibraryBundleEvidenceError("mismatch", path);
-		}
-		return inventory;
-	} catch (error) {
-		if (error instanceof LibraryBundleEvidenceError) {
-			throw error;
-		}
-		throw new LibraryBundleEvidenceError("corrupt", path, errorCause(error));
-	}
 }
 
 /**
@@ -264,7 +233,7 @@ export class LibraryBundles {
 			throw new LibraryBundleEvidenceError("unsealed", path);
 		}
 		const evidence = await this.#recordReader.read(directory, "sealed.json", scope);
-		const stored = descriptor(evidence.value, id, path, this.#limitsForFiles());
+		const stored = decodeLibraryBundleDescriptor(evidence.value, id, path, this.#limitsForFiles());
 		await verifySealedTree(
 			await directory.child("files"),
 			stored.files,

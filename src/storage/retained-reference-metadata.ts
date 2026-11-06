@@ -1,0 +1,186 @@
+import { basename } from "node:path";
+
+import type { VersionInfo, VersionRef } from "../api/types.ts";
+import { parseCaptureInventory } from "../domain/capture-inventory.ts";
+import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
+import { parseLibraryBundleId } from "../domain/library-bundle.ts";
+import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
+import { sameReference } from "../domain/retained-reference.ts";
+import { StorageRecordError } from "../domain/storage-errors.ts";
+import { decodeAllocationClaim, decodeArtefactManifest, operationKeyDigest } from "../domain/storage-model.ts";
+import type { AllocationClaim, ArtefactManifest } from "../domain/storage-model.ts";
+import { hasFileErrorCode } from "./atomic-errors.ts";
+import { CheckedJsonRecordReader } from "./checked-json-record.ts";
+import { errorCause, StorageIoError } from "./errors.ts";
+import type { LockScope } from "./kernel-lock.ts";
+import { decodeLibraryBundleDescriptor, LibraryBundleEvidenceError } from "./library-bundle-evidence.ts";
+import { DEFAULT_LIBRARY_BUNDLE_LIMITS } from "./library-bundles.ts";
+import { ManagedDirectory } from "./managed-descendants.ts";
+import type { StoreRoot } from "./store-root.ts";
+import { VERSION_ALLOCATION_LIMITS } from "./version-allocations.ts";
+import { checkEnvelopeEvidence, readEnvelopeRecord, VersionEnvelopeError } from "./version-envelope-evidence.ts";
+import type { EnvelopeEvidence } from "./version-envelope-evidence.ts";
+
+const manifestReader = new CheckedJsonRecordReader({
+	maximumBytes: VERSION_ALLOCATION_LIMITS.manifestBytes,
+	failure: (_kind, path, cause) => new StorageRecordError(path, cause ?? new InputValidationError("Missing manifest")),
+});
+
+async function artefactDirectory(root: StoreRoot, ref: VersionRef): Promise<ManagedDirectory> {
+	const ancestor = await ManagedDirectory.admit(root.path);
+	const artefacts = await ancestor.child("artefacts");
+	return artefacts.child(ref.artefactId);
+}
+
+export async function readReferenceManifest(
+	root: StoreRoot,
+	ref: VersionRef,
+	scope: LockScope,
+): Promise<ArtefactManifest | undefined> {
+	const directory = await artefactDirectory(root, ref);
+	if (!(await directory.file("manifest.json"))) {
+		return undefined;
+	}
+	const record = await manifestReader.read(directory, "manifest.json", scope);
+	const manifest = decodeArtefactManifest(record.value, root.identity.storageId, ref.artefactId);
+	await record.verify();
+	return manifest;
+}
+
+export async function readPermanentReferenceClaim(
+	root: StoreRoot,
+	ref: VersionRef,
+	scope: LockScope,
+): Promise<AllocationClaim> {
+	const artefact = await artefactDirectory(root, ref);
+	const directory = await artefact.child("allocations");
+	const record = await readEnvelopeRecord(directory, basename(root.allocationPath(ref)), scope);
+	const claim = decodeAllocationClaim(record.value, root.identity.storageId, ref);
+	await record.verify();
+	return claim;
+}
+
+export async function checkPermanentReferenceClaim(
+	root: StoreRoot,
+	claim: AllocationClaim,
+	scope: LockScope,
+): Promise<void> {
+	const stored = await readPermanentReferenceClaim(root, claim.ref, scope);
+	if (operationKeyDigest(stored.operation) !== operationKeyDigest(claim.operation)) {
+		throw new VersionEnvelopeError("mismatch", root.allocationPath(claim.ref));
+	}
+}
+
+async function checkedEnvelope(
+	directory: ManagedDirectory,
+	expected: EnvelopeEvidence,
+	scope: LockScope,
+): Promise<void> {
+	const names = await directory.names(4);
+	if (names.length !== 3 || !["intent.json", "installed.json", "files"].every((name) => names.includes(name))) {
+		throw new VersionEnvelopeError("ambiguous", directory.path);
+	}
+	const intent = await readEnvelopeRecord(directory, "intent.json", scope);
+	const installed = await readEnvelopeRecord(directory, "installed.json", scope);
+	checkEnvelopeEvidence(intent.value, expected, directory.path, DEFAULT_FILE_INPUT_LIMITS);
+	checkEnvelopeEvidence(installed.value, expected, directory.path, DEFAULT_FILE_INPUT_LIMITS);
+	const payload = await directory.child("files");
+	await intent.verify();
+	await installed.verify();
+	await payload.verify();
+	await directory.verify();
+	const finalNames = await directory.names(4);
+	if (finalNames.length !== names.length || finalNames.some((name) => !names.includes(name))) {
+		throw new VersionEnvelopeError("ambiguous", directory.path);
+	}
+}
+
+async function checkBundleMetadata(root: StoreRoot, version: VersionInfo, scope: LockScope): Promise<void> {
+	const id = parseLibraryBundleId(version.libraryBundleId);
+	const ancestor = await ManagedDirectory.admit(root.path);
+	const libraries = await ancestor.child("libraries");
+	const directory = await libraries.child(id).catch((error: unknown) => {
+		if (error instanceof StorageIoError && hasFileErrorCode(error.cause, "ENOENT")) {
+			throw new LibraryBundleEvidenceError("missing", `${libraries.path}/${id}`, error);
+		}
+		throw errorCause(error);
+	});
+	const names = await directory.names(3);
+	if (names.length !== 2 || !names.includes("files") || !names.includes("sealed.json")) {
+		throw new LibraryBundleEvidenceError("unsealed", directory.path);
+	}
+	const reader = new CheckedJsonRecordReader({
+		maximumBytes: DEFAULT_LIBRARY_BUNDLE_LIMITS.descriptorBytes,
+		failure: (kind, path, cause) =>
+			new LibraryBundleEvidenceError(kind === "missing" ? "unsealed" : "corrupt", path, cause),
+	});
+	const seal = await reader.read(directory, "sealed.json", scope);
+	decodeLibraryBundleDescriptor(seal.value, id, directory.path, {
+		files: DEFAULT_LIBRARY_BUNDLE_LIMITS.files,
+		versionBytes: DEFAULT_LIBRARY_BUNDLE_LIMITS.versionBytes,
+	});
+	const payload = await directory.child("files");
+	await seal.verify();
+	await payload.verify();
+	await directory.verify();
+	const finalNames = await directory.names(3);
+	if (finalNames.length !== names.length || finalNames.some((name) => !names.includes(name))) {
+		throw new LibraryBundleEvidenceError("unsealed", directory.path);
+	}
+}
+
+/** Bounded metadata consistency only: neither authored payload nor bundle content is rehashed here. */
+export async function checkedPublishedReference(
+	root: StoreRoot,
+	ref: VersionRef,
+	scope: LockScope,
+): Promise<VersionInfo> {
+	const manifest = await readReferenceManifest(root, ref, scope);
+	const version = manifest?.versions.find((entry) => sameReference(entry.ref, ref));
+	const publication = manifest?.publications.find((entry) => sameReference(entry.ref, ref));
+	if (!version || !publication) {
+		throw new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member"));
+	}
+	const claim = { schemaVersion: 1, ref, operation: publication.operation } satisfies AllocationClaim;
+	await checkPermanentReferenceClaim(root, claim, scope);
+	const inventory = parseCaptureInventory(version.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })));
+	const artefact = await artefactDirectory(root, ref);
+	const versions = await artefact.child("versions");
+	await checkedEnvelope(
+		await versions.child(String(ref.version)),
+		{ schemaVersion: 1, ref, operation: publication.operation, ...inventory },
+		scope,
+	);
+	await checkBundleMetadata(root, version, scope);
+	return version;
+}
+
+/** Unknown or incomplete target envelopes are not deletion evidence; preserve them and fail closed. */
+export async function checkUnlistedReferenceMetadata(
+	root: StoreRoot,
+	claim: AllocationClaim,
+	scope: LockScope,
+): Promise<void> {
+	const artefact = await artefactDirectory(root, claim.ref);
+	const versions = await artefact.child("versions");
+	const directory = await versions.child(String(claim.ref.version)).catch((error: unknown) => {
+		if (error instanceof StorageIoError && hasFileErrorCode(error.cause, "ENOENT")) {
+			return;
+		}
+		throw errorCause(error);
+	});
+	if (!directory) {
+		return;
+	}
+	const record = await readEnvelopeRecord(directory, "intent.json", scope);
+	const fields = fixedDataFields(record.value, [
+		["schemaVersion", "ref", "operation", "files", "totalBytes", "digest"],
+	]);
+	const inventory = parseCaptureInventory(fields.get("files"));
+	await checkedEnvelope(
+		directory,
+		{ schemaVersion: 1, ref: claim.ref, operation: claim.operation, ...inventory },
+		scope,
+	);
+	await record.verify();
+}
