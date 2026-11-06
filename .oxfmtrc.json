@@ -1,0 +1,12 @@
+{
+	"$schema": "./node_modules/oxfmt/configuration_schema.json",
+	"printWidth": 120,
+	"proseWrap": "always",
+	"useTabs": true,
+	"ignorePatterns": ["pnpm-lock.yaml", "node_modules/**", "dist/**", "coverage/**"],
+	"sortImports": true,
+	"overrides": [
+		{ "files": ["*.md"], "options": { "useTabs": false } },
+		{ "files": ["*.jsonc"], "options": { "trailingComma": "none" } }
+	]
+}

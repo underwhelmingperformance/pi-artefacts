@@ -1,0 +1,95 @@
+{
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise", "node"],
+	"categories": {
+		"correctness": "error",
+		"suspicious": "error",
+		"pedantic": "error",
+		"perf": "error",
+		"style": "error"
+	},
+	"options": {
+		"typeAware": true,
+		"denyWarnings": true,
+		"reportUnusedDisableDirectives": "error"
+	},
+	"rules": {
+		"import/no-named-export": "off",
+		"import/prefer-default-export": "off",
+		"import/group-exports": "off",
+		"import/exports-last": "off",
+		"import/no-nodejs-modules": "off",
+		"eslint/func-style": [
+			"error",
+			"declaration",
+			{
+				"allowArrowFunctions": true
+			}
+		],
+		"eslint/one-var": ["error", "never"],
+		"eslint/capitalized-comments": [
+			"error",
+			"always",
+			{
+				"ignoreConsecutiveComments": true
+			}
+		],
+		"eslint/id-length": [
+			"error",
+			{
+				"exceptions": ["_"],
+				"properties": "never"
+			}
+		],
+		"eslint/no-duplicate-imports": [
+			"error",
+			{
+				"allowSeparateTypeImports": true
+			}
+		],
+		"eslint/max-lines": "off",
+		"eslint/max-lines-per-function": "off",
+		"eslint/max-statements": "off",
+		"eslint/max-params": "off",
+		"eslint/max-classes-per-file": "off",
+		"eslint/max-depth": "off",
+		"eslint/max-nested-callbacks": "off",
+		"eslint/complexity": "off",
+		"eslint/no-magic-numbers": "off",
+		"import/max-dependencies": "off",
+		"vitest/max-expects": "off",
+		"vitest/max-nested-describe": "off",
+		"eslint/no-continue": "off",
+		"eslint/no-ternary": "off",
+		"eslint/sort-imports": "off",
+		"eslint/sort-keys": "off",
+		"unicorn/number-literal-case": "off",
+		"typescript/prefer-readonly-parameter-types": [
+			"error",
+			{
+				"treatMethodsAsReadonly": true,
+				"ignoreInferredTypes": true
+			}
+		]
+	},
+	"overrides": [
+		{
+			"files": ["**/*.test.ts"],
+			"plugins": ["vitest"],
+			"rules": {
+				"vitest/no-importing-vitest-globals": "off",
+				"vitest/valid-title": [
+					"error",
+					{
+						"allowArguments": true
+					}
+				],
+				"vitest/prefer-to-be-falsy": "off",
+				"vitest/prefer-to-be-truthy": "off",
+				"vitest/prefer-expect-assertions": "off",
+				"vitest/no-hooks": "off"
+			}
+		}
+	],
+	"ignorePatterns": ["node_modules/**", "dist/**", "coverage/**"]
+}
