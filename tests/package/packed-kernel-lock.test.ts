@@ -60,7 +60,8 @@ describe("packed kernel locks", () => {
 			const unpacked = join(directory, "unpacked");
 			const storage = join(directory, "storage");
 			await Promise.all([mkdir(archives), mkdir(unpacked), mkdir(storage)]);
-			await execute(pnpm, ["pack", "--pack-destination", archives], {
+			// The pretest build owns output; packing here must not rebuild beneath parallel asset readers.
+			await execute(pnpm, ["--config.ignore-scripts=true", "pack", "--pack-destination", archives], {
 				cwd: repository,
 				env: environment,
 			});
@@ -68,7 +69,9 @@ describe("packed kernel locks", () => {
 			expect(tarballs).toStrictEqual(["pi-artefacts-0.0.0.tgz"]);
 			const inventory = await execute("tar", ["-tzf", join(archives, "pi-artefacts-0.0.0.tgz")]);
 			const entries = inventory.stdout.trim().split("\n");
-			const entryMatcher: unknown = expect.stringMatching(/^package\/(?:src\/.+|package\.json|README\.md|LICENSE)$/u);
+			const entryMatcher: unknown = expect.stringMatching(
+				/^package\/(?:src\/.+|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|LICENSE)$/u,
+			);
 			expect(entries).toStrictEqual(entries.map(() => entryMatcher));
 			await execute("tar", ["-xzf", join(archives, "pi-artefacts-0.0.0.tgz"), "-C", unpacked]);
 			const packaged = join(unpacked, "package");
@@ -86,21 +89,14 @@ describe("packed kernel locks", () => {
 			);
 			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
 			await copyFile(join(repository, "pnpm-lock.yaml"), join(packaged, "pnpm-lock.yaml"));
-			const store = await execute(pnpm, ["store", "path"], {
+			const preparedStore = await execute(pnpm, ["store", "path"], {
 				cwd: repository,
 				env: environment,
 			});
+			const store = dirname(preparedStore.stdout.trim());
 			await execute(
 				pnpm,
-				[
-					"install",
-					"--prod",
-					"--offline",
-					"--frozen-lockfile",
-					"--ignore-scripts",
-					"--store-dir",
-					dirname(store.stdout.trim()),
-				],
+				["install", "--prod", "--offline", "--frozen-lockfile", "--ignore-scripts", "--store-dir", store],
 				{ cwd: packaged, env: environment },
 			);
 			const installed = await readdir(join(packaged, "node_modules"));
@@ -125,6 +121,31 @@ describe("packed kernel locks", () => {
 				corepackCache: [],
 				productionDependencies: ["fs-native-extensions", "p-map"],
 			});
+			const consumer = join(directory, "consumer");
+			await mkdir(consumer);
+			await Promise.all(
+				["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"].map((file) =>
+					copyFile(join(repository, "tests", "package", "consumer", file), join(consumer, file)),
+				),
+			);
+			await copyFile(join(repository, "tests/package/offline-library-import-smoke.mjs"), join(consumer, "smoke.mjs"));
+			await execute(
+				pnpm,
+				["install", "--prod", "--offline", "--frozen-lockfile", "--ignore-scripts", "--store-dir", store],
+				{
+					cwd: consumer,
+					env: environment,
+				},
+			);
+			const consumerModules = await readdir(join(consumer, "node_modules"));
+			const consumerInstallation = {
+				dependencies: consumerModules.filter((entry) => !entry.startsWith(".")),
+				independent: (await realpath(join(consumer, "node_modules", "pi-artefacts"))) !== packaged,
+			};
+			const imported = await execute(process.execPath, ["smoke.mjs", join(storage, "consumer")], {
+				cwd: consumer,
+				env: environment,
+			});
 			const capture = await execute(process.execPath, ["tests/package/sealed-captures-smoke.ts", storage], {
 				cwd: packaged,
 				env: environment,
@@ -145,7 +166,22 @@ describe("packed kernel locks", () => {
 				cwd: packaged,
 				env: environment,
 			});
-			expect({ capture, envelope, bundle, references, publication }).toStrictEqual({
+			expect({
+				consumerInstallation,
+				capture,
+				envelope,
+				bundle,
+				references,
+				publication,
+				imported,
+				corepackCache: await readdir(corepackHome),
+			}).toStrictEqual({
+				consumerInstallation: { dependencies: ["pi-artefacts"], independent: true },
+				corepackCache: [],
+				imported: {
+					stdout: `${JSON.stringify({ files: 69, entrypoints: 8, stored: true, reopened: true })}\n`,
+					stderr: "",
+				},
 				publication: {
 					stdout: `${JSON.stringify({ version: 1, source: "offline publication", replay: true, captureIndependent: true, drafts: { entryFile: "index.html", source: "offline draft", clonedVersion: 1 } })}\n`,
 					stderr: "",

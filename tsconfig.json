@@ -23,7 +23,9 @@
 		"noUnusedLocals": true,
 		"noUnusedParameters": true,
 		"allowUnreachableCode": false,
-		"allowUnusedLabels": false
+		"allowUnusedLabels": false,
+		"allowJs": true,
+		"checkJs": true
 	},
-	"include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
+	"include": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "tests/**/*.mjs", "vitest.config.ts"]
 }

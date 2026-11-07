@@ -44,7 +44,7 @@ describe("the package contract", () => {
 			license: "MIT",
 			keywords: ["pi-package"],
 			pi: { extensions: [], skills: [], prompts: [], themes: [] },
-			files: ["src", "LICENSE", "README.md"],
+			files: ["src", "dist/offline-libraries", "dist/node", "LICENSE", "README.md"],
 			dependencies: { "fs-native-extensions": "1.5.3", "p-map": "7.1.1" },
 		});
 	});

@@ -1,0 +1,9 @@
+{
+	"name": "pi-artefacts-package-consumer",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"pi-artefacts": "file:../unpacked/package"
+	},
+	"packageManager": "pnpm@12.11.2"
+}

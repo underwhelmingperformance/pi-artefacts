@@ -8,17 +8,29 @@
 	"license": "MIT",
 	"files": [
 		"src",
+		"dist/offline-libraries",
+		"dist/node",
 		"LICENSE",
 		"README.md"
 	],
 	"type": "module",
+	"exports": {
+		"./package.json": "./package.json",
+		"./offline-libraries": "./dist/node/offline-libraries/catalogue.js",
+		"./src/*": "./src/*"
+	},
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json",
-		"lint": "oxlint src tests vitest.config.ts",
-		"format": "oxfmt .github src tests package.json tsconfig.json vitest.config.ts .oxlintrc.json .oxfmtrc.json .markdownlint.json .markdownlint-cli2.jsonc pnpm-workspace.yaml README.md AGENTS.md",
+		"lint": "oxlint src scripts tests vitest.config.ts",
+		"format": "oxfmt .github src scripts tests resources package.json tsconfig.json tsconfig.build.json vitest.config.ts .oxlintrc.json .oxfmtrc.json .markdownlint.json .markdownlint-cli2.jsonc pnpm-workspace.yaml README.md AGENTS.md",
 		"format:check": "pnpm format --check",
 		"test": "vitest run",
 		"check": "pnpm typecheck && pnpm lint && pnpm lint:markdown && pnpm format:check && pnpm test",
+		"build:libraries": "node scripts/build-offline-libraries.ts",
+		"pretest": "node scripts/build.ts",
+		"prepack": "node scripts/build.ts",
+		"build": "node scripts/build.ts",
+		"pretypecheck": "node scripts/build.ts",
 		"lint:markdown": "markdownlint-cli2"
 	},
 	"dependencies": {
@@ -26,8 +38,15 @@
 		"p-map": "7.1.1"
 	},
 	"devDependencies": {
+		"@highlightjs/cdn-assets": "11.11.2",
 		"@types/node": "24.19.2",
+		"chart.js": "4.6.1",
+		"d3": "7.9.2",
+		"esbuild": "0.28.1",
+		"highlight.js": "11.11.2",
+		"katex": "0.16.47",
 		"markdownlint-cli2": "0.24.1",
+		"mermaid": "11.17.2",
 		"oxfmt": "0.72.0",
 		"oxlint": "1.87.0",
 		"oxlint-tsgolint": "7.0.2004",

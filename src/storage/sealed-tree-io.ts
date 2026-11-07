@@ -11,6 +11,7 @@ import { errorCause } from "./errors.ts";
 export async function mapDrained<Value, Output>(
 	values: readonly Value[],
 	use: (value: Value) => Promise<Output>,
+	concurrency = 8,
 ): Promise<readonly Output[]> {
 	const failures: Error[] = [];
 	const results = await pMap(
@@ -26,7 +27,7 @@ export async function mapDrained<Value, Output>(
 				return [];
 			}
 		},
-		{ concurrency: 8 },
+		{ concurrency },
 	);
 	throwFailures(failures);
 	return results.flat();

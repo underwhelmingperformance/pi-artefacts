@@ -264,7 +264,75 @@ arbitrary writers or a privileged-tamper sandbox. Complete-byte input guarantees
 accepts collected bytes through its complete-file source; public `PublishInput.source = draft`, draft-ID retry capture
 and branch mutation orchestration await the actual service implementation. Draft creation syncs its new
 files/directories, but the retained-reference ledger's existing process-crash consistency does not provide a whole-store
-power-loss guarantee. Rendering and the pinned library catalogue remain separate work.
+power-loss guarantee. Rendering remains separate work.
+
+## Offline library catalogue
+
+`pnpm build` creates ignored browser resources in `dist/offline-libraries/` and ordinary Node ESM/declarations in
+`dist/node/`. Tests and packing build first. The packed allowlist includes both outputs; production loading needs
+neither development dependencies nor Pi. Build scripts are checked alongside application TypeScript.
+
+```ts
+import { loadOfflineLibraries } from "pi-artefacts/offline-libraries";
+
+const packageJson = import.meta.resolve("pi-artefacts/package.json");
+const { StoreRoot } = await import(new URL("dist/node/storage/store-root.js", packageJson).href);
+const { LibraryBundles, libraryBundleInfo } = await import(
+  new URL("dist/node/storage/library-bundles.js", packageJson).href
+);
+const { files, entrypoints } = await loadOfflineLibraries();
+const root = await StoreRoot.open(storageDirectory); // An absolute supported local-filesystem path.
+try {
+  await root.run(async (admission) => {
+    const bundles = new LibraryBundles(root);
+    const installed = libraryBundleInfo(await bundles.ensure(files, admission));
+    await bundles.open(installed.id, admission);
+  });
+} finally {
+  await root.close();
+}
+```
+
+Source hosts use `src/offline-libraries/catalogue.ts` with source storage modules. Ordinary Node consumers resolve the
+matching built `StoreRoot` and `LibraryBundles` through the two package-relative URLs above, using the exported
+`pi-artefacts/package.json` as the base. This narrow route is supported without broad storage subpath exports;
+package-specifier imports of `pi-artefacts/dist/node/...` are not exported. Do not mix source and built module graphs:
+their private `OwnedFiles` brands differ. `files` is an `OwnedFiles` snapshot, directly accepted by
+`LibraryBundles.ensure`; reopen historical bundles with `LibraryBundles.open`, not the current catalogue. Entry points
+are bundle-relative paths with keys `mermaid`, `chartjs`, `d3`, `highlight`, `highlightLightCss`, `highlightDarkCss`,
+`katex` and `katexCss`. The serving caller converts them to version-scoped URLs. This catalogue does not authorise
+script execution or enforce browser network policy.
+
+The pinned resources are Mermaid 11.17.2, Chart.js 4.6.1, D3 7.9.2, highlight.js/CDN assets 11.11.2 and KaTeX 0.16.47.
+Mermaid, Chart.js and D3 are bundled without module imports; highlight.js includes its upstream common-language browser
+build and light/dark GitHub styles. KaTeX includes local CSS and all 60 referenced TTF/WOFF/WOFF2 fonts. No runtime CDN,
+download or fallback is used.
+
+`NOTICES.txt` travels inside the immutable bundle: it contains upstream licence/notice text for the built code and its
+installed production dependency closure, plus exact-version notices for code already embedded by upstream builds.
+`resources/offline-libraries/embedded-NOTICES.txt` retains those audited notices and their official release/source URLs;
+installed package versions do not stand in for embedded versions. Every font family's embedded copyright, reserved-name
+and licence notices and the full SIL OFL 1.1 are also included. The OFL source is retained under
+`resources/offline-libraries/`. Generated assets are not committed. The current set is 69 files and approximately 5.76
+MB, within the unchanged 200-file/16 MiB bundle and 1 MiB descriptor defaults.
+
+`loadOfflineLibraries({ directory?, limits? })` can read an explicit built-resource directory and enforce stricter
+file/byte budgets. Missing or malformed assets fail with `OfflineLibraryAssetError`, its asset path and actual error
+cause; limit failures retain `InputLimitError`. It validates local maths font references and bounded owned bytes, not
+the authenticity of an externally modified package. The immutable store verifies its own authoritative inventory/digest;
+the catalogue maintains no second checksum manifest.
+
+Packed tests use the prepared store selected by `pnpm store path`. Both the extracted package and an independently
+installed consumer use frozen `--prod --offline --ignore-scripts` installations, followed by ordinary Node loading,
+bundle installation and reopening with an empty Corepack cache. Prepare the locked production dependencies before
+running verification; Vitest does not fetch or resolve them.
+
+`tests/package/consumer/` is a separate test application's manifest, workspace policy and lockfile, not another copy of
+the package's dependency declarations. Its `file:../unpacked/package` dependency installs the actual extracted package
+independently, with peer auto-installation disabled. Generate dependency changes with pinned pnpm against the built
+package outside Vitest; normal registry access is permitted for this preparation. After reviewing the exact root and
+consumer lockfiles, set `pnpm_config_trust_lockfile=true` only for that offline verification invocation, never in global
+configuration. Package integrity verification remains enabled.
 
 ## Licence
 
