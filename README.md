@@ -207,9 +207,9 @@ local bundle, retains their dependencies and resumes envelope installation and t
 gate used by publish. Installed envelopes are verified and reused; recognised incomplete installations resume, while
 unknown partial roots remain preserved and fail closed. The original stored global base assertion is independent of
 historical branch selection. No original caller files are needed for this sealed-work recovery, including after restart.
-Unstarted captures and genuinely unavailable library payload remain pending; mutable-source recollection, draft
-collection and library reconstruction are not implemented. Original pending references remain conservatively retained
-even after a result; retirement and cleanup are not implemented.
+Unstarted captures and genuinely unavailable library payload remain pending; mutable-source recollection and library
+reconstruction are not implemented. Original pending references remain conservatively retained even after a result;
+retirement and cleanup are not implemented.
 
 The common native `locks/operations.lock` fence serialises namespace admission and record replacement, not content
 capture. It reserves the authoritative record before any per-ID operation lock is created, then releases before per-ID
@@ -221,6 +221,50 @@ needs no new slot. Configure cooperating publishers and inspectors with the same
 is streaming and bounded; pages retain at most 101 matching results and return at most 100. Cursors bind
 storage/session/consumer, status filter and the current listing generation. There is no persistent secondary index or
 implicit expiry.
+
+## Editable draft generations
+
+`Drafts` in `src/storage/drafts.ts` provides internal `create`, `reopen`, `cloneVersion` and `collect` methods. Supply
+the existing store admission and an explicit owner containing artefact, binding, binding generation, session and
+workspace identities. Create takes `format` and an optional reserved `id`; clone takes a published `ref` and an optional
+reserved `id`. Reopen and collect take `{ id, owner }`, never a caller-supplied directory. Every owner field is checked
+on reopening. Returned `DraftSnapshot` values are detached and contain an absolute editable directory and `index.html`.
+Formats other than `html`, including Markdown requests and persisted Markdown metadata, are rejected without conversion.
+
+Each exclusive `drafts/<id>/` generation contains private `metadata.json` outside its editable `files/` namespace. Empty
+drafts have no source version. Version clones read actual verified `PublishedReads` bytes, retain the source version and
+its bundle under the reference fence before installing metadata, and leave old drafts unchanged. Existing generations,
+unknown entries and failed partial installations are preserved, never adopted, repaired or overwritten. Caller-reserved
+IDs are allocations, not operation retry identities; reopen a completed generation rather than retrying creation over
+it. Failed clone installations can conservatively retain their source dependency.
+
+Call these methods before binding/artefact commit locks. Cloning reads immutable bytes before taking the reference fence
+and then the per-draft native `locks/draft-<id>.lock` to allocate an exclusive root and retain its source. It releases
+both locks before reacquiring only the draft lock to materialise files into that same checked root. Bulk I/O never holds
+the reference fence. Other draft methods take only the draft lock. Future lifecycle cleanup must acquire the reference
+fence, if needed, **before** the draft lock; it must share that draft lock before removing a generation. No method
+re-enters `StoreRoot.run` or changes Pi's ordinary file tools.
+
+`collect` returns `OwnedFiles`, with bounded before/after directory inventories, device/inode/type/size/timestamp checks
+and hashes of both reads. Returned bytes match the checked digests and are detached before downstream queuing. Authored
+files may use ordinary editor modes such as 0644, with nested directories at 0755; managed ancestors and the editable
+envelope remain private. Collection rejects symlinks, hard-linked/nonregular files, invalid native UTF-8 names, unsafe
+or duplicate paths, detected replacements and detected concurrent writes/renames. It preserves observed native spelling,
+including filesystem-native Unicode decomposition, without universal case-folding or Unicode normalisation.
+Materialisation uses `FileTreeDestination` and exclusive creation against the actual destination filesystem.
+
+File, byte and relative-path bounds reuse the store's existing limits. Additional collection defaults are 4096 total
+entries, including empty directories, and 32 nested directory levels, configurable with `DraftsOptions.directoryLimits`.
+Source enumeration and reads are serial, retaining at most one source descriptor at a time. HTML entry files, SVG/images
+and code assets, including `.php`, `.asp`, `.aspx`, `.jsp` and `.shtml` source files, are supported; alternate browser
+document forms `.xhtml`, `.xht`, `.mhtml`, `.mht` and `.hta` are explicitly rejected rather than silently discarded.
+
+External editors do not participate in the native draft lock: this detects changes, not a transactional snapshot of
+arbitrary writers or a privileged-tamper sandbox. Complete-byte input guarantees remain separate. The existing publisher
+accepts collected bytes through its complete-file source; public `PublishInput.source = draft`, draft-ID retry capture
+and branch mutation orchestration await the actual service implementation. Draft creation syncs its new
+files/directories, but the retained-reference ledger's existing process-crash consistency does not provide a whole-store
+power-loss guarantee. Rendering and the pinned library catalogue remain separate work.
 
 ## Licence
 

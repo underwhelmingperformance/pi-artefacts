@@ -147,7 +147,7 @@ describe("packed kernel locks", () => {
 			});
 			expect({ capture, envelope, bundle, references, publication }).toStrictEqual({
 				publication: {
-					stdout: `${JSON.stringify({ version: 1, source: "offline publication", replay: true, captureIndependent: true })}\n`,
+					stdout: `${JSON.stringify({ version: 1, source: "offline publication", replay: true, captureIndependent: true, drafts: { entryFile: "index.html", source: "offline draft", clonedVersion: 1 } })}\n`,
 					stderr: "",
 				},
 				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
-import type { BindingSnapshot } from "../../src/api/types.ts";
+import type { BindingSnapshot, DraftSnapshot } from "../../src/api/types.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
@@ -14,6 +14,7 @@ import {
 	PublicationFailedError,
 } from "../../src/domain/publication.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { Drafts } from "../../src/storage/drafts.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
@@ -184,12 +185,43 @@ try {
 			},
 		);
 		assert.deepStrictEqual(currentBinding, reserved.result.successorBinding);
+		const drafts = new Drafts(restarted);
+		const owner = {
+			artefactId: currentBinding.artefactId,
+			bindingId: currentBinding.id,
+			generation: currentBinding.generation,
+			sessionId: "packed",
+			workspaceId: "packed",
+		};
+		const draft = await restarted.run((scope) => drafts.create({ owner, format: "html" }, scope));
+		await writeFile(join(draft.directory, draft.entryFile), "offline draft");
+		const collected = await restarted.run((scope) => drafts.collect({ id: draft.id, owner }, scope));
+		assert.deepStrictEqual(
+			OwnedFiles.filesOf(collected),
+			OwnedFiles.filesOf(new OwnedFiles([{ path: "index.html", content: { kind: "utf8", text: "offline draft" } }])),
+		);
+		const clone = Promise.withResolvers<DraftSnapshot>();
+		void Promise.allSettled([clone.promise]);
+		await restarted.run((scope) => {
+			void drafts.cloneVersion({ owner, ref: result.version.ref }, scope).then(clone.resolve, clone.reject);
+			return Promise.resolve();
+		});
+		const cloned = await clone.promise;
+		assert.deepStrictEqual(await restarted.run((scope) => drafts.reopen({ id: cloned.id, owner }, scope)), cloned);
+		const clonedFiles = await restarted.run((scope) => drafts.collect({ id: cloned.id, owner }, scope));
+		const expectedClonedFiles = new OwnedFiles(
+			read.files.map(({ info, data }) => ({ path: info.path, content: { kind: "bytes", data } })),
+		);
+		assert.deepStrictEqual(OwnedFiles.filesOf(clonedFiles), OwnedFiles.filesOf(expectedClonedFiles));
+		assert.deepStrictEqual(cloned.sourceVersion, result.version.ref);
+		assert.strictEqual(await readFile(join(draft.directory, draft.entryFile), "utf8"), "offline draft");
 		console.log(
 			JSON.stringify({
 				version: result.version.ref.version,
 				source: new TextDecoder().decode(read.files[0]?.data),
 				replay: true,
 				captureIndependent: true,
+				drafts: { entryFile: draft.entryFile, source: "offline draft", clonedVersion: cloned.sourceVersion?.version },
 			}),
 		);
 	} finally {

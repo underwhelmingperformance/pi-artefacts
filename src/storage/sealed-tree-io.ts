@@ -41,7 +41,10 @@ function throwFailures(failures: readonly Readonly<Error>[]): void {
 	}
 }
 
-export async function withClosedHandle<Value>(handle: FileHandle, use: () => Promise<Value>): Promise<Value> {
+export async function withClosedHandle<Value>(
+	handle: Readonly<Pick<FileHandle, "close">>,
+	use: () => Promise<Value>,
+): Promise<Value> {
 	const [result] = await Promise.allSettled([Promise.try(use)]);
 	const [closed] = await Promise.allSettled([Promise.try(() => handle.close())]);
 	const failures = [result, closed].flatMap((outcome) =>

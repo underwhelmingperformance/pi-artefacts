@@ -1,0 +1,360 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { mkdir, open } from "node:fs/promises";
+import { join } from "node:path";
+
+import type { DraftId, DraftSnapshot, Format } from "../api/types.ts";
+import {
+	checkDraftPaths,
+	decodeDraftRecord,
+	DraftConflictError,
+	draftEntry,
+	draftFormat,
+	draftIdentifier,
+	parseDraftAccess,
+	parseDraftOwner,
+} from "../domain/draft.ts";
+import type { DraftOwner, DraftRecord } from "../domain/draft.ts";
+import { InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { OwnedFiles } from "../domain/owned-files.ts";
+import { publicationFields } from "../domain/publication.ts";
+import { referenceRef } from "../domain/retained-reference.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import { hasFileErrorCode } from "./atomic-errors.ts";
+import { CheckedJsonRecordReader } from "./checked-json-record.ts";
+import {
+	collectDraftDirectory,
+	DEFAULT_DRAFT_DIRECTORY_LIMITS,
+	nodeDraftSourceIo,
+	parseDraftDirectoryLimits,
+} from "./draft-source.ts";
+import type { DraftDirectoryLimits, DraftSourceIo } from "./draft-source.ts";
+import { errorCause, StorageIoError } from "./errors.ts";
+import { FileTreeDestination } from "./file-tree.ts";
+import type { FileTreeIo } from "./file-tree.ts";
+import { runIoScope } from "./kernel-lock.ts";
+import type { LockScope } from "./kernel-lock.ts";
+import { ManagedDirectory } from "./managed-descendants.ts";
+import { PublishedReads } from "./published-reads.ts";
+import { referenceFailure } from "./reference-fence.ts";
+import { readReferenceManifest } from "./retained-reference-metadata.ts";
+import { RetainedReferences } from "./retained-references.ts";
+import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
+import { checkTreeCancellation } from "./sealed-tree.ts";
+import type { StoreRoot } from "./store-root.ts";
+
+export interface DraftsOptions {
+	readonly directoryLimits?: DraftDirectoryLimits;
+	readonly sourceIo?: DraftSourceIo;
+	readonly destinationIo?: FileTreeIo;
+}
+
+async function syncDirectory(path: string): Promise<void> {
+	const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(
+		(error: unknown) => {
+			throw new StorageIoError(path, errorCause(error));
+		},
+	);
+	await withClosedHandle(handle, () => handle.sync());
+}
+
+interface NewDraft {
+	readonly id: DraftId;
+	readonly owner: DraftOwner;
+	readonly format: Format;
+}
+
+function allocation(fields: ReadonlyMap<string, unknown>): { readonly id: DraftId; readonly owner: DraftOwner } {
+	return {
+		id: draftIdentifier("draft", fields.has("id") ? fields.get("id") : `draft_${randomUUID()}`),
+		owner: parseDraftOwner(fields.get("owner")),
+	};
+}
+
+function snapshot(record: DraftRecord, directory: ManagedDirectory): DraftSnapshot {
+	return {
+		id: record.id,
+		directory: directory.path,
+		entryFile: draftEntry(record.format),
+		...(record.sourceVersion ? { sourceVersion: { ...record.sourceVersion } } : {}),
+	};
+}
+
+/**
+ * Internal authoring storage, not a branch mutation service. The caller supplies its existing store admission.
+ * Lock order: operation/reference fence (if used), draft, then artefact. Never acquire a reference fence under
+ * a draft lock. Lifecycle cleanup must take this same per-draft lock before inspecting/removing a generation.
+ * External editors do not participate in these locks; collection rejects detected changes, not all possible writes.
+ */
+export class Drafts {
+	readonly #root: StoreRoot;
+	readonly #limits: DraftDirectoryLimits;
+	readonly #sourceIo: DraftSourceIo;
+	readonly #destinationIo: FileTreeIo | undefined;
+
+	constructor(root: StoreRoot, options: DraftsOptions = {}) {
+		this.#root = root;
+		this.#limits = parseDraftDirectoryLimits(options.directoryLimits ?? DEFAULT_DRAFT_DIRECTORY_LIMITS);
+		this.#sourceIo = options.sourceIo ?? nodeDraftSourceIo;
+		this.#destinationIo = options.destinationIo;
+	}
+
+	create(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		const input = validateInput(() => {
+			const fields = publicationFields(value, ["owner", "format"], ["id"]);
+			return { ...allocation(fields), format: draftFormat(fields.get("format")) };
+		});
+		return this.#root.track(admission, () =>
+			this.#locked(input.id, admission, (scope) => {
+				const files = new OwnedFiles(
+					[{ path: draftEntry(input.format), content: { kind: "utf8", text: "" } }],
+					this.#root.fileLimits,
+				);
+				return this.#install(input, files, scope);
+			}),
+		);
+	}
+
+	cloneVersion(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		const input = validateInput(() => {
+			const fields = publicationFields(value, ["owner", "ref"], ["id"]);
+			return { ...allocation(fields), ref: referenceRef(fields.get("ref")) };
+		});
+		return this.#root.track(admission, () =>
+			runIoScope(async (cloneScope) => {
+				const read = await new PublishedReads(this.#root).read({ ref: input.ref }, cloneScope);
+				const files = new OwnedFiles(
+					read.files.map(({ info, data }) => ({ path: info.path, content: { kind: "bytes", data } })),
+					this.#root.fileLimits,
+				);
+				const generation = await new RetainedReferences(this.#root).run(cloneScope, async (fence, referenceScope) => {
+					const manifest = await readReferenceManifest(this.#root, input.ref, referenceScope);
+					if (!manifest) {
+						throw new StorageRecordError("draft source", new InputValidationError("Missing source manifest"));
+					}
+					checkDraftPaths(
+						OwnedFiles.inventoryOf(files).map((file) => file.path),
+						manifest.format,
+					);
+					return this.#locked(input.id, referenceScope, async (scope) => {
+						const directory = await this.#newGeneration(input.id, scope);
+						await fence.retainPublished({
+							id: `draft:${input.id}`,
+							owner: {
+								kind: "draft",
+								sessionId: input.owner.sessionId,
+								draftId: input.id,
+								generation: input.owner.generation,
+								recordId: input.owner.bindingId,
+							},
+							ref: input.ref,
+						});
+						return { directory, format: manifest.format };
+					});
+				});
+				return this.#locked(input.id, cloneScope, (scope) =>
+					this.#install({ ...input, format: generation.format }, files, scope, input.ref, generation.directory),
+				);
+			}, admission.signal),
+		);
+	}
+
+	reopen(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		const input = parseDraftAccess(value);
+		return this.#root.track(admission, async () => {
+			await this.#existingGeneration(input.id);
+			return this.#locked(input.id, admission, async (scope) => {
+				const checked = await this.#open(input.id, input.owner, scope);
+				await checked.verify();
+				return snapshot(checked.record, checked.files);
+			});
+		});
+	}
+
+	collect(value: unknown, admission: LockScope): Promise<OwnedFiles> {
+		const input = parseDraftAccess(value);
+		return this.#root.track(admission, async () => {
+			await this.#existingGeneration(input.id);
+			return this.#locked(input.id, admission, async (scope) => {
+				const checked = await this.#open(input.id, input.owner, scope);
+				const files = await collectDraftDirectory(
+					checked.files,
+					checked.record.format,
+					this.#root.fileLimits,
+					this.#limits,
+					this.#sourceIo,
+					scope.signal,
+				);
+				await checked.verify();
+				return files;
+			});
+		});
+	}
+
+	/** Query prechecks avoid creating missing-ID lock inodes; #open repeats this admission under the lock. */
+	async #existingGeneration(id: DraftId): Promise<ManagedDirectory> {
+		const ancestor = await ManagedDirectory.admit(this.#root.path);
+		const drafts = await ancestor.child("drafts");
+		return drafts.child(id);
+	}
+
+	async #open(id: DraftId, owner: DraftOwner, scope: LockScope) {
+		const generation = await this.#existingGeneration(id);
+		const names = await generation.names(3);
+		if (names.length !== 2 || !names.includes("metadata.json") || !names.includes("files")) {
+			throw new StorageRecordError(
+				"draft generation",
+				new InputValidationError("Incomplete or unknown generation entries"),
+			);
+		}
+		const metadata = await new CheckedJsonRecordReader({
+			maximumBytes: 16_384,
+			failure: (_kind, _path, cause) =>
+				new StorageRecordError(
+					"draft metadata",
+					cause ?? new InputValidationError("Missing or corrupt draft metadata"),
+				),
+		}).read(generation, "metadata.json", { signal: scope.signal });
+		const record = decodeDraftRecord(metadata.value, this.#root.identity.storageId, id);
+		if (JSON.stringify(record.owner) !== JSON.stringify(owner)) {
+			throw new DraftConflictError(id);
+		}
+		const files = await generation.child("files");
+		return {
+			record,
+			files,
+			verify: async () => {
+				await files.verify();
+				await metadata.verify();
+				const current = await generation.names(3);
+				if (current.length !== 2 || !current.includes("metadata.json") || !current.includes("files")) {
+					throw new StorageRecordError("draft generation", new InputValidationError("Generation namespace changed"));
+				}
+			},
+		};
+	}
+
+	async #newGeneration(id: DraftId, scope: LockScope): Promise<ManagedDirectory> {
+		const ancestor = await ManagedDirectory.admit(this.#root.path);
+		const drafts = await ancestor.child("drafts");
+		const path = join(drafts.path, id);
+		checkTreeCancellation(path, scope.signal);
+		try {
+			await mkdir(path, { mode: 0o700 });
+		} catch (error) {
+			if (hasFileErrorCode(error, "EEXIST")) {
+				throw new DraftConflictError(id);
+			}
+			throw new StorageIoError(path, errorCause(error));
+		}
+		return drafts.child(id);
+	}
+
+	async #install(
+		input: NewDraft,
+		files: OwnedFiles,
+		scope: LockScope,
+		sourceVersion?: DraftRecord["sourceVersion"],
+		allocated?: ManagedDirectory,
+	): Promise<DraftSnapshot> {
+		const generation = allocated ?? (await this.#newGeneration(input.id, scope));
+		await generation.verify();
+		const initialNames = await generation.names(1);
+		if (initialNames.length > 0) {
+			throw new DraftConflictError(input.id);
+		}
+		const { path } = generation;
+		await mkdir(join(generation.path, "files"), { mode: 0o700 }).catch((error: unknown) => {
+			throw new StorageIoError(generation.path, errorCause(error));
+		});
+		const payload = await generation.child("files");
+		const destination = new FileTreeDestination(payload.path, this.#destinationIo);
+		await mapDrained(OwnedFiles.filesOf(files), async ({ info, data }) => {
+			checkTreeCancellation(path, scope.signal);
+			await payload.verify();
+			const handle = await destination.openFile(info.path);
+			await withClosedHandle(handle, async () => {
+				await writeComplete(handle, data);
+				await handle.sync();
+			});
+			await payload.verify();
+		});
+		const record: DraftRecord = {
+			schemaVersion: 1,
+			storageId: this.#root.identity.storageId,
+			id: input.id,
+			owner: input.owner,
+			format: input.format,
+			...(sourceVersion ? { sourceVersion } : {}),
+		};
+		await payload.verify();
+		const directories = new Set([payload.path]);
+		for (const file of OwnedFiles.inventoryOf(files)) {
+			const components = file.path.split("/");
+			components.pop();
+			let parent = payload.path;
+			for (const component of components) {
+				parent = join(parent, component);
+				directories.add(parent);
+			}
+		}
+		await mapDrained([...directories], (directory) => syncDirectory(directory));
+		const names = await generation.names(2);
+		if (names.length !== 1 || names[0] !== "files") {
+			throw new DraftConflictError(input.id);
+		}
+		checkTreeCancellation(path, scope.signal);
+		const metadataPath = join(generation.path, "metadata.json");
+		const metadata = await open(
+			metadataPath,
+			constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+			0o600,
+		).catch((error: unknown) => {
+			throw new StorageIoError(metadataPath, errorCause(error));
+		});
+		await withClosedHandle(metadata, async () => {
+			await writeComplete(metadata, new TextEncoder().encode(JSON.stringify(record)));
+			await metadata.sync();
+		});
+		await generation.verify();
+		await syncDirectory(generation.path);
+		await syncDirectory(this.#root.paths.drafts);
+		await generation.verify();
+		return snapshot(record, payload);
+	}
+
+	async #locked<Value>(id: DraftId, admission: LockScope, use: (scope: LockScope) => Promise<Value>): Promise<Value> {
+		const ancestor = await ManagedDirectory.admit(this.#root.path);
+		const locks = await ancestor.child("locks");
+		const name = `draft-${id}.lock`;
+		const prior = await locks.file(name);
+		const lock = await this.#root.locks.acquire(
+			join(locks.path, name),
+			admission.signal ? { signal: admission.signal } : {},
+		);
+		const [result] = await Promise.allSettled([
+			Promise.try(async () => {
+				await prior?.();
+				const verify = await locks.file(name);
+				if (!verify) {
+					throw new UnsafeStoreEntryError(locks.path);
+				}
+				const work = await lock.run(use, admission.signal);
+				await verify();
+				return work;
+			}),
+		]);
+		try {
+			await lock.close();
+		} catch (error) {
+			if (result.status === "rejected") {
+				throw referenceFailure(result.reason, error, "Draft work and native lock release failed");
+			}
+			throw errorCause(error);
+		}
+		if (result.status === "rejected") {
+			throw errorCause(result.reason);
+		}
+		return result.value;
+	}
+}
