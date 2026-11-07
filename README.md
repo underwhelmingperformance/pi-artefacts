@@ -334,6 +334,29 @@ package outside Vitest; normal registry access is permitted for this preparation
 consumer lockfiles, set `pnpm_config_trust_lockfile=true` only for that offline verification invocation, never in global
 configuration. Package integrity verification remains enabled.
 
+## Offline browser functional tests
+
+`pnpm test:browser` builds the catalogue and runs the separate Playwright suite. It requires a Playwright-installed
+Chromium, or an explicitly trusted executable:
+
+```sh
+ARTEFACTS_TEST_BROWSER_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' pnpm test:browser
+```
+
+On Linux CI, install the Chromium matching the pinned Playwright version with `pnpm exec playwright install chromium`
+before invoking the required command, or supply a trusted installed executable. The test command never downloads a
+browser and fails if the browser is missing. Ordinary `pnpm check` and unit tests do not launch or require Chromium.
+
+Playwright launches a temporary profile and fresh contexts, never a user's profile. The loopback fixture serves only
+fixed trusted test documents and an in-memory map of the actual 69-file `OwnedFiles` catalogue, with asset MIME types.
+Tests verify received asset bytes against catalogue metadata, local font loading and observable library rendering. All
+non-fixture HTTP requests and WebSocket attempts are recorded and aborted; any unexpected outbound attempt fails the
+fixture. Negative tests exercise missing assets and the outbound failure assertion.
+
+This is offline **functional routing evidence**, not a browser network boundary, enforcement preflight or protection
+against privileged tampering. It does not exercise `renderDocument`, source transformation, production serving, trusted
+UI or M5 execution authorisation. Renderer-to-browser integration remains a separate gate.
+
 ## Licence
 
 [MIT][licence].

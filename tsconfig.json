@@ -27,5 +27,13 @@
 		"allowJs": true,
 		"checkJs": true
 	},
-	"include": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "tests/**/*.mjs", "vitest.config.ts"]
+	"include": [
+		"src/**/*.ts",
+		"scripts/**/*.ts",
+		"tests/**/*.ts",
+		"tests/**/*.mjs",
+		"vitest.config.ts",
+		"playwright.config.ts"
+	],
+	"exclude": ["tests/browser"]
 }
