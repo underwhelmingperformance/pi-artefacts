@@ -45,7 +45,11 @@ describe("the package contract", () => {
 			keywords: ["pi-package"],
 			pi: { extensions: [], skills: [], prompts: [], themes: [] },
 			files: ["src", "dist/offline-libraries", "dist/node", "LICENSE", "README.md"],
-			dependencies: { "fs-native-extensions": "1.5.3", "p-map": "7.1.1" },
+			dependencies: {
+				"fs-native-extensions": "1.5.3",
+				"p-map": "7.1.1",
+				parse5: "8.1.0",
+			},
 		});
 	});
 });

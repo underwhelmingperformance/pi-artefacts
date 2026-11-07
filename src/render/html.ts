@@ -1,0 +1,128 @@
+import { defaultTreeAdapter, html, Parser, serializeOuter } from "parse5";
+import type { DefaultTreeAdapterMap, DefaultTreeAdapterTypes } from "parse5";
+import type { ReadonlyDeep } from "type-fest";
+
+import { AstBudget } from "./bounds.ts";
+import type { Diagnostics } from "./bounds.ts";
+import type { RenderResources } from "./resources.ts";
+import { RenderError } from "./types.ts";
+import type { RenderLimits } from "./types.ts";
+
+class ResourceHtmlParser extends Parser<DefaultTreeAdapterMap> {
+	readonly selfClosingScripts = new Set<number>();
+
+	override onStartTag: Parser<DefaultTreeAdapterMap>["onStartTag"] = (token) => {
+		// A terminal slash can belong to an unquoted attribute; only the tokenizer knows the syntax.
+		if (token.tagName === "script" && token.selfClosing && token.location !== null) {
+			this.selfClosingScripts.add(token.location.startOffset);
+		}
+		super.onStartTag(token);
+	};
+}
+
+function checkHtmlTreeBounds(root: ReadonlyDeep<DefaultTreeAdapterTypes.Node>, limits: RenderLimits): void {
+	const budget = new AstBudget(limits);
+	const pending = [{ node: root, depth: 0 }];
+	while (pending.length > 0) {
+		const entry = pending.pop();
+		if (entry === undefined) {
+			break;
+		}
+		budget.visit(entry.depth);
+		if ("content" in entry.node) {
+			pending.push({ node: entry.node.content, depth: entry.depth + 1 });
+		}
+		if ("childNodes" in entry.node) {
+			for (const child of entry.node.childNodes) {
+				pending.push({ node: child, depth: entry.depth + 1 });
+			}
+		}
+	}
+}
+
+export function renderHtml(
+	source: string,
+	resources: Readonly<RenderResources>,
+	diagnostics: Readonly<Diagnostics>,
+	limits: RenderLimits,
+): string {
+	const parser = new ResourceHtmlParser({
+		sourceCodeLocationInfo: true,
+		onParseError(error) {
+			diagnostics.add({ code: "html-parse", message: error.code, line: error.startLine, column: error.startCol });
+		},
+	});
+	parser.tokenizer.write(source, true);
+	const { document } = parser;
+	checkHtmlTreeBounds(document, limits);
+	const edits: { start: number; end: number; value: string }[] = [];
+	let bytes = Buffer.byteLength(source, "utf8");
+	let replacementBytes = 0;
+	const pending: DefaultTreeAdapterTypes.Node[] = [document];
+	while (pending.length > 0) {
+		const node = pending.pop();
+		if (node === undefined) {
+			break;
+		}
+		if (defaultTreeAdapter.isElementNode(node)) {
+			const marker = node.attrs.find((attribute) => attribute.name === "data-artefact-library");
+			if (marker !== undefined) {
+				const resource = resources.require(marker.value);
+				const script = node.tagName === "script";
+				const htmlElement = node.namespaceURI === html.NS.HTML;
+				const svgScript = script && node.namespaceURI === html.NS.SVG;
+				if (
+					(resource.kind === "script" && !(script && (htmlElement || svgScript))) ||
+					(resource.kind === "stylesheet" && !(htmlElement && node.tagName === "link"))
+				) {
+					throw new RenderError("resource-placement", `Invalid element for renderer resource: ${resource.name}`);
+				}
+				const location = node.sourceCodeLocation?.startTag;
+				if (location === undefined) {
+					throw new RenderError("transform", "Resource marker has no authored start tag");
+				}
+				const target = script && !svgScript ? "src" : "href";
+				const attrs = node.attrs.filter(
+					(attribute) =>
+						![target, "integrity", "crossorigin"].includes(attribute.name) &&
+						!(resource.kind === "stylesheet" && attribute.name === "rel"),
+				);
+				attrs.push({ name: target, value: resource.url });
+				if (resource.kind === "stylesheet") {
+					attrs.push({ name: "rel", value: "stylesheet" });
+				}
+				const replacement = defaultTreeAdapter.createElement(node.tagName, node.namespaceURI, attrs);
+				const serialised = serializeOuter(replacement);
+				const startTag = script ? serialised.slice(0, -"</script>".length) : serialised;
+				const selfClosingSvg = svgScript && parser.selfClosingScripts.has(location.startOffset);
+				const value = selfClosingSvg ? `${startTag.slice(0, -1)}/>` : startTag;
+				const valueBytes = Buffer.byteLength(value, "utf8");
+				replacementBytes += valueBytes;
+				if (replacementBytes > limits.outputBytes) {
+					throw new RenderError("limit", `Rendered document exceeds ${limits.outputBytes} bytes`);
+				}
+				bytes += valueBytes - Buffer.byteLength(source.slice(location.startOffset, location.endOffset), "utf8");
+				edits.push({ start: location.startOffset, end: location.endOffset, value });
+			}
+			if ("content" in node && node.namespaceURI === html.NS.HTML) {
+				pending.push(defaultTreeAdapter.getTemplateContent(node));
+			}
+		}
+		if ("childNodes" in node) {
+			for (const child of node.childNodes.toReversed()) {
+				pending.push(child);
+			}
+		}
+	}
+
+	if (bytes > limits.outputBytes) {
+		throw new RenderError("limit", `Rendered document exceeds ${limits.outputBytes} bytes`);
+	}
+
+	// Keep doctype identifiers, parsing escapes and all untouched authored text byte-for-byte.
+	let result = source;
+	for (const edit of edits.toSorted((left, right) => right.start - left.start)) {
+		result = result.slice(0, edit.start) + edit.value + result.slice(edit.end);
+	}
+	return result;
+}

@@ -191,12 +191,19 @@ packages:
   bare-semver@1.1.0:
     resolution: {integrity: sha512-1Hw5qJ7hXdVt3uPUqjeFTuxyvBUJauvz5A1I2jk8gzjZMHp04n//6nV9MDbG9CMw78JHY2lGV0w6s//LrASm2w==}
 
+  entities@9.0.0:
+    resolution: {integrity: sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==}
+    engines: {node: '>=20.19.0'}
+
   fs-native-extensions@1.5.3:
     resolution: {integrity: sha512-pl39uoPqAdANcule683Wghiw3UlQc+tDagBtKT8ltKaK/Jxu9cDL5sMjca+4eTgrHnn3I7qRO5jPG/658GOsdg==}
 
   p-map@7.1.1:
     resolution: {integrity: sha512-6Lh3jQPLthYujSrlw6ccWXBGZTkoTCz27Hd92g79LH/kjAbgoEu0t442cCCNbegPSJsA0lwDX8z0bcKtkpA32g==}
     engines: {node: '>=18'}
+
+  parse5@8.1.0:
+    resolution: {integrity: sha512-sq3qBFpee5jeocbFbO48VHlGr8sT7mbXS0vxlKN6sottBtJzrOG3998sr0llSZcQAGgfpdmEYAIZE0P9z0dE8w==}
 
   pi-artefacts@file:../unpacked/package:
     resolution: {directory: ../unpacked/package, type: directory}
@@ -222,6 +229,8 @@ snapshots:
 
   bare-semver@1.1.0: {}
 
+  entities@9.0.0: {}
+
   fs-native-extensions@1.5.3:
     dependencies:
       require-addon: 1.3.0
@@ -231,10 +240,15 @@ snapshots:
 
   p-map@7.1.1: {}
 
+  parse5@8.1.0:
+    dependencies:
+      entities: 9.0.0
+
   pi-artefacts@file:../unpacked/package:
     dependencies:
       fs-native-extensions: 1.5.3
       p-map: 7.1.1
+      parse5: 8.1.0
     transitivePeerDependencies:
       - bare-url
 

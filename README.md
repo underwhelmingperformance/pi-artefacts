@@ -2,8 +2,8 @@
 
 A Pi extension for local HTML artefacts.
 
-The project currently contains typed contracts and local storage primitives. Artefact tools and browser features are not
-implemented yet.
+The project currently contains typed contracts, local storage primitives and bounded HTML rendering. Artefact tools and
+browser features are not implemented yet.
 
 ## Development
 
@@ -264,7 +264,7 @@ arbitrary writers or a privileged-tamper sandbox. Complete-byte input guarantees
 accepts collected bytes through its complete-file source; public `PublishInput.source = draft`, draft-ID retry capture
 and branch mutation orchestration await the actual service implementation. Draft creation syncs its new
 files/directories, but the retained-reference ledger's existing process-crash consistency does not provide a whole-store
-power-loss guarantee. Rendering remains separate work.
+power-loss guarantee. Drafts do not invoke document rendering or select a pinned library catalogue.
 
 ## Offline library catalogue
 
@@ -356,6 +356,62 @@ fixture. Negative tests exercise missing assets and the outbound failure asserti
 This is offline **functional routing evidence**, not a browser network boundary, enforcement preflight or protection
 against privileged tampering. It does not exercise `renderDocument`, source transformation, production serving, trusted
 UI or M5 execution authorisation. Renderer-to-browser integration remains a separate gate.
+
+## Document rendering
+
+`renderDocument` in `src/render/document.ts` validates `RenderInput` data at entry and returns a promise of
+`RenderResult`. Input, resource and limit records must contain enumerable data fields; accessors are rejected without
+evaluation. Descriptor-inspection failures retain their actual error causes. The renderer has no store, server or
+browser side effects:
+
+```ts
+const rendered = await renderDocument(
+  {
+    format: "html",
+    source, // A string or bounded UTF-8 Uint8Array; malformed bytes are rejected.
+    title,
+    resources, // Partial<RendererResourceUrls>, supplied by the caller.
+    limits: { sourceBytes: 16 * 1024 * 1024, outputBytes: 32 * 1024 * 1024 },
+  },
+  signal,
+);
+```
+
+Source strings and bytes remain unchanged. HTML retains its authored title, styles, scripts and handlers. Other formats
+are rejected; no Markdown conversion is provided. HTML parsing follows browser tree construction, including inline SVG
+namespaces, foreign objects and template contents. Only marked start tags are rewritten using parser source locations
+and serialised attributes; all other authored text, leading newlines and compatibility-significant doctypes remain
+unchanged. Self-closing SVG syntax is retained from parse5 start-tag tokens, so slashes within unquoted attributes
+remain data. It is not an XML parser. Recovery produces bounded diagnostics.
+
+HTML can use the bundled Mermaid, Chart.js, D3, highlight.js and KaTeX resources with authored initialisation scripts.
+The renderer does not generate highlighted code, maths or diagrams. Its result contains transformed HTML, required
+resources, diagnostics and the omitted-diagnostic count. No runtime execution or browser readiness is reported by this
+renderer.
+
+The resource keys are exactly `mermaid`, `chartjs`, `d3`, `highlight`, `highlightLightCss`, `highlightDarkCss`, `katex`
+and `katexCss`. Only requested resources are required. Explicit HTML can mark a script or stylesheet link with
+`data-artefact-library="name"`; the parser replaces its location with the injected URL, removing stale
+integrity/cross-origin attributes. SVG scripts use `href`. A marker grants no nonce, execution permission or host
+capability. Missing/unknown resources and invalid placements produce typed `RenderError`s, with no CDN fallback.
+Authored HTML selects its own libraries and stylesheets, including KaTeX CSS/fonts when using Mermaid's legacy maths
+mode.
+
+Default limits in `src/render/bounds.ts` are 1 MiB source, 4 KiB title, 20,000 AST nodes, 128 AST levels, 8 MiB output
+and 50 diagnostics. `RenderInput.limits` accepts validated positive-safe-integer overrides for all fields of
+`RenderLimits`: `sourceBytes`, `titleBytes`, `astNodes`, `astDepth`, `outputBytes`, `diagnostics` and `diagnosticBytes`.
+Unknown/invalid limits are rejected. Configure cooperating storage and render limits together: for a store admitting 16
+MiB versions, the example above admits a full-size entry file and a separately bounded 32 MiB transformed document.
+Other AST bounds remain explicit; raising the byte budget never silently truncates source or relaxes the AST bounds.
+Diagnostic messages have a 1 KiB default bound with visible truncation; `omittedDiagnostics` counts omitted messages.
+Cancellation is checked before work and after the asynchronous completion boundary; it cannot interrupt synchronous HTML
+parsing. No non-enforceable timer deadline is offered.
+
+Resource metadata is separate from document-controlled links. The serving layer must map library locations to immutable
+version-scoped local URLs and apply real execution authorisation, inert-mode transformations and network confinement.
+HTML transformation is **not** an outbound network boundary: authored links/images can still refer to remote
+destinations. Trusted link proposals and activation belong outside the document. The renderer injects no trusted UI
+controls or host capabilities. Actual offline browser loading of the built catalogue remains an integration gate.
 
 ## Licence
 

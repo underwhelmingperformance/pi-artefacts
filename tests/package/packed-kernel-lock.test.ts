@@ -44,6 +44,7 @@ describe("packed kernel locks", () => {
 		const environment = {
 			...process.env,
 			COREPACK_HOME: corepackHome,
+			XDG_CACHE_HOME: join(directory, "cache"),
 			COREPACK_ENABLE_NETWORK: "0",
 			NODE_PATH: "",
 			NODE_OPTIONS: "",
@@ -85,6 +86,7 @@ describe("packed kernel locks", () => {
 					"library-bundles-smoke.ts",
 					"retained-references-smoke.ts",
 					"publications-smoke.ts",
+					"render-smoke.ts",
 				].map((file) => copyFile(join(repository, "tests", "package", file), join(driverDirectory, file))),
 			);
 			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
@@ -119,7 +121,7 @@ describe("packed kernel locks", () => {
 				}),
 				stderr: "",
 				corepackCache: [],
-				productionDependencies: ["fs-native-extensions", "p-map"],
+				productionDependencies: ["fs-native-extensions", "p-map", "parse5"],
 			});
 			const consumer = join(directory, "consumer");
 			await mkdir(consumer);
@@ -166,6 +168,10 @@ describe("packed kernel locks", () => {
 				cwd: packaged,
 				env: environment,
 			});
+			const render = await execute(process.execPath, ["tests/package/render-smoke.ts"], {
+				cwd: packaged,
+				env: environment,
+			});
 			expect({
 				consumerInstallation,
 				capture,
@@ -174,12 +180,17 @@ describe("packed kernel locks", () => {
 				references,
 				publication,
 				imported,
+				render,
 				corepackCache: await readdir(corepackHome),
 			}).toStrictEqual({
 				consumerInstallation: { dependencies: ["pi-artefacts"], independent: true },
 				corepackCache: [],
 				imported: {
 					stdout: `${JSON.stringify({ files: 69, entrypoints: 8, stored: true, reopened: true })}\n`,
+					stderr: "",
+				},
+				render: {
+					stdout: `${JSON.stringify({ headings: ["Offline"], resources: ["katexCss", "mermaid", "highlightLightCss", "highlightDarkCss"], maths: true, mermaid: true, explicitHtml: true })}\n`,
 					stderr: "",
 				},
 				publication: {

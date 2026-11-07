@@ -57,7 +57,7 @@ export function parseFileInputLimits(value: unknown): FileInputLimits {
 	});
 }
 
-function byteView(value: unknown): { readonly data: Uint8Array; readonly bytes: number } {
+export function inspectByteView(value: unknown): { readonly data: Uint8Array; readonly bytes: number } {
 	if (
 		!types.isUint8Array(value) ||
 		typeof bufferDescriptor?.get !== "function" ||
@@ -99,7 +99,7 @@ function captureContent(value: unknown, remaining: number, maximum: number, prev
 		bytes = Buffer.byteLength(source, "utf8");
 	} else if (kind === "bytes") {
 		requireFields(fields, ["kind", "data"]);
-		({ data: source, bytes } = byteView(fields.get("data")));
+		({ data: source, bytes } = inspectByteView(fields.get("data")));
 	} else {
 		throw new InputValidationError("Unsupported complete-file content kind.");
 	}
