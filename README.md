@@ -266,6 +266,35 @@ is streaming and bounded; pages retain at most 101 matching results and return a
 storage/session/consumer, status filter and the current listing generation. There is no persistent secondary index or
 implicit expiry.
 
+## Recoverable reference attachments
+
+`ReferenceAttachments` in `src/storage/reference-attachments.ts` implements internal reference-mode attachment. Supply
+an existing store admission and `{ operationId, origin, workspaceId, request: { mode: "reference", ref, feedback } }`.
+The result contains a fresh binding and independent draft, with `selectedVersion` and `sourceVersion` fixed to the exact
+published reference, not the current head. The artefact lineage and published provenance remain unchanged. Draft
+ownership uses the new binding's generation and the bound current session/workspace; feedback is fixed to that session
+and, for consumer routing, that consumer. A version reference transfers no old feedback ownership.
+
+One schema-version-1 `attach` record in the existing operation namespace reserves the canonical request, original
+origin, new workspace and fresh binding/generation/draft IDs before materialisation. It is also the committed binding
+record; there is no secondary binding index or receipt store. Identical scoped requests replay that record without
+recopying edited committed drafts. Changed semantics or workspace, and operation IDs already used by create or publish,
+conflict. Cooperating callers share the existing namespace limits and native fences. Publication inspection remains
+publication-only.
+
+The operation and reserved clone retain the exact published source and its library bundle in the existing reference
+ledger. `Drafts.cloneVersionReserved` requires a reserved ID, resumes only a complete owner/source-matching clone, and
+installs new clones through exclusive staging outside final commit locks. Unknown final partials remain preserved and
+rejected; abandoned temporary generations are not adopted. Source reads use the existing verified, lease-pinned reader.
+Bulk materialisation runs after releasing the reference fence.
+
+The atomic replacement of the reserved record with its committed state is the attachment commit point. A synchronous
+`ReferenceAttachmentGate.validate` must freshly check the original session, ancestry and runtime lifetime immediately
+before installation, with no intervening await. Confirmed commits win over cancellation, lock errors or failed
+consumption. Consumption is idempotent notification, not Pi recording; this surface invents no registry status. Public
+tool/API wiring, branch reconstruction and registry recording are separate integration work. Copy mode and checkout are
+not implemented here.
+
 ## Editable draft generations
 
 `Drafts` in `src/storage/drafts.ts` provides internal `create`, `reopen`, `cloneVersion` and `collect` methods. Supply
@@ -277,17 +306,20 @@ Formats other than `html`, including Markdown requests and persisted Markdown me
 
 Each exclusive `drafts/<id>/` generation contains private `metadata.json` outside its editable `files/` namespace. Empty
 drafts have no source version. Version clones read actual verified `PublishedReads` bytes, retain the source version and
-its bundle under the reference fence before installing metadata, and leave old drafts unchanged. Existing generations,
-unknown entries and failed partial installations are preserved, never adopted, repaired or overwritten. Caller-reserved
-IDs are allocations, not operation retry identities; reopen a completed generation rather than retrying creation over
-it. Failed clone installations can conservatively retain their source dependency.
+its bundle under the reference fence before installing metadata, and leave old drafts unchanged. Ordinary create/clone
+calls preserve existing generations, unknown entries and failed partial installations, never adopting, repairing or
+overwriting them. The explicit reservation-only helpers may resume a complete matching generation under their caller's
+durable operation reservation. Caller-reserved IDs alone are allocations, not operation retry identities; reopen a
+completed generation rather than retrying creation over it. Failed clone installations can conservatively retain their
+source dependency.
 
-Call these methods before binding/artefact commit locks. Cloning reads immutable bytes before taking the reference fence
-and then the per-draft native `locks/draft-<id>.lock` to allocate an exclusive root and retain its source. It releases
-both locks before reacquiring only the draft lock to materialise files into that same checked root. Bulk I/O never holds
-the reference fence. Other draft methods take only the draft lock. Future lifecycle cleanup must acquire the reference
-fence, if needed, **before** the draft lock; it must share that draft lock before removing a generation. No method
-re-enters `StoreRoot.run` or changes Pi's ordinary file tools.
+Call these methods before binding/artefact commit locks. Standalone `cloneVersion` reads immutable bytes before taking
+the reference fence and then the per-draft native `locks/draft-<id>.lock` to allocate an exclusive root and retain its
+source. It releases both locks before reacquiring only the draft lock to materialise files into that same checked root.
+Reserved clones retain their source first, then release the reference fence before scanning drafts or reading payloads.
+Bulk I/O runs without the reference fence. Create, reopen, inspect and collect take only the draft lock. Future
+lifecycle cleanup must acquire the reference fence, if needed, **before** the draft lock; it must share that draft lock
+before removing a generation. No method re-enters `StoreRoot.run` or changes Pi's ordinary file tools.
 
 `collect` returns `OwnedFiles`, with bounded before/after directory inventories, device/inode/type/size/timestamp checks
 and hashes of both reads. Returned bytes match the checked digests and are detached before downstream queuing. Authored

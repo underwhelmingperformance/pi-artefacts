@@ -6,6 +6,8 @@ import type { BindingCreateRecord } from "../domain/binding-create.ts";
 import { dataFields, fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { decodePublicationRecord } from "../domain/publication.ts";
 import type { PublicationRecord } from "../domain/publication.ts";
+import { decodeReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
+import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
@@ -16,7 +18,7 @@ import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { StoreRoot } from "./store-root.ts";
 
-export type StoredOperation = PublicationRecord | BindingCreateRecord;
+export type StoredOperation = PublicationRecord | BindingCreateRecord | ReferenceAttachmentRecord;
 
 export interface PublicationOperationLimits {
 	readonly entries: number;
@@ -146,15 +148,19 @@ export class PublicationNamespace {
 		try {
 			const value: unknown = JSON.parse(stored.text);
 			const kind = dataFields(value).get("kind");
-			const record =
-				kind === "create"
-					? decodeBindingCreateRecord(value, expected)
-					: decodePublicationRecord(value, expected, this.#root.modelLimits);
+			let record: StoredOperation | undefined = undefined;
+			if (kind === "create") {
+				record = decodeBindingCreateRecord(value, expected);
+			} else if (kind === "attach") {
+				record = decodeReferenceAttachmentRecord(value, expected);
+			} else {
+				record = decodePublicationRecord(value, expected, this.#root.modelLimits);
+			}
 			if (basename(this.#root.operationPaths(record.operation).record) !== name) {
 				throw new InputValidationError("Operation filename disagrees with scope");
 			}
 			if (
-				record.kind === "create" &&
+				(record.kind === "create" || record.kind === "attach") &&
 				record.result.binding.draft.directory !== join(this.#root.paths.drafts, record.result.binding.draft.id, "files")
 			) {
 				throw new InputValidationError("Reserved draft path disagrees with its store");

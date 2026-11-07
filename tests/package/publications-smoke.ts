@@ -19,6 +19,7 @@ import { Drafts } from "../../src/storage/drafts.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
+import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 
 const [directory] = process.argv.slice(2);
@@ -228,11 +229,45 @@ try {
 			await readFile(join(created.binding.draft.directory, created.binding.draft.entryFile), "utf8"),
 			"",
 		);
+		const attach = {
+			operationId: newOperationId(),
+			origin: { sessionId: "attached", consumerId: "attached-consumer", anchorEntryId: "attached-anchor" },
+			workspaceId: "attached-workspace",
+			request: { mode: "reference", ref: result.version.ref, feedback: "consumer" },
+		};
+		const attachmentGate = { validate: () => true, consume: () => {} };
+		const attached = await restarted.run((scope) =>
+			new ReferenceAttachments(restarted, attachmentGate).attach(attach, scope),
+		);
+		assert.deepStrictEqual(attached.binding.selectedVersion, result.version.ref);
+		assert.deepStrictEqual(attached.binding.draft.sourceVersion, result.version.ref);
+		assert.deepStrictEqual(attached.binding.feedback, {
+			kind: "consumer",
+			sessionId: "attached",
+			bindingId: attached.binding.id,
+			consumerId: "attached-consumer",
+		});
+		assert.notStrictEqual(attached.binding.id, currentBinding.id);
+		assert.strictEqual(
+			await readFile(join(attached.binding.draft.directory, "index.html"), "utf8"),
+			"offline publication",
+		);
+		await writeFile(join(attached.binding.draft.directory, "index.html"), "edited attached draft");
 		const createRestart = await StoreRoot.open(restarted.path);
 		try {
 			assert.deepStrictEqual(
 				await createRestart.run((scope) => new BindingCreates(createRestart, createGate).create(create, scope)),
 				created,
+			);
+			assert.deepStrictEqual(
+				await createRestart.run((scope) =>
+					new ReferenceAttachments(createRestart, { validate: () => false, consume: () => {} }).attach(attach, scope),
+				),
+				attached,
+			);
+			assert.strictEqual(
+				await readFile(join(attached.binding.draft.directory, "index.html"), "utf8"),
+				"edited attached draft",
 			);
 		} finally {
 			await createRestart.close();
@@ -244,6 +279,13 @@ try {
 				replay: true,
 				captureIndependent: true,
 				create: { entryFile: created.binding.draft.entryFile, feedback: created.binding.feedback.kind, replay: true },
+				attachment: {
+					entryFile: attached.binding.draft.entryFile,
+					feedback: attached.binding.feedback.kind,
+					selectedVersion: attached.binding.selectedVersion.version,
+					replay: true,
+					edited: true,
+				},
 				drafts: { entryFile: draft.entryFile, source: "offline draft", clonedVersion: cloned.sourceVersion?.version },
 			}),
 		);

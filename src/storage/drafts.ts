@@ -18,7 +18,7 @@ import type { DraftOwner, DraftRecord } from "../domain/draft.ts";
 import { InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { OwnedFiles } from "../domain/owned-files.ts";
 import { publicationFields } from "../domain/publication.ts";
-import { referenceRef } from "../domain/retained-reference.ts";
+import { referenceRef, sameReference } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
@@ -41,7 +41,7 @@ import { referenceFailure } from "./reference-fence.ts";
 import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
 import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
-import { checkTreeCancellation } from "./sealed-tree.ts";
+import { checkTreeCancellation, verifySealedTree } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface DraftInspection {
@@ -214,6 +214,90 @@ export class Drafts {
 		);
 	}
 
+	/** Only a durable attachment reservation may resume its complete, owner-matching version clone. */
+	cloneVersionReserved(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		const input = validateInput(() => {
+			const fields = publicationFields(value, ["id", "owner", "ref"]);
+			return { ...allocation(fields), ref: referenceRef(fields.get("ref")) };
+		});
+		return this.#root.track(admission, () =>
+			runIoScope(async (cloneScope) => {
+				const reserved = await new RetainedReferences(this.#root).run(cloneScope, async (fence, referenceScope) => {
+					await fence.retainPublished({
+						id: `draft:${input.id}`,
+						owner: {
+							kind: "draft",
+							sessionId: input.owner.sessionId,
+							draftId: input.id,
+							generation: input.owner.generation,
+							recordId: input.owner.bindingId,
+						},
+						ref: input.ref,
+					});
+					const manifest = await readReferenceManifest(this.#root, input.ref, referenceScope);
+					if (!manifest) {
+						throw new StorageRecordError("draft source", new InputValidationError("Missing source manifest"));
+					}
+					return { ...input, format: manifest.format };
+				});
+				const resumed = await this.#locked(input.id, cloneScope, (scope) => this.#resumeVersion(reserved, scope));
+				if (resumed) {
+					return resumed;
+				}
+				// The durable draft reference protects the source across the independently pinned content read.
+				const read = await new PublishedReads(this.#root).read({ ref: input.ref }, cloneScope);
+				const files = new OwnedFiles(
+					read.files.map(({ info, data }) => ({ path: info.path, content: { kind: "bytes", data } })),
+					this.#root.fileLimits,
+				);
+				checkDraftPaths(
+					OwnedFiles.inventoryOf(files).map((file) => file.path),
+					reserved.format,
+				);
+				return this.#locked(input.id, cloneScope, async (scope) => {
+					const existing = await this.#resumeVersion(reserved, scope);
+					return existing ?? this.#installReserved(reserved, files, scope, input.ref);
+				});
+			}, admission.signal),
+		);
+	}
+
+	async #resumeVersion(
+		input: NewDraft & { readonly ref: NonNullable<DraftRecord["sourceVersion"]> },
+		scope: LockScope,
+	): Promise<DraftSnapshot | undefined> {
+		const exists = await lstat(join(this.#root.paths.drafts, input.id)).then(
+			() => true,
+			(error: unknown) => {
+				if (hasFileErrorCode(error, "ENOENT")) {
+					return false;
+				}
+				throw errorCause(error);
+			},
+		);
+		if (!exists) {
+			return undefined;
+		}
+		const checked = await this.#open(input.id, input.owner, scope);
+		if (
+			checked.record.format !== input.format ||
+			!checked.record.sourceVersion ||
+			!sameReference(checked.record.sourceVersion, input.ref)
+		) {
+			throw new DraftConflictError(input.id);
+		}
+		await collectDraftDirectory(
+			checked.files,
+			input.format,
+			this.#root.fileLimits,
+			this.#limits,
+			this.#sourceIo,
+			scope.signal,
+		);
+		await checked.verify();
+		return snapshot(checked.record, checked.files);
+	}
+
 	inspect(value: unknown, admission: LockScope): Promise<DraftInspection> {
 		const id = validateInput(() => {
 			const fields = publicationFields(value, ["id"]);
@@ -329,7 +413,12 @@ export class Drafts {
 		return drafts.child(id);
 	}
 
-	async #installReserved(input: NewDraft, files: OwnedFiles, scope: LockScope): Promise<DraftSnapshot> {
+	async #installReserved(
+		input: NewDraft,
+		files: OwnedFiles,
+		scope: LockScope,
+		sourceVersion?: DraftRecord["sourceVersion"],
+	): Promise<DraftSnapshot> {
 		const ancestor = await ManagedDirectory.admit(this.#root.path);
 		const temporary = await ancestor.child("temporary");
 		const drafts = await ancestor.child("drafts");
@@ -339,9 +428,9 @@ export class Drafts {
 		const generation = await temporary.child(basename(stagingPath));
 		let installed = false;
 		try {
-			await this.#install(input, files, scope, undefined, generation);
+			await this.#install(input, files, scope, sourceVersion, generation);
 			const checked = await this.#open(input.id, input.owner, scope, generation);
-			const collected = await collectDraftDirectory(
+			await collectDraftDirectory(
 				checked.files,
 				input.format,
 				this.#root.fileLimits,
@@ -351,14 +440,14 @@ export class Drafts {
 			);
 			if (
 				checked.record.format !== input.format ||
-				checked.record.sourceVersion !== undefined ||
-				JSON.stringify(OwnedFiles.inventoryOf(collected)) !== JSON.stringify(OwnedFiles.inventoryOf(files))
+				JSON.stringify(checked.record.sourceVersion) !== JSON.stringify(sourceVersion)
 			) {
 				throw new StorageRecordError(
 					"draft generation",
 					new InputValidationError("Staged draft disagrees with its reservation"),
 				);
 			}
+			await verifySealedTree(checked.files, OwnedFiles.inventoryOf(files), this.#root.fileLimits, scope.signal);
 			await checked.verify();
 			await drafts.verify();
 			checkTreeCancellation(path, scope.signal);
