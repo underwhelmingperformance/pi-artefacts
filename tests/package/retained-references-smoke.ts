@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
+import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { LibraryBundles, libraryBundleInfo } from "../../src/storage/library-bundles.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
@@ -146,13 +148,50 @@ try {
 	);
 	assert.equal(snapshot.revision, 2);
 	assert.deepStrictEqual(snapshot.tombstones, { revision: 1, refs: [{ artefactId: artefact.value, version: 2 }] });
-	console.log(
-		JSON.stringify({
-			kinds: snapshot.records.map((record) => record.owner.kind),
-			historyCoverage: snapshot.historyCoverage,
-			tombstones: snapshot.tombstones.refs.length,
-		}),
+	const [reference] = snapshot.records;
+	if (!reference) {
+		throw new Error("Expected smoke publication reference");
+	}
+	const active = new ActiveUses(restarted);
+	const used = await restarted.run((admission) =>
+		active.use(admission, reference.target.ref, (record, scope) =>
+			scope.track(() => readFile(join(restarted.versionPath(record.ref), "files", "index.html"), "utf8")),
+		),
 	);
+	assert.equal(used, "offline");
+	assert.deepStrictEqual(await restarted.run((scope) => active.fenced(scope, (fence) => fence.inspect())), {
+		schemaVersion: 1,
+		storageId: restarted.identity.storageId,
+		revision: 2,
+		records: [],
+	});
+	const pin = active.prepare(reference.target.ref);
+	const receipt = await restarted.run((scope) => active.fenced(scope, (fence) => fence.acquire(pin)));
+	await restarted.close();
+	const reaper = await StoreRoot.open(root.path);
+	try {
+		const reaped = await reaper.run((scope) => new ActiveUses(reaper).fenced(scope, (fence) => fence.reap()));
+		assert.deepStrictEqual(reaped, { revision: 4, removed: [receipt.record] });
+		assert.deepStrictEqual(
+			await reaper.run((scope) => new ActiveUses(reaper).fenced(scope, (fence) => fence.inspect())),
+			{
+				schemaVersion: 1,
+				storageId: reaper.identity.storageId,
+				revision: 4,
+				records: [],
+			},
+		);
+		console.log(
+			JSON.stringify({
+				kinds: snapshot.records.map((record) => record.owner.kind),
+				historyCoverage: snapshot.historyCoverage,
+				tombstones: snapshot.tombstones.refs.length,
+				activeUses: { used, reaped: reaped.removed.length },
+			}),
+		);
+	} finally {
+		await reaper.close();
+	}
 } finally {
 	await restarted.close();
 }

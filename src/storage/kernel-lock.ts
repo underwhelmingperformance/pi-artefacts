@@ -1,8 +1,15 @@
+/// <reference lib="esnext.error" />
+
+import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+import { parseRuntimeLeaseFileIdentity, sameRuntimeLeaseFile } from "../domain/runtime-lease.ts";
+import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import {
 	errorCause,
+	ExistingLockIdentityMismatchError,
+	ForeignRuntimeAdmissionError,
 	LeaseClosedError,
 	LockCancelledError,
 	LockDeviceMismatchError,
@@ -29,6 +36,7 @@ export interface LockScope {
 }
 
 export interface KernelLock {
+	readonly ownedFileIdentity?: () => RuntimeLeaseFileIdentity;
 	readonly run: <Value>(
 		operation: (scope: LockScope) => Promise<Value>,
 		signal?: Readonly<AbortSignal>,
@@ -41,8 +49,8 @@ export type LockState = "held" | "free";
 export type ExistingLockState = "missing" | LockState;
 
 export interface ExistingLockProbe {
-	/** Only "free" proves acquisition through an independently opened existing descriptor. */
-	readonly probeExisting: (path: string) => Promise<ExistingLockState>;
+	/** Only "free" proves independent existing-descriptor acquisition; expected identity must match that descriptor. */
+	readonly probeExisting: (path: string, expected?: RuntimeLeaseFileIdentity) => Promise<ExistingLockState>;
 }
 
 export interface KernelLockProvider {
@@ -68,16 +76,38 @@ interface LocalTurn {
 	readonly resolve: () => void;
 }
 
+const scopeContext = new AsyncLocalStorage<IoScope>();
+const scopeOwners = new WeakMap<LockScope, LockScopeOwner>();
+
 class IoScope implements LockScope {
 	readonly signal: Readonly<AbortSignal> | undefined;
 	readonly #pending: Promise<unknown>[] = [];
+	readonly #owner: LockScopeOwner | undefined;
 	#closing = false;
 
-	constructor(signal: Readonly<AbortSignal> | undefined) {
+	constructor(signal: Readonly<AbortSignal> | undefined, owner?: LockScopeOwner) {
 		this.signal = signal;
+		this.#owner = owner;
+		if (owner) {
+			scopeOwners.set(this, owner);
+			Object.freeze(this);
+		}
 	}
 
 	track<Value>(operation: () => Promise<Value>): Promise<Value> {
+		return this.#register(() =>
+			this.#owner ? runScoped(() => operation(), this.signal, this.#owner) : execute(operation),
+		);
+	}
+
+	admit<Value>(
+		operation: (scope: LockScope) => Promise<Value>,
+		signal: Readonly<AbortSignal> | undefined,
+	): Promise<Value> {
+		return this.#register(() => runScoped(operation, signal, this.#owner));
+	}
+
+	#register<Value>(operation: () => Promise<Value>): Promise<Value> {
 		if (this.#closing) {
 			return Promise.reject(new LeaseClosedError());
 		}
@@ -99,27 +129,99 @@ function execute<Value>(operation: () => Promise<Value>): Promise<Value> {
 	return Promise.try(operation);
 }
 
-async function runScoped<Value>(
+export function runIoScope<Value>(
 	operation: (scope: LockScope) => Promise<Value>,
 	signal: Readonly<AbortSignal> | undefined,
 ): Promise<Value> {
+	const parent = scopeContext.getStore();
+	return parent ? parent.admit(operation, signal) : runScoped(operation, signal);
+}
+
+export class LockScopeOwner {
+	run<Value>(
+		lock: KernelLock,
+		operation: (scope: LockScope) => Promise<Value>,
+		signal?: Readonly<AbortSignal>,
+	): Promise<Value> {
+		// A new lifetime admission must not inherit a different runtime's scope.
+		return scopeContext.exit(() => lock.run(() => runScoped(operation, signal, this), signal));
+	}
+
+	track<Value>(scope: LockScope, operation: () => Promise<Value>): Promise<Value> {
+		if (scopeOwners.get(scope) !== this) {
+			return Promise.reject(new ForeignRuntimeAdmissionError());
+		}
+		return scope.track(operation);
+	}
+}
+
+async function runScoped<Value>(
+	operation: (scope: LockScope) => Promise<Value>,
+	signal: Readonly<AbortSignal> | undefined,
+	owner?: LockScopeOwner,
+): Promise<Value> {
 	// Admit the operation before user code can request closure.
 	await Promise.resolve();
-	const scope = new IoScope(signal);
-	const [result] = await Promise.allSettled([execute(() => operation(scope))]);
+	const scope = new IoScope(signal, owner);
+	const invoke = () => execute(() => operation(scope));
+	const [result] = await Promise.allSettled([owner ? scopeContext.run(scope, invoke) : invoke()]);
 	const failures = await scope.drain();
 	if (result.status === "rejected") {
-		throw scopedFailure(errorCause(result.reason), failures);
+		throw scopedFailure(errorCause(result.reason), failures, owner !== undefined);
 	}
 	const [primary, ...secondary] = failures;
 	if (primary) {
-		throw scopedFailure(primary, secondary);
+		throw scopedFailure(primary, secondary, owner !== undefined);
 	}
 	return result.value;
 }
 
-function scopedFailure(primary: Readonly<Error>, trackedFailures: readonly Readonly<Error>[]): Error {
-	const failures = [...new Set([primary, ...trackedFailures])];
+function containsFailure(primary: Readonly<Error>, target: Readonly<Error>): boolean {
+	const pending = [primary];
+	const visited = new Set<Readonly<Error>>();
+	while (pending.length > 0) {
+		const current = pending.pop();
+		if (!current || visited.has(current)) {
+			continue;
+		}
+		if (current === target) {
+			return true;
+		}
+		visited.add(current);
+		if (!Error.isError(current)) {
+			continue;
+		}
+		try {
+			const { cause } = current;
+			if (Error.isError(cause)) {
+				pending.push(cause);
+			}
+		} catch {
+			// A failed cause lookup must not prevent inspection of aggregate members.
+		}
+		try {
+			if (current instanceof AggregateError) {
+				current.errors.forEach((error: unknown) => {
+					if (Error.isError(error)) {
+						pending.push(error);
+					}
+				});
+			}
+		} catch {
+			// Unclassifiable errors still belong to the original failure; inspection must not replace them.
+		}
+	}
+	return false;
+}
+
+function scopedFailure(
+	primary: Readonly<Error>,
+	trackedFailures: readonly Readonly<Error>[],
+	descendants: boolean,
+): Error {
+	// Joined native descendants can report a failure already represented in the callback error.
+	const secondary = descendants ? trackedFailures.filter((error) => !containsFailure(primary, error)) : trackedFailures;
+	const failures = [...new Set([primary, ...secondary])];
 	return failures.length === 1
 		? primary
 		: new AggregateError(failures, "Lock callback and tracked I/O failed", { cause: primary });
@@ -147,20 +249,29 @@ class HeldKernelLock implements KernelLock {
 	readonly #path: string;
 	readonly #handle: KernelLockHandle;
 	readonly #releaseTurn: () => void;
+	readonly #identity: RuntimeLeaseFileIdentity;
 	readonly #active = new Set<Promise<unknown>>();
 	#closing: Promise<void> | undefined;
 
-	constructor(path: string, handle: Readonly<KernelLockHandle>, releaseTurn: () => void) {
+	constructor(
+		path: string,
+		handle: Readonly<KernelLockHandle>,
+		releaseTurn: () => void,
+		identity: RuntimeLeaseFileIdentity,
+	) {
 		this.#path = path;
 		this.#handle = handle;
 		this.#releaseTurn = releaseTurn;
+		this.#identity = { ...identity };
 	}
+
+	readonly ownedFileIdentity = (): RuntimeLeaseFileIdentity => ({ ...this.#identity });
 
 	run<Value>(operation: (scope: LockScope) => Promise<Value>, signal?: Readonly<AbortSignal>): Promise<Value> {
 		if (this.#closing) {
 			return Promise.reject(new LeaseClosedError());
 		}
-		const pending = runScoped(operation, signal);
+		const pending = runIoScope(operation, signal);
 		this.#active.add(pending);
 		void this.#forget(pending);
 		return pending;
@@ -270,13 +381,15 @@ export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 			await verifyParent(admitted, this.#io);
 			handle = await this.#io.open(canonical, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
 			await this.#acquireDescriptor(admitted, handle, wait);
+			const descriptor = await handle.stat({ bigint: true });
+			const identity = parseRuntimeLeaseFileIdentity({ device: String(descriptor.dev), inode: String(descriptor.ino) });
 			await verifyInode(canonical, handle, this.#io);
 			await verifyParent(admitted, this.#io);
 			checkCancelled(canonical, wait.signal);
 			if (waitMs > 0 && this.#io.now() > wait.deadline) {
 				throw new LockTimeoutError(canonical, waitMs);
 			}
-			return new HeldKernelLock(canonical, handle, release);
+			return new HeldKernelLock(canonical, handle, release, identity);
 		} catch (error) {
 			const primary =
 				error instanceof LockCancelledError || error instanceof LockTimeoutError || error instanceof StorageIoError
@@ -373,7 +486,8 @@ export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 		return state === "missing" ? "free" : state;
 	}
 
-	async probeExisting(path: string): Promise<ExistingLockState> {
+	async probeExisting(path: string, expected?: RuntimeLeaseFileIdentity): Promise<ExistingLockState> {
+		const expectedIdentity = expected === undefined ? undefined : parseRuntimeLeaseFileIdentity(expected);
 		const admitted = await this.#path(path);
 		const { path: canonical } = admitted;
 		let handle: KernelLockHandle | undefined = undefined;
@@ -385,6 +499,13 @@ export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 					handle = await this.#io.open(canonical, constants.O_RDWR | constants.O_NOFOLLOW);
 					await verifyDevice(canonical, handle, admitted.device);
 					await verifyParent(admitted, this.#io);
+					if (expectedIdentity) {
+						const descriptor = await handle.stat({ bigint: true });
+						const actual = { device: String(descriptor.dev), inode: String(descriptor.ino) };
+						if (!sameRuntimeLeaseFile(expectedIdentity, actual)) {
+							throw new ExistingLockIdentityMismatchError(canonical, expectedIdentity, actual);
+						}
+					}
 					const state = this.#nativeLocks.tryLock(handle.fd) ? "free" : "held";
 					await verifyInode(canonical, handle, this.#io);
 					await verifyParent(admitted, this.#io);
@@ -394,7 +515,7 @@ export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 						await verifyParent(admitted, this.#io);
 						return "missing";
 					}
-					if (error instanceof StorageIoError) {
+					if (error instanceof StorageIoError || error instanceof ExistingLockIdentityMismatchError) {
 						throw error;
 					}
 					throw new StorageIoError(canonical, errorCause(error));

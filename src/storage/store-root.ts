@@ -5,6 +5,7 @@ import { isAbsolute, join, parse, resolve } from "node:path";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeStorageIdentity, operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
@@ -50,6 +51,7 @@ export interface StorePaths {
 	readonly libraries: string;
 	readonly operations: string;
 	readonly references: string;
+	readonly activeUses: string;
 	readonly tombstones: string;
 	readonly exports: string;
 	readonly caches: string;
@@ -88,6 +90,7 @@ function storePaths(root: string): StorePaths {
 		libraries: join(root, "libraries"),
 		operations: join(root, "operations"),
 		references: join(root, "references"),
+		activeUses: join(root, "active-uses"),
 		tombstones: join(root, "tombstones"),
 		exports: join(root, "exports"),
 		caches: join(root, "caches"),
@@ -418,6 +421,14 @@ export class StoreRoot {
 
 	get leaseId(): string {
 		return this.#lease.id;
+	}
+
+	get leaseFileIdentity(): RuntimeLeaseFileIdentity {
+		return this.#lease.ownedFileIdentity();
+	}
+
+	track<Value>(scope: LockScope, operation: () => Promise<Value>): Promise<Value> {
+		return this.#lease.track(scope, operation);
 	}
 
 	run<Value>(operation: (scope: LockScope) => Promise<Value>, signal?: Readonly<AbortSignal>): Promise<Value> {

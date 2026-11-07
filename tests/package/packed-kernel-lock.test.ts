@@ -143,7 +143,7 @@ describe("packed kernel locks", () => {
 			expect({ capture, envelope, bundle, references }).toStrictEqual({
 				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },
 				references: {
-					stdout: `${JSON.stringify({ kinds: ["operation", "history"], historyCoverage: "unknown", tombstones: 1 })}\n`,
+					stdout: `${JSON.stringify({ kinds: ["operation", "history"], historyCoverage: "unknown", tombstones: 1, activeUses: { used: "offline", reaped: 1 } })}\n`,
 					stderr: "",
 				},
 				bundle: {

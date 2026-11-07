@@ -1,0 +1,157 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { ActiveUses } from "../../src/storage/active-uses.ts";
+import { LeaseClosedError } from "../../src/storage/errors.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { LockScope } from "../../src/storage/kernel-lock.ts";
+import { ReferenceProtectionError, RetainedReferences } from "../../src/storage/retained-references.ts";
+import { probeExistingRuntimeLease, readExistingRuntimeLeaseIdentity } from "../../src/storage/runtime-lease.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
+import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
+
+describe("lease-owned active uses", () => {
+	it("pins an exact non-head version and its own manifest bundle without locking bulk I/O", async () => {
+		await withReferenceStore(async (root) => {
+			const first = await seedReferenceVersion(root, "first");
+			const second = await seedReferenceVersion(root, "second");
+			const uses = new ActiveUses(root);
+			await root.run((admission) =>
+				uses.use(admission, first.version.ref, async (record) => {
+					expect(record).toStrictEqual({
+						id: record.id,
+						storageId: root.identity.storageId,
+						ownerNonce: root.leaseId,
+						ownerFile: await readExistingRuntimeLeaseIdentity(root.paths.leases, root.leaseId),
+						ref: first.version.ref,
+						libraryBundleId: first.version.libraryBundleId,
+					});
+					expect(record.libraryBundleId).not.toBe(second.version.libraryBundleId);
+					await expect(new KernelLocks().probe(join(root.paths.locks, "references.lock"))).resolves.toBe("free");
+					await expect(
+						root.run((scope) => uses.fenced(scope, (fence) => fence.assertUnpinned(first.version.ref))),
+					).rejects.toStrictEqual(new ReferenceProtectionError("active-use", first.version.ref));
+					await expect(uses.fenced(admission, (fence) => fence.inspect())).resolves.toStrictEqual({
+						schemaVersion: 1,
+						storageId: root.identity.storageId,
+						revision: 1,
+						records: [record],
+					});
+				}),
+			);
+			await expect(root.run((scope) => uses.fenced(scope, (fence) => fence.inspect()))).resolves.toStrictEqual({
+				schemaVersion: 1,
+				storageId: root.identity.storageId,
+				revision: 2,
+				records: [],
+			});
+		});
+	});
+
+	it("replays exact own acquisition and release, rejecting another runtime's capability", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const uses = new ActiveUses(root);
+			const pin = uses.prepare(version.ref);
+			const receipt = await root.run((scope) => uses.fenced(scope, (fence) => fence.acquire(pin)));
+			await expect(root.run((scope) => uses.fenced(scope, (fence) => fence.acquire(pin)))).resolves.toStrictEqual(
+				receipt,
+			);
+			const expected = structuredClone(receipt);
+			Object.assign(receipt.record.ref, { version: 99 });
+			const inspected = await root.run((scope) => uses.fenced(scope, (fence) => fence.inspect()));
+			Object.assign(inspected.records, { length: 0 });
+			await expect(root.run((scope) => uses.fenced(scope, (fence) => fence.acquire(pin)))).resolves.toStrictEqual(
+				expected,
+			);
+			const other = await StoreRoot.open(root.path);
+			try {
+				await expect(
+					other.run((scope) => new ActiveUses(other).fenced(scope, (fence) => fence.release(pin))),
+				).rejects.toStrictEqual(new TypeError("Pin does not belong to this runtime and store"));
+				await root.run((scope) =>
+					uses.fenced(scope, async (fence) => {
+						await expect(fence.release(pin)).resolves.toStrictEqual({ revision: 2 });
+						await expect(fence.release(pin)).resolves.toStrictEqual({ revision: 2 });
+					}),
+				);
+			} finally {
+				await other.close();
+			}
+		});
+	});
+
+	it("drains detached use and late writes, then releases while the incoming admission is closing", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const uses = new ActiveUses(root);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const late = join(root.paths.temporary, "late-use");
+			const escaped = Promise.withResolvers<LockScope>();
+			const pending = root.run((admission) => {
+				escaped.resolve(admission);
+				void uses.use(admission, version.ref, (_record, scope) => {
+					void scope.track(async () => {
+						entered.resolve();
+						await release.promise;
+						await writeFile(late, "late");
+					});
+					return Promise.resolve();
+				});
+				return Promise.resolve("early");
+			});
+			await entered.promise;
+			const escapedScope = await escaped.promise;
+			await expect(escapedScope.track(() => Promise.resolve())).rejects.toStrictEqual(new LeaseClosedError());
+			const closing = root.close();
+			await expect(probeExistingRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+			release.resolve();
+			await expect(pending).resolves.toBe("early");
+			await closing;
+			await expect(readFile(late, "utf8")).resolves.toBe("late");
+			await expect(probeExistingRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+			const restarted = await StoreRoot.open(root.path);
+			try {
+				await expect(
+					restarted.run((scope) => new ActiveUses(restarted).fenced(scope, (fence) => fence.inspect())),
+				).resolves.toStrictEqual({
+					schemaVersion: 1,
+					storageId: root.identity.storageId,
+					revision: 2,
+					records: [],
+				});
+			} finally {
+				await restarted.close();
+			}
+		});
+	});
+
+	it("rejects unlisted and CONTROLLED protocol tombstoned manifest members", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const uses = new ActiveUses(root);
+			await expect(
+				root.run((scope) => uses.use(scope, { ...version.ref, version: 2 }, async () => {})),
+			).rejects.toStrictEqual(
+				new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member")),
+			);
+			await root.run((scope) =>
+				new RetainedReferences(root).run(scope, async () => {
+					await writeFile(
+						join(root.paths.tombstones, "ledger.json"),
+						JSON.stringify({ schemaVersion: 1, storageId: root.identity.storageId, revision: 1, refs: [version.ref] }),
+						{ mode: 0o600 },
+					);
+				}),
+			);
+			await expect(root.run((scope) => uses.use(scope, version.ref, async () => {}))).rejects.toStrictEqual(
+				new ReferenceProtectionError("tombstoned", version.ref),
+			);
+		});
+	});
+});

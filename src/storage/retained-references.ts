@@ -1,6 +1,3 @@
-import { Buffer } from "node:buffer";
-import { join } from "node:path";
-
 import type { VersionRef } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parseLibraryBundleId } from "../domain/library-bundle.ts";
@@ -22,15 +19,16 @@ import type {
 	RetainedReferenceLimits,
 	VersionTombstones,
 } from "../domain/retained-reference.ts";
-import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import { StorageRecordError } from "../domain/storage-errors.ts";
 import { parseOperationKey } from "../domain/storage-model.ts";
+import { assertNoActiveUses, DEFAULT_ACTIVE_USE_LIMITS } from "./active-use-records.ts";
 import { nodeAtomicFileIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
-import { replaceAtomicText } from "./atomic-file.ts";
-import { CheckedJsonRecordReader } from "./checked-json-record.ts";
-import { errorCause, LeaseClosedError } from "./errors.ts";
 import type { LockOptions, LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
+import { referenceOptions, runReferenceFence, withReferenceMethods } from "./reference-fence.ts";
+import { ReferenceProtectionError } from "./reference-protection.ts";
+import { ReferenceSnapshotFile } from "./reference-snapshot.ts";
 import {
 	checkedPublishedReference,
 	checkPermanentReferenceClaim,
@@ -43,16 +41,7 @@ import type { StoreRoot } from "./store-root.ts";
 export { ReferenceConflictError, ReferenceLimitError } from "../domain/retained-reference.ts";
 export type { DurableReference, ReferenceOwner, RetainedReferenceLimits } from "../domain/retained-reference.ts";
 
-export class ReferenceProtectionError extends Error {
-	override readonly name = "ReferenceProtectionError";
-	readonly kind: "retained" | "published" | "tombstoned";
-	readonly ref: VersionRef;
-	constructor(kind: ReferenceProtectionError["kind"], ref: VersionRef) {
-		super("Version retention and tombstone evidence exclude this action");
-		this.kind = kind;
-		this.ref = { ...ref };
-	}
-}
+export { ReferenceProtectionError } from "./reference-protection.ts";
 
 export interface ReferenceReceipt {
 	readonly revision: number;
@@ -71,25 +60,8 @@ export interface ReferenceFence {
 	readonly tombstoneUnretained: (ref: unknown) => Promise<{ readonly revision: number; readonly ref: VersionRef }>;
 }
 
-function referenceFailure(primaryFailure: unknown, secondaryFailure: unknown, message: string): AggregateError {
-	const primary = errorCause(primaryFailure);
-	return new AggregateError([primary, errorCause(secondaryFailure)], message, { cause: primary });
-}
-
-async function verifyAfter<Value>(pending: Promise<Value>, verify: () => Promise<void>): Promise<Value> {
-	const [result] = await Promise.allSettled([pending]);
-	try {
-		await verify();
-	} catch (error) {
-		if (result.status === "rejected") {
-			throw referenceFailure(result.reason, error, "Reference work and identity verification failed");
-		}
-		throw errorCause(error);
-	}
-	if (result.status === "rejected") {
-		throw errorCause(result.reason);
-	}
-	return result.value;
+export interface RetainedReferencesOptions {
+	readonly activeUseLimits?: RetainedReferenceLimits;
 }
 
 interface LedgerState {
@@ -99,36 +71,29 @@ interface LedgerState {
 	readonly tombstoneDirectory: ManagedDirectory;
 }
 
-function atomicLeftover(name: string): boolean {
-	return /^\.atomic-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.tmp$/u.test(name);
-}
-
 /**
  * Acquire operation, reference fence, binding and artefact locks in that order, omitting unused locks. Supply the existing
  * store admission; never reacquire this fence or an already-owned artefact lock. Methods are sequential within
  * a callback (concurrent method calls reject), and cannot be started after the callback returns. Registered
  * methods and scope.track work drain before native release. Metadata admission is not full content verification.
- * Permanent version tombstones only; no deletion, library tombstones, history reconciliation or active-use pins.
+ * Permanent version tombstones only; no deletion, library tombstones or history reconciliation.
  */
 export class RetainedReferences {
 	readonly #root: StoreRoot;
 	readonly #limits: RetainedReferenceLimits;
-	readonly #io: AtomicFileIo;
-	readonly #reader: CheckedJsonRecordReader;
+	readonly #activeUseLimits: RetainedReferenceLimits;
+	readonly #snapshot: ReferenceSnapshotFile;
 
 	constructor(
 		root: StoreRoot,
 		limits: unknown = DEFAULT_RETAINED_REFERENCE_LIMITS,
 		io: AtomicFileIo = nodeAtomicFileIo,
+		options: RetainedReferencesOptions = {},
 	) {
 		this.#root = root;
 		this.#limits = parseReferenceLimits(limits);
-		this.#io = io;
-		this.#reader = new CheckedJsonRecordReader({
-			maximumBytes: this.#limits.snapshotBytes,
-			failure: (_kind, path, cause) =>
-				new StorageRecordError(path, cause ?? new InputValidationError("Missing or oversized ledger snapshot")),
-		});
+		this.#activeUseLimits = parseReferenceLimits(options.activeUseLimits ?? DEFAULT_ACTIVE_USE_LIMITS);
+		this.#snapshot = new ReferenceSnapshotFile("ledger.json", this.#limits, io);
 	}
 
 	run<Value>(
@@ -136,111 +101,36 @@ export class RetainedReferences {
 		use: (fence: ReferenceFence, scope: LockScope) => Promise<Value>,
 		options: LockOptions = {},
 	): Promise<Value> {
-		return admission.track(async () => {
-			const signal =
-				options.signal && admission.signal
-					? AbortSignal.any([options.signal, admission.signal])
-					: (options.signal ?? admission.signal);
-			const root = await ManagedDirectory.admit(this.#root.path);
-			const locks = await root.child("locks");
-			const prior = await locks.file("references.lock");
-			const lock = await this.#root.locks.acquire(
-				join(locks.path, "references.lock"),
-				signal ? { ...options, signal } : options,
-			);
-			const [result] = await Promise.allSettled([
-				Promise.try(async () => {
-					await prior?.();
-					const verifyLock = await locks.file("references.lock");
-					if (!verifyLock) {
-						throw new UnsafeStoreEntryError(locks.path);
-					}
-					return verifyAfter(
-						lock.run(async (scope) => {
-							let open = true;
-							let busy = false;
-							const invoke = <Result>(operation: () => Promise<Result>): Promise<Result> => {
-								if (!open) {
-									return Promise.reject(new LeaseClosedError());
-								}
-								return scope.track(async () => {
-									if (busy) {
-										throw new InputValidationError("Reference fence methods must be awaited sequentially");
-									}
-									busy = true;
-									try {
-										return await operation();
-									} finally {
-										busy = false;
-									}
-								});
-							};
-							const fence: ReferenceFence = Object.freeze({
+		return admission.track(() =>
+			runReferenceFence(
+				this.#root,
+				(scope) =>
+					withReferenceMethods(
+						scope,
+						(invoke): ReferenceFence =>
+							Object.freeze({
 								retainPublished: (input: unknown) => invoke(() => this.#retainPublished(input, scope)),
 								retainPendingPublication: (input: unknown) => invoke(() => this.#retainPending(input, scope)),
 								inspect: () => invoke(() => this.#inspect(scope)),
 								tombstoneUnretained: (ref: unknown) => invoke(() => this.#tombstone(ref, scope)),
-							});
-							try {
-								return await use(fence, scope);
-							} finally {
-								open = false;
-							}
-						}, signal),
-						verifyLock,
-					);
-				}),
-			]);
-			try {
-				await lock.close();
-			} catch (error) {
-				if (result.status === "rejected") {
-					throw referenceFailure(result.reason, error, "Reference fence and release failed");
-				}
-				throw errorCause(error);
-			}
-			if (result.status === "rejected") {
-				throw errorCause(result.reason);
-			}
-			return result.value;
-		});
-	}
-
-	async #namespace(directory: ManagedDirectory): Promise<readonly string[]> {
-		const names = await directory.names(this.#limits.namespaceEntries);
-		const results = await Promise.allSettled(
-			names.map(async (name) => {
-				if ((name !== "ledger.json" && !atomicLeftover(name)) || !(await directory.file(name))) {
-					throw new UnsafeStoreEntryError(directory.path);
-				}
-			}),
+							}),
+						use,
+					),
+				referenceOptions(admission, options),
+			),
 		);
-		const failures = results.flatMap((result) => (result.status === "rejected" ? [errorCause(result.reason)] : []));
-		if (failures.length > 1) {
-			throw new AggregateError(failures, "Reference namespace inspection failed", { cause: failures[0] });
-		}
-		if (failures[0]) {
-			throw failures[0];
-		}
-		if (names.length > 0 && !names.includes("ledger.json")) {
-			throw new StorageRecordError(directory.path, new InputValidationError("Partial ledger namespace"));
-		}
-		return names;
 	}
 
 	async #read(scope: LockScope): Promise<LedgerState> {
 		const ancestor = await ManagedDirectory.admit(this.#root.path);
 		const referenceDirectory = await ancestor.child("references");
 		const tombstoneDirectory = await ancestor.child("tombstones");
-		const read = async (directory: ManagedDirectory, field: "records" | "refs"): Promise<unknown> => {
-			const names = await this.#namespace(directory);
-			if (!names.includes("ledger.json")) {
-				return { schemaVersion: 1, storageId: this.#root.identity.storageId, revision: 0, [field]: [] };
-			}
-			const record = await this.#reader.read(directory, "ledger.json", scope);
-			await record.verify();
-			return record.value;
-		};
+		const read = (directory: ManagedDirectory, field: "records" | "refs"): Promise<unknown> =>
+			this.#snapshot.read(
+				directory,
+				{ schemaVersion: 1, storageId: this.#root.identity.storageId, revision: 0, [field]: [] },
+				scope,
+			);
 		const references = decodeReferenceSnapshot(
 			await read(referenceDirectory, "records"),
 			this.#root.identity.storageId,
@@ -258,32 +148,6 @@ export class RetainedReferences {
 			);
 		}
 		return { references, tombstones, referenceDirectory, tombstoneDirectory };
-	}
-
-	async #write(
-		directory: ManagedDirectory,
-		snapshot: ReferenceSnapshot | VersionTombstones,
-		scope: LockScope,
-	): Promise<void> {
-		const text = JSON.stringify(snapshot);
-		if (Buffer.byteLength(text, "utf8") > this.#limits.snapshotBytes) {
-			throw new ReferenceLimitError("snapshotBytes", this.#limits.snapshotBytes);
-		}
-		const names = await this.#namespace(directory);
-		// Atomic replacement creates one sibling file, including when replacing an existing snapshot.
-		if (names.length + 1 > this.#limits.namespaceEntries) {
-			throw new ReferenceLimitError("namespaceEntries", this.#limits.namespaceEntries);
-		}
-		await directory.verify();
-		await replaceAtomicText(
-			directory.path,
-			"ledger.json",
-			text,
-			scope.signal ? { signal: scope.signal } : {},
-			this.#io,
-		);
-		// Rename commits the mutation. Do not check cancellation after it.
-		await directory.verify();
 	}
 
 	#next(revision: number, count: number): number {
@@ -320,7 +184,7 @@ export class RetainedReferences {
 		}
 		const revision = this.#next(state.references.revision, state.references.records.length);
 		const replacement = { ...state.references, revision, records: [...state.references.records, record] };
-		await this.#write(state.referenceDirectory, replacement, scope);
+		await this.#snapshot.write(state.referenceDirectory, replacement, scope);
 		return { revision, record };
 	}
 
@@ -397,6 +261,7 @@ export class RetainedReferences {
 		if (state.tombstones.refs.some((entry) => sameReference(entry, ref))) {
 			return { revision: state.tombstones.revision, ref };
 		}
+		await assertNoActiveUses(this.#root, ref, scope, this.#activeUseLimits);
 		const claim = await readPermanentReferenceClaim(this.#root, ref, scope);
 		const manifest = await readReferenceManifest(this.#root, ref, scope);
 		if (manifest?.versions.some((entry) => sameReference(entry.ref, ref)) === true) {
@@ -407,7 +272,7 @@ export class RetainedReferences {
 		}
 		await checkUnlistedReferenceMetadata(this.#root, claim, scope);
 		const revision = this.#next(state.tombstones.revision, state.tombstones.refs.length);
-		await this.#write(
+		await this.#snapshot.write(
 			state.tombstoneDirectory,
 			{ ...state.tombstones, revision, refs: [...state.tombstones.refs, ref] },
 			scope,

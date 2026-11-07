@@ -80,15 +80,89 @@ Release the fence and artefact locks before those content operations. Pending ev
 conservatively after failure or restart; it never establishes publication.
 
 `tombstoneUnretained(ref)` installs permanent version-only tombstones under the same fence. Manifest membership, durable
-records and pending publication protection block it. Tombstones reject later retention. Unknown target metadata fails
-closed. There is no physical deletion, library tombstone, force bypass, cleanup confirmation, active-use pin or
-operation retirement here.
+records, active-use pins and pending publication protection block it. Tombstones reject later retention. Unknown target
+metadata fails closed. There is no physical deletion, library tombstone, force bypass, cleanup confirmation or operation
+retirement here.
 
 Defaults per snapshot are 4096 records, 8 MiB of UTF-8 JSON and 64 namespace entries, configurable through the
 constructor. Replacements reserve a sibling temporary-file slot even for existing snapshots. An empty namespace needs
 one entry for its first snapshot; replacing an existing snapshot needs two simultaneous entries. Recognised leftovers
 are preserved, while unknown entries and partial snapshots block mutation. Atomic rename commits a snapshot;
 cancellation after rename does not conceal it. No fsync, power-loss or privileged-tamper guarantee is claimed.
+
+## Lease-owned active uses
+
+`ActiveUses` in `src/storage/active-uses.ts` protects an exact published version and its manifest-derived bundle
+dependency, including non-head versions. It uses a separate private `active-uses/pins.json` snapshot, not a sixth
+durable reference kind. Each record includes the checked storage identity, a stable unique pin ID and the raw runtime
+process-instance nonce, not a public feedback lease ID. It also records the original lease device/inode as checked
+decimal strings, preserving native integer precision. Native acquisition captures that identity from the descriptor that
+actually acquired the lock; RuntimeLease retains a detached immutable copy. Pin acquisition compares the current
+pathname with that original evidence and rejects replacement, including replacement before the first pin. Custom lock
+providers must supply the native `ownedFileIdentity` capability for pins; absent evidence never falls back to pathname
+inspection. Legacy providers remain usable for generic root admissions.
+
+```ts
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const active = new ActiveUses(root);
+const result = await root.run((admission) =>
+  active.use(admission, ref, (pin, scope) =>
+    scope.track(() => readFile(join(root.versionPath(pin.ref), "files", "index.html"))),
+  ),
+);
+```
+
+Both `use` and `fenced` validate the actual supplied scope's private root/runtime provenance before registration or pin
+I/O. Foreign-runtime, cross-store and forwarding scope copies are rejected, including when ambient asynchronous context
+belongs to the requested root. Native operation scopes and tracked child scopes inherit provenance and join their
+complete work to the originating lifetime, including detached descendants. An independently entered runtime establishes
+its own scope ownership.
+
+`use` registers the whole acquire/use/release lifecycle once with the incoming admission. Acquisition checks manifest
+membership, publication operation, permanent claim, installed envelope and bundle metadata under the same native
+`references.lock` fence as tombstones. It releases that fence before calling the bulk read/render/export callback.
+Metadata admission does not hash payloads or implement a reader, renderer or exporter. The callback promise and any
+registered child work drain before pin removal; removal also drains before the runtime lease can close. Cancellation
+does not skip removal. Uncommitted cleanup failure preserves pin evidence; failures preserve actual error causes.
+
+For storage protocol integration, `prepare(ref)` creates a private-branded runtime/store-bound capability, and
+`fenced(admission, callback)` exposes sequential scoped `acquire`, `release`, `inspect`, `reap` and `assertUnpinned`
+methods. Exact acquisition and release replay without consuming capacity. Capabilities cannot be reconstructed from
+detached inspection records; release checks the entire original record and removes only that pin. Low-level callers must
+keep their lifetime admission active through use and release. Do not reacquire the fence or enter lifetime admission
+from a closing callback. Deletion guards authorise only the remainder of that same native fence acquisition, never later
+deletion. The unretained-tombstone path checks this guard in addition to its existing publication and durable-reference
+protection; referenced cleanup remains unimplemented.
+
+Reaping removes only ephemeral records whose existing owner lock is acquired through an independently opened descriptor
+using `probeExistingRuntimeLease`. A missing lease is not free evidence. The native probe checks the recorded
+device/inode against its actual independently opened descriptor before attempting the lock. Pathname checks before and
+after the probe supply additional conservative evidence. Copied files, replacement descriptors and conflicting inode
+evidence for one nonce cannot authorise reaping; a mismatch accompanied by a close failure still reports the actual
+failure. Missing, unknown, copied or corrupt evidence is preserved; probe and close failures fail closed. Strict free
+evidence is point-in-time, not permanent ownership: inspection, probes and atomic removal share the reference fence, and
+every new runtime uses a fresh nonce. No PID, age, heartbeat or timeout establishes owner death. Paused processes retain
+their native locks. Production never unlinks or replaces native lock files, and reaping never mutates durable history.
+
+Pin snapshot defaults are 4096 records, 8 MiB of UTF-8 JSON and 64 namespace entries, configurable with
+`ActiveUseOptions.limits`. Cooperating readers also have explicit budgets: `ActiveUseOptions.tombstoneLimits` applies to
+permanent tombstone inspection, and the fourth RetainedReferences constructor argument accepts `activeUseLimits` for pin
+inspection. Configure producer and reader budgets together; no reader infers larger bounds from disk. Defaults and
+earlier constructor calls remain supported.
+
+```ts
+const pins = { records: 4097, snapshotBytes: 9_437_184, namespaceEntries: 66 };
+const durable = { ...pins };
+const active = new ActiveUses(root, { limits: pins, tombstoneLimits: durable });
+const references = new RetainedReferences(root, durable, undefined, { activeUseLimits: pins });
+```
+
+Exceeding an explicitly configured cooperating budget still fails closed. The same conservative namespace and
+one-sibling-temp rules apply as for durable snapshots. Overflow never prunes pins. Reaping must commit its atomic
+replacement before deletion inspection can observe an unpinned version. These primitives provide process-crash
+consistency, not power-loss durability or protection against privileged local tampering.
 
 ## Licence
 

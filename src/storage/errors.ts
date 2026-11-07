@@ -1,5 +1,34 @@
 /// <reference lib="esnext.error" />
 
+import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
+
+export class ExistingLockIdentityMismatchError extends Error {
+	override readonly name = "ExistingLockIdentityMismatchError";
+	readonly path: string;
+	readonly expected: RuntimeLeaseFileIdentity;
+	readonly actual: RuntimeLeaseFileIdentity;
+	constructor(path: string, expected: RuntimeLeaseFileIdentity, actual: RuntimeLeaseFileIdentity) {
+		super("Existing lock descriptor differs from its recorded owner identity");
+		this.path = path;
+		this.expected = { ...expected };
+		this.actual = { ...actual };
+	}
+}
+
+export class ForeignRuntimeAdmissionError extends Error {
+	override readonly name = "ForeignRuntimeAdmissionError";
+	constructor() {
+		super("Admission does not belong to this runtime");
+	}
+}
+
+export class RuntimeLeaseEvidenceUnavailableError extends Error {
+	override readonly name = "RuntimeLeaseEvidenceUnavailableError";
+	constructor() {
+		super("Runtime lease provider supplies no owned descriptor identity");
+	}
+}
+
 export class StorageIoError extends Error {
 	override readonly name = "StorageIoError";
 	override readonly cause: Error;

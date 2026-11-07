@@ -1,10 +1,9 @@
-import { fork, spawn } from "node:child_process";
+import { fork } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { text } from "node:stream/consumers";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -13,27 +12,9 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { ExistingLockProbe } from "../../src/storage/kernel-lock.ts";
 import { RuntimeLease, probeExistingRuntimeLease, probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { createTestProcess } from "../harness/process.ts";
+import { waitForSuspension } from "./process-suspension.ts";
 
 const nullValue: unknown = JSON.parse("null");
-
-async function processState(ownerPid: number | undefined): Promise<string> {
-	const process = createTestProcess(() => spawn("ps", ["-o", "state=", "-p", String(ownerPid)]));
-	const exited: Promise<readonly unknown[]> = once(process, "exit");
-	const state = await text(process.stdout);
-	const [code] = await exited;
-	if (code !== 0) {
-		throw new Error("Could not observe owner process state");
-	}
-	return state;
-}
-
-async function waitForSuspension(ownerPid: number | undefined, signal: Readonly<AbortSignal>): Promise<void> {
-	signal.throwIfAborted();
-	const state = await processState(ownerPid);
-	if (!state.includes("T")) {
-		await waitForSuspension(ownerPid, signal);
-	}
-}
 
 async function temporaryDirectory(test: (directory: string) => Promise<void>): Promise<void> {
 	const directory = await mkdtemp(join(tmpdir(), "artefacts-lease-"));
