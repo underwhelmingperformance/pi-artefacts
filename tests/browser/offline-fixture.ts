@@ -10,6 +10,7 @@ import type { BrowserContext } from "@playwright/test";
 import type { FileInfo } from "../../src/api/types.ts";
 import type { OfflineLibraryEntrypoints } from "../../src/offline-libraries/assets.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
+import type { RendererResourceUrls, RenderResult } from "../../src/render/types.ts";
 import { fixtureDocuments } from "./documents.ts";
 
 interface OfflineFixture {
@@ -17,6 +18,8 @@ interface OfflineFixture {
 	readonly entrypoints: OfflineLibraryEntrypoints;
 	readonly inventory: readonly FileInfo[];
 	readonly loaded: readonly string[];
+	readonly resourceUrls: RendererResourceUrls;
+	readonly serveRendered: (result: RenderResult) => string;
 }
 
 export function assertOffline(attempts: readonly string[]): void {
@@ -77,6 +80,17 @@ async function verifyResponses(reads: readonly (() => Promise<void>)[]): Promise
 export const test = base.extend<{ assets: OfflineFixture }>({
 	assets: async ({ context, page }, use) => {
 		const catalogue = await loadOfflineLibraries();
+		const bundlePath = "/rendered-fixture/versions/1/bundles/current-catalogue/";
+		const resourceUrls: RendererResourceUrls = {
+			mermaid: `${bundlePath}${catalogue.entrypoints.mermaid}`,
+			chartjs: `${bundlePath}${catalogue.entrypoints.chartjs}`,
+			d3: `${bundlePath}${catalogue.entrypoints.d3}`,
+			highlight: `${bundlePath}${catalogue.entrypoints.highlight}`,
+			highlightLightCss: `${bundlePath}${catalogue.entrypoints.highlightLightCss}`,
+			highlightDarkCss: `${bundlePath}${catalogue.entrypoints.highlightDarkCss}`,
+			katex: `${bundlePath}${catalogue.entrypoints.katex}`,
+			katexCss: `${bundlePath}${catalogue.entrypoints.katexCss}`,
+		};
 		const files = new Map(
 			catalogue.files
 				.readFiles()
@@ -85,7 +99,12 @@ export const test = base.extend<{ assets: OfflineFixture }>({
 					{ info: { ...info, mediaType: mediaType(info.path) }, data: Buffer.from(data) },
 				]),
 		);
-		const documents = fixtureDocuments(catalogue.entrypoints);
+		const assetFiles = [...files.values()];
+		const inventory = assetFiles.map(({ info }) => info);
+		for (const file of assetFiles) {
+			files.set(`${bundlePath}${file.info.path}`, file);
+		}
+		const documents = new Map(fixtureDocuments(catalogue.entrypoints));
 		const server = createServer((request, response) => {
 			const path = request.url ?? "";
 			const file = files.get(path);
@@ -127,7 +146,7 @@ export const test = base.extend<{ assets: OfflineFixture }>({
 					expect({
 						status: response.status(),
 						info: {
-							path: path.slice("/assets/".length),
+							path: expected.info.path,
 							mediaType: await response.headerValue("content-type"),
 							bytes: body.byteLength,
 							sha256: createHash("sha256").update(body).digest("hex"),
@@ -140,8 +159,14 @@ export const test = base.extend<{ assets: OfflineFixture }>({
 				await use({
 					origin,
 					entrypoints: catalogue.entrypoints,
-					inventory: [...files.values()].map(({ info }) => info),
+					inventory,
 					loaded,
+					resourceUrls,
+					serveRendered(result) {
+						const path = "/rendered-fixture/versions/1/document.html";
+						documents.set(path, result.html);
+						return `${origin}${path}`;
+					},
 				});
 			} finally {
 				try {

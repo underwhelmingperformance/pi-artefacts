@@ -348,14 +348,20 @@ before invoking the required command, or supply a trusted installed executable. 
 browser and fails if the browser is missing. Ordinary `pnpm check` and unit tests do not launch or require Chromium.
 
 Playwright launches a temporary profile and fresh contexts, never a user's profile. The loopback fixture serves only
-fixed trusted test documents and an in-memory map of the actual 69-file `OwnedFiles` catalogue, with asset MIME types.
-Tests verify received asset bytes against catalogue metadata, local font loading and observable library rendering. All
-non-fixture HTTP requests and WebSocket attempts are recorded and aborted; any unexpected outbound attempt fails the
-fixture. Negative tests exercise missing assets and the outbound failure assertion.
+fixed test documents, actual `renderDocument` output and an in-memory map of the actual 69-file `OwnedFiles` catalogue,
+with asset MIME types. Tests verify received asset bytes against catalogue metadata, local font loading and observable
+library rendering. All non-fixture HTTP requests and WebSocket attempts are recorded and aborted; any unexpected
+outbound attempt fails the fixture. Negative tests exercise missing assets and the outbound failure assertion.
+
+Nine standalone asset tests remain separate from two renderer-to-browser flows. The renderer flows map all eight
+catalogue entrypoints into a fixed version/bundle-scoped test namespace, without creating storage or publication
+receipts. Authored HTML exercises parser resource markers, a D3 SVG interaction, tables/tasks, highlighted code/diffs,
+KaTeX HTML/MathML and loaded fonts, connected fragment/note targets, Chart.js canvas output and Mermaid SVG rendering.
+Library initialisation is authored HTML, not generated conversion metadata. No viewer controls or host capabilities are
+injected.
 
 This is offline **functional routing evidence**, not a browser network boundary, enforcement preflight or protection
-against privileged tampering. It does not exercise `renderDocument`, source transformation, production serving, trusted
-UI or M5 execution authorisation. Renderer-to-browser integration remains a separate gate.
+against privileged tampering. It does not exercise production serving, trusted UI or M5 execution authorisation.
 
 ## Document rendering
 
@@ -411,7 +417,8 @@ Resource metadata is separate from document-controlled links. The serving layer 
 version-scoped local URLs and apply real execution authorisation, inert-mode transformations and network confinement.
 HTML transformation is **not** an outbound network boundary: authored links/images can still refer to remote
 destinations. Trusted link proposals and activation belong outside the document. The renderer injects no trusted UI
-controls or host capabilities. Actual offline browser loading of the built catalogue remains an integration gate.
+controls or host capabilities. The separate browser suite checks renderer output against the actual offline catalogue;
+production serving and execution authorisation remain later integration work.
 
 ## Licence
 
