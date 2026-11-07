@@ -235,7 +235,7 @@ describe("draft clone admission lifetime", () => {
 					const restarted = await StoreRoot.open(root.path);
 					try {
 						const drafts = new Drafts(restarted);
-						const reopened = await restarted.run((scope) => drafts.reopen(draftAccess, scope));
+						const inspection = await restarted.run((scope) => drafts.inspect({ id: draftId }, scope));
 						const collected = await restarted.run((scope) => drafts.collect(draftAccess, scope));
 						const pins = await restarted.run((scope) =>
 							new ActiveUses(restarted).fenced(scope, (fence) => fence.inspect()),
@@ -243,8 +243,8 @@ describe("draft clone admission lifetime", () => {
 						const retained = await restarted.run((scope) =>
 							new RetainedReferences(restarted).run(scope, (fence) => fence.inspect()),
 						);
-						expect({ reopened, files: OwnedFiles.filesOf(collected), pins, retained }).toStrictEqual({
-							reopened: expected,
+						expect({ inspection, files: OwnedFiles.filesOf(collected), pins, retained }).toStrictEqual({
+							inspection: { draft: expected, birthOwner: draftOwner, format: "html" },
 							files: OwnedFiles.filesOf(new OwnedFiles(files)),
 							pins: { schemaVersion: 1, storageId: root.identity.storageId, revision: 2, records: [] },
 							retained: {

@@ -43,6 +43,12 @@ import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts
 import { checkTreeCancellation } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
+export interface DraftInspection {
+	readonly draft: DraftSnapshot;
+	readonly birthOwner: DraftOwner;
+	readonly format: Format;
+}
+
 export interface DraftsOptions {
 	readonly directoryLimits?: DraftDirectoryLimits;
 	readonly sourceIo?: DraftSourceIo;
@@ -159,6 +165,25 @@ export class Drafts {
 		);
 	}
 
+	inspect(value: unknown, admission: LockScope): Promise<DraftInspection> {
+		const id = validateInput(() => {
+			const fields = publicationFields(value, ["id"]);
+			return draftIdentifier("draft", fields.get("id"));
+		});
+		return this.#root.track(admission, async () => {
+			await this.#existingGeneration(id);
+			return this.#locked(id, admission, async (scope) => {
+				const checked = await this.#read(id, scope);
+				await checked.verify();
+				return {
+					draft: snapshot(checked.record, checked.files),
+					birthOwner: { ...checked.record.owner },
+					format: checked.record.format,
+				};
+			});
+		});
+	}
+
 	reopen(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
 		const input = parseDraftAccess(value);
 		return this.#root.track(admission, async () => {
@@ -191,7 +216,7 @@ export class Drafts {
 		});
 	}
 
-	/** Query prechecks avoid creating missing-ID lock inodes; #open repeats this admission under the lock. */
+	/** Query prechecks avoid creating missing-ID lock inodes; #read repeats this admission under the lock. */
 	async #existingGeneration(id: DraftId): Promise<ManagedDirectory> {
 		const ancestor = await ManagedDirectory.admit(this.#root.path);
 		const drafts = await ancestor.child("drafts");
@@ -199,6 +224,14 @@ export class Drafts {
 	}
 
 	async #open(id: DraftId, owner: DraftOwner, scope: LockScope) {
+		const checked = await this.#read(id, scope);
+		if (JSON.stringify(checked.record.owner) !== JSON.stringify(owner)) {
+			throw new DraftConflictError(id);
+		}
+		return checked;
+	}
+
+	async #read(id: DraftId, scope: LockScope) {
 		const generation = await this.#existingGeneration(id);
 		const names = await generation.names(3);
 		if (names.length !== 2 || !names.includes("metadata.json") || !names.includes("files")) {
@@ -216,9 +249,6 @@ export class Drafts {
 				),
 		}).read(generation, "metadata.json", { signal: scope.signal });
 		const record = decodeDraftRecord(metadata.value, this.#root.identity.storageId, id);
-		if (JSON.stringify(record.owner) !== JSON.stringify(owner)) {
-			throw new DraftConflictError(id);
-		}
 		const files = await generation.child("files");
 		return {
 			record,

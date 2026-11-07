@@ -25,30 +25,31 @@ describe("draft metadata and ownership", () => {
 		});
 	});
 
-	it.each(["reopen", "collect"] as const)(
-		"leaves draft and lock names unchanged for missing %s queries",
-		async (method) => {
-			await withDraft(async (root) => {
-				const drafts = new Drafts(root);
-				const ids = [
-					"draft_22222222-2222-4222-8222-222222222222",
-					"draft_33333333-3333-4333-8333-333333333333",
-					"draft_44444444-4444-4444-8444-444444444444",
-				].map((id) => draftIdentifier("draft", id));
-				const before = { drafts: await readdir(root.paths.drafts), locks: await readdir(root.paths.locks) };
-				await Promise.all(
-					ids.map((id) =>
-						expect(
-							root.run<unknown>((scope) => drafts[method]({ id, owner: draftOwner }, scope)),
-						).rejects.toBeInstanceOf(StorageIoError),
+	it.each([
+		{ method: "reopen", request: { owner: draftOwner } },
+		{ method: "collect", request: { owner: draftOwner } },
+		{ method: "inspect", request: {} },
+	] as const)("leaves draft and lock names unchanged for missing $method queries", async ({ method, request }) => {
+		await withDraft(async (root) => {
+			const drafts = new Drafts(root);
+			const ids = [
+				"draft_22222222-2222-4222-8222-222222222222",
+				"draft_33333333-3333-4333-8333-333333333333",
+				"draft_44444444-4444-4444-8444-444444444444",
+			].map((id) => draftIdentifier("draft", id));
+			const before = { drafts: await readdir(root.paths.drafts), locks: await readdir(root.paths.locks) };
+			await Promise.all(
+				ids.map((id) =>
+					expect(root.run<unknown>((scope) => drafts[method]({ id, ...request }, scope))).rejects.toBeInstanceOf(
+						StorageIoError,
 					),
-				);
-				expect({ drafts: await readdir(root.paths.drafts), locks: await readdir(root.paths.locks) }).toStrictEqual(
-					before,
-				);
-			});
-		},
-	);
+				),
+			);
+			expect({ drafts: await readdir(root.paths.drafts), locks: await readdir(root.paths.locks) }).toStrictEqual(
+				before,
+			);
+		});
+	});
 
 	it("stores checked provenance outside the authored namespace without inventing a source version", async () => {
 		await withReferenceStore(async (root) => {
@@ -83,6 +84,14 @@ describe("draft metadata and ownership", () => {
 			await expect(root.run((scope) => drafts.collect(request, scope))).rejects.toStrictEqual(
 				new DraftConflictError(draftId),
 			);
+			const inspected = await root.run((scope) => drafts.inspect({ id: draftId }, scope));
+			expect(inspected.birthOwner).toStrictEqual(draftOwner);
+			await expect(root.run((scope) => drafts.reopen(request, scope))).rejects.toStrictEqual(
+				new DraftConflictError(draftId),
+			);
+			await expect(root.run((scope) => drafts.collect(request, scope))).rejects.toStrictEqual(
+				new DraftConflictError(draftId),
+			);
 		});
 	});
 
@@ -96,6 +105,9 @@ describe("draft metadata and ownership", () => {
 				new DraftConflictError(draftId),
 			);
 			await expect(root.run((scope) => drafts.reopen(access, scope))).rejects.toBeInstanceOf(StorageRecordError);
+			await expect(root.run((scope) => drafts.inspect({ id: draftId }, scope))).rejects.toBeInstanceOf(
+				StorageRecordError,
+			);
 			expect({ names: await readdir(path), text: await readFile(join(path, kind), "utf8") }).toStrictEqual({
 				names: [kind],
 				text: "do not overwrite",
@@ -141,16 +153,22 @@ describe("draft metadata and ownership", () => {
 			await expect(root.run((scope) => new Drafts(root).reopen(access, scope))).rejects.toBeInstanceOf(
 				StorageRecordError,
 			);
+			await expect(root.run((scope) => new Drafts(root).inspect({ id: draftId }, scope))).rejects.toBeInstanceOf(
+				StorageRecordError,
+			);
 		});
 	});
 
 	it("requires a genuine lifetime admission from its own store", async () => {
-		await withReferenceStore(async (root) => {
+		await withDraft(async (root) => {
 			const other = await StoreRoot.open(root.path);
 			try {
 				await expect(
 					other.run((scope) => new Drafts(root).create({ ...access, format: "html" }, scope)),
 				).rejects.toBeInstanceOf(ForeignRuntimeAdmissionError);
+				await expect(other.run((scope) => new Drafts(root).inspect({ id: draftId }, scope))).rejects.toBeInstanceOf(
+					ForeignRuntimeAdmissionError,
+				);
 			} finally {
 				await other.close();
 			}
