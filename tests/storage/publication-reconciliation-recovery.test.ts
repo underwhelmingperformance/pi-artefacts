@@ -1,5 +1,6 @@
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { runInNewContext } from "node:vm";
 
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +12,7 @@ import {
 	PublicationConflictError,
 } from "../../src/domain/publication.ts";
 import type { PublicationOperation, PublicationRecord } from "../../src/domain/publication.ts";
+import { PiPublicationRegistryAppend, PUBLICATION_REFERENCE_TYPE } from "../../src/pi/publication-registry.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { readAtomicText } from "../../src/storage/atomic-file.ts";
@@ -19,6 +21,7 @@ import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { registryFixture } from "../pi/publication-registry-fixture.ts";
 import {
 	nextPublication,
 	publicationInput,
@@ -743,6 +746,124 @@ async function finalHeadEvidence(root: StoreRoot) {
 	}
 }
 
+async function realRegistryDrainEvidence(root: StoreRoot, detached: boolean, recordWrite?: string) {
+	const fixture = await registryFixture();
+	const gate = new PublicationProtocol();
+	gate.anchor = fixture.anchor;
+	gate.binding = { ...gate.binding, feedback: { ...gate.binding.feedback, sessionId: fixture.key.sessionId } };
+	const original = publicationInput();
+	const input = {
+		...original,
+		origin: { ...original.origin, sessionId: fixture.key.sessionId, anchorEntryId: fixture.anchor },
+	};
+	const record = await stage(root, gate, input);
+	const append = new PiPublicationRegistryAppend(
+		fixture.original.pi,
+		fixture.original.ctx,
+		fixture.original.lifetime.signal,
+		(origin, result, branch) =>
+			origin.anchorEntryId === fixture.anchor &&
+			branch.entries.some((entry) => entry.id === fixture.anchor) &&
+			isDeepStrictEqual(gate.binding, result.successorBinding),
+	);
+	const childFailure = new Error("Real registry reconciliation native child failed");
+	const locks: KernelLockProvider = {
+		probe: (path) => root.locks.probe(path),
+		acquire: async (path, options) => {
+			const lock = await root.locks.acquire(path, options);
+			return {
+				...lock,
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						const result = await use(scope);
+						if (path === root.operationPaths(record.operation).lock) {
+							void scope.track(() => Promise.reject(childFailure));
+						}
+						return result;
+					}, signal),
+				close: () => lock.close(),
+			};
+		},
+	};
+	const admitted = await StoreRoot.open(root.path, { locks });
+	const replay: { pending?: Promise<PublicationOperation> } = {};
+	try {
+		let writes = 0;
+		const publisher = new Publications(
+			admitted,
+			{
+				validate: (origin) => gate.validate(origin),
+				consume: (origin, result) => {
+					gate.consume(origin, result);
+				},
+				record: (origin, id, result) => append.record(record.operation, origin, id, result).registry,
+			},
+			{
+				recordIo: {
+					...nodeAtomicFileIo,
+					rename: async (source, destination) => {
+						writes += 1;
+						if (recordWrite !== undefined && writes === 2) {
+							if (recordWrite === "after rename") {
+								await nodeAtomicFileIo.rename(source, destination);
+							}
+							vi.mocked(readAtomicText).mockRejectedValue(new Error("Registry journal read unavailable"));
+							throw new Error("Registry journal write reported failure");
+						}
+						await nodeAtomicFileIo.rename(source, destination);
+					},
+				},
+			},
+		);
+		const drained = await admitted.run<PublicationOperation | void>((scope) => {
+			replay.pending = publisher.reconcile(
+				{ sessionId: fixture.key.sessionId, consumerId: record.operation.consumerId },
+				record.operation.operationId,
+				scope,
+			);
+			return detached ? Promise.resolve() : replay.pending;
+		});
+		if (!replay.pending) {
+			throw new Error("Expected real registry reconciliation");
+		}
+		const operation = await replay.pending;
+		const expected = inspection(record, {
+			status: "recorded",
+			recordId: publicationRecordId(record.operation),
+			persistence: "session-managed",
+		});
+		return {
+			actual: {
+				drained,
+				operation,
+				references: fixture.manager
+					.getBranch()
+					.flatMap((entry) =>
+						entry.type === "custom" && entry.customType === PUBLICATION_REFERENCE_TYPE ? [entry.data] : [],
+					),
+				errors: fixture.errors,
+			},
+			expected: {
+				drained: detached ? undefined : expected,
+				operation: expected,
+				references: [
+					{
+						schemaVersion: 1,
+						kind: "publish",
+						operation: record.operation,
+						recordId: publicationRecordId(record.operation),
+					},
+				],
+				errors: [],
+			},
+		};
+	} finally {
+		vi.mocked(readAtomicText).mockReset();
+		await admitted.close();
+		await fixture.close();
+	}
+}
+
 describe("publication reconciliation invocation recovery", () => {
 	it.each(
 		[
@@ -838,6 +959,26 @@ describe("publication reconciliation invocation recovery", () => {
 			expect(actual).toStrictEqual(expected);
 		});
 	});
+
+	it.each(["before rename", "after rename"])(
+		"retains the observed registry receipt when the journal fails %s and cannot be reread",
+		async (recordWrite) => {
+			await withReferenceStore(async (root) => {
+				const { actual, expected } = await realRegistryDrainEvidence(root, false, recordWrite);
+				expect(actual).toStrictEqual(expected);
+			});
+		},
+	);
+
+	it.each([false, true])(
+		"retains an actually observed Pi 1.5 registry receipt after native drainage (detached: %s)",
+		async (detached) => {
+			await withReferenceStore(async (root) => {
+				const { actual, expected } = await realRegistryDrainEvidence(root, detached);
+				expect(actual).toStrictEqual(expected);
+			});
+		},
+	);
 
 	it.each([false, true])(
 		"does not retry failed resumed proof during native cleanup (detached: %s)",

@@ -189,8 +189,9 @@ fails; later inspection reads the stored journal state. Normal publish replays k
 reconciliation can complete interrupted records and advance registry outcomes through an optional synchronous
 `PublicationGate.record` protocol. That protocol must freshly check the original ancestry/session and complete expected
 successor binding, including feedback routing, immediately before recording; inspection alone grants no branch
-authority. There is no default append or Pi adapter. Recorded means checked session-managed recording, not session-file
-flush.
+authority. The opt-in `PiPublicationRegistryAppend` provides a Pi append adapter, not automatic lifecycle or wiring;
+lifecycle ownership, authority projection and production wiring remain the caller's responsibility. Recorded means
+checked session-managed recording, not session-file flush.
 
 Admitted publications durably fail on head-CAS conflict (`conflict`) or irrecoverably missing, corrupt or mismatching
 captures after the capture checkpoint (`source_changed`). The same operation record stores the serialised failure

@@ -40,6 +40,7 @@
 		"parse5": "8.1.0"
 	},
 	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "1.5.0",
 		"@highlightjs/cdn-assets": "11.11.2",
 		"@playwright/test": "1.65.0",
 		"@types/node": "24.19.2",
@@ -56,6 +57,9 @@
 		"type-fest": "5.10.0",
 		"typescript": "7.0.2",
 		"vitest": "5.0.4"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*"
 	},
 	"engines": {
 		"node": "^24.15.0 || >=26.0.0"

@@ -8,6 +8,16 @@ import { describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 
 describe("the package contract", () => {
+	it("declares the adapter host as a wildcard peer with exact released development types", () => {
+		expect({
+			peers: manifest.peerDependencies,
+			developmentHost: manifest.devDependencies["@earendil-works/pi-coding-agent"],
+		}).toStrictEqual({
+			peers: { "@earendil-works/pi-coding-agent": "*" },
+			developmentHost: "1.5.0",
+		});
+	});
+
 	it("pins a prebuilt native runtime dependency without an install script", async () => {
 		const require = createRequire(import.meta.url);
 		const directory = dirname(require.resolve("fs-native-extensions/package.json"));
