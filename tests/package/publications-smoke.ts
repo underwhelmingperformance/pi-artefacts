@@ -14,6 +14,7 @@ import {
 	PublicationFailedError,
 } from "../../src/domain/publication.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
@@ -64,6 +65,8 @@ const input = {
 	bundle: { files: libraries, digest: parseCaptureInventory(inventory).digest },
 };
 const gate: PublicationGate = {
+	eligible: (candidate) =>
+		candidate.origin.sessionId === "packed" && candidate.origin.anchorEntryId === "packed-anchor",
 	validate: (origin): BindingSnapshot | undefined => {
 		if (
 			origin.anchorEntryId !== "packed-anchor" ||
@@ -254,6 +257,40 @@ try {
 			"offline publication",
 		);
 		await writeFile(join(attached.binding.draft.directory, "index.html"), "edited attached draft");
+		const checkout = {
+			operationId: newOperationId(),
+			origin: {
+				sessionId: "attached",
+				consumerId: "checkout-caller",
+				anchorEntryId: "checkout-anchor",
+				bindingId: attached.binding.id,
+				bindingGeneration: attached.binding.generation,
+			},
+			workspaceId: "current-workspace",
+			request: {
+				bindingId: attached.binding.id,
+				expectedBindingGeneration: attached.binding.generation,
+				ref: result.version.ref,
+			},
+		};
+		const checked = await restarted.run((scope) =>
+			new BindingCheckouts(restarted, {
+				eligible: (candidate) =>
+					candidate.origin.sessionId === "attached" && candidate.origin.anchorEntryId === "checkout-anchor",
+				validate: () => attached.binding,
+				consume: () => {},
+			}).checkout(checkout, scope),
+		);
+		assert.deepStrictEqual(checked.binding.feedback, attached.binding.feedback);
+		assert.strictEqual(checked.binding.id, attached.binding.id);
+		assert.strictEqual(checked.binding.artefactId, attached.binding.artefactId);
+		assert.notStrictEqual(checked.binding.generation, attached.binding.generation);
+		assert.notStrictEqual(checked.binding.draft.id, attached.binding.draft.id);
+		assert.strictEqual(
+			await readFile(join(checked.binding.draft.directory, "index.html"), "utf8"),
+			"offline publication",
+		);
+		await writeFile(join(checked.binding.draft.directory, "index.html"), "edited checkout draft");
 		const copyInput = { ...attach, operationId: newOperationId(), request: { ...attach.request, mode: "copy" } };
 		const copied = await restarted.run((scope) =>
 			new CopyAttachments(restarted, attachmentGate).attach(copyInput, scope),
@@ -294,6 +331,20 @@ try {
 			);
 			assert.deepStrictEqual(
 				await createRestart.run((scope) =>
+					new BindingCheckouts(createRestart, {
+						eligible: () => false,
+						validate: (): undefined => {},
+						consume: () => {},
+					}).checkout(checkout, scope),
+				),
+				checked,
+			);
+			assert.strictEqual(
+				await readFile(join(checked.binding.draft.directory, "index.html"), "utf8"),
+				"edited checkout draft",
+			);
+			assert.deepStrictEqual(
+				await createRestart.run((scope) =>
 					new CopyAttachments(createRestart, {
 						validate: () => false,
 						consume: () => {},
@@ -321,6 +372,12 @@ try {
 					selectedVersion: attached.binding.selectedVersion.version,
 					replay: true,
 					edited: true,
+				},
+				checkout: {
+					selectedVersion: checked.binding.selectedVersion.version,
+					fixedRoute: true,
+					independentDraft: true,
+					replay: true,
 				},
 				copy: { unpublished: true, independentLineage: true, replay: true, edited: true },
 				drafts: { entryFile: draft.entryFile, source: "offline draft", clonedVersion: cloned.sourceVersion?.version },

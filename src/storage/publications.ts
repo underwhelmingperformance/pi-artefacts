@@ -34,7 +34,7 @@ import {
 	parseOperationKey,
 } from "../domain/storage-model.ts";
 import type { ArtefactManifest, OperationKey } from "../domain/storage-model.ts";
-import { hasFileErrorCode } from "./atomic-errors.ts";
+import { hasFileErrorCode, isAtomicFileFailure } from "./atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { finaliseAtomicText } from "./atomic-file.ts";
@@ -42,13 +42,14 @@ import { errorCause, LockCancelledError, StorageIoError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { LibraryBundles } from "./library-bundles.ts";
 import { ManagedDirectory, ManagedEntryLimitError } from "./managed-descendants.ts";
+import { PublicationCommitReads } from "./publication-commit.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	parsePublicationOperationLimits,
 	PublicationNamespace,
 	PublicationOperationMissingError,
 } from "./publication-namespace.ts";
-import type { PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
+import type { CommittedPredecessor, PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
 import { PublicationPage, publicationListingDigest } from "./publication-pages.ts";
 import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
@@ -61,6 +62,8 @@ import { VERSION_ALLOCATION_LIMITS, VersionAllocations } from "./version-allocat
 import { VersionEnvelopes } from "./version-envelopes.ts";
 
 export interface PublicationGate {
+	/** Original branch eligibility, independent of the predecessor's current generation. */
+	readonly eligible: (candidate: CommittedPredecessor) => boolean;
 	/** Returns authoritative binding state only while runtime, ancestry and generation match; otherwise undefined. */
 	readonly validate: (origin: OperationOrigin) => BindingSnapshot | undefined;
 	/** Installs the validated pending successor idempotently. Must not throw or append to Pi. */
@@ -997,34 +1000,11 @@ export class Publications {
 		}
 	}
 
-	async #committed(
+	#committed(
 		record: PublicationRecord,
 		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
 	): Promise<CommittedPublication | undefined> {
-		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, options);
-		const member = manifest?.publications.find(
-			(entry) => operationKeyDigest(entry.operation) === operationKeyDigest(record.operation),
-		);
-		if (!member) {
-			if (record.state === "committed") {
-				throw new StorageRecordError(
-					"publication commit",
-					new InputValidationError("Committed operation is not a manifest member"),
-				);
-			}
-			return undefined;
-		}
-		const version = manifest?.versions.find((entry) => entry.ref.version === member.ref.version);
-		if (
-			member.requestDigest !== record.requestDigest ||
-			JSON.stringify(version) !== JSON.stringify(record.result.version)
-		) {
-			throw new StorageRecordError(
-				"publication commit",
-				new InputValidationError("Manifest and reserved operation disagree"),
-			);
-		}
-		return structuredClone(record.result);
+		return new PublicationCommitReads(this.#root).read(record, options);
 	}
 
 	async #publish(
@@ -1123,15 +1103,20 @@ export class Publications {
 				},
 			);
 		}
-		// Durable pending retention already excludes deletion; only binding and artefact CAS locks remain.
-		const result = await this.#locked(
-			join(this.#root.paths.locks, `binding-${record.binding.id}.lock`),
+		// Pending retention excludes deletion throughout this final commit section.
+		const result = await this.#namespaceLock(
 			scope,
-			(bindingScope) =>
+			(namespaceScope) =>
 				this.#locked(
-					this.#root.artefactPaths(record.binding.artefactId).lock,
-					bindingScope,
-					(commitScope) => this.#commit(record, commitScope, recover, remember, onHeadConflict),
+					join(this.#root.paths.locks, `binding-${record.binding.id}.lock`),
+					namespaceScope,
+					(bindingScope) =>
+						this.#locked(
+							this.#root.artefactPaths(record.binding.artefactId).lock,
+							bindingScope,
+							(commitScope) => this.#commit(record, commitScope, recover, remember, onHeadConflict),
+							recover,
+						),
 					recover,
 				),
 			recover,
@@ -1154,6 +1139,7 @@ export class Publications {
 		const directory = await artefacts.child(record.binding.artefactId);
 		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, scope);
 		this.#checkHead(record, manifest, onHeadConflict);
+		const predecessors = await this.#namespace.committedPredecessors(record.binding, record.operation, scope);
 		const initial = manifest ?? record.initialArtefact;
 		if (!initial) {
 			throw new InputValidationError("Missing initial artefact metadata");
@@ -1183,6 +1169,7 @@ export class Publications {
 		}
 		await directory.verify();
 		await directory.file("manifest.json");
+		const attempt: { conflict?: PublicationConflictError } = {};
 		try {
 			await finaliseAtomicText(
 				paths.directory,
@@ -1191,6 +1178,10 @@ export class Publications {
 				(temporary, path) => {
 					if (scope.signal?.aborted === true) {
 						throw new LockCancelledError(path);
+					}
+					if (predecessors.some((candidate) => this.#gate.eligible(structuredClone(candidate)))) {
+						attempt.conflict = new PublicationConflictError("generation");
+						throw attempt.conflict;
 					}
 					this.#requireBinding(record.origin, record.binding);
 					(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
@@ -1202,7 +1193,9 @@ export class Publications {
 			);
 		} catch (error) {
 			// Read independent of cancellation while native locks and the admitted pipeline remain alive.
-			await recover(error);
+			await recover(
+				attempt.conflict !== undefined && isAtomicFileFailure(error, attempt.conflict) ? attempt.conflict : error,
+			);
 			this.#consumeIfEligible(record);
 		}
 		return structuredClone(record.result);

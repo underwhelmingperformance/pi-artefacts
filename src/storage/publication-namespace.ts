@@ -1,6 +1,9 @@
 import { Buffer } from "node:buffer";
 import { basename, join } from "node:path";
 
+import type { BindingSnapshot, OperationOrigin } from "../api/types.ts";
+import { decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
+import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import type { BindingCreateRecord } from "../domain/binding-create.ts";
 import { decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
@@ -18,13 +21,21 @@ import { finaliseAtomicText, readAtomicText, replaceAtomicText } from "./atomic-
 import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
+import { PublicationCommitReads } from "./publication-commit.ts";
+import { mapDrained } from "./sealed-tree-io.ts";
 import type { StoreRoot } from "./store-root.ts";
+
+export interface CommittedPredecessor {
+	readonly operation: OperationKey;
+	readonly origin: OperationOrigin;
+}
 
 export type StoredOperation =
 	| PublicationRecord
 	| BindingCreateRecord
 	| ReferenceAttachmentRecord
-	| CopyAttachmentRecord;
+	| CopyAttachmentRecord
+	| BindingCheckoutRecord;
 
 export function isReferenceAttachment(record: StoredOperation): record is ReferenceAttachmentRecord {
 	return record.kind === "attach" && record.request.mode === "reference";
@@ -165,6 +176,8 @@ export class PublicationNamespace {
 			let record: StoredOperation | undefined = undefined;
 			if (kind === "create") {
 				record = decodeBindingCreateRecord(value, expected);
+			} else if (kind === "checkout") {
+				record = decodeBindingCheckoutRecord(value, expected);
 			} else if (kind === "attach") {
 				record =
 					dataFields(dataFields(value).get("request")).get("mode") === "copy"
@@ -177,7 +190,7 @@ export class PublicationNamespace {
 				throw new InputValidationError("Operation filename disagrees with scope");
 			}
 			if (
-				(record.kind === "create" || record.kind === "attach") &&
+				(record.kind === "create" || record.kind === "attach" || record.kind === "checkout") &&
 				record.result.binding.draft.directory !== join(this.#root.paths.drafts, record.result.binding.draft.id, "files")
 			) {
 				throw new InputValidationError("Reserved draft path disagrees with its store");
@@ -189,6 +202,40 @@ export class PublicationNamespace {
 			}
 			throw new StorageRecordError("publication operation", errorCause(error));
 		}
+	}
+
+	/** Keep the namespace fence acquired until the final commit uses these original operation facts. */
+	async committedPredecessors(
+		binding: BindingSnapshot,
+		operation: OperationKey,
+		scope: LockScope,
+	): Promise<readonly CommittedPredecessor[]> {
+		const directory = await this.directory();
+		const names = await directory.names(this.#limits.entries);
+		const own = operationKeyDigest(operation);
+		const publications = new PublicationCommitReads(this.#root);
+		const predecessors = await mapDrained(
+			names.filter((entry) => /^[a-f\d]{64}\.json$/u.test(entry)).toSorted(),
+			async (name): Promise<CommittedPredecessor | undefined> => {
+				const record = await this.readName(name);
+				if (!record) {
+					throw new PublicationOperationMissingError();
+				}
+				if ((record.kind !== "checkout" && record.kind !== "publish") || operationKeyDigest(record.operation) === own) {
+					return undefined;
+				}
+				const expected = record.kind === "checkout" ? record.expectedBinding : record.binding;
+				if (expected.id !== binding.id || expected.generation !== binding.generation) {
+					return undefined;
+				}
+				const committed =
+					record.kind === "checkout"
+						? record.state === "committed"
+						: (await publications.read(record, scope)) !== undefined;
+				return committed ? structuredClone({ operation: record.operation, origin: record.origin }) : undefined;
+			},
+		);
+		return predecessors.filter((record) => record !== undefined);
 	}
 
 	async write(

@@ -163,6 +163,7 @@ async function nativeDrainEvidence(root: StoreRoot, mode: string, detached: bool
 	const publisher = new Publications(
 		admitted,
 		{
+			eligible: (candidate) => gate.eligible(candidate),
 			validate: (origin) => {
 				if (committed && mode.includes("notification")) {
 					notificationProof.opens ??= manifestOpens();
@@ -704,15 +705,27 @@ async function finalHeadEvidence(root: StoreRoot) {
 	const record = await stage(root, gate, input);
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
-	const target = join(root.paths.locks, `binding-${record.binding.id}.lock`);
+	const target = join(root.paths.locks, "operations.lock");
+	const artefact = root.artefactPaths(record.binding.artefactId).lock;
+	let installed = false;
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
-			if (path === target) {
+			if (installed && path === target) {
 				entered.resolve();
 				await release.promise;
 			}
-			return root.locks.acquire(path, options);
+			const lock = await root.locks.acquire(path, options);
+			return {
+				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+				run: (use, signal) => lock.run(use, signal),
+				close: async () => {
+					await lock.close();
+					if (path === artefact) {
+						installed = true;
+					}
+				},
+			};
 		},
 	};
 	const admitted = await StoreRoot.open(root.path, { locks });
@@ -792,6 +805,7 @@ async function realRegistryDrainEvidence(root: StoreRoot, detached: boolean, rec
 		const publisher = new Publications(
 			admitted,
 			{
+				eligible: (candidate) => gate.eligible(candidate),
 				validate: (origin) => gate.validate(origin),
 				consume: (origin, result) => {
 					gate.consume(origin, result);

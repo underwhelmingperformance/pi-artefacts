@@ -14,6 +14,18 @@ export class AtomicFileError extends Error {
 	}
 }
 
+/** Matches an invocation's exact failure, including a direct atomic-file wrapper. */
+export function isAtomicFileFailure(value: unknown, local: Readonly<Error>): boolean {
+	if (value === local) {
+		return true;
+	}
+	try {
+		return Error.isError(value) && value instanceof AtomicFileError && value.cause === local;
+	} catch {
+		return false;
+	}
+}
+
 export function hasFileErrorCode(error: unknown, code: string): boolean {
 	if (!Error.isError(error)) {
 		return false;

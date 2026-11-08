@@ -83,6 +83,7 @@ async function nativeDrainEvidence(
 	const publisher = new Publications(
 		admitted,
 		{
+			eligible: (candidate) => protocol.eligible(candidate),
 			validate: (origin) => {
 				if (committed && mode.startsWith("notification")) {
 					throw notification;

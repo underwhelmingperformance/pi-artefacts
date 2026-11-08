@@ -17,7 +17,7 @@ import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { createInput, CreateProtocol, draftTree } from "./binding-create-fixtures.ts";
 import { copyInput, rejectNamespaceLocks } from "./copy-attachment-fixtures.ts";
-import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentSource } from "./reference-attachment-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -56,7 +56,9 @@ async function prepare(root: StoreRoot, change: Change) {
 	};
 	const creates = new BindingCreates(root, new CreateProtocol());
 	const copies = new CopyAttachments(root, new CreateProtocol());
-	const publish = publicationInput();
+	const publish = nextPublication(publicationInput(), source.second);
+	const publicationGate = new PublicationProtocol();
+	publicationGate.binding = source.second.successorBinding;
 	const stores = {
 		ref: () => root.run((scope) => copies.attach(original, scope)),
 		feedback: () => root.run((scope) => copies.attach(original, scope)),
@@ -77,7 +79,7 @@ async function prepare(root: StoreRoot, change: Change) {
 			),
 		publish: () =>
 			root.run((scope) =>
-				new Publications(root, new PublicationProtocol()).publish(
+				new Publications(root, publicationGate).publish(
 					{
 						...publish,
 						operationId: original.operationId,

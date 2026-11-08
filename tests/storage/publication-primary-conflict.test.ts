@@ -24,13 +24,19 @@ import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const originScope = { sessionId: "session", consumerId: "consumer" };
 
-function conflictCloseLocks(root: StoreRoot, target: string, secondary: Readonly<Error>, pause?: () => Promise<void>) {
+function conflictCloseLocks(
+	root: StoreRoot,
+	target: string,
+	secondary: Readonly<Error>,
+	pause?: { readonly beforeAcquire: string; readonly afterRelease: string; readonly wait: () => Promise<void> },
+) {
 	const failures: { readonly path: string; readonly error: Error }[] = [];
+	let staged = false;
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
-			if (path === target && pause) {
-				await pause();
+			if (staged && path === pause?.beforeAcquire) {
+				await pause.wait();
 			}
 			const lock = await root.locks.acquire(path, options);
 			let headConflict = false;
@@ -49,6 +55,9 @@ function conflictCloseLocks(root: StoreRoot, target: string, secondary: Readonly
 					}, signal),
 				close: async () => {
 					await lock.close();
+					if (path === pause?.afterRelease) {
+						staged = true;
+					}
 					if (headConflict) {
 						throw errorCause(secondary);
 					}
@@ -330,9 +339,13 @@ describe("publication primary conflict classification", () => {
 			const release = Promise.withResolvers<void>();
 			const secondary = new Error("Resumed binding close reported failure after release");
 			const target = conflictLockPath(root, "binding");
-			const { locks, failures } = conflictCloseLocks(root, target, secondary, async () => {
-				entered.resolve();
-				await release.promise;
+			const { locks, failures } = conflictCloseLocks(root, target, secondary, {
+				beforeAcquire: join(root.paths.locks, "operations.lock"),
+				afterRelease: root.artefactPaths(original.binding.artefactId).lock,
+				wait: async () => {
+					entered.resolve();
+					await release.promise;
+				},
 			});
 			const admitted = await StoreRoot.open(root.path, { locks });
 			const pending = admitted.run((scope) =>

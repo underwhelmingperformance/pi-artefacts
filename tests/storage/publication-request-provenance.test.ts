@@ -349,6 +349,7 @@ async function retainedHeadEvidence(
 				);
 		return {
 			actual: {
+				failure: publication,
 				genuineHead: retained instanceof PublicationConflictError && retained.kind === "head",
 				sameFailure: drained === publication,
 				publicationIsRetained: publication === retained,
@@ -361,6 +362,7 @@ async function retainedHeadEvidence(
 				consumed: gate.consumed,
 			},
 			expected: {
+				failure: substituteRead ? new PublicationConflictError("operation", { cause: retained }) : retained,
 				genuineHead: true,
 				sameFailure: true,
 				publicationIsRetained: !substituteRead,

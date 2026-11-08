@@ -35,12 +35,11 @@ function observedLocks(
 ): KernelLockProvider {
 	return {
 		probe: (path) => root.locks.probe(path),
-		acquire: async (path, options) => {
-			const lock = await root.locks.acquire(path, options);
+		acquire: (path, options) => {
 			if (observing.active && path === join(root.paths.locks, "operations.lock")) {
 				notify();
 			}
-			return lock;
+			return root.locks.acquire(path, options);
 		},
 	};
 }

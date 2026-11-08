@@ -3,6 +3,7 @@ import type { BindingSnapshot, OperationOrigin, RegistryStatus } from "../../src
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
+import type { CommittedPredecessor } from "../../src/storage/publication-namespace.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
 
@@ -42,6 +43,13 @@ export class PublicationProtocol implements PublicationGate {
 	anchor = "anchor";
 	active = true;
 	readonly consumed: { readonly origin: OperationOrigin; readonly result: CommittedPublication }[] = [];
+	eligible(candidate: CommittedPredecessor): boolean {
+		return (
+			this.active &&
+			candidate.origin.sessionId === this.binding.feedback.sessionId &&
+			candidate.origin.anchorEntryId === this.anchor
+		);
+	}
 	validate(origin: OperationOrigin): BindingSnapshot | undefined {
 		if (
 			!this.active ||

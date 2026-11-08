@@ -21,7 +21,7 @@ import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { createInput, CreateProtocol, interruptedReservation } from "./binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
-import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentSource } from "./reference-attachment-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -34,7 +34,9 @@ describe("copy attachment namespace", () => {
 			const gate = new CreateProtocol();
 			const copies = new CopyAttachments(root, gate);
 			const create = { ...createInput(), operationId: input.operationId };
-			const publish = publicationInput();
+			const publish = nextPublication(publicationInput(), source.second);
+			const publicationGate = new PublicationProtocol();
+			publicationGate.binding = source.second.successorBinding;
 			const alternatives = {
 				reference: () =>
 					root.run((scope) =>
@@ -49,7 +51,7 @@ describe("copy attachment namespace", () => {
 				create: () => root.run((scope) => new BindingCreates(root, gate).create(create, scope)),
 				publish: () =>
 					root.run((scope) =>
-						new Publications(root, new PublicationProtocol()).publish(
+						new Publications(root, publicationGate).publish(
 							{
 								...publish,
 								operationId: input.operationId,
@@ -84,7 +86,7 @@ describe("copy attachment namespace", () => {
 					),
 				publish: () =>
 					root.run((scope) =>
-						new Publications(root, new PublicationProtocol()).publish(
+						new Publications(root, publicationGate).publish(
 							{
 								...publish,
 								operationId: second.operationId,

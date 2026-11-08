@@ -380,6 +380,7 @@ describe("scoped publication operations", () => {
 			const before = await readFile(path, "utf8");
 			const abort = new AbortController();
 			const publisher = new Publications(root, {
+				eligible: (candidate) => gate.eligible(candidate),
 				validate: (origin) => gate.validate(origin),
 				consume: (origin, committed) => {
 					gate.consume(origin, committed);
@@ -416,6 +417,7 @@ describe("scoped publication operations", () => {
 			const path = root.operationPaths(owned.operation).record;
 			const before = await readFile(path, "utf8");
 			const publisher = new Publications(root, {
+				eligible: (candidate) => gate.eligible(candidate),
 				validate: (origin) => gate.validate(origin),
 				consume: (origin, committed) => {
 					gate.consume(origin, committed);

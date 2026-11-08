@@ -20,7 +20,7 @@ import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
-import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import {
 	attachmentInput,
 	attachmentRecord,
@@ -327,7 +327,9 @@ describe("reference attachments", () => {
 				const source = await attachmentSource(root);
 				const input = attachmentInput(source.first.version.ref);
 				const creates = new BindingCreates(root, new CreateProtocol());
-				const publications = new Publications(root, new PublicationProtocol());
+				const publicationGate = new PublicationProtocol();
+				publicationGate.binding = source.second.successorBinding;
+				const publications = new Publications(root, publicationGate);
 				const attachments = new ReferenceAttachments(root, new AttachmentProtocol());
 				const create = {
 					...createInput(),
@@ -348,7 +350,7 @@ describe("reference attachments", () => {
 					...input,
 					origin: { sessionId: "session", consumerId: "consumer", anchorEntryId: "attached-anchor" },
 				};
-				const samePublish = { ...publicationInput(), operationId: input.operationId };
+				const samePublish = { ...nextPublication(publicationInput(), source.second), operationId: input.operationId };
 				const actions = {
 					"create-first": {
 						first: () => root.run((scope) => creates.create(create, scope)),
