@@ -6,12 +6,13 @@ import { describe, expect, it, vi } from "vitest";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { readAtomicText } from "../../src/storage/atomic-file.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 vi.mock(import("node:fs/promises"), { spy: true });
@@ -364,23 +365,43 @@ async function firstReadEvidence(
 async function retainedRecoveryError(
 	root: StoreRoot,
 	input: ReturnType<typeof publicationInput>,
+	result: CommittedPublication,
 	gate: PublicationGate,
+	kind: string,
 ): Promise<Error> {
-	const fault = firstOperationFault(root, new Error("Earlier acquisition failed"), () => {
-		vi.mocked(readAtomicText).mockRejectedValueOnce(new Error("Earlier recovery read failed"));
-	});
-	const admitted = await StoreRoot.open(root.path, { locks: fault.locks });
-	try {
-		return await rejected(
-			admitted.run((scope) => {
-				fault.arm();
-				return new Publications(admitted, gate).publish(input, scope);
-			}),
-		);
-	} finally {
-		vi.mocked(readAtomicText).mockReset();
-		await admitted.close();
+	if (kind === "PublicationRecoveryError") {
+		const fault = firstOperationFault(root, new Error("Earlier acquisition failed"), () => {
+			vi.mocked(readAtomicText).mockRejectedValueOnce(new Error("Earlier recovery read failed"));
+		});
+		const admitted = await StoreRoot.open(root.path, { locks: fault.locks });
+		try {
+			return await rejected(
+				admitted.run((scope) => {
+					fault.arm();
+					return new Publications(admitted, gate).publish(input, scope);
+				}),
+			);
+		} finally {
+			vi.mocked(readAtomicText).mockReset();
+			await admitted.close();
+		}
 	}
+	const next = nextPublication(input, result);
+	const { base_version: _base, ...request } = next.request;
+	let writes = 0;
+	const publisher = new Publications(root, gate, {
+		recordIo: {
+			...nodeAtomicFileIo,
+			rename: async (source, destination) => {
+				writes += 1;
+				if (writes === 2) {
+					throw new Error("Earlier terminal outcome write failed");
+				}
+				await nodeAtomicFileIo.rename(source, destination);
+			},
+		},
+	});
+	return rejected(root.run((scope) => publisher.publish({ ...next, request }, scope)));
 }
 
 async function retainedErrorReplayEvidence(
@@ -392,7 +413,7 @@ async function retainedErrorReplayEvidence(
 	const input = publicationInput();
 	const gate = new PublicationProtocol();
 	const result = await root.run((scope) => new Publications(root, gate).publish(input, scope));
-	const original = await retainedRecoveryError(root, input, gate);
+	const original = await retainedRecoveryError(root, input, result, gate, kind);
 	const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 	const paths = root.operationPaths(owned.operation);
 	await rm(paths.capture, { recursive: true });
@@ -460,11 +481,8 @@ async function failedAttemptEvidence(
 	const manifestPath = root.artefactPaths(result.version.ref.artefactId).manifest;
 	const primary = new Error("Current acquisition failed");
 	const secondary = new Error("Current manifest proof failed");
-	const actualFs = await vi.importActual<{ readonly open: typeof open }>("node:fs/promises");
 	const fault = firstOperationFault(root, primary, () => {
-		vi.mocked(open).mockImplementation((path, flags, mode) =>
-			path === manifestPath ? Promise.reject(secondary) : actualFs.open(path, flags, mode),
-		);
+		vi.mocked(open).mockRejectedValueOnce(secondary);
 	});
 	const admitted = await StoreRoot.open(root.path, { locks: fault.locks });
 	const replay: { pending?: Promise<CommittedPublication> } = {};
@@ -473,7 +491,7 @@ async function failedAttemptEvidence(
 	try {
 		const drained = await rejected(
 			admitted.run<CommittedPublication | void>((scope) => {
-				fault.arm();
+				fault.arm(2);
 				replay.pending = new Publications(admitted, gate).publish(input, scope);
 				return detached ? Promise.resolve() : replay.pending;
 			}),
@@ -520,7 +538,7 @@ async function committedCleanupEvidence(
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
-			const target = observed && acquired.push(path) === 1;
+			const target = observed && acquired.push(path) === 2;
 			const lock = await root.locks.acquire(path, options);
 			return {
 				...lock,
@@ -582,6 +600,12 @@ describe("publication early replay recovery", () => {
 	it.each([
 		{ kind: "PublicationRecoveryError", ordinal: 1, detached: false },
 		{ kind: "PublicationRecoveryError", ordinal: 1, detached: true },
+		{ kind: "PublicationRecoveryError", ordinal: 2, detached: false },
+		{ kind: "PublicationRecoveryError", ordinal: 2, detached: true },
+		{ kind: "PublicationFailurePersistenceError", ordinal: 1, detached: false },
+		{ kind: "PublicationFailurePersistenceError", ordinal: 1, detached: true },
+		{ kind: "PublicationFailurePersistenceError", ordinal: 2, detached: false },
+		{ kind: "PublicationFailurePersistenceError", ordinal: 2, detached: true },
 	])(
 		"inspects a commit after retained $kind at acquisition $ordinal (detached: $detached)",
 		async ({ kind, ordinal, detached }) => {

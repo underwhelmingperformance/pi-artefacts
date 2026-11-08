@@ -88,6 +88,16 @@ function teardownLocks(root: StoreRoot, target: string, phase: string, committed
 	};
 }
 
+function interruptedReservationIo(): AtomicFileIo {
+	return {
+		...nodeAtomicFileIo,
+		rename: async (source, destination) => {
+			await nodeAtomicFileIo.rename(source, destination);
+			throw new Error("Reservation persisted before interruption");
+		},
+	};
+}
+
 function stagedIo(enter: () => void, release: Promise<void>): AtomicFileIo {
 	return {
 		...nodeAtomicFileIo,
@@ -191,6 +201,13 @@ describe("publication review regressions", () => {
 	it("rejects a valid capture for the operation when its bytes do not match the reservation", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
+			await expect(
+				root.run((scope) =>
+					new Publications(root, new PublicationProtocol(), {
+						recordIo: interruptedReservationIo(),
+					}).publish(input, scope),
+				),
+			).rejects.toBeInstanceOf(AtomicFileError);
 			const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 			await root.run((scope) =>
 				new SealedCaptures(root).create(

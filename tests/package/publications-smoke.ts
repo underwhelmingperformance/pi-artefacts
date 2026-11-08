@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
-import { rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot } from "../../src/api/types.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
-import { ownPublication } from "../../src/domain/publication.ts";
+import {
+	decodePublicationRecord,
+	ownPublication,
+	publicationRecordId,
+	PublicationConflictError,
+	PublicationFailedError,
+} from "../../src/domain/publication.ts";
+import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
@@ -80,12 +87,103 @@ try {
 			await restarted.run((scope) => new Publications(restarted, gate).publish(input, scope)),
 			result,
 		);
+		const recovered = new Publications(restarted, gate);
+		const operationScope = { sessionId: "packed", consumerId: "smoke" };
+		const inspection = {
+			kind: "publish",
+			operationId: input.operationId,
+			origin: input.origin,
+			requestDigest: owned.requestDigest,
+			recordId: publicationRecordId(owned.operation),
+			status: "committed",
+			result,
+		};
+		assert.deepStrictEqual(
+			await restarted.run((scope) => recovered.operation(operationScope, input.operationId, scope)),
+			inspection,
+		);
+		assert.deepStrictEqual(await restarted.run((scope) => recovered.operations(operationScope, {}, scope)), {
+			items: [inspection],
+		});
+		assert.deepStrictEqual(
+			await restarted.run((scope) => recovered.reconcile(operationScope, input.operationId, scope)),
+			inspection,
+		);
 		const read = await restarted.run((scope) => new PublishedReads(restarted).read({ ref: result.version.ref }, scope));
 		assert.deepStrictEqual(read, {
 			version: result.version,
 			files: [{ info: result.version.files[0], data: new TextEncoder().encode("offline publication") }],
 			truncated: false,
 		});
+		const stale = {
+			...input,
+			operationId: newOperationId(),
+			origin: { ...input.origin, bindingGeneration: result.successorBinding.generation },
+			request: { ...input.request, expectedBindingGeneration: result.successorBinding.generation },
+		};
+		await assert.rejects(
+			restarted.run((scope) => recovered.publish(stale, scope)),
+			new PublicationConflictError("head"),
+		);
+		const staleOwned = ownPublication(stale, restarted.identity.storageId, restarted.modelLimits);
+		const failure = {
+			code: "conflict" as const,
+			message: "Publication base version does not match the artefact head",
+			retryable: false as const,
+			operationId: stale.operationId,
+		};
+		const failed = {
+			kind: "publish",
+			operationId: stale.operationId,
+			origin: stale.origin,
+			requestDigest: staleOwned.requestDigest,
+			recordId: publicationRecordId(staleOwned.operation),
+			status: "failed",
+			error: failure,
+		};
+		assert.deepStrictEqual(
+			await restarted.run((scope) => recovered.operation(operationScope, stale.operationId, scope)),
+			failed,
+		);
+		assert.deepStrictEqual(
+			await restarted.run((scope) => recovered.operations(operationScope, { status: "failed" }, scope)),
+			{ items: [failed] },
+		);
+		await assert.rejects(
+			restarted.run((scope) => recovered.publish(stale, scope)),
+			new PublicationFailedError(failure),
+		);
+		const resumable = {
+			...stale,
+			operationId: newOperationId(),
+			request: { ...stale.request, base_version: result.version.ref.version },
+		};
+		await assert.rejects(
+			restarted.run((scope) =>
+				new Publications(restarted, gate, {
+					rename: () => {
+						throw new Error("Interrupted packed publication before commit");
+					},
+				}).publish(resumable, scope),
+			),
+			AtomicFileError,
+		);
+		const resumableOwned = ownPublication(resumable, restarted.identity.storageId, restarted.modelLimits);
+		const raw: unknown = JSON.parse(await readFile(restarted.operationPaths(resumableOwned.operation).record, "utf8"));
+		const reserved = decodePublicationRecord(raw, resumableOwned.operation, restarted.modelLimits);
+		assert.deepStrictEqual(
+			await restarted.run((scope) => recovered.reconcile(operationScope, resumable.operationId, scope)),
+			{
+				kind: "publish",
+				operationId: resumable.operationId,
+				origin: reserved.origin,
+				requestDigest: reserved.requestDigest,
+				recordId: publicationRecordId(reserved.operation),
+				status: "committed",
+				result: reserved.result,
+			},
+		);
+		assert.deepStrictEqual(currentBinding, reserved.result.successorBinding);
 		console.log(
 			JSON.stringify({
 				version: result.version.ref.version,

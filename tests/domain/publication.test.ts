@@ -4,7 +4,13 @@ import { describe, expect, it } from "vitest";
 
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
-import { decodePublicationRecord, ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
+import {
+	decodePublicationRecord,
+	decodePublicationRegistry,
+	ownPublication,
+	PublicationConflictError,
+	publicationRecordId,
+} from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeBindingSnapshot, DEFAULT_STORAGE_MODEL_LIMITS } from "../../src/domain/storage-model.ts";
 import { publicationInput } from "../storage/publication-fixtures.ts";
@@ -67,6 +73,104 @@ const invalidInputs: readonly [string, unknown][] = [
 		},
 	],
 ];
+
+describe("publication registry outcomes", () => {
+	const { operation } = own(input);
+	const recordId = publicationRecordId(operation);
+
+	it.each([
+		{ status: "recorded", recordId, persistence: "session-managed" },
+		{ status: "pending", recordId, reason: "transition" },
+		{ status: "pending", recordId, reason: "stale-branch" },
+		{ status: "pending", recordId, reason: "append-failed" },
+	])("decodes a detached actual protocol outcome %j", (outcome) => {
+		const decoded = decodePublicationRegistry(outcome, operation);
+		expect(decoded).toStrictEqual(outcome);
+		expect(decoded).not.toBe(outcome);
+	});
+
+	it.each([
+		{ status: "recorded", recordId: "unrelated", persistence: "session-managed" },
+		{ status: "recorded", recordId, persistence: "disk-flushed" },
+		{ status: "recorded", recordId, persistence: "session-managed", reason: "transition" },
+		{ status: "pending", recordId, reason: "not-attempted" },
+		{ status: "pending", recordId, reason: "transition", signal: new AbortController().signal },
+	])("rejects invented or unscoped outcomes %j", (outcome) => {
+		expect(() => decodePublicationRegistry(outcome, operation)).toThrow(InputValidationError);
+	});
+
+	it.each([0, -1, 1.5, undefined])("rejects an invalid retained base assertion %s", (base) => {
+		const [version] = publishedManifest().versions;
+		const record = {
+			schemaVersion: 1,
+			kind: "publish",
+			operation,
+			origin: input.origin,
+			binding,
+			requestDigest: own(input).requestDigest,
+			state: "committed",
+			result: {
+				version,
+				successorBinding: {
+					...binding,
+					generation: "generation_22222222-2222-4222-8222-222222222222",
+					selectedVersion: version.ref,
+				},
+			},
+		};
+		expect(decodePublicationRecord(record, operation, limits)).toStrictEqual(record);
+		expect(() => decodePublicationRecord({ ...record, base_version: base }, operation, limits)).toThrow(
+			StorageRecordError,
+		);
+	});
+});
+
+function terminalRecord(code: "conflict" | "source_changed" = "conflict") {
+	const { operation } = own(input);
+	const [version] = publishedManifest().versions;
+	return {
+		schemaVersion: 1,
+		kind: "publish",
+		operation,
+		origin: input.origin,
+		binding,
+		requestDigest: own(input).requestDigest,
+		state: "failed",
+		failure: { code, message: "Stored original failure detail", retryable: false, operationId: operation.operationId },
+		result: {
+			version,
+			successorBinding: {
+				...binding,
+				generation: "generation_22222222-2222-4222-8222-222222222222",
+				selectedVersion: version.ref,
+			},
+		},
+	} as const;
+}
+
+describe("publication terminal outcome validation", () => {
+	it.each(["conflict", "source_changed"] as const)("retains the original %s failure DTO", (code) => {
+		const record = terminalRecord(code);
+		expect(decodePublicationRecord(record, record.operation, limits)).toStrictEqual(record);
+	});
+
+	it.each([
+		undefined,
+		{ ...terminalRecord().failure, code: "io" },
+		{ ...terminalRecord().failure, retryable: true },
+		{ ...terminalRecord().failure, operationId: "operation_22222222-2222-4222-8222-222222222222" },
+		{ ...terminalRecord().failure, message: "\uD800" },
+		{ ...terminalRecord().failure, cause: new Error("Live error must not enter the record") },
+	])("rejects malformed serialised failure %j", (failure) => {
+		const record = terminalRecord();
+		expect(() => decodePublicationRecord({ ...record, failure }, record.operation, limits)).toThrow(StorageRecordError);
+	});
+
+	it.each(["reserved", "capturing", "committed"])("rejects a failure on %s state", (state) => {
+		const record = terminalRecord();
+		expect(() => decodePublicationRecord({ ...record, state }, record.operation, limits)).toThrow(StorageRecordError);
+	});
+});
 
 describe("publication entry validation", () => {
 	it.each(invalidInputs)("rejects %s", (_name, value) => {

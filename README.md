@@ -51,8 +51,8 @@ no automatic partial recovery, fsync or power-loss guarantee.
 
 A verified capability records verification at return, not a lifetime pin against later mutation or deletion. Bundle
 deletion is not implemented. Before enabling it, retained-reference protection must cover **every retained version**,
-pending publications and active uses, not only current heads. Publisher, renderer, browser and retained-reference wiring
-remain separate work. No renderer assets, library versions or resource catalogue are supplied by this primitive.
+pending publications and active uses, not only current heads. Renderer and browser wiring remain separate work. No
+renderer assets, library versions or resource catalogue are supplied by this primitive.
 
 ## Durable retained references
 
@@ -163,6 +163,64 @@ Exceeding an explicitly configured cooperating budget still fails closed. The sa
 one-sibling-temp rules apply as for durable snapshots. Overflow never prunes pins. Reaping must commit its atomic
 replacement before deletion inspection can observe an unpinned version. These primitives provide process-crash
 consistency, not power-loss durability or protection against privileged local tampering.
+
+## Publication operation inspection
+
+`Publications` in `src/storage/publications.ts` commits complete-file publications with a native operation lock, a
+permanent version allocation, sealed content, head CAS and a pending successor binding. The manifest replacement is the
+content commit point. One operation record retains the original admission, explicit `base_version` assertion, allocated
+result and optional checked registry outcome; manifests retain content facts and the scoped operation/digest/ref. No
+second receipt store is used.
+
+Supply an existing `StoreRoot` admission to the internal inspection methods:
+
+```ts
+const scope = { sessionId, consumerId };
+const operation = await root.run((admission) => publications.operation(scope, operationId, admission));
+const page = await root.run((admission) => publications.operations(scope, { limit: 50 }, admission));
+const reconciled = await root.run((admission) => publications.reconcile(scope, operationId, admission));
+```
+
+Inspection is scoped by storage identity, originating session and consumer, including inactive branch origins. It
+recovers actual committed content without caller files, captures or the current head. Internal `PublicationOperation`
+exposes that committed core even before a registry attempt exists; its optional public `PublicationReceipt` is
+constructed only from a validated registry outcome. The current invocation retains that outcome if journal replacement
+fails; later inspection reads the stored journal state. Normal publish replays keep the original core. Explicit
+reconciliation can complete interrupted records and advance registry outcomes through an optional synchronous
+`PublicationGate.record` protocol. That protocol must freshly check the original ancestry/session and complete expected
+successor binding, including feedback routing, immediately before recording; inspection alone grants no branch
+authority. There is no default append or Pi adapter. Recorded means checked session-managed recording, not session-file
+flush.
+
+Admitted publications durably fail on head-CAS conflict (`conflict`) or irrecoverably missing, corrupt or mismatching
+captures after the capture checkpoint (`source_changed`). The same operation record stores the serialised failure
+result. Initial calls preserve their actual typed errors and causes; later publish replays throw
+`PublicationFailedError` containing the stored failure DTO. Inspection and `status: "failed"` listing return that same
+outcome without caller input or current branch authority. Manifest membership is checked first: an actual commit always
+wins over failure, cancellation or completion interruption. A failed outcome write preserves primary/secondary errors
+and does not claim durability.
+
+Transient I/O, cancellation, temporary branch/runtime/generation ineligibility and configurable capacity leave admitted
+operations pending. Capture inspection preserves actual typed errors and causes; wrapped I/O remains transient, and
+secondary close failures do not replace primary semantics. Reconciliation reopens the recorded capture and verified
+local bundle, retains their dependencies and resumes envelope installation and the same final CAS/synchronous binding
+gate used by publish. Installed envelopes are verified and reused; recognised incomplete installations resume, while
+unknown partial roots remain preserved and fail closed. The original stored global base assertion is independent of
+historical branch selection. No original caller files are needed for this sealed-work recovery, including after restart.
+Unstarted captures and genuinely unavailable library payload remain pending; mutable-source recollection, draft
+collection and library reconstruction are not implemented. Original pending references remain conservatively retained
+even after a result; retirement and cleanup are not implemented.
+
+The common native `locks/operations.lock` fence serialises namespace admission and record replacement, not content
+capture. It reserves the authoritative record before any per-ID operation lock is created, then releases before per-ID
+acquisition and rereading. Missing queries also precheck under the common fence before per-ID acquisition. Schema,
+pre-admission authority and namespace-capacity rejection do not accumulate per-ID locks. Defaults are 4096 namespace
+entries and 1 MiB per record. Every operation reserves record/capture slots plus one shared atomic temporary-file slot;
+unknown entries and partial roots consume capacity and are preserved, never adopted. Exact committed or failed replay
+needs no new slot. Configure cooperating publishers and inspectors with the same `operationLimits`. Directory inspection
+is streaming and bounded; pages retain at most 101 matching results and return at most 100. Cursors bind
+storage/session/consumer, status filter and the current listing generation. There is no persistent secondary index or
+implicit expiry.
 
 ## Licence
 

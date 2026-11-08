@@ -1,5 +1,5 @@
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { BindingSnapshot, OperationOrigin } from "../../src/api/types.ts";
+import type { BindingSnapshot, OperationOrigin, RegistryStatus } from "../../src/api/types.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
@@ -59,6 +59,40 @@ export class PublicationProtocol implements PublicationGate {
 		}
 		this.binding = structuredClone(result.successorBinding);
 		this.consumed.push({ origin, result });
+	}
+}
+
+/** Controlled branch recorder: recorded outcomes refer to checked fixture entries, never session-disk persistence. */
+export class RecordingPublicationProtocol extends PublicationProtocol {
+	transition = true;
+	readonly entries: {
+		readonly recordId: string;
+		readonly origin: OperationOrigin;
+		readonly result: CommittedPublication;
+	}[] = [];
+	readonly attempts: string[] = [];
+	record(origin: OperationOrigin, recordId: string, result: CommittedPublication): RegistryStatus {
+		this.attempts.push(recordId);
+		if (
+			!this.active ||
+			this.anchor !== origin.anchorEntryId ||
+			origin.sessionId !== this.binding.feedback.sessionId ||
+			this.binding.id !== origin.bindingId ||
+			JSON.stringify(this.binding) !== JSON.stringify(result.successorBinding)
+		) {
+			return { status: "pending", recordId, reason: "stale-branch" };
+		}
+		if (this.transition) {
+			return { status: "pending", recordId, reason: "transition" };
+		}
+		if (!this.entries.some((entry) => entry.recordId === recordId)) {
+			this.entries.push(structuredClone({ recordId, origin, result }));
+		}
+		const recorded = this.entries.find((entry) => entry.recordId === recordId);
+		if (JSON.stringify(recorded) !== JSON.stringify({ recordId, origin, result })) {
+			throw new Error("Fixture registry entry disagrees with the publication");
+		}
+		return { status: "recorded", recordId, persistence: "session-managed" };
 	}
 }
 

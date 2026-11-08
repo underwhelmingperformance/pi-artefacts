@@ -8,14 +8,14 @@ import { ownPublication, PublicationConflictError } from "../../src/domain/publi
 import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { readAtomicText } from "../../src/storage/atomic-file.ts";
 import { StorageIoError } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 vi.mock(import("node:fs/promises"), { spy: true });
@@ -229,16 +229,32 @@ async function opaqueSettlementEvidence(
 
 async function cleanupFailureEvidence(
 	root: StoreRoot,
+	kind: string,
 	detached: boolean,
 	mode: string,
 ): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
 	const input = publicationInput();
 	const protocol = new PublicationProtocol();
-
+	const previous =
+		kind === "persistence"
+			? await root.run((scope) => new Publications(root, protocol).publish(input, scope))
+			: undefined;
+	let retry = input;
+	if (previous) {
+		const next = nextPublication(input, previous);
+		const { base_version: _base, ...request } = next.request;
+		retry = { ...next, request };
+	}
+	const owned = ownPublication(retry, root.identity.storageId, root.modelLimits);
 	const manifestPath = root.artefactPaths(protocol.binding.artefactId).manifest;
-	const target = root.artefactPaths(protocol.binding.artefactId).lock;
+	const recordPath = root.operationPaths(owned.operation).record;
+	const target =
+		kind === "persistence"
+			? root.operationPaths(owned.operation).lock
+			: root.artefactPaths(protocol.binding.artefactId).lock;
 	const primary = new Error("Original manifest attempt failed");
 	const proof = new Error("Commit proof unavailable");
+	const write = new Error("Terminal write failed");
 	const cleanup = new Error("Independent descriptor close failed");
 	const acquired: string[] = [];
 	const closed: string[] = [];
@@ -246,6 +262,7 @@ async function cleanupFailureEvidence(
 	let failed = false;
 	let closes = 0;
 	let opensAtClose = 0;
+	let writes = 0;
 	let retained: unknown = undefined;
 	let closedBeforeReport = false;
 	const manifestOpens = () => vi.mocked(open).mock.calls.filter(([path]) => path === manifestPath).length;
@@ -303,6 +320,17 @@ async function cleanupFailureEvidence(
 	};
 	const admitted = await StoreRoot.open(root.path, { locks });
 	const publisher = new Publications(admitted, protocol, {
+		recordIo: {
+			...nodeAtomicFileIo,
+			rename: async (source, destination) => {
+				writes += 1;
+				if (kind === "persistence" && writes === 2) {
+					failed = true;
+					throw write;
+				}
+				await nodeAtomicFileIo.rename(source, destination);
+			},
+		},
 		rename: (source, destination) => {
 			nodeAtomicMetadataIo.rename(source, destination);
 			failed = true;
@@ -316,7 +344,7 @@ async function cleanupFailureEvidence(
 		const { error: drained } = await rejected(
 			admitted.run<CommittedPublication | void>((scope) => {
 				armed = true;
-				replay.pending = publisher.publish(input, scope);
+				replay.pending = publisher.publish(retry, scope);
 				return detached ? Promise.resolve() : replay.pending;
 			}),
 		);
@@ -326,7 +354,11 @@ async function cleanupFailureEvidence(
 		const { error: failure } = await rejected(replay.pending);
 		const outer: readonly unknown[] = failure instanceof AggregateError ? failure.errors : [];
 		const first: unknown = outer[0];
-		const attempt = new AtomicFileError("io", manifestPath, { cause: primary });
+		const attempt =
+			kind === "persistence"
+				? new PublicationConflictError("head")
+				: new AtomicFileError("io", manifestPath, { cause: primary });
+		const secondary = kind === "persistence" ? new AtomicFileError("io", recordPath, { cause: write }) : proof;
 		return {
 			actual: {
 				sameDrained: drained === failure,
@@ -344,9 +376,9 @@ async function cleanupFailureEvidence(
 				sameDrained: true,
 				outerCauseIsRetained: true,
 				outer: ["retained recovery", cleanup],
-				kind: "PublicationRecoveryError",
+				kind: kind === "persistence" ? "PublicationFailurePersistenceError" : "PublicationRecoveryError",
 				cause: attempt,
-				members: [attempt, proof],
+				members: [attempt, secondary],
 				closes: 1,
 				closedBeforeReport: true,
 				laterOpens: 0,
@@ -400,11 +432,15 @@ describe("publication failure context", () => {
 	it.each([
 		{ kind: "recovery", detached: false, mode: "async" },
 		{ kind: "recovery", detached: true, mode: "async" },
+		{ kind: "persistence", detached: false, mode: "async" },
+		{ kind: "persistence", detached: true, mode: "async" },
 		{ kind: "recovery", detached: false, mode: "sync" },
 		{ kind: "recovery", detached: true, mode: "sync" },
-	])("retains $mode close causes after $kind failure (detached: $detached)", async ({ detached, mode }) => {
+		{ kind: "persistence", detached: false, mode: "sync" },
+		{ kind: "persistence", detached: true, mode: "sync" },
+	])("retains $mode close causes after $kind failure (detached: $detached)", async ({ kind, detached, mode }) => {
 		await withReferenceStore(async (root) => {
-			const { actual, expected } = await cleanupFailureEvidence(root, detached, mode);
+			const { actual, expected } = await cleanupFailureEvidence(root, kind, detached, mode);
 			expect(actual).toStrictEqual(expected);
 		});
 	});

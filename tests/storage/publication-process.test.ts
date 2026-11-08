@@ -1,8 +1,10 @@
 import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { decodePublicationRecord, ownPublication } from "../../src/domain/publication.ts";
+import type { PublicationOperation } from "../../src/domain/publication.ts";
+import { decodePublicationRecord, ownPublication, publicationRecordId } from "../../src/domain/publication.ts";
 import type { ArtefactManifest } from "../../src/domain/storage-model.ts";
 import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { Publications } from "../../src/storage/publications.ts";
@@ -20,11 +22,19 @@ function winningPublication(manifest: ArtefactManifest) {
 	return publication;
 }
 
+function committedMessage(operation: PublicationOperation | undefined) {
+	if (operation?.status !== "committed") {
+		throw new Error("Expected a committed operation");
+	}
+	return { status: "committed", operationId: operation.operationId, result: operation.result };
+}
+
 describe("publication native process transactions", () => {
 	it("admits two same-base captures in separate processes and commits exactly one global head", async () => {
 		await withReferenceStore(async (root) => {
 			const firstInput = publicationInput();
 			const secondInput = publicationInput();
+			const bundleLock = await root.locks.acquire(join(root.paths.locks, `library-${firstInput.bundle.digest}.lock`));
 			const first = startPublicationOwner(root, firstInput, "capture");
 			const second = startPublicationOwner(root, secondInput, "capture");
 			try {
@@ -32,8 +42,7 @@ describe("publication native process transactions", () => {
 					{ status: "reserved" },
 					{ status: "reserved" },
 				]);
-				first.child.send("release");
-				second.child.send("release");
+				await bundleLock.close();
 				const outcomes = await Promise.all([first.message(), second.message()]);
 				const raw: unknown = JSON.parse(await readFile(root.artefactPaths(binding.artefactId).manifest, "utf8"));
 				const manifest = decodeArtefactManifest(raw, root.identity.storageId, binding.artefactId);
@@ -55,7 +64,73 @@ describe("publication native process transactions", () => {
 					],
 				});
 			} finally {
+				await bundleLock.close();
 				await Promise.all([first.stop(), second.stop()]);
+			}
+		});
+	});
+
+	it("serialises different-ID namespace admission across native processes at the last slot", async () => {
+		await withReferenceStore(async (root) => {
+			const first = startPublicationOwner(root, publicationInput(), "namespace");
+			const second = startPublicationOwner(root, publicationInput(), "namespace");
+			try {
+				const outcomes = await Promise.all([first.message(), second.message()]);
+				const page = await root.run((scope) =>
+					new Publications(root, new PublicationProtocol(), {
+						operationLimits: { entries: 3, recordBytes: 1_048_576 },
+					}).operations({ sessionId: "session", consumerId: "consumer" }, {}, scope),
+				);
+				expect({
+					outcomes: outcomes.map((outcome) => JSON.stringify(outcome)).toSorted(),
+					items: page.items.length,
+				}).toStrictEqual({
+					outcomes: [
+						JSON.stringify({ status: "limit", kind: "entries" }),
+						JSON.stringify(committedMessage(page.items[0])),
+					].toSorted(),
+					items: 1,
+				});
+			} finally {
+				await Promise.all([first.stop(), second.stop()]);
+			}
+		});
+	});
+
+	it("resumes a killed owner with verified capture, bundle and installed envelope without original caller inputs", async () => {
+		await withReferenceStore(async (root) => {
+			const input = publicationInput();
+			const owner = startPublicationOwner(root, input, "prepared");
+			try {
+				await expect(owner.message()).resolves.toStrictEqual({ status: "prepared-before-commit" });
+				await owner.stop();
+				const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+				const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+				const record = decodePublicationRecord(raw, owned.operation, root.modelLimits);
+				const core = {
+					kind: "publish",
+					operationId: record.operation.operationId,
+					origin: record.origin,
+					requestDigest: record.requestDigest,
+					recordId: publicationRecordId(record.operation),
+				};
+				const restarted = await StoreRoot.open(root.path);
+				try {
+					const gate = new PublicationProtocol();
+					const publisher = new Publications(restarted, gate);
+					const origin = { sessionId: record.origin.sessionId, consumerId: record.origin.consumerId };
+					await expect(
+						restarted.run((scope) => publisher.operation(origin, record.operation.operationId, scope)),
+					).resolves.toStrictEqual({ ...core, status: "pending", phase: "capturing" });
+					await expect(
+						restarted.run((scope) => publisher.reconcile(origin, record.operation.operationId, scope)),
+					).resolves.toStrictEqual({ ...core, status: "committed", result: record.result });
+					expect(gate.consumed).toStrictEqual([{ origin: record.origin, result: record.result }]);
+				} finally {
+					await restarted.close();
+				}
+			} finally {
+				await owner.stop();
 			}
 		});
 	});

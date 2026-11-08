@@ -3,7 +3,15 @@
 import { Buffer } from "node:buffer";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { BindingSnapshot, OperationOrigin, PublishInput, VersionInfo } from "../api/types.ts";
+import type {
+	BindingSnapshot,
+	Failure,
+	OperationOrigin,
+	PublicationReceipt,
+	PublishInput,
+	RegistryStatus,
+	VersionInfo,
+} from "../api/types.ts";
 import { parseCaptureInventory } from "./capture-inventory.ts";
 import { fingerprintOperation } from "./fingerprint.ts";
 import { fixedDataFields, InputLimitError, InputValidationError, requireWellFormedText } from "./input-errors.ts";
@@ -26,17 +34,102 @@ export interface CommittedPublication {
 	readonly successorBinding: BindingSnapshot;
 }
 
-export interface PublicationRecord {
+interface PublicationRecordCore {
 	readonly schemaVersion: 1;
 	readonly kind: "publish";
 	readonly operation: OperationKey;
 	readonly base_version?: number;
+	readonly registry?: RegistryStatus;
 	readonly requestDigest: string;
 	readonly origin: OperationOrigin;
 	readonly binding: BindingSnapshot;
 	readonly initialArtefact?: InitialArtefact;
-	readonly state: "reserved" | "capturing" | "committed";
 	readonly result: CommittedPublication;
+}
+
+export type PublicationRecord = PublicationRecordCore &
+	(
+		| { readonly state: "reserved" | "capturing" | "committed"; readonly failure?: never }
+		| { readonly state: "failed"; readonly failure: PublicationFailure }
+	);
+
+export interface PublicationFailure extends Failure {
+	readonly code: "conflict" | "source_changed";
+	readonly retryable: false;
+	readonly operationId: OperationKey["operationId"];
+}
+
+export function publicationFailureOutcome(
+	operation: OperationKey,
+	code: PublicationFailure["code"],
+): PublicationFailure {
+	return {
+		code,
+		retryable: false,
+		operationId: operation.operationId,
+		message:
+			code === "conflict"
+				? "Publication base version does not match the artefact head"
+				: "Publication capture is missing or does not match its sealed inventory",
+	};
+}
+
+function decodePublicationFailure(value: unknown, operation: OperationKey): PublicationFailure {
+	const fields = fixedDataFields(value, [["code", "message", "retryable", "operationId"]]);
+	const code = fields.get("code");
+	if (code !== "conflict" && code !== "source_changed") {
+		throw new InputValidationError("Invalid terminal publication failure");
+	}
+	const failure = publicationFailureOutcome(operation, code);
+	if (fields.get("retryable") !== false || fields.get("operationId") !== operation.operationId) {
+		throw new InputValidationError("Invalid terminal publication failure");
+	}
+	return { ...failure, message: text(fields.get("message")) };
+}
+
+export class PublicationFailedError extends Error {
+	override readonly name = "PublicationFailedError";
+	readonly failure: PublicationFailure;
+	constructor(failure: PublicationFailure) {
+		super(failure.message);
+		this.failure = structuredClone(failure);
+	}
+}
+
+/** Internal inspection exposes committed content even before a registry attempt can yield a public receipt. */
+export type PublicationOperation = {
+	readonly kind: "publish";
+	readonly operationId: OperationKey["operationId"];
+	readonly origin: OperationOrigin;
+	readonly requestDigest: string;
+	readonly recordId: string;
+} & (
+	| { readonly status: "pending"; readonly phase: "capturing" }
+	| { readonly status: "failed"; readonly error: PublicationFailure }
+	| { readonly status: "committed"; readonly result: CommittedPublication; readonly receipt?: PublicationReceipt }
+);
+
+export function publicationRecordId(operation: OperationKey): string {
+	return `publication-${operationKeyDigest(operation)}`;
+}
+
+export function decodePublicationRegistry(value: unknown, operation: OperationKey): RegistryStatus {
+	const fields = publicationFields(value, ["status", "recordId"], ["reason", "persistence"]);
+	if (fields.get("recordId") !== publicationRecordId(operation)) {
+		throw new InputValidationError("Registry outcome does not match publication identity");
+	}
+	if (fields.get("status") === "recorded" && fields.get("persistence") === "session-managed" && !fields.has("reason")) {
+		return { status: "recorded", recordId: publicationRecordId(operation), persistence: "session-managed" };
+	}
+	const reason = fields.get("reason");
+	if (
+		fields.get("status") === "pending" &&
+		!fields.has("persistence") &&
+		(reason === "transition" || reason === "stale-branch" || reason === "append-failed")
+	) {
+		return { status: "pending", recordId: publicationRecordId(operation), reason };
+	}
+	throw new InputValidationError("Invalid publication registry outcome");
 }
 
 export interface PublicationInput {
@@ -97,6 +190,16 @@ function scopeText(value: unknown): string {
 		throw new InputValidationError("Expected nonempty publication scope text");
 	}
 	return result;
+}
+
+export interface PublicationScope {
+	readonly sessionId: string;
+	readonly consumerId: string;
+}
+
+export function parsePublicationScope(value: unknown): PublicationScope {
+	const fields = fixedDataFields(value, [["sessionId", "consumerId"]]);
+	return { sessionId: scopeText(fields.get("sessionId")), consumerId: scopeText(fields.get("consumerId")) };
 }
 
 function originOf(value: unknown, operation: OperationKey): OperationOrigin {
@@ -233,22 +336,22 @@ export function ownPublication(value: unknown, storageId: string, limits: Storag
 
 export function decodePublicationRecord(
 	value: unknown,
-	expected: OperationKey,
+	expected: OperationKey | undefined,
 	limits: StorageModelLimits,
 ): PublicationRecord {
 	try {
 		const fields = publicationFields(
 			value,
 			["schemaVersion", "kind", "operation", "requestDigest", "origin", "binding", "state", "result"],
-			["initialArtefact", "base_version"],
+			["initialArtefact", "base_version", "registry", "failure"],
 		);
 		const operation = parseOperationKey(fields.get("operation"));
 		const state = fields.get("state");
 		if (
 			fields.get("schemaVersion") !== 1 ||
 			fields.get("kind") !== "publish" ||
-			operationKeyDigest(operation) !== operationKeyDigest(expected) ||
-			(state !== "reserved" && state !== "capturing" && state !== "committed")
+			(expected !== undefined && operationKeyDigest(operation) !== operationKeyDigest(expected)) ||
+			(state !== "reserved" && state !== "capturing" && state !== "committed" && state !== "failed")
 		) {
 			throw new InputValidationError("Invalid publication reservation");
 		}
@@ -275,16 +378,25 @@ export function decodePublicationRecord(
 		if (fields.has("base_version") && (typeof base !== "number" || !Number.isSafeInteger(base) || base < 1)) {
 			throw new InputValidationError("Invalid original base version");
 		}
+		if (fields.has("registry") && state !== "committed") {
+			throw new InputValidationError("Uncommitted publication cannot have a registry outcome");
+		}
+		if (fields.has("failure") !== (state === "failed")) {
+			throw new InputValidationError("Terminal publication state requires its failure outcome");
+		}
 		return {
 			schemaVersion: 1,
 			kind: "publish",
 			operation,
 			...(typeof base === "number" ? { base_version: base } : {}),
+			...(fields.has("registry") ? { registry: decodePublicationRegistry(fields.get("registry"), operation) } : {}),
 			requestDigest: parseLibraryBundleId(fields.get("requestDigest")),
 			origin,
 			binding,
 			...(fields.has("initialArtefact") ? { initialArtefact: initialOf(fields.get("initialArtefact")) } : {}),
-			state,
+			...(state === "failed"
+				? { state, failure: decodePublicationFailure(fields.get("failure"), operation) }
+				: { state }),
 			result: { version, successorBinding },
 		};
 	} catch (error) {

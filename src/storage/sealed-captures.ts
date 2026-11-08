@@ -17,6 +17,7 @@ import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { mapDrained, readBounded, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
 import { checkTreeCancellation, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
+import type { TreeReadIo } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 const DESCRIPTOR_BYTES = 1_048_576;
@@ -63,6 +64,10 @@ class Capture {
 
 export type SealedCapture = Capture;
 
+export type CaptureInspection =
+	| { readonly ok: true; readonly capture: SealedCapture }
+	| { readonly ok: false; readonly error: Error };
+
 export function sealedCaptureInfo(value: unknown): SealedCaptureInfo {
 	return Capture.infoOf(value);
 }
@@ -103,6 +108,7 @@ async function captureParent(root: StoreRoot): Promise<ManagedDirectory> {
 
 async function readDescriptor(
 	directory: ManagedDirectory,
+	io?: TreeReadIo,
 ): Promise<{ readonly value: unknown; readonly verify: () => Promise<void> }> {
 	const path = join(directory.path, "sealed.json");
 	const verify = await directory.file("sealed.json");
@@ -113,7 +119,8 @@ async function readDescriptor(
 	if (before.size > DESCRIPTOR_BYTES) {
 		throw new CaptureEvidenceError("corrupt", path);
 	}
-	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	const handle = await (io?.openRead(path) ??
+		open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
 	const value = await withClosedHandle(handle, async () => {
 		requireSameFile(path, before, await handle.stat());
 		const data = await readBounded(handle, before.size);
@@ -142,6 +149,7 @@ async function openCapture(
 	key: OperationKey,
 	limits: FileInputLimits,
 	signal?: Readonly<AbortSignal>,
+	io?: TreeReadIo,
 ): Promise<SealedCapture> {
 	const path = root.operationPaths(key).capture;
 	checkTreeCancellation(path, signal);
@@ -157,10 +165,10 @@ async function openCapture(
 	if (names.length !== 2 || !names.includes("files") || !names.includes("sealed.json")) {
 		throw new CaptureEvidenceError("unsealed", path);
 	}
-	const evidence = await readDescriptor(directory);
+	const evidence = await readDescriptor(directory, io);
 	const stored = descriptor(evidence.value, key, path, limits);
 	const payload = await directory.child("files");
-	await verifySealedTree(payload, stored.files, limits, signal);
+	await verifySealedTree(payload, stored.files, limits, signal, io);
 	await evidence.verify();
 	await directory.verify();
 	requireSameFile(path, before, await lstat(path));
@@ -183,10 +191,12 @@ export class SealedCaptures {
 	readonly #root: StoreRoot;
 	readonly #limits: FileInputLimits;
 	readonly #io: FileTreeIo | undefined;
-	constructor(root: StoreRoot, limits: unknown = DEFAULT_FILE_INPUT_LIMITS, io?: FileTreeIo) {
+	readonly #readIo: TreeReadIo | undefined;
+	constructor(root: StoreRoot, limits: unknown = DEFAULT_FILE_INPUT_LIMITS, io?: FileTreeIo, readIo?: TreeReadIo) {
 		this.#root = root;
 		this.#limits = parseFileInputLimits(limits);
 		this.#io = io;
+		this.#readIo = readIo;
 	}
 
 	create(operation: unknown, input: unknown, admission: LockScope): Promise<SealedCapture> {
@@ -210,10 +220,23 @@ export class SealedCaptures {
 		return admission.track(() => this.#create(key, path, files, inventory, evidence, admission.signal));
 	}
 
+	/** Keeps actual errors as values so reconciliation can classify them before its child admission settles. */
+	inspect(operation: unknown, admission: LockScope): Promise<CaptureInspection> {
+		const key = parseOperationKey(operation);
+		this.#root.operationPaths(key);
+		return admission.track(async () => {
+			try {
+				return { ok: true, capture: await openCapture(this.#root, key, this.#limits, admission.signal, this.#readIo) };
+			} catch (error) {
+				return { ok: false, error: errorCause(error) };
+			}
+		});
+	}
+
 	open(operation: unknown, admission: LockScope): Promise<SealedCapture> {
 		const key = parseOperationKey(operation);
 		this.#root.operationPaths(key);
-		return admission.track(() => openCapture(this.#root, key, this.#limits, admission.signal));
+		return admission.track(() => openCapture(this.#root, key, this.#limits, admission.signal, this.#readIo));
 	}
 
 	async #create(
@@ -248,6 +271,6 @@ export class SealedCaptures {
 		checkTreeCancellation(path, signal);
 		const evidence = await new FileTreeDestination(path, this.#io).openFile("sealed.json");
 		await withClosedHandle(evidence, () => writeComplete(evidence, evidenceData));
-		return openCapture(this.#root, key, this.#limits, signal);
+		return openCapture(this.#root, key, this.#limits, signal, this.#readIo);
 	}
 }

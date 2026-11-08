@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import { PublicationOperationLimitError } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { PublicationProtocol } from "./publication-fixtures.ts";
@@ -26,22 +27,44 @@ const recordIo: AtomicFileIo = {
 		}
 		await nodeAtomicFileIo.rename(source, destination);
 		if (mode === "capture" && writes === 2) {
-			const release = once(process, "message");
 			process.send?.({ status: "reserved" });
-			await release;
 		}
+	},
+};
+const manifestIo: AtomicFileIo = {
+	...nodeAtomicFileIo,
+	open: async (file, flags, permissions) => {
+		const handle = await nodeAtomicFileIo.open(file, flags, permissions);
+		return {
+			...handle,
+			close: async () => {
+				await handle.close();
+				if (mode === "prepared") {
+					const release = once(process, "message");
+					process.send?.({ status: "prepared-before-commit" });
+					await release;
+				}
+			},
+		};
 	},
 };
 try {
 	const result = await root.run((scope) =>
-		new Publications(root, new PublicationProtocol(), { recordIo }).publish(input, scope),
+		new Publications(root, new PublicationProtocol(), {
+			recordIo,
+			manifestIo,
+			...(mode === "namespace" ? { operationLimits: { entries: 3, recordBytes: 1_048_576 } } : {}),
+		}).publish(input, scope),
 	);
 	process.send?.({ status: "committed", operationId: owned.operation.operationId, result });
 } catch (error) {
-	if (!(error instanceof PublicationConflictError)) {
+	if (error instanceof PublicationConflictError) {
+		process.send?.({ status: "conflict", kind: error.kind });
+	} else if (error instanceof PublicationOperationLimitError) {
+		process.send?.({ status: "limit", kind: error.kind });
+	} else {
 		throw error;
 	}
-	process.send?.({ status: "conflict", kind: error.kind });
 } finally {
 	await root.close();
 	process.disconnect();

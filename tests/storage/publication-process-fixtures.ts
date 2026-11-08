@@ -5,7 +5,11 @@ import { once } from "node:events";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { createTestProcess } from "../harness/process.ts";
 
-export function startPublicationOwner(root: StoreRoot, input: unknown, mode: "capture" | "commit") {
+export function startPublicationOwner(
+	root: StoreRoot,
+	input: unknown,
+	mode: "capture" | "commit" | "namespace" | "prepared",
+) {
 	const child = createTestProcess(() =>
 		fork(new URL("publication-owner.ts", import.meta.url), [root.path, JSON.stringify(input), mode], {
 			execArgv: [],
