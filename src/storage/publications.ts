@@ -48,7 +48,7 @@ import {
 	PublicationNamespace,
 	PublicationOperationMissingError,
 } from "./publication-namespace.ts";
-import type { PublicationOperationLimits } from "./publication-namespace.ts";
+import type { PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
 import { PublicationPage, publicationListingDigest } from "./publication-pages.ts";
 import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
@@ -334,13 +334,13 @@ export class Publications {
 							// Once entered, the authoritative record read owns its failures; do not retry a rejected read.
 							inspect = rejectUnreservedPublication;
 							const existing = await this.#namespace.read(input.operation);
-							if (existing && existing.requestDigest !== input.requestDigest) {
+							if (existing && (existing.kind !== "publish" || existing.requestDigest !== input.requestDigest)) {
 								throw new PublicationConflictError("operation");
 							}
 							if (!existing) {
 								await this.#namespace.admit(input.operation);
 							}
-							recovery.record = existing ?? (await this.#reserve(input, scope));
+							recovery.record = existing?.kind === "publish" ? existing : await this.#reserve(input, scope);
 							inspect = async (failure: unknown): Promise<CommittedPublication> => {
 								if (!recovery.record) {
 									throw errorCause(failure);
@@ -472,7 +472,7 @@ export class Publications {
 					}
 					const matches =
 						record.origin.sessionId === originScope.sessionId && record.origin.consumerId === originScope.consumerId;
-					const inspection = matches ? await this.#inspect(record) : undefined;
+					const inspection = matches && record.kind === "publish" ? await this.#inspect(record) : undefined;
 					page.add(name, publicationListingDigest([record, inspection]), inspection);
 				});
 				return page.finish();
@@ -654,6 +654,9 @@ export class Publications {
 		const record = await this.#namespace.read(key);
 		if (!record) {
 			throw new PublicationOperationMissingError();
+		}
+		if (record.kind !== "publish") {
+			throw new PublicationConflictError("operation");
 		}
 		return record;
 	}
@@ -1210,14 +1213,14 @@ export class Publications {
 		primaryFailure: unknown,
 		remember: (result: CommittedPublication) => void,
 	): Promise<CommittedPublication> {
-		let existing: PublicationRecord | undefined = undefined;
+		let existing: StoredOperation | undefined = undefined;
 		try {
 			// The owned key and canonical digest are available even before the first namespace lock callback.
 			existing = await this.#namespace.read(input.operation);
 		} catch (error) {
 			throw new PublicationRecoveryError(primaryFailure, error);
 		}
-		if (existing && existing.requestDigest !== input.requestDigest) {
+		if (existing && (existing.kind !== "publish" || existing.requestDigest !== input.requestDigest)) {
 			throw new PublicationConflictError("operation", { cause: errorCause(primaryFailure) });
 		}
 		if (!existing) {

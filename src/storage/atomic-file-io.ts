@@ -1,4 +1,4 @@
-import { renameSync } from "node:fs";
+import { lstatSync, renameSync } from "node:fs";
 import { lstat, open, rename, unlink } from "node:fs/promises";
 
 export interface AtomicFileStat {
@@ -31,8 +31,8 @@ export interface AtomicFileIo {
 	readonly unlink: (path: string) => Promise<void>;
 }
 
-// Only the bounded metadata commit may run synchronously between a final gate and generation consumption.
-export const nodeAtomicMetadataIo = Object.freeze({ rename: renameSync });
+// Only bounded metadata admission and commit may run synchronously between the final guard and rename/consumption.
+export const nodeAtomicMetadataIo = Object.freeze({ lstat: lstatSync, rename: renameSync });
 
 export const nodeAtomicFileIo: AtomicFileIo = {
 	lstat,

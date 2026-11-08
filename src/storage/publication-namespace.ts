@@ -1,18 +1,22 @@
 import { Buffer } from "node:buffer";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
-import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
+import { decodeBindingCreateRecord } from "../domain/binding-create.ts";
+import type { BindingCreateRecord } from "../domain/binding-create.ts";
+import { dataFields, fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { decodePublicationRecord } from "../domain/publication.ts";
 import type { PublicationRecord } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
-import { readAtomicText, replaceAtomicText } from "./atomic-file.ts";
+import { finaliseAtomicText, readAtomicText, replaceAtomicText } from "./atomic-file.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { StoreRoot } from "./store-root.ts";
+
+export type StoredOperation = PublicationRecord | BindingCreateRecord;
 
 export interface PublicationOperationLimits {
 	readonly entries: number;
@@ -123,11 +127,11 @@ export class PublicationNamespace {
 		}
 	}
 
-	read(operation: OperationKey): Promise<PublicationRecord | undefined> {
+	read(operation: OperationKey): Promise<StoredOperation | undefined> {
 		return this.readName(basename(this.#root.operationPaths(operation).record), operation);
 	}
 
-	async readName(name: string, expected?: OperationKey): Promise<PublicationRecord | undefined> {
+	async readName(name: string, expected?: OperationKey): Promise<StoredOperation | undefined> {
 		const directory = await this.directory();
 		const verify = await directory.file(name);
 		const stored = await readAtomicText(directory.path, name, this.#limits.recordBytes, {}, this.#io);
@@ -141,9 +145,19 @@ export class PublicationNamespace {
 		}
 		try {
 			const value: unknown = JSON.parse(stored.text);
-			const record = decodePublicationRecord(value, expected, this.#root.modelLimits);
+			const kind = dataFields(value).get("kind");
+			const record =
+				kind === "create"
+					? decodeBindingCreateRecord(value, expected)
+					: decodePublicationRecord(value, expected, this.#root.modelLimits);
 			if (basename(this.#root.operationPaths(record.operation).record) !== name) {
 				throw new InputValidationError("Operation filename disagrees with scope");
+			}
+			if (
+				record.kind === "create" &&
+				record.result.binding.draft.directory !== join(this.#root.paths.drafts, record.result.binding.draft.id, "files")
+			) {
+				throw new InputValidationError("Reserved draft path disagrees with its store");
 			}
 			return record;
 		} catch (error) {
@@ -154,7 +168,11 @@ export class PublicationNamespace {
 		}
 	}
 
-	async write(record: PublicationRecord, scope: LockScope): Promise<void> {
+	async write(
+		record: StoredOperation,
+		scope: LockScope,
+		finalise?: (temporary: string, path: string) => void,
+	): Promise<void> {
 		const text = JSON.stringify(record);
 		if (Buffer.byteLength(text) > this.#limits.recordBytes) {
 			throw new PublicationOperationLimitError("recordBytes", this.#limits.recordBytes);
@@ -163,7 +181,10 @@ export class PublicationNamespace {
 		const name = basename(this.#root.operationPaths(record.operation).record);
 		this.#checkCapacity(await directory.names(this.#limits.entries), operationKeyDigest(record.operation));
 		await directory.file(name);
-		await replaceAtomicText(directory.path, name, text, scope.signal ? { signal: scope.signal } : {}, this.#io);
+		const options = scope.signal ? { signal: scope.signal } : {};
+		await (finalise
+			? finaliseAtomicText(directory.path, name, text, finalise, options, this.#io)
+			: replaceAtomicText(directory.path, name, text, options, this.#io));
 		await directory.verify();
 	}
 }

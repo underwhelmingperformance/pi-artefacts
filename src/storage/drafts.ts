@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 
 import type { DraftId, DraftSnapshot, Format } from "../api/types.ts";
 import {
@@ -21,6 +21,7 @@ import { publicationFields } from "../domain/publication.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
+import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
 import {
 	collectDraftDirectory,
@@ -62,6 +63,18 @@ async function syncDirectory(path: string): Promise<void> {
 		},
 	);
 	await withClosedHandle(handle, () => handle.sync());
+}
+
+function checkDraftDestination(id: DraftId, path: string): void {
+	try {
+		nodeAtomicMetadataIo.lstat(path);
+	} catch (error) {
+		if (hasFileErrorCode(error, "ENOENT")) {
+			return;
+		}
+		throw new StorageIoError(path, errorCause(error));
+	}
+	throw new DraftConflictError(id);
 }
 
 interface NewDraft {
@@ -106,17 +119,53 @@ export class Drafts {
 	}
 
 	create(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		return this.#create(value, admission, false);
+	}
+
+	/** Only a durable CREATE reservation may resume its matching, complete creator-owned generation. */
+	createReserved(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		return this.#create(value, admission, true);
+	}
+
+	#create(value: unknown, admission: LockScope, recover: boolean): Promise<DraftSnapshot> {
 		const input = validateInput(() => {
 			const fields = publicationFields(value, ["owner", "format"], ["id"]);
 			return { ...allocation(fields), format: draftFormat(fields.get("format")) };
 		});
 		return this.#root.track(admission, () =>
-			this.#locked(input.id, admission, (scope) => {
+			this.#locked(input.id, admission, async (scope) => {
+				const exists =
+					recover &&
+					(await lstat(join(this.#root.paths.drafts, input.id)).then(
+						() => true,
+						(error: unknown) => {
+							if (hasFileErrorCode(error, "ENOENT")) {
+								return false;
+							}
+							throw errorCause(error);
+						},
+					));
+				if (exists) {
+					const checked = await this.#open(input.id, input.owner, scope);
+					if (checked.record.format !== input.format || checked.record.sourceVersion !== undefined) {
+						throw new DraftConflictError(input.id);
+					}
+					await collectDraftDirectory(
+						checked.files,
+						input.format,
+						this.#root.fileLimits,
+						this.#limits,
+						this.#sourceIo,
+						scope.signal,
+					);
+					await checked.verify();
+					return snapshot(checked.record, checked.files);
+				}
 				const files = new OwnedFiles(
 					[{ path: draftEntry(input.format), content: { kind: "utf8", text: "" } }],
 					this.#root.fileLimits,
 				);
-				return this.#install(input, files, scope);
+				return recover ? this.#installReserved(input, files, scope) : this.#install(input, files, scope);
 			}),
 		);
 	}
@@ -223,16 +272,16 @@ export class Drafts {
 		return drafts.child(id);
 	}
 
-	async #open(id: DraftId, owner: DraftOwner, scope: LockScope) {
-		const checked = await this.#read(id, scope);
+	async #open(id: DraftId, owner: DraftOwner, scope: LockScope, allocated?: ManagedDirectory) {
+		const checked = await this.#read(id, scope, allocated);
 		if (JSON.stringify(checked.record.owner) !== JSON.stringify(owner)) {
 			throw new DraftConflictError(id);
 		}
 		return checked;
 	}
 
-	async #read(id: DraftId, scope: LockScope) {
-		const generation = await this.#existingGeneration(id);
+	async #read(id: DraftId, scope: LockScope, allocated?: ManagedDirectory) {
+		const generation = allocated ?? (await this.#existingGeneration(id));
 		const names = await generation.names(3);
 		if (names.length !== 2 || !names.includes("metadata.json") || !names.includes("files")) {
 			throw new StorageRecordError(
@@ -278,6 +327,59 @@ export class Drafts {
 			throw new StorageIoError(path, errorCause(error));
 		}
 		return drafts.child(id);
+	}
+
+	async #installReserved(input: NewDraft, files: OwnedFiles, scope: LockScope): Promise<DraftSnapshot> {
+		const ancestor = await ManagedDirectory.admit(this.#root.path);
+		const temporary = await ancestor.child("temporary");
+		const drafts = await ancestor.child("drafts");
+		const path = join(drafts.path, input.id);
+		checkTreeCancellation(path, scope.signal);
+		const stagingPath = await mkdtemp(join(temporary.path, "draft-"));
+		const generation = await temporary.child(basename(stagingPath));
+		let installed = false;
+		try {
+			await this.#install(input, files, scope, undefined, generation);
+			const checked = await this.#open(input.id, input.owner, scope, generation);
+			const collected = await collectDraftDirectory(
+				checked.files,
+				input.format,
+				this.#root.fileLimits,
+				this.#limits,
+				this.#sourceIo,
+				scope.signal,
+			);
+			if (
+				checked.record.format !== input.format ||
+				checked.record.sourceVersion !== undefined ||
+				JSON.stringify(OwnedFiles.inventoryOf(collected)) !== JSON.stringify(OwnedFiles.inventoryOf(files))
+			) {
+				throw new StorageRecordError(
+					"draft generation",
+					new InputValidationError("Staged draft disagrees with its reservation"),
+				);
+			}
+			await checked.verify();
+			await drafts.verify();
+			checkTreeCancellation(path, scope.signal);
+			// The draft lock excludes cooperating installers; leave no await between the absence guard and rename.
+			checkDraftDestination(input.id, path);
+			nodeAtomicMetadataIo.rename(generation.path, path);
+			installed = true;
+			await syncDirectory(drafts.path);
+			const destination = await drafts.child(input.id);
+			return snapshot(checked.record, await destination.child("files"));
+		} catch (error) {
+			if (!installed) {
+				try {
+					await generation.verify();
+					await rm(generation.path, { recursive: true });
+				} catch (cleanupError) {
+					throw referenceFailure(error, cleanupError, "Reserved draft preparation and cleanup failed");
+				}
+			}
+			throw errorCause(error);
+		}
 	}
 
 	async #install(
@@ -348,7 +450,7 @@ export class Drafts {
 		});
 		await generation.verify();
 		await syncDirectory(generation.path);
-		await syncDirectory(this.#root.paths.drafts);
+		await syncDirectory(dirname(generation.path));
 		await generation.verify();
 		return snapshot(record, payload);
 	}

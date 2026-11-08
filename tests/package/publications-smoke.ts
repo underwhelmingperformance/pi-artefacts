@@ -14,6 +14,7 @@ import {
 	PublicationFailedError,
 } from "../../src/domain/publication.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
@@ -215,12 +216,34 @@ try {
 		assert.deepStrictEqual(OwnedFiles.filesOf(clonedFiles), OwnedFiles.filesOf(expectedClonedFiles));
 		assert.deepStrictEqual(cloned.sourceVersion, result.version.ref);
 		assert.strictEqual(await readFile(join(draft.directory, draft.entryFile), "utf8"), "offline draft");
+		const create = {
+			operationId: newOperationId(),
+			origin: { ...operationScope, anchorEntryId: "packed-anchor" },
+			workspaceId: "packed",
+			request: { format: "html", title: "Created", description: "Packed create", feedback: "consumer" },
+		};
+		const createGate = { validate: () => true, consume: () => {} };
+		const created = await restarted.run((scope) => new BindingCreates(restarted, createGate).create(create, scope));
+		assert.strictEqual(
+			await readFile(join(created.binding.draft.directory, created.binding.draft.entryFile), "utf8"),
+			"",
+		);
+		const createRestart = await StoreRoot.open(restarted.path);
+		try {
+			assert.deepStrictEqual(
+				await createRestart.run((scope) => new BindingCreates(createRestart, createGate).create(create, scope)),
+				created,
+			);
+		} finally {
+			await createRestart.close();
+		}
 		console.log(
 			JSON.stringify({
 				version: result.version.ref.version,
 				source: new TextDecoder().decode(read.files[0]?.data),
 				replay: true,
 				captureIndependent: true,
+				create: { entryFile: created.binding.draft.entryFile, feedback: created.binding.feedback.kind, replay: true },
 				drafts: { entryFile: draft.entryFile, source: "offline draft", clonedVersion: cloned.sourceVersion?.version },
 			}),
 		);
