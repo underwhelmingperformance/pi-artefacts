@@ -29,6 +29,8 @@ export interface DraftRecord {
 	readonly owner: DraftOwner;
 	readonly format: Format;
 	readonly sourceVersion?: VersionRef;
+	/** Installation provenance only; never a version in the editable artefact's lineage. */
+	readonly copiedFrom?: VersionRef;
 }
 
 export class DraftConflictError extends Error {
@@ -102,7 +104,14 @@ export function parseDraftAccess(value: unknown): { readonly id: DraftId; readon
 
 export function decodeDraftRecord(value: unknown, storageId: string, id: DraftId): DraftRecord {
 	try {
-		const fields = publicationFields(value, ["schemaVersion", "storageId", "id", "owner", "format"], ["sourceVersion"]);
+		const fields = publicationFields(
+			value,
+			["schemaVersion", "storageId", "id", "owner", "format"],
+			["sourceVersion", "copiedFrom"],
+		);
+		if (fields.has("sourceVersion") && fields.has("copiedFrom")) {
+			throw new InputValidationError("Draft cannot both reference and copy a source version");
+		}
 		if (fields.get("schemaVersion") !== 1 || fields.get("storageId") !== storageId || fields.get("id") !== id) {
 			throw new InputValidationError("Draft metadata does not match its location");
 		}
@@ -113,6 +122,7 @@ export function decodeDraftRecord(value: unknown, storageId: string, id: DraftId
 			owner: parseDraftOwner(fields.get("owner")),
 			format: draftFormat(fields.get("format")),
 			...(fields.has("sourceVersion") ? { sourceVersion: referenceRef(fields.get("sourceVersion")) } : {}),
+			...(fields.has("copiedFrom") ? { copiedFrom: referenceRef(fields.get("copiedFrom")) } : {}),
 		};
 	} catch (error) {
 		throw new StorageRecordError("draft metadata", error instanceof Error ? error : new Error("Invalid draft record"));

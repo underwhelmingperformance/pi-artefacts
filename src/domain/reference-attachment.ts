@@ -44,7 +44,7 @@ export class ReferenceAttachmentConflictError extends Error {
 	}
 }
 
-function originOf(value: unknown): AttachmentOrigin {
+export function attachmentOrigin(value: unknown): AttachmentOrigin {
 	const fields = publicationFields(value, ["sessionId", "consumerId"], ["anchorEntryId"]);
 	const scope = parsePublicationScope({ sessionId: fields.get("sessionId"), consumerId: fields.get("consumerId") });
 	const anchor = fields.has("anchorEntryId")
@@ -66,7 +66,7 @@ function requestOf(value: unknown): ReferenceAttachmentRequest {
 	return { mode: "reference", ref: referenceRef(fields.get("ref")), feedback };
 }
 
-function workspaceOf(value: unknown, consumerId: string): string {
+export function attachmentWorkspace(value: unknown, consumerId: string): string {
 	return referenceText(parsePublicationScope({ sessionId: value, consumerId }).sessionId);
 }
 
@@ -74,7 +74,7 @@ function workspaceOf(value: unknown, consumerId: string): string {
 export function ownReferenceAttachment(value: unknown, storageId: string): ReferenceAttachmentInput {
 	return validateInput(() => {
 		const fields = fixedDataFields(value, [["operationId", "origin", "workspaceId", "request"]]);
-		const origin = originOf(fields.get("origin"));
+		const origin = attachmentOrigin(fields.get("origin"));
 		const operation = parseOperationKey({
 			storageId,
 			sessionId: origin.sessionId,
@@ -85,7 +85,7 @@ export function ownReferenceAttachment(value: unknown, storageId: string): Refer
 		return {
 			operation,
 			origin,
-			workspaceId: workspaceOf(fields.get("workspaceId"), origin.consumerId),
+			workspaceId: attachmentWorkspace(fields.get("workspaceId"), origin.consumerId),
 			request,
 			requestDigest: fingerprintOperation("attach", { ...request, ref: { ...request.ref } }),
 		};
@@ -108,8 +108,8 @@ export function decodeReferenceAttachmentRecord(value: unknown, expected?: Opera
 			["schemaVersion", "kind", "operation", "origin", "workspaceId", "request", "requestDigest", "state", "result"],
 		]);
 		const operation = parseOperationKey(fields.get("operation"));
-		const origin = originOf(fields.get("origin"));
-		const workspaceId = workspaceOf(fields.get("workspaceId"), origin.consumerId);
+		const origin = attachmentOrigin(fields.get("origin"));
+		const workspaceId = attachmentWorkspace(fields.get("workspaceId"), origin.consumerId);
 		const request = requestOf(fields.get("request"));
 		const requestDigest = fingerprintOperation("attach", { ...request, ref: { ...request.ref } });
 		const result = fixedDataFields(fields.get("result"), [["binding"]]);

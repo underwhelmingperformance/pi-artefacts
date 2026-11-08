@@ -81,6 +81,7 @@ interface NewDraft {
 	readonly id: DraftId;
 	readonly owner: DraftOwner;
 	readonly format: Format;
+	readonly copiedFrom?: DraftRecord["copiedFrom"];
 }
 
 function allocation(fields: ReadonlyMap<string, unknown>): { readonly id: DraftId; readonly owner: DraftOwner } {
@@ -147,7 +148,11 @@ export class Drafts {
 					));
 				if (exists) {
 					const checked = await this.#open(input.id, input.owner, scope);
-					if (checked.record.format !== input.format || checked.record.sourceVersion !== undefined) {
+					if (
+						checked.record.format !== input.format ||
+						checked.record.sourceVersion !== undefined ||
+						checked.record.copiedFrom !== undefined
+					) {
 						throw new DraftConflictError(input.id);
 					}
 					await collectDraftDirectory(
@@ -216,9 +221,23 @@ export class Drafts {
 
 	/** Only a durable attachment reservation may resume its complete, owner-matching version clone. */
 	cloneVersionReserved(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		return this.#cloneVersionReserved(value, admission, false);
+	}
+
+	/** A durable COPY reservation installs an unpublished generation in a new lineage. */
+	copyVersionReserved(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
+		return this.#cloneVersionReserved(value, admission, true);
+	}
+
+	#cloneVersionReserved(value: unknown, admission: LockScope, copy: boolean): Promise<DraftSnapshot> {
 		const input = validateInput(() => {
 			const fields = publicationFields(value, ["id", "owner", "ref"]);
-			return { ...allocation(fields), ref: referenceRef(fields.get("ref")) };
+			const allocated = allocation(fields);
+			const ref = referenceRef(fields.get("ref"));
+			if (copy && allocated.owner.artefactId === ref.artefactId) {
+				throw new InputValidationError("Copied drafts require independent artefact lineage");
+			}
+			return { ...allocated, ref };
 		});
 		return this.#root.track(admission, () =>
 			runIoScope(async (cloneScope) => {
@@ -238,7 +257,7 @@ export class Drafts {
 					if (!manifest) {
 						throw new StorageRecordError("draft source", new InputValidationError("Missing source manifest"));
 					}
-					return { ...input, format: manifest.format };
+					return { ...input, format: manifest.format, ...(copy ? { copiedFrom: input.ref } : {}) };
 				});
 				const resumed = await this.#locked(input.id, cloneScope, (scope) => this.#resumeVersion(reserved, scope));
 				if (resumed) {
@@ -256,7 +275,7 @@ export class Drafts {
 				);
 				return this.#locked(input.id, cloneScope, async (scope) => {
 					const existing = await this.#resumeVersion(reserved, scope);
-					return existing ?? this.#installReserved(reserved, files, scope, input.ref);
+					return existing ?? this.#installReserved(reserved, files, scope, copy ? undefined : input.ref);
 				});
 			}, admission.signal),
 		);
@@ -281,8 +300,13 @@ export class Drafts {
 		const checked = await this.#open(input.id, input.owner, scope);
 		if (
 			checked.record.format !== input.format ||
-			!checked.record.sourceVersion ||
-			!sameReference(checked.record.sourceVersion, input.ref)
+			(input.copiedFrom
+				? checked.record.sourceVersion !== undefined ||
+					!checked.record.copiedFrom ||
+					!sameReference(checked.record.copiedFrom, input.copiedFrom)
+				: checked.record.copiedFrom !== undefined ||
+					!checked.record.sourceVersion ||
+					!sameReference(checked.record.sourceVersion, input.ref))
 		) {
 			throw new DraftConflictError(input.id);
 		}
@@ -440,7 +464,8 @@ export class Drafts {
 			);
 			if (
 				checked.record.format !== input.format ||
-				JSON.stringify(checked.record.sourceVersion) !== JSON.stringify(sourceVersion)
+				JSON.stringify(checked.record.sourceVersion) !== JSON.stringify(sourceVersion) ||
+				JSON.stringify(checked.record.copiedFrom) !== JSON.stringify(input.copiedFrom)
 			) {
 				throw new StorageRecordError(
 					"draft generation",
@@ -507,6 +532,7 @@ export class Drafts {
 			owner: input.owner,
 			format: input.format,
 			...(sourceVersion ? { sourceVersion } : {}),
+			...(input.copiedFrom ? { copiedFrom: input.copiedFrom } : {}),
 		};
 		await payload.verify();
 		const directories = new Set([payload.path]);

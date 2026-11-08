@@ -26,6 +26,7 @@ import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
+	isReferenceAttachment,
 	parsePublicationOperationLimits,
 	PublicationNamespace,
 	PublicationOperationMissingError,
@@ -64,7 +65,9 @@ function matchesAttachment(
 	record: StoredOperation,
 ): record is ReferenceAttachmentRecord {
 	return (
-		record.kind === "attach" && record.requestDigest === input.requestDigest && record.workspaceId === input.workspaceId
+		isReferenceAttachment(record) &&
+		record.requestDigest === input.requestDigest &&
+		record.workspaceId === input.workspaceId
 	);
 }
 
@@ -144,7 +147,7 @@ export class ReferenceAttachments {
 							if (existing && !matchesAttachment(input, existing)) {
 								throw operationConflict();
 							}
-							if (existing?.kind === "attach") {
+							if (existing && isReferenceAttachment(existing)) {
 								recovery.record = existing;
 								if (existing.state === "committed") {
 									return complete(existing);

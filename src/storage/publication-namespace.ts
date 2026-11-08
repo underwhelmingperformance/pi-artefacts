@@ -3,6 +3,8 @@ import { basename, join } from "node:path";
 
 import { decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import type { BindingCreateRecord } from "../domain/binding-create.ts";
+import { decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
+import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { dataFields, fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { decodePublicationRecord } from "../domain/publication.ts";
 import type { PublicationRecord } from "../domain/publication.ts";
@@ -18,7 +20,19 @@ import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { StoreRoot } from "./store-root.ts";
 
-export type StoredOperation = PublicationRecord | BindingCreateRecord | ReferenceAttachmentRecord;
+export type StoredOperation =
+	| PublicationRecord
+	| BindingCreateRecord
+	| ReferenceAttachmentRecord
+	| CopyAttachmentRecord;
+
+export function isReferenceAttachment(record: StoredOperation): record is ReferenceAttachmentRecord {
+	return record.kind === "attach" && record.request.mode === "reference";
+}
+
+export function isCopyAttachment(record: StoredOperation): record is CopyAttachmentRecord {
+	return record.kind === "attach" && record.request.mode === "copy";
+}
 
 export interface PublicationOperationLimits {
 	readonly entries: number;
@@ -152,7 +166,10 @@ export class PublicationNamespace {
 			if (kind === "create") {
 				record = decodeBindingCreateRecord(value, expected);
 			} else if (kind === "attach") {
-				record = decodeReferenceAttachmentRecord(value, expected);
+				record =
+					dataFields(dataFields(value).get("request")).get("mode") === "copy"
+						? decodeCopyAttachmentRecord(value, expected)
+						: decodeReferenceAttachmentRecord(value, expected);
 			} else {
 				record = decodePublicationRecord(value, expected, this.#root.modelLimits);
 			}

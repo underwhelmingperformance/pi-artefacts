@@ -15,6 +15,7 @@ import {
 } from "../../src/domain/publication.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
+import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
@@ -253,6 +254,28 @@ try {
 			"offline publication",
 		);
 		await writeFile(join(attached.binding.draft.directory, "index.html"), "edited attached draft");
+		const copyInput = { ...attach, operationId: newOperationId(), request: { ...attach.request, mode: "copy" } };
+		const copied = await restarted.run((scope) =>
+			new CopyAttachments(restarted, attachmentGate).attach(copyInput, scope),
+		);
+		assert.notStrictEqual(copied.binding.artefactId, result.version.ref.artefactId);
+		assert.deepStrictEqual(
+			{
+				selectedVersion: "selectedVersion" in copied.binding,
+				sourceVersion: "sourceVersion" in copied.binding.draft,
+			},
+			{ selectedVersion: false, sourceVersion: false },
+		);
+		assert.deepStrictEqual(copied.initialArtefact, {
+			...input.initialArtefact,
+			sessionId: "attached",
+			workspaceId: "attached-workspace",
+		});
+		assert.strictEqual(
+			await readFile(join(copied.binding.draft.directory, "index.html"), "utf8"),
+			"offline publication",
+		);
+		await writeFile(join(copied.binding.draft.directory, "index.html"), "edited copied draft");
 		const createRestart = await StoreRoot.open(restarted.path);
 		try {
 			assert.deepStrictEqual(
@@ -268,6 +291,19 @@ try {
 			assert.strictEqual(
 				await readFile(join(attached.binding.draft.directory, "index.html"), "utf8"),
 				"edited attached draft",
+			);
+			assert.deepStrictEqual(
+				await createRestart.run((scope) =>
+					new CopyAttachments(createRestart, {
+						validate: () => false,
+						consume: () => {},
+					}).attach(copyInput, scope),
+				),
+				copied,
+			);
+			assert.strictEqual(
+				await readFile(join(copied.binding.draft.directory, "index.html"), "utf8"),
+				"edited copied draft",
 			);
 		} finally {
 			await createRestart.close();
@@ -286,6 +322,7 @@ try {
 					replay: true,
 					edited: true,
 				},
+				copy: { unpublished: true, independentLineage: true, replay: true, edited: true },
 				drafts: { entryFile: draft.entryFile, source: "offline draft", clonedVersion: cloned.sourceVersion?.version },
 			}),
 		);

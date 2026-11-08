@@ -109,7 +109,7 @@ export function bindingCreateOwner(record: BindingCreateRecord): DraftOwner {
 	};
 }
 
-function resultOf(value: unknown, origin: CreateOrigin): CommittedBinding {
+export function decodeUnpublishedBinding(value: unknown, origin: CreateOrigin): CommittedBinding {
 	const fields = fixedDataFields(value, [["binding", "initialArtefact"]]);
 	const binding = decodeBindingSnapshot(fields.get("binding"));
 	const initial = fixedDataFields(fields.get("initialArtefact"), [
@@ -155,7 +155,7 @@ export function decodeBindingCreateRecord(value: unknown, expected?: OperationKe
 		const operation = parseOperationKey(fields.get("operation"));
 		const origin = originOf(fields.get("origin"));
 		const state = fields.get("state");
-		const result = resultOf(fields.get("result"), origin);
+		const result = decodeUnpublishedBinding(fields.get("result"), origin);
 		const { format, title, description } = result.initialArtefact;
 		const requestDigest = fingerprintOperation("create", {
 			format,
