@@ -5,10 +5,17 @@ import { isAbsolute, join, parse, resolve } from "node:path";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import type { FileInputLimits } from "../domain/owned-files.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import { decodeStorageIdentity, operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
-import type { StorageIdentity } from "../domain/storage-model.ts";
+import {
+	decodeStorageIdentity,
+	DEFAULT_STORAGE_MODEL_LIMITS,
+	operationKeyDigest,
+	parseOperationKey,
+	parseStorageModelLimits,
+} from "../domain/storage-model.ts";
+import type { StorageIdentity, StorageModelLimits } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { readAtomicText, replaceAtomicText } from "./atomic-file.ts";
@@ -16,7 +23,7 @@ import { errorCause, StorageIoError, UnsupportedFilesystemError } from "./errors
 import { admitLocalFilesystem, probeFilesystem } from "./filesystem.ts";
 import type { FilesystemProbe } from "./filesystem.ts";
 import { KernelLocks } from "./kernel-lock.ts";
-import type { KernelLockProvider, LockOptions, LockScope } from "./kernel-lock.ts";
+import type { KernelLockProvider, LockOptions, LockScope, PostDrainRecovery } from "./kernel-lock.ts";
 import { RuntimeLease } from "./runtime-lease.ts";
 
 export interface StoreRootDirectoryIo {
@@ -42,6 +49,7 @@ export interface StoreRootOptions extends LockOptions {
 	readonly probe?: FilesystemProbe;
 	readonly identityIo?: AtomicFileIo;
 	readonly directoryIo?: StoreRootDirectoryIo;
+	readonly modelLimits?: StorageModelLimits;
 }
 
 export interface StorePaths {
@@ -368,6 +376,7 @@ export class StoreRoot {
 	readonly path: string;
 	readonly paths: StorePaths;
 	readonly locks: KernelLockProvider;
+	readonly modelLimits: StorageModelLimits;
 	readonly #identity: StorageIdentity;
 	readonly #lease: RuntimeLease;
 	readonly #directories: readonly DirectoryIdentity[];
@@ -380,8 +389,10 @@ export class StoreRoot {
 		locks: KernelLockProvider,
 		lease: RuntimeLease,
 		directories: readonly DirectoryIdentity[],
+		modelLimits: StorageModelLimits,
 		directoryIo: StoreRootDirectoryIo,
 	) {
+		this.modelLimits = Object.freeze(modelLimits);
 		this.path = root.path;
 		this.paths = Object.freeze(paths);
 		this.locks = locks;
@@ -392,6 +403,7 @@ export class StoreRoot {
 	}
 
 	static async open(path: unknown, options: StoreRootOptions = {}): Promise<StoreRoot> {
+		const modelLimits = parseStorageModelLimits(options.modelLimits ?? DEFAULT_STORAGE_MODEL_LIMITS);
 		const absolute = absolutePath(path);
 		const probe = options.probe ?? probeFilesystem;
 		const locks = options.locks ?? new KernelLocks(probe);
@@ -404,7 +416,7 @@ export class StoreRoot {
 		const lease = await RuntimeLease.open(paths.leases, locks, options);
 		try {
 			await verifyDirectories([root, ...directories], directoryIo);
-			return new StoreRoot(root, identity, paths, locks, lease, directories, directoryIo);
+			return new StoreRoot(root, identity, paths, locks, lease, directories, modelLimits, directoryIo);
 		} catch (error) {
 			try {
 				await lease.close();
@@ -413,6 +425,10 @@ export class StoreRoot {
 			}
 			throw error;
 		}
+	}
+
+	get fileLimits(): FileInputLimits {
+		return { files: this.modelLimits.files, versionBytes: this.modelLimits.versionBytes };
 	}
 
 	get identity(): StorageIdentity {
@@ -427,8 +443,12 @@ export class StoreRoot {
 		return this.#lease.ownedFileIdentity();
 	}
 
-	track<Value>(scope: LockScope, operation: () => Promise<Value>): Promise<Value> {
-		return this.#lease.track(scope, operation);
+	track<Value>(
+		scope: LockScope,
+		operation: () => Promise<Value>,
+		recover?: PostDrainRecovery<NoInfer<Value>>,
+	): Promise<Value> {
+		return this.#lease.track(scope, operation, recover);
 	}
 
 	run<Value>(operation: (scope: LockScope) => Promise<Value>, signal?: Readonly<AbortSignal>): Promise<Value> {

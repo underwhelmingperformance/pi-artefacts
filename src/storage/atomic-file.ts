@@ -95,12 +95,35 @@ async function failWithCleanup(
  * Requires an admitted, stable directory and a caller-held mutation fence through settlement.
  * Atomic visibility only: no fsync/power-loss guarantee, locking or compare-and-swap.
  */
-export async function replaceAtomicText(
+export function replaceAtomicText(
 	root: string,
 	name: string,
 	text: string,
 	options: AtomicFileOptions = {},
 	io: AtomicFileIo = nodeAtomicFileIo,
+): Promise<AtomicFileData> {
+	return stageAndReplace(root, name, text, options, io, (temporary, path) => io.rename(temporary, path));
+}
+
+/** Stages and closes asynchronously, then invokes the caller's synchronous validation/rename/consumption sequence. */
+export function finaliseAtomicText(
+	root: string,
+	name: string,
+	text: string,
+	finalise: (temporary: string, path: string) => void,
+	options: AtomicFileOptions = {},
+	io: AtomicFileIo = nodeAtomicFileIo,
+): Promise<AtomicFileData> {
+	return stageAndReplace(root, name, text, options, io, finalise);
+}
+
+async function stageAndReplace(
+	root: string,
+	name: string,
+	text: string,
+	options: AtomicFileOptions,
+	io: AtomicFileIo,
+	commit: (temporary: string, path: string) => void | Promise<void>,
 ): Promise<AtomicFileData> {
 	const path = filePath(root, name);
 	checkCancellation(path, options);
@@ -128,7 +151,7 @@ export async function replaceAtomicText(
 		await handle.close();
 		handle = undefined;
 		checkCancellation(path, options);
-		await io.rename(temporary, path);
+		await commit(temporary, path);
 		// Rename is the commit point. No cancellation check or notification follows.
 		return receipt;
 	} catch (error) {

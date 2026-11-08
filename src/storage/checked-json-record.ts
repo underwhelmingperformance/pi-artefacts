@@ -5,7 +5,6 @@ import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 
 import { errorCause } from "./errors.ts";
-import type { LockScope } from "./kernel-lock.ts";
 import type { ManagedDirectory } from "./managed-descendants.ts";
 import { byteDigest, readBounded, withClosedHandle } from "./sealed-tree-io.ts";
 import { checkTreeCancellation, requireSameFile, TreeVerificationError } from "./sealed-tree.ts";
@@ -51,7 +50,11 @@ export class CheckedJsonRecordReader {
 		this.#metadata = metadata;
 	}
 
-	async read(directory: ManagedDirectory, name: string, scope: LockScope): Promise<CheckedJsonRecord> {
+	async read(
+		directory: ManagedDirectory,
+		name: string,
+		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
+	): Promise<CheckedJsonRecord> {
 		const { maximumBytes, failure } = this.#policy;
 		const path = join(directory.path, name);
 		const verify = await directory.file(name);
@@ -62,7 +65,7 @@ export class CheckedJsonRecordReader {
 		if (before.size > maximumBytes) {
 			throw failure("corrupt", path);
 		}
-		checkTreeCancellation(path, scope.signal);
+		checkTreeCancellation(path, options.signal);
 		const handle = await this.#io.openRead(path);
 		const original = await withClosedHandle(handle, async () => {
 			requireSameFile(path, before, await this.#metadata.stat(handle));
@@ -81,7 +84,7 @@ export class CheckedJsonRecordReader {
 		const checkIdentity = async () => {
 			await verify();
 			requireSameFile(path, before, await this.#metadata.lstat(path));
-			checkTreeCancellation(path, scope.signal);
+			checkTreeCancellation(path, options.signal);
 		};
 		await checkIdentity();
 		const check = async () => {

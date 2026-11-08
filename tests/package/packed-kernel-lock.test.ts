@@ -81,6 +81,7 @@ describe("packed kernel locks", () => {
 					"version-envelopes-smoke.ts",
 					"library-bundles-smoke.ts",
 					"retained-references-smoke.ts",
+					"publications-smoke.ts",
 				].map((file) => copyFile(join(repository, "tests", "package", file), join(driverDirectory, file))),
 			);
 			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
@@ -140,7 +141,15 @@ describe("packed kernel locks", () => {
 				cwd: packaged,
 				env: environment,
 			});
-			expect({ capture, envelope, bundle, references }).toStrictEqual({
+			const publication = await execute(process.execPath, ["tests/package/publications-smoke.ts", storage], {
+				cwd: packaged,
+				env: environment,
+			});
+			expect({ capture, envelope, bundle, references, publication }).toStrictEqual({
+				publication: {
+					stdout: `${JSON.stringify({ version: 1, source: "offline publication", replay: true, captureIndependent: true })}\n`,
+					stderr: "",
+				},
 				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },
 				references: {
 					stdout: `${JSON.stringify({ kinds: ["operation", "history"], historyCoverage: "unknown", tombstones: 1, activeUses: { used: "offline", reaped: 1 } })}\n`,

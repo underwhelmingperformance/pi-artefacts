@@ -14,7 +14,6 @@ import type {
 	Format,
 	IdentifierTypes,
 	OperationId,
-	RegistryStatus,
 	VersionInfo,
 	VersionRef,
 } from "../api/types.ts";
@@ -41,14 +40,10 @@ export interface AllocationClaim {
 	readonly operation: OperationKey;
 }
 
-// The referenced immutable VersionInfo plus this evidence reconstructs the exact
-// publication receipt, even after a newer head hides an interrupted journal update.
 export interface PublicationEvidence {
 	readonly operation: OperationKey;
 	readonly requestDigest: string;
 	readonly ref: VersionRef;
-	readonly binding: BindingSnapshot;
-	readonly registry: RegistryStatus;
 }
 
 export interface ArtefactManifest {
@@ -269,7 +264,10 @@ function fileInventory(value: unknown, limits: StorageModelLimits): readonly Fil
 	});
 }
 
-function versionInfo(value: unknown, limits: StorageModelLimits): VersionInfo {
+export function decodeVersionInfo(
+	value: unknown,
+	limits: StorageModelLimits = DEFAULT_STORAGE_MODEL_LIMITS,
+): VersionInfo {
 	const record = fields(value, [
 		"ref",
 		"title",
@@ -326,7 +324,7 @@ function draftSnapshot(value: unknown): DraftSnapshot {
 	};
 }
 
-function bindingSnapshot(value: unknown): BindingSnapshot {
+export function decodeBindingSnapshot(value: unknown): BindingSnapshot {
 	const record = fields(value, ["id", "artefactId", "generation", "feedback"], ["selectedVersion", "draft"]);
 	const id = identifier("binding", record.get("id"));
 	const artefactId = identifier("artefact", record.get("artefactId"));
@@ -350,44 +348,21 @@ function bindingSnapshot(value: unknown): BindingSnapshot {
 	};
 }
 
-function registryStatus(value: unknown): RegistryStatus {
-	const record = fixedDataFields(value, [
-		["status", "recordId", "persistence"],
-		["status", "recordId", "reason"],
-	]);
-	const recordId = scope(record.get("recordId"));
-	if (record.get("status") === "recorded" && record.get("persistence") === "session-managed" && !record.has("reason")) {
-		return { status: "recorded", recordId, persistence: "session-managed" };
-	}
-	const reason = record.get("reason");
-	if (
-		record.get("status") === "pending" &&
-		!record.has("persistence") &&
-		(reason === "transition" || reason === "stale-branch" || reason === "append-failed")
-	) {
-		return { status: "pending", recordId, reason };
-	}
-	return invalid("Invalid registry receipt");
-}
-
 function publicationEvidence(value: unknown, expectedStorageId: string): PublicationEvidence {
-	const record = fields(value, ["operation", "requestDigest", "ref", "binding", "registry"]);
+	const record = fields(value, ["operation", "requestDigest", "ref"]);
 	const operation = parseOperationKey(record.get("operation"));
 	const ref = versionRef(record.get("ref"));
-	const binding = bindingSnapshot(record.get("binding"));
-	if (operation.storageId !== expectedStorageId || !binding.selectedVersion || !sameRef(binding.selectedVersion, ref)) {
+	if (operation.storageId !== expectedStorageId) {
 		return invalid("Publication evidence has inconsistent scope or selection");
 	}
 	return {
 		operation,
 		requestDigest: digest(record.get("requestDigest")),
 		ref,
-		binding,
-		registry: registryStatus(record.get("registry")),
 	};
 }
 
-function modelLimits(value: StorageModelLimits): StorageModelLimits {
+export function parseStorageModelLimits(value: StorageModelLimits): StorageModelLimits {
 	const record = fields(value, ["files", "versionBytes", "versions"]);
 	return {
 		files: integer(record.get("files"), 1),
@@ -403,7 +378,7 @@ export function decodeArtefactManifest(
 	limits: StorageModelLimits = DEFAULT_STORAGE_MODEL_LIMITS,
 ): ArtefactManifest {
 	return checked("artefact manifest", () => {
-		const bounded = modelLimits(limits);
+		const bounded = parseStorageModelLimits(limits);
 		const record = fields(
 			value,
 			[
@@ -431,7 +406,9 @@ export function decodeArtefactManifest(
 		) {
 			return invalid("Manifest scope or format does not match its location");
 		}
-		const versions = arrayValues(record.get("versions"), bounded.versions).map((entry) => versionInfo(entry, bounded));
+		const versions = arrayValues(record.get("versions"), bounded.versions).map((entry) =>
+			decodeVersionInfo(entry, bounded),
+		);
 		const publications = arrayValues(record.get("publications"), bounded.versions).map((entry) =>
 			publicationEvidence(entry, store),
 		);

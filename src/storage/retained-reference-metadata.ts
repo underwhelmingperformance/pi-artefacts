@@ -4,7 +4,6 @@ import type { VersionInfo, VersionRef } from "../api/types.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { parseLibraryBundleId } from "../domain/library-bundle.ts";
-import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { decodeAllocationClaim, decodeArtefactManifest, operationKeyDigest } from "../domain/storage-model.ts";
@@ -35,14 +34,14 @@ async function artefactDirectory(root: StoreRoot, ref: VersionRef): Promise<Mana
 export async function readReferenceManifest(
 	root: StoreRoot,
 	ref: VersionRef,
-	scope: LockScope,
+	options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
 ): Promise<ArtefactManifest | undefined> {
 	const directory = await artefactDirectory(root, ref);
 	if (!(await directory.file("manifest.json"))) {
 		return undefined;
 	}
-	const record = await manifestReader.read(directory, "manifest.json", scope);
-	const manifest = decodeArtefactManifest(record.value, root.identity.storageId, ref.artefactId);
+	const record = await manifestReader.read(directory, "manifest.json", options);
+	const manifest = decodeArtefactManifest(record.value, root.identity.storageId, ref.artefactId, root.modelLimits);
 	await record.verify();
 	return manifest;
 }
@@ -72,6 +71,7 @@ export async function checkPermanentReferenceClaim(
 }
 
 async function checkedEnvelope(
+	root: StoreRoot,
 	directory: ManagedDirectory,
 	expected: EnvelopeEvidence,
 	scope: LockScope,
@@ -82,8 +82,8 @@ async function checkedEnvelope(
 	}
 	const intent = await readEnvelopeRecord(directory, "intent.json", scope);
 	const installed = await readEnvelopeRecord(directory, "installed.json", scope);
-	checkEnvelopeEvidence(intent.value, expected, directory.path, DEFAULT_FILE_INPUT_LIMITS);
-	checkEnvelopeEvidence(installed.value, expected, directory.path, DEFAULT_FILE_INPUT_LIMITS);
+	checkEnvelopeEvidence(intent.value, expected, directory.path, root.fileLimits);
+	checkEnvelopeEvidence(installed.value, expected, directory.path, root.fileLimits);
 	const payload = await directory.child("files");
 	await intent.verify();
 	await installed.verify();
@@ -143,10 +143,20 @@ export async function checkedPublishedReference(
 	}
 	const claim = { schemaVersion: 1, ref, operation: publication.operation } satisfies AllocationClaim;
 	await checkPermanentReferenceClaim(root, claim, scope);
-	const inventory = parseCaptureInventory(version.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })));
+	const inventory = parseCaptureInventory(
+		version.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
+		root.fileLimits,
+	);
+	if (inventory.digest !== version.sha256) {
+		throw new StorageRecordError(
+			"published reference",
+			new InputValidationError("Authored inventory digest disagrees with version metadata"),
+		);
+	}
 	const artefact = await artefactDirectory(root, ref);
 	const versions = await artefact.child("versions");
 	await checkedEnvelope(
+		root,
 		await versions.child(String(ref.version)),
 		{ schemaVersion: 1, ref, operation: publication.operation, ...inventory },
 		scope,
@@ -176,8 +186,9 @@ export async function checkUnlistedReferenceMetadata(
 	const fields = fixedDataFields(record.value, [
 		["schemaVersion", "ref", "operation", "files", "totalBytes", "digest"],
 	]);
-	const inventory = parseCaptureInventory(fields.get("files"));
+	const inventory = parseCaptureInventory(fields.get("files"), root.fileLimits);
 	await checkedEnvelope(
+		root,
 		directory,
 		{ schemaVersion: 1, ref: claim.ref, operation: claim.operation, ...inventory },
 		scope,

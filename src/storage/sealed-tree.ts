@@ -122,7 +122,7 @@ async function verifyTree(
 	inventory: CaptureInventory,
 	signal: Readonly<AbortSignal> | undefined,
 	io: TreeReadIo,
-): Promise<CaptureInventory> {
+): Promise<VerifiedTreeRead> {
 	checkTreeCancellation(directory.path, signal);
 	await directory.verify();
 	const rootStat = await lstat(directory.path);
@@ -132,7 +132,7 @@ async function verifyTree(
 		(entry) => exactDirectory(entry, entries),
 	);
 	const byPath = new Map(entries.map((entry) => [entry.path, entry]));
-	await mapDrained(inventory.files, async (file) => {
+	const files = await mapDrained(inventory.files, async (file) => {
 		checkTreeCancellation(directory.path, signal);
 		const path = join(directory.path, file.path);
 		const entry = byPath.get(path);
@@ -140,13 +140,14 @@ async function verifyTree(
 			throw new TreeVerificationError(path);
 		}
 		const handle = await io.openRead(path);
-		await withClosedHandle(handle, async () => {
+		return withClosedHandle(handle, async () => {
 			requireSameFile(path, entry.stat, await handle.stat());
 			const data = await readBounded(handle, file.bytes);
 			if (data.byteLength !== file.bytes || byteDigest(data) !== file.sha256) {
 				throw new TreeVerificationError(path);
 			}
 			requireSameFile(path, entry.stat, await handle.stat());
+			return { path: file.path, data };
 		});
 	});
 	await mapDrained(entries, async (entry) => {
@@ -155,7 +156,23 @@ async function verifyTree(
 	});
 	await directory.verify();
 	checkTreeCancellation(directory.path, signal);
-	return inventory;
+	return { inventory, files };
+}
+
+export interface VerifiedTreeRead {
+	readonly inventory: CaptureInventory;
+	readonly files: readonly { readonly path: string; readonly data: Uint8Array }[];
+}
+
+/** Reads and verifies the exact detached bytes returned, under the caller's pin/lifetime admission. */
+export function readSealedTree(
+	directory: ManagedDirectory,
+	value: unknown,
+	limits: unknown = DEFAULT_FILE_INPUT_LIMITS,
+	signal?: Readonly<AbortSignal>,
+	io: TreeReadIo = nodeTreeReadIo,
+): Promise<VerifiedTreeRead> {
+	return verifyTree(directory, parseCaptureInventory(value, limits), signal, io);
 }
 
 /** Requires caller admission and serialisation through completion. No writes or repairs are performed. */
@@ -167,5 +184,5 @@ export function verifySealedTree(
 	io: TreeReadIo = nodeTreeReadIo,
 ): Promise<CaptureInventory> {
 	const inventory = parseCaptureInventory(value, limits);
-	return verifyTree(directory, inventory, signal, io);
+	return verifyTree(directory, inventory, signal, io).then((result) => result.inventory);
 }

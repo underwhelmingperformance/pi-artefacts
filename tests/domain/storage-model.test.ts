@@ -7,11 +7,19 @@ import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import {
 	decodeAllocationClaim,
 	decodeArtefactManifest,
+	decodeBindingSnapshot,
 	decodeStorageIdentity,
 	operationKeyDigest,
 	parseOperationKey,
 } from "../../src/domain/storage-model.ts";
-import { allocation, emptyManifest, identity, operation, publishedManifest } from "./storage-model-fixtures.ts";
+import {
+	allocation,
+	binding,
+	emptyManifest,
+	identity,
+	operation,
+	publishedManifest,
+} from "./storage-model-fixtures.ts";
 
 function recordFailure(decode: () => unknown): StorageRecordError {
 	try {
@@ -51,33 +59,16 @@ describe("storage disk models", () => {
 	});
 
 	it("rejects persisted Markdown draft entry snapshots", () => {
-		const manifest = publishedManifest();
-		const [publication] = manifest.publications;
-		const draft = {
-			id: "draft_11111111-1111-4111-8111-111111111111",
-			directory: "/local/draft",
-			entryFile: "index.html",
-		};
-		const withDraft = {
-			...manifest,
-			publications: [{ ...publication, binding: { ...publication.binding, draft } }],
-		};
-		expect(decodeArtefactManifest(withDraft, identity.storageId, manifest.id)).toStrictEqual(withDraft);
-		const error = recordFailure(() =>
-			decodeArtefactManifest(
-				{
-					...manifest,
-					publications: [
-						{ ...publication, binding: { ...publication.binding, draft: { ...draft, entryFile: "index.md" } } },
-					],
+		expect(() =>
+			decodeBindingSnapshot({
+				...binding,
+				draft: {
+					id: "draft_11111111-1111-4111-8111-111111111111",
+					directory: "/local/draft",
+					entryFile: "index.md",
 				},
-				identity.storageId,
-				manifest.id,
-			),
-		);
-		expect(error).toBeInstanceOf(StorageRecordError);
-		expect(error.cause).toBeInstanceOf(InputValidationError);
-		expect(error.cause).toStrictEqual(new InputValidationError("Invalid draft snapshot"));
+			}),
+		).toThrow(InputValidationError);
 	});
 
 	it("decodes detached identity, allocation and manifest snapshots", () => {
@@ -253,7 +244,7 @@ describe("storage disk models", () => {
 		expect(() => decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toThrow(StorageRecordError);
 	});
 
-	it("retains all publication evidence across newer heads and detaches nested receipt data", () => {
+	it("retains content commit facts across newer heads", () => {
 		const manifest = publishedManifest();
 		const [first] = manifest.versions;
 		const [publication] = manifest.publications;
@@ -269,7 +260,6 @@ describe("storage disk models", () => {
 					...publication,
 					operation: { ...operation, consumerId: "other" },
 					ref: second.ref,
-					binding: { ...publication.binding, selectedVersion: second.ref },
 				},
 			],
 		};
@@ -297,7 +287,7 @@ describe("storage disk models", () => {
 		expect(() => decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toThrow(StorageRecordError);
 	});
 
-	it("rejects duplicated versions, operations and inconsistent receipt references", () => {
+	it("rejects duplicated versions, operations and inconsistent publication references", () => {
 		const manifest = publishedManifest();
 		const [version] = manifest.versions;
 		const [evidence] = manifest.publications;
@@ -311,9 +301,7 @@ describe("storage disk models", () => {
 			decodeArtefactManifest(
 				{
 					...manifest,
-					publications: [
-						{ ...evidence, binding: { ...evidence.binding, selectedVersion: { ...version.ref, version: 2 } } },
-					],
+					publications: [{ ...evidence, ref: { ...version.ref, version: 2 } }],
 				},
 				identity.storageId,
 				manifest.id,
@@ -321,28 +309,10 @@ describe("storage disk models", () => {
 		).toThrow(StorageRecordError);
 	});
 
-	it("validates and detaches the complete receipt evidence needed for publication recovery", () => {
+	it.each(["binding", "registry"])("rejects public receipt field %s in content commit facts", (field) => {
 		const manifest = publishedManifest();
-		const [evidence] = manifest.publications;
-		const publication = {
-			...evidence,
-			binding: {
-				...evidence.binding,
-				feedback: { ...evidence.binding.feedback, kind: "consumer", consumerId: "owner" },
-				draft: {
-					id: "draft_11111111-1111-4111-8111-111111111111",
-					directory: "/draft",
-					entryFile: "index.html",
-					sourceVersion: { ...allocation.ref },
-				},
-			},
-			registry: { status: "recorded", recordId: "entry", persistence: "session-managed" },
-		};
-		const record = { ...manifest, publications: [publication] };
-		const decoded = decodeArtefactManifest(record, identity.storageId, record.id);
-		expect(decoded).toStrictEqual(record);
-		publication.binding.draft.sourceVersion.version = 99;
-		expect(decoded.publications[0]?.binding.draft?.sourceVersion).toStrictEqual(allocation.ref);
+		const record = { ...manifest, publications: [{ ...manifest.publications[0], [field]: {} }] };
+		expect(() => decodeArtefactManifest(record, identity.storageId, record.id)).toThrow(StorageRecordError);
 	});
 
 	it.each([

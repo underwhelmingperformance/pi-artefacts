@@ -14,6 +14,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { RetainedReferences, ReferenceProtectionError } from "../../src/storage/retained-references.ts";
 import { probeExistingRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { binding } from "../domain/storage-model-fixtures.ts";
 import { acquiredRecord, startActiveUseOwner } from "./active-use-process-fixtures.ts";
 import { waitForSuspension } from "./process-suspension.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -37,8 +38,8 @@ async function publishedHistoryOwner(root: StoreRoot, ref: VersionRef): Promise<
 	return {
 		kind: "history",
 		sessionId: publication.operation.sessionId,
-		bindingId: publication.binding.id,
-		generation: publication.binding.generation,
+		bindingId: binding.id,
+		generation: binding.generation,
 		recordId: "permanent-history",
 	};
 }

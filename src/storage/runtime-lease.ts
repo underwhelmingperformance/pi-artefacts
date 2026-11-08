@@ -21,6 +21,7 @@ import type {
 	LockOptions,
 	LockScope,
 	LockState,
+	PostDrainRecovery,
 } from "./kernel-lock.ts";
 
 function evidenceFailure(primary: Readonly<Error>, secondary: unknown): AggregateError {
@@ -65,8 +66,12 @@ export class RuntimeLease {
 		return this.#scopeOwner.run(this.#lock, operation, signal);
 	}
 
-	track<Value>(scope: LockScope, operation: () => Promise<Value>): Promise<Value> {
-		return this.#scopeOwner.track(scope, operation);
+	track<Value>(
+		scope: LockScope,
+		operation: () => Promise<Value>,
+		recover?: PostDrainRecovery<NoInfer<Value>>,
+	): Promise<Value> {
+		return this.#scopeOwner.track(scope, operation, recover);
 	}
 
 	ownedFileIdentity(): RuntimeLeaseFileIdentity {

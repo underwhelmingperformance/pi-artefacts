@@ -17,7 +17,7 @@ import {
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelopes.ts";
-import { allocation, emptyManifest, publishedManifest } from "../domain/storage-model-fixtures.ts";
+import { allocation, binding, emptyManifest } from "../domain/storage-model-fixtures.ts";
 import {
 	pendingReference,
 	referenceOperation,
@@ -25,8 +25,6 @@ import {
 	withReferenceStore,
 } from "./retained-reference-fixtures.ts";
 
-const [publication] = publishedManifest().publications;
-const { binding } = publication;
 const owners = [
 	{
 		kind: "history",

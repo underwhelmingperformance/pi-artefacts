@@ -128,6 +128,7 @@ async function admitNamespace(root: StoreRoot, id: ArtefactId, scope: LockScope,
 				await readRecord(directory, "manifest.json", VERSION_ALLOCATION_LIMITS.manifestBytes, scope, io),
 				root.identity.storageId,
 				id,
+				root.modelLimits,
 			)
 		: undefined;
 	return { directory, versions, allocations, manifest };

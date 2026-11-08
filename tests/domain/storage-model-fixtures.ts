@@ -22,6 +22,12 @@ export const allocation = {
 	ref: { artefactId: identifier("artefact"), version: 1 },
 	operation,
 };
+export const binding = {
+	id: identifier("binding"),
+	artefactId: allocation.ref.artefactId,
+	generation: identifier("generation"),
+	feedback: { kind: "pi" as const, sessionId: "session", bindingId: identifier("binding") },
+};
 export const emptyManifest = {
 	schemaVersion: 1,
 	storageId: identity.storageId,
@@ -57,14 +63,6 @@ export function publishedManifest() {
 				operation: { ...operation },
 				requestDigest: "d".repeat(64),
 				ref: { ...allocation.ref },
-				binding: {
-					id: identifier("binding"),
-					artefactId: allocation.ref.artefactId,
-					generation: identifier("generation"),
-					selectedVersion: { ...allocation.ref },
-					feedback: { kind: "pi", sessionId: "session", bindingId: identifier("binding") },
-				},
-				registry: { status: "pending", recordId: "registry-record", reason: "transition" },
 			},
 		] satisfies [PublicationEvidence],
 	};

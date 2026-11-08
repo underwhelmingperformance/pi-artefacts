@@ -35,6 +35,9 @@ export interface LockScope {
 	readonly track: <Value>(operation: () => Promise<Value>) => Promise<Value>;
 }
 
+/** Synchronous terminal recovery after the tracked child has closed and drained; must not start I/O. */
+export type PostDrainRecovery<Value> = (failure: Readonly<Error>) => Value;
+
 export interface KernelLock {
 	readonly ownedFileIdentity?: () => RuntimeLeaseFileIdentity;
 	readonly run: <Value>(
@@ -94,9 +97,9 @@ class IoScope implements LockScope {
 		}
 	}
 
-	track<Value>(operation: () => Promise<Value>): Promise<Value> {
+	track<Value>(operation: () => Promise<Value>, recover?: PostDrainRecovery<NoInfer<Value>>): Promise<Value> {
 		return this.#register(() =>
-			this.#owner ? runScoped(() => operation(), this.signal, this.#owner) : execute(operation),
+			this.#owner ? runScoped(() => operation(), this.signal, this.#owner, recover) : execute(operation),
 		);
 	}
 
@@ -147,11 +150,15 @@ export class LockScopeOwner {
 		return scopeContext.exit(() => lock.run(() => runScoped(operation, signal, this), signal));
 	}
 
-	track<Value>(scope: LockScope, operation: () => Promise<Value>): Promise<Value> {
-		if (scopeOwners.get(scope) !== this) {
+	track<Value>(
+		scope: LockScope,
+		operation: () => Promise<Value>,
+		recover?: PostDrainRecovery<NoInfer<Value>>,
+	): Promise<Value> {
+		if (scopeOwners.get(scope) !== this || !(scope instanceof IoScope)) {
 			return Promise.reject(new ForeignRuntimeAdmissionError());
 		}
-		return scope.track(operation);
+		return scope.track(operation, recover);
 	}
 }
 
@@ -159,6 +166,7 @@ async function runScoped<Value>(
 	operation: (scope: LockScope) => Promise<Value>,
 	signal: Readonly<AbortSignal> | undefined,
 	owner?: LockScopeOwner,
+	recover?: PostDrainRecovery<NoInfer<Value>>,
 ): Promise<Value> {
 	// Admit the operation before user code can request closure.
 	await Promise.resolve();
@@ -167,11 +175,19 @@ async function runScoped<Value>(
 	const [result] = await Promise.allSettled([owner ? scopeContext.run(scope, invoke) : invoke()]);
 	const failures = await scope.drain();
 	if (result.status === "rejected") {
-		throw scopedFailure(errorCause(result.reason), failures, owner !== undefined);
+		const failure = scopedFailure(errorCause(result.reason), failures, owner !== undefined);
+		if (recover) {
+			return scopeContext.run(scope, () => recover(failure));
+		}
+		throw failure;
 	}
 	const [primary, ...secondary] = failures;
 	if (primary) {
-		throw scopedFailure(primary, secondary, owner !== undefined);
+		const failure = scopedFailure(primary, secondary, owner !== undefined);
+		if (recover) {
+			return scopeContext.run(scope, () => recover(failure));
+		}
+		throw failure;
 	}
 	return result.value;
 }

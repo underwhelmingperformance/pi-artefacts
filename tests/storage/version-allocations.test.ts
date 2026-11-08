@@ -519,7 +519,6 @@ describe("permanent version allocations", () => {
 			manifest.head = ref;
 			manifest.versions[0].ref = ref;
 			manifest.publications[0].ref = ref;
-			manifest.publications[0].binding.selectedVersion = ref;
 			manifest.publications[0].operation = key(root, "published");
 			manifest.storageId = root.identity.storageId;
 			await writeFile(root.artefactPaths(artefactId).manifest, JSON.stringify(manifest), { mode: 0o600 });

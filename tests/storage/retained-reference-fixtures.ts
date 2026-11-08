@@ -74,6 +74,7 @@ export function seedReferenceVersion(
 						const version: VersionInfo = {
 							...template.versions[0],
 							ref: claim.ref,
+							sha256: installed.digest,
 							files: installed.files.map(({ path, bytes, sha256 }) => ({
 								path,
 								bytes,
@@ -86,7 +87,6 @@ export function seedReferenceVersion(
 							...template.publications[0],
 							operation,
 							ref: claim.ref,
-							binding: { ...template.publications[0].binding, selectedVersion: claim.ref },
 						};
 						const stored = await readAtomicText(paths.directory, "manifest.json", 16_777_216);
 						const previous =
