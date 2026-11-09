@@ -28,6 +28,37 @@ The extension targets [Pi 1.5.0][pi].
 
 [pi]: https://pi.dev
 
+### Nix
+
+The flake supplies Node and pnpm from pinned inputs, plus the C compiler and binary tools for native-interface tests.
+The Node version must match `.node-version`; pnpm must match `package.json`. Enter the development shell with:
+
+```sh
+nix develop
+pnpm install --frozen-lockfile
+pnpm check
+```
+
+`.envrc` uses the flake through [direnv][direnv]. Review the file and decide whether to trust it locally; the project
+does not grant direnv permission automatically. The development shell does not sandbox commands.
+
+Run the sandboxed packed-package check for the current platform with:
+
+```sh
+nix flake check --option sandbox true --print-build-logs
+```
+
+Nix fetches locked dependencies in a separate hash-verified derivation. The check builds and packs the package, installs
+production dependencies offline in an unrelated temporary directory, and verifies actual storage, local libraries and
+rendering. Dependency build hooks remain disabled. Ordinary Vitest tests use a prepared package store without networked
+consumer preparation.
+
+CI runs the sandboxed package check on macOS arm64 and Linux arm64/x64. Build isolation does not establish filesystem
+admission or browser confinement: storage still requires an admitted local profile, and authored browser scripts need a
+separate enforcement gate.
+
+[direnv]: https://direnv.net/
+
 ## Local filesystem admission
 
 Storage admits APFS/HFS on macOS and ext4/XFS/btrfs/tmpfs on Linux. macOS admission uses Koffi 3.3.7 to read the native
