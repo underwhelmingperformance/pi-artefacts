@@ -44,7 +44,6 @@ describe("packed kernel locks", () => {
 		const environment = {
 			...process.env,
 			COREPACK_HOME: corepackHome,
-			XDG_CACHE_HOME: join(directory, "cache"),
 			COREPACK_ENABLE_NETWORK: "0",
 			NODE_PATH: "",
 			NODE_OPTIONS: "",
@@ -121,7 +120,7 @@ describe("packed kernel locks", () => {
 				}),
 				stderr: "",
 				corepackCache: [],
-				productionDependencies: ["fs-native-extensions", "p-map", "parse5"],
+				productionDependencies: ["fs-native-extensions", "koffi", "p-map", "parse5"],
 			});
 			const consumer = join(directory, "consumer");
 			await mkdir(consumer);

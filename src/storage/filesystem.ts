@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
 import { readFile, realpath as hostRealpath, stat as hostStat, statfs as hostStatfs } from "node:fs/promises";
 import { sep } from "node:path";
-import { promisify } from "node:util";
 
+import type { DarwinFilesystem } from "./darwin-filesystem.ts";
 import { errorCause, StorageIoError, UnsupportedFilesystemError } from "./errors.ts";
 
 export interface FilesystemProfile {
@@ -18,16 +17,7 @@ export interface FilesystemProbeDependencies {
 	readonly stat: (directory: string) => Promise<{ readonly isDirectory: () => boolean }>;
 	readonly statfs: (directory: string) => Promise<{ readonly type: number }>;
 	readonly readMountinfo: () => Promise<string>;
-	readonly execute: (
-		file: string,
-		args: readonly string[],
-		options: {
-			readonly encoding: "utf8";
-			readonly timeout: number;
-			readonly maxBuffer: number;
-			readonly env: Readonly<Record<string, string>>;
-		},
-	) => Promise<{ readonly stdout: string }>;
+	readonly probeDarwin: (directory: string) => ReturnType<DarwinFilesystem["probe"]>;
 }
 
 const profiles = new Map<string, readonly string[]>([
@@ -61,7 +51,7 @@ export async function admitLocalFilesystem(
 }
 
 export function createFilesystemProbe(dependencies: FilesystemProbeDependencies): FilesystemProbe {
-	const { platform, realpath, stat, statfs, readMountinfo, execute } = dependencies;
+	const { platform, realpath, stat, statfs, readMountinfo, probeDarwin } = dependencies;
 	return async (directory) => {
 		const canonical = await realpath(directory);
 		const info = await stat(canonical);
@@ -70,14 +60,8 @@ export function createFilesystemProbe(dependencies: FilesystemProbeDependencies)
 		}
 		if (platform === "darwin") {
 			try {
-				// Darwin's f_type is dynamic; df -Y emits the kernel's f_fstypename instead.
-				const { stdout } = await execute("/bin/df", ["--libxo", "json", "-n", "-l", "-Y", "--", canonical], {
-					encoding: "utf8",
-					timeout: 5000,
-					maxBuffer: 16_384,
-					env: { LC_ALL: "C" },
-				});
-				return { platform, filesystem: darwinFilesystem(stdout) };
+				const information = await probeDarwin(canonical);
+				return { platform, filesystem: information.local ? information.filesystem : "unknown" };
 			} catch (error) {
 				throw new StorageIoError(directory, errorCause(error));
 			}
@@ -98,44 +82,11 @@ export const probeFilesystem: FilesystemProbe = createFilesystemProbe({
 	stat: hostStat,
 	statfs: hostStatfs,
 	readMountinfo: () => readFile("/proc/self/mountinfo", "utf8"),
-	execute: (file, args, options) => {
-		if (!hasPromiseExecFile(execFile)) {
-			throw new Error("Node execFile promise implementation is unavailable");
-		}
-		return execFile[promisify.custom](file, args, options);
+	probeDarwin: async (directory) => {
+		const { DarwinFilesystem } = await import("./darwin-filesystem.ts");
+		return DarwinFilesystem.probe(directory);
 	},
 });
-
-function hasPromiseExecFile(
-	execute: Readonly<typeof execFile>,
-): execute is typeof execFile & { readonly [promisify.custom]: typeof execFile.__promisify__ } {
-	return promisify.custom in execute && typeof execute[promisify.custom] === "function";
-}
-
-function darwinFilesystem(output: string): string {
-	const result: unknown = JSON.parse(output);
-	if (typeof result !== "object" || result === null || !("storage-system-information" in result)) {
-		return "unknown";
-	}
-	const information = result["storage-system-information"];
-	if (typeof information !== "object" || information === null || !("filesystem" in information)) {
-		return "unknown";
-	}
-	const filesystems: unknown = information.filesystem;
-	if (!Array.isArray(filesystems) || filesystems.length !== 1) {
-		return "unknown";
-	}
-	const filesystem: unknown = filesystems[0];
-	if (typeof filesystem !== "object" || filesystem === null || !("type" in filesystem)) {
-		return "unknown";
-	}
-	if (typeof filesystem.type !== "string") {
-		return "unknown";
-	}
-	// Libxo JSON retains df's display field padding, including trailing ASCII spaces.
-	const name = filesystem.type.replace(/ +$/u, "");
-	return /^[a-z0-9_]+$/u.test(name) ? name : "unknown";
-}
 
 export function linuxMountFilesystem(mountinfo: string, directory: string): string {
 	let longest = -1;

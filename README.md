@@ -20,11 +20,23 @@ formats project files.
 
 Vitest uses one shared 120-second test timeout. Individual tests use controlled clocks and readiness barriers, with no
 elapsed-time assertions or timeout overrides. Child-process fixtures register cleanup with Vitest so the harness
-terminates and drains owned processes when a test finishes.
+terminates and drains owned processes when a test finishes. Native interface tests also require a C11 compiler (`CC`, or
+`cc`) and platform headers. macOS tests additionally require `nm` (`NM` overrides the executable) for the compile-only
+x64 ABI and symbol check. The x64 object is not executed.
 
 The extension targets [Pi 1.5.0][pi].
 
 [pi]: https://pi.dev
+
+## Local filesystem admission
+
+Storage admits APFS/HFS on macOS and ext4/XFS/btrfs/tmpfs on Linux. macOS admission uses Koffi 3.3.7 to read the native
+filesystem name and local-mount flag; Linux uses Node's filesystem query and mount information. Native loading, syscall
+and validation failures prevent admission. There is no OS utility fallback. Kernel locks continue to use
+`fs-native-extensions` 1.5.3.
+
+Keep optional platform dependencies enabled. The native packages provide prebuilt binaries, and Koffi's dependency build
+hook is explicitly disabled.
 
 ## Local library bundle storage
 

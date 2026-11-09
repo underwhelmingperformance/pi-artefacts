@@ -2,9 +2,11 @@ import { tmpdir } from "node:os";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { DarwinFilesystem } from "../../src/storage/darwin-filesystem.ts";
 import { StorageIoError, UnsupportedFilesystemError } from "../../src/storage/errors.ts";
 import { admitLocalFilesystem, createFilesystemProbe, probeFilesystem } from "../../src/storage/filesystem.ts";
 import type { FilesystemProbeDependencies } from "../../src/storage/filesystem.ts";
+import { NativeSyscallError } from "../../src/storage/native-integer.ts";
 import { storageIoFailure } from "./kernel-lock-fixtures.ts";
 
 const directory = "/requested/store";
@@ -13,6 +15,17 @@ const failureModes = ["throw", "reject"] as const;
 
 function filesystemFault() {
 	const cause = new Error("Filesystem operation failed");
+	return {
+		cause,
+		throw: (): Promise<never> => {
+			throw cause;
+		},
+		reject: (): Promise<never> => Promise.reject(cause),
+	};
+}
+
+function nativeSyscallFault() {
+	const cause = new NativeSyscallError("statfs", 2);
 	return {
 		cause,
 		throw: (): Promise<never> => {
@@ -44,10 +57,6 @@ function unsupportedFilesystemFault() {
 	};
 }
 
-function filesystemOutput(filesystems: readonly unknown[]): string {
-	return JSON.stringify({ "storage-system-information": { filesystem: filesystems } });
-}
-
 function probeDependencies(platform = "darwin") {
 	return {
 		platform,
@@ -57,10 +66,25 @@ function probeDependencies(platform = "darwin") {
 		readMountinfo: vi
 			.fn<FilesystemProbeDependencies["readMountinfo"]>()
 			.mockResolvedValue("1 0 8:1 / / rw - ext4 /dev/root rw"),
-		execute: vi
-			.fn<FilesystemProbeDependencies["execute"]>()
-			.mockResolvedValue({ stdout: filesystemOutput([{ type: "apfs" }]) }),
+		probeDarwin: vi
+			.fn<FilesystemProbeDependencies["probeDarwin"]>()
+			.mockResolvedValue({ filesystem: "apfs", local: true }),
 	} satisfies FilesystemProbeDependencies;
+}
+
+function nativeDependencies(fields: Readonly<Record<string, unknown>>) {
+	const dependencies = probeDependencies();
+	const query = vi.fn<(...parameters: readonly unknown[]) => Promise<number>>().mockImplementation((...parameters) => {
+		const [, output] = parameters;
+		if (typeof output !== "object" || output === null) {
+			throw new TypeError("The native query requires an output record");
+		}
+		Object.assign(output, fields);
+		return Promise.resolve(0);
+	});
+	const filesystem = new DarwinFilesystem({ invoke: query });
+	dependencies.probeDarwin.mockImplementation((path) => filesystem.probe(path));
+	return { dependencies, query };
 }
 
 async function unsupportedFailure(operation: Promise<unknown>): Promise<{
@@ -81,43 +105,39 @@ async function unsupportedFailure(operation: Promise<unknown>): Promise<{
 
 describe("darwin filesystem identification", () => {
 	it.each([
-		["apfs", 26, "apfs"],
-		["hfs", 25, "hfs"],
-		["hfs", 17, "hfs"],
-		["apfs", 999, "apfs"],
-		["hfs ", 25, "hfs"],
-	] as const)("uses the kernel name %s rather than the dynamic type %s", async (name, type, filesystem) => {
-		const dependencies = probeDependencies();
-		dependencies.execute.mockResolvedValue({ stdout: filesystemOutput([{ type: name }]) });
-		dependencies.statfs.mockResolvedValue({ type });
+		["apfs", 26],
+		["hfs", 25],
+		["hfs", 17],
+		["apfs", 999],
+	] as const)("uses the kernel name %s independently of the dynamic type %s", async (filesystem, type) => {
+		const { dependencies, query } = nativeDependencies({
+			f_fstypename: filesystem,
+			f_type: type,
+			f_flags: 0x10_00,
+		});
 		await expect(admitLocalFilesystem(directory, createFilesystemProbe(dependencies))).resolves.toStrictEqual({
 			platform: "darwin",
 			filesystem,
 		});
-		expect(dependencies.statfs.mock.calls).toStrictEqual([]);
-		expect(dependencies.readMountinfo.mock.calls).toStrictEqual([]);
-	});
-
-	it("bounds the shell-free local filesystem query", async () => {
-		const dependencies = probeDependencies();
-		await expect(createFilesystemProbe(dependencies)(directory)).resolves.toStrictEqual({
-			platform: "darwin",
-			filesystem: "apfs",
+		expect({
+			realpath: dependencies.realpath.mock.calls,
+			stat: dependencies.stat.mock.calls,
+			probeDarwin: dependencies.probeDarwin.mock.calls,
+			query: query.mock.calls,
+			statfs: dependencies.statfs.mock.calls,
+			readMountinfo: dependencies.readMountinfo.mock.calls,
+		}).toStrictEqual({
+			realpath: [[directory]],
+			stat: [[canonical]],
+			probeDarwin: [[canonical]],
+			query: [[canonical, { f_fstypename: filesystem, f_type: type, f_flags: 0x10_00 }]],
+			statfs: [],
+			readMountinfo: [],
 		});
-		expect(dependencies.realpath.mock.calls).toStrictEqual([[directory]]);
-		expect(dependencies.stat.mock.calls).toStrictEqual([[canonical]]);
-		expect(dependencies.execute.mock.calls).toStrictEqual([
-			[
-				"/bin/df",
-				["--libxo", "json", "-n", "-l", "-Y", "--", canonical],
-				{ encoding: "utf8", timeout: 5000, maxBuffer: 16_384, env: { LC_ALL: "C" } },
-			],
-		]);
 	});
 
 	it.each(["nfs", "smbfs", "osxfuse", "unknown"])("rejects kernel filesystem name %s", async (filesystem) => {
-		const dependencies = probeDependencies();
-		dependencies.execute.mockResolvedValue({ stdout: filesystemOutput([{ type: filesystem }]) });
+		const { dependencies } = nativeDependencies({ f_fstypename: filesystem, f_flags: 0x10_00 });
 		const probe = createFilesystemProbe(dependencies);
 		await expect(unsupportedFailure(admitLocalFilesystem(directory, probe))).resolves.toStrictEqual({
 			path: directory,
@@ -126,42 +146,60 @@ describe("darwin filesystem identification", () => {
 		});
 	});
 
-	it.each([
-		"{}",
-		"null",
-		filesystemOutput([]),
-		filesystemOutput([{ type: "hfs" }, { type: "apfs" }]),
-		filesystemOutput([{ type: 25 }]),
-		filesystemOutput([{ type: "hfs\n" }]),
-		'{"storage-system-information":null}',
-		JSON.stringify({ "storage-system-information": {} }),
-		'{"storage-system-information":{"filesystem":null}}',
-		'{"storage-system-information":{"filesystem":[null]}}',
-		filesystemOutput([{}]),
-		filesystemOutput([{ type: " hfs" }]),
-		filesystemOutput([{ type: "APFS" }]),
-	])("fails closed for unexpected query output %s", async (stdout) => {
-		const dependencies = probeDependencies();
-		dependencies.execute.mockResolvedValue({ stdout });
-		await expect(createFilesystemProbe(dependencies)(directory)).resolves.toStrictEqual({
+	it.each(["apfs", "hfs"])("rejects non-local %s even when its name is allowed", async (filesystem) => {
+		const { dependencies } = nativeDependencies({ f_fstypename: filesystem, f_flags: 0 });
+		const probe = createFilesystemProbe(dependencies);
+		const admission = admitLocalFilesystem(directory, probe);
+		await expect(unsupportedFailure(admission)).resolves.toStrictEqual({
+			path: directory,
 			platform: "darwin",
 			filesystem: "unknown",
 		});
 	});
 
-	it.each(failureModes)("preserves %s command failures as typed causes", async (mode) => {
-		const dependencies = probeDependencies();
-		const fault = filesystemFault();
-		dependencies.execute.mockImplementation(fault[mode]);
+	it.each([
+		{},
+		{ f_fstypename: "", f_flags: 0x10_00 },
+		{ f_fstypename: ["hfs", "apfs"], f_flags: 0x10_00 },
+		{ f_fstypename: 25, f_flags: 0x10_00 },
+		{ f_fstypename: "hfs\n", f_flags: 0x10_00 },
+		{ f_fstypename: "hfs ", f_flags: 0x10_00 },
+		{ f_fstypename: "hfs" },
+	])("fails closed for unexpected native information %j", async (fields) => {
+		const { dependencies } = nativeDependencies(fields);
+		const error = await storageIoFailure(createFilesystemProbe(dependencies)(directory));
+		const cause: unknown = expect.any(TypeError);
+		expect({ path: error.path, cause: error.cause }).toStrictEqual({ path: directory, cause });
+		expect(dependencies.statfs.mock.calls).toStrictEqual([]);
+		expect(dependencies.readMountinfo.mock.calls).toStrictEqual([]);
+	});
+
+	it.each(failureModes)("preserves %s native syscall failures as typed causes", async (mode) => {
+		const { dependencies, query } = nativeDependencies({});
+		const fault = nativeSyscallFault();
+		query.mockImplementation(fault[mode]);
 		const error = await storageIoFailure(createFilesystemProbe(dependencies)(directory));
 		expect({ path: error.path, cause: error.cause }).toStrictEqual({ path: directory, cause: fault.cause });
 		expect(error.cause).toBe(fault.cause);
+		expect(dependencies.statfs.mock.calls).toStrictEqual([]);
+		expect(dependencies.readMountinfo.mock.calls).toStrictEqual([]);
 	});
 
-	it("retains non-error command failures in an Error cause", async () => {
+	it.each(failureModes)("preserves %s native loading failures without a fallback", async (mode) => {
+		const dependencies = probeDependencies();
+		const fault = filesystemFault();
+		dependencies.probeDarwin.mockImplementation(fault[mode]);
+		const error = await storageIoFailure(createFilesystemProbe(dependencies)(directory));
+		expect({ path: error.path, cause: error.cause }).toStrictEqual({ path: directory, cause: fault.cause });
+		expect(error.cause).toBe(fault.cause);
+		expect(dependencies.statfs.mock.calls).toStrictEqual([]);
+		expect(dependencies.readMountinfo.mock.calls).toStrictEqual([]);
+	});
+
+	it("retains non-error native probe failures in an Error cause", async () => {
 		const dependencies = probeDependencies();
 		const failure = { code: "unavailable" };
-		dependencies.execute.mockRejectedValue(failure);
+		dependencies.probeDarwin.mockRejectedValue(failure);
 		const error = await storageIoFailure(createFilesystemProbe(dependencies)(directory));
 		expect(error.path).toBe(directory);
 		expect(error.cause).toBeInstanceOf(Error);
@@ -170,14 +208,6 @@ describe("darwin filesystem identification", () => {
 			cause: failure,
 		});
 		expect(error.cause.cause).toBe(failure);
-	});
-
-	it("preserves malformed JSON as a typed cause", async () => {
-		const dependencies = probeDependencies();
-		dependencies.execute.mockResolvedValue({ stdout: "not JSON" });
-		const error = await storageIoFailure(createFilesystemProbe(dependencies)(directory));
-		expect(error.cause).toBeInstanceOf(SyntaxError);
-		expect(error.path).toBe(directory);
 	});
 });
 
@@ -189,7 +219,7 @@ describe("filesystem probe selection", () => {
 		const darwinProbe = createFilesystemProbe(darwin);
 		const linuxProbe = createFilesystemProbe(linux);
 		darwin.platform = "win32";
-		linux.execute.mockRejectedValue(new Error("Darwin query must not run on Linux"));
+		linux.probeDarwin.mockRejectedValue(new Error("Darwin query must not run on Linux"));
 		await expect(
 			Promise.all([darwinProbe(directory), linuxProbe(directory), darwinProbe(directory)]),
 		).resolves.toStrictEqual([
@@ -197,12 +227,12 @@ describe("filesystem probe selection", () => {
 			{ platform: "linux", filesystem: "ext4" },
 			{ platform: "darwin", filesystem: "apfs" },
 		]);
-		expect(darwin.execute).toHaveBeenCalledTimes(2);
+		expect(darwin.probeDarwin).toHaveBeenCalledTimes(2);
 		expect({
-			linuxExecute: linux.execute.mock.calls,
+			linuxProbeDarwin: linux.probeDarwin.mock.calls,
 			darwinStatfs: darwin.statfs.mock.calls,
 			linuxStatfs: linux.statfs.mock.calls,
-		}).toStrictEqual({ linuxExecute: [], darwinStatfs: [], linuxStatfs: [[canonical]] });
+		}).toStrictEqual({ linuxProbeDarwin: [], darwinStatfs: [], linuxStatfs: [[canonical]] });
 		expect({
 			probe: await probeFilesystem(tmpdir()),
 			admitted: await admitLocalFilesystem(tmpdir()),
@@ -215,24 +245,18 @@ describe("filesystem probe selection", () => {
 			filesystem: "apfs",
 			statfsCalls: [],
 			mountinfoCalls: [],
-			executeCalls: [
-				[
-					"/bin/df",
-					["--libxo", "json", "-n", "-l", "-Y", "--", canonical],
-					{ encoding: "utf8", timeout: 5000, maxBuffer: 16_384, env: { LC_ALL: "C" } },
-				],
-			],
+			probeDarwinCalls: [[canonical]],
 		},
 		{
 			platform: "linux",
 			filesystem: "ext4",
 			statfsCalls: [[canonical]],
 			mountinfoCalls: [[]],
-			executeCalls: [],
+			probeDarwinCalls: [],
 		},
 	])(
 		"retains selected operation references for $platform",
-		async ({ platform, filesystem, statfsCalls, mountinfoCalls, executeCalls }) => {
+		async ({ platform, filesystem, statfsCalls, mountinfoCalls, probeDarwinCalls }) => {
 			const dependencies = probeDependencies(platform);
 			const selected = { ...dependencies };
 			const probe = createFilesystemProbe(dependencies);
@@ -242,69 +266,87 @@ describe("filesystem probe selection", () => {
 				stat: vi.fn<FilesystemProbeDependencies["stat"]>().mockImplementation(fault.reject),
 				statfs: vi.fn<FilesystemProbeDependencies["statfs"]>().mockImplementation(fault.throw),
 				readMountinfo: vi.fn<FilesystemProbeDependencies["readMountinfo"]>().mockImplementation(fault.reject),
-				execute: vi.fn<FilesystemProbeDependencies["execute"]>().mockImplementation(fault.reject),
+				probeDarwin: vi.fn<FilesystemProbeDependencies["probeDarwin"]>().mockImplementation(fault.reject),
 			};
 			dependencies.realpath = replacements.realpath;
 			dependencies.stat = replacements.stat;
 			dependencies.statfs = replacements.statfs;
 			dependencies.readMountinfo = replacements.readMountinfo;
-			dependencies.execute = replacements.execute;
+			dependencies.probeDarwin = replacements.probeDarwin;
 			await expect(probe(directory)).resolves.toStrictEqual({ platform, filesystem });
 			expect({
 				realpath: selected.realpath.mock.calls,
 				stat: selected.stat.mock.calls,
 				statfs: selected.statfs.mock.calls,
 				readMountinfo: selected.readMountinfo.mock.calls,
-				execute: selected.execute.mock.calls,
+				probeDarwin: selected.probeDarwin.mock.calls,
 			}).toStrictEqual({
 				realpath: [[directory]],
 				stat: [[canonical]],
 				statfs: statfsCalls,
 				readMountinfo: mountinfoCalls,
-				execute: executeCalls,
+				probeDarwin: probeDarwinCalls,
 			});
 			expect({
 				realpath: replacements.realpath.mock.calls,
 				stat: replacements.stat.mock.calls,
 				statfs: replacements.statfs.mock.calls,
 				readMountinfo: replacements.readMountinfo.mock.calls,
-				execute: replacements.execute.mock.calls,
-			}).toStrictEqual({ realpath: [], stat: [], statfs: [], readMountinfo: [], execute: [] });
+				probeDarwin: replacements.probeDarwin.mock.calls,
+			}).toStrictEqual({ realpath: [], stat: [], statfs: [], readMountinfo: [], probeDarwin: [] });
 		},
 	);
 
-	it("canonicalises and validates the directory before selecting a platform query", async () => {
-		const dependencies = probeDependencies("linux");
-		const events: string[] = [];
-		const resolved = Promise.withResolvers<string>();
-		const inspected = Promise.withResolvers<{ isDirectory: () => boolean }>();
-		const inspecting = Promise.withResolvers<void>();
-		dependencies.realpath.mockImplementation((path) => {
-			events.push(`realpath:${path}`);
-			return resolved.promise;
-		});
-		dependencies.stat.mockImplementation((path) => {
-			events.push(`stat:${path}`);
-			inspecting.resolve();
-			return inspected.promise;
-		});
-		dependencies.statfs.mockImplementation((path) => {
-			events.push(`statfs:${path}`);
-			return Promise.resolve({ type: 0xef_53 });
-		});
-		dependencies.readMountinfo.mockImplementation(() => {
-			events.push("mountinfo");
-			return Promise.resolve("1 0 8:1 / / rw - ext4 /dev/root rw");
-		});
-		const probing = createFilesystemProbe(dependencies)(directory);
-		expect(events).toStrictEqual([`realpath:${directory}`]);
-		resolved.resolve(canonical);
-		await inspecting.promise;
-		expect(events).toStrictEqual([`realpath:${directory}`, `stat:${canonical}`]);
-		inspected.resolve({ isDirectory: () => true });
-		await expect(probing).resolves.toStrictEqual({ platform: "linux", filesystem: "ext4" });
-		expect(events).toStrictEqual([`realpath:${directory}`, `stat:${canonical}`, `statfs:${canonical}`, "mountinfo"]);
-	});
+	it.each([
+		{
+			platform: "darwin",
+			filesystem: "apfs",
+			expectedEvents: [`realpath:${directory}`, `stat:${canonical}`, `darwin:${canonical}`],
+		},
+		{
+			platform: "linux",
+			filesystem: "ext4",
+			expectedEvents: [`realpath:${directory}`, `stat:${canonical}`, `statfs:${canonical}`, "mountinfo"],
+		},
+	])(
+		"canonicalises and validates the directory before selecting a $platform query",
+		async ({ platform, filesystem, expectedEvents }) => {
+			const dependencies = probeDependencies(platform);
+			const events: string[] = [];
+			const resolved = Promise.withResolvers<string>();
+			const inspected = Promise.withResolvers<{ isDirectory: () => boolean }>();
+			const inspecting = Promise.withResolvers<void>();
+			dependencies.realpath.mockImplementation((path) => {
+				events.push(`realpath:${path}`);
+				return resolved.promise;
+			});
+			dependencies.stat.mockImplementation((path) => {
+				events.push(`stat:${path}`);
+				inspecting.resolve();
+				return inspected.promise;
+			});
+			dependencies.probeDarwin.mockImplementation((path) => {
+				events.push(`darwin:${path}`);
+				return Promise.resolve({ filesystem: "apfs", local: true });
+			});
+			dependencies.statfs.mockImplementation((path) => {
+				events.push(`statfs:${path}`);
+				return Promise.resolve({ type: 0xef_53 });
+			});
+			dependencies.readMountinfo.mockImplementation(() => {
+				events.push("mountinfo");
+				return Promise.resolve("1 0 8:1 / / rw - ext4 /dev/root rw");
+			});
+			const probing = createFilesystemProbe(dependencies)(directory);
+			expect(events).toStrictEqual([`realpath:${directory}`]);
+			resolved.resolve(canonical);
+			await inspecting.promise;
+			expect(events).toStrictEqual([`realpath:${directory}`, `stat:${canonical}`]);
+			inspected.resolve({ isDirectory: () => true });
+			await expect(probing).resolves.toStrictEqual({ platform, filesystem });
+			expect(events).toStrictEqual(expectedEvents);
+		},
+	);
 
 	it.each(["darwin", "linux", "win32"])("rejects non-directories before querying %s", async (platform) => {
 		const dependencies = probeDependencies(platform);
@@ -314,7 +356,7 @@ describe("filesystem probe selection", () => {
 			path: directory,
 			cause: new Error("Storage root must be a directory"),
 		});
-		expect(dependencies.execute.mock.calls).toStrictEqual([]);
+		expect(dependencies.probeDarwin.mock.calls).toStrictEqual([]);
 		expect(dependencies.statfs.mock.calls).toStrictEqual([]);
 		expect(dependencies.readMountinfo.mock.calls).toStrictEqual([]);
 	});
@@ -330,10 +372,10 @@ describe("filesystem probe selection", () => {
 		});
 		expect({
 			stat: dependencies.stat.mock.calls,
-			execute: dependencies.execute.mock.calls,
+			probeDarwin: dependencies.probeDarwin.mock.calls,
 			statfs: dependencies.statfs.mock.calls,
 			readMountinfo: dependencies.readMountinfo.mock.calls,
-		}).toStrictEqual({ stat: [[canonical], [canonical]], execute: [], statfs: [], readMountinfo: [] });
+		}).toStrictEqual({ stat: [[canonical], [canonical]], probeDarwin: [], statfs: [], readMountinfo: [] });
 	});
 
 	describe.each(failureModes)("%s syscall failures", (mode) => {
@@ -348,7 +390,7 @@ describe("filesystem probe selection", () => {
 				const error = await storageIoFailure(admitLocalFilesystem(directory, probe));
 				expect({ path: error.path, cause: error.cause }).toStrictEqual({ path: directory, cause: fault.cause });
 				expect(error.cause).toBe(fault.cause);
-				expect(dependencies.execute.mock.calls).toStrictEqual([]);
+				expect(dependencies.probeDarwin.mock.calls).toStrictEqual([]);
 			},
 		);
 	});
@@ -379,7 +421,7 @@ describe("linux filesystem identification", () => {
 		dependencies.readMountinfo.mockResolvedValue(`1 0 8:1 / / rw - ${mount} /dev/root rw`);
 		const probe = createFilesystemProbe(dependencies);
 		await expect(probe(directory)).resolves.toStrictEqual({ platform: "linux", filesystem });
-		expect(dependencies.execute.mock.calls).toStrictEqual([]);
+		expect(dependencies.probeDarwin.mock.calls).toStrictEqual([]);
 	});
 
 	it.each([

@@ -57,6 +57,7 @@ describe("the package contract", () => {
 			files: ["src", "dist/offline-libraries", "dist/node", "LICENSE", "README.md"],
 			dependencies: {
 				"fs-native-extensions": "1.5.3",
+				koffi: "3.3.7",
 				"p-map": "7.1.1",
 				parse5: "8.1.0",
 			},

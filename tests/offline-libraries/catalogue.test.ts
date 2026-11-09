@@ -18,6 +18,7 @@ import { loadOfflineLibraries, OfflineLibraryAssetError } from "../../src/offlin
 import { LibraryBundles, libraryBundleInfo } from "../../src/storage/library-bundles.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { createFifo } from "../harness/native-os.ts";
 import { createTestProcess } from "../harness/process.ts";
 
 const packagedAssets = new URL("../../dist/offline-libraries/", import.meta.url);
@@ -330,8 +331,7 @@ describe("the offline library catalogue", () => {
 			await cp(packagedAssets, directory, { recursive: true });
 			const path = join(directory, relative);
 			await rm(path);
-			const fifo = createTestProcess(() => spawn("mkfifo", [path]));
-			await expect(exitInfo(fifo)).resolves.toStrictEqual({ code: 0, signal: undefined });
+			await createFifo(path);
 			// Blocking FIFO opens occupy libuv threads even after a test timeout; isolate the real loader.
 			const child = createTestProcess(() =>
 				spawn(process.execPath, [

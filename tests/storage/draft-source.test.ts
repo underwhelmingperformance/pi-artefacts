@@ -1,5 +1,3 @@
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { chmod, link, mkdir, readdir, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -12,17 +10,8 @@ import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { createTestProcess } from "../harness/process.ts";
+import { createFifo } from "../harness/native-os.ts";
 import { draftAccess, withDraft } from "./draft-fixtures.ts";
-
-async function fifo(path: string): Promise<void> {
-	const child = createTestProcess(() => spawn("mkfifo", [path]));
-	const exited: Promise<readonly unknown[]> = once(child, "close");
-	const [code] = await exited;
-	if (code !== 0) {
-		throw new Error("Could not create the FIFO fixture");
-	}
-}
 
 function sourceContent(path: string, data: Readonly<Uint8Array>): Uint8Array {
 	return path === "index.html" ? new Uint8Array() : new Uint8Array(data);
@@ -75,7 +64,7 @@ describe("bounded managed draft source collection", () => {
 		await withDraft(async (root, draft) => {
 			const path = join(draft.directory, "entry");
 			const actions = {
-				fifo: () => fifo(path),
+				fifo: () => createFifo(path),
 				"hard-link": () => link(join(draft.directory, "index.html"), path),
 			};
 			await actions[kind]();

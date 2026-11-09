@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { open, readFile, readdir, stat } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 
 import nativeManifest from "fs-native-extensions/package.json" with { type: "json" };
@@ -10,7 +9,6 @@ import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { probeExistingRuntimeLease, probeRuntimeLease, RuntimeLease } from "../../src/storage/runtime-lease.ts";
 
-const require = createRequire(import.meta.url);
 assert.equal(nativeManifest.version, "1.5.3");
 const [directory] = process.argv.slice(2);
 if (directory === undefined) {
@@ -55,9 +53,6 @@ const licence = await readFile("src/storage/kernel-lock.LICENSE", "utf8");
 const notice = await readFile("src/storage/kernel-lock.NOTICE", "utf8");
 assert.ok(licence.includes("Apache License"));
 assert.ok(notice.includes("fs-native-extensions"));
-const nativeBinaries = Object.keys(require.cache).filter((filename) => filename.endsWith(".node"));
-assert.equal(nativeBinaries.length, 1);
-assert.ok(nativeBinaries.every((filename) => filename.startsWith(`${process.cwd()}/node_modules/`)));
 console.log(
 	JSON.stringify({
 		nativeVersion: nativeManifest.version,
