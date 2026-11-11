@@ -18,6 +18,11 @@ import {
 	PublicationFailedError,
 } from "../../src/domain/publication.ts";
 import { ownReferenceAttachment } from "../../src/domain/reference-attachment.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
+import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
+import type { PiRegistryBranch } from "../../src/pi/registry-append.ts";
+import { bindingMutationRecordId, referenceType } from "../../src/pi/registry-reference.ts";
+import type { BindingMutationKind, PiRegistryReference } from "../../src/pi/registry-reference.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
 import type { CommittedBindingOperation } from "../../src/service/binding-operation-reads.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
@@ -441,6 +446,88 @@ try {
 				successorBinding: checked.binding,
 				expectedBindingGeneration: checkout.request.expectedBindingGeneration,
 			});
+			const rootParent: unknown = JSON.parse("null");
+			assert.ok(rootParent === null);
+			const entries: PiRegistryBranch["entries"][number][] = [];
+			const appendAnchor = (id: string): void => {
+				entries.push({ id, parentId: entries.at(-1)?.id ?? rootParent, type: "message" });
+			};
+			const appendReference = (id: string, kind: BindingMutationKind, operation: OperationKey): PiRegistryReference => {
+				const reference: PiRegistryReference = {
+					schemaVersion: 1,
+					kind,
+					operation,
+					recordId: bindingMutationRecordId(kind, operation),
+				};
+				entries.push({
+					id,
+					parentId: entries.at(-1)?.id ?? rootParent,
+					type: "custom",
+					customType: referenceType(reference),
+					data: reference,
+				});
+				return reference;
+			};
+			appendAnchor("packed-anchor");
+			const createdReference = appendReference(
+				"created",
+				"create",
+				ownBindingCreate(create, createRestart.identity.storageId).operation,
+			);
+			appendAnchor("inherited-anchor");
+			const privateReference = appendReference(
+				"private-copy",
+				"attach",
+				ownDraftCopyAttachment(draftCopyInput, createRestart.identity.storageId).operation,
+			);
+			appendAnchor("attached-anchor");
+			appendReference("attached", "attach", ownReferenceAttachment(attach, createRestart.identity.storageId).operation);
+			const copiedReference = appendReference(
+				"copied",
+				"attach",
+				ownCopyAttachment(copyInput, createRestart.identity.storageId).operation,
+			);
+			appendAnchor("checkout-anchor");
+			const checkedReference = appendReference(
+				"checked",
+				"checkout",
+				ownBindingCheckout(checkout, createRestart.identity.storageId).operation,
+			);
+			assert.deepStrictEqual(
+				await createRestart.run((scope) =>
+					new PiActiveBranchBindingProjection(createRestart, bindingReads).project(
+						{ sessionId: "attached", leafId: "checked", entries },
+						scope,
+					),
+				),
+				{
+					sessionId: "attached",
+					leafId: "checked",
+					bindings: [
+						{ binding: checked.binding, entryId: "checked", reference: checkedReference },
+						{
+							binding: copied.binding,
+							entryId: "copied",
+							reference: copiedReference,
+							initialArtefact: copied.initialArtefact,
+						},
+					],
+					inheritedSources: [
+						{
+							binding: created.binding,
+							entryId: "created",
+							reference: createdReference,
+							initialArtefact: created.initialArtefact,
+						},
+						{
+							binding: draftCopied.binding,
+							entryId: "private-copy",
+							reference: privateReference,
+							initialArtefact: draftCopied.initialArtefact,
+						},
+					],
+				},
+			);
 			assert.deepStrictEqual(
 				await createRestart.run((scope) =>
 					new CopyAttachments(createRestart, { validate: () => false, consume: () => {} }).attachDraft(
@@ -504,6 +591,7 @@ try {
 				source: new TextDecoder().decode(read.files[0]?.data),
 				replay: true,
 				captureIndependent: true,
+				activeBranchProjection: true,
 				bindingOperationReads: ["create", "reference", "copy", "private-copy", "checkout", "publish", "draft-publish"],
 				create: { entryFile: created.binding.draft.entryFile, feedback: created.binding.feedback.kind, replay: true },
 				attachment: {
