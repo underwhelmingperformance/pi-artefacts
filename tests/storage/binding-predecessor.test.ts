@@ -2,15 +2,20 @@ import { constants } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, DraftSnapshot, OperationId, OperationOrigin } from "../../src/api/types.ts";
 import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
 import type { CommittedCheckout } from "../../src/domain/binding-checkout.ts";
+import { fingerprintOperation } from "../../src/domain/fingerprint.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
-import { decodePublicationRecord, PublicationConflictError } from "../../src/domain/publication.ts";
-import type { CommittedPublication } from "../../src/domain/publication.ts";
+import {
+	decodePublicationRecord,
+	decodeStoredPublicationRecord,
+	PublicationConflictError,
+} from "../../src/domain/publication.ts";
+import type { CommittedPublication, StoredPublicationRecord } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { operationKeyDigest } from "../../src/domain/storage-model.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
@@ -75,6 +80,7 @@ interface AttemptInput {
 	readonly operationId?: OperationId;
 	readonly head: number;
 	readonly notification: Notification;
+	readonly source?: "files" | "draft";
 	readonly options?: Pick<PublicationOptions, "rename" | "recordIo" | "manifestIo">;
 }
 
@@ -114,6 +120,18 @@ function mutationAttempt(
 			},
 		};
 		const publisher = new Publications(root, gate, request.options);
+		if (request.source === "draft") {
+			const { draft } = source.binding;
+			return root.run((scope) =>
+				publisher.publishDraft(
+					{
+						...publication,
+						request: { ...publication.request, source: { kind: "draft", draftId: draft.id } },
+					},
+					scope,
+				),
+			);
+		}
 		return root.run((scope) => publisher.publish(publication, scope));
 	};
 	return { gate, operation, kind: request.kind, run };
@@ -151,6 +169,33 @@ function unfinishedJournal(): Required<Pick<PublicationOptions, "rename" | "reco
 				}
 				await nodeAtomicFileIo.rename(source, destination);
 			},
+		},
+	};
+}
+
+function interruptedDraftJournal(root: StoreRoot) {
+	const options = unfinishedJournal();
+	const journal: { reservation?: string } = {};
+	return {
+		options: {
+			...options,
+			recordIo: {
+				...options.recordIo,
+				rename: async (source: string, destination: string) => {
+					const text = await readFile(source, "utf8");
+					const value: unknown = JSON.parse(text);
+					if (decodeStoredPublicationRecord(value, undefined, root.modelLimits).state === "draft-reserved") {
+						journal.reservation = text;
+					}
+					await options.recordIo.rename(source, destination);
+				},
+			},
+		},
+		reservation: (): string => {
+			if (journal.reservation === undefined) {
+				throw new Error("Expected the original draft reservation");
+			}
+			return journal.reservation;
 		},
 	};
 }
@@ -370,6 +415,70 @@ function manifestText(root: StoreRoot, binding: BindingSnapshot): Promise<string
 	return readFile(join(root.artefactPaths(binding.artefactId).directory, "manifest.json"), "utf8");
 }
 
+function publicationRecordFailure(root: StoreRoot, operation: OperationKey, value: unknown): StorageRecordError {
+	try {
+		decodeStoredPublicationRecord(value, operation, root.modelLimits);
+	} catch (error) {
+		if (error instanceof StorageRecordError) {
+			return error;
+		}
+		throw error;
+	}
+	throw new Error("Expected malformed continuation metadata");
+}
+
+function continuationReads(path: string, reservation: string, continuation: string | Readonly<Error>) {
+	const { open } = nodeAtomicFileIo;
+	const reads: string[] = [];
+	const instrument = vi.spyOn(nodeAtomicFileIo, "open").mockImplementation(async (candidate, flags, mode) => {
+		if (candidate !== path) {
+			return open(candidate, flags, mode);
+		}
+		const evidence = reads.length === 0 ? reservation : continuation;
+		reads.push(typeof evidence === "string" ? evidence : "unavailable");
+		if (typeof evidence !== "string") {
+			throw errorCause(evidence);
+		}
+		const handle = await open(candidate, flags, mode);
+		const bytes = new TextEncoder().encode(evidence);
+		return {
+			...handle,
+			read: (buffer, offset, length, position) => {
+				const chunk = bytes.subarray(position, position + length);
+				buffer.set(chunk, offset);
+				return Promise.resolve({ bytesRead: chunk.byteLength });
+			},
+		};
+	});
+	return {
+		reads,
+		restore: () => {
+			instrument.mockRestore();
+		},
+	};
+}
+
+function mismatchingContinuation(root: StoreRoot, record: Readonly<StoredPublicationRecord>): StoredPublicationRecord {
+	if (!record.draftSource) {
+		throw new Error("Expected captured draft evidence");
+	}
+	const origin = { ...record.origin, anchorEntryId: "different-original-anchor" };
+	return decodeStoredPublicationRecord(
+		{
+			...record,
+			origin,
+			requestDigest: fingerprintOperation("publish", {
+				origin,
+				request: { ...record.draftSource.request, source: { ...record.draftSource.request.source } },
+				bundleDigest: record.result.version.libraryBundleId,
+				...(record.initialArtefact ? { initialArtefact: { ...record.initialArtefact } } : {}),
+			}),
+		},
+		record.operation,
+		root.modelLimits,
+	);
+}
+
 function predecessorConflict(
 	error: unknown,
 	kind: MutationKind,
@@ -446,6 +555,12 @@ const successors = [
 	{ kind: "publish", conflict: new PublicationConflictError("generation") },
 ] as const;
 
+const draftSuccessors = successors.map(({ kind, conflict }) => ({
+	kind,
+	conflict,
+	loserState: kind === "checkout" ? "reserved" : "capturing",
+}));
+
 async function commitmentMismatch(root: StoreRoot, kind: MutationKind, damage: string) {
 	const source = await checkoutSource(root);
 	const head = source.second.version.ref.version;
@@ -498,6 +613,72 @@ async function commitmentMismatch(root: StoreRoot, kind: MutationKind, damage: s
 			evidence: text,
 			loserState: kind === "checkout" ? "reserved" : "capturing",
 		},
+	};
+}
+
+async function continuationRead(root: StoreRoot, kind: MutationKind, damage: string) {
+	const source = await checkoutSource(root);
+	const head = source.second.version.ref.version;
+	const journal = interruptedDraftJournal(root);
+	const first = mutationAttempt(root, source, {
+		kind: "publish",
+		consumerId: "first",
+		head,
+		notification: "noop",
+		source: "draft",
+		options: journal.options,
+	});
+	const committed = await first.run();
+	const path = root.operationPaths(first.operation).record;
+	const canonical = await readFile(path, "utf8");
+	const captured = decodeStoredPublicationRecord(JSON.parse(canonical), first.operation, root.modelLimits);
+	const manifest = await manifestText(root, source.binding);
+	const unavailable = new Error("Captured continuation read unavailable");
+	let continuation: string | Error = unavailable;
+	let failure: Error = new AtomicFileError("io", path, { cause: unavailable });
+	if (damage === "mismatch") {
+		continuation = JSON.stringify(mismatchingContinuation(root, captured));
+		failure = new StorageRecordError(
+			"publication operation",
+			new InputValidationError("Publication evidence disagrees with its original reservation or captured inventory"),
+		);
+	} else if (damage === "malformed") {
+		continuation = "{}";
+		failure = publicationRecordFailure(root, first.operation, {});
+	}
+	const second = mutationAttempt(root, source, { kind, consumerId: "second", head: head + 1, notification: "noop" });
+	const reads = continuationReads(path, journal.reservation(), continuation);
+	let observed: readonly PromiseSettledResult<CommittedCheckout | CommittedPublication>[] = [];
+	const identity: { cause?: unknown } = {};
+	try {
+		observed = await Promise.allSettled([second.run()]);
+		const [outcome] = observed;
+		if (damage === "unavailable" && outcome?.status === "rejected" && outcome.reason instanceof AtomicFileError) {
+			identity.cause = outcome.reason.cause;
+		}
+	} finally {
+		reads.restore();
+	}
+	const loser = await storedAttempt(root, second);
+	return {
+		actual: {
+			observed,
+			reads: reads.reads,
+			manifest: await manifestText(root, source.binding),
+			evidence: await readFile(path, "utf8"),
+			loserState: loser.state,
+			replay: await first.run(),
+		},
+		expected: {
+			observed: [{ status: "rejected", reason: failure }],
+			reads: [journal.reservation(), typeof continuation === "string" ? continuation : "unavailable"],
+			manifest,
+			evidence: canonical,
+			loserState: kind === "checkout" ? "reserved" : "capturing",
+			replay: committed,
+		},
+		actualCause: identity.cause,
+		expectedCause: damage === "unavailable" ? unavailable : undefined,
 	};
 }
 
@@ -657,6 +838,107 @@ describe("predecessor commitment proof mismatches", () => {
 			await withReferenceStore(async (root) => {
 				const { actual, expected } = await commitmentMismatch(root, kind, damage);
 				expect(actual).toStrictEqual(expected);
+			});
+		},
+	);
+});
+
+describe("checked captured-continuation reads", () => {
+	it.each(
+		successors.flatMap(({ kind }) => ["mismatch", "malformed", "unavailable"].map((damage) => ({ kind, damage }))),
+	)("rejects $damage captured continuation before $kind", async ({ kind, damage }) => {
+		await withReferenceStore(async (root) => {
+			const { actual, expected, actualCause, expectedCause } = await continuationRead(root, kind, damage);
+			expect(actual).toStrictEqual(expected);
+			expect(actualCause).toBe(expectedCause);
+		});
+	});
+});
+
+describe("draft predecessor continuation", () => {
+	it.each(successors)(
+		"excludes $kind using the captured continuation of an unfinished draft publication",
+		async ({ kind, conflict }) => {
+			await withReferenceStore(async (root) => {
+				const source = await checkoutSource(root);
+				const head = source.second.version.ref.version;
+				const first = mutationAttempt(root, source, {
+					kind: "publish",
+					consumerId: "first",
+					head,
+					notification: "noop",
+					source: "draft",
+					options: unfinishedJournal(),
+				});
+				const committed = await first.run();
+				const original = await storedAttempt(root, first);
+				const second = mutationAttempt(root, source, {
+					kind,
+					consumerId: "second",
+					head: head + 1,
+					notification: "noop",
+				});
+				expect({
+					journalState: original.state,
+					capturedDraft: "draftSource" in original,
+					observed: await Promise.allSettled([second.run()]),
+					replay: await first.run(),
+				}).toStrictEqual({
+					journalState: "capturing",
+					capturedDraft: true,
+					observed: [{ status: "rejected", reason: conflict }],
+					replay: committed,
+				});
+			});
+		},
+	);
+
+	it.each(draftSuccessors)(
+		"rejects $kind when a manifest member has lost its captured draft continuation",
+		async ({ kind, loserState }) => {
+			await withReferenceStore(async (root) => {
+				const source = await checkoutSource(root);
+				const head = source.second.version.ref.version;
+				const journal = interruptedDraftJournal(root);
+				const first = mutationAttempt(root, source, {
+					kind: "publish",
+					consumerId: "first",
+					head,
+					notification: "noop",
+					source: "draft",
+					options: journal.options,
+				});
+				await first.run();
+				const reservation = journal.reservation();
+				const manifest = await manifestText(root, source.binding);
+				await writeFile(root.operationPaths(first.operation).record, reservation);
+				const second = mutationAttempt(root, source, {
+					kind,
+					consumerId: "second",
+					head: head + 1,
+					notification: "noop",
+				});
+				const observed = await Promise.allSettled([second.run()]);
+				const loser = await storedAttempt(root, second);
+				expect({
+					observed,
+					manifest: await manifestText(root, source.binding),
+					evidence: await readFile(root.operationPaths(first.operation).record, "utf8"),
+					loserState: loser.state,
+				}).toStrictEqual({
+					observed: [
+						{
+							status: "rejected",
+							reason: new StorageRecordError(
+								"publication commit",
+								new InputValidationError("Manifest member lacks captured operation evidence"),
+							),
+						},
+					],
+					manifest,
+					evidence: reservation,
+					loserState,
+				});
 			});
 		},
 	);

@@ -221,6 +221,26 @@ try {
 		assert.deepStrictEqual(OwnedFiles.filesOf(clonedFiles), OwnedFiles.filesOf(expectedClonedFiles));
 		assert.deepStrictEqual(cloned.sourceVersion, result.version.ref);
 		assert.strictEqual(await readFile(join(draft.directory, draft.entryFile), "utf8"), "offline draft");
+		currentBinding = { ...currentBinding, draft };
+		const draftInput = {
+			...input,
+			operationId: newOperationId(),
+			origin: { ...input.origin, bindingGeneration: currentBinding.generation },
+			request: {
+				...input.request,
+				expectedBindingGeneration: currentBinding.generation,
+				base_version: reserved.result.version.ref.version,
+				source: { kind: "draft", draftId: draft.id },
+			},
+		};
+		const draftPublication = await restarted.run((scope) => recovered.publishDraft(draftInput, scope));
+		await writeFile(join(draft.directory, draft.entryFile), "edited after draft publication");
+		assert.deepStrictEqual(await restarted.run((scope) => recovered.publishDraft(draftInput, scope)), draftPublication);
+		const draftRead = await restarted.run((scope) =>
+			new PublishedReads(restarted).read({ ref: draftPublication.version.ref }, scope),
+		);
+		assert.strictEqual(new TextDecoder().decode(draftRead.files[0]?.data), "offline draft");
+
 		const create = {
 			operationId: newOperationId(),
 			origin: { ...operationScope, anchorEntryId: "packed-anchor" },

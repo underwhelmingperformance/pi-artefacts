@@ -2,10 +2,13 @@ import { runInNewContext } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
+import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
 	decodePublicationRecord,
+	decodeStoredPublicationRecord,
+	ownDraftPublication,
 	decodePublicationRegistry,
 	ownPublication,
 	PublicationConflictError,
@@ -410,6 +413,16 @@ const publicationBoundaries = [
 		fallback: "Input inspection threw a non-Error value",
 	},
 	{
+		name: "ownDraftPublication",
+		inspect: (value: unknown) => ownDraftPublication(value, identity.storageId, limits),
+		expected: {
+			name: "InputValidationError",
+			message: "Unable to validate publication input",
+			record: undefined,
+		},
+		fallback: "Input inspection threw a non-Error value",
+	},
+	{
 		name: "decodePublicationRecord",
 		inspect: (value: unknown) => decodePublicationRecord(value, own(input).operation, limits),
 		expected: {
@@ -562,4 +575,219 @@ describe("decodePublicationRecord typed reflection failures", () => {
 		});
 		expect(Object.is(error.cause, original)).toBe(true);
 	});
+});
+
+function draftReservation() {
+	const draftId = draftIdentifier("draft", "draft_33333333-3333-4333-8333-333333333333");
+	const draftInput = ownDraftPublication(
+		{ ...input, request: { ...input.request, source: { kind: "draft", draftId } } },
+		identity.storageId,
+		limits,
+	);
+	const current = { ...binding, draft: { id: draftId, directory: "/draft/files", entryFile: "index.html" } };
+	const [published] = publishedManifest().versions;
+	const { files: _files, sha256: _sha256, ...metadata } = published;
+	return {
+		schemaVersion: 1,
+		kind: "publish",
+		operation: draftInput.operation,
+		origin: draftInput.origin,
+		binding: current,
+		requestDigest: draftInput.requestDigest,
+		initialArtefact: draftInput.initialArtefact,
+		state: "draft-reserved",
+		draftSource: {
+			request: draftInput.request,
+			birthOwner: {
+				artefactId: binding.artefactId,
+				bindingId: binding.id,
+				generation: binding.generation,
+				sessionId: "session",
+				workspaceId: "workspace",
+			},
+		},
+		result: {
+			version: {
+				...metadata,
+				versionDescription: draftInput.request.versionDescription,
+				libraryBundleId: draftInput.bundleDigest,
+			},
+			successorBinding: {
+				...current,
+				generation: "generation_22222222-2222-4222-8222-222222222222",
+				selectedVersion: published.ref,
+			},
+		},
+	};
+}
+
+function invalidDraftReservation(change: string) {
+	const record = draftReservation();
+	if (change === "digest") {
+		return { ...record, requestDigest: "a".repeat(64) };
+	}
+	if (change === "registry") {
+		return {
+			...record,
+			registry: { status: "pending", recordId: publicationRecordId(record.operation), reason: "transition" },
+		};
+	}
+	if (change === "base") {
+		return { ...record, base_version: 2 };
+	}
+	if (change === "description") {
+		return {
+			...record,
+			result: { ...record.result, version: { ...record.result.version, versionDescription: "Not the request" } },
+		};
+	}
+	if (change === "owner") {
+		return {
+			...record,
+			draftSource: {
+				...record.draftSource,
+				birthOwner: { ...record.draftSource.birthOwner, bindingId: "binding_22222222-2222-4222-8222-222222222222" },
+			},
+		};
+	}
+	return { ...record, draftSource: undefined };
+}
+
+function throwingDraftRecord(error: unknown, trap = "keys"): unknown {
+	return new Proxy(draftReservation(), {
+		getPrototypeOf: (target) => {
+			if (trap === "prototype") {
+				throw error;
+			}
+			return Reflect.getPrototypeOf(target);
+		},
+		ownKeys: (target) => {
+			if (trap === "keys") {
+				throw error;
+			}
+			return Reflect.ownKeys(target);
+		},
+		getOwnPropertyDescriptor: (target, key) => {
+			if (trap === "descriptor") {
+				throw error;
+			}
+			return Reflect.getOwnPropertyDescriptor(target, key);
+		},
+	});
+}
+
+function draftRecordFailure(value: unknown): StorageRecordError {
+	try {
+		decodeStoredPublicationRecord(value, undefined, limits);
+	} catch (error) {
+		if (error instanceof StorageRecordError) {
+			return error;
+		}
+		throw new Error("Expected the decoder's typed boundary error", { cause: error });
+	}
+	throw new Error("Expected decoding to fail");
+}
+
+function thrownProxy(kind: string): object {
+	const revoked = Proxy.revocable({}, {});
+	revoked.revoke();
+	return kind === "revoked"
+		? revoked.proxy
+		: new Proxy(
+				{},
+				{
+					getPrototypeOf: () => {
+						const original: unknown = revoked.proxy;
+						throw original;
+					},
+				},
+			);
+}
+
+function nativeRecordError(kind: string): unknown {
+	if (kind === "foreign") {
+		const error: unknown = runInNewContext("new Error('foreign decoder failure')");
+		return error;
+	}
+	const cause = { arbitrary: "original cause" };
+	const error = new Error("Native decoder failure", { cause });
+	if (kind === "prototype") {
+		Object.setPrototypeOf(
+			error,
+			new Proxy(
+				{},
+				{
+					getPrototypeOf: () => {
+						const original: unknown = cause;
+						throw original;
+					},
+				},
+			),
+		);
+	}
+	return error;
+}
+
+const invalidNullBase: unknown = JSON.parse("null");
+
+describe("draft publication records", () => {
+	it.each([
+		undefined,
+		invalidNullBase,
+		0,
+		-1,
+		1.5,
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+		Number.MAX_SAFE_INTEGER + 1,
+		"1",
+	])("rejects an explicitly present invalid pending base %s", (base) => {
+		const record = draftReservation();
+		expect(() => decodeStoredPublicationRecord({ ...record, base_version: base }, record.operation, limits)).toThrow(
+			StorageRecordError,
+		);
+	});
+
+	it.each(["revoked", "throwing-prototype"])("preserves a thrown %s proxy under the typed decoder error", (kind) => {
+		const original = thrownProxy(kind);
+		const error = draftRecordFailure(throwingDraftRecord(original));
+		expect(error.cause).toBeInstanceOf(Error);
+		expect(error.cause.cause).toBe(original);
+	});
+
+	it.each(["keys", "prototype", "descriptor"])(
+		"normalises arbitrary %s reflection failures without losing the original value",
+		(trap) => {
+			const original = { failure: "non-Error reflection failure" };
+			const error = draftRecordFailure(throwingDraftRecord(original, trap));
+			expect(error.cause.cause).toBe(original);
+		},
+	);
+
+	it.each(["foreign", "prototype", "cause"])("preserves the direct %s native Error from reflection", (kind) => {
+		const original = nativeRecordError(kind);
+		const error = draftRecordFailure(throwingDraftRecord(original));
+		expect(error.cause).toBe(original);
+	});
+
+	it.each([
+		["base", new StorageRecordError("draft metadata", new Error("Original typed failure"))],
+		["subclass", new (class extends StorageRecordError {})("draft metadata", new Error("Original typed failure"))],
+	] as const)("preserves existing %s typed decoder errors", (_kind, original) => {
+		expect(draftRecordFailure(throwingDraftRecord(original))).toBe(original);
+	});
+
+	it("round trips the concrete allocation without inventing a content inventory", () => {
+		const record = draftReservation();
+		expect(decodeStoredPublicationRecord(record, record.operation, limits)).toStrictEqual(record);
+	});
+
+	it.each(["digest", "registry", "base", "description", "owner", "source"])(
+		"rejects inconsistent reserved %s evidence",
+		(change) => {
+			expect(() => decodeStoredPublicationRecord(invalidDraftReservation(change), undefined, limits)).toThrow(
+				StorageRecordError,
+			);
+		},
+	);
 });

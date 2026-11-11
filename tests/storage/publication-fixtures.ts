@@ -1,11 +1,29 @@
+import { access } from "node:fs/promises";
+import { join } from "node:path";
+
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { BindingSnapshot, OperationOrigin, RegistryStatus } from "../../src/api/types.ts";
+import type { BindingSnapshot, OperationOrigin, RegistryStatus, VersionRef } from "../../src/api/types.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
+import { hasFileErrorCode } from "../../src/storage/atomic-errors.ts";
+import { errorCause } from "../../src/storage/errors.ts";
 import type { CommittedPredecessor } from "../../src/storage/publication-namespace.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
+import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
+
+export async function publicationEnvelopeInstalled(root: StoreRoot, ref: VersionRef): Promise<boolean> {
+	try {
+		await access(join(root.versionPath(ref), "installed.json"));
+		return true;
+	} catch (error) {
+		if (!hasFileErrorCode(error, "ENOENT")) {
+			throw errorCause(error);
+		}
+		return false;
+	}
+}
 
 export function publicationInput() {
 	const files = [{ path: "index.html", content: { kind: "utf8", text: "<h1>Original</h1>" } }] as const;

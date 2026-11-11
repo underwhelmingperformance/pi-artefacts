@@ -5,6 +5,7 @@ import { Buffer } from "node:buffer";
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
 	BindingSnapshot,
+	DraftId,
 	Failure,
 	OperationOrigin,
 	PublicationReceipt,
@@ -13,10 +14,13 @@ import type {
 	VersionInfo,
 } from "../api/types.ts";
 import { parseCaptureInventory } from "./capture-inventory.ts";
+import { draftIdentifier, parseDraftOwner } from "./draft.ts";
+import type { DraftOwner } from "./draft.ts";
 import { fingerprintOperation } from "./fingerprint.ts";
 import { fixedDataFields, InputLimitError, InputValidationError, requireWellFormedText } from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
 import { OwnedFiles } from "./owned-files.ts";
+import { referenceRef } from "./retained-reference.ts";
 import { StorageRecordError } from "./storage-errors.ts";
 import { decodeBindingSnapshot, decodeVersionInfo, operationKeyDigest, parseOperationKey } from "./storage-model.ts";
 import type { OperationKey, StorageModelLimits } from "./storage-model.ts";
@@ -45,6 +49,7 @@ interface PublicationRecordCore {
 	readonly binding: BindingSnapshot;
 	readonly initialArtefact?: InitialArtefact;
 	readonly result: CommittedPublication;
+	readonly draftSource?: DraftPublicationSource;
 }
 
 export type PublicationRecord = PublicationRecordCore &
@@ -52,6 +57,79 @@ export type PublicationRecord = PublicationRecordCore &
 		| { readonly state: "reserved" | "capturing" | "committed"; readonly failure?: never }
 		| { readonly state: "failed"; readonly failure: PublicationFailure }
 	);
+
+export interface DraftPublicationSource {
+	readonly request: PublishInput & { readonly source: { readonly kind: "draft"; readonly draftId: DraftId } };
+	readonly birthOwner: DraftOwner;
+}
+
+export type DraftPublicationReservation = Omit<PublicationRecordCore, "result" | "draftSource" | "registry"> & {
+	readonly registry?: never;
+	readonly draftSource: DraftPublicationSource;
+	readonly result: {
+		readonly version: Omit<VersionInfo, "sha256" | "files">;
+		readonly successorBinding: BindingSnapshot;
+	};
+} & (
+		| { readonly state: "draft-reserved"; readonly failure?: never }
+		| { readonly state: "draft-failed"; readonly failure: PublicationFailure }
+	);
+
+export type StoredPublicationRecord = PublicationRecord | DraftPublicationReservation;
+
+/** Capture inventories, state and registry outcomes are later facts, not reservation identity. */
+export function publicationReservationProjection(
+	record: StoredPublicationRecord,
+): Omit<PublicationRecordCore, "registry" | "result"> & { readonly result: DraftPublicationReservation["result"] } {
+	const { version, successorBinding } = record.result;
+	return {
+		schemaVersion: record.schemaVersion,
+		kind: record.kind,
+		operation: record.operation,
+		requestDigest: record.requestDigest,
+		origin: record.origin,
+		binding: record.binding,
+		...(record.base_version === undefined ? {} : { base_version: record.base_version }),
+		...(record.initialArtefact ? { initialArtefact: record.initialArtefact } : {}),
+		...(record.draftSource ? { draftSource: record.draftSource } : {}),
+		result: {
+			version: {
+				ref: version.ref,
+				title: version.title,
+				versionDescription: version.versionDescription,
+				createdAt: version.createdAt,
+				libraryBundleId: version.libraryBundleId,
+			},
+			successorBinding,
+		},
+	};
+}
+
+export function publicationRecordContinues(
+	expected: StoredPublicationRecord,
+	current: StoredPublicationRecord,
+): boolean {
+	if (
+		JSON.stringify(publicationReservationProjection(expected)) !==
+		JSON.stringify(publicationReservationProjection(current))
+	) {
+		return false;
+	}
+	if (expected.state === "draft-reserved" || expected.state === "draft-failed") {
+		return true;
+	}
+	if (current.state === "draft-reserved" || current.state === "draft-failed") {
+		return false;
+	}
+	return (
+		expected.result.version.sha256 === current.result.version.sha256 &&
+		JSON.stringify(expected.result.version.files) === JSON.stringify(current.result.version.files)
+	);
+}
+
+export interface DraftPublicationInput extends Omit<PublicationInput, "files" | "request"> {
+	readonly request: DraftPublicationSource["request"];
+}
 
 export interface PublicationFailure extends Failure {
 	readonly code: "conflict" | "source_changed";
@@ -244,6 +322,31 @@ function initialOf(value: unknown): InitialArtefact {
 
 /** Own every caller-controlled byte and field synchronously, before admission or queues. */
 export function ownPublication(value: unknown, storageId: string, limits: StorageModelLimits): PublicationInput {
+	const input = ownPublicationSource(value, storageId, limits, "files");
+	if (!("files" in input)) {
+		throw new InputValidationError("Expected complete files");
+	}
+	return input;
+}
+
+export function ownDraftPublication(
+	value: unknown,
+	storageId: string,
+	limits: StorageModelLimits,
+): DraftPublicationInput {
+	const input = ownPublicationSource(value, storageId, limits, "draft");
+	if ("files" in input) {
+		throw new InputValidationError("Expected draft source");
+	}
+	return input;
+}
+
+function ownPublicationSource(
+	value: unknown,
+	storageId: string,
+	limits: StorageModelLimits,
+	kind: "files" | "draft",
+): PublicationInput | DraftPublicationInput {
 	try {
 		const fileLimits = { files: limits.files, versionBytes: limits.versionBytes };
 		const fields = publicationFields(value, ["operationId", "origin", "request", "bundle"], ["initialArtefact"]);
@@ -273,13 +376,19 @@ export function ownPublication(value: unknown, storageId: string, limits: Storag
 		if (raw.has("base_version") && (typeof base !== "number" || !Number.isSafeInteger(base) || base < 1)) {
 			throw new InputValidationError("Invalid base version");
 		}
-		const source = fixedDataFields(raw.get("source"), [["kind", "files"]]);
-		if (source.get("kind") !== "files") {
-			throw new InputValidationError("Publication requires complete files; draft collection is not available");
+		const source = fixedDataFields(raw.get("source"), [kind === "files" ? ["kind", "files"] : ["kind", "draftId"]]);
+		if (source.get("kind") !== kind) {
+			throw new InputValidationError("Unexpected publication source");
 		}
+		const draftId = kind === "draft" ? draftIdentifier("draft", source.get("draftId")) : undefined;
 		const rawFiles = source.get("files");
-		const owned = rawFiles instanceof OwnedFiles ? rawFiles : new OwnedFiles(rawFiles, fileLimits);
-		parseCaptureInventory(OwnedFiles.inventoryOf(owned), fileLimits);
+		let owned: OwnedFiles | undefined = undefined;
+		if (kind === "files") {
+			owned = rawFiles instanceof OwnedFiles ? rawFiles : new OwnedFiles(rawFiles, fileLimits);
+		}
+		if (owned) {
+			parseCaptureInventory(OwnedFiles.inventoryOf(owned), fileLimits);
+		}
 		const bundle = fixedDataFields(fields.get("bundle"), [["files", "digest"]]);
 		const rawBundle = bundle.get("files");
 		const bundleFiles = rawBundle instanceof OwnedFiles ? rawBundle : new OwnedFiles(rawBundle);
@@ -295,6 +404,21 @@ export function ownPublication(value: unknown, storageId: string, limits: Storag
 			...(typeof base === "number" ? { base_version: base } : {}),
 			...(raw.has("title") ? { title: text(raw.get("title")) } : {}),
 		};
+		if (draftId !== undefined) {
+			const draftRequest = { ...request, source: { kind: "draft" as const, draftId } };
+			return {
+				operation,
+				origin,
+				request: draftRequest,
+				bundleFiles,
+				bundleDigest,
+				requestDigest: draftPublicationDigest(origin, draftRequest, bundleDigest, initialArtefact),
+				...(initialArtefact ? { initialArtefact } : {}),
+			};
+		}
+		if (!owned) {
+			throw new InputValidationError("Missing complete files");
+		}
 		const requestDigest = fingerprintOperation(
 			"publish",
 			{
@@ -343,7 +467,7 @@ export function decodePublicationRecord(
 		const fields = publicationFields(
 			value,
 			["schemaVersion", "kind", "operation", "requestDigest", "origin", "binding", "state", "result"],
-			["initialArtefact", "base_version", "registry", "failure"],
+			["initialArtefact", "base_version", "registry", "failure", "draftSource"],
 		);
 		const operation = parseOperationKey(fields.get("operation"));
 		const state = fields.get("state");
@@ -360,20 +484,7 @@ export function decodePublicationRecord(
 		const successorBinding = decodeBindingSnapshot(resultFields.get("successorBinding"));
 		const origin = originOf(fields.get("origin"), operation);
 		const binding = decodeBindingSnapshot(fields.get("binding"));
-		if (
-			binding.id !== origin.bindingId ||
-			binding.generation !== origin.bindingGeneration ||
-			binding.artefactId !== version.ref.artefactId ||
-			binding.feedback.sessionId !== origin.sessionId ||
-			JSON.stringify(successorBinding.feedback) !== JSON.stringify(binding.feedback) ||
-			JSON.stringify(successorBinding.draft) !== JSON.stringify(binding.draft) ||
-			successorBinding.id !== origin.bindingId ||
-			successorBinding.generation === origin.bindingGeneration ||
-			successorBinding.artefactId !== version.ref.artefactId ||
-			successorBinding.selectedVersion?.version !== version.ref.version
-		) {
-			throw new InputValidationError("Inconsistent reserved publication identities");
-		}
+		checkPublicationIdentities(binding, origin, version.ref, successorBinding);
 		const base = fields.get("base_version");
 		if (fields.has("base_version") && (typeof base !== "number" || !Number.isSafeInteger(base) || base < 1)) {
 			throw new InputValidationError("Invalid original base version");
@@ -384,9 +495,22 @@ export function decodePublicationRecord(
 		if (fields.has("failure") !== (state === "failed")) {
 			throw new InputValidationError("Terminal publication state requires its failure outcome");
 		}
+		const draftSource = fields.has("draftSource") ? decodeDraftPublicationSource(fields.get("draftSource")) : undefined;
+		if (draftSource) {
+			checkDraftPublicationSource(
+				draftSource,
+				binding,
+				origin,
+				fields.get("requestDigest"),
+				version,
+				base,
+				fields.has("initialArtefact") ? initialOf(fields.get("initialArtefact")) : undefined,
+			);
+		}
 		return {
 			schemaVersion: 1,
 			kind: "publish",
+			...(draftSource ? { draftSource } : {}),
 			operation,
 			...(typeof base === "number" ? { base_version: base } : {}),
 			...(fields.has("registry") ? { registry: decodePublicationRegistry(fields.get("registry"), operation) } : {}),
@@ -404,5 +528,192 @@ export function decodePublicationRecord(
 			"publication operation",
 			Error.isError(error) ? error : new Error("Record decoding failed", { cause: error }),
 		);
+	}
+}
+
+function draftPublicationDigest(
+	origin: OperationOrigin,
+	request: DraftPublicationSource["request"],
+	bundleDigest: string,
+	initialArtefact?: InitialArtefact,
+): string {
+	return fingerprintOperation("publish", {
+		origin: { ...origin },
+		request: { ...request },
+		bundleDigest,
+		...(initialArtefact ? { initialArtefact: { ...initialArtefact } } : {}),
+	});
+}
+
+function decodeDraftPublicationSource(value: unknown): DraftPublicationSource {
+	const fields = fixedDataFields(value, [["request", "birthOwner"]]);
+	const raw = publicationFields(
+		fields.get("request"),
+		["bindingId", "expectedBindingGeneration", "versionDescription", "source"],
+		["base_version", "title"],
+	);
+	const source = fixedDataFields(raw.get("source"), [["kind", "draftId"]]);
+	if (source.get("kind") !== "draft") {
+		throw new InputValidationError("Invalid draft publication source");
+	}
+	const base = raw.get("base_version");
+	if (raw.has("base_version") && (typeof base !== "number" || !Number.isSafeInteger(base) || base < 1)) {
+		throw new InputValidationError("Invalid draft publication base");
+	}
+	return {
+		birthOwner: parseDraftOwner(fields.get("birthOwner")),
+		request: {
+			bindingId: draftIdentifier("binding", raw.get("bindingId")),
+			expectedBindingGeneration: draftIdentifier("generation", raw.get("expectedBindingGeneration")),
+			versionDescription: text(raw.get("versionDescription")),
+			source: { kind: "draft", draftId: draftIdentifier("draft", source.get("draftId")) },
+			...(typeof base === "number" ? { base_version: base } : {}),
+			...(raw.has("title") ? { title: text(raw.get("title")) } : {}),
+		},
+	};
+}
+
+function checkDraftPublicationSource(
+	source: DraftPublicationSource,
+	binding: BindingSnapshot,
+	origin: OperationOrigin,
+	digest: unknown,
+	version: Pick<VersionInfo, "title" | "versionDescription" | "libraryBundleId">,
+	base: unknown,
+	initialArtefact?: InitialArtefact,
+): void {
+	if (
+		binding.draft?.id !== source.request.source.draftId ||
+		source.request.bindingId !== binding.id ||
+		source.request.expectedBindingGeneration !== binding.generation ||
+		source.birthOwner.artefactId !== binding.artefactId ||
+		source.birthOwner.bindingId !== binding.id ||
+		source.birthOwner.sessionId !== origin.sessionId ||
+		source.request.base_version !== base ||
+		source.request.versionDescription !== version.versionDescription ||
+		(source.request.title !== undefined && source.request.title !== version.title) ||
+		digest !== draftPublicationDigest(origin, source.request, version.libraryBundleId, initialArtefact)
+	) {
+		throw new InputValidationError("Draft publication does not match its original association or semantics");
+	}
+}
+
+export function decodeStoredPublicationRecord(
+	value: unknown,
+	expected: OperationKey | undefined,
+	limits: StorageModelLimits,
+): StoredPublicationRecord {
+	try {
+		const fields = publicationFields(
+			value,
+			["schemaVersion", "kind", "operation", "requestDigest", "origin", "binding", "state", "result"],
+			["initialArtefact", "base_version", "registry", "failure", "draftSource"],
+		);
+		const state = fields.get("state");
+		if (state !== "draft-reserved" && state !== "draft-failed") {
+			return decodePublicationRecord(value, expected, limits);
+		}
+		const base = fields.get("base_version");
+		if (fields.has("base_version") && (typeof base !== "number" || !Number.isSafeInteger(base) || base < 1)) {
+			throw new InputValidationError("Invalid original base version");
+		}
+		const source = decodeDraftPublicationSource(fields.get("draftSource"));
+		const result = fixedDataFields(fields.get("result"), [["version", "successorBinding"]]);
+		const pending = fixedDataFields(result.get("version"), [
+			["ref", "title", "versionDescription", "createdAt", "libraryBundleId"],
+		]);
+		const createdAt = text(pending.get("createdAt"), 32);
+		if (
+			!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(createdAt) ||
+			!Number.isFinite(Date.parse(createdAt)) ||
+			new Date(createdAt).toISOString() !== createdAt
+		) {
+			throw new InputValidationError("Invalid reserved publication timestamp");
+		}
+		const version = {
+			ref: referenceRef(pending.get("ref")),
+			title: text(pending.get("title")),
+			versionDescription: text(pending.get("versionDescription")),
+			createdAt,
+			libraryBundleId: parseLibraryBundleId(pending.get("libraryBundleId")),
+		};
+		const operation = parseOperationKey(fields.get("operation"));
+		if (
+			fields.get("schemaVersion") !== 1 ||
+			fields.get("kind") !== "publish" ||
+			(expected !== undefined && operationKeyDigest(operation) !== operationKeyDigest(expected)) ||
+			fields.has("registry") ||
+			fields.has("failure") !== (state === "draft-failed")
+		) {
+			throw new InputValidationError("Invalid draft reservation identity or outcome");
+		}
+		const binding = decodeBindingSnapshot(fields.get("binding"));
+		const origin = originOf(fields.get("origin"), operation);
+		const successorBinding = decodeBindingSnapshot(result.get("successorBinding"));
+		checkPublicationIdentities(binding, origin, version.ref, successorBinding);
+		const initialArtefact = fields.has("initialArtefact") ? initialOf(fields.get("initialArtefact")) : undefined;
+		checkDraftPublicationSource(
+			source,
+			binding,
+			origin,
+			fields.get("requestDigest"),
+			version,
+			fields.get("base_version"),
+			initialArtefact,
+		);
+		return {
+			schemaVersion: 1,
+			kind: "publish",
+			operation,
+			origin,
+			binding,
+			requestDigest: parseLibraryBundleId(fields.get("requestDigest")),
+			...(source.request.base_version === undefined ? {} : { base_version: source.request.base_version }),
+			...(initialArtefact ? { initialArtefact } : {}),
+			draftSource: source,
+			result: { version, successorBinding },
+			...(state === "draft-failed"
+				? { state, failure: decodePublicationFailure(fields.get("failure"), operation) }
+				: { state }),
+		};
+	} catch (error) {
+		const nativeError = Error.isError(error);
+		if (nativeError) {
+			let storageError = false;
+			try {
+				storageError = error instanceof StorageRecordError;
+			} catch {
+				// Native Errors can have prototype traps; preserve the original failure.
+			}
+			if (storageError) {
+				throw error;
+			}
+		}
+		throw new StorageRecordError(
+			"publication operation",
+			nativeError ? error : new Error("Invalid reservation", { cause: error }),
+		);
+	}
+}
+
+function checkPublicationIdentities(
+	binding: BindingSnapshot,
+	origin: OperationOrigin,
+	ref: VersionInfo["ref"],
+	successorBinding: BindingSnapshot,
+): void {
+	if (
+		binding.id !== origin.bindingId ||
+		binding.generation !== origin.bindingGeneration ||
+		binding.artefactId !== ref.artefactId ||
+		binding.feedback.sessionId !== origin.sessionId ||
+		JSON.stringify(successorBinding.feedback) !== JSON.stringify(binding.feedback) ||
+		JSON.stringify(successorBinding.draft) !== JSON.stringify(binding.draft) ||
+		successorBinding.id !== origin.bindingId ||
+		successorBinding.generation === origin.bindingGeneration ||
+		successorBinding.artefactId !== ref.artefactId ||
+		successorBinding.selectedVersion?.version !== ref.version
+	) {
+		throw new InputValidationError("Inconsistent reserved publication identities");
 	}
 }

@@ -1,21 +1,55 @@
 import { InputValidationError } from "../domain/input-errors.ts";
-import type { CommittedPublication, PublicationRecord } from "../domain/publication.ts";
+import type {
+	CommittedPublication,
+	DraftPublicationReservation,
+	StoredPublicationRecord,
+} from "../domain/publication.ts";
+import { publicationRecordContinues } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import type { StoreRoot } from "./store-root.ts";
 
+export function isDraftReservation(record: StoredPublicationRecord): record is DraftPublicationReservation {
+	return record.state === "draft-reserved" || record.state === "draft-failed";
+}
+
+export type PublicationInventory = Pick<CommittedPublication["version"], "sha256" | "files">;
+
+export function requirePublicationContinuation(
+	expected: StoredPublicationRecord,
+	current: StoredPublicationRecord,
+	inventory?: PublicationInventory,
+): void {
+	if (
+		((isDraftReservation(expected) || expected.draftSource) && !publicationRecordContinues(expected, current)) ||
+		(inventory &&
+			!isDraftReservation(current) &&
+			(inventory.sha256 !== current.result.version.sha256 ||
+				JSON.stringify(inventory.files) !== JSON.stringify(current.result.version.files)))
+	) {
+		throw new StorageRecordError(
+			"publication operation",
+			new InputValidationError("Publication evidence disagrees with its original reservation or captured inventory"),
+		);
+	}
+}
+
 /** Verifies manifest commitment without completing a journal or acquiring another native fence. */
 export class PublicationCommitReads {
 	readonly #root: StoreRoot;
+	readonly #record: (operation: OperationKey) => Promise<StoredPublicationRecord>;
 
-	constructor(root: StoreRoot) {
+	constructor(root: StoreRoot, record: (operation: OperationKey) => Promise<StoredPublicationRecord>) {
 		this.#root = root;
+		this.#record = record;
 	}
 
 	async read(
-		record: PublicationRecord,
+		record: StoredPublicationRecord,
 		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
+		validateRecord?: (record: StoredPublicationRecord) => void,
 	): Promise<CommittedPublication | undefined> {
 		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, options);
 		const member = manifest?.publications.find(
@@ -29,6 +63,18 @@ export class PublicationCommitReads {
 				);
 			}
 			return undefined;
+		}
+		if (isDraftReservation(record)) {
+			const captured = await this.#record(record.operation);
+			if (isDraftReservation(captured)) {
+				throw new StorageRecordError(
+					"publication commit",
+					new InputValidationError("Manifest member lacks captured operation evidence"),
+				);
+			}
+			requirePublicationContinuation(record, captured);
+			validateRecord?.(captured);
+			return this.read(captured, options, validateRecord);
 		}
 		const version = manifest?.versions.find((entry) => entry.ref.version === member.ref.version);
 		if (

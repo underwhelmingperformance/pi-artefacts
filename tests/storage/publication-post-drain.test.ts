@@ -1,12 +1,13 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { decodePublicationRecord, ownPublication } from "../../src/domain/publication.ts";
+import { decodePublicationRecord, ownDraftPublication, ownPublication } from "../../src/domain/publication.ts";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { Drafts } from "../../src/storage/drafts.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
@@ -18,9 +19,35 @@ async function nativeDrainEvidence(
 	root: StoreRoot,
 	mode: string,
 	detached: boolean,
+	sourceKind: "files" | "draft" = "files",
 ): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
-	const input = publicationInput();
+	const files = publicationInput();
 	const protocol = new PublicationProtocol();
+	const draft =
+		sourceKind === "draft"
+			? await root.run((scope) =>
+					new Drafts(root).create(
+						{
+							owner: {
+								artefactId: protocol.binding.artefactId,
+								bindingId: protocol.binding.id,
+								generation: protocol.binding.generation,
+								sessionId: "session",
+								workspaceId: "workspace",
+							},
+							format: "html",
+						},
+						scope,
+					),
+				)
+			: undefined;
+	if (draft) {
+		protocol.binding = { ...protocol.binding, draft };
+		await writeFile(join(draft.directory, draft.entryFile), "Original draft");
+	}
+	const input = draft
+		? { ...files, request: { ...files.request, source: { kind: "draft" as const, draftId: draft.id } } }
+		: files;
 	const target = root.artefactPaths(protocol.binding.artefactId).lock;
 	const childFailure = new Error("Native child failed after the publication callback settled");
 	const independent = new Error("Unrelated parent or sibling failure");
@@ -112,7 +139,7 @@ async function nativeDrainEvidence(
 	const replay: { pending?: Promise<CommittedPublication>; closedAtReceipt?: readonly string[] } = {};
 	const drained = admitted.run<CommittedPublication | void>((scope) => {
 		armed = true;
-		const pending = publisher.publish(input, scope);
+		const pending = draft ? publisher.publishDraft(input, scope) : publisher.publish(input, scope);
 		replay.pending = Promise.try(async () => {
 			const result = await pending;
 			events.push("receipt");
@@ -146,7 +173,9 @@ async function nativeDrainEvidence(
 		}
 		const [publication] = await Promise.allSettled([replay.pending]);
 		await closing;
-		const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+		const owned = draft
+			? ownDraftPublication(input, root.identity.storageId, root.modelLimits)
+			: ownPublication(input, root.identity.storageId, root.modelLimits);
 		const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
 		const record = decodePublicationRecord(raw, owned.operation, root.modelLimits);
 		const failure: unknown = publication.status === "rejected" ? publication.reason : undefined;
@@ -209,6 +238,27 @@ describe("publication post-drain terminal recovery", () => {
 	])("drains native $mode work before terminal settlement (detached: $detached)", async ({ mode, detached }) => {
 		await withReferenceStore(async (root) => {
 			const { actual, expected } = await nativeDrainEvidence(root, mode, detached);
+			expect(actual).toStrictEqual(expected);
+		});
+	});
+
+	it.each([
+		{ mode: "committed", detached: false },
+		{ mode: "committed", detached: true },
+		{ mode: "cancelled", detached: false },
+		{ mode: "cancelled", detached: true },
+		{ mode: "notification-after-returned-rename", detached: false },
+		{ mode: "notification-after-returned-rename", detached: true },
+		{ mode: "notification-after-reported-rename", detached: false },
+		{ mode: "notification-after-reported-rename", detached: true },
+		{ mode: "precommit", detached: false },
+		{ mode: "precommit", detached: true },
+		{ mode: "parent", detached: false },
+		{ mode: "sibling", detached: false },
+		{ mode: "sibling", detached: true },
+	])("drains native draft $mode work before settlement (detached: $detached)", async ({ mode, detached }) => {
+		await withReferenceStore(async (root) => {
+			const { actual, expected } = await nativeDrainEvidence(root, mode, detached, "draft");
 			expect(actual).toStrictEqual(expected);
 		});
 	});

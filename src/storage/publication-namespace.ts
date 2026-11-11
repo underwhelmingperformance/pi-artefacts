@@ -9,8 +9,8 @@ import type { BindingCreateRecord } from "../domain/binding-create.ts";
 import { decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { dataFields, fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
-import { decodePublicationRecord } from "../domain/publication.ts";
-import type { PublicationRecord } from "../domain/publication.ts";
+import { decodeStoredPublicationRecord, PublicationConflictError } from "../domain/publication.ts";
+import type { StoredPublicationRecord } from "../domain/publication.ts";
 import { decodeReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -31,7 +31,7 @@ export interface CommittedPredecessor {
 }
 
 export type StoredOperation =
-	| PublicationRecord
+	| StoredPublicationRecord
 	| BindingCreateRecord
 	| ReferenceAttachmentRecord
 	| CopyAttachmentRecord
@@ -184,7 +184,7 @@ export class PublicationNamespace {
 						? decodeCopyAttachmentRecord(value, expected)
 						: decodeReferenceAttachmentRecord(value, expected);
 			} else {
-				record = decodePublicationRecord(value, expected, this.#root.modelLimits);
+				record = decodeStoredPublicationRecord(value, expected, this.#root.modelLimits);
 			}
 			if (basename(this.#root.operationPaths(record.operation).record) !== name) {
 				throw new InputValidationError("Operation filename disagrees with scope");
@@ -213,7 +213,7 @@ export class PublicationNamespace {
 		const directory = await this.directory();
 		const names = await directory.names(this.#limits.entries);
 		const own = operationKeyDigest(operation);
-		const publications = new PublicationCommitReads(this.#root);
+		const publications = new PublicationCommitReads(this.#root, (key) => this.#publication(key));
 		const predecessors = await mapDrained(
 			names.filter((entry) => /^[a-f\d]{64}\.json$/u.test(entry)).toSorted(),
 			async (name): Promise<CommittedPredecessor | undefined> => {
@@ -236,6 +236,17 @@ export class PublicationNamespace {
 			},
 		);
 		return predecessors.filter((record) => record !== undefined);
+	}
+
+	async #publication(operation: OperationKey): Promise<StoredPublicationRecord> {
+		const record = await this.read(operation);
+		if (!record) {
+			throw new PublicationOperationMissingError();
+		}
+		if (record.kind !== "publish") {
+			throw new PublicationConflictError("operation");
+		}
+		return record;
 	}
 
 	async write(

@@ -209,11 +209,11 @@ consistency, not power-loss durability or protection against privileged local ta
 
 ## Publication operation inspection
 
-`Publications` in `src/storage/publications.ts` commits complete-file publications with a native operation lock, a
-permanent version allocation, sealed content, head CAS and a pending successor binding. The manifest replacement is the
-content commit point. One operation record retains the original admission, explicit `base_version` assertion, allocated
-result and optional checked registry outcome; manifests retain content facts and the scoped operation/digest/ref. No
-second receipt store is used.
+`Publications` in `src/storage/publications.ts` commits complete-file and associated-draft publications with a native
+operation lock, a permanent version allocation, sealed content, head CAS and a pending successor binding. The manifest
+replacement is the content commit point. One operation record retains the original admission, explicit `base_version`
+assertion, allocated result and optional checked registry outcome; manifests retain content facts and the scoped
+operation/digest/ref. No second receipt store is used.
 
 Supply an existing `StoreRoot` admission to the internal inspection methods:
 
@@ -251,20 +251,22 @@ local bundle, retains their dependencies and resumes envelope installation and t
 gate used by publish. Installed envelopes are verified and reused; recognised incomplete installations resume, while
 unknown partial roots remain preserved and fail closed. The original stored global base assertion is independent of
 historical branch selection. No original caller files are needed for this sealed-work recovery, including after restart.
-Unstarted captures and genuinely unavailable library payload remain pending; mutable-source recollection and library
-reconstruction are not implemented. Original pending references remain conservatively retained even after a result;
-retirement and cleanup are not implemented.
+Unstarted complete-file captures and genuinely unavailable library payload remain pending. Interrupted uncaptured draft
+retries fail with `source_changed`; they never recollect editable content. Library reconstruction is not implemented.
+Original pending references remain conservatively retained even after a result; retirement and cleanup are not
+implemented.
 
 The common native `locks/operations.lock` fence serialises namespace admission and record replacement, not content
-capture. It reserves the authoritative record before any per-ID operation lock is created, then releases before per-ID
-acquisition and rereading. Missing queries also precheck under the common fence before per-ID acquisition. Schema,
-pre-admission authority and namespace-capacity rejection do not accumulate per-ID locks. Defaults are 4096 namespace
-entries and 1 MiB per record. Every operation reserves record/capture slots plus one shared atomic temporary-file slot;
-unknown entries and partial roots consume capacity and are preserved, never adopted. Exact committed or failed replay
-needs no new slot. Configure cooperating publishers and inspectors with the same `operationLimits`. Directory inspection
-is streaming and bounded; pages retain at most 101 matching results and return at most 100. Cursors bind
-storage/session/consumer, status filter and the current listing generation. There is no persistent secondary index or
-implicit expiry.
+capture. It reserves the authoritative record before any per-ID operation lock is created. A new draft reservation
+acquires its first collector's operation lock under that fence; existing operations wait for their lock only after
+releasing the fence. Collection and staging run outside the namespace fence. Missing queries also precheck under the
+common fence before per-ID acquisition. Schema, pre-admission authority and namespace-capacity rejection do not
+accumulate per-ID locks. Defaults are 4096 namespace entries and 1 MiB per record. Every operation reserves
+record/capture slots plus one shared atomic temporary-file slot; unknown entries and partial roots consume capacity and
+are preserved, never adopted. Exact committed or failed replay needs no new slot. Configure cooperating publishers and
+inspectors with the same `operationLimits`. Directory inspection is streaming and bounded; pages retain at most 101
+matching results and return at most 100. Cursors bind storage/session/consumer, status filter and the current listing
+generation. There is no persistent secondary index or implicit expiry.
 
 ## Recoverable reference attachments
 
@@ -336,11 +338,13 @@ and code assets, including `.php`, `.asp`, `.aspx`, `.jsp` and `.shtml` source f
 document forms `.xhtml`, `.xht`, `.mhtml`, `.mht` and `.hta` are explicitly rejected rather than silently discarded.
 
 External editors do not participate in the native draft lock: this detects changes, not a transactional snapshot of
-arbitrary writers or a privileged-tamper sandbox. Complete-byte input guarantees remain separate. The existing publisher
-accepts collected bytes through its complete-file source; public `PublishInput.source = draft`, draft-ID retry capture
-and branch mutation orchestration await the actual service implementation. Draft creation syncs its new
-files/directories, but the retained-reference ledger's existing process-crash consistency does not provide a whole-store
-power-loss guarantee. Drafts do not invoke document rendering or select a pinned library catalogue.
+arbitrary writers or a privileged-tamper sandbox. Complete-byte input guarantees remain separate. The complete-file
+publisher accepts collected bytes. Internal `Publications.publishDraft` checks the current binding's draft association,
+journals the selector and allocation before collection with the checked birth owner, and reuses sealed bytes on retry.
+Interrupted uncaptured draft retries fail closed without recollection. The public draft-source service/adapter and
+branch mutation orchestration remain pending. Draft creation syncs its new files/directories, but the retained-reference
+ledger's existing process-crash consistency does not provide a whole-store power-loss guarantee. Drafts do not invoke
+document rendering or select a pinned library catalogue.
 
 ## Offline library catalogue
 
