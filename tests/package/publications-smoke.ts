@@ -253,6 +253,57 @@ try {
 			await readFile(join(created.binding.draft.directory, created.binding.draft.entryFile), "utf8"),
 			"",
 		);
+		await writeFile(
+			join(created.binding.draft.directory, "index.html"),
+			"<!doctype html><title>Unpublished</title><p>Dirty entry</p>",
+		);
+		await writeFile(join(created.binding.draft.directory, "binary.bin"), new Uint8Array([0, 255, 128]));
+		const inspected = await restarted.run((scope) => drafts.inspect({ id: created.binding.draft.id }, scope));
+		const draftCopyInput = {
+			operationId: newOperationId(),
+			origin: { sessionId: "inherited-session", consumerId: "inherited-consumer", anchorEntryId: "inherited-anchor" },
+			workspaceId: "inherited-workspace",
+			request: {
+				mode: "copy",
+				feedback: "consumer",
+				source: {
+					kind: "draft",
+					id: inspected.draft.id,
+					birthOwner: inspected.birthOwner,
+					format: inspected.format,
+					title: "Inherited",
+					description: "Checked unpublished contents",
+				},
+			},
+		};
+		const draftCopied = await restarted.run((scope) =>
+			new CopyAttachments(restarted, createGate).attachDraft(draftCopyInput, scope),
+		);
+		assert.notStrictEqual(draftCopied.binding.artefactId, created.binding.artefactId);
+		assert.notStrictEqual(draftCopied.binding.generation, created.binding.generation);
+		assert.deepStrictEqual(
+			{ selected: draftCopied.binding.selectedVersion, source: draftCopied.binding.draft.sourceVersion },
+			{ selected: undefined, source: undefined },
+		);
+		assert.deepStrictEqual(draftCopied.binding.feedback, {
+			kind: "consumer",
+			sessionId: "inherited-session",
+			consumerId: "inherited-consumer",
+			bindingId: draftCopied.binding.id,
+		});
+		assert.strictEqual(
+			await readFile(join(draftCopied.binding.draft.directory, "index.html"), "utf8"),
+			"<!doctype html><title>Unpublished</title><p>Dirty entry</p>",
+		);
+		assert.deepStrictEqual(
+			await readFile(join(draftCopied.binding.draft.directory, "binary.bin")),
+			Buffer.from([0, 255, 128]),
+		);
+		assert.strictEqual(
+			await readFile(join(created.binding.draft.directory, "index.html"), "utf8"),
+			"<!doctype html><title>Unpublished</title><p>Dirty entry</p>",
+		);
+		await writeFile(join(draftCopied.binding.draft.directory, "index.html"), "edited unpublished copy");
 		const attach = {
 			operationId: newOperationId(),
 			origin: { sessionId: "attached", consumerId: "attached-consumer", anchorEntryId: "attached-anchor" },
@@ -336,6 +387,19 @@ try {
 		const createRestart = await StoreRoot.open(restarted.path);
 		try {
 			assert.deepStrictEqual(
+				await createRestart.run((scope) =>
+					new CopyAttachments(createRestart, { validate: () => false, consume: () => {} }).attachDraft(
+						draftCopyInput,
+						scope,
+					),
+				),
+				draftCopied,
+			);
+			assert.strictEqual(
+				await readFile(join(draftCopied.binding.draft.directory, "index.html"), "utf8"),
+				"edited unpublished copy",
+			);
+			assert.deepStrictEqual(
 				await createRestart.run((scope) => new BindingCreates(createRestart, createGate).create(create, scope)),
 				created,
 			);
@@ -400,6 +464,7 @@ try {
 					replay: true,
 				},
 				copy: { unpublished: true, independentLineage: true, replay: true, edited: true },
+				draftCopy: { unpublished: true, sourceUnchanged: true, replay: true, edited: true },
 				drafts: { entryFile: draft.entryFile, source: "offline draft", clonedVersion: cloned.sourceVersion?.version },
 			}),
 		);

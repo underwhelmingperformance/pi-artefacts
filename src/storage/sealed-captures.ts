@@ -16,7 +16,7 @@ import type { FileTreeIo } from "./file-tree.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { mapDrained, readBounded, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
-import { checkTreeCancellation, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
+import { checkTreeCancellation, readSealedTree, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
 import type { TreeReadIo } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -237,6 +237,27 @@ export class SealedCaptures {
 		const key = parseOperationKey(operation);
 		this.#root.operationPaths(key);
 		return admission.track(() => openCapture(this.#root, key, this.#limits, admission.signal, this.#readIo));
+	}
+
+	/** Returns detached, verified bytes from this operation's seal, never an editable source. */
+	read(operation: unknown, admission: LockScope): Promise<OwnedFiles> {
+		const key = parseOperationKey(operation);
+		return admission.track(async () => {
+			const capture = await openCapture(this.#root, key, this.#limits, admission.signal, this.#readIo);
+			const info = sealedCaptureInfo(capture);
+			const parent = await captureParent(this.#root);
+			const directory = await parent.child(basename(info.directory));
+			const payload = await directory.child("files");
+			const read = await readSealedTree(payload, info.files, this.#limits, admission.signal, this.#readIo);
+			const after = sealedCaptureInfo(await openCapture(this.#root, key, this.#limits, admission.signal, this.#readIo));
+			if (after.digest !== info.digest) {
+				throw new CaptureEvidenceError("mismatch", info.directory);
+			}
+			return new OwnedFiles(
+				read.files.map(({ path, data }) => ({ path, content: { kind: "bytes", data } })),
+				this.#limits,
+			);
+		});
 	}
 
 	async #create(

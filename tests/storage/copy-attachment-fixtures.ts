@@ -33,5 +33,9 @@ export function rejectNamespaceLocks(root: StoreRoot, failure: Readonly<Error>):
 export async function copyRecord(root: StoreRoot, input: ReturnType<typeof copyInput>) {
 	const owned = ownCopyAttachment(input, root.identity.storageId);
 	const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
-	return decodeCopyAttachmentRecord(raw, owned.operation);
+	const record = decodeCopyAttachmentRecord(raw, owned.operation);
+	if (!("ref" in record.request)) {
+		throw new TypeError("Expected a published COPY fixture");
+	}
+	return { ...record, request: record.request };
 }

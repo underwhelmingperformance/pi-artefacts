@@ -124,6 +124,9 @@ function substitute(
 	change: Substitution,
 	state: CopyAttachmentRecord["state"],
 ): CopyAttachmentRecord {
+	if (!("ref" in original.request)) {
+		throw new TypeError("Expected published COPY substitution input");
+	}
 	const bindingId = draftIdentifier("binding", `binding_${randomUUID()}`);
 	const draftId = draftIdentifier("draft", `draft_${randomUUID()}`);
 	const request = { ...original.request, feedback: "consumer" } as const;

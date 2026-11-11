@@ -31,6 +31,8 @@ export interface DraftRecord {
 	readonly sourceVersion?: VersionRef;
 	/** Installation provenance only; never a version in the editable artefact's lineage. */
 	readonly copiedFrom?: VersionRef;
+	/** Complete reserved capture installation; editable bytes may subsequently diverge. */
+	readonly captureDigest?: string;
 }
 
 export class DraftConflictError extends Error {
@@ -107,15 +109,19 @@ export function decodeDraftRecord(value: unknown, storageId: string, id: DraftId
 		const fields = publicationFields(
 			value,
 			["schemaVersion", "storageId", "id", "owner", "format"],
-			["sourceVersion", "copiedFrom"],
+			["sourceVersion", "copiedFrom", "captureDigest"],
 		);
-		if (fields.has("sourceVersion") && fields.has("copiedFrom")) {
+		if (["sourceVersion", "copiedFrom", "captureDigest"].filter((field) => fields.has(field)).length > 1) {
 			throw new InputValidationError("Draft cannot both reference and copy a source version");
 		}
 		if (fields.get("schemaVersion") !== 1 || fields.get("storageId") !== storageId || fields.get("id") !== id) {
 			throw new InputValidationError("Draft metadata does not match its location");
 		}
-		return {
+		const captureDigest = fields.get("captureDigest");
+		if (fields.has("captureDigest") && (typeof captureDigest !== "string" || !/^[a-f\d]{64}$/u.test(captureDigest))) {
+			throw new InputValidationError("Invalid draft capture identity");
+		}
+		const record: DraftRecord = {
 			schemaVersion: 1,
 			storageId,
 			id,
@@ -124,6 +130,10 @@ export function decodeDraftRecord(value: unknown, storageId: string, id: DraftId
 			...(fields.has("sourceVersion") ? { sourceVersion: referenceRef(fields.get("sourceVersion")) } : {}),
 			...(fields.has("copiedFrom") ? { copiedFrom: referenceRef(fields.get("copiedFrom")) } : {}),
 		};
+		if (typeof captureDigest !== "string") {
+			return record;
+		}
+		return { ...record, captureDigest };
 	} catch (error) {
 		throw new StorageRecordError("draft metadata", error instanceof Error ? error : new Error("Invalid draft record"));
 	}

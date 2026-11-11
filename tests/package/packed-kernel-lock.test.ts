@@ -193,7 +193,7 @@ describe("packed kernel locks", () => {
 					stderr: "",
 				},
 				publication: {
-					stdout: `${JSON.stringify({ version: 1, source: "offline publication", replay: true, captureIndependent: true, create: { entryFile: "index.html", feedback: "consumer", replay: true }, attachment: { entryFile: "index.html", feedback: "consumer", selectedVersion: 1, replay: true, edited: true }, checkout: { selectedVersion: 1, fixedRoute: true, independentDraft: true, replay: true }, copy: { unpublished: true, independentLineage: true, replay: true, edited: true }, drafts: { entryFile: "index.html", source: "offline draft", clonedVersion: 1 } })}\n`,
+					stdout: `${JSON.stringify({ version: 1, source: "offline publication", replay: true, captureIndependent: true, create: { entryFile: "index.html", feedback: "consumer", replay: true }, attachment: { entryFile: "index.html", feedback: "consumer", selectedVersion: 1, replay: true, edited: true }, checkout: { selectedVersion: 1, fixedRoute: true, independentDraft: true, replay: true }, copy: { unpublished: true, independentLineage: true, replay: true, edited: true }, draftCopy: { unpublished: true, sourceUnchanged: true, replay: true, edited: true }, drafts: { entryFile: "index.html", source: "offline draft", clonedVersion: 1 } })}\n`,
 					stderr: "",
 				},
 				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },

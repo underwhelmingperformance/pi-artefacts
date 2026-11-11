@@ -181,7 +181,7 @@ export class PublicationNamespace {
 			} else if (kind === "attach") {
 				record =
 					dataFields(dataFields(value).get("request")).get("mode") === "copy"
-						? decodeCopyAttachmentRecord(value, expected)
+						? decodeCopyAttachmentRecord(value, expected, this.#root.fileLimits)
 						: decodeReferenceAttachmentRecord(value, expected);
 			} else {
 				record = decodeStoredPublicationRecord(value, expected, this.#root.modelLimits);

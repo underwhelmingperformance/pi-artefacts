@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 import type { DraftId, DraftSnapshot, Format } from "../api/types.ts";
+import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import {
 	checkDraftPaths,
 	decodeDraftRecord,
@@ -82,6 +83,7 @@ interface NewDraft {
 	readonly owner: DraftOwner;
 	readonly format: Format;
 	readonly copiedFrom?: DraftRecord["copiedFrom"];
+	readonly captureDigest?: string;
 }
 
 function allocation(fields: ReadonlyMap<string, unknown>): { readonly id: DraftId; readonly owner: DraftOwner } {
@@ -151,7 +153,8 @@ export class Drafts {
 					if (
 						checked.record.format !== input.format ||
 						checked.record.sourceVersion !== undefined ||
-						checked.record.copiedFrom !== undefined
+						checked.record.copiedFrom !== undefined ||
+						checked.record.captureDigest !== undefined
 					) {
 						throw new DraftConflictError(input.id);
 					}
@@ -300,6 +303,7 @@ export class Drafts {
 		const checked = await this.#open(input.id, input.owner, scope);
 		if (
 			checked.record.format !== input.format ||
+			checked.record.captureDigest !== undefined ||
 			(input.copiedFrom
 				? checked.record.sourceVersion !== undefined ||
 					!checked.record.copiedFrom ||
@@ -320,6 +324,50 @@ export class Drafts {
 		);
 		await checked.verify();
 		return snapshot(checked.record, checked.files);
+	}
+
+	/** Only the canonical COPY reservation may install or resume these checked capture bytes. */
+	copyCaptureReserved(value: unknown, files: OwnedFiles, admission: LockScope): Promise<DraftSnapshot> {
+		const input = validateInput(() => {
+			const fields = publicationFields(value, ["id", "owner", "format", "captureDigest"]);
+			const format = draftFormat(fields.get("format"));
+			const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(files), this.#root.fileLimits);
+			if (fields.get("captureDigest") !== inventory.digest) {
+				throw new InputValidationError("Capture bytes disagree with the reservation");
+			}
+			checkDraftPaths(
+				inventory.files.map((file) => file.path),
+				format,
+			);
+			return { ...allocation(fields), format, captureDigest: inventory.digest };
+		});
+		return this.#root.track(admission, () =>
+			this.#locked(input.id, admission, async (scope) => {
+				const exists = await lstat(join(this.#root.paths.drafts, input.id)).then(
+					() => true,
+					(error: unknown) => {
+						if (hasFileErrorCode(error, "ENOENT")) {
+							return false;
+						}
+						throw errorCause(error);
+					},
+				);
+				if (!exists) {
+					return this.#installReserved(input, files, scope);
+				}
+				const checked = await this.#open(input.id, input.owner, scope);
+				if (
+					checked.record.format !== input.format ||
+					checked.record.captureDigest !== input.captureDigest ||
+					checked.record.sourceVersion !== undefined ||
+					checked.record.copiedFrom !== undefined
+				) {
+					throw new DraftConflictError(input.id);
+				}
+				await checked.verify();
+				return snapshot(checked.record, checked.files);
+			}),
+		);
 	}
 
 	inspect(value: unknown, admission: LockScope): Promise<DraftInspection> {
@@ -353,12 +401,16 @@ export class Drafts {
 		});
 	}
 
-	collect(value: unknown, admission: LockScope): Promise<OwnedFiles> {
+	collect(value: unknown, admission: LockScope, expectedFormat?: Format): Promise<OwnedFiles> {
 		const input = parseDraftAccess(value);
+		const format = validateInput(() => (expectedFormat === undefined ? undefined : draftFormat(expectedFormat)));
 		return this.#root.track(admission, async () => {
 			await this.#existingGeneration(input.id);
 			return this.#locked(input.id, admission, async (scope) => {
 				const checked = await this.#open(input.id, input.owner, scope);
+				if (format !== undefined && checked.record.format !== format) {
+					throw new DraftConflictError(input.id);
+				}
 				const files = await collectDraftDirectory(
 					checked.files,
 					checked.record.format,
@@ -465,7 +517,8 @@ export class Drafts {
 			if (
 				checked.record.format !== input.format ||
 				JSON.stringify(checked.record.sourceVersion) !== JSON.stringify(sourceVersion) ||
-				JSON.stringify(checked.record.copiedFrom) !== JSON.stringify(input.copiedFrom)
+				JSON.stringify(checked.record.copiedFrom) !== JSON.stringify(input.copiedFrom) ||
+				checked.record.captureDigest !== input.captureDigest
 			) {
 				throw new StorageRecordError(
 					"draft generation",
@@ -525,7 +578,7 @@ export class Drafts {
 			});
 			await payload.verify();
 		});
-		const record: DraftRecord = {
+		let record: DraftRecord = {
 			schemaVersion: 1,
 			storageId: this.#root.identity.storageId,
 			id: input.id,
@@ -534,6 +587,9 @@ export class Drafts {
 			...(sourceVersion ? { sourceVersion } : {}),
 			...(input.copiedFrom ? { copiedFrom: input.copiedFrom } : {}),
 		};
+		if (input.captureDigest !== undefined) {
+			record = { ...record, captureDigest: input.captureDigest };
+		}
 		await payload.verify();
 		const directories = new Set([payload.path]);
 		for (const file of OwnedFiles.inventoryOf(files)) {
