@@ -4,15 +4,22 @@ import { join } from "node:path";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, DraftSnapshot } from "../../src/api/types.ts";
+import { ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
+import { ownBindingCreate } from "../../src/domain/binding-create.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { ownCopyAttachment, ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
 	decodePublicationRecord,
+	ownDraftPublication,
 	ownPublication,
 	publicationRecordId,
 	PublicationConflictError,
 	PublicationFailedError,
 } from "../../src/domain/publication.ts";
+import { ownReferenceAttachment } from "../../src/domain/reference-attachment.ts";
+import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
+import type { CommittedBindingOperation } from "../../src/service/binding-operation-reads.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
@@ -386,6 +393,54 @@ try {
 		await writeFile(join(copied.binding.draft.directory, "index.html"), "edited copied draft");
 		const createRestart = await StoreRoot.open(restarted.path);
 		try {
+			const bindingReads = new BindingOperationReads(createRestart, new Publications(createRestart, gate));
+			const verifyBindingOperation = async (
+				ownedInput: Pick<CommittedBindingOperation, "operation" | "origin" | "requestDigest">,
+				facts: Omit<CommittedBindingOperation, "operation" | "origin" | "requestDigest">,
+			): Promise<void> => {
+				const { operation, origin, requestDigest } = ownedInput;
+				assert.deepStrictEqual(
+					await createRestart.run((scope) => bindingReads.read({ operation, kind: facts.kind }, scope)),
+					{ operation, origin, requestDigest, ...facts },
+				);
+			};
+			await verifyBindingOperation(owned, {
+				kind: "publish",
+				successorBinding: result.successorBinding,
+				expectedBindingGeneration: input.request.expectedBindingGeneration,
+			});
+			await verifyBindingOperation(
+				ownDraftPublication(draftInput, createRestart.identity.storageId, createRestart.modelLimits),
+				{
+					kind: "publish",
+					successorBinding: draftPublication.successorBinding,
+					expectedBindingGeneration: draftInput.request.expectedBindingGeneration,
+				},
+			);
+			await verifyBindingOperation(ownBindingCreate(create, createRestart.identity.storageId), {
+				kind: "create",
+				successorBinding: created.binding,
+				initialArtefact: created.initialArtefact,
+			});
+			await verifyBindingOperation(ownReferenceAttachment(attach, createRestart.identity.storageId), {
+				kind: "attach",
+				successorBinding: attached.binding,
+			});
+			await verifyBindingOperation(ownCopyAttachment(copyInput, createRestart.identity.storageId), {
+				kind: "attach",
+				successorBinding: copied.binding,
+				initialArtefact: copied.initialArtefact,
+			});
+			await verifyBindingOperation(ownDraftCopyAttachment(draftCopyInput, createRestart.identity.storageId), {
+				kind: "attach",
+				successorBinding: draftCopied.binding,
+				initialArtefact: draftCopied.initialArtefact,
+			});
+			await verifyBindingOperation(ownBindingCheckout(checkout, createRestart.identity.storageId), {
+				kind: "checkout",
+				successorBinding: checked.binding,
+				expectedBindingGeneration: checkout.request.expectedBindingGeneration,
+			});
 			assert.deepStrictEqual(
 				await createRestart.run((scope) =>
 					new CopyAttachments(createRestart, { validate: () => false, consume: () => {} }).attachDraft(
@@ -449,6 +504,7 @@ try {
 				source: new TextDecoder().decode(read.files[0]?.data),
 				replay: true,
 				captureIndependent: true,
+				bindingOperationReads: ["create", "reference", "copy", "private-copy", "checkout", "publish", "draft-publish"],
 				create: { entryFile: created.binding.draft.entryFile, feedback: created.binding.feedback.kind, replay: true },
 				attachment: {
 					entryFile: attached.binding.draft.entryFile,
