@@ -21,6 +21,46 @@ function materialisingDirectory(message: unknown): string {
 	return directory;
 }
 
+async function failedCreateOwner(root: StoreRoot, mode: "awaited" | "detached") {
+	const child = createTestProcess(() =>
+		fork(
+			new URL("binding-create-detached-owner.ts", import.meta.url),
+			[root.path, JSON.stringify(createInput()), mode],
+			{ execArgv: [], env: { ...process.env, NODE_OPTIONS: "" }, stdio: ["ignore", "pipe", "pipe", "ipc"] },
+		),
+	);
+	const exited = once(child, "close");
+	if (!child.stdout || !child.stderr) {
+		throw new Error("Expected captured binding create owner output");
+	}
+	let stdout = "";
+	let stderr = "";
+	child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+		stdout += chunk;
+	});
+	child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+		stderr += chunk;
+	});
+	await exited;
+	return { code: child.exitCode ?? undefined, signal: child.signalCode ?? undefined, stdout, stderr };
+}
+
+describe("binding create owned failure observation", () => {
+	it.each(["awaited", "detached"] as const)(
+		"propagates %s CREATE failure through its enclosing root without an unhandled rejection",
+		async (mode) => {
+			await withReferenceStore(async (root) => {
+				await expect(failedCreateOwner(root, mode)).resolves.toStrictEqual({
+					code: 0,
+					signal: undefined,
+					stdout: "Original CREATE failure retained; native child drained; fences and lease free.\n",
+					stderr: "",
+				});
+			});
+		},
+	);
+});
+
 describe("binding create killed-owner recovery", () => {
 	it.each([{ format: "html", entryFile: "index.html" }] as const)(
 		"retains all reserved IDs after killing the owner during $format materialisation",

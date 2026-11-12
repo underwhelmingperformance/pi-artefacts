@@ -29,8 +29,9 @@ export class PiBindingMutationRegistryAppend {
 		ctx: PiRegistryContext,
 		lifetime: Readonly<AbortSignal>,
 		authority: BindingMutationRegistryAuthority,
+		admission?: { readonly signal: Readonly<AbortSignal> | undefined },
 	) {
-		this.#append = new PiRegistryAppend(pi, ctx, lifetime, authority);
+		this.#append = new PiRegistryAppend(pi, ctx, lifetime, authority, admission);
 	}
 
 	record(
@@ -39,12 +40,31 @@ export class PiBindingMutationRegistryAppend {
 		recordId: string,
 		result: BindingMutationRegistryResult,
 	): PiRegistryAttempt {
+		return this.#attempt(operation, origin, recordId, result, true);
+	}
+
+	inspect(
+		operation: OperationKey,
+		origin: OperationOrigin,
+		recordId: string,
+		result: BindingMutationRegistryResult,
+	): PiRegistryAttempt {
+		return this.#attempt(operation, origin, recordId, result, false);
+	}
+
+	#attempt(
+		operation: OperationKey,
+		origin: OperationOrigin,
+		recordId: string,
+		result: BindingMutationRegistryResult,
+		append: boolean,
+	): PiRegistryAttempt {
 		const reference = readRegistryReference(BINDING_MUTATION_REFERENCE_TYPE, {
 			schemaVersion: 1,
 			kind: result.kind,
 			operation,
 			recordId,
 		});
-		return this.#append.record(reference, origin, result);
+		return append ? this.#append.record(reference, origin, result) : this.#append.inspect(reference, origin, result);
 	}
 }

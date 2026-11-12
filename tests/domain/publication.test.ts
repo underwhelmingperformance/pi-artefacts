@@ -86,6 +86,7 @@ describe("publication registry outcomes", () => {
 		{ status: "pending", recordId, reason: "transition" },
 		{ status: "pending", recordId, reason: "stale-branch" },
 		{ status: "pending", recordId, reason: "append-failed" },
+		{ status: "pending", recordId, reason: "unrecorded" },
 	])("decodes a detached actual protocol outcome %j", (outcome) => {
 		const decoded = decodePublicationRegistry(outcome, operation);
 		expect(decoded).toStrictEqual(outcome);

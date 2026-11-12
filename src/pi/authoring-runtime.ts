@@ -1,0 +1,495 @@
+import { isDeepStrictEqual } from "node:util";
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+import type { BindingReceipt, BindingSnapshot, OperationReceipt, RegistryStatus } from "../api/types.ts";
+import type { BindingCreateRecord, CreateOrigin } from "../domain/binding-create.ts";
+import { parsePublicationScope } from "../domain/publication.ts";
+import { operationKeyDigest } from "../domain/storage-model.ts";
+import { AuthoringAdmissionError, AuthoringService } from "../service/authoring-service.ts";
+import type { AuthoringContext, CreateRecordingMode } from "../service/authoring-service.ts";
+import { BindingOperationReads } from "../service/binding-operation-reads.ts";
+import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
+import type { BindingCreateOptions } from "../storage/binding-creates.ts";
+import { errorCause } from "../storage/errors.ts";
+import type { LockScope } from "../storage/kernel-lock.ts";
+import { Publications } from "../storage/publications.ts";
+import type { StoreRoot } from "../storage/store-root.ts";
+import { PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
+import type { PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
+import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
+import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
+import {
+	bindingMutationRecordId,
+	BINDING_MUTATION_REFERENCE_TYPE,
+	PUBLICATION_REFERENCE_TYPE,
+	readRegistryReference,
+} from "./registry-reference.ts";
+
+/** Internal native client, deliberately not an OfferV1 or a partial public ClientV1. */
+export interface AuthoringClient {
+	readonly signal: Readonly<AbortSignal>;
+	readonly create: (input: unknown, options: unknown) => Promise<BindingReceipt>;
+	readonly bindings: () => Promise<readonly BindingSnapshot[]>;
+	readonly operations: () => Promise<readonly OperationReceipt[]>;
+	readonly operation: (id: unknown) => Promise<OperationReceipt>;
+	readonly reconcile: (id: unknown) => Promise<OperationReceipt>;
+	readonly dispose: () => void;
+}
+
+export type PiAuthoringService = Pick<
+	AuthoringService,
+	"create" | "bindings" | "operations" | "operation" | "reconcile" | "reconcilePending"
+>;
+
+export type PiAuthoringProjector = Pick<PiActiveBranchBindingProjection, "project">;
+
+export interface PiAuthoringComposition {
+	readonly createService?: (root: StoreRoot, options: BindingCreateOptions) => PiAuthoringService;
+	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
+}
+
+type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on">>;
+
+interface RecordingAdmission {
+	readonly order: number;
+	readonly signal: Readonly<AbortSignal> | undefined;
+}
+
+function branchOf(ctx: PiRegistryContext): PiRegistryBranch {
+	const manager = ctx.sessionManager;
+	return { sessionId: manager.getSessionId(), leafId: manager.getLeafId(), entries: manager.getBranch() };
+}
+
+function branchExtends(earlier: PiRegistryBranch, current: PiRegistryBranch): boolean {
+	return (
+		earlier.sessionId === current.sessionId &&
+		earlier.entries.every((entry, index) => current.entries[index]?.id === entry.id)
+	);
+}
+
+function originActive(origin: CreateOrigin, branch: PiRegistryBranch): boolean {
+	return (
+		origin.sessionId === branch.sessionId &&
+		(origin.anchorEntryId === undefined || branch.entries.some((entry) => entry.id === origin.anchorEntryId))
+	);
+}
+
+function registryCurrent(checked: PiRegistryBranch, current: PiRegistryBranch): boolean {
+	return current.entries
+		.slice(checked.entries.length)
+		.every(
+			(entry) =>
+				entry.type !== "custom" ||
+				(entry.customType !== BINDING_MUTATION_REFERENCE_TYPE && entry.customType !== PUBLICATION_REFERENCE_TYPE),
+		);
+}
+
+/** Owns one SDK runtime lifetime; branch replacements revoke clients, not canonical operations. */
+export class PiAuthoringRuntime {
+	readonly #pi: AuthoringPi;
+	readonly #ctx: PiRegistryContext;
+	readonly #root: Promise<StoreRoot>;
+	readonly #lifetime = new AbortController();
+	readonly #workspaceId: string;
+	readonly #createOptions: BindingCreateOptions;
+	readonly #composition: PiAuthoringComposition;
+	readonly #admissions = new Map<string, RecordingAdmission>();
+	readonly #onDiagnostic: ((error: Readonly<Error>) => void | Promise<void>) | undefined;
+	#clients = new AbortController();
+	#revision = 0;
+	#admissionOrder = 0;
+	#ready = false;
+	#service: PiAuthoringService | undefined;
+	#projector: PiAuthoringProjector | undefined;
+	#projection: PiBranchBindingProjection | undefined;
+	#checkedBranch: PiRegistryBranch | undefined;
+	// Admission captures ancestry synchronously; registry references still require canonical projection.
+	#admittedBranch: PiRegistryBranch | undefined;
+	#scheduler: PendingReconciliationScheduler | undefined;
+	#closing: Promise<void> | undefined;
+
+	constructor(
+		pi: AuthoringPi,
+		ctx: PiRegistryContext,
+		root: Promise<StoreRoot>,
+		workspaceId: string,
+		createOptions: BindingCreateOptions = {},
+		onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>,
+		composition: PiAuthoringComposition = {},
+	) {
+		this.#pi = pi;
+		this.#ctx = ctx;
+		this.#root = root;
+		this.#workspaceId = workspaceId;
+		this.#createOptions = createOptions;
+		this.#composition = composition;
+		this.#onDiagnostic = onDiagnostic;
+	}
+
+	rebuild(replace = false): Promise<void> {
+		if (replace) {
+			this.#clients.abort();
+			this.#clients = new AbortController();
+		}
+		this.#ready = false;
+		this.#revision += 1;
+		const revision = this.#revision;
+		const branch = branchOf(this.#ctx);
+		if (replace || this.#admittedBranch === undefined) {
+			this.#admittedBranch = branch;
+		}
+		return this.#rebuild(branch, revision);
+	}
+
+	async #rebuild(branch: PiRegistryBranch, revision: number): Promise<void> {
+		const root = await this.#root;
+		if (this.#lifetime.signal.aborted) {
+			return;
+		}
+		this.#service ??=
+			this.#composition.createService?.(root, this.#createOptions) ?? new AuthoringService(root, this.#createOptions);
+		if (!this.#projector) {
+			if (this.#composition.createProjector) {
+				this.#projector = this.#composition.createProjector(root);
+			} else {
+				// The reader needs publication inspection only; this instance grants no publication mutation authority.
+				const publications = new Publications(root, {
+					eligible: () => false,
+					validate: (): undefined => {},
+					consume: () => {},
+				});
+				this.#projector = new PiActiveBranchBindingProjection(root, new BindingOperationReads(root, publications));
+			}
+		}
+		this.#scheduler ??= new PendingReconciliationScheduler({
+			signal: this.#lifetime.signal,
+			pass: () => this.#retry(),
+			onError: (error) => this.#diagnose(error),
+		});
+		await root.run((scope) => this.#project(branch, revision, scope), this.#lifetime.signal);
+		this.requestReconciliation();
+	}
+
+	connect(value: unknown): AuthoringClient {
+		if (!this.#ready || this.#lifetime.signal.aborted || !this.#service) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const { consumerId } = parsePublicationScope({
+			sessionId: this.#ctx.sessionManager.getSessionId(),
+			consumerId: value,
+		});
+		const service = this.#service;
+		const disposed = new AbortController();
+		const signal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, disposed.signal]);
+		const connected = branchOf(this.#ctx);
+		const context = () => this.#context(consumerId, signal, connected);
+		return {
+			signal,
+			create: (input, options) => service.create(context(), input, options),
+			bindings: () => service.bindings(context()),
+			operations: () => service.operations(context()),
+			operation: (id) => service.operation(context(), id),
+			reconcile: (id) => service.reconcile(context(), id),
+			dispose: () => {
+				disposed.abort();
+			},
+		};
+	}
+
+	requestReconciliation(): void {
+		this.#scheduler?.request();
+	}
+
+	/** Revocation is synchronous; the returned promise drains native work before lease release. */
+	close(): Promise<void> {
+		this.#lifetime.abort();
+		this.#clients.abort();
+		this.#scheduler?.dispose();
+		this.#closing ??= this.#drain();
+		return this.#closing;
+	}
+
+	async #drain(): Promise<void> {
+		await this.#scheduler?.drain();
+		const root = await this.#root;
+		await root.close();
+	}
+
+	#context(consumerId: string, signal: Readonly<AbortSignal>, connected?: PiRegistryBranch): AuthoringContext {
+		if (signal.aborted || !this.#ready) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const branch = branchOf(this.#ctx);
+		if (
+			this.#checkedBranch === undefined ||
+			this.#admittedBranch === undefined ||
+			!branchExtends(this.#admittedBranch, branch) ||
+			!branchExtends(this.#checkedBranch, branch) ||
+			(connected !== undefined && !branchExtends(connected, branch))
+		) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		if (!this.#ctx.isIdle() && this.#ctx.signal === undefined) {
+			throw new AuthoringAdmissionError("session_busy");
+		}
+		this.#admittedBranch = branch;
+		const revision = this.#revision;
+		const admissionOrder = ++this.#admissionOrder;
+		let selectedBranch = branch;
+		let checkedBranch = this.#checkedBranch;
+		const admittedSignal = this.#ctx.signal;
+		const callSignal = AbortSignal.any([signal, ...(admittedSignal ? [admittedSignal] : [])]);
+		const origin: CreateOrigin = {
+			sessionId: branch.sessionId,
+			consumerId,
+			...(branch.leafId === null ? {} : { anchorEntryId: branch.leafId }),
+		};
+		const bindings = async (scope: LockScope): Promise<readonly BindingSnapshot[]> => {
+			const current = branchOf(this.#ctx);
+			if (
+				callSignal.aborted ||
+				revision !== this.#revision ||
+				!this.#ready ||
+				!branchExtends(selectedBranch, current) ||
+				this.#ctx.signal?.aborted === true ||
+				(!this.#ctx.isIdle() && this.#ctx.signal === undefined)
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const selected = await this.#project(current, revision, scope);
+			if (selected === undefined || callSignal.aborted || revision !== this.#revision || !this.#ready) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			selectedBranch = selected.branch;
+			checkedBranch = selected.branch;
+			const advanced = branchOf(this.#ctx);
+			if (!branchExtends(selectedBranch, advanced)) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return registryCurrent(checkedBranch, advanced)
+				? structuredClone(selected.projection.bindings.map((fact) => fact.binding))
+				: bindings(scope);
+		};
+		return {
+			sessionId: branch.sessionId,
+			consumerId,
+			workspaceId: this.#workspaceId,
+			signal: callSignal,
+			origin,
+			validate: (original) =>
+				!callSignal.aborted &&
+				revision === this.#revision &&
+				this.#ready &&
+				this.#ctx.signal?.aborted !== true &&
+				(this.#ctx.isIdle() || this.#ctx.signal !== undefined) &&
+				branchExtends(selectedBranch, branchOf(this.#ctx)) &&
+				this.#eligible(original, branchOf(this.#ctx), checkedBranch),
+			bindings,
+			admitRecording: (operation) => {
+				this.#admitRecording(operationKeyDigest(operation), admissionOrder, admittedSignal);
+			},
+			record: (record, mode, recordingSignal) =>
+				this.#record(
+					record,
+					mode,
+					recordingSignal,
+					originActive(record.origin, selectedBranch) ? admissionOrder : undefined,
+				),
+			eligible: (record) => this.#available(record, branchOf(this.#ctx), checkedBranch),
+			canRetryRecording: (record) =>
+				this.#admissions.get(operationKeyDigest(record.operation))?.signal?.aborted !== true &&
+				this.#available(record, branchOf(this.#ctx)),
+			requestReconciliation: () => {
+				this.requestReconciliation();
+			},
+		};
+	}
+
+	async #project(
+		branch: PiRegistryBranch,
+		revision: number,
+		scope: LockScope,
+	): Promise<{ readonly branch: PiRegistryBranch; readonly projection: PiBranchBindingProjection } | undefined> {
+		const projector = this.#projector;
+		if (!projector) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const projection = await projector.project(branch, scope);
+		const current = branchOf(this.#ctx);
+		if (
+			this.#lifetime.signal.aborted ||
+			revision !== this.#revision ||
+			!branchExtends(branch, current) ||
+			this.#admittedBranch === undefined ||
+			!branchExtends(this.#admittedBranch, current) ||
+			(this.#ready && this.#checkedBranch !== undefined && !branchExtends(this.#checkedBranch, current))
+		) {
+			return undefined;
+		}
+		if (!registryCurrent(branch, current)) {
+			return this.#project(current, revision, scope);
+		}
+		this.#projection = projection;
+		this.#checkedBranch = current;
+		this.#admittedBranch = current;
+		this.#ready = true;
+		return { branch: current, projection };
+	}
+
+	#eligible(origin: CreateOrigin, branch: PiRegistryBranch, checked = this.#checkedBranch): boolean {
+		return (
+			!this.#lifetime.signal.aborted &&
+			this.#admittedBranch !== undefined &&
+			branchExtends(this.#admittedBranch, branch) &&
+			checked !== undefined &&
+			branch.sessionId === checked.sessionId &&
+			originActive(origin, branch) &&
+			branchExtends(checked, branch) &&
+			registryCurrent(checked, branch)
+		);
+	}
+
+	#available(record: BindingCreateRecord, branch: PiRegistryBranch, checked = this.#checkedBranch): boolean {
+		if (!this.#eligible(record.origin, branch, checked)) {
+			return false;
+		}
+		const key = operationKeyDigest(record.operation);
+		const active = new Set(branch.entries.map((entry) => entry.id));
+		return !this.#ctx.sessionManager.getEntries().some((entry) => {
+			if (entry.type !== "custom" || entry.customType !== BINDING_MUTATION_REFERENCE_TYPE || active.has(entry.id)) {
+				return false;
+			}
+			const reference = readRegistryReference(entry.customType, entry.data);
+			return operationKeyDigest(reference.operation) === key;
+		});
+	}
+
+	#admitRecording(key: string, order: number, signal: Readonly<AbortSignal> | undefined): void {
+		if ((this.#admissions.get(key)?.order ?? -1) < order) {
+			this.#admissions.set(key, { order, signal });
+		}
+	}
+
+	#record(
+		record: BindingCreateRecord,
+		mode: CreateRecordingMode,
+		recordingSignal: Readonly<AbortSignal>,
+		admissionOrder: number | undefined,
+	): RegistryStatus {
+		const key = operationKeyDigest(record.operation);
+		// Commit completion already captured admission before visibility; only a fresh request replaces it.
+		if (mode === "explicit" && admissionOrder !== undefined) {
+			this.#admitRecording(key, admissionOrder, recordingSignal);
+		}
+		const recordId = bindingMutationRecordId("create", record.operation);
+		let adapter: PiBindingMutationRegistryAppend | undefined = undefined;
+		try {
+			adapter = new PiBindingMutationRegistryAppend(
+				this.#pi,
+				this.#ctx,
+				this.#lifetime.signal,
+				(origin, result, branch) => {
+					const current = this.#projection?.bindings.find((fact) => fact.binding.id === record.result.binding.id);
+					return (
+						this.#available(record, branch) &&
+						isDeepStrictEqual(origin, record.origin) &&
+						result.kind === "create" &&
+						isDeepStrictEqual(result.binding, record.result.binding) &&
+						(current === undefined || isDeepStrictEqual(current.binding, record.result.binding))
+					);
+				},
+				{ signal: mode === "automatic" ? this.#admissions.get(key)?.signal : recordingSignal },
+			);
+		} catch (error) {
+			void this.#diagnose(new PiRegistryAttemptError("validate", errorCause(error)));
+			return { status: "pending", recordId, reason: "stale-branch" };
+		}
+		const attempt = mode === "inspect" ? adapter.inspect.bind(adapter) : adapter.record.bind(adapter);
+		const result = attempt(record.operation, record.origin, recordId, {
+			kind: "create",
+			binding: record.result.binding,
+		});
+		if (mode !== "inspect" && result.registry.status === "recorded") {
+			this.#admissions.delete(key);
+		}
+		if (result.error) {
+			void this.#diagnose(result.error);
+		}
+		return result.registry;
+	}
+
+	async #diagnose(error: Readonly<Error>): Promise<void> {
+		try {
+			await this.#onDiagnostic?.(error);
+		} catch {
+			// Diagnostic consumers cannot change a committed result or interrupt reconciliation.
+		}
+	}
+
+	async #retry(): Promise<boolean> {
+		const service = this.#service;
+		if (!service || this.#lifetime.signal.aborted) {
+			return false;
+		}
+		if (!this.#ctx.isIdle() && this.#ctx.signal === undefined) {
+			return true;
+		}
+		const root = await this.#root;
+		const branch = branchOf(this.#ctx);
+		if (
+			this.#admittedBranch === undefined ||
+			!branchExtends(this.#admittedBranch, branch) ||
+			this.#checkedBranch === undefined ||
+			!branchExtends(this.#checkedBranch, branch)
+		) {
+			return true;
+		}
+		const selected = await root.run((scope) => this.#project(branch, this.#revision, scope), this.#lifetime.signal);
+		if (selected === undefined || !this.#ready || !branchExtends(selected.branch, branchOf(this.#ctx))) {
+			return true;
+		}
+		return service.reconcilePending(this.#context("pi-artefacts:reconciliation", this.#lifetime.signal));
+	}
+}
+
+/** Lifecycle registration for a native host; no installable extension or tool surface is advertised. */
+export function registerPiAuthoringLifecycle(
+	pi: AuthoringPi,
+	options: {
+		readonly openStore: (ctx: PiRegistryContext) => Promise<StoreRoot>;
+		readonly workspaceId: string;
+		readonly createOptions?: BindingCreateOptions;
+		readonly composition?: PiAuthoringComposition;
+		readonly onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>;
+	},
+): { readonly current: () => PiAuthoringRuntime | undefined } {
+	let current: PiAuthoringRuntime | undefined = undefined;
+	pi.on("session_start", (_event, ctx) => {
+		if (current) {
+			return current.rebuild();
+		}
+		current = new PiAuthoringRuntime(
+			pi,
+			ctx,
+			options.openStore(ctx),
+			options.workspaceId,
+			options.createOptions,
+			options.onDiagnostic,
+			options.composition,
+		);
+		return current.rebuild();
+	});
+	pi.on("session_tree", () => current?.rebuild(true));
+	pi.on("session_shutdown", () => current?.close());
+	pi.on("turn_end", () => {
+		current?.requestReconciliation();
+	});
+	pi.on("agent_before_settle", () => {
+		current?.requestReconciliation();
+	});
+	pi.on("agent_settled", () => {
+		current?.requestReconciliation();
+	});
+	return { current: () => current };
+}

@@ -448,6 +448,30 @@ describe.each(kinds)("pi %s registry append", (kind) => {
 		});
 	});
 
+	it("inspects absence and accepted references without appending or guessing a failed attempt", async () => {
+		await withRegistry(kind, (fixture) => {
+			const entries = fixture.manager.getEntries();
+			expect({
+				result: fixture.append.inspect(fixture.key, fixture.origin, fixture.recordId, fixture.result),
+				entries: fixture.manager.getEntries(),
+			}).toStrictEqual({
+				result: { registry: { status: "pending", recordId: fixture.recordId, reason: "unrecorded" } },
+				entries,
+			});
+			const accepted = fixture.record();
+			const recordedEntries = fixture.manager.getEntries();
+			expect({
+				result: fixture.append.inspect(fixture.key, fixture.origin, fixture.recordId, fixture.result),
+				entries: fixture.manager.getEntries(),
+			}).toStrictEqual({ result: accepted, entries: recordedEntries });
+			fixture.manager.resetLeaf();
+			expect({
+				result: fixture.append.inspect(fixture.key, fixture.origin, fixture.recordId, fixture.result),
+				entries: fixture.manager.getEntries(),
+			}).toStrictEqual({ result: pending(fixture, "stale-branch"), entries: recordedEntries });
+		});
+	});
+
 	it("keeps transition work pending and drains only after cancelled navigation releases its barrier", async () => {
 		await withRegistry(kind, async (fixture) => {
 			fixture.manager.appendCustomEntry("later", {});
@@ -465,7 +489,13 @@ describe.each(kinds)("pi %s registry append", (kind) => {
 					idle: fixture.original.ctx.isIdle(),
 					signal: fixture.original.ctx.signal,
 					attempt: fixture.record(),
-				}).toStrictEqual({ idle: false, signal: undefined, attempt: pending(fixture, "transition") });
+					inspection: fixture.append.inspect(fixture.key, fixture.origin, fixture.recordId, fixture.result),
+				}).toStrictEqual({
+					idle: false,
+					signal: undefined,
+					attempt: pending(fixture, "transition"),
+					inspection: pending(fixture, "transition"),
+				});
 			} finally {
 				release.resolve();
 			}
@@ -500,6 +530,44 @@ describe.each(kinds)("pi %s registry append", (kind) => {
 			} finally {
 				release.resolve();
 				await navigation;
+			}
+		});
+	});
+
+	it.each([
+		{ name: "undefined", signal: undefined },
+		{ name: "unrelated", signal: new AbortController().signal },
+	])("retains constructor cancellation when supplementary admission is $name", async (admission) => {
+		await withRegistry(kind, async (fixture) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			fixture.setBeforeAgent(() => {
+				entered.resolve();
+				return release.promise;
+			});
+			const prompt = fixture.runtime.session.prompt("offline retained admission");
+			try {
+				await entered.promise;
+				const append = new PiBindingMutationRegistryAppend(
+					fixture.original.pi,
+					fixture.original.ctx,
+					fixture.original.lifetime.signal,
+					() => true,
+					{ signal: admission.signal },
+				);
+				const accepted = append.record(fixture.key, fixture.origin, fixture.recordId, fixture.result);
+				const abort = fixture.runtime.session.abort();
+				release.resolve();
+				await abort;
+				await prompt;
+				expect(append.inspect(fixture.key, fixture.origin, fixture.recordId, fixture.result)).toStrictEqual(accepted);
+				fixture.manager.branch(fixture.anchor);
+				expect(append.record(fixture.key, fixture.origin, fixture.recordId, fixture.result)).toStrictEqual(
+					pending(fixture, "stale-branch"),
+				);
+			} finally {
+				release.resolve();
+				await prompt;
 			}
 		});
 	});

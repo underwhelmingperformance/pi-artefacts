@@ -16,6 +16,7 @@ import type {
 import { draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
+import { AtomicFileError } from "./atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
@@ -35,6 +36,8 @@ import type { StoreRoot } from "./store-root.ts";
 export interface BindingCreateGate {
 	/** True only while the original session, active ancestry and runtime lifetime remain eligible. */
 	readonly validate: (origin: CreateOrigin) => boolean;
+	/** Refreshes canonical authority only after a deferred attempt has released all mutation locks. */
+	readonly refresh?: (origin: CreateOrigin, scope: LockScope) => Promise<boolean>;
 	/** Installs the committed binding idempotently. Must not throw or append to Pi. */
 	readonly consume: (origin: CreateOrigin, result: CommittedBinding) => void;
 }
@@ -44,6 +47,23 @@ export interface BindingCreateOptions {
 	readonly recordIo?: AtomicFileIo;
 	readonly drafts?: DraftsOptions;
 	readonly rename?: (temporary: string, path: string) => void;
+}
+
+interface BindingCreateRetry {
+	readonly kind: "refresh";
+	readonly origin: CreateOrigin;
+	readonly failure: Error;
+}
+
+function isDeferredOriginFailure(value: unknown, local: Readonly<Error>): boolean {
+	if (value === local) {
+		return true;
+	}
+	try {
+		return Error.isError(value) && value instanceof AtomicFileError && value.cause === local;
+	} catch {
+		return false;
+	}
 }
 
 class BindingCreateRecoveryError extends AggregateError {
@@ -75,24 +95,49 @@ export class BindingCreates {
 	}
 
 	create(value: unknown, admission: LockScope): Promise<CommittedBinding> {
+		const record = this.createRecord(value, admission);
+		const pending = Promise.try(async () => {
+			const committed = await record;
+			return structuredClone(committed.result);
+		});
+		void Promise.allSettled([pending]);
+		return pending;
+	}
+
+	/** Returns the canonical committed metadata at the same drained boundary as the binding result. */
+	createRecord(value: unknown, admission: LockScope): Promise<BindingCreateRecord> {
 		const input = ownBindingCreate(value, this.#root.identity.storageId);
 		const recovery: {
 			record?: BindingCreateRecord;
-			result?: CommittedBinding;
+			result?: BindingCreateRecord;
 			admissionFailure?: Error;
 			attempted: boolean;
 		} = {
 			attempted: false,
 		};
-		const runCreate = async (): Promise<CommittedBinding> => {
-			const complete = (record: BindingCreateRecord): CommittedBinding => {
-				recovery.result = structuredClone(record.result);
+		const runCreate = async (): Promise<BindingCreateRecord | BindingCreateRetry> => {
+			let retry: BindingCreateRetry | undefined = undefined;
+			const requireOrigin = (origin: CreateOrigin): void => {
+				if (!this.#gate.validate(structuredClone(origin))) {
+					retry = {
+						kind: "refresh",
+						origin: structuredClone(origin),
+						failure: new BindingCreateConflictError("origin"),
+					};
+					throw retry.failure;
+				}
+			};
+			const complete = (record: BindingCreateRecord): BindingCreateRecord => {
+				recovery.result = { ...structuredClone(record), state: "committed" };
 				this.#consume(record);
 				return structuredClone(recovery.result);
 			};
-			const recover = async (failure: unknown): Promise<CommittedBinding> => {
+			const recover = async (failure: unknown): Promise<BindingCreateRecord | BindingCreateRetry> => {
 				if (recovery.result) {
 					return structuredClone(recovery.result);
+				}
+				if (this.#gate.refresh && retry && isDeferredOriginFailure(failure, retry.failure)) {
+					return { ...retry, failure: errorCause(failure) };
 				}
 				if (recovery.attempted) {
 					throw errorCause(failure);
@@ -116,7 +161,7 @@ export class BindingCreates {
 				return record;
 			};
 			try {
-				await this.#locked(
+				const admitted = await this.#locked<BindingCreateRecord | BindingCreateRetry | void>(
 					join(this.#root.paths.locks, "operations.lock"),
 					admission,
 					async (scope) => {
@@ -132,15 +177,16 @@ export class BindingCreates {
 							}
 							return;
 						}
-						this.#requireOrigin(input.origin);
+						requireOrigin(input.origin);
 						await this.#namespace.admit(input.operation);
 						recovery.record = this.#reservation(input);
 						await this.#namespace.write(recovery.record, scope);
 					},
-					async (failure) => {
-						await recover(failure);
-					},
+					recover,
 				);
+				if (admitted && admitted.kind === "refresh") {
+					return admitted;
+				}
 				if (recovery.result) {
 					return structuredClone(recovery.result);
 				}
@@ -152,7 +198,7 @@ export class BindingCreates {
 						if (record.state === "committed") {
 							return complete(record);
 						}
-						this.#requireOrigin(record.origin);
+						requireOrigin(record.origin);
 						const draft = await new Drafts(this.#root, this.#options.drafts).createReserved(
 							{
 								id: record.result.binding.draft.id,
@@ -175,7 +221,7 @@ export class BindingCreates {
 								if (current.state === "committed") {
 									return complete(current);
 								}
-								return this.#locked(
+								return this.#locked<BindingCreateRecord | BindingCreateRetry>(
 									join(this.#root.paths.locks, `binding-${current.result.binding.id}.lock`),
 									namespaceScope,
 									async (commitScope) => {
@@ -183,15 +229,16 @@ export class BindingCreates {
 										if (latest.state === "committed") {
 											return complete(latest);
 										}
-										await this.#namespace.write({ ...latest, state: "committed" }, commitScope, (temporary, path) => {
+										const committed: BindingCreateRecord = { ...latest, state: "committed" };
+										await this.#namespace.write(committed, commitScope, (temporary, path) => {
 											if (commitScope.signal?.aborted === true) {
 												throw new LockCancelledError(path);
 											}
-											this.#requireOrigin(latest.origin);
+											requireOrigin(latest.origin);
 											(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
-											complete(latest);
+											complete(committed);
 										});
-										return structuredClone(latest.result);
+										return structuredClone(committed);
 									},
 									recover,
 								);
@@ -205,7 +252,17 @@ export class BindingCreates {
 				return recover(error);
 			}
 		};
-		return this.#root.track(admission, runCreate, (failure) => {
+		const create = async (): Promise<BindingCreateRecord> => {
+			const attempt = await runCreate();
+			if (attempt.kind === "create") {
+				return attempt;
+			}
+			if (this.#gate.refresh && (await this.#gate.refresh(attempt.origin, admission))) {
+				return create();
+			}
+			throw attempt.failure;
+		};
+		return this.#root.track(admission, create, (failure) => {
 			if (recovery.result) {
 				return structuredClone(recovery.result);
 			}
@@ -254,12 +311,6 @@ export class BindingCreates {
 			},
 			input.operation,
 		);
-	}
-
-	#requireOrigin(origin: CreateOrigin): void {
-		if (!this.#gate.validate(structuredClone(origin))) {
-			throw new BindingCreateConflictError("origin");
-		}
 	}
 
 	#consume(record: BindingCreateRecord): void {

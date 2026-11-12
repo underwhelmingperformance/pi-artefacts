@@ -114,7 +114,7 @@ export type RegistryStatus =
 	| {
 			readonly status: "pending";
 			readonly recordId: string;
-			readonly reason: "transition" | "stale-branch" | "append-failed";
+			readonly reason: "transition" | "stale-branch" | "append-failed" | "unrecorded";
 	  };
 export interface BindingReceipt {
 	readonly operationId: OperationId;

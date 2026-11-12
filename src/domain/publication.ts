@@ -203,7 +203,7 @@ export function decodePublicationRegistry(value: unknown, operation: OperationKe
 	if (
 		fields.get("status") === "pending" &&
 		!fields.has("persistence") &&
-		(reason === "transition" || reason === "stale-branch" || reason === "append-failed")
+		(reason === "transition" || reason === "stale-branch" || reason === "append-failed" || reason === "unrecorded")
 	) {
 		return { status: "pending", recordId: publicationRecordId(operation), reason };
 	}

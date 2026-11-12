@@ -1,4 +1,4 @@
-import { describe, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
 import type {
 	AnnotationResolution,
@@ -19,6 +19,7 @@ import type {
 	PublicationReceipt,
 	PublishInput,
 	ReceiptMap,
+	RegistryStatus,
 	Result,
 	ReviewInput,
 	RoutableFeedbackBatch,
@@ -60,7 +61,36 @@ function exhaustive(value: never): never {
 	throw new Error(`Unexpected contract variant: ${String(value)}`);
 }
 
+function pendingReason(reason: Extract<RegistryStatus, { readonly status: "pending" }>["reason"]): string {
+	switch (reason) {
+		case "transition": {
+			return "transition";
+		}
+		case "stale-branch": {
+			return "stale-branch";
+		}
+		case "append-failed": {
+			return "append-failed";
+		}
+		case "unrecorded": {
+			return "unrecorded";
+		}
+		default: {
+			return exhaustive(reason);
+		}
+	}
+}
+
 describe("the runtime v1 contract", () => {
+	it("lets consumers exhaustively handle actual pending reasons including unrecorded inspection", () => {
+		expect([
+			pendingReason("transition"),
+			pendingReason("stale-branch"),
+			pendingReason("append-failed"),
+			pendingReason("unrecorded"),
+		]).toStrictEqual(["transition", "stale-branch", "append-failed", "unrecorded"]);
+	});
+
 	it("exports correlated recoverable operations and mutation requirements", () => {
 		expectTypeOf(committedReceipt).parameter(0).toEqualTypeOf<
 			{

@@ -68,7 +68,10 @@ function errorCause(value: unknown): Error {
 	return Error.isError(value) ? value : new Error("Pi threw a non-Error value", { cause: value });
 }
 
-function pending(recordId: string, reason: "transition" | "stale-branch" | "append-failed"): RegistryStatus {
+function pending(
+	recordId: string,
+	reason: "transition" | "stale-branch" | "append-failed" | "unrecorded",
+): RegistryStatus {
 	return { status: "pending", recordId, reason };
 }
 
@@ -111,6 +114,7 @@ export class PiRegistryAppend<Result> {
 	readonly #ctx: PiRegistryContext;
 	readonly #lifetime: Readonly<AbortSignal>;
 	readonly #signal: Readonly<AbortSignal> | undefined;
+	readonly #admittedSignal: Readonly<AbortSignal> | undefined;
 	readonly #sessionId: string;
 	readonly #authority: PiRegistryAuthority<Result>;
 
@@ -119,11 +123,13 @@ export class PiRegistryAppend<Result> {
 		ctx: PiRegistryContext,
 		lifetime: Readonly<AbortSignal>,
 		authority: PiRegistryAuthority<Result>,
+		admission?: { readonly signal: Readonly<AbortSignal> | undefined },
 	) {
 		this.#pi = pi;
 		this.#ctx = ctx;
 		this.#lifetime = lifetime;
 		this.#signal = ctx.signal;
+		this.#admittedSignal = admission?.signal;
 		this.#sessionId = ctx.sessionManager.getSessionId();
 		this.#authority = authority;
 	}
@@ -136,6 +142,7 @@ export class PiRegistryAppend<Result> {
 		if (
 			this.#lifetime.aborted ||
 			this.#signal?.aborted === true ||
+			this.#admittedSignal?.aborted === true ||
 			this.#ctx.signal?.aborted === true ||
 			branch.sessionId !== this.#sessionId ||
 			origin.sessionId !== this.#sessionId ||
@@ -150,6 +157,19 @@ export class PiRegistryAppend<Result> {
 	}
 
 	record(reference: PiRegistryReference, origin: OperationOrigin, result: Result): PiRegistryAttempt {
+		return this.#attempt(reference, origin, result, true);
+	}
+
+	inspect(reference: PiRegistryReference, origin: OperationOrigin, result: Result): PiRegistryAttempt {
+		return this.#attempt(reference, origin, result, false);
+	}
+
+	#attempt(
+		reference: PiRegistryReference,
+		origin: OperationOrigin,
+		result: Result,
+		append: boolean,
+	): PiRegistryAttempt {
 		const { recordId } = reference;
 		if (reference.operation.sessionId !== origin.sessionId || reference.operation.consumerId !== origin.consumerId) {
 			throw new InputValidationError(
@@ -175,6 +195,9 @@ export class PiRegistryAppend<Result> {
 			if (unsafe) {
 				return { registry: pending(recordId, unsafe) };
 			}
+			if (!append) {
+				return { registry: pending(recordId, "unrecorded") };
+			}
 			if (!this.#authority(origin, result, branch)) {
 				return { registry: pending(recordId, "stale-branch") };
 			}
@@ -187,7 +210,7 @@ export class PiRegistryAppend<Result> {
 			}
 		} catch (error) {
 			return {
-				registry: pending(recordId, "stale-branch"),
+				registry: pending(recordId, append ? "stale-branch" : "unrecorded"),
 				error: new PiRegistryAttemptError("validate", errorCause(error)),
 			};
 		}

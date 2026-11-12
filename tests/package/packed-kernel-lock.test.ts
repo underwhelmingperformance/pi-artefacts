@@ -85,6 +85,7 @@ describe("packed kernel locks", () => {
 					"library-bundles-smoke.ts",
 					"retained-references-smoke.ts",
 					"publications-smoke.ts",
+					"authoring-smoke.ts",
 					"render-smoke.ts",
 				].map((file) => copyFile(join(repository, "tests", "package", file), join(driverDirectory, file))),
 			);
@@ -167,6 +168,10 @@ describe("packed kernel locks", () => {
 				cwd: packaged,
 				env: environment,
 			});
+			const authoring = await execute(process.execPath, ["tests/package/authoring-smoke.ts", storage], {
+				cwd: packaged,
+				env: environment,
+			});
 			const render = await execute(process.execPath, ["tests/package/render-smoke.ts"], {
 				cwd: packaged,
 				env: environment,
@@ -178,6 +183,7 @@ describe("packed kernel locks", () => {
 				bundle,
 				references,
 				publication,
+				authoring,
 				imported,
 				render,
 				corepackCache: await readdir(corepackHome),
@@ -194,6 +200,10 @@ describe("packed kernel locks", () => {
 				},
 				publication: {
 					stdout: `${JSON.stringify({ version: 1, source: "offline publication", replay: true, captureIndependent: true, activeBranchProjection: true, bindingOperationReads: ["create", "reference", "copy", "private-copy", "checkout", "publish", "draft-publish"], create: { entryFile: "index.html", feedback: "consumer", replay: true }, attachment: { entryFile: "index.html", feedback: "consumer", selectedVersion: 1, replay: true, edited: true }, checkout: { selectedVersion: 1, fixedRoute: true, independentDraft: true, replay: true }, copy: { unpublished: true, independentLineage: true, replay: true, edited: true }, draftCopy: { unpublished: true, sourceUnchanged: true, replay: true, edited: true }, drafts: { entryFile: "index.html", source: "offline draft", clonedVersion: 1 } })}\n`,
+					stderr: "",
+				},
+				authoring: {
+					stdout: `${JSON.stringify({ create: true, replay: true, unrecorded: true, reconcile: true, leaseReleased: true })}\n`,
 					stderr: "",
 				},
 				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },

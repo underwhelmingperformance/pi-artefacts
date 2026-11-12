@@ -1,7 +1,7 @@
 /// <reference lib="esnext.error" />
 
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { runInNewContext } from "node:vm";
 
 import { describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { corruptingCommitIo, createInput, createRecord, CreateProtocol, draftTree } from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -86,6 +87,175 @@ function operationFaultLocks(root: StoreRoot, operationPath: string, failure: un
 			return lock;
 		},
 	};
+}
+
+function revokedFailure(): unknown {
+	const { proxy, revoke } = Proxy.revocable({}, {});
+	revoke();
+	return proxy;
+}
+
+async function deferredCloseFailure(root: StoreRoot, stage: "absent" | "reserved", failure: unknown) {
+	const input = createInput();
+	const { operation } = ownBindingCreate(input, root.identity.storageId);
+	const namespace = join(root.paths.locks, "operations.lock");
+	const target = stage === "absent" ? namespace : root.operationPaths(operation).lock;
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const events: string[] = [];
+	const validations: boolean[] = [];
+	const acquired: string[] = [];
+	const closed: string[] = [];
+	let eligible = stage === "reserved";
+	let armed = false;
+	let deferred = false;
+	let injected = false;
+	let refreshes = 0;
+	let consumed = 0;
+	let lease = "";
+	const locks: KernelLockProvider = {
+		probe: (path) => root.locks.probe(path),
+		acquire: async (path, options) => {
+			const observed = armed;
+			const lock = await root.locks.acquire(path, options);
+			if (observed) {
+				acquired.push(path);
+			}
+			let released = false;
+			return {
+				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						const result = await use(scope);
+						if (path === target && deferred && !injected) {
+							injected = true;
+							void scope.track(async () => {
+								events.push("child-entered");
+								entered.resolve();
+								await release.promise;
+								events.push("child-drained");
+							});
+						}
+						return result;
+					}, signal),
+				close: async () => {
+					if (released) {
+						return;
+					}
+					await lock.close();
+					released = true;
+					if (observed) {
+						closed.push(path);
+					}
+					if (path === lease) {
+						events.push("lease-closed");
+					}
+					if (path === target && injected) {
+						events.push("target-closed");
+						throw failure;
+					}
+				},
+			};
+		},
+	};
+	const admitted = await StoreRoot.open(root.path, { locks });
+	lease = join(admitted.paths.leases, `runtime-${admitted.leaseId}.lock`);
+	const creates = new BindingCreates(
+		admitted,
+		{
+			validate: () => {
+				validations.push(eligible);
+				deferred = !eligible;
+				return eligible;
+			},
+			refresh: () =>
+				Promise.try(() => {
+					refreshes += 1;
+					eligible = true;
+					return true;
+				}),
+			consume: () => {
+				consumed += 1;
+			},
+		},
+		{
+			recordIo: {
+				...nodeAtomicFileIo,
+				rename: async (from, to) => {
+					await nodeAtomicFileIo.rename(from, to);
+					eligible = false;
+				},
+			},
+		},
+	);
+	const settled = Promise.allSettled([
+		admitted.run((scope) => {
+			armed = true;
+			return creates.create(input, scope);
+		}),
+	]);
+	try {
+		await entered.promise;
+		const reservation = stage === "reserved" ? await createRecord(root, input) : undefined;
+		const closing = Promise.allSettled([admitted.close()]);
+		const before = {
+			events: [...events],
+			closed: [...closed],
+			target: await root.locks.probe(target),
+			namespace: await root.locks.probe(namespace),
+			lease: await probeRuntimeLease(admitted.paths.leases, admitted.leaseId),
+		};
+		release.resolve();
+		const [outcome] = await settled;
+		const actualFailure: unknown = outcome.status === "rejected" ? outcome.reason : undefined;
+		const closure = await closing;
+		return {
+			actual: {
+				before,
+				status: outcome.status,
+				identityPreserved: preservesFailure(actualFailure, failure),
+				causePreserved: preservesPrimaryCause(actualFailure, failure),
+				validations,
+				refreshes,
+				consumed,
+				events: [...events],
+				closed,
+				closure,
+				record: stage === "reserved" ? await createRecord(root, input) : undefined,
+				records: await readdir(root.paths.operations),
+				drafts: await readdir(root.paths.drafts),
+				fences: await Promise.all(acquired.map((path) => root.locks.probe(path))),
+				lease: await probeRuntimeLease(admitted.paths.leases, admitted.leaseId),
+			},
+			expected: {
+				before: {
+					events: ["child-entered"],
+					closed: stage === "reserved" ? [namespace] : [],
+					target: "held",
+					namespace: stage === "reserved" ? "free" : "held",
+					lease: "held",
+				},
+				status: "rejected",
+				identityPreserved: true,
+				causePreserved: true,
+				validations: stage === "reserved" ? [true, false] : [false],
+				refreshes: 0,
+				consumed: 0,
+				events: ["child-entered", "child-drained", "target-closed", "lease-closed"],
+				closed: stage === "reserved" ? [namespace, target] : [target],
+				closure: [{ status: "fulfilled", value: undefined }],
+				record: reservation,
+				records: stage === "reserved" ? [basename(root.operationPaths(operation).record)] : [],
+				drafts: [],
+				fences: stage === "reserved" ? ["free", "free"] : ["free"],
+				lease: "free",
+			},
+		};
+	} finally {
+		release.resolve();
+		await settled;
+		await admitted.close();
+	}
 }
 
 const firstFaults = [
@@ -249,6 +419,18 @@ const conflictCases = (["feedback", "workspace"] as const).flatMap((change) =>
 );
 
 describe("binding create recovery completeness", () => {
+	it.each(
+		(["absent", "reserved"] as const).flatMap((stage) => [
+			{ stage, fault: "poisoned-native", makeFailure: poisonedNativeFailure },
+			{ stage, fault: "revoked", makeFailure: revokedFailure },
+		]),
+	)("preserves $fault close failure after a deferred gate with $stage reservation", async ({ stage, makeFailure }) => {
+		await withReferenceStore(async (root) => {
+			const { actual, expected } = await deferredCloseFailure(root, stage, makeFailure());
+			expect(actual).toStrictEqual(expected);
+		});
+	});
+
 	it.each(conflictCases)(
 		"preserves the $fault primary and its cause when first-fence recovery discovers conflicting $change",
 		async ({ change, fault }) => {
