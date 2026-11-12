@@ -6,6 +6,7 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingReceipt, RegistryStatus } from "../../src/api/types.ts";
 import { ownBindingCreate } from "../../src/domain/binding-create.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { ownCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { ownReferenceAttachment } from "../../src/domain/reference-attachment.ts";
 import { bindingMutationRecordId } from "../../src/pi/registry-reference.ts";
@@ -45,7 +46,7 @@ const context: AuthoringContext = {
 	canRetryRecording: () => true,
 	requestReconciliation: () => {},
 };
-async function referenceService(created: BindingReceipt): Promise<void> {
+async function attachmentService(created: BindingReceipt): Promise<void> {
 	const files = [{ path: "runtime.js", content: { kind: "utf8", text: "export {};" } }];
 	const inventory = OwnedFiles.inventoryOf(new OwnedFiles(files));
 	const bundleDigest = parseCaptureInventory(inventory).digest;
@@ -79,68 +80,94 @@ async function referenceService(created: BindingReceipt): Promise<void> {
 			scope,
 		),
 	);
-	const attachmentId = newOperationId();
-	const attachmentRequest = { mode: "reference", ref: published.version.ref, feedback: "consumer" };
-	const attachment = ownReferenceAttachment(
-		{
+	async function attachPublished(attachmentMode: "reference" | "copy"): Promise<void> {
+		const attachmentId = newOperationId();
+		const attachmentRequest = { mode: attachmentMode, ref: published.version.ref, feedback: "consumer" };
+		const attachment = (attachmentMode === "copy" ? ownCopyAttachment : ownReferenceAttachment)(
+			{
+				operationId: attachmentId,
+				origin: { ...origin, anchorEntryId: "original" },
+				workspaceId: "packed",
+				request: attachmentRequest,
+			},
+			root.identity.storageId,
+		);
+		const attachmentRecordId = bindingMutationRecordId("attach", attachment.operation);
+		let status: RegistryStatus = { status: "pending", recordId: attachmentRecordId, reason: "unrecorded" };
+		const attachmentContext: AuthoringContext = {
+			...context,
+			origin: attachment.origin,
+			record: (record, mode) => {
+				assert.deepStrictEqual(
+					{ operation: record.operation, origin: record.origin, digest: record.requestDigest, state: record.state },
+					{
+						operation: attachment.operation,
+						origin: attachment.origin,
+						digest: attachment.requestDigest,
+						state: "committed",
+					},
+				);
+				if (attachmentRequest.mode === "copy") {
+					assert.ok("initialArtefact" in record.result);
+					assert.deepStrictEqual(record.result.initialArtefact, {
+						format: "html",
+						title: "Source",
+						description: "Source",
+						workspaceId: "packed",
+						sessionId: origin.sessionId,
+					});
+				}
+				if (mode !== "inspect") {
+					status = { status: "recorded", recordId: attachmentRecordId, persistence: "session-managed" };
+				}
+				return status;
+			},
+		};
+		const service = new AuthoringService(root);
+		const attached = await service.attach(attachmentContext, attachmentRequest, { operationId: attachmentId });
+		assert.ok(attached.binding.draft);
+		assert.notStrictEqual(attached.binding.id, created.binding.id);
+		assert.notStrictEqual(attached.binding.generation, created.binding.generation);
+		assert.deepStrictEqual(
+			attached.binding.selectedVersion,
+			attachmentMode === "copy" ? undefined : published.version.ref,
+		);
+		assert.deepStrictEqual(
+			attached.binding.draft.sourceVersion,
+			attachmentMode === "copy" ? undefined : published.version.ref,
+		);
+		if (attachmentMode === "copy") {
+			assert.notStrictEqual(attached.binding.artefactId, published.version.ref.artefactId);
+			assert.notStrictEqual(attached.binding.draft.id, created.binding.draft?.id);
+			await assert.rejects(readFile(root.artefactPaths(attached.binding.artefactId).manifest), { code: "ENOENT" });
+		}
+		const entry = join(attached.binding.draft.directory, "index.html");
+		assert.strictEqual(await readFile(entry, "utf8"), "Immutable service source");
+		await writeFile(entry, "Dirty attached draft");
+		assert.deepStrictEqual(
+			await service.attach({ ...attachmentContext, origin: { ...origin, anchorEntryId: "later" } }, attachmentRequest, {
+				operationId: attachmentId,
+			}),
+			attached,
+		);
+		assert.strictEqual(await readFile(entry, "utf8"), "Dirty attached draft");
+		const inspection = {
 			operationId: attachmentId,
-			origin: { ...origin, anchorEntryId: "original" },
-			workspaceId: "packed",
-			request: attachmentRequest,
-		},
-		root.identity.storageId,
-	);
-	const attachmentRecordId = bindingMutationRecordId("attach", attachment.operation);
-	let status: RegistryStatus = { status: "pending", recordId: attachmentRecordId, reason: "unrecorded" };
-	const attachmentContext: AuthoringContext = {
-		...context,
-		origin: attachment.origin,
-		record: (record, mode) => {
-			assert.deepStrictEqual(
-				{ operation: record.operation, origin: record.origin, digest: record.requestDigest, state: record.state },
-				{
-					operation: attachment.operation,
-					origin: attachment.origin,
-					digest: attachment.requestDigest,
-					state: "committed",
-				},
-			);
-			if (mode !== "inspect") {
-				status = { status: "recorded", recordId: attachmentRecordId, persistence: "session-managed" };
-			}
-			return status;
-		},
-	};
-	const service = new AuthoringService(root);
-	const attached = await service.attach(attachmentContext, attachmentRequest, { operationId: attachmentId });
-	assert.ok(attached.binding.draft);
-	assert.notStrictEqual(attached.binding.id, created.binding.id);
-	assert.notStrictEqual(attached.binding.generation, created.binding.generation);
-	assert.deepStrictEqual(attached.binding.selectedVersion, published.version.ref);
-	const entry = join(attached.binding.draft.directory, "index.html");
-	assert.strictEqual(await readFile(entry, "utf8"), "Immutable service source");
-	await writeFile(entry, "Dirty attached draft");
-	assert.deepStrictEqual(
-		await service.attach({ ...attachmentContext, origin: { ...origin, anchorEntryId: "later" } }, attachmentRequest, {
-			operationId: attachmentId,
-		}),
-		attached,
-	);
-	assert.strictEqual(await readFile(entry, "utf8"), "Dirty attached draft");
-	const inspection = {
-		operationId: attachmentId,
-		origin: attachment.origin,
-		requestDigest: attachment.requestDigest,
-		status: "committed",
-		kind: "attach",
-		receipt: attached,
-	};
-	status = { status: "pending", recordId: attachmentRecordId, reason: "unrecorded" };
-	assert.deepStrictEqual(await service.operation(attachmentContext, attachmentId), {
-		...inspection,
-		receipt: { ...attached, registry: status },
-	});
-	assert.deepStrictEqual(await service.reconcile(attachmentContext, attachmentId), inspection);
+			origin: attachment.origin,
+			requestDigest: attachment.requestDigest,
+			status: "committed",
+			kind: "attach",
+			receipt: attached,
+		};
+		status = { status: "pending", recordId: attachmentRecordId, reason: "unrecorded" };
+		assert.deepStrictEqual(await service.operation(attachmentContext, attachmentId), {
+			...inspection,
+			receipt: { ...attached, registry: status },
+		});
+		assert.deepStrictEqual(await service.reconcile(attachmentContext, attachmentId), inspection);
+	}
+	await attachPublished("reference");
+	await attachPublished("copy");
 }
 
 try {
@@ -180,7 +207,7 @@ try {
 		receipt: { ...receipt, registry },
 	});
 	assert.deepStrictEqual(await service.reconcile(context, operationId), inspection);
-	await referenceService(receipt);
+	await attachmentService(receipt);
 	await root.close();
 	assert.strictEqual(await probeRuntimeLease(root.paths.leases, root.leaseId), "free");
 	const restarted = await StoreRoot.open(root.path);
@@ -194,6 +221,7 @@ try {
 		JSON.stringify({
 			create: true,
 			reference: true,
+			copy: true,
 			replay: true,
 			unrecorded: true,
 			reconcile: true,

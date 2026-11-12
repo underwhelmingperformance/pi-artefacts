@@ -23,6 +23,7 @@ import type { PiRegistryContext } from "../../src/pi/registry-append.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
 import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
+import type { CopyAttachmentNamespace } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
@@ -84,6 +85,7 @@ export async function authoringRuntimeFixture(
 		service?: PiAuthoringService;
 		projector?: PiAuthoringProjector;
 		referenceNamespace?: ReferenceAttachmentNamespace;
+		copyNamespace?: CopyAttachmentNamespace;
 	} = {};
 	const controls: {
 		cancel: boolean;
@@ -170,7 +172,22 @@ export async function authoringRuntimeFixture(
 											admit: namespace.admit.bind(namespace),
 											write: (...args) => namespace.write(...args),
 										};
-										state.service = new AuthoringService(root, createOptions, state.referenceNamespace);
+										const copyNamespace = new PublicationNamespace(
+											root,
+											createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+											createOptions.recordIo,
+										);
+										state.copyNamespace = {
+											read: copyNamespace.read.bind(copyNamespace),
+											admit: copyNamespace.admit.bind(copyNamespace),
+											write: (...args) => copyNamespace.write(...args),
+										};
+										state.service = new AuthoringService(
+											root,
+											createOptions,
+											state.referenceNamespace,
+											state.copyNamespace,
+										);
 									}
 									return state.service;
 								},
@@ -278,6 +295,13 @@ export async function authoringRuntimeFixture(
 				throw new Error("Reference namespace has not started");
 			}
 			return referenceNamespace;
+		},
+		copyNamespace() {
+			const { copyNamespace } = state;
+			if (!copyNamespace) {
+				throw new Error("COPY namespace has not started");
+			}
+			return copyNamespace;
 		},
 		service() {
 			const { service } = state;

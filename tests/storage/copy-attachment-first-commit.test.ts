@@ -23,6 +23,12 @@ import { seedReferenceVersion, withReferenceStore } from "./retained-reference-f
 
 type FactPoint = "replay" | "operation" | "namespace" | "binding" | "rename";
 type Invocation = "awaited" | "detached";
+type ReturnMode = "attach" | "attachRecord";
+type CommittedOutput = CommittedBinding | CopyAttachmentRecord;
+
+function committedOutput(record: CopyAttachmentRecord, mode: ReturnMode): CommittedOutput {
+	return mode === "attachRecord" ? { ...record, state: "committed" } : record.result;
+}
 
 async function observe(pending: Promise<unknown>, settled: () => void): Promise<void> {
 	try {
@@ -32,10 +38,16 @@ async function observe(pending: Promise<unknown>, settled: () => void): Promise<
 	}
 }
 
-function invoke(root: StoreRoot, attachments: CopyAttachments, input: unknown, mode: Invocation) {
-	const state: { receipt?: Promise<CommittedBinding>; settled: boolean } = { settled: false };
-	const admission = root.run<CommittedBinding | string>((scope) => {
-		state.receipt = attachments.attach(input, scope);
+function invoke(
+	root: StoreRoot,
+	attachments: CopyAttachments,
+	input: unknown,
+	mode: Invocation,
+	returnMode: ReturnMode = "attach",
+) {
+	const state: { receipt?: Promise<CommittedOutput>; settled: boolean } = { settled: false };
+	const admission = root.run<CommittedOutput | string>((scope) => {
+		state.receipt = attachments[returnMode](input, scope);
 		void Promise.allSettled([
 			observe(state.receipt, () => {
 				state.settled = true;
@@ -46,7 +58,7 @@ function invoke(root: StoreRoot, attachments: CopyAttachments, input: unknown, m
 	return {
 		admission,
 		state,
-		get receipt(): Promise<CommittedBinding> {
+		get receipt(): Promise<CommittedOutput> {
 			if (!state.receipt) {
 				throw new Error("COPY invocation has not started");
 			}
@@ -239,84 +251,95 @@ async function failureFacts(
 }
 
 describe("copy attachment first committed facts", () => {
-	it.each([
-		{ point: "replay", mode: "awaited" },
-		{ point: "replay", mode: "detached" },
-		{ point: "operation", mode: "awaited" },
-		{ point: "operation", mode: "detached" },
-		{ point: "namespace", mode: "awaited" },
-		{ point: "namespace", mode: "detached" },
-		{ point: "binding", mode: "awaited" },
-		{ point: "binding", mode: "detached" },
-		{ point: "rename", mode: "awaited" },
-		{ point: "rename", mode: "detached" },
-	] as const)("retains the first $point fact through native cleanup for $mode work", async ({ point, mode }) => {
-		await withReferenceStore(async (root) => {
-			const source = await seedReferenceVersion(root);
-			const input = copyInput(source.version.ref, "consumer");
-			await prepareFact(root, input, point);
-			const boundary = firstFactBoundary(root, input, point);
-			const admitted = await StoreRoot.open(root.path, { locks: boundary.locks });
-			const reads = vi.spyOn(PublicationNamespace.prototype, "read");
-			const invocation = invoke(
-				admitted,
-				new CopyAttachments(admitted, boundary.gate, { rename: boundary.rename }),
-				input,
-				mode,
-			);
-			try {
-				await boundary.entered;
-				const original = await progressAtBoundary(root, input, point);
-				boundary.start();
-				await boundary.closing;
-				const info = await lstat(root.operationPaths(original.operation).record);
-				expect({
-					pending: !invocation.state.settled,
-					closes: boundary.state.closes,
-					unavailable: info.isDirectory(),
-					held: await root.locks.probe(boundary.state.heldPath),
-				}).toStrictEqual({ pending: true, closes: 0, unavailable: true, held: "held" });
-				reads.mockClear();
-				boundary.release();
-				const admission = await outcome(invocation.admission);
-				expect(invocation.state.settled).toBe(true);
-				const receipt = await outcome(invocation.receipt);
-				const values = { awaited: original.result, detached: "callback returned" };
-				const consumed = [{ origin: original.origin, result: original.result }];
-				const notifications = {
-					replay: consumed,
-					operation: consumed,
-					namespace: consumed,
-					binding: consumed,
-					rename: [],
-				};
-				const notificationChecks = { replay: 0, operation: 0, namespace: 0, binding: 0, rename: 1 };
-				expect({
-					admission,
-					receipt,
-					reads: reads.mock.calls.length,
-					closes: boundary.state.closes,
-					consumed: boundary.consumed,
-					notificationChecks: boundary.state.notificationChecks,
-					lock: await root.locks.probe(boundary.state.heldPath),
-				}).toStrictEqual({
-					admission: { status: "fulfilled", value: values[mode] },
-					receipt: { status: "fulfilled", value: original.result },
-					reads: 0,
-					closes: 1,
-					consumed: notifications[point],
-					notificationChecks: notificationChecks[point],
-					lock: "free",
-				});
-			} finally {
-				boundary.start();
-				boundary.release();
-				await Promise.allSettled([invocation.admission]);
-				reads.mockRestore();
-				await admitted.close();
-			}
-		});
-	});
+	it.each(
+		(
+			[
+				{ point: "replay", mode: "awaited" },
+				{ point: "replay", mode: "detached" },
+				{ point: "operation", mode: "awaited" },
+				{ point: "operation", mode: "detached" },
+				{ point: "namespace", mode: "awaited" },
+				{ point: "namespace", mode: "detached" },
+				{ point: "binding", mode: "awaited" },
+				{ point: "binding", mode: "detached" },
+				{ point: "rename", mode: "awaited" },
+				{ point: "rename", mode: "detached" },
+			] as const
+		).flatMap((entry) =>
+			(["attach", "attachRecord"] as const).map((returnMode) => ({ point: entry.point, mode: entry.mode, returnMode })),
+		),
+	)(
+		"retains the first $point fact through native cleanup for $mode $returnMode work",
+		async ({ point, mode, returnMode }) => {
+			await withReferenceStore(async (root) => {
+				const source = await seedReferenceVersion(root);
+				const input = copyInput(source.version.ref, "consumer");
+				await prepareFact(root, input, point);
+				const boundary = firstFactBoundary(root, input, point);
+				const admitted = await StoreRoot.open(root.path, { locks: boundary.locks });
+				const reads = vi.spyOn(PublicationNamespace.prototype, "read");
+				const invocation = invoke(
+					admitted,
+					new CopyAttachments(admitted, boundary.gate, { rename: boundary.rename }),
+					input,
+					mode,
+					returnMode,
+				);
+				try {
+					await boundary.entered;
+					const original = await progressAtBoundary(root, input, point);
+					boundary.start();
+					await boundary.closing;
+					const info = await lstat(root.operationPaths(original.operation).record);
+					expect({
+						pending: !invocation.state.settled,
+						closes: boundary.state.closes,
+						unavailable: info.isDirectory(),
+						held: await root.locks.probe(boundary.state.heldPath),
+					}).toStrictEqual({ pending: true, closes: 0, unavailable: true, held: "held" });
+					reads.mockClear();
+					boundary.release();
+					const admission = await outcome(invocation.admission);
+					expect(invocation.state.settled).toBe(true);
+					const receipt = await outcome(invocation.receipt);
+					const committed = committedOutput(original, returnMode);
+					const values = { awaited: committed, detached: "callback returned" };
+					const consumed = [{ origin: original.origin, result: original.result }];
+					const notifications = {
+						replay: consumed,
+						operation: consumed,
+						namespace: consumed,
+						binding: consumed,
+						rename: [],
+					};
+					const notificationChecks = { replay: 0, operation: 0, namespace: 0, binding: 0, rename: 1 };
+					expect({
+						admission,
+						receipt,
+						reads: reads.mock.calls.length,
+						closes: boundary.state.closes,
+						consumed: boundary.consumed,
+						notificationChecks: boundary.state.notificationChecks,
+						lock: await root.locks.probe(boundary.state.heldPath),
+					}).toStrictEqual({
+						admission: { status: "fulfilled", value: values[mode] },
+						receipt: { status: "fulfilled", value: committed },
+						reads: 0,
+						closes: 1,
+						consumed: notifications[point],
+						notificationChecks: notificationChecks[point],
+						lock: "free",
+					});
+				} finally {
+					boundary.start();
+					boundary.release();
+					await Promise.allSettled([invocation.admission]);
+					reads.mockRestore();
+					await admitted.close();
+				}
+			});
+		},
+	);
 
 	it.each(["awaited", "detached"] as const)(
 		"preserves failed inspection and restoring native cleanup for %s work",

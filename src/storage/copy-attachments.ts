@@ -1,3 +1,5 @@
+/// <reference lib="esnext.error" />
+
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 
@@ -18,6 +20,7 @@ import type { AttachmentOrigin } from "../domain/reference-attachment.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
+import { AtomicFileError } from "./atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { BindingCreateGate, BindingCreateOptions } from "./binding-creates.ts";
 import { Drafts } from "./drafts.ts";
@@ -38,6 +41,8 @@ import { RetainedReferences } from "./retained-references.ts";
 import { CaptureEvidenceError, SealedCaptures, sealedCaptureInfo } from "./sealed-captures.ts";
 import type { StoreRoot } from "./store-root.ts";
 
+export type CopyAttachmentNamespace = Readonly<Pick<PublicationNamespace, "read" | "admit" | "write">>;
+
 class CopyAttachmentRecoveryError extends AggregateError {
 	override readonly name = "CopyAttachmentRecoveryError";
 	constructor(primaryFailure: unknown, recoveryFailure: unknown) {
@@ -45,6 +50,23 @@ class CopyAttachmentRecoveryError extends AggregateError {
 		super([primary, errorCause(recoveryFailure)], "Copy attachment failed and commit recovery was unavailable", {
 			cause: primary,
 		});
+	}
+}
+
+interface CopyAttachmentRetry {
+	readonly kind: "refresh";
+	readonly origin: AttachmentOrigin;
+	readonly failure: Error;
+}
+
+function isDeferredOriginFailure(value: unknown, local: Readonly<Error>): boolean {
+	if (value === local) {
+		return true;
+	}
+	try {
+		return Error.isError(value) && value instanceof AtomicFileError && value.cause === local;
+	} catch {
+		return false;
 	}
 }
 
@@ -69,32 +91,48 @@ export class CopyAttachments {
 	readonly #root: StoreRoot;
 	readonly #gate: BindingCreateGate;
 	readonly #options: BindingCreateOptions;
-	readonly #namespace: PublicationNamespace;
+	readonly #namespace: CopyAttachmentNamespace;
 
-	constructor(root: StoreRoot, gate: BindingCreateGate, options: BindingCreateOptions = {}) {
+	constructor(
+		root: StoreRoot,
+		gate: BindingCreateGate,
+		options: BindingCreateOptions = {},
+		namespace?: CopyAttachmentNamespace,
+	) {
 		this.#root = root;
 		this.#gate = gate;
 		this.#options = options;
-		this.#namespace = new PublicationNamespace(
-			root,
-			parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS),
-			options.recordIo,
-		);
+		const limits = parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
+		this.#namespace = namespace ?? new PublicationNamespace(root, limits, options.recordIo);
 	}
 
 	attach(value: unknown, admission: LockScope): Promise<CommittedBinding> {
+		return this.#receipt(this.attachRecord(value, admission));
+	}
+
+	/** Returns the first checked committed record after the owned native scope drains. */
+	attachRecord(value: unknown, admission: LockScope): Promise<CopyAttachmentRecord> {
 		return this.#attach(ownCopyAttachment(value, this.#root.identity.storageId), admission);
 	}
 
 	/** Private inheritance entry; public AttachInput remains version-addressed. */
 	attachDraft(value: unknown, admission: LockScope): Promise<CommittedBinding> {
-		return this.#attach(ownDraftCopyAttachment(value, this.#root.identity.storageId), admission);
+		return this.#receipt(this.#attach(ownDraftCopyAttachment(value, this.#root.identity.storageId), admission));
 	}
 
-	#attach(input: CopyAttachmentInput, admission: LockScope): Promise<CommittedBinding> {
+	#receipt(record: Promise<CopyAttachmentRecord>): Promise<CommittedBinding> {
+		const pending = Promise.try(async () => {
+			const committed = await record;
+			return structuredClone(committed.result);
+		});
+		void Promise.allSettled([pending]);
+		return pending;
+	}
+
+	#attach(input: CopyAttachmentInput, admission: LockScope): Promise<CopyAttachmentRecord> {
 		const recovery: {
 			record?: CopyAttachmentRecord;
-			receipt?: CommittedBinding;
+			committed?: CopyAttachmentRecord;
 			unavailable: boolean;
 			conflicted: boolean;
 		} = { unavailable: false, conflicted: false };
@@ -105,164 +143,196 @@ export class CopyAttachments {
 			recovery.conflicted = true;
 			return new CopyAttachmentConflictError("operation", options);
 		};
-		return this.#root.track(
-			admission,
-			async () => {
-				const ownership: { lock?: AcquiredCopyLock } = {};
-				let fresh = false;
-				const acceptCommitted = (record: CopyAttachmentRecord): CommittedBinding => {
-					if (record.state !== "committed") {
-						throw new InputValidationError("COPY commitment has not been established");
-					}
-					if (!recovery.receipt) {
-						recovery.receipt = structuredClone(record.result);
-						this.#consume(record);
-					}
-					return structuredClone(recovery.receipt);
-				};
-				const recover = async (failure: unknown): Promise<CommittedBinding> => {
-					if (recovery.receipt) {
-						return structuredClone(recovery.receipt);
-					}
-					if (recovery.unavailable || recovery.conflicted) {
-						throw errorCause(failure);
-					}
-					return acceptCommitted(
-						await this.#recoverRecord(input, recovery.record, failure, markUnavailable, operationConflict),
-					);
-				};
-				try {
-					const namespaceResult = await this.#locked<CommittedBinding | undefined>(
-						join(this.#root.paths.locks, "operations.lock"),
-						admission,
-						async (scope): Promise<CommittedBinding | undefined> => {
-							const existing = await this.#namespace.read(input.operation);
-							if (existing && (!isCopyAttachment(existing) || !this.#matchesInput(existing, input))) {
-								throw operationConflict();
-							}
-							if (existing && isCopyAttachment(existing)) {
-								recovery.record = existing;
-								return existing.state === "committed" ? acceptCommitted(existing) : undefined;
-							}
-							this.#requireOrigin(input.origin);
-							await this.#namespace.admit(input.operation);
-							recovery.record = await this.#reservation(input, scope);
-							await this.#namespace.write(recovery.record, scope);
-							if ("source" in input.request) {
-								// Existing owners need the namespace fence; only the fresh reserver acquires here.
-								ownership.lock = await this.#acquireLock(this.#root.operationPaths(input.operation).lock, scope);
-								fresh = true;
-							}
-							return undefined;
-						},
-						recover,
-					);
-					if (namespaceResult) {
-						const { lock } = ownership;
-						delete ownership.lock;
-						if (lock) {
-							await Promise.allSettled([Promise.try(() => lock.native.close())]);
+		const runAttachment = async (): Promise<CopyAttachmentRecord | CopyAttachmentRetry> => {
+			let retry: CopyAttachmentRetry | undefined = undefined;
+			const requireOrigin = (origin: AttachmentOrigin): void => {
+				if (!this.#gate.validate(structuredClone(origin))) {
+					retry = {
+						kind: "refresh",
+						origin: structuredClone(origin),
+						failure: new CopyAttachmentConflictError("origin"),
+					};
+					throw retry.failure;
+				}
+			};
+			const ownership: { lock?: AcquiredCopyLock } = {};
+			let fresh = false;
+			const acceptCommitted = (record: CopyAttachmentRecord): CopyAttachmentRecord => {
+				if (record.state !== "committed") {
+					throw new InputValidationError("COPY commitment has not been established");
+				}
+				if (!recovery.committed) {
+					recovery.committed = structuredClone(record);
+					this.#consume(record);
+				}
+				return structuredClone(recovery.committed);
+			};
+			const recover = async (
+				failure: unknown,
+				allowRefresh = false,
+			): Promise<CopyAttachmentRecord | CopyAttachmentRetry> => {
+				if (!allowRefresh) {
+					retry = undefined;
+				}
+				if (recovery.committed) {
+					return structuredClone(recovery.committed);
+				}
+				if (recovery.unavailable || recovery.conflicted) {
+					throw errorCause(failure);
+				}
+				if (this.#gate.refresh && retry && isDeferredOriginFailure(failure, retry.failure)) {
+					return { ...retry, failure: errorCause(failure) };
+				}
+				return acceptCommitted(
+					await this.#recoverRecord(input, recovery.record, failure, markUnavailable, operationConflict),
+				);
+			};
+			try {
+				const namespaceResult = await this.#locked<CopyAttachmentRecord | CopyAttachmentRetry | undefined>(
+					join(this.#root.paths.locks, "operations.lock"),
+					admission,
+					async (scope): Promise<CopyAttachmentRecord | CopyAttachmentRetry | undefined> => {
+						const existing = await this.#namespace.read(input.operation);
+						if (
+							existing &&
+							(!isCopyAttachment(existing) ||
+								!this.#matchesInput(existing, input) ||
+								(recovery.record !== undefined && !this.#matchesReservation(existing, recovery.record)))
+						) {
+							throw operationConflict();
 						}
-						return namespaceResult;
-					}
-					const acquired = ownership.lock;
+						if (existing && isCopyAttachment(existing)) {
+							recovery.record = existing;
+							return existing.state === "committed" ? acceptCommitted(existing) : undefined;
+						}
+						requireOrigin(input.origin);
+						await this.#namespace.admit(input.operation);
+						recovery.record = await this.#reservation(input, scope);
+						await this.#namespace.write(recovery.record, scope);
+						if ("source" in input.request) {
+							// Existing owners need the namespace fence; only the fresh reserver acquires here.
+							ownership.lock = await this.#acquireLock(this.#root.operationPaths(input.operation).lock, scope);
+							fresh = true;
+						}
+						return undefined;
+					},
+					recover,
+				);
+				if (namespaceResult) {
+					const { lock } = ownership;
 					delete ownership.lock;
-					return await this.#locked(
-						acquired ?? this.#root.operationPaths(input.operation).lock,
-						admission,
-						async (scope) => {
-							let record = await this.#requireRecord(input, recovery.record, operationConflict);
-							recovery.record ??= record;
-							if (record.state === "committed") {
-								return acceptCommitted(record);
-							}
-							this.#requireOrigin(record.origin);
-							if ("source" in record.request) {
-								record = await this.#captureDraft(record, scope, fresh, operationConflict);
-								recovery.record = record;
-							}
-							const drafts = new Drafts(this.#root, this.#options.drafts);
-							const draft =
-								"ref" in record.request
-									? await drafts.copyVersionReserved(
-											{
-												id: record.result.binding.draft.id,
-												owner: copyAttachmentOwner(record),
-												ref: record.request.ref,
-											},
-											scope,
-										)
-									: await drafts.copyCaptureReserved(
-											{
-												id: record.result.binding.draft.id,
-												owner: copyAttachmentOwner(record),
-												format: record.request.source.format,
-												captureDigest: record.capture?.digest,
-											},
-											await new SealedCaptures(this.#root, this.#root.fileLimits).read(record.operation, scope),
-											scope,
-										);
-							if (JSON.stringify(draft) !== JSON.stringify(record.result.binding.draft)) {
-								throw new StorageRecordError(
-									"copy attachment draft",
-									new InputValidationError("Materialised draft disagrees with reservation"),
-								);
-							}
-							return this.#locked(
-								join(this.#root.paths.locks, "operations.lock"),
-								scope,
-								async (namespaceScope) => {
-									const namespaceRecord = await this.#requireRecord(input, record, operationConflict);
-									if (namespaceRecord.state === "committed") {
-										return acceptCommitted(namespaceRecord);
-									}
-									return this.#locked(
-										join(this.#root.paths.locks, `binding-${record.result.binding.id}.lock`),
-										namespaceScope,
-										async (commitScope) => {
-											const current = await this.#requireRecord(input, record, operationConflict);
-											if (current.state === "committed") {
-												return acceptCommitted(current);
-											}
-											await this.#namespace.write({ ...record, state: "committed" }, commitScope, (temporary, path) => {
-												try {
-													if (commitScope.signal?.aborted === true) {
-														throw new LockCancelledError(path);
-													}
-													this.#requireOrigin(record.origin);
-													(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
-													acceptCommitted({ ...record, state: "committed" });
-												} catch (error) {
-													throw errorCause(error);
-												}
-											});
-											return acceptCommitted({ ...record, state: "committed" });
-										},
-										recover,
-									);
-								},
-								recover,
-							);
-						},
-						recover,
-					);
-				} catch (error) {
-					if (ownership.lock) {
-						const [closed] = await Promise.allSettled([Promise.try(() => ownership.lock?.native.close())]);
-						if (closed.status === "rejected") {
-							return recover(referenceFailure(error, closed.reason, "COPY admission and lock release failed"));
-						}
+					if (lock) {
+						await lock.native.close();
 					}
-					return recover(error);
+					return namespaceResult;
 				}
-			},
-			(failure) => {
-				if (recovery.receipt) {
-					return structuredClone(recovery.receipt);
+				const acquired = ownership.lock;
+				delete ownership.lock;
+				return await this.#locked(
+					acquired ?? this.#root.operationPaths(input.operation).lock,
+					admission,
+					async (scope) => {
+						let record = await this.#requireRecord(input, recovery.record, operationConflict);
+						recovery.record ??= record;
+						if (record.state === "committed") {
+							return acceptCommitted(record);
+						}
+						requireOrigin(record.origin);
+						if ("source" in record.request) {
+							record = await this.#captureDraft(record, scope, fresh, operationConflict);
+							recovery.record = record;
+						}
+						const drafts = new Drafts(this.#root, this.#options.drafts);
+						const draft =
+							"ref" in record.request
+								? await drafts.copyVersionReserved(
+										{
+											id: record.result.binding.draft.id,
+											owner: copyAttachmentOwner(record),
+											ref: record.request.ref,
+										},
+										scope,
+									)
+								: await drafts.copyCaptureReserved(
+										{
+											id: record.result.binding.draft.id,
+											owner: copyAttachmentOwner(record),
+											format: record.request.source.format,
+											captureDigest: record.capture?.digest,
+										},
+										await new SealedCaptures(this.#root, this.#root.fileLimits).read(record.operation, scope),
+										scope,
+									);
+						if (JSON.stringify(draft) !== JSON.stringify(record.result.binding.draft)) {
+							throw new StorageRecordError(
+								"copy attachment draft",
+								new InputValidationError("Materialised draft disagrees with reservation"),
+							);
+						}
+						return this.#locked(
+							join(this.#root.paths.locks, "operations.lock"),
+							scope,
+							async (namespaceScope) => {
+								const namespaceRecord = await this.#requireRecord(input, record, operationConflict);
+								if (namespaceRecord.state === "committed") {
+									return acceptCommitted(namespaceRecord);
+								}
+								return this.#locked(
+									join(this.#root.paths.locks, `binding-${record.result.binding.id}.lock`),
+									namespaceScope,
+									async (commitScope) => {
+										const current = await this.#requireRecord(input, record, operationConflict);
+										if (current.state === "committed") {
+											return acceptCommitted(current);
+										}
+										await this.#namespace.write({ ...record, state: "committed" }, commitScope, (temporary, path) => {
+											try {
+												if (commitScope.signal?.aborted === true) {
+													throw new LockCancelledError(path);
+												}
+												requireOrigin(record.origin);
+												(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
+												acceptCommitted({ ...record, state: "committed" });
+											} catch (error) {
+												throw errorCause(error);
+											}
+										});
+										return acceptCommitted({ ...record, state: "committed" });
+									},
+									recover,
+								);
+							},
+							recover,
+						);
+					},
+					recover,
+				);
+			} catch (error) {
+				if (ownership.lock) {
+					const [closed] = await Promise.allSettled([Promise.try(() => ownership.lock?.native.close())]);
+					if (closed.status === "rejected") {
+						return recover(referenceFailure(error, closed.reason, "COPY admission and lock release failed"));
+					}
 				}
-				throw errorCause(failure);
-			},
-		);
+				return recover(error);
+			}
+		};
+		const attach = async (): Promise<CopyAttachmentRecord> => {
+			const attempt = await runAttachment();
+			if (attempt.kind === "attach") {
+				return attempt;
+			}
+			if (this.#gate.refresh && (await this.#gate.refresh(attempt.origin, admission))) {
+				return attach();
+			}
+			throw attempt.failure;
+		};
+		return this.#root.track(admission, attach, (failure) => {
+			if (recovery.committed) {
+				return structuredClone(recovery.committed);
+			}
+			throw errorCause(failure);
+		});
 	}
 
 	async #captureDraft(
@@ -395,12 +465,6 @@ export class CopyAttachments {
 		);
 	}
 
-	#requireOrigin(origin: AttachmentOrigin): void {
-		if (!this.#gate.validate(structuredClone(origin))) {
-			throw new CopyAttachmentConflictError("origin");
-		}
-	}
-
 	#consume(record: CopyAttachmentRecord): void {
 		try {
 			if (this.#gate.validate(structuredClone(record.origin))) {
@@ -506,7 +570,7 @@ export class CopyAttachments {
 		lock: string | AcquiredCopyLock,
 		admission: LockScope,
 		use: (scope: LockScope) => Promise<Output>,
-		recover: (failure: unknown) => Promise<Output>,
+		recover: (failure: unknown, allowRefresh?: boolean) => Promise<Output>,
 	): Promise<Output> {
 		const held = typeof lock === "string" ? await this.#acquireLock(lock, admission) : lock;
 		const [result] = await Promise.allSettled([
@@ -515,7 +579,7 @@ export class CopyAttachments {
 					try {
 						return await use(scope);
 					} catch (error) {
-						return recover(error);
+						return recover(error, true);
 					}
 				}, admission.signal);
 				await held.verify();

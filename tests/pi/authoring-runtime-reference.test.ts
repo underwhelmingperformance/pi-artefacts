@@ -18,6 +18,7 @@ import { AuthoringAdmissionError, AuthoringService } from "../../src/service/aut
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
+import { Drafts } from "../../src/storage/drafts.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	PublicationNamespace,
@@ -26,6 +27,7 @@ import {
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import { draftAccess, draftOwner } from "../storage/draft-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
 
@@ -421,13 +423,14 @@ describe("live Pi reference authoring", () => {
 		await expect(readFile(entry, "utf8")).resolves.toBe("dirty destination");
 	});
 
-	it.each(["copy", "feedback", "ref", "extra", "options"] as const)(
+	it.each(["source", "mode", "feedback", "ref", "extra", "options"] as const)(
 		"rejects invalid %s synchronously before admission",
 		async (kind) => {
 			const { host, request } = await fixture();
 			const client = host.active().connect("companion");
 			const inputs = {
-				copy: { ...request, mode: "copy" },
+				source: { mode: "copy", source: {}, feedback: "consumer" },
+				mode: { ...request, mode: "unknown" },
 				feedback: { ...request, feedback: "other" },
 				ref: { ...request, ref: { ...request.ref, version: 0 } },
 				extra: { ...request, extra: true },
@@ -514,19 +517,31 @@ describe("live Pi reference authoring", () => {
 		await expect(current.reconcile(receipt.operationId)).rejects.toBeInstanceOf(AuthoringAdmissionError);
 	});
 
-	it("inspects pending reference without appending and excludes canonical COPY from the joined service", async () => {
+	it("inspects pending reference without appending and excludes private draft COPY from the joined service", async () => {
 		const { host, root, request } = await fixture();
 		vi.useFakeTimers();
 		const manager = host.runtime.session.sessionManager;
 		const client = host.active().connect("companion");
 		const copyId = newOperationId();
+		const sourceDraft = await root.run((scope) => new Drafts(root).create({ ...draftAccess, format: "html" }, scope));
 		await root.run((scope) =>
-			new CopyAttachments(root, { validate: () => true, consume: () => {} }).attach(
+			new CopyAttachments(root, { validate: () => true, consume: () => {} }).attachDraft(
 				{
 					operationId: copyId,
 					origin: { sessionId: manager.getSessionId(), consumerId: "companion" },
 					workspaceId: "workspace",
-					request: { ...request, mode: "copy" },
+					request: {
+						mode: "copy",
+						feedback: "consumer",
+						source: {
+							kind: "draft",
+							id: sourceDraft.id,
+							birthOwner: draftOwner,
+							format: "html",
+							title: "Private source",
+							description: "Not joined",
+						},
+					},
 				},
 				scope,
 			),
@@ -603,14 +618,19 @@ describe("live Pi reference authoring", () => {
 		});
 	});
 
-	it.each(["automatic", "replay", "reconcile"] as const)(
-		"preserves original cancelled admission through late completion and permits only fresh %s authority",
-		async (mode) => {
+	it.each(
+		(["automatic", "replay", "reconcile"] as const).flatMap((mode) =>
+			(["reference", "copy"] as const).map((attachmentMode) => ({ mode, attachmentMode })),
+		),
+	)(
+		"preserves original cancelled $attachmentMode admission through late completion and permits only fresh $mode authority",
+		async ({ mode, attachmentMode }) => {
 			const entered = Promise.withResolvers<void>();
 			const release = barrier();
-			const { host, request } = await fixture({
+			const { host, request: referenceRequest } = await fixture({
 				store: { locks: committedCreateDrain(signalEntered(entered), release.promise) },
 			});
+			const request = { ...referenceRequest, mode: attachmentMode };
 			vi.useFakeTimers();
 			const started = Promise.withResolvers<void>();
 			const agentRelease = barrier();

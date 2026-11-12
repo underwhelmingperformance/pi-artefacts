@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { CommittedBinding } from "../../src/domain/binding-create.ts";
+import type { CopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
@@ -14,7 +15,7 @@ import { seedReferenceVersion, withReferenceStore } from "./retained-reference-f
 
 type DrainMode = "committed" | "cancelled" | "reported-rename" | "precommit" | "parent" | "sibling";
 
-async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boolean) {
+async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boolean, method: "attach" | "attachRecord") {
 	const source = await seedReferenceVersion(root);
 	const input = copyInput(source.version.ref);
 	const gate = copyGate();
@@ -90,11 +91,12 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 			}
 		},
 	});
-	const replay: { pending?: Promise<CommittedBinding>; closedAtReceipt?: readonly string[] } = {};
-	const drained = admitted.run<CommittedBinding | string>((scope) => {
+	const replay: { pending?: Promise<CommittedBinding | CopyAttachmentRecord>; closedAtReceipt?: readonly string[] } =
+		{};
+	const drained = admitted.run<CommittedBinding | CopyAttachmentRecord | string>((scope) => {
 		armed = true;
 		replay.pending = Promise.try(async () => {
-			const result = await attachments.attach(input, scope);
+			const result = await attachments[method](input, scope);
 			events.push("receipt");
 			replay.closedAtReceipt = closed.toSorted();
 			return result;
@@ -134,6 +136,7 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 			throw new Error("Expected the acquired binding lock");
 		}
 		const record = await copyRecord(root, input);
+		const committed = method === "attachRecord" ? record : record.result;
 		const failure: unknown = attachment.status === "rejected" ? attachment.reason : undefined;
 		const members: readonly unknown[] = failure instanceof AggregateError ? failure.errors : [];
 		const primary: unknown = members[0];
@@ -160,10 +163,10 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 			expected: {
 				before: "held",
 				after: "free",
-				attachment: successful ? { status: "fulfilled", value: record.result } : "rejected",
+				attachment: successful ? { status: "fulfilled", value: committed } : "rejected",
 				drained:
 					successful && !unrelated
-						? { status: "fulfilled", value: detached ? "callback returned" : record.result }
+						? { status: "fulfilled", value: detached ? "callback returned" : committed }
 						: "rejected",
 				independentRetained: unrelated,
 				precommitPrimary: !successful,
@@ -187,12 +190,17 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 describe("copy attachment post-owner-drain outcome", () => {
 	it.each(
 		(["committed", "cancelled", "reported-rename", "precommit", "parent", "sibling"] as const).flatMap((mode) =>
-			[false, true].map((detached) => ({ mode, detached })),
+			[false, true].flatMap((detached) =>
+				(["attach", "attachRecord"] as const).map((method) => ({ mode, detached, method })),
+			),
 		),
-	)("drains native $mode children registered after the callback (detached: $detached)", async ({ mode, detached }) => {
-		await withReferenceStore(async (root) => {
-			const { actual, expected } = await nativeCopyDrain(root, mode, detached);
-			expect(actual).toStrictEqual(expected);
-		});
-	});
+	)(
+		"drains native $mode children registered after the callback ($method detached: $detached)",
+		async ({ mode, detached, method }) => {
+			await withReferenceStore(async (root) => {
+				const { actual, expected } = await nativeCopyDrain(root, mode, detached, method);
+				expect(actual).toStrictEqual(expected);
+			});
+		},
+	);
 });

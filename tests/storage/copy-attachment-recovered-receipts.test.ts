@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { CommittedBinding, CreateOrigin } from "../../src/domain/binding-create.ts";
 import { decodeCopyAttachmentRecord, ownCopyAttachment } from "../../src/domain/copy-attachment.ts";
+import type { CopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
 import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
@@ -18,6 +19,11 @@ import { seedReferenceVersion, withReferenceStore } from "./retained-reference-f
 
 type LaterFault = "postcheck" | "close";
 type Invocation = "awaited" | "detached";
+type Method = "attach" | "attachRecord";
+type CommittedOutput = CommittedBinding | CopyAttachmentRecord;
+function committedOutput(record: CopyAttachmentRecord, method: Method): CommittedOutput {
+	return method === "attachRecord" ? record : record.result;
+}
 
 function firstNativeReadFault(root: StoreRoot, path: string) {
 	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
@@ -106,13 +112,19 @@ async function observeSettlement(pending: Promise<unknown>, settled: () => void)
 	}
 }
 
-function invoke(root: StoreRoot, attachments: CopyAttachments, input: unknown, mode: Invocation) {
-	const observed: { receipt?: Promise<CommittedBinding>; receiptSettled: boolean; admissionSettled: boolean } = {
+function invoke(
+	root: StoreRoot,
+	attachments: CopyAttachments,
+	input: unknown,
+	mode: Invocation,
+	method: Method = "attach",
+) {
+	const observed: { receipt?: Promise<CommittedOutput>; receiptSettled: boolean; admissionSettled: boolean } = {
 		receiptSettled: false,
 		admissionSettled: false,
 	};
-	const admission = root.run<CommittedBinding | string>((scope) => {
-		observed.receipt = attachments.attach(input, scope);
+	const admission = root.run<CommittedOutput | string>((scope) => {
+		observed.receipt = attachments[method](input, scope);
 		void Promise.allSettled([
 			observeSettlement(observed.receipt, () => {
 				observed.receiptSettled = true;
@@ -131,7 +143,7 @@ function invoke(root: StoreRoot, attachments: CopyAttachments, input: unknown, m
 	return {
 		admission,
 		observed,
-		get receipt(): Promise<CommittedBinding> {
+		get receipt(): Promise<CommittedOutput> {
 			if (!observed.receipt) {
 				throw new Error("COPY invocation has not started");
 			}
@@ -261,14 +273,20 @@ describe("copy attachment known recovery receipts", () => {
 		},
 	);
 
-	it.each([
-		{ fault: "postcheck", mode: "awaited" },
-		{ fault: "postcheck", mode: "detached" },
-		{ fault: "close", mode: "awaited" },
-		{ fault: "close", mode: "detached" },
-	] as const)(
-		"preserves verified recovery through later $fault failure while draining $mode work",
-		async ({ fault, mode }) => {
+	it.each(
+		(
+			[
+				{ fault: "postcheck", mode: "awaited" },
+				{ fault: "postcheck", mode: "detached" },
+				{ fault: "close", mode: "awaited" },
+				{ fault: "close", mode: "detached" },
+			] as const
+		).flatMap((entry) =>
+			(["attach", "attachRecord"] as const).map((method) => ({ fault: entry.fault, mode: entry.mode, method })),
+		),
+	)(
+		"preserves verified recovery through later $fault failure while draining $mode $method work",
+		async ({ fault, mode, method }) => {
 			await withReferenceStore(async (root) => {
 				const source = await seedReferenceVersion(root);
 				const input = copyInput(source.version.ref, "consumer");
@@ -291,7 +309,7 @@ describe("copy attachment known recovery receipts", () => {
 						consumed.push(structuredClone({ origin, result }));
 					},
 				});
-				const invocation = invoke(admitted, attachments, input, mode);
+				const invocation = invoke(admitted, attachments, input, mode, method);
 				try {
 					await later.closing;
 					const recordInfo = await lstat(recordPath);
@@ -318,7 +336,8 @@ describe("copy attachment known recovery receipts", () => {
 					const result = await outcome(invocation.admission);
 					const { receiptSettled } = invocation.observed;
 					const receipt = await outcome(invocation.receipt);
-					const values = { awaited: original.result, detached: "callback returned" };
+					const committed = committedOutput(original, method);
+					const values = { awaited: committed, detached: "callback returned" };
 					const changedInode = { postcheck: true, close: false };
 					expect({
 						result,
@@ -331,7 +350,7 @@ describe("copy attachment known recovery receipts", () => {
 						nativeLock: await root.locks.probe(later.observed.heldPath),
 					}).toStrictEqual({
 						result: { status: "fulfilled", value: values[mode] },
-						receipt: { status: "fulfilled", value: original.result },
+						receipt: { status: "fulfilled", value: committed },
 						receiptSettled: true,
 						reads: 2,
 						consumed: [{ origin: original.origin, result: original.result }],
@@ -341,9 +360,9 @@ describe("copy attachment known recovery receipts", () => {
 					});
 					await rm(recordPath, { recursive: true });
 					await replaceAtomicText(root.paths.operations, basename(recordPath), JSON.stringify(replacement));
-					await expect(admitted.run((scope) => attachments.attach(input, scope))).resolves.toStrictEqual(
-						replacement.result,
-					);
+					await expect(
+						admitted.run<CommittedOutput>((scope) => attachments[method](input, scope)),
+					).resolves.toStrictEqual(committedOutput(replacement, method));
 					expect({ reads: readFault.spy.mock.calls.length, consumed, closes: later.observed.closes }).toStrictEqual({
 						reads: 3,
 						consumed: [

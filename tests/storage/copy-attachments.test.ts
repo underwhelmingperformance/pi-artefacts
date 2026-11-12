@@ -1,7 +1,7 @@
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import {
@@ -9,9 +9,12 @@ import {
 	decodeCopyAttachmentRecord,
 	ownCopyAttachment,
 } from "../../src/domain/copy-attachment.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
+import type { CopyAttachmentNamespace } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { CreateProtocol } from "./binding-create-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
@@ -19,6 +22,67 @@ import { attachmentInput, attachmentSource } from "./reference-attachment-fixtur
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 describe("copy attachments", () => {
+	it("forwards COPY reads, admission and both writes to one supplied native namespace", async () => {
+		await withReferenceStore(async (root) => {
+			const source = await attachmentSource(root);
+			const original = attachmentInput(source.first.version.ref);
+			const input = { ...original, request: { ...original.request, mode: "copy" } };
+			const native = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+			const namespace = {
+				read: vi.fn<PublicationNamespace["read"]>(native.read.bind(native)),
+				admit: vi.fn<PublicationNamespace["admit"]>(native.admit.bind(native)),
+				write: vi.fn<PublicationNamespace["write"]>(native.write.bind(native)),
+			};
+			const gate = new CreateProtocol();
+			gate.anchor = input.origin.anchorEntryId;
+			const attachments = new CopyAttachments(root, gate, {}, namespace);
+			const record = await root.run((scope) => attachments.attachRecord(input, scope));
+			const raw: unknown = JSON.parse(await readFile(root.operationPaths(record.operation).record, "utf8"));
+			expect({
+				record,
+				reads: namespace.read.mock.calls,
+				admissions: namespace.admit.mock.calls,
+				writes: namespace.write.mock.calls,
+			}).toStrictEqual({
+				record: decodeCopyAttachmentRecord(raw, record.operation),
+				reads: Array.from({ length: 4 }, () => [record.operation]),
+				admissions: [[record.operation]],
+				writes: [
+					[{ ...record, state: "reserved" }, expect.any(Object)],
+					[record, expect.any(Object), expect.any(Function)],
+				],
+			});
+		});
+	});
+
+	it.each([
+		{ supplied: false, select: (): undefined => {} },
+		{ supplied: true, select: (namespace: CopyAttachmentNamespace) => namespace },
+	])("validates limits before COPY namespace selection (supplied: $supplied)", async ({ select }) => {
+		await withReferenceStore((root) => {
+			const namespace = {
+				read: vi.fn<PublicationNamespace["read"]>().mockRejectedValue(new Error("Unexpected namespace read")),
+				admit: vi.fn<PublicationNamespace["admit"]>().mockRejectedValue(new Error("Unexpected namespace admission")),
+				write: vi.fn<PublicationNamespace["write"]>().mockRejectedValue(new Error("Unexpected namespace write")),
+			};
+			expect(
+				() =>
+					new CopyAttachments(
+						root,
+						new CreateProtocol(),
+						{ operationLimits: { entries: 0, recordBytes: 1 } },
+						select(namespace),
+					),
+			).toThrow(InputValidationError);
+			expect({
+				reads: namespace.read.mock.calls,
+				admissions: namespace.admit.mock.calls,
+				writes: namespace.write.mock.calls,
+			}).toStrictEqual({ reads: [], admissions: [], writes: [] });
+			return Promise.resolve();
+		});
+	});
+
 	it("derives the initial title from the selected version rather than the current head", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await attachmentSource(root);

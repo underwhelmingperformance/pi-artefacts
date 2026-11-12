@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
+import { CopyAttachmentConflictError, decodeCopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
 import {
 	decodeReferenceAttachmentRecord,
 	ReferenceAttachmentConflictError,
@@ -67,7 +68,7 @@ async function seedSource(root: StoreRoot) {
 	}
 }
 
-async function failedRefresh(kind: RefreshFailure) {
+async function failedRefresh(kind: RefreshFailure, mode: "reference" | "copy") {
 	const cause = new Error("Reference refresh descriptor cause");
 	const nativeFailure = new Error("Reference refresh descriptor close failed", { cause });
 	if (kind === "poisoned-close") {
@@ -157,7 +158,7 @@ async function failedRefresh(kind: RefreshFailure) {
 	assert.ok(root);
 	const seed = await StoreRoot.open(root.path);
 	const source = await seedSource(seed);
-	const request = { mode: "reference", ref: source.first.version.ref, feedback: "consumer" };
+	const request = { mode, ref: source.first.version.ref, feedback: "consumer" };
 	const manager = host.runtime.session.sessionManager;
 	manager.appendCustomEntry("Reference refresh anchor", {});
 	const client = host.active().connect("companion");
@@ -173,7 +174,8 @@ async function failedRefresh(kind: RefreshFailure) {
 	const attaching = Promise.allSettled([client.attach(request, { operationId, signal: abort.signal })]);
 	await materialising.promise;
 	const raw: unknown = JSON.parse(await readFile(root.operationPaths(operation).record, "utf8"));
-	const reserved = decodeReferenceAttachmentRecord(raw, operation);
+	const decode = mode === "copy" ? decodeCopyAttachmentRecord : decodeReferenceAttachmentRecord;
+	const reserved = decode(raw, operation);
 	await client.create(
 		{ format: "html", title: "Independent", description: "Compatible", feedback: "consumer" },
 		{ operationId: newOperationId() },
@@ -184,7 +186,7 @@ async function failedRefresh(kind: RefreshFailure) {
 			.filter((entry) => entry.type === "custom" && entry.customType === BINDING_MUTATION_REFERENCE_TYPE);
 	const recorded = references();
 	const deferral: { failure?: unknown } = {};
-	const namespace = host.referenceNamespace();
+	const namespace = mode === "copy" ? host.copyNamespace() : host.referenceNamespace();
 	const realWrite = namespace.write.bind(namespace);
 	const write = vi.spyOn(namespace, "write");
 	write.mockImplementationOnce(async (...args) => {
@@ -253,7 +255,7 @@ async function failedRefresh(kind: RefreshFailure) {
 	}
 	const identityPreserved = retainsRefreshFailure(kind, actualFailure, deferral.failure, primary, cause);
 	const finalRaw: unknown = JSON.parse(await readFile(root.operationPaths(operation).record, "utf8"));
-	const final = decodeReferenceAttachmentRecord(finalRaw, operation);
+	const final = decode(finalRaw, operation);
 	await closing;
 	await host.runtime.dispose();
 	return {
@@ -264,7 +266,8 @@ async function failedRefresh(kind: RefreshFailure) {
 			identityPreserved,
 			deferred:
 				deferral.failure instanceof AtomicFileError &&
-				deferral.failure.cause instanceof ReferenceAttachmentConflictError &&
+				deferral.failure.cause instanceof
+					(mode === "copy" ? CopyAttachmentConflictError : ReferenceAttachmentConflictError) &&
 				deferral.failure.cause.kind === "origin",
 			final,
 			references: references(),
@@ -295,7 +298,7 @@ async function failedRefresh(kind: RefreshFailure) {
 	};
 }
 
-describe("live reference deferred refresh failures", () => {
+describe.each(["reference", "copy"] as const)("live %s deferred refresh failures", (mode) => {
 	afterEach(async () => {
 		for (const release of releases.splice(0)) {
 			release();
@@ -316,7 +319,7 @@ describe("live reference deferred refresh failures", () => {
 		"lifetime",
 	])("preserves original reference refresh failure and authority: %s", async (kind) => {
 		vi.useFakeTimers();
-		const { actual, expected } = await failedRefresh(kind);
+		const { actual, expected } = await failedRefresh(kind, mode);
 		expect(actual).toStrictEqual(expected);
 	});
 });

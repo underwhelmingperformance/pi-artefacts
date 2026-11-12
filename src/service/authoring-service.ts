@@ -1,3 +1,5 @@
+/// <reference lib="esnext.error" />
+
 import { join } from "node:path";
 
 import pMap from "p-map";
@@ -6,6 +8,8 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import type { BindingReceipt, BindingSnapshot, OperationReceipt, RegistryStatus } from "../api/types.ts";
 import { ownBindingCreate } from "../domain/binding-create.ts";
 import type { BindingCreateRecord, CreateOrigin } from "../domain/binding-create.ts";
+import { ownCopyAttachment } from "../domain/copy-attachment.ts";
+import type { CopyAttachmentRecord, PublishedCopyRequest } from "../domain/copy-attachment.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope } from "../domain/publication.ts";
 import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
@@ -14,10 +18,13 @@ import type { OperationKey } from "../domain/storage-model.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
 import { BindingCreates } from "../storage/binding-creates.ts";
 import type { BindingCreateOptions } from "../storage/binding-creates.ts";
+import { CopyAttachments } from "../storage/copy-attachments.ts";
+import type { CopyAttachmentNamespace } from "../storage/copy-attachments.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
+	isCopyAttachment,
 	isReferenceAttachment,
 	PublicationNamespace,
 	PublicationOperationMissingError,
@@ -29,10 +36,16 @@ import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 
 export type AuthoringRecordingMode = "inspect" | "explicit" | "completion" | "automatic";
-export type AuthoringRecord = BindingCreateRecord | ReferenceAttachmentRecord;
+export type AuthoringRecord =
+	| BindingCreateRecord
+	| ReferenceAttachmentRecord
+	| (CopyAttachmentRecord & { readonly request: PublishedCopyRequest });
 
 function isAuthoringRecord(record: StoredOperation | undefined): record is AuthoringRecord {
-	return record !== undefined && (record.kind === "create" || isReferenceAttachment(record));
+	return (
+		record !== undefined &&
+		(record.kind === "create" || isReferenceAttachment(record) || (isCopyAttachment(record) && "ref" in record.request))
+	);
 }
 
 /** Native callers are trusted, but their input and captured admission are checked on every entry. */
@@ -90,17 +103,24 @@ function mutationOptions(
 	});
 }
 
-/** Shared CREATE and reference attachment recovery, independent of Pi, tools and wire transports. */
+/** Shared CREATE and published attachment recovery, independent of Pi, tools and wire transports. */
 export class AuthoringService {
 	readonly #root: StoreRoot;
 	readonly #options: BindingCreateOptions;
 	readonly #namespace: PublicationNamespace;
 	readonly #referenceNamespace: ReferenceAttachmentNamespace | undefined;
+	readonly #copyNamespace: CopyAttachmentNamespace | undefined;
 
-	constructor(root: StoreRoot, options: BindingCreateOptions = {}, referenceNamespace?: ReferenceAttachmentNamespace) {
+	constructor(
+		root: StoreRoot,
+		options: BindingCreateOptions = {},
+		referenceNamespace?: ReferenceAttachmentNamespace,
+		copyNamespace?: CopyAttachmentNamespace,
+	) {
 		this.#root = root;
 		this.#options = options;
 		this.#referenceNamespace = referenceNamespace;
+		this.#copyNamespace = copyNamespace;
 		this.#namespace = new PublicationNamespace(root, options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
 	}
 
@@ -158,7 +178,9 @@ export class AuthoringService {
 
 	attach(context: AuthoringContext, value: unknown, options: unknown): Promise<BindingReceipt> {
 		const mutation = mutationOptions(options, context.signal);
-		const input = ownReferenceAttachment(
+		const fields = validateInput(() => fixedDataFields(value, [["mode", "ref", "feedback"]]));
+		const copy = fields.get("mode") === "copy";
+		const input = (copy ? ownCopyAttachment : ownReferenceAttachment)(
 			{ operationId: mutation.operationId, origin: context.origin, workspaceId: context.workspaceId, request: value },
 			this.#root.identity.storageId,
 		);
@@ -167,7 +189,7 @@ export class AuthoringService {
 			await context.bindings(scope);
 			this.#require(context);
 			let recordingMode: AuthoringRecordingMode = "explicit";
-			const record = await new ReferenceAttachments(
+			const record = await new (copy ? CopyAttachments : ReferenceAttachments)(
 				this.#root,
 				{
 					validate: context.validate,
@@ -192,7 +214,7 @@ export class AuthoringService {
 						(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
 					},
 				},
-				this.#referenceNamespace,
+				copy ? this.#copyNamespace : this.#referenceNamespace,
 			).attachRecord(
 				{
 					operationId: mutation.operationId,
@@ -202,6 +224,9 @@ export class AuthoringService {
 				},
 				scope,
 			);
+			if (!isAuthoringRecord(record)) {
+				throw new InputValidationError("Expected a public attachment record");
+			}
 			return this.#receipt(context, record, recordingMode, mutation.signal);
 		}, mutation.signal);
 	}
