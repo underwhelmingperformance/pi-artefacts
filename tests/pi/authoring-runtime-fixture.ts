@@ -23,9 +23,12 @@ import type { PiRegistryContext } from "../../src/pi/registry-append.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
 import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
+import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
+import type { ReferenceAttachmentNamespace } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 
@@ -73,15 +76,18 @@ export async function authoringRuntimeFixture(
 	const roots: StoreRoot[] = [];
 	const errors: unknown[] = [];
 	const diagnostics: Readonly<Error>[] = [];
+	const appendCalls: Parameters<ExtensionAPI["appendEntry"]>[] = [];
 	const state: {
 		current?: () => PiAuthoringRuntime | undefined;
 		pi?: ExtensionAPI;
 		context?: PiRegistryContext;
 		service?: PiAuthoringService;
 		projector?: PiAuthoringProjector;
+		referenceNamespace?: ReferenceAttachmentNamespace;
 	} = {};
 	const controls: {
 		cancel: boolean;
+		appendFailure?: Readonly<Error>;
 		beforeTree?: () => Promise<void>;
 		beforeAgent?: () => Promise<void>;
 		tree?: () => Promise<void>;
@@ -102,7 +108,19 @@ export async function authoringRuntimeFixture(
 				agentsFilesOverride: () => ({ agentsFiles: [] }),
 				extensionFactories: [
 					(pi) => {
-						state.pi = pi;
+						const authoringPi: ExtensionAPI = {
+							...pi,
+							appendEntry: (customType, data) => {
+								appendCalls.push([customType, data]);
+								const { appendFailure } = controls;
+								delete controls.appendFailure;
+								if (appendFailure) {
+									throw errorCause(appendFailure);
+								}
+								pi.appendEntry(customType, data);
+							},
+						};
+						state.pi = authoringPi;
 						pi.registerProvider("authoring-fixture", {
 							api: "openai-completions",
 							apiKey: "offline-fixture",
@@ -134,13 +152,26 @@ export async function authoringRuntimeFixture(
 						pi.on("session_tree", async () => {
 							await controls.tree?.();
 						});
-						const lifecycle = registerPiAuthoringLifecycle(pi, {
+						const lifecycle = registerPiAuthoringLifecycle(authoringPi, {
 							workspaceId: "workspace",
 							composition: {
 								createService: (root, createOptions) => {
-									state.service =
-										options.composition?.createService?.(root, createOptions) ??
-										new AuthoringService(root, createOptions);
+									const supplied = options.composition?.createService;
+									if (supplied) {
+										state.service = supplied(root, createOptions);
+									} else {
+										const namespace = new PublicationNamespace(
+											root,
+											createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+											createOptions.recordIo,
+										);
+										state.referenceNamespace = {
+											read: namespace.read.bind(namespace),
+											admit: namespace.admit.bind(namespace),
+											write: (...args) => namespace.write(...args),
+										};
+										state.service = new AuthoringService(root, createOptions, state.referenceNamespace);
+									}
 									return state.service;
 								},
 								createProjector: (root) => {
@@ -148,7 +179,11 @@ export async function authoringRuntimeFixture(
 									if (supplied) {
 										state.projector = supplied(root);
 									} else {
-										const publications = new Publications(root, { validate: (): undefined => {}, consume: () => {} });
+										const publications = new Publications(root, {
+											eligible: () => false,
+											validate: (): undefined => {},
+											consume: () => {},
+										});
 										state.projector = new PiActiveBranchBindingProjection(
 											root,
 											new BindingOperationReads(root, publications),
@@ -220,6 +255,7 @@ export async function authoringRuntimeFixture(
 		controls,
 		errors,
 		diagnostics,
+		appendCalls,
 		roots,
 		bind,
 		pi() {
@@ -235,6 +271,13 @@ export async function authoringRuntimeFixture(
 				throw new Error("Pi registry context has not started");
 			}
 			return context;
+		},
+		referenceNamespace() {
+			const { referenceNamespace } = state;
+			if (!referenceNamespace) {
+				throw new Error("Reference namespace has not started");
+			}
+			return referenceNamespace;
 		},
 		service() {
 			const { service } = state;

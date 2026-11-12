@@ -170,7 +170,11 @@ describe("live Pi CREATE authoring", () => {
 		});
 		const projectionFailure = new Error("Only the supplied projection fails");
 		const createProjector = vi.fn<NonNullable<PiAuthoringComposition["createProjector"]>>((root) => {
-			const publications = new Publications(root, { validate: (): undefined => {}, consume: () => {} });
+			const publications = new Publications(root, {
+				eligible: () => false,
+				validate: (): undefined => {},
+				consume: () => {},
+			});
 			return new PiActiveBranchBindingProjection(root, new BindingOperationReads(root, publications));
 		});
 		const createOptions = {};

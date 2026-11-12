@@ -8,6 +8,8 @@ import { ownBindingCreate } from "../domain/binding-create.ts";
 import type { BindingCreateRecord, CreateOrigin } from "../domain/binding-create.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope } from "../domain/publication.ts";
+import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
+import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
 import { BindingCreates } from "../storage/binding-creates.ts";
@@ -16,13 +18,22 @@ import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
+	isReferenceAttachment,
 	PublicationNamespace,
 	PublicationOperationMissingError,
 } from "../storage/publication-namespace.ts";
+import type { StoredOperation } from "../storage/publication-namespace.ts";
+import { ReferenceAttachments } from "../storage/reference-attachments.ts";
+import type { ReferenceAttachmentNamespace } from "../storage/reference-attachments.ts";
 import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 
-export type CreateRecordingMode = "inspect" | "explicit" | "completion" | "automatic";
+export type AuthoringRecordingMode = "inspect" | "explicit" | "completion" | "automatic";
+export type AuthoringRecord = BindingCreateRecord | ReferenceAttachmentRecord;
+
+function isAuthoringRecord(record: StoredOperation | undefined): record is AuthoringRecord {
+	return record !== undefined && (record.kind === "create" || isReferenceAttachment(record));
+}
 
 /** Native callers are trusted, but their input and captured admission are checked on every entry. */
 export interface AuthoringContext {
@@ -35,12 +46,12 @@ export interface AuthoringContext {
 	readonly bindings: (scope: LockScope) => Promise<readonly BindingSnapshot[]>;
 	readonly admitRecording: (operation: OperationKey) => void;
 	readonly record: (
-		record: BindingCreateRecord,
-		mode: CreateRecordingMode,
+		record: AuthoringRecord,
+		mode: AuthoringRecordingMode,
 		recordingSignal: Readonly<AbortSignal>,
 	) => RegistryStatus;
-	readonly eligible: (record: BindingCreateRecord) => boolean;
-	readonly canRetryRecording: (record: BindingCreateRecord) => boolean;
+	readonly eligible: (record: AuthoringRecord) => boolean;
+	readonly canRetryRecording: (record: AuthoringRecord) => boolean;
 	readonly requestReconciliation: () => void;
 }
 
@@ -79,15 +90,17 @@ function mutationOptions(
 	});
 }
 
-/** One concrete CREATE and recovery path, independent of Pi, tools and wire transports. */
+/** Shared CREATE and reference attachment recovery, independent of Pi, tools and wire transports. */
 export class AuthoringService {
 	readonly #root: StoreRoot;
 	readonly #options: BindingCreateOptions;
 	readonly #namespace: PublicationNamespace;
+	readonly #referenceNamespace: ReferenceAttachmentNamespace | undefined;
 
-	constructor(root: StoreRoot, options: BindingCreateOptions = {}) {
+	constructor(root: StoreRoot, options: BindingCreateOptions = {}, referenceNamespace?: ReferenceAttachmentNamespace) {
 		this.#root = root;
 		this.#options = options;
+		this.#referenceNamespace = referenceNamespace;
 		this.#namespace = new PublicationNamespace(root, options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
 	}
 
@@ -101,7 +114,7 @@ export class AuthoringService {
 		return this.#root.run(async (scope) => {
 			await context.bindings(scope);
 			this.#require(context);
-			let recordingMode: CreateRecordingMode = "explicit";
+			let recordingMode: AuthoringRecordingMode = "explicit";
 			const record = await new BindingCreates(
 				this.#root,
 				{
@@ -139,6 +152,56 @@ export class AuthoringService {
 			);
 			// CREATE has established its committed canonical result and drained its native child scope.
 			// Recording can be vetoed by cancellation, but the committed receipt must still return.
+			return this.#receipt(context, record, recordingMode, mutation.signal);
+		}, mutation.signal);
+	}
+
+	attach(context: AuthoringContext, value: unknown, options: unknown): Promise<BindingReceipt> {
+		const mutation = mutationOptions(options, context.signal);
+		const input = ownReferenceAttachment(
+			{ operationId: mutation.operationId, origin: context.origin, workspaceId: context.workspaceId, request: value },
+			this.#root.identity.storageId,
+		);
+		this.#require(context);
+		return this.#root.run(async (scope) => {
+			await context.bindings(scope);
+			this.#require(context);
+			let recordingMode: AuthoringRecordingMode = "explicit";
+			const record = await new ReferenceAttachments(
+				this.#root,
+				{
+					validate: context.validate,
+					refresh: async (origin, admission) => {
+						try {
+							await context.bindings(admission);
+							return context.validate(origin);
+						} catch (error) {
+							if (isAuthoringAdmissionError(error)) {
+								return false;
+							}
+							throw error;
+						}
+					},
+					consume: () => {},
+				},
+				{
+					...this.#options,
+					rename: (temporary, path) => {
+						context.admitRecording(input.operation);
+						recordingMode = "completion";
+						(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
+					},
+				},
+				this.#referenceNamespace,
+			).attachRecord(
+				{
+					operationId: mutation.operationId,
+					origin: input.origin,
+					workspaceId: input.workspaceId,
+					request: input.request,
+				},
+				scope,
+			);
 			return this.#receipt(context, record, recordingMode, mutation.signal);
 		}, mutation.signal);
 	}
@@ -186,7 +249,7 @@ export class AuthoringService {
 		return this.#root.run(async (scope) => {
 			const record = await this.#record(key, scope);
 			this.#require(context);
-			if (record?.kind !== "create") {
+			if (!isAuthoringRecord(record)) {
 				throw new PublicationOperationMissingError();
 			}
 			return this.#inspection(context, record);
@@ -201,27 +264,35 @@ export class AuthoringService {
 			this.#require(context);
 			await context.bindings(scope);
 			this.#requireCurrentBranch(context);
-			if (record?.kind !== "create") {
+			if (!isAuthoringRecord(record)) {
 				throw new PublicationOperationMissingError();
 			}
 			if (!context.eligible(record)) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			if (record.state === "reserved") {
-				const { format, title, description } = record.result.initialArtefact;
-				const receipt = await this.create(
-					{ ...context, origin: record.origin, workspaceId: record.result.initialArtefact.workspaceId },
-					{ format, title, description, feedback: record.result.binding.feedback.kind },
-					{
-						operationId: record.operation.operationId,
-					},
-				);
-				return { ...this.#identity(record), status: "committed", kind: "create", receipt };
+				const original = { ...context, origin: record.origin };
+				const receipt =
+					record.kind === "create"
+						? await this.create(
+								{ ...original, workspaceId: record.result.initialArtefact.workspaceId },
+								{
+									format: record.result.initialArtefact.format,
+									title: record.result.initialArtefact.title,
+									description: record.result.initialArtefact.description,
+									feedback: record.result.binding.feedback.kind,
+								},
+								{ operationId: record.operation.operationId },
+							)
+						: await this.attach({ ...original, workspaceId: record.workspaceId }, record.request, {
+								operationId: record.operation.operationId,
+							});
+				return { ...this.#identity(record), status: "committed", kind: record.kind, receipt };
 			}
 			return {
 				...this.#identity(record),
 				status: "committed",
-				kind: "create",
+				kind: record.kind,
 				receipt: this.#receipt(context, record, "explicit"),
 			};
 		}, context.signal);
@@ -276,7 +347,7 @@ export class AuthoringService {
 		return { ...scope, storageId: this.#root.identity.storageId, operationId: id.value };
 	}
 
-	#identity(record: BindingCreateRecord) {
+	#identity(record: AuthoringRecord) {
 		return {
 			operationId: record.operation.operationId,
 			origin: structuredClone(record.origin),
@@ -284,21 +355,21 @@ export class AuthoringService {
 		};
 	}
 
-	#inspection(context: AuthoringContext, record: BindingCreateRecord): OperationReceipt {
+	#inspection(context: AuthoringContext, record: AuthoringRecord): OperationReceipt {
 		return record.state === "reserved"
-			? { ...this.#identity(record), status: "pending", kind: "create", phase: "recovering" }
+			? { ...this.#identity(record), status: "pending", kind: record.kind, phase: "recovering" }
 			: {
 					...this.#identity(record),
 					status: "committed",
-					kind: "create",
+					kind: record.kind,
 					receipt: this.#receipt(context, record, "inspect"),
 				};
 	}
 
 	#receipt(
 		context: AuthoringContext,
-		record: BindingCreateRecord,
-		mode: CreateRecordingMode,
+		record: AuthoringRecord,
+		mode: AuthoringRecordingMode,
 		recordingSignal: Readonly<AbortSignal> = context.signal,
 	): BindingReceipt {
 		const registry = context.record(record, mode, recordingSignal);
@@ -312,7 +383,7 @@ export class AuthoringService {
 		return this.#locked(scope, () => this.#namespace.read(key));
 	}
 
-	#records(scope: LockScope): Promise<readonly BindingCreateRecord[]> {
+	#records(scope: LockScope): Promise<readonly AuthoringRecord[]> {
 		return this.#locked(scope, async () => {
 			const directory = await this.#namespace.directory();
 			const names = await directory.names(
@@ -321,7 +392,7 @@ export class AuthoringService {
 			const records = await mapDrained(names.filter((name) => /^[a-f\d]{64}\.json$/u.test(name)).toSorted(), (name) =>
 				this.#namespace.readName(name),
 			);
-			return records.filter((record): record is BindingCreateRecord => record?.kind === "create");
+			return records.filter((record) => isAuthoringRecord(record));
 		});
 	}
 

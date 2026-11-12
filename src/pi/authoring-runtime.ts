@@ -3,11 +3,11 @@ import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import type { BindingReceipt, BindingSnapshot, OperationReceipt, RegistryStatus } from "../api/types.ts";
-import type { BindingCreateRecord, CreateOrigin } from "../domain/binding-create.ts";
+import type { CreateOrigin } from "../domain/binding-create.ts";
 import { parsePublicationScope } from "../domain/publication.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../service/authoring-service.ts";
-import type { AuthoringContext, CreateRecordingMode } from "../service/authoring-service.ts";
+import type { AuthoringContext, AuthoringRecord, AuthoringRecordingMode } from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import type { BindingCreateOptions } from "../storage/binding-creates.ts";
@@ -30,6 +30,7 @@ import {
 export interface AuthoringClient {
 	readonly signal: Readonly<AbortSignal>;
 	readonly create: (input: unknown, options: unknown) => Promise<BindingReceipt>;
+	readonly attach: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly bindings: () => Promise<readonly BindingSnapshot[]>;
 	readonly operations: () => Promise<readonly OperationReceipt[]>;
 	readonly operation: (id: unknown) => Promise<OperationReceipt>;
@@ -39,7 +40,7 @@ export interface AuthoringClient {
 
 export type PiAuthoringService = Pick<
 	AuthoringService,
-	"create" | "bindings" | "operations" | "operation" | "reconcile" | "reconcilePending"
+	"create" | "attach" | "bindings" | "operations" | "operation" | "reconcile" | "reconcilePending"
 >;
 
 export type PiAuthoringProjector = Pick<PiActiveBranchBindingProjection, "project">;
@@ -187,6 +188,7 @@ export class PiAuthoringRuntime {
 		return {
 			signal,
 			create: (input, options) => service.create(context(), input, options),
+			attach: (input, options) => service.attach(context(), input, options),
 			bindings: () => service.bindings(context()),
 			operations: () => service.operations(context()),
 			operation: (id) => service.operation(context(), id),
@@ -350,7 +352,7 @@ export class PiAuthoringRuntime {
 		);
 	}
 
-	#available(record: BindingCreateRecord, branch: PiRegistryBranch, checked = this.#checkedBranch): boolean {
+	#available(record: AuthoringRecord, branch: PiRegistryBranch, checked = this.#checkedBranch): boolean {
 		if (!this.#eligible(record.origin, branch, checked)) {
 			return false;
 		}
@@ -372,8 +374,8 @@ export class PiAuthoringRuntime {
 	}
 
 	#record(
-		record: BindingCreateRecord,
-		mode: CreateRecordingMode,
+		record: AuthoringRecord,
+		mode: AuthoringRecordingMode,
 		recordingSignal: Readonly<AbortSignal>,
 		admissionOrder: number | undefined,
 	): RegistryStatus {
@@ -382,7 +384,7 @@ export class PiAuthoringRuntime {
 		if (mode === "explicit" && admissionOrder !== undefined) {
 			this.#admitRecording(key, admissionOrder, recordingSignal);
 		}
-		const recordId = bindingMutationRecordId("create", record.operation);
+		const recordId = bindingMutationRecordId(record.kind, record.operation);
 		let adapter: PiBindingMutationRegistryAppend | undefined = undefined;
 		try {
 			adapter = new PiBindingMutationRegistryAppend(
@@ -394,7 +396,7 @@ export class PiAuthoringRuntime {
 					return (
 						this.#available(record, branch) &&
 						isDeepStrictEqual(origin, record.origin) &&
-						result.kind === "create" &&
+						result.kind === record.kind &&
 						isDeepStrictEqual(result.binding, record.result.binding) &&
 						(current === undefined || isDeepStrictEqual(current.binding, record.result.binding))
 					);
@@ -407,7 +409,7 @@ export class PiAuthoringRuntime {
 		}
 		const attempt = mode === "inspect" ? adapter.inspect.bind(adapter) : adapter.record.bind(adapter);
 		const result = attempt(record.operation, record.origin, recordId, {
-			kind: "create",
+			kind: record.kind,
 			binding: record.result.binding,
 		});
 		if (mode !== "inspect" && result.registry.status === "recorded") {

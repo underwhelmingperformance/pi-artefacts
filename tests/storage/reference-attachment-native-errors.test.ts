@@ -115,6 +115,10 @@ async function commitOutcome(pending: Promise<unknown>, original: Readonly<Error
 	}
 }
 
+function successfulClose(): Promise<void> {
+	return Promise.resolve();
+}
+
 function closingNamespaceLocks(root: StoreRoot, afterClose: () => Promise<void>): KernelLockProvider {
 	const target = join(root.paths.locks, "operations.lock");
 	return {
@@ -205,6 +209,71 @@ class PoisonedOriginGate extends AttachmentProtocol {
 }
 
 describe("reference attachment genuine native poisoned errors", () => {
+	it.each<Poison>(["sentinel", "original", "revoked"])(
+		"does not refresh a deferred local origin after an unrelated native %s close failure",
+		async (poison) => {
+			await withReferenceStore(async (root) => {
+				const source = await seedReferenceVersion(root);
+				const input = attachmentInput(source.version.ref);
+				const { failure, sentinel } = poisonedNativeError(poison);
+				const staged = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const gate = new AttachmentProtocol();
+				let closeNamespace = successfulClose;
+				let refreshes = 0;
+				const admitted = await StoreRoot.open(root.path, {
+					locks: closingNamespaceLocks(root, () => closeNamespace()),
+				});
+				const pending = admitted.run((scope) =>
+					new ReferenceAttachments(
+						admitted,
+						{
+							validate: (origin) => gate.validate(origin),
+							refresh: () => {
+								refreshes += 1;
+								return Promise.resolve(false);
+							},
+							consume: (origin, result) => {
+								gate.consume(origin, result);
+							},
+						},
+						{ recordIo: commitStage(staged.resolve, release.promise) },
+					).attachRecord(input, scope),
+				);
+				void Promise.allSettled([pending]);
+				try {
+					await staged.promise;
+					const reserved = await attachmentRecord(root, input);
+					gate.active = false;
+					closeNamespace = () => Promise.reject(failure);
+					release.resolve();
+					const { failure: caught } = await captureFailure(pending);
+					expect({
+						retainsOriginal: caught === failure,
+						returnsSentinel: caught === sentinel,
+						refreshes,
+						record: await attachmentRecord(root, input),
+						consumed: gate.consumed,
+						namespace: await root.locks.probe(join(root.paths.locks, "operations.lock")),
+						operation: await root.locks.probe(root.operationPaths(reserved.operation).lock),
+					}).toStrictEqual({
+						retainsOriginal: true,
+						returnsSentinel: false,
+						refreshes: 0,
+						record: reserved,
+						consumed: [],
+						namespace: "free",
+						operation: "free",
+					});
+				} finally {
+					release.resolve();
+					await Promise.allSettled([pending]);
+					await admitted.close();
+				}
+			});
+		},
+	);
+
 	it.each([
 		{ poison: "sentinel", mode: "awaited" },
 		{ poison: "sentinel", mode: "detached" },

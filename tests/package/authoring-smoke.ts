@@ -3,11 +3,15 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { RegistryStatus } from "../../src/api/types.ts";
+import type { BindingReceipt, RegistryStatus } from "../../src/api/types.ts";
 import { ownBindingCreate } from "../../src/domain/binding-create.ts";
+import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { OwnedFiles } from "../../src/domain/owned-files.ts";
+import { ownReferenceAttachment } from "../../src/domain/reference-attachment.ts";
 import { bindingMutationRecordId } from "../../src/pi/registry-reference.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
 import type { AuthoringContext } from "../../src/service/authoring-service.ts";
+import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 
@@ -41,6 +45,104 @@ const context: AuthoringContext = {
 	canRetryRecording: () => true,
 	requestReconciliation: () => {},
 };
+async function referenceService(created: BindingReceipt): Promise<void> {
+	const files = [{ path: "runtime.js", content: { kind: "utf8", text: "export {};" } }];
+	const inventory = OwnedFiles.inventoryOf(new OwnedFiles(files));
+	const bundleDigest = parseCaptureInventory(inventory).digest;
+	const published = await root.run((scope) =>
+		new Publications(root, {
+			eligible: (candidate) => candidate.origin.sessionId === origin.sessionId,
+			validate: () => created.binding,
+			consume: () => {},
+		}).publish(
+			{
+				operationId: newOperationId(),
+				origin: { ...origin, bindingId: created.binding.id, bindingGeneration: created.binding.generation },
+				request: {
+					bindingId: created.binding.id,
+					expectedBindingGeneration: created.binding.generation,
+					versionDescription: "Exact source",
+					source: {
+						kind: "files",
+						files: [{ path: "index.html", content: { kind: "utf8", text: "Immutable service source" } }],
+					},
+				},
+				initialArtefact: {
+					format: "html",
+					title: "Source",
+					description: "Source",
+					workspaceId: "packed",
+					sessionId: origin.sessionId,
+				},
+				bundle: { files, digest: bundleDigest },
+			},
+			scope,
+		),
+	);
+	const attachmentId = newOperationId();
+	const attachmentRequest = { mode: "reference", ref: published.version.ref, feedback: "consumer" };
+	const attachment = ownReferenceAttachment(
+		{
+			operationId: attachmentId,
+			origin: { ...origin, anchorEntryId: "original" },
+			workspaceId: "packed",
+			request: attachmentRequest,
+		},
+		root.identity.storageId,
+	);
+	const attachmentRecordId = bindingMutationRecordId("attach", attachment.operation);
+	let status: RegistryStatus = { status: "pending", recordId: attachmentRecordId, reason: "unrecorded" };
+	const attachmentContext: AuthoringContext = {
+		...context,
+		origin: attachment.origin,
+		record: (record, mode) => {
+			assert.deepStrictEqual(
+				{ operation: record.operation, origin: record.origin, digest: record.requestDigest, state: record.state },
+				{
+					operation: attachment.operation,
+					origin: attachment.origin,
+					digest: attachment.requestDigest,
+					state: "committed",
+				},
+			);
+			if (mode !== "inspect") {
+				status = { status: "recorded", recordId: attachmentRecordId, persistence: "session-managed" };
+			}
+			return status;
+		},
+	};
+	const service = new AuthoringService(root);
+	const attached = await service.attach(attachmentContext, attachmentRequest, { operationId: attachmentId });
+	assert.ok(attached.binding.draft);
+	assert.notStrictEqual(attached.binding.id, created.binding.id);
+	assert.notStrictEqual(attached.binding.generation, created.binding.generation);
+	assert.deepStrictEqual(attached.binding.selectedVersion, published.version.ref);
+	const entry = join(attached.binding.draft.directory, "index.html");
+	assert.strictEqual(await readFile(entry, "utf8"), "Immutable service source");
+	await writeFile(entry, "Dirty attached draft");
+	assert.deepStrictEqual(
+		await service.attach({ ...attachmentContext, origin: { ...origin, anchorEntryId: "later" } }, attachmentRequest, {
+			operationId: attachmentId,
+		}),
+		attached,
+	);
+	assert.strictEqual(await readFile(entry, "utf8"), "Dirty attached draft");
+	const inspection = {
+		operationId: attachmentId,
+		origin: attachment.origin,
+		requestDigest: attachment.requestDigest,
+		status: "committed",
+		kind: "attach",
+		receipt: attached,
+	};
+	status = { status: "pending", recordId: attachmentRecordId, reason: "unrecorded" };
+	assert.deepStrictEqual(await service.operation(attachmentContext, attachmentId), {
+		...inspection,
+		receipt: { ...attached, registry: status },
+	});
+	assert.deepStrictEqual(await service.reconcile(attachmentContext, attachmentId), inspection);
+}
+
 try {
 	const service = new AuthoringService(root);
 	const receipt = await service.create(context, request, { operationId });
@@ -78,6 +180,7 @@ try {
 		receipt: { ...receipt, registry },
 	});
 	assert.deepStrictEqual(await service.reconcile(context, operationId), inspection);
+	await referenceService(receipt);
 	await root.close();
 	assert.strictEqual(await probeRuntimeLease(root.paths.leases, root.leaseId), "free");
 	const restarted = await StoreRoot.open(root.path);
@@ -87,7 +190,16 @@ try {
 	} finally {
 		await restarted.close();
 	}
-	console.log(JSON.stringify({ create: true, replay: true, unrecorded: true, reconcile: true, leaseReleased: true }));
+	console.log(
+		JSON.stringify({
+			create: true,
+			reference: true,
+			replay: true,
+			unrecorded: true,
+			reconcile: true,
+			leaseReleased: true,
+		}),
+	);
 } finally {
 	await root.close();
 }

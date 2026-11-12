@@ -2,7 +2,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import type { CommittedAttachment } from "../../src/domain/reference-attachment.ts";
+import type { ReferenceAttachmentRecord } from "../../src/domain/reference-attachment.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
@@ -90,11 +90,11 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 			}
 		},
 	});
-	const replay: { pending?: Promise<CommittedAttachment>; closedAtReceipt?: readonly string[] } = {};
-	const drained = admitted.run<CommittedAttachment | string>((scope) => {
+	const replay: { pending?: Promise<ReferenceAttachmentRecord>; closedAtReceipt?: readonly string[] } = {};
+	const drained = admitted.run<ReferenceAttachmentRecord | string>((scope) => {
 		armed = true;
 		replay.pending = Promise.try(async () => {
-			const result = await attachments.attach(input, scope);
+			const result = await attachments.attachRecord(input, scope);
 			events.push("receipt");
 			replay.closedAtReceipt = closed.toSorted();
 			return result;
@@ -160,10 +160,10 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 			expected: {
 				before: "held",
 				after: "free",
-				attachment: successful ? { status: "fulfilled", value: record.result } : "rejected",
+				attachment: successful ? { status: "fulfilled", value: record } : "rejected",
 				drained:
 					successful && !unrelated
-						? { status: "fulfilled", value: detached ? "callback returned" : record.result }
+						? { status: "fulfilled", value: detached ? "callback returned" : record }
 						: "rejected",
 				independentRetained: unrelated,
 				precommitPrimary: !successful,

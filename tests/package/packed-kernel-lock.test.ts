@@ -203,7 +203,7 @@ describe("packed kernel locks", () => {
 					stderr: "",
 				},
 				authoring: {
-					stdout: `${JSON.stringify({ create: true, replay: true, unrecorded: true, reconcile: true, leaseReleased: true })}\n`,
+					stdout: `${JSON.stringify({ create: true, reference: true, replay: true, unrecorded: true, reconcile: true, leaseReleased: true })}\n`,
 					stderr: "",
 				},
 				capture: { stdout: `${JSON.stringify({ paths: ["café/binary", "empty"], totalBytes: 3 })}\n`, stderr: "" },
