@@ -11,7 +11,10 @@ import type {
 	BindingSnapshot,
 	OperationReceipt,
 	PublicationReceipt,
+	ReadInput,
+	ReadSnapshot,
 	RegistryStatus,
+	VersionRef,
 } from "../api/types.ts";
 import { ownBindingCheckout } from "../domain/binding-checkout.ts";
 import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
@@ -20,12 +23,14 @@ import type { BindingCreateRecord, CreateOrigin } from "../domain/binding-create
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import { ownCopyAttachment } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord, PublishedCopyRequest } from "../domain/copy-attachment.ts";
-import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { normaliseFilePath } from "../domain/file-path.ts";
+import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { OwnedFiles } from "../domain/owned-files.ts";
-import { ownPublishRequest, parsePublicationScope } from "../domain/publication.ts";
+import { ownPublishRequest, parsePublicationScope, publicationFields } from "../domain/publication.ts";
 import type { StoredPublicationRecord, PublicationRecord, PublicationOperation } from "../domain/publication.ts";
 import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
+import { referenceRef } from "../domain/retained-reference.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
@@ -49,6 +54,7 @@ import {
 import type { StoredOperation } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
 import type { PublicationOptions, PublicationGate } from "../storage/publications.ts";
+import { PublishedReads } from "../storage/published-reads.ts";
 import { ReferenceAttachments } from "../storage/reference-attachments.ts";
 import type { ReferenceAttachmentNamespace } from "../storage/reference-attachments.ts";
 import { mapDrained } from "../storage/sealed-tree-io.ts";
@@ -121,12 +127,43 @@ export class AuthoringAdmissionError extends Error {
 	}
 }
 
+export interface AuthoringReadContext {
+	readonly signal: Readonly<AbortSignal>;
+	readonly bindings: (scope: LockScope) => Promise<readonly BindingSnapshot[]>;
+}
+
+export class AuthoringReadMissingError extends Error {
+	override readonly name = "AuthoringReadMissingError";
+	readonly reason: "binding" | "selected-version";
+	constructor(reason: AuthoringReadMissingError["reason"]) {
+		super("No published selection is available for this binding");
+		this.reason = reason;
+	}
+}
+
 function isAuthoringAdmissionError(value: unknown): value is AuthoringAdmissionError {
 	try {
 		return Error.isError(value) && value instanceof AuthoringAdmissionError;
 	} catch {
 		return false;
 	}
+}
+
+function readTarget(value: unknown): ReadInput["target"] {
+	const target = fixedDataFields(value, [
+		["kind", "bindingId"],
+		["kind", "ref"],
+	]);
+	if (target.get("kind") === "version" && target.has("ref")) {
+		return { kind: "version", ref: referenceRef(target.get("ref")) };
+	}
+	if (target.get("kind") === "binding" && target.has("bindingId")) {
+		const id = parseIdentifier("binding", target.get("bindingId"));
+		if (id.ok) {
+			return { kind: "binding", bindingId: id.value };
+		}
+	}
+	throw new InputValidationError("Invalid read target");
 }
 
 function mutationOptions(
@@ -415,6 +452,70 @@ export class AuthoringService {
 			return undefined;
 		}
 		return libraries?.files;
+	}
+
+	read(context: AuthoringReadContext, value: unknown, options?: unknown): Promise<ReadSnapshot> {
+		const input = validateInput((): ReadInput => {
+			const fields = publicationFields(value, ["target"], ["paths", "limitBytes"]);
+			const target = readTarget(fields.get("target"));
+			const paths = fields.has("paths")
+				? arrayValues(fields.get("paths"), this.#root.modelLimits.files).map((path) => normaliseFilePath(path))
+				: undefined;
+			const limitBytes = fields.get("limitBytes");
+			if (
+				(paths !== undefined && new Set(paths).size !== paths.length) ||
+				(fields.has("limitBytes") &&
+					(typeof limitBytes !== "number" ||
+						!Number.isSafeInteger(limitBytes) ||
+						limitBytes < 0 ||
+						limitBytes > this.#root.modelLimits.versionBytes))
+			) {
+				throw new InputValidationError("Invalid read bounds or paths");
+			}
+			return {
+				target,
+				...(paths === undefined ? {} : { paths }),
+				...(typeof limitBytes === "number" ? { limitBytes } : {}),
+			};
+		});
+		const signal = validateInput(() => {
+			if (options === undefined) {
+				return context.signal;
+			}
+			const fields = fixedDataFields(options, [[], ["signal"]]);
+			if (!fields.has("signal")) {
+				return context.signal;
+			}
+			const caller = fields.get("signal");
+			if (!(caller instanceof AbortSignal)) {
+				throw new InputValidationError("Invalid read cancellation signal");
+			}
+			return AbortSignal.any([context.signal, caller]);
+		});
+		if (context.signal.aborted) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		return this.#root.run(async (scope) => {
+			const read = (ref: VersionRef): Promise<ReadSnapshot> =>
+				new PublishedReads(this.#root).read(
+					{
+						ref,
+						...(input.paths === undefined ? {} : { paths: input.paths }),
+						...(input.limitBytes === undefined ? {} : { limitBytes: input.limitBytes }),
+					},
+					scope,
+				);
+			if (input.target.kind === "version") {
+				return read(input.target.ref);
+			}
+			const { bindingId } = input.target;
+			const bindings = await context.bindings(scope);
+			const binding = bindings.find((selected) => selected.id === bindingId);
+			if (!binding?.selectedVersion) {
+				throw new AuthoringReadMissingError(binding === undefined ? "binding" : "selected-version");
+			}
+			return read(binding.selectedVersion);
+		}, signal);
 	}
 
 	bindings(context: AuthoringContext): Promise<readonly BindingSnapshot[]> {

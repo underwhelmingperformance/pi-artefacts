@@ -7,6 +7,7 @@ import type {
 	BindingSnapshot,
 	OperationReceipt,
 	PublicationReceipt,
+	ReadSnapshot,
 	RegistryStatus,
 } from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
@@ -53,6 +54,7 @@ export interface AuthoringClient {
 	readonly attach: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly checkout: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
+	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
 	readonly bindings: () => Promise<readonly BindingSnapshot[]>;
 	readonly operations: () => Promise<readonly OperationReceipt[]>;
 	readonly operation: (id: unknown) => Promise<OperationReceipt>;
@@ -66,6 +68,7 @@ export type PiAuthoringService = Pick<
 	| "attach"
 	| "checkout"
 	| "publish"
+	| "read"
 	| "bindings"
 	| "operations"
 	| "operation"
@@ -233,6 +236,15 @@ export class PiAuthoringRuntime {
 			attach: (input, options) => service.attach(context(), input, options),
 			checkout: (input, options) => service.checkout(context(), input, options),
 			publish: (input, options) => service.publish(context(), input, options),
+			read: (input, options) =>
+				service.read(
+					{
+						signal,
+						bindings: (scope) => service.bindings({ ...context(), signal: scope.signal ?? signal }),
+					},
+					input,
+					options,
+				),
 			bindings: () => service.bindings(context()),
 			operations: () => service.operations(context()),
 			operation: (id) => service.operation(context(), id),
