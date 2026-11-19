@@ -37,6 +37,9 @@ const id = (kind: string): Schema => ({
 	pattern: `^${kind}_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
 });
 const operationId = id("operation");
+const catalogueText: Schema = { type: "string", maxLength: 1024 };
+const catalogueScope = literal("session", "workspace", "global");
+const catalogueLimit: Schema = { type: "integer", minimum: 1, maximum: 100 };
 const ref = object({
 	artefactId: id("artefact"),
 	version: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
@@ -194,7 +197,10 @@ export const artefactToolParameters = {
 				"operation",
 				"reconcile",
 				"versions",
+				"list",
 			),
+			scope: catalogueScope,
+			query: catalogueText,
 			format: literal("html"),
 			title: text,
 			description: text,
@@ -232,6 +238,8 @@ export const artefactToolParameters = {
 			"target",
 			"paths",
 			"limitBytes",
+			"scope",
+			"query",
 		],
 	),
 	...union(
@@ -251,6 +259,16 @@ export const artefactToolParameters = {
 				operation_id: operationId,
 			},
 			["operation_id"],
+		),
+		object(
+			{
+				action: literal("list"),
+				scope: catalogueScope,
+				query: catalogueText,
+				cursor: catalogueText,
+				limit: catalogueLimit,
+			},
+			["query", "cursor", "limit"],
 		),
 		object({ action: literal("versions"), artefactId: id("artefact"), ...versionPageInput }, ["cursor", "limit"]),
 		object({ action: literal("bindings"), ...pageInput }, ["cursor", "limit"]),
@@ -283,6 +301,23 @@ const operationItems = object(
 const versionItems = object({ items: { type: "array", items: version, maxItems: 100 }, nextCursor: versionCursor }, [
 	"nextCursor",
 ]);
+const artefactSummary = object(
+	{
+		id: id("artefact"),
+		format: literal("html"),
+		title: text,
+		description: text,
+		head: ref,
+		workspaceId: label,
+		sessionId: label,
+		versionCount: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+	},
+	["head"],
+);
+const catalogueItems = object(
+	{ items: { type: "array", items: artefactSummary, maxItems: 100 }, nextCursor: catalogueText },
+	["nextCursor"],
+);
 export const artefactToolOutputSchema = {
 	$id: "urn:pi-artefacts:tool:authoring-output:v1",
 	...union(
@@ -295,6 +330,7 @@ export const artefactToolOutputSchema = {
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("versions"), value: versionItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("publish"), value: publicationReceipt }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("read"), value: readSnapshot }),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("list"), value: catalogueItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("bindings"), value: bindingItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("operations"), value: operationItems }),
 		object({

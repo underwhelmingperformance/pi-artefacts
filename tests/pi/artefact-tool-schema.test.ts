@@ -26,6 +26,15 @@ const binding = {
 	},
 	feedback: { kind: "pi", sessionId: "session", bindingId },
 };
+const summary = {
+	id: artefactId,
+	format: "html",
+	title: "Catalogue title",
+	description: "Catalogue description",
+	workspaceId: "workspace",
+	sessionId: "session",
+	versionCount: 0,
+};
 const receipt = {
 	operationId,
 	binding,
@@ -103,6 +112,9 @@ describe("artefact tool portable schemas", () => {
 			paths: ["index.html"],
 			limitBytes: 0,
 		},
+		{ action: "list", scope: "session" },
+		{ action: "list", scope: "workspace", query: "Title", limit: 100 },
+		{ action: "list", scope: "global", cursor: "opaque", limit: 1 },
 		{ action: "bindings" },
 		{ action: "operations" },
 		{ action: "bindings", limit: 100, cursor: "opaque_cursor" },
@@ -142,6 +154,15 @@ describe("artefact tool portable schemas", () => {
 		},
 		{ action: "open" },
 		{ action: "list" },
+		{ action: "list", scope: "branch" },
+		{ action: "list", scope: "global", operation_id: operationId },
+		{ action: "list", scope: "global", bindingId },
+		{ action: "list", scope: "global", signal: {} },
+		{ action: "list", scope: "global", query: "x".repeat(1025) },
+		{ action: "list", scope: "global", cursor: "x".repeat(1025) },
+		{ action: "list", scope: "global", limit: 0 },
+		{ action: "list", scope: "global", limit: 101 },
+		{ action: "list", scope: "global", limit: 1.5 },
 		{ action: "create", format: "markdown", title: "", description: "" },
 		{ action: "create", format: "html", title: "", description: "", feedback: "consumer" },
 		{ action: "attach", mode: "copy", ref: { artefactId, version: 0 } },
@@ -177,6 +198,14 @@ describe("artefact tool portable schemas", () => {
 		{ schemaVersion: 1, ok: true, action: "publish", value: publication },
 		{ schemaVersion: 1, ok: true, action: "read", value: read },
 		{ schemaVersion: 1, ok: true, action: "read", value: { version, files: [], truncated: true } },
+		{ schemaVersion: 1, ok: true, action: "list", value: { items: [] } },
+		{ schemaVersion: 1, ok: true, action: "list", value: { items: [summary], nextCursor: "opaque" } },
+		{
+			schemaVersion: 1,
+			ok: true,
+			action: "list",
+			value: { items: [{ ...summary, head: { artefactId, version: 2 }, versionCount: 2 }] },
+		},
 		failure,
 	])("validates serialised output with the released TypeBox checker %#", (output) => {
 		const serialised = JSON.stringify(output);
@@ -219,6 +248,17 @@ describe("artefact tool portable schemas", () => {
 			action: "read",
 			value: { ...read, files: [{ info: version.files[0], content: { kind: "base64", data: "-_==" } }] },
 		},
+		...[
+			{ items: [{ ...summary, id: "bad" }] },
+			{ items: [{ ...summary, format: "markdown" }] },
+			{ items: [{ ...summary, versionCount: -1 }] },
+			{ items: [{ ...summary, workspaceId: undefined }] },
+			{ items: [{ ...summary, sessionId: undefined }] },
+			{ items: [{ ...summary, bindingId }] },
+			{ items: [{ ...summary, head: { artefactId, version: 0 } }] },
+			{ items: [], nextCursor: "x".repeat(1025) },
+			{ items: [], extra: true },
+		].map((value) => ({ schemaVersion: 1, ok: true, action: "list", value })),
 		{ ...failure, error: { ...failure.error, cause: "internal-error" } },
 	])("rejects invalid structured output with both checkers %#", (output) => {
 		expect(check(artefactToolOutputSchema, output)).toBe(false);
@@ -231,6 +271,7 @@ describe("artefact tool portable schemas", () => {
 		{ action: "bindings", item: binding },
 		{ action: "operations", item: operation },
 		{ action: "versions", item: version },
+		{ action: "list", item: summary },
 	])("rejects excessive $action page counts with the portable schema and a typed limit", ({ action, item }) => {
 		const output = {
 			schemaVersion: 1,

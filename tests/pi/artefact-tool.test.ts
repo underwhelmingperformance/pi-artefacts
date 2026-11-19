@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type {
+	ArtefactSummary,
 	BindingReceipt,
 	OperationReceipt,
 	PublishInput,
@@ -39,6 +40,7 @@ import {
 } from "../../src/service/authoring-service.ts";
 import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
+import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
@@ -949,6 +951,49 @@ async function verifyWireReadDrainage(mode: string) {
 	);
 }
 
+async function seedCatalogue(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>) {
+	const client = value.host.active().connect("catalogue-companion");
+	const created = await client.create(
+		{ format: "html", title: "Before publication", description: "Catalogue description", feedback: "consumer" },
+		{ operationId: explicitId },
+	);
+	const published = await client.publish(
+		{
+			bindingId: created.binding.id,
+			expectedBindingGeneration: created.binding.generation,
+			title: "Catalogue Needle",
+			versionDescription: "Published metadata",
+			source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Content</h1>" } }] },
+		},
+		{ operationId: resolveToolOperationKey(value.scope(), { toolCallId: "seed-publication" }).operationId },
+	);
+	const copy = await client.attach(
+		{ mode: "copy", ref: published.version.ref, feedback: "consumer" },
+		{ operationId: resolveToolOperationKey(value.scope(), { toolCallId: "seed-copy" }).operationId },
+	);
+	const provenance = { workspaceId: "workspace", sessionId: value.scope().sessionId };
+	const items: ArtefactSummary[] = [
+		{
+			id: created.binding.artefactId,
+			format: "html",
+			title: "Catalogue Needle",
+			description: "Catalogue description",
+			head: published.version.ref,
+			...provenance,
+			versionCount: 1,
+		},
+		{
+			id: copy.binding.artefactId,
+			format: "html",
+			title: "Catalogue Needle",
+			description: "Catalogue description",
+			...provenance,
+			versionCount: 0,
+		},
+	];
+	return { client, items: items.toSorted((first, second) => first.id.localeCompare(second.id)) };
+}
+
 describe("artefact tool registration in Pi 1.5.0", () => {
 	beforeEach(() => {
 		assert.equal(vi.isFakeTimers(), false, "Artefact tool cases must start with real timers");
@@ -1185,6 +1230,239 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 			await pending;
 		}
 		await expect(client.versions({ artefactId })).resolves.toStrictEqual({ items: [first.version, second.version] });
+	});
+
+	it.each(["direct", "nested", "codemode"])(
+		"lists bounded canonical metadata with companion parity and durable provenance via %s dispatch",
+		async (mode) => {
+			const value = await fixture();
+			const { client, items } = await seedCatalogue(value);
+			const before = {
+				branch: value.host.runtime.session.sessionManager.getBranch(),
+				operations: await client.operations(),
+			};
+			await ["session", "workspace", "global"].reduce(async (previous, scope) => {
+				await previous;
+				const input = { action: "list", scope, query: "NEEDLE", limit: 1 };
+				const output = await value.dispatch(parityCall(mode, input));
+				const native = await client.list({ scope, query: "NEEDLE", limit: 1 });
+				assert.ok(native.nextCursor !== undefined);
+				expect(native).toStrictEqual({ items: items.slice(0, 1), nextCursor: native.nextCursor });
+				const tool = value.outputs.findLast((event) => event.toolName === "artefact");
+				assert.ok(tool);
+				const expected = success("list", native);
+				expect({ isError: output.isError, result: tool.result }).toStrictEqual({
+					isError: false,
+					result: {
+						content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+						structuredContent: expected,
+						details: {
+							schemaVersion: 1,
+							tool: "artefact",
+							toolCallId: tool.toolCallId,
+							scope: value.scope(),
+							result: expected,
+						},
+					},
+				});
+				const continuation = await value.dispatch(
+					parityCall(mode, { action: "list", scope, query: "NEEDLE", cursor: native.nextCursor, limit: 100 }),
+				);
+				const continued = value.outputs.findLast((event) => event.toolName === "artefact");
+				assert.ok(continued);
+				expect({ isError: continuation.isError, output: continued.result.structuredContent }).toStrictEqual({
+					isError: false,
+					output: success("list", { items: items.slice(1) }),
+				});
+			}, Promise.resolve());
+			await expect(client.operations()).resolves.toStrictEqual(before.operations);
+			const custom = value.host.runtime.session.sessionManager.getBranch().filter((entry) => entry.type === "custom");
+			expect(custom).toStrictEqual(before.branch.filter((entry) => entry.type === "custom"));
+			expect(value.diagnostics).toStrictEqual([]);
+		},
+	);
+
+	it("persists catalogue identifiers, provenance and continuation after transcript reload without structuredContent", async () => {
+		const value = await fixture();
+		await seedCatalogue(value);
+		const output = await value.dispatch({
+			id: "durable-list",
+			name: "artefact",
+			arguments: { action: "list", scope: "global", limit: 1 },
+		});
+		const path = value.host.runtime.session.sessionManager.getSessionFile();
+		assert.ok(path !== undefined);
+		const message = SessionManager.open(path)
+			.buildSessionContext()
+			.messages.find((entry) => entry.role === "toolResult");
+		assert.ok(message?.role === "toolResult");
+		expect({
+			structured: Object.hasOwn(message, "structuredContent"),
+			details: message.details,
+			content: message.content,
+		}).toStrictEqual({ structured: false, details: output.result.details, content: output.result.content });
+	});
+
+	it("returns typed invalid-input failures for malformed, mismatched and stale catalogue cursors without an operation ID", async () => {
+		const value = await fixture();
+		const { client } = await seedCatalogue(value);
+		const page = await client.list({ scope: "session", limit: 1 });
+		assert.ok(page.nextCursor !== undefined);
+		const inputs = [
+			{ action: "list", scope: "session", cursor: "invalid" },
+			{ action: "list", scope: "workspace", cursor: page.nextCursor },
+			{ action: "list", scope: "session", query: "changed", cursor: page.nextCursor },
+		];
+		await client.create(
+			{ format: "html", title: "Changed inventory", description: "", feedback: "consumer" },
+			{ operationId: resolveToolOperationKey(value.scope(), { toolCallId: "invalidate-list" }).operationId },
+		);
+		inputs.push({ action: "list", scope: "session", cursor: page.nextCursor });
+		await inputs.reduce(async (previous, input, index) => {
+			await previous;
+			const output = await value.dispatch({ id: `cursor-${index}`, name: "artefact", arguments: input });
+			expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+				isError: true,
+				output: failure(
+					"invalid_input",
+					"Catalogue cursor is invalid or stale; restart listing without a cursor.",
+					false,
+				),
+			});
+		}, Promise.resolve());
+		expect(value.diagnostics.map((error) => error instanceof CatalogueCursorError)).toStrictEqual([
+			true,
+			true,
+			true,
+			true,
+		]);
+	});
+
+	it.each([
+		{ scope: "global", operation_id: explicitId },
+		{ scope: "branch" },
+		{ scope: "global", limit: 101 },
+		{ scope: "global", query: "😀".repeat(300) },
+		{ scope: "global", query: undefined },
+		{ scope: "global", signal: {} },
+	])("rejects closed or byte-oversized list input replaced by a Pi hook %#", async (fields) => {
+		const value = await fixture({
+			hook: (event) => {
+				Object.assign(event.input, fields);
+			},
+		});
+		const output = await value.dispatch({
+			id: "list-hook",
+			name: "artefact",
+			arguments: { action: "list", scope: "global" },
+		});
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("invalid_input", "Invalid artefact tool input.", false),
+		});
+		expect(value.diagnostics).toHaveLength(1);
+		expect(value.diagnostics[0]).toBeInstanceOf(InputValidationError);
+		await expect(value.host.active().connect("artefact-tool").operations()).resolves.toStrictEqual([]);
+	});
+
+	it("rejects malformed catalogue output with a typed diagnostic and no fabricated mutation identity", async () => {
+		const value = await fixture({
+			client: (client) => ({ ...client, list: () => Promise.resolve({ items: [], nextCursor: "x".repeat(1025) }) }),
+		});
+		const output = await value.dispatch({
+			id: "list-output",
+			name: "artefact",
+			arguments: { action: "list", scope: "global" },
+		});
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("unavailable", "Artefact tool result is unavailable; inspect operations before retrying.", true),
+		});
+		const [diagnostic] = value.diagnostics;
+		assert.ok(diagnostic instanceof ArtefactToolOutputError);
+		expect(diagnostic.cause).toBeInstanceOf(InputValidationError);
+	});
+
+	it("rejects a list client revoked at admission without rerouting to a fresh client", async () => {
+		const value = await fixture({
+			client: (client) => {
+				client.dispose();
+				return client;
+			},
+		});
+		const output = await value.dispatch({
+			id: "list-stale",
+			name: "artefact",
+			arguments: { action: "list", scope: "global" },
+		});
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("stale_runtime", "Authoring admission is unavailable.", true),
+		});
+	});
+
+	it("cancels list at service admission when only the nested caller aborts", async () => {
+		const nested = new AbortController();
+		const value = await fixture({
+			nestedSignal: nested.signal,
+			client: (client) => {
+				nested.abort();
+				return client;
+			},
+		});
+		const output = await value.dispatch({
+			id: "list-pre-aborted",
+			name: "nested_authoring",
+			arguments: { input: { action: "list", scope: "global" } },
+		});
+		expect({
+			isError: output.isError,
+			output: output.result.structuredContent,
+			parentAborted: value.parentAborted,
+		}).toStrictEqual({
+			isError: true,
+			output: failure("cancelled", "Artefact operation was cancelled.", true),
+			parentAborted: [false],
+		});
+	});
+
+	it("cancels a nested catalogue's real kernel-lock wait without aborting its parent or creating a mutation", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const entered = Promise.withResolvers<void>();
+		const waiting = reconcileWaitLocks(entered.resolve);
+		const nested = new AbortController();
+		const value = await fixture({ nestedSignal: nested.signal, store: { locks: waiting.locks } });
+		const root = value.host.roots.at(-1);
+		assert.ok(root);
+		const path = join(root.paths.locks, "operations.lock");
+		const held = await root.locks.acquire(path);
+		cleanups.push(() => held.close());
+		waiting.arm(path);
+		const pending = value.dispatch({
+			id: "list-wait",
+			name: "nested_authoring",
+			arguments: { input: { action: "list", scope: "global" } },
+		});
+		try {
+			await entered.promise;
+			nested.abort();
+
+			const output = await pending;
+			expect({
+				isError: output.isError,
+				output: output.result.structuredContent,
+				parentAborted: value.parentAborted,
+			}).toStrictEqual({
+				isError: true,
+				output: failure("cancelled", "Artefact operation was cancelled.", true),
+				parentAborted: [false],
+			});
+			await expect(root.locks.probe(path)).resolves.toBe("held");
+		} finally {
+			await held.close();
+			await pending;
+		}
+		await expect(value.host.active().connect("artefact-tool").operations()).resolves.toStrictEqual([]);
 	});
 
 	it("returns canonical publication receipts through each recovery action", async () => {

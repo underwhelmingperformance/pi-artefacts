@@ -125,7 +125,9 @@ describe("artefact tool Anthropic request", () => {
 				"mode",
 				"operation_id",
 				"paths",
+				"query",
 				"ref",
+				"scope",
 				"source",
 				"status",
 				"target",
@@ -136,6 +138,8 @@ describe("artefact tool Anthropic request", () => {
 		expect({
 			action: properties.get("action"),
 			artefactId: properties.get("artefactId"),
+			scope: properties.get("scope"),
+			query: properties.get("query"),
 			cursor: properties.get("cursor"),
 			limit: properties.get("limit"),
 		}).toStrictEqual({
@@ -151,6 +155,7 @@ describe("artefact tool Anthropic request", () => {
 					"operation",
 					"reconcile",
 					"versions",
+					"list",
 				],
 			},
 			artefactId: {
@@ -158,6 +163,8 @@ describe("artefact tool Anthropic request", () => {
 				maxLength: 64,
 				pattern: "^artefact_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
 			},
+			scope: { enum: ["session", "workspace", "global"] },
+			query: { type: "string", maxLength: 1024 },
 			cursor: { type: "string", maxLength: 1024 },
 			limit: { type: "integer", minimum: 1, maximum: 100 },
 		});

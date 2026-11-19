@@ -23,6 +23,7 @@ import {
 	AuthoringCallCancelledError,
 	AuthoringReadMissingError,
 } from "../service/authoring-service.ts";
+import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from "../storage/errors.ts";
 import { PublicationOperationLimitError, PublicationOperationMissingError } from "../storage/publication-namespace.ts";
@@ -51,6 +52,7 @@ export type ArtefactToolClient = Pick<
 	| "operation"
 	| "reconcile"
 	| "versions"
+	| "list"
 >;
 
 export interface ArtefactToolAdmission {
@@ -87,6 +89,14 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 		return {
 			code: "invalid_input",
 			message: "Version cursor is invalid or stale; restart versions without cursor.",
+			retryable: false,
+			...identity,
+		};
+	}
+	if (error instanceof CatalogueCursorError) {
+		return {
+			code: "invalid_input",
+			message: "Catalogue cursor is invalid or stale; restart listing without a cursor.",
 			retryable: false,
 			...identity,
 		};
@@ -246,6 +256,17 @@ async function invokeAuthoring(
 				options,
 			);
 		}
+		case "list": {
+			return client.list(
+				{
+					scope: fields.get("scope"),
+					...(fields.has("query") ? { query: fields.get("query") } : {}),
+					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
+					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
+				},
+				options,
+			);
+		}
 		case "publish": {
 			return client.publish(
 				{
@@ -319,7 +340,7 @@ export function registerArtefactTool(
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
 		description:
-			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, and read published content. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
+			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, and read published content. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",
