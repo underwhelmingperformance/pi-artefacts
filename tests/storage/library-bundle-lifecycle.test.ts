@@ -140,31 +140,37 @@ describe("library bundle lifetime and error draining", () => {
 		});
 	});
 
-	it("drains detached open verification before releasing locks or lease", async () => {
-		await withBundleStore(async (root, initial) => {
-			await root.run((scope) => initial.ensure(bundleInput, scope));
-			const gate = gatedReadIo();
-			const bundles = new LibraryBundles(root, undefined, { read: gate.io });
-			const pending = root.run((scope) => {
-				void bundles.open(bundleInventory.digest, scope);
-				return Promise.resolve("early");
+	it.each([
+		{ method: "open", descriptors: [-1, -1, -1] },
+		{ method: "readExisting", descriptors: [-1, -1, -1, -1] },
+	] as const)(
+		"drains detached $method verification before releasing locks or lease",
+		async ({ method, descriptors }) => {
+			await withBundleStore(async (root, initial) => {
+				await root.run((scope) => initial.ensure(bundleInput, scope));
+				const gate = gatedReadIo();
+				const bundles = new LibraryBundles(root, undefined, { read: gate.io });
+				const pending = root.run((scope) => {
+					void bundles[method](bundleInventory.digest, scope);
+					return Promise.resolve("early");
+				});
+				await gate.entered;
+				const closing = root.close();
+				const lock = join(root.paths.locks, `library-${bundleInventory.digest}.lock`);
+				expect({
+					lock: await new KernelLocks().probe(lock),
+					lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+				}).toStrictEqual({ lock: "held", lease: "held" });
+				gate.release();
+				await expect(pending).resolves.toBe("early");
+				await closing;
+				expect({ lock: await new KernelLocks().probe(lock), descriptors: gate.descriptors() }).toStrictEqual({
+					lock: "free",
+					descriptors,
+				});
 			});
-			await gate.entered;
-			const closing = root.close();
-			const lock = join(root.paths.locks, `library-${bundleInventory.digest}.lock`);
-			expect({
-				lock: await new KernelLocks().probe(lock),
-				lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
-			}).toStrictEqual({ lock: "held", lease: "held" });
-			gate.release();
-			await expect(pending).resolves.toBe("early");
-			await closing;
-			expect({ lock: await new KernelLocks().probe(lock), descriptors: gate.descriptors() }).toStrictEqual({
-				lock: "free",
-				descriptors: [-1, -1, -1],
-			});
-		});
-	});
+		},
+	);
 
 	it("keeps cancelled writes admitted until close and preserves the partial digest", async () => {
 		await withBundleStore(async (root) => {

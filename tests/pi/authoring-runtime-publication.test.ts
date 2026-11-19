@@ -1,0 +1,991 @@
+import assert from "node:assert/strict";
+import { constants } from "node:fs";
+import { readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { newOperationId } from "../../src/api/identifiers.ts";
+import type { PublicationReceipt } from "../../src/api/types.ts";
+import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { OwnedFiles } from "../../src/domain/owned-files.ts";
+import { PublicationConflictError, publicationRecordId } from "../../src/domain/publication.ts";
+import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
+import { BINDING_MUTATION_REFERENCE_TYPE, bindingMutationRecordId } from "../../src/pi/binding-mutation-registry.ts";
+import { PUBLICATION_REFERENCE_TYPE } from "../../src/pi/publication-registry.ts";
+import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
+import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
+import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
+import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
+
+type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
+const fixtures: Fixture[] = [];
+const releases: (() => void)[] = [];
+function barrier() {
+	const deferred = Promise.withResolvers<void>();
+	releases.push(() => {
+		deferred.resolve();
+	});
+	return deferred;
+}
+function filesRequest(binding: { readonly id: string; readonly generation: string }) {
+	return {
+		bindingId: binding.id,
+		expectedBindingGeneration: binding.generation,
+		versionDescription: "Publication",
+		source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Published</h1>" } }] },
+	};
+}
+async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = {}) {
+	const host = await authoringRuntimeFixture(options);
+	fixtures.push(host);
+	host.runtime.session.sessionManager.appendCustomEntry("Publication anchor", {});
+	const client = host.active().connect("publication-consumer");
+	const created = await client.create(
+		{ format: "html", title: "Original", description: "Description", feedback: "consumer" },
+		{ operationId: newOperationId() },
+	);
+	const [root] = host.roots;
+	assert.ok(root && created.binding.draft);
+	return { host, client, created, root, draft: created.binding.draft };
+}
+
+async function completePublication(pending: Promise<PublicationReceipt>, complete: () => void) {
+	const receipt = await pending;
+	complete();
+	return receipt;
+}
+
+async function verifyPublicationReplay(kind: "files" | "draft") {
+	const { host, client, created, root, draft } = await fixture();
+	await writeFile(join(draft.directory, draft.entryFile), "<h1>Published</h1>");
+	const operationId = newOperationId();
+	const request = {
+		bindingId: created.binding.id,
+		expectedBindingGeneration: created.binding.generation,
+		versionDescription: "First",
+		title: "Published",
+		source:
+			kind === "files"
+				? { kind, files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Published</h1>" } }] }
+				: { kind, draftId: draft.id },
+	};
+	const receipt = await client.publish(request, { operationId });
+	const manager = host.runtime.session.sessionManager;
+	const key = {
+		storageId: root.identity.storageId,
+		sessionId: manager.getSessionId(),
+		consumerId: "publication-consumer",
+		operationId,
+	};
+	expect(receipt).toStrictEqual({
+		operationId,
+		binding: { ...created.binding, generation: receipt.binding.generation, selectedVersion: receipt.version.ref },
+		version: {
+			...receipt.version,
+			ref: { artefactId: created.binding.artefactId, version: 1 },
+			title: "Published",
+			versionDescription: "First",
+		},
+		registry: { status: "recorded", recordId: publicationRecordId(key), persistence: "session-managed" },
+	});
+	expect(host.appendCalls.at(-1)).toStrictEqual([
+		PUBLICATION_REFERENCE_TYPE,
+		{ schemaVersion: 1, kind: "publish", operation: key, recordId: publicationRecordId(key) },
+	]);
+	const inspection = await client.operation(operationId);
+	assert.ok(inspection.status === "committed" && inspection.kind === "publish");
+	expect(inspection.receipt).toStrictEqual(receipt);
+	manager.appendCustomEntry("Later anchor", {});
+	await writeFile(join(draft.directory, draft.entryFile), "<h1>Later edit</h1>");
+	const replay = await client.publish(request, { operationId });
+	const inspected = await client.operation(operationId);
+	const bindings = await client.bindings();
+	const dirty = await readFile(join(draft.directory, draft.entryFile), "utf8");
+	const projection = await root.run((scope) =>
+		host
+			.projector()
+			.project({ sessionId: manager.getSessionId(), leafId: manager.getLeafId(), entries: manager.getBranch() }, scope),
+	);
+	expect({
+		replay,
+		inspected,
+		bindings,
+		dirty,
+		projected: projection.bindings.map((fact) => fact.binding),
+	}).toStrictEqual({
+		replay: receipt,
+		inspected: inspection,
+		bindings: [receipt.binding],
+		dirty: "<h1>Later edit</h1>",
+		projected: [receipt.binding],
+	});
+}
+
+async function verifyUnpublishedCopyPublication() {
+	const { client, created, draft } = await fixture();
+	const published = await client.publish(filesRequest(created.binding), { operationId: newOperationId() });
+	const copy = await client.attach(
+		{ mode: "copy", ref: published.version.ref, feedback: "consumer" },
+		{ operationId: newOperationId() },
+	);
+	assert.ok(copy.binding.draft);
+	expect({
+		selected: copy.binding.selectedVersion,
+		source: copy.binding.draft.sourceVersion,
+		sameArtefact: copy.binding.artefactId === created.binding.artefactId,
+	}).toStrictEqual({ selected: undefined, source: undefined, sameArtefact: false });
+	await writeFile(join(copy.binding.draft.directory, copy.binding.draft.entryFile), "<h1>Copy</h1>");
+	const receipt = await client.publish(
+		{ ...filesRequest(copy.binding), source: { kind: "draft", draftId: copy.binding.draft.id } },
+		{ operationId: newOperationId() },
+	);
+	expect(receipt.version.ref).toStrictEqual({ artefactId: copy.binding.artefactId, version: 1 });
+	await expect(readFile(join(draft.directory, draft.entryFile), "utf8")).resolves.toBe("");
+}
+
+async function verifyReportingRecovery(mode: "replay" | "reconcile" | "automatic") {
+	vi.useFakeTimers();
+	const { host, client, created } = await fixture();
+	const request = filesRequest(created.binding);
+	const operationId = newOperationId();
+	host.controls.appendFailure = new Error("Rejected Pi append");
+	const receipt = await client.publish(request, { operationId });
+	expect(receipt.registry).toStrictEqual({
+		status: "pending",
+		recordId: receipt.registry.recordId,
+		reason: "append-failed",
+	});
+	const appends = host.appendCalls.length;
+	const inspected = await client.operation(operationId);
+	assert.ok(inspected.status === "committed" && inspected.kind === "publish");
+	expect(inspected.receipt).toStrictEqual({
+		...receipt,
+		registry: { status: "pending", recordId: receipt.registry.recordId, reason: "unrecorded" },
+	});
+	const operations = await client.operations();
+	expect({
+		listed: operations.find((operation) => operation.operationId === operationId),
+		appends: host.appendCalls.length,
+		bindings: await client.bindings(),
+	}).toStrictEqual({ listed: inspected, appends, bindings: [receipt.binding] });
+	await expect(
+		client.publish(
+			{ ...request, expectedBindingGeneration: receipt.binding.generation, base_version: 1 },
+			{ operationId: newOperationId() },
+		),
+	).rejects.toBeInstanceOf(PublicationConflictError);
+	let recovered = receipt;
+	if (mode === "replay") {
+		recovered = await client.publish(request, { operationId });
+	} else if (mode === "reconcile") {
+		const reconciled = await client.reconcile(operationId);
+		assert.ok(reconciled.status === "committed" && reconciled.kind === "publish");
+		recovered = reconciled.receipt;
+	} else {
+		const completed = Promise.withResolvers<void>();
+		const service = host.service();
+		const reconcile = service.reconcilePending.bind(service);
+		const spy = vi.spyOn(service, "reconcilePending").mockImplementationOnce(async (context) => {
+			spy.mockRestore();
+			const retry = await reconcile(context);
+			completed.resolve();
+			return retry;
+		});
+		host.active().requestReconciliation();
+		await vi.advanceTimersByTimeAsync(0);
+		await completed.promise;
+		const automatic = await client.operation(operationId);
+		assert.ok(automatic.status === "committed" && automatic.kind === "publish");
+		recovered = automatic.receipt;
+	}
+	expect({ recovered, appends: host.appendCalls.length }).toStrictEqual({
+		recovered: {
+			...receipt,
+			registry: { status: "recorded", recordId: receipt.registry.recordId, persistence: "session-managed" },
+		},
+		appends: appends + 1,
+	});
+}
+
+async function verifyPublicationDrainage(mode: "cancel" | "shutdown") {
+	vi.useFakeTimers();
+	const entered = Promise.withResolvers<void>();
+	const release = barrier();
+	const native = new KernelLocks();
+	let locks: KernelLockProvider = native;
+	const { host, root, client, created } = await fixture({
+		store: {
+			locks: {
+				probe: (path) => native.probe(path),
+				acquire: (path, options) => locks.acquire(path, options),
+			},
+		},
+	});
+	locks = committedCreateDrain(
+		() => {
+			entered.resolve();
+		},
+		release.promise,
+		native,
+	);
+	const controller = new AbortController();
+	const operationId = newOperationId();
+	const request = filesRequest(created.binding);
+	let completed = false;
+	const pending = completePublication(client.publish(request, { operationId, signal: controller.signal }), () => {
+		completed = true;
+	});
+	await entered.promise;
+	const [consumed] = await client.bindings();
+	assert.ok(consumed);
+	expect({ completed, appends: host.appendCalls.length, selected: consumed.selectedVersion }).toStrictEqual({
+		completed: false,
+		appends: 1,
+		selected: { artefactId: created.binding.artefactId, version: 1 },
+	});
+	await expect(client.publish(request, { operationId: newOperationId() })).rejects.toBeInstanceOf(
+		PublicationConflictError,
+	);
+	await expect(
+		client.publish(
+			{ ...request, expectedBindingGeneration: consumed.generation, base_version: 1 },
+			{ operationId: newOperationId() },
+		),
+	).rejects.toBeInstanceOf(PublicationConflictError);
+	const stop = {
+		shutdown: () => host.active().close(),
+		cancel: () => {
+			controller.abort();
+			return Promise.resolve();
+		},
+	};
+	const closing = stop[mode]();
+	await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+	release.resolve();
+	const receipt = await pending;
+	await closing;
+	const final = {
+		shutdown: async () => ({ lease: await probeRuntimeLease(root.paths.leases, root.leaseId) }),
+		cancel: async () => {
+			const recovered = await client.reconcile(operationId);
+			assert.ok(recovered.status === "committed" && recovered.kind === "publish");
+			return { registry: recovered.receipt.registry };
+		},
+	};
+	const expected = {
+		shutdown: { lease: "free" },
+		cancel: { registry: { status: "recorded", recordId: receipt.registry.recordId, persistence: "session-managed" } },
+	};
+	expect({ receipt, final: await final[mode]() }).toStrictEqual({
+		receipt: {
+			...receipt,
+			binding: consumed,
+			registry: { status: "pending", recordId: receipt.registry.recordId, reason: "stale-branch" },
+		},
+		final: expected[mode],
+	});
+}
+
+async function verifyStalePublicationNavigation() {
+	const entered = Promise.withResolvers<void>();
+	const release = barrier();
+	let blocked = false;
+	const { host, client, created } = await fixture({
+		create: {
+			publication: {
+				manifestIo: {
+					...nodeAtomicFileIo,
+					open: async (path, flags, mode) => {
+						const handle = await nodeAtomicFileIo.open(path, flags, mode);
+						return {
+							...handle,
+							close: async () => {
+								await handle.close();
+								if (!blocked) {
+									blocked = true;
+									entered.resolve();
+									await release.promise;
+								}
+							},
+						};
+					},
+				},
+			},
+		},
+	});
+	const manager = host.runtime.session.sessionManager;
+	const earlier = manager
+		.getBranch()
+		.find((entry) => entry.type === "custom" && entry.customType === "Publication anchor");
+	assert.ok(earlier);
+	const pending = client.publish(filesRequest(created.binding), { operationId: newOperationId() });
+	await entered.promise;
+	manager.branch(earlier.id);
+	release.resolve();
+	await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+	expect(() => client.publish(filesRequest(created.binding), { operationId: newOperationId() })).toThrow(
+		AuthoringAdmissionError,
+	);
+	expect(host.appendCalls).toHaveLength(1);
+}
+
+async function verifyRenameCommitment(fault: "throw" | "cancel") {
+	const controller = new AbortController();
+	const { client, created } = await fixture({
+		create: {
+			publication: {
+				rename: (from, to) => {
+					nodeAtomicMetadataIo.rename(from, to);
+					if (fault === "cancel") {
+						controller.abort();
+					} else {
+						throw new Error("Committed rename reported failure");
+					}
+				},
+			},
+		},
+	});
+	const receipt = await client.publish(filesRequest(created.binding), {
+		operationId: newOperationId(),
+		signal: controller.signal,
+	});
+	expect(receipt.version.ref).toStrictEqual({ artefactId: created.binding.artefactId, version: 1 });
+	expect(receipt.registry).toStrictEqual(
+		fault === "throw"
+			? { status: "recorded", recordId: receipt.registry.recordId, persistence: "session-managed" }
+			: { status: "pending", recordId: receipt.registry.recordId, reason: "stale-branch" },
+	);
+}
+
+async function verifyCanonicalPredecessor(branch: "active" | "inactive" | "abandoned") {
+	const entered = Promise.withResolvers<void>();
+	const release = barrier();
+	const libraries = await loadOfflineLibraries();
+	let blocked = false;
+	const { host, root, client } = await fixture({
+		create: {
+			loadLibraries: async () => {
+				if (blocked) {
+					entered.resolve();
+					await release.promise;
+				}
+				return libraries;
+			},
+		},
+	});
+	const seed = await StoreRoot.open(root.path);
+	const source = await attachmentSource(seed);
+	await seed.close();
+	const attached = await client.attach(
+		{ mode: "reference", ref: source.first.version.ref, feedback: "consumer" },
+		{ operationId: newOperationId() },
+	);
+	const manager = host.runtime.session.sessionManager;
+	const common = manager.getLeafId();
+	assert.ok(common !== null);
+	const inactive = manager.appendCustomEntry("Inactive predecessor", {});
+	manager.branch(common);
+	const active = manager.appendCustomEntry("Current publication", {});
+	blocked = true;
+	const operationId = newOperationId();
+	const pending = client.publish(
+		{ ...filesRequest(attached.binding), base_version: source.second.version.ref.version },
+		{ operationId },
+	);
+	await entered.promise;
+	const predecessor = await root.run((scope) =>
+		new BindingCheckouts(root, {
+			eligible: () => false,
+			validate: () => attached.binding,
+			consume: () => {},
+		}).checkout(
+			{
+				operationId: newOperationId(),
+				workspaceId: "workspace",
+				origin: {
+					sessionId: manager.getSessionId(),
+					consumerId: "competitor",
+					anchorEntryId: branch === "inactive" ? inactive : active,
+					bindingId: attached.binding.id,
+					bindingGeneration: attached.binding.generation,
+				},
+				request: {
+					bindingId: attached.binding.id,
+					expectedBindingGeneration: attached.binding.generation,
+					ref: source.second.version.ref,
+				},
+			},
+			scope,
+		),
+	);
+	if (branch === "abandoned") {
+		manager.appendCustomEntry(BINDING_MUTATION_REFERENCE_TYPE, {
+			schemaVersion: 1,
+			kind: "checkout",
+			operation: predecessor.operation,
+			recordId: bindingMutationRecordId("checkout", predecessor.operation),
+		});
+		manager.branch(active);
+	}
+	release.resolve();
+	const success = async () => {
+		const receipt = await pending;
+		expect({ ref: receipt.version.ref, registry: receipt.registry }).toStrictEqual({
+			ref: { artefactId: attached.binding.artefactId, version: source.second.version.ref.version + 1 },
+			registry: { status: "recorded", recordId: receipt.registry.recordId, persistence: "session-managed" },
+		});
+	};
+	const outcomes = {
+		active: async () => {
+			const [outcome] = await Promise.allSettled([pending]);
+			assert.ok(outcome.status === "rejected" && outcome.reason instanceof PublicationConflictError);
+			expect(outcome.reason.kind).toBe("generation");
+		},
+		inactive: success,
+		abandoned: success,
+	};
+	await outcomes[branch]();
+}
+
+async function verifyNoPostCommitReopen(kind: "files" | "draft") {
+	let committed = false;
+	const forbiddenReads: string[] = [];
+	const io = {
+		...nodeAtomicFileIo,
+		open: (path: string, flags: number, mode?: number) => {
+			if (committed && (flags & constants.O_WRONLY) === 0) {
+				forbiddenReads.push(path);
+				throw new Error("Post-commit operation read is unavailable");
+			}
+			return nodeAtomicFileIo.open(path, flags, mode);
+		},
+	};
+	const { client, created, draft } = await fixture({
+		create: {
+			recordIo: io,
+			publication: {
+				recordIo: io,
+				rename: (from, to) => {
+					nodeAtomicMetadataIo.rename(from, to);
+					committed = true;
+				},
+			},
+		},
+	});
+	const receipt = await client.publish(
+		{
+			...filesRequest(created.binding),
+			source: kind === "draft" ? { kind, draftId: draft.id } : filesRequest(created.binding).source,
+		},
+		{ operationId: newOperationId() },
+	);
+	expect({ registry: receipt.registry, forbiddenReads }).toStrictEqual({
+		registry: { status: "recorded", recordId: receipt.registry.recordId, persistence: "session-managed" },
+		forbiddenReads: [],
+	});
+}
+
+async function verifyPostCommitNativeFailure(failure: "child" | "release") {
+	const entered = Promise.withResolvers<void>();
+	const release = barrier();
+	const native = new KernelLocks();
+	let armed = false;
+	let injected = false;
+	const { client, created } = await fixture({
+		store: {
+			locks: {
+				probe: (path) => native.probe(path),
+				acquire: async (path, options) => {
+					const lock = await native.acquire(path, options);
+					let target = false;
+					return {
+						...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+						run: (use, signal) =>
+							lock.run(async (scope) => {
+								const result = await use(scope);
+								if (armed && !injected && path.includes("/operation-")) {
+									injected = true;
+									target = true;
+									void scope.track(async () => {
+										entered.resolve();
+										await release.promise;
+										if (failure === "child") {
+											throw new Error("Post-commit native child failed");
+										}
+									});
+								}
+								return result;
+							}, signal),
+						close: async () => {
+							await lock.close();
+							if (target && failure === "release") {
+								throw new Error("Post-commit native release failed");
+							}
+						},
+					};
+				},
+			},
+		},
+	});
+	armed = true;
+	const pending = client.publish(filesRequest(created.binding), { operationId: newOperationId() });
+	await entered.promise;
+	release.resolve();
+	const receipt = await pending;
+	expect(receipt.version.ref).toStrictEqual({ artefactId: created.binding.artefactId, version: 1 });
+	expect(receipt.registry).toStrictEqual({
+		status: "recorded",
+		recordId: receipt.registry.recordId,
+		persistence: "session-managed",
+	});
+}
+
+async function verifySealedDraftReconciliation() {
+	let io = nodeAtomicFileIo;
+	const { host, client, created, draft } = await fixture({
+		create: {
+			publication: {
+				recordIo: {
+					...nodeAtomicFileIo,
+					rename: (from, to) => io.rename(from, to),
+				},
+			},
+		},
+	});
+	let writes = 0;
+	io = {
+		...nodeAtomicFileIo,
+		rename: async (from, to) => {
+			await nodeAtomicFileIo.rename(from, to);
+			writes += 1;
+			if (writes === 2) {
+				throw new Error("Captured reservation reported failure");
+			}
+		},
+	};
+	const operationId = newOperationId();
+	const request = { ...filesRequest(created.binding), source: { kind: "draft", draftId: draft.id } };
+	await writeFile(join(draft.directory, draft.entryFile), "<h1>Reserved source</h1>");
+	await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+	io = nodeAtomicFileIo;
+	const pending = await client.operation(operationId);
+	assert.ok(pending.kind === "publish" && pending.status === "pending");
+	expect({ phase: pending.phase, appends: host.appendCalls.length }).toStrictEqual({ phase: "capturing", appends: 1 });
+	host.runtime.session.sessionManager.appendCustomEntry("Later reconciliation", {});
+	await writeFile(join(draft.directory, draft.entryFile), "<h1>Later draft</h1>");
+	const reconciled = await client.reconcile(operationId);
+	assert.ok(reconciled.kind === "publish" && reconciled.status === "committed");
+	expect({ origin: reconciled.origin, requestDigest: reconciled.requestDigest }).toStrictEqual({
+		origin: pending.origin,
+		requestDigest: pending.requestDigest,
+	});
+	expect(reconciled.receipt.registry).toStrictEqual({
+		status: "recorded",
+		recordId: reconciled.receipt.registry.recordId,
+		persistence: "session-managed",
+	});
+	await expect(client.publish(request, { operationId })).resolves.toStrictEqual(reconciled.receipt);
+}
+
+async function verifyOwnedPublicationBytes() {
+	const libraries = await loadOfflineLibraries();
+	const entered = Promise.withResolvers<void>();
+	const release = barrier();
+	const { client, root, created } = await fixture({
+		create: {
+			loadLibraries: async () => {
+				entered.resolve();
+				await release.promise;
+				return libraries;
+			},
+		},
+	});
+	const bytes = new TextEncoder().encode("Original bytes");
+	const pending = client.publish(
+		{
+			...filesRequest(created.binding),
+			source: {
+				kind: "files",
+				files: [{ path: "index.html", content: { kind: "bytes", data: bytes } }],
+			},
+		},
+		{ operationId: newOperationId() },
+	);
+	await entered.promise;
+	bytes.fill(0);
+	release.resolve();
+	const receipt = await pending;
+	const stored = join(root.versionPath(receipt.version.ref), "files", "index.html");
+	await expect(readFile(stored, "utf8")).resolves.toBe("Original bytes");
+}
+
+async function verifyOriginalBundleReplay(kind: "files" | "draft", catalogue: "changed" | "failed") {
+	const original = await loadOfflineLibraries();
+	const changed = {
+		...original,
+		files: new OwnedFiles([{ path: "changed.js", content: { kind: "utf8", text: "Changed catalogue" } }]),
+	};
+	let loads = 0;
+	const failure = new Error("Current packaged catalogue is unavailable");
+	const { host, client, created, draft } = await fixture({
+		create: {
+			loadLibraries: () => {
+				loads += 1;
+				if (loads === 1) {
+					return Promise.resolve(original);
+				}
+				if (catalogue === "failed") {
+					throw failure;
+				}
+				return Promise.resolve(changed);
+			},
+		},
+	});
+	const request = {
+		...filesRequest(created.binding),
+		source: kind === "draft" ? { kind, draftId: draft.id } : filesRequest(created.binding).source,
+	};
+	const operationId = newOperationId();
+	const receipt = await client.publish(request, { operationId });
+	const inspection = await client.operation(operationId);
+	host.runtime.session.sessionManager.appendCustomEntry("Later catalogue", {});
+	await writeFile(join(draft.directory, draft.entryFile), "<h1>Do not recollect</h1>");
+	const replay = await client.publish(request, { operationId });
+	expect({ replay, inspection: await client.operation(operationId), loads }).toStrictEqual({
+		replay: receipt,
+		inspection,
+		loads: 1,
+	});
+	await expect(
+		client.publish({ ...request, versionDescription: "Conflicting payload" }, { operationId }),
+	).rejects.toBeInstanceOf(PublicationConflictError);
+	expect(loads).toBe(1);
+}
+
+async function verifyOriginalBundleRecovery(
+	kind: "files" | "draft",
+	catalogue: "changed" | "failed",
+	recovery: "retry" | "reconcile",
+) {
+	const original = await loadOfflineLibraries();
+	const changed = {
+		...original,
+		files: new OwnedFiles([{ path: "changed.js", content: { kind: "utf8", text: "Changed catalogue" } }]),
+	};
+	let loads = 0;
+	let interrupt = true;
+	const failure = new Error("Current catalogue failed");
+	const { host, root, client, created, draft } = await fixture({
+		create: {
+			loadLibraries: () => {
+				loads += 1;
+				if (loads === 1) {
+					return Promise.resolve(original);
+				}
+				if (catalogue === "failed") {
+					throw failure;
+				}
+				return Promise.resolve(changed);
+			},
+			publication: {
+				manifestIo: {
+					...nodeAtomicFileIo,
+					open: async (path, flags, mode) => {
+						const handle = await nodeAtomicFileIo.open(path, flags, mode);
+						return {
+							...handle,
+							close: async () => {
+								await handle.close();
+								if (interrupt) {
+									interrupt = false;
+									throw new Error("Manifest staging interrupted");
+								}
+							},
+						};
+					},
+				},
+			},
+		},
+	});
+	await writeFile(join(draft.directory, draft.entryFile), "<h1>Sealed original</h1>");
+	const operationId = newOperationId();
+	const request = {
+		...filesRequest(created.binding),
+		source: kind === "draft" ? { kind, draftId: draft.id } : filesRequest(created.binding).source,
+	};
+	await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+	const pending = await client.operation(operationId);
+	assert.ok(pending.status === "pending" && pending.kind === "publish");
+	await writeFile(join(draft.directory, draft.entryFile), "<h1>Do not recapture</h1>");
+	host.runtime.session.sessionManager.appendCustomEntry("Retry catalogue anchor", {});
+	const recover = {
+		retry: () => client.publish(request, { operationId }),
+		reconcile: async () => {
+			const result = await client.reconcile(operationId);
+			assert.ok(result.status === "committed" && result.kind === "publish");
+			return result.receipt;
+		},
+	};
+	const receipt = await recover[recovery]();
+	const recorded = await client.operation(operationId);
+	assert.ok(recorded.kind === "publish" && recorded.status === "committed");
+	const stored = join(root.versionPath(receipt.version.ref), "files", "index.html");
+	expect({
+		receipt: recorded.receipt,
+		origin: recorded.origin,
+		digest: recorded.requestDigest,
+		loads,
+		content: await readFile(stored, "utf8"),
+	}).toStrictEqual({
+		receipt,
+		origin: pending.origin,
+		digest: pending.requestDigest,
+		loads: 1,
+		content: kind === "draft" ? "<h1>Sealed original</h1>" : "<h1>Published</h1>",
+	});
+}
+
+async function verifyUnavailableOriginalBundle(kind: "files" | "draft", catalogue: "changed" | "failed" | "matching") {
+	const original = await loadOfflineLibraries();
+	const changed = {
+		...original,
+		files: new OwnedFiles([{ path: "changed.js", content: { kind: "utf8", text: "Changed catalogue" } }]),
+	};
+	const failure = new Error("Current catalogue failed");
+	let loads = 0;
+	let interrupt = true;
+	const { host, root, client, created, draft } = await fixture({
+		create: {
+			loadLibraries: () => {
+				loads += 1;
+				if (loads === 1 || catalogue === "matching") {
+					return Promise.resolve(original);
+				}
+				if (catalogue === "failed") {
+					throw failure;
+				}
+				return Promise.resolve(changed);
+			},
+			publication: {
+				manifestIo: {
+					...nodeAtomicFileIo,
+					open: async (path, flags, mode) => {
+						const handle = await nodeAtomicFileIo.open(path, flags, mode);
+						return {
+							...handle,
+							close: async () => {
+								await handle.close();
+								if (interrupt) {
+									interrupt = false;
+									throw new Error("Manifest staging interrupted");
+								}
+							},
+						};
+					},
+				},
+			},
+		},
+	});
+	const operationId = newOperationId();
+	const request = {
+		...filesRequest(created.binding),
+		source: kind === "draft" ? { kind, draftId: draft.id } : filesRequest(created.binding).source,
+	};
+	await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+	const bundleId = parseCaptureInventory(OwnedFiles.inventoryOf(original.files)).digest;
+	await rm(join(root.paths.libraries, bundleId), { recursive: true });
+	const before = await client.operation(operationId);
+	assert.ok(before.status === "pending" && before.kind === "publish");
+	const outcomes = {
+		changed: async () => {
+			await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(LibraryBundleEvidenceError);
+			expect({ operation: await client.reconcile(operationId), appends: host.appendCalls.length }).toStrictEqual({
+				operation: before,
+				appends: 1,
+			});
+		},
+		failed: async () => {
+			await expect(client.publish(request, { operationId })).rejects.toBe(failure);
+			expect({ operation: await client.operation(operationId), appends: host.appendCalls.length }).toStrictEqual({
+				operation: before,
+				appends: 1,
+			});
+		},
+		matching: async () => {
+			const receipt = await client.publish(request, { operationId });
+			const operation = await client.operation(operationId);
+			assert.ok(operation.status === "committed" && operation.kind === "publish");
+			expect({
+				receipt: operation.receipt,
+				origin: operation.origin,
+				digest: operation.requestDigest,
+				ref: receipt.version.ref,
+			}).toStrictEqual({
+				receipt,
+				origin: before.origin,
+				digest: before.requestDigest,
+				ref: { artefactId: created.binding.artefactId, version: 1 },
+			});
+		},
+	};
+	await outcomes[catalogue]();
+}
+
+async function verifyDamagedOriginalBundle(kind: "files" | "draft", damage: "missing" | "corrupt") {
+	const original = await loadOfflineLibraries();
+	let loads = 0;
+	const { client, root, created, draft } = await fixture({
+		create: {
+			loadLibraries: () => {
+				loads += 1;
+				return Promise.resolve(original);
+			},
+		},
+	});
+	const operationId = newOperationId();
+	const request = {
+		...filesRequest(created.binding),
+		source: kind === "draft" ? { kind, draftId: draft.id } : filesRequest(created.binding).source,
+	};
+	const receipt = await client.publish(request, { operationId });
+	const directory = join(root.paths.libraries, receipt.version.libraryBundleId);
+	const damageBundle = {
+		missing: () => rm(join(directory, "sealed.json")),
+		corrupt: () =>
+			writeFile(
+				join(directory, "files", OwnedFiles.inventoryOf(original.files)[0]?.path ?? "missing"),
+				"Corrupted payload",
+			),
+	};
+	await damageBundle[damage]();
+	const errors = { missing: LibraryBundleEvidenceError, corrupt: TreeVerificationError };
+	await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(errors[damage]);
+	expect(loads).toBe(1);
+}
+
+describe("native Pi authoring publication", () => {
+	afterEach(async () => {
+		for (const release of releases.splice(0)) {
+			release();
+		}
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+	});
+
+	it.each(["files", "draft"] as const)(
+		"publishes %s through a verified Pi reference and preserves its original replay origin",
+		async (kind) => {
+			await expect(verifyPublicationReplay(kind)).resolves.toBeUndefined();
+		},
+	);
+
+	it("gives an unpublished COPY its own first explicit version", async () => {
+		await expect(verifyUnpublishedCopyPublication()).resolves.toBeUndefined();
+	});
+
+	it.each(["replay", "reconcile", "automatic"] as const)(
+		"inspects without appending and recovers failed reporting through %s",
+		async (mode) => {
+			await expect(verifyReportingRecovery(mode)).resolves.toBeUndefined();
+		},
+	);
+
+	it.each(["cancel", "shutdown"] as const)(
+		"retains commitment and the lease through native drainage after %s",
+		async (mode) => {
+			await expect(verifyPublicationDrainage(mode)).resolves.toBeUndefined();
+		},
+	);
+
+	it("rejects stale navigation before manifest commit", async () => {
+		await expect(verifyStalePublicationNavigation()).resolves.toBeUndefined();
+	});
+
+	it.each(["throw", "cancel"] as const)("returns manifest commitment when its rename reports %s", async (fault) => {
+		await expect(verifyRenameCommitment(fault)).resolves.toBeUndefined();
+	});
+
+	it.each(["active", "inactive", "abandoned"] as const)(
+		"checks an exact %s checkout predecessor separately from current publication authority",
+		async (branch) => {
+			await expect(verifyCanonicalPredecessor(branch)).resolves.toBeUndefined();
+		},
+	);
+
+	it.each(["files", "draft"] as const)(
+		"returns proven %s identity without reopening its operation after commit",
+		async (kind) => {
+			await expect(verifyNoPostCommitReopen(kind)).resolves.toBeUndefined();
+		},
+	);
+
+	it.each(["child", "release"] as const)(
+		"keeps the committed receipt after a post-commit native %s failure",
+		async (failure) => {
+			await expect(verifyPostCommitNativeFailure(failure)).resolves.toBeUndefined();
+		},
+	);
+
+	it("reconciles a sealed draft publication using its canonical selector and origin", async () => {
+		await expect(verifySealedDraftReconciliation()).resolves.toBeUndefined();
+	});
+
+	it("owns complete file bytes before asynchronous publication admission", async () => {
+		await expect(verifyOwnedPublicationBytes()).resolves.toBeUndefined();
+	});
+
+	it.each([
+		["files", "changed"],
+		["files", "failed"],
+		["draft", "changed"],
+		["draft", "failed"],
+	] as const)("replays %s with its original bundle when the current catalogue is %s", async (kind, catalogue) => {
+		await expect(verifyOriginalBundleReplay(kind, catalogue)).resolves.toBeUndefined();
+	});
+
+	it.each([
+		["files", "changed", "retry"],
+		["files", "failed", "retry"],
+		["draft", "changed", "retry"],
+		["draft", "failed", "retry"],
+		["files", "changed", "reconcile"],
+		["files", "failed", "reconcile"],
+		["draft", "changed", "reconcile"],
+		["draft", "failed", "reconcile"],
+	] as const)(
+		"recovers sealed %s using its original bundle with a %s catalogue through %s",
+		async (kind, catalogue, recovery) => {
+			await expect(verifyOriginalBundleRecovery(kind, catalogue, recovery)).resolves.toBeUndefined();
+		},
+	);
+
+	it.each([
+		["files", "changed"],
+		["files", "failed"],
+		["files", "matching"],
+		["draft", "changed"],
+		["draft", "failed"],
+		["draft", "matching"],
+	] as const)("keeps unavailable original %s resources truthful with a %s catalogue", async (kind, catalogue) => {
+		await expect(verifyUnavailableOriginalBundle(kind, catalogue)).resolves.toBeUndefined();
+	});
+
+	it.each([
+		["files", "missing"],
+		["files", "corrupt"],
+		["draft", "missing"],
+		["draft", "corrupt"],
+	] as const)("rejects a %s replay when its original envelope is %s", async (kind, damage) => {
+		await expect(verifyDamagedOriginalBundle(kind, damage)).resolves.toBeUndefined();
+	});
+});

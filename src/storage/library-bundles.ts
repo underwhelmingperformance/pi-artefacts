@@ -18,7 +18,7 @@ import type { LockScope } from "./kernel-lock.ts";
 import { decodeLibraryBundleDescriptor, LibraryBundleEvidenceError } from "./library-bundle-evidence.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
-import { checkTreeCancellation, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
+import { checkTreeCancellation, readSealedTree, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
 import type { TreeReadIo } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -176,6 +176,32 @@ export class LibraryBundles {
 		return admission.track(() => this.#locked(id, admission, (scope) => this.#open(id, scope)));
 	}
 
+	/** Reads only a sealed immutable bundle; an absent envelope is not a partial/corrupt one. */
+	readExisting(value: unknown, admission: LockScope): Promise<OwnedFiles | undefined> {
+		const id = parseLibraryBundleId(value);
+		return admission.track(() =>
+			this.#locked(id, admission, async (scope): Promise<OwnedFiles | undefined> => {
+				try {
+					const verified = await this.#open(id, scope);
+					const info = libraryBundleInfo(verified);
+					const parent = await this.#parent();
+					const directory = await parent.child(id);
+					const payload = await directory.child("files");
+					const read = await readSealedTree(payload, info.files, this.#limitsForFiles(), scope.signal, this.#readIo);
+					return new OwnedFiles(
+						read.files.map(({ path, data }) => ({ path, content: { kind: "bytes", data } })),
+						this.#limitsForFiles(),
+					);
+				} catch (error) {
+					if (error instanceof LibraryBundleEvidenceError && error.kind === "missing") {
+						return undefined;
+					}
+					throw error;
+				}
+			}),
+		);
+	}
+
 	async #finishPreparation(pending: Promise<VerifiedLibraryBundle>): Promise<VerifiedLibraryBundle> {
 		try {
 			return await pending;
@@ -188,11 +214,11 @@ export class LibraryBundles {
 		return { files: this.#limits.files, versionBytes: this.#limits.versionBytes };
 	}
 
-	async #locked(
+	async #locked<Value>(
 		id: LibraryBundleId,
 		admission: LockScope,
-		use: (scope: LockScope) => Promise<VerifiedLibraryBundle>,
-	): Promise<VerifiedLibraryBundle> {
+		use: (scope: LockScope) => Promise<Value>,
+	): Promise<Value> {
 		const lock = await this.#root.locks.acquire(
 			join(this.#root.paths.locks, `library-${id}.lock`),
 			admission.signal ? { signal: admission.signal } : {},

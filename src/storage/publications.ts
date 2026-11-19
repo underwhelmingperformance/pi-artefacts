@@ -71,6 +71,8 @@ import { VERSION_ALLOCATION_LIMITS, VersionAllocations } from "./version-allocat
 import { VersionEnvelopes } from "./version-envelopes.ts";
 
 export interface PublicationGate {
+	/** Receives only canonical records proven by the manifest or the synchronous commit rename. Must not throw. */
+	readonly committed?: (record: PublicationRecord & { readonly state: "committed" }) => void;
 	/** Original branch eligibility, independent of the predecessor's current generation. */
 	readonly eligible: (candidate: CommittedPredecessor) => boolean;
 	/** Returns authoritative binding state only while runtime, ancestry and generation match; otherwise undefined. */
@@ -1427,16 +1429,29 @@ export class Publications {
 		}
 	}
 
-	#committed(
+	async #committed(
 		record: StoredPublicationRecord,
 		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
 		validateRecord?: (record: StoredPublicationRecord) => void,
 	): Promise<CommittedPublication | undefined> {
-		return new PublicationCommitReads(this.#root, (operation) => this.#requireRecord(operation)).read(
+		let canonical = record;
+		const result = await new PublicationCommitReads(this.#root, (operation) => this.#requireRecord(operation)).read(
 			record,
 			options,
-			validateRecord,
+			(current) => {
+				validateRecord?.(current);
+				canonical = current;
+			},
 		);
+		if (result && !isDraftReservation(canonical)) {
+			this.#rememberCommitted(canonical);
+		}
+		return result;
+	}
+
+	#rememberCommitted(record: PublicationRecord): void {
+		const { failure: _failure, ...core } = record;
+		this.#gate.committed?.(structuredClone({ ...core, state: "committed" }));
 	}
 
 	async #publish(
@@ -1621,6 +1636,7 @@ export class Publications {
 					}
 					this.#requireBinding(record.origin, record.binding);
 					(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
+					this.#rememberCommitted(record);
 					remember?.(record.result);
 					this.#consumeIfEligible(record);
 				},

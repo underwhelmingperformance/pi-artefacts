@@ -34,6 +34,7 @@ const context: AuthoringContext = {
 	signal: new AbortController().signal,
 	validate: () => true,
 	checkout: { eligible: () => false, validate: (): undefined => {}, consume: () => {} },
+	publication: { eligible: () => false, validate: (): undefined => {}, consume: () => {} },
 	consume: () => {},
 	bindings: () => Promise.resolve([]),
 	admitRecording: () => {},

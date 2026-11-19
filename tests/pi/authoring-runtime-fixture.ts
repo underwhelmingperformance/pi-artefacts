@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { CreateAgentSessionRuntimeFactory, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import type {
@@ -21,8 +22,8 @@ import type {
 } from "../../src/pi/authoring-runtime.ts";
 import type { PiRegistryContext } from "../../src/pi/registry-append.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
+import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
-import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
 import type { CopyAttachmentNamespace } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -70,7 +71,7 @@ export async function authoringRuntimeFixture(
 		) => ReturnType<typeof registerPiAuthoringLifecycle>;
 		readonly mode?: "print" | "json" | "rpc";
 		readonly persistent?: boolean;
-		readonly create?: BindingCreateOptions;
+		readonly create?: AuthoringOptions;
 		readonly store?: StoreRootOptions;
 		readonly composition?: PiAuthoringComposition;
 		readonly onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>;
@@ -190,7 +191,7 @@ export async function authoringRuntimeFixture(
 										};
 										state.service = new AuthoringService(
 											root,
-											createOptions,
+											{ loadLibraries: loadOfflineLibraries, ...createOptions },
 											state.referenceNamespace,
 											state.copyNamespace,
 										);

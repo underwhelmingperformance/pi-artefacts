@@ -2,23 +2,42 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import type { BindingReceipt, BindingSnapshot, OperationReceipt, RegistryStatus } from "../api/types.ts";
+import type {
+	BindingReceipt,
+	BindingSnapshot,
+	OperationReceipt,
+	PublicationReceipt,
+	RegistryStatus,
+} from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
-import { parsePublicationScope } from "../domain/publication.ts";
+import { parsePublicationScope, publicationRecordId } from "../domain/publication.ts";
+import type { PublicationRecord } from "../domain/publication.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
-import { AuthoringAdmissionError, AuthoringService } from "../service/authoring-service.ts";
-import type { AuthoringContext, AuthoringRecord, AuthoringRecordingMode } from "../service/authoring-service.ts";
+import { loadOfflineLibraries } from "../offline-libraries/catalogue.ts";
+import {
+	authoringBinding,
+	authoringPredecessor,
+	AuthoringAdmissionError,
+	AuthoringService,
+} from "../service/authoring-service.ts";
+import type {
+	AuthoringContext,
+	AuthoringRecord,
+	AuthoringRecordingMode,
+	AuthoringOptions,
+} from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
-import type { BindingCreateOptions } from "../storage/binding-creates.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
+import { isDraftReservation } from "../storage/publication-commit.ts";
 import { Publications } from "../storage/publications.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import type { PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
+import { PiPublicationRegistryAppend } from "./publication-registry.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import {
 	bindingMutationRecordId,
@@ -33,6 +52,7 @@ export interface AuthoringClient {
 	readonly create: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly attach: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly checkout: (input: unknown, options: unknown) => Promise<BindingReceipt>;
+	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
 	readonly bindings: () => Promise<readonly BindingSnapshot[]>;
 	readonly operations: () => Promise<readonly OperationReceipt[]>;
 	readonly operation: (id: unknown) => Promise<OperationReceipt>;
@@ -42,13 +62,21 @@ export interface AuthoringClient {
 
 export type PiAuthoringService = Pick<
 	AuthoringService,
-	"create" | "attach" | "checkout" | "bindings" | "operations" | "operation" | "reconcile" | "reconcilePending"
+	| "create"
+	| "attach"
+	| "checkout"
+	| "publish"
+	| "bindings"
+	| "operations"
+	| "operation"
+	| "reconcile"
+	| "reconcilePending"
 >;
 
 export type PiAuthoringProjector = Pick<PiActiveBranchBindingProjection, "project">;
 
 export interface PiAuthoringComposition {
-	readonly createService?: (root: StoreRoot, options: BindingCreateOptions) => PiAuthoringService;
+	readonly createService?: (root: StoreRoot, options: AuthoringOptions) => PiAuthoringService;
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
 }
 
@@ -95,7 +123,7 @@ export class PiAuthoringRuntime {
 	readonly #root: Promise<StoreRoot>;
 	readonly #lifetime = new AbortController();
 	readonly #workspaceId: string;
-	readonly #createOptions: BindingCreateOptions;
+	readonly #createOptions: AuthoringOptions;
 	readonly #composition: PiAuthoringComposition;
 	readonly #admissions = new Map<string, RecordingAdmission>();
 	// Synchronous canonical consumption fences generations before registry recording or native drainage.
@@ -127,7 +155,7 @@ export class PiAuthoringRuntime {
 		ctx: PiRegistryContext,
 		root: Promise<StoreRoot>,
 		workspaceId: string,
-		createOptions: BindingCreateOptions = {},
+		createOptions: AuthoringOptions = {},
 		onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>,
 		composition: PiAuthoringComposition = {},
 	) {
@@ -162,7 +190,8 @@ export class PiAuthoringRuntime {
 			return;
 		}
 		this.#service ??=
-			this.#composition.createService?.(root, this.#createOptions) ?? new AuthoringService(root, this.#createOptions);
+			this.#composition.createService?.(root, this.#createOptions) ??
+			new AuthoringService(root, { loadLibraries: loadOfflineLibraries, ...this.#createOptions });
 		if (!this.#projector) {
 			if (this.#composition.createProjector) {
 				this.#projector = this.#composition.createProjector(root);
@@ -203,6 +232,7 @@ export class PiAuthoringRuntime {
 			create: (input, options) => service.create(context(), input, options),
 			attach: (input, options) => service.attach(context(), input, options),
 			checkout: (input, options) => service.checkout(context(), input, options),
+			publish: (input, options) => service.publish(context(), input, options),
 			bindings: () => service.bindings(context()),
 			operations: () => service.operations(context()),
 			operation: (id) => service.operation(context(), id),
@@ -295,13 +325,14 @@ export class PiAuthoringRuntime {
 			this.#eligible(original, branchOf(this.#ctx), checkedBranch);
 		const consume = (record: AuthoringRecord): void => {
 			if (record.state === "committed" && validate(record.origin) && this.#available(record, branchOf(this.#ctx))) {
+				const expected = authoringPredecessor(record);
 				this.#consumedBindings.set(
-					record.result.binding.generation,
+					authoringBinding(record).generation,
 					structuredClone({
 						origin: record.origin,
 						operation: record.operation,
-						...(record.kind === "checkout" ? { expected: record.expectedBinding } : {}),
-						binding: record.result.binding,
+						...(expected ? { expected } : {}),
+						binding: authoringBinding(record),
 					}),
 				);
 			}
@@ -327,6 +358,20 @@ export class PiAuthoringRuntime {
 					);
 				},
 				consume,
+			},
+			publication: {
+				eligible: (candidate) => this.#available(candidate, branchOf(this.#ctx)),
+				validate: (original) => {
+					const current = validate(original) ? this.#bindings(branchOf(this.#ctx)) : [];
+					const projected = this.#projection?.bindings.find((fact) => fact.binding.id === original.bindingId)?.binding;
+					return current.find(
+						(binding) =>
+							binding.id === original.bindingId &&
+							binding.generation === original.bindingGeneration &&
+							isDeepStrictEqual(binding, projected),
+					);
+				},
+				consume: () => {},
 			},
 			bindings,
 			consume,
@@ -461,6 +506,12 @@ export class PiAuthoringRuntime {
 		if (mode === "explicit" && admissionOrder !== undefined) {
 			this.#admitRecording(key, admissionOrder, recordingSignal);
 		}
+		if (record.kind === "publish") {
+			if (isDraftReservation(record)) {
+				throw new TypeError("Cannot record an uncaptured publication");
+			}
+			return this.#recordPublication(record, mode, recordingSignal, key);
+		}
 		const recordId = bindingMutationRecordId(record.kind, record.operation);
 		let adapter: PiBindingMutationRegistryAppend | undefined = undefined;
 		try {
@@ -470,15 +521,15 @@ export class PiAuthoringRuntime {
 				this.#lifetime.signal,
 				(origin, result, branch) => {
 					const current = this.#projection?.bindings.find(
-						(fact) => fact.binding.id === record.result.binding.id,
+						(fact) => fact.binding.id === authoringBinding(record).id,
 					)?.binding;
 					return (
 						this.#available(record, branch) &&
 						isDeepStrictEqual(origin, record.origin) &&
 						result.kind === record.kind &&
-						isDeepStrictEqual(result.binding, record.result.binding) &&
+						isDeepStrictEqual(result.binding, authoringBinding(record)) &&
 						((current === undefined && record.kind !== "checkout") ||
-							isDeepStrictEqual(current, record.result.binding) ||
+							isDeepStrictEqual(current, authoringBinding(record)) ||
 							(record.kind === "checkout" && isDeepStrictEqual(current, record.expectedBinding)))
 					);
 				},
@@ -491,8 +542,47 @@ export class PiAuthoringRuntime {
 		const attempt = mode === "inspect" ? adapter.inspect.bind(adapter) : adapter.record.bind(adapter);
 		const result = attempt(record.operation, record.origin, recordId, {
 			kind: record.kind,
-			binding: record.result.binding,
+			binding: authoringBinding(record),
 		});
+		if (mode !== "inspect" && result.registry.status === "recorded") {
+			this.#admissions.delete(key);
+		}
+		if (result.error) {
+			void this.#diagnose(result.error);
+		}
+		return result.registry;
+	}
+
+	#recordPublication(
+		record: PublicationRecord,
+		mode: AuthoringRecordingMode,
+		signal: Readonly<AbortSignal>,
+		key: string,
+	): RegistryStatus {
+		const recordId = publicationRecordId(record.operation);
+		let adapter: PiPublicationRegistryAppend | undefined = undefined;
+		try {
+			adapter = new PiPublicationRegistryAppend(
+				this.#pi,
+				this.#ctx,
+				this.#lifetime.signal,
+				(origin, result, branch) => {
+					const current = this.#projection?.bindings.find((fact) => fact.binding.id === record.binding.id)?.binding;
+					return (
+						this.#available(record, branch) &&
+						isDeepStrictEqual(origin, record.origin) &&
+						isDeepStrictEqual(result, record.result) &&
+						(isDeepStrictEqual(current, record.binding) || isDeepStrictEqual(current, record.result.successorBinding))
+					);
+				},
+				{ signal: mode === "automatic" ? this.#admissions.get(key)?.signal : signal },
+			);
+		} catch (error) {
+			void this.#diagnose(new PiRegistryAttemptError("validate", errorCause(error)));
+			return { status: "pending", recordId, reason: "stale-branch" };
+		}
+		const attempt = mode === "inspect" ? adapter.inspect.bind(adapter) : adapter.record.bind(adapter);
+		const result = attempt(record.operation, record.origin, recordId, record.result);
 		if (mode !== "inspect" && result.registry.status === "recorded") {
 			this.#admissions.delete(key);
 		}
@@ -542,7 +632,7 @@ export function registerPiAuthoringLifecycle(
 	options: {
 		readonly openStore: (ctx: PiRegistryContext) => Promise<StoreRoot>;
 		readonly workspaceId: string;
-		readonly createOptions?: BindingCreateOptions;
+		readonly createOptions?: AuthoringOptions;
 		readonly composition?: PiAuthoringComposition;
 		readonly onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>;
 	},

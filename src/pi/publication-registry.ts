@@ -23,8 +23,24 @@ export class PiPublicationRegistryAppend {
 		ctx: PiRegistryContext,
 		lifetime: Readonly<AbortSignal>,
 		authority: PublicationRegistryAuthority,
+		admission?: { readonly signal: Readonly<AbortSignal> | undefined },
 	) {
-		this.#append = new PiRegistryAppend(pi, ctx, lifetime, authority);
+		this.#append = new PiRegistryAppend(pi, ctx, lifetime, authority, admission);
+	}
+
+	inspect(
+		operation: OperationKey,
+		origin: OperationOrigin,
+		recordId: string,
+		result: CommittedPublication,
+	): PiRegistryAttempt {
+		const reference = readRegistryReference(PUBLICATION_REFERENCE_TYPE, {
+			schemaVersion: 1,
+			kind: "publish",
+			operation,
+			recordId,
+		});
+		return this.#append.inspect(reference, origin, result);
 	}
 
 	record(

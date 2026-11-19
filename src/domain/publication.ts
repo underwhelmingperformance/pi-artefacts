@@ -17,7 +17,13 @@ import { parseCaptureInventory } from "./capture-inventory.ts";
 import { draftIdentifier, parseDraftOwner } from "./draft.ts";
 import type { DraftOwner } from "./draft.ts";
 import { fingerprintOperation } from "./fingerprint.ts";
-import { fixedDataFields, InputLimitError, InputValidationError, requireWellFormedText } from "./input-errors.ts";
+import {
+	fixedDataFields,
+	InputLimitError,
+	InputValidationError,
+	requireWellFormedText,
+	validateInput,
+} from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
 import { OwnedFiles } from "./owned-files.ts";
 import { referenceRef } from "./retained-reference.ts";
@@ -341,6 +347,57 @@ export function ownDraftPublication(
 	return input;
 }
 
+export type OwnedPublishRequest = Omit<PublishInput, "source"> & {
+	readonly source:
+		| { readonly kind: "draft"; readonly draftId: DraftId }
+		| { readonly kind: "files"; readonly files: OwnedFiles };
+};
+
+/** Detaches and validates the public request before any asynchronous authoring admission. */
+export function ownPublishRequest(value: unknown, limits: StorageModelLimits): OwnedPublishRequest {
+	return validateInput(() => {
+		const fileLimits = { files: limits.files, versionBytes: limits.versionBytes };
+		const raw = publicationFields(
+			value,
+			["bindingId", "expectedBindingGeneration", "versionDescription", "source"],
+			["base_version", "title"],
+		);
+		const bindingId = parseIdentifier("binding", raw.get("bindingId"));
+		const generation = parseIdentifier("generation", raw.get("expectedBindingGeneration"));
+		if (!bindingId.ok || !generation.ok) {
+			throw new InputValidationError("Invalid publication binding or expected generation");
+		}
+		const base = raw.get("base_version");
+		if (raw.has("base_version") && (typeof base !== "number" || !Number.isSafeInteger(base) || base < 1)) {
+			throw new InputValidationError("Invalid base version");
+		}
+		const source = fixedDataFields(raw.get("source"), [
+			["kind", "files"],
+			["kind", "draftId"],
+		]);
+		const kind = source.get("kind");
+		if (kind !== "files" && kind !== "draft") {
+			throw new InputValidationError("Unexpected publication source");
+		}
+		const rawFiles = source.get("files");
+		const ownedSource: OwnedPublishRequest["source"] =
+			kind === "draft"
+				? { kind, draftId: draftIdentifier("draft", source.get("draftId")) }
+				: { kind, files: rawFiles instanceof OwnedFiles ? rawFiles : new OwnedFiles(rawFiles, fileLimits) };
+		if (ownedSource.kind === "files") {
+			parseCaptureInventory(OwnedFiles.inventoryOf(ownedSource.files), fileLimits);
+		}
+		return {
+			bindingId: bindingId.value,
+			expectedBindingGeneration: generation.value,
+			versionDescription: text(raw.get("versionDescription")),
+			...(typeof base === "number" ? { base_version: base } : {}),
+			...(raw.has("title") ? { title: text(raw.get("title")) } : {}),
+			source: ownedSource,
+		};
+	});
+}
+
 function ownPublicationSource(
 	value: unknown,
 	storageId: string,
@@ -348,7 +405,6 @@ function ownPublicationSource(
 	kind: "files" | "draft",
 ): PublicationInput | DraftPublicationInput {
 	try {
-		const fileLimits = { files: limits.files, versionBytes: limits.versionBytes };
 		const fields = publicationFields(value, ["operationId", "origin", "request", "bundle"], ["initialArtefact"]);
 		const originFields = publicationFields(
 			fields.get("origin"),
@@ -362,33 +418,13 @@ function ownPublicationSource(
 			operationId: fields.get("operationId"),
 		});
 		const origin = originOf(fields.get("origin"), operation);
-		const raw = publicationFields(
-			fields.get("request"),
-			["bindingId", "expectedBindingGeneration", "versionDescription", "source"],
-			["base_version", "title"],
-		);
-		const bindingId = parseIdentifier("binding", raw.get("bindingId"));
-		const generation = parseIdentifier("generation", raw.get("expectedBindingGeneration"));
-		if (!bindingId.ok || !generation.ok) {
-			throw new InputValidationError("Invalid publication binding or expected generation");
-		}
-		const base = raw.get("base_version");
-		if (raw.has("base_version") && (typeof base !== "number" || !Number.isSafeInteger(base) || base < 1)) {
-			throw new InputValidationError("Invalid base version");
-		}
-		const source = fixedDataFields(raw.get("source"), [kind === "files" ? ["kind", "files"] : ["kind", "draftId"]]);
-		if (source.get("kind") !== kind) {
+		const ownedRequest = ownPublishRequest(fields.get("request"), limits);
+		if (ownedRequest.source.kind !== kind) {
 			throw new InputValidationError("Unexpected publication source");
 		}
-		const draftId = kind === "draft" ? draftIdentifier("draft", source.get("draftId")) : undefined;
-		const rawFiles = source.get("files");
-		let owned: OwnedFiles | undefined = undefined;
-		if (kind === "files") {
-			owned = rawFiles instanceof OwnedFiles ? rawFiles : new OwnedFiles(rawFiles, fileLimits);
-		}
-		if (owned) {
-			parseCaptureInventory(OwnedFiles.inventoryOf(owned), fileLimits);
-		}
+		const { source, ...request } = ownedRequest;
+		const owned = source.kind === "files" ? source.files : undefined;
+		const draftId = source.kind === "draft" ? source.draftId : undefined;
 		const bundle = fixedDataFields(fields.get("bundle"), [["files", "digest"]]);
 		const rawBundle = bundle.get("files");
 		const bundleFiles = rawBundle instanceof OwnedFiles ? rawBundle : new OwnedFiles(rawBundle);
@@ -397,13 +433,6 @@ function ownPublicationSource(
 			throw new InputValidationError("Library bundle digest does not match its bytes");
 		}
 		const initialArtefact = fields.has("initialArtefact") ? initialOf(fields.get("initialArtefact")) : undefined;
-		const request = {
-			bindingId: bindingId.value,
-			expectedBindingGeneration: generation.value,
-			versionDescription: text(raw.get("versionDescription")),
-			...(typeof base === "number" ? { base_version: base } : {}),
-			...(raw.has("title") ? { title: text(raw.get("title")) } : {}),
-		};
 		if (draftId !== undefined) {
 			const draftRequest = { ...request, source: { kind: "draft" as const, draftId } };
 			return {

@@ -66,4 +66,21 @@ describe(LibraryBundles, () => {
 			});
 		},
 	);
+
+	it("reads detached bytes only from an existing verified bundle", async () => {
+		const root = store();
+		const bundles = new LibraryBundles(root);
+		const files = new OwnedFiles([
+			{ path: "asset.bin", content: { kind: "bytes", data: new Uint8Array([0, 255]) } },
+			textFile("runtime.js", "Original"),
+		]);
+		const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(files));
+		await expect(root.run((scope) => bundles.readExisting(inventory.digest, scope))).resolves.toBeUndefined();
+		await root.run((scope) => bundles.ensure(files, scope));
+		const read = await root.run((scope) => bundles.readExisting(inventory.digest, scope));
+		expect({ files: OwnedFiles.filesOf(read), inventory: OwnedFiles.inventoryOf(read) }).toStrictEqual({
+			files: OwnedFiles.filesOf(files),
+			inventory: OwnedFiles.inventoryOf(files),
+		});
+	});
 });
