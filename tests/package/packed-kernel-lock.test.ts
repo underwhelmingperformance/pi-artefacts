@@ -148,6 +148,24 @@ describe("packed kernel locks", () => {
 				cwd: consumer,
 				env: environment,
 			});
+			const contractFile = "contract-import-smoke.mts";
+			await copyFile(join(repository, "tests/package", contractFile), join(consumer, contractFile));
+			await execute(
+				process.execPath,
+				[
+					join(repository, "node_modules/typescript/bin/tsc"),
+					"--noEmit",
+					"--strict",
+					"--exactOptionalPropertyTypes",
+					"--module",
+					"nodenext",
+					"--target",
+					"es2025",
+					contractFile,
+				],
+				{ cwd: consumer, env: environment },
+			);
+			const contract = await execute(process.execPath, [contractFile], { cwd: consumer, env: environment });
 			const capture = await execute(process.execPath, ["tests/package/sealed-captures-smoke.ts", storage], {
 				cwd: packaged,
 				env: environment,
@@ -185,6 +203,7 @@ describe("packed kernel locks", () => {
 				publication,
 				authoring,
 				imported,
+				contract,
 				render,
 				corepackCache: await readdir(corepackHome),
 			}).toStrictEqual({
@@ -192,6 +211,10 @@ describe("packed kernel locks", () => {
 				corepackCache: [],
 				imported: {
 					stdout: `${JSON.stringify({ files: 69, entrypoints: 8, stored: true, reopened: true })}\n`,
+					stderr: "",
+				},
+				contract: {
+					stdout: `${JSON.stringify({ operationRoundTrip: true, discovery: { ok: false, error: { code: "unavailable", message: "No artefact runtime is available.", retryable: true } }, channels: ["pi-artefacts:discover:v1", "pi-artefacts:runtime:v1"], registry: "The branch has no matching registry record." })}\n`,
 					stderr: "",
 				},
 				render: {

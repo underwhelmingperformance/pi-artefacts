@@ -16,6 +16,10 @@
 	"type": "module",
 	"exports": {
 		"./package.json": "./package.json",
+		"./contract": {
+			"types": "./dist/node/api/contract.d.ts",
+			"default": "./dist/node/api/contract.js"
+		},
 		"./offline-libraries": "./dist/node/offline-libraries/catalogue.js",
 		"./src/*": "./src/*"
 	},

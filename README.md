@@ -346,6 +346,11 @@ branch mutation orchestration remain pending. Draft creation syncs its new files
 ledger's existing process-crash consistency does not provide a whole-store power-loss guarantee. Drafts do not invoke
 document rendering or select a pinned library catalogue.
 
+## Node contract
+
+Import types and discovery helpers from `pi-artefacts/contract` in Node or TypeScript. This import does not require Pi,
+open storage or start a runtime. A Pi runtime must register an offer before discovery can return a client.
+
 ## Offline library catalogue
 
 `pnpm build` creates ignored browser resources in `dist/offline-libraries/` and ordinary Node ESM/declarations in
