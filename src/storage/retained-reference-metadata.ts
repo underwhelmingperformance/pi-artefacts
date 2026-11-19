@@ -1,6 +1,6 @@
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
-import type { VersionInfo, VersionRef } from "../api/types.ts";
+import type { ArtefactId, VersionInfo, VersionRef } from "../api/types.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { parseLibraryBundleId } from "../domain/library-bundle.ts";
@@ -31,19 +31,49 @@ async function artefactDirectory(root: StoreRoot, ref: VersionRef): Promise<Mana
 	return artefacts.child(ref.artefactId);
 }
 
+async function readCheckedManifest(
+	root: StoreRoot,
+	artefactId: ArtefactId,
+	directory: ManagedDirectory,
+	options: { readonly signal?: Readonly<AbortSignal> | undefined },
+): Promise<ArtefactManifest | undefined> {
+	if (!(await directory.file("manifest.json"))) {
+		return undefined;
+	}
+	const record = await manifestReader.read(directory, "manifest.json", options);
+	const manifest = decodeArtefactManifest(record.value, root.identity.storageId, artefactId, root.modelLimits);
+	await record.verify();
+	return manifest;
+}
+
 export async function readReferenceManifest(
 	root: StoreRoot,
 	ref: VersionRef,
 	options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
 ): Promise<ArtefactManifest | undefined> {
-	const directory = await artefactDirectory(root, ref);
-	if (!(await directory.file("manifest.json"))) {
-		return undefined;
-	}
-	const record = await manifestReader.read(directory, "manifest.json", options);
-	const manifest = decodeArtefactManifest(record.value, root.identity.storageId, ref.artefactId, root.modelLimits);
-	await record.verify();
-	return manifest;
+	return readCheckedManifest(root, ref.artefactId, await artefactDirectory(root, ref), options);
+}
+
+/** No manifest means no published inventory; unpublished creation facts live in canonical operations. */
+export async function readArtefactManifest(
+	root: StoreRoot,
+	artefactId: ArtefactId,
+	options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
+): Promise<ArtefactManifest | undefined> {
+	const ancestor = await ManagedDirectory.admit(root.path);
+	const artefacts = await ancestor.child("artefacts");
+	const directory = await artefacts.child(artefactId).catch(async (error: unknown) => {
+		if (
+			error instanceof StorageIoError &&
+			error.path === join(artefacts.path, artefactId) &&
+			hasFileErrorCode(error.cause, "ENOENT")
+		) {
+			await artefacts.verify();
+			return;
+		}
+		throw errorCause(error);
+	});
+	return directory ? readCheckedManifest(root, artefactId, directory, options) : undefined;
 }
 
 export async function readPermanentReferenceClaim(

@@ -10,10 +10,12 @@ import type {
 	BindingReceipt,
 	BindingSnapshot,
 	OperationReceipt,
+	Page,
 	PublicationReceipt,
 	ReadInput,
 	ReadSnapshot,
 	RegistryStatus,
+	VersionInfo,
 	VersionRef,
 } from "../api/types.ts";
 import { ownBindingCheckout } from "../domain/binding-checkout.ts";
@@ -40,7 +42,7 @@ import { BindingCreates } from "../storage/binding-creates.ts";
 import type { BindingCreateOptions } from "../storage/binding-creates.ts";
 import { CopyAttachments } from "../storage/copy-attachments.ts";
 import type { CopyAttachmentNamespace } from "../storage/copy-attachments.ts";
-import { errorCause } from "../storage/errors.ts";
+import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { LibraryBundleEvidenceError, LibraryBundles } from "../storage/library-bundles.ts";
 import { PublicationCommitReads, isDraftReservation } from "../storage/publication-commit.ts";
@@ -57,8 +59,10 @@ import type { PublicationOptions, PublicationGate } from "../storage/publication
 import { PublishedReads } from "../storage/published-reads.ts";
 import { ReferenceAttachments } from "../storage/reference-attachments.ts";
 import type { ReferenceAttachmentNamespace } from "../storage/reference-attachments.ts";
+import { readArtefactManifest } from "../storage/retained-reference-metadata.ts";
 import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
+import { VersionPage } from "../storage/version-pages.ts";
 
 export interface AuthoringOptions extends BindingCreateOptions {
 	readonly loadLibraries?: () => Promise<OfflineLibraryCatalogue>;
@@ -539,6 +543,50 @@ export class AuthoringService {
 		}, signal);
 	}
 
+	versions(
+		context: Pick<AuthoringReadContext, "signal">,
+		value: unknown,
+		options?: unknown,
+	): Promise<Page<VersionInfo>> {
+		const page = new VersionPage(this.#root.identity.storageId, value);
+		const signal = validateInput(() => {
+			if (options === undefined) {
+				return context.signal;
+			}
+			const fields = fixedDataFields(options, [[], ["signal"]]);
+			if (!fields.has("signal")) {
+				return context.signal;
+			}
+			const caller = fields.get("signal");
+			if (!(caller instanceof AbortSignal)) {
+				throw new InputValidationError("Invalid versions cancellation signal");
+			}
+			return AbortSignal.any([context.signal, caller]);
+		});
+		if (context.signal.aborted) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		return this.#root.run(
+			(scope) =>
+				this.#locked(
+					scope,
+					async () => {
+						const requireActive = (): void => {
+							if (scope.signal?.aborted === true) {
+								throw new LockCancelledError(this.#root.path);
+							}
+						};
+						requireActive();
+						const manifest = await readArtefactManifest(this.#root, page.artefactId, scope);
+						requireActive();
+						return page.finish(manifest);
+					},
+					this.#root.artefactPaths(page.artefactId).lock,
+				),
+			signal,
+		);
+	}
+
 	bindings(context: AuthoringContext): Promise<readonly BindingSnapshot[]> {
 		this.#require(context);
 		return this.#root.run(async (scope) => {
@@ -870,11 +918,12 @@ export class AuthoringService {
 		return { ...core, state: "committed" };
 	}
 
-	async #locked<Value>(scope: LockScope, use: () => Promise<Value>): Promise<Value> {
-		const lock = await this.#root.locks.acquire(
-			join(this.#root.paths.locks, "operations.lock"),
-			scope.signal ? { signal: scope.signal } : {},
-		);
+	async #locked<Value>(
+		scope: LockScope,
+		use: () => Promise<Value>,
+		path = join(this.#root.paths.locks, "operations.lock"),
+	): Promise<Value> {
+		const lock = await this.#root.locks.acquire(path, scope.signal ? { signal: scope.signal } : {});
 		const [result] = await Promise.allSettled([Promise.try(() => lock.run(use, scope.signal))]);
 		const [closed] = await Promise.allSettled([Promise.try(() => lock.close())]);
 		if (closed.status === "rejected") {

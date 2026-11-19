@@ -8,9 +8,11 @@ import type {
 	BindingSnapshot,
 	CallOptions,
 	OperationReceipt,
+	Page,
 	PublicationReceipt,
 	ReadSnapshot,
 	RegistryStatus,
+	VersionInfo,
 } from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
@@ -66,6 +68,7 @@ export interface AuthoringClient {
 	readonly checkout: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
 	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
+	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
 	readonly bindings: (options?: CallOptions) => Promise<readonly BindingSnapshot[]>;
 	readonly operations: (options?: CallOptions) => Promise<readonly OperationReceipt[]>;
 	readonly operation: (id: unknown, options?: CallOptions) => Promise<OperationReceipt>;
@@ -81,6 +84,7 @@ export type PiAuthoringService = Pick<
 	| "checkout"
 	| "publish"
 	| "read"
+	| "versions"
 	| "bindings"
 	| "operations"
 	| "operation"
@@ -275,6 +279,7 @@ export class PiAuthoringRuntime {
 					input,
 					options,
 				),
+			versions: (input, options) => service.versions({ signal }, input, options),
 			bindings: (options) => service.bindings(context(callOptionsSignal(options))),
 			operations: (options) => service.operations(context(callOptionsSignal(options))),
 			operation: (id, options) => service.operation(context(callOptionsSignal(options)), id),
