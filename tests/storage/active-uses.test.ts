@@ -3,12 +3,11 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { InputValidationError } from "../../src/domain/input-errors.ts";
-import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { LeaseClosedError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { LockScope } from "../../src/storage/kernel-lock.ts";
+import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
 import { ReferenceProtectionError, RetainedReferences } from "../../src/storage/retained-references.ts";
 import { probeExistingRuntimeLease, readExistingRuntimeLeaseIdentity } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
@@ -137,9 +136,7 @@ describe("lease-owned active uses", () => {
 			const uses = new ActiveUses(root);
 			await expect(
 				root.run((scope) => uses.use(scope, { ...version.ref, version: 2 }, async () => {})),
-			).rejects.toStrictEqual(
-				new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member")),
-			);
+			).rejects.toStrictEqual(new PublishedReferenceMissingError({ ...version.ref, version: 2 }));
 			await root.run((scope) =>
 				new RetainedReferences(root).run(scope, async () => {
 					await writeFile(

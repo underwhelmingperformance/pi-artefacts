@@ -114,17 +114,23 @@ describe("artefact tool Anthropic request", () => {
 			properties: [
 				"action",
 				"artefactId",
+				"base_version",
 				"bindingId",
 				"cursor",
 				"description",
 				"expectedBindingGeneration",
 				"format",
 				"limit",
+				"limitBytes",
 				"mode",
 				"operation_id",
+				"paths",
 				"ref",
+				"source",
 				"status",
+				"target",
 				"title",
+				"versionDescription",
 			],
 		});
 		expect({
@@ -134,7 +140,18 @@ describe("artefact tool Anthropic request", () => {
 			limit: properties.get("limit"),
 		}).toStrictEqual({
 			action: {
-				enum: ["create", "attach", "checkout", "bindings", "operations", "operation", "reconcile", "versions"],
+				enum: [
+					"create",
+					"attach",
+					"checkout",
+					"publish",
+					"read",
+					"bindings",
+					"operations",
+					"operation",
+					"reconcile",
+					"versions",
+				],
 			},
 			artefactId: {
 				type: "string",

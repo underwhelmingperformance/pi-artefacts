@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { cp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -8,14 +8,16 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { VersionInfo } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReferenceConflictError } from "../../src/domain/retained-reference.ts";
-import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
+import { StorageIoError } from "../../src/storage/errors.ts";
 import { probeFilesystem } from "../../src/storage/filesystem.ts";
 import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { LibraryBundleEvidenceError } from "../../src/storage/library-bundle-evidence.ts";
+import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
 import { ReferenceProtectionError } from "../../src/storage/retained-references.ts";
 import {
 	RuntimeLease,
@@ -23,8 +25,10 @@ import {
 	readExistingRuntimeLeaseIdentity,
 } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelope-evidence.ts";
-import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
+import { allocation } from "../domain/storage-model-fixtures.ts";
+import { referenceOperation, seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 async function corruptMetadata(root: StoreRoot, version: VersionInfo, kind: "envelope" | "bundle"): Promise<Error> {
 	const path =
@@ -266,14 +270,87 @@ describe("active-use ownership and admission evidence", () => {
 			);
 			await expect(
 				root.run((scope) => new ActiveUses(root).use(scope, first.version.ref, async () => {})),
-			).rejects.toStrictEqual(
-				new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member")),
-			);
+			).rejects.toStrictEqual(new PublishedReferenceMissingError(first.version.ref));
 			await expect(readdir(root.versionPath(first.version.ref))).resolves.toStrictEqual([
 				"files",
 				"installed.json",
 				"intent.json",
 			]);
+		});
+	});
+
+	it("fails closed when a manifest is lost despite installed version evidence", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			await rm(root.artefactPaths(version.ref.artefactId).manifest);
+			const names = await readdir(root.versionPath(version.ref));
+			await expect(
+				root.run((scope) => new ActiveUses(root).use(scope, version.ref, async () => {})),
+			).rejects.toStrictEqual(
+				new StorageRecordError(
+					"published reference",
+					new InputValidationError("Missing manifest with version installation evidence"),
+				),
+			);
+			await expect(readdir(root.versionPath(version.ref))).resolves.toStrictEqual(names);
+			await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+		});
+	});
+
+	it("does not hide a symlinked versions directory behind an absent manifest", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const paths = root.artefactPaths(version.ref.artefactId);
+			await rm(paths.manifest);
+			await rm(paths.versions, { recursive: true });
+			await symlink(paths.allocations, paths.versions);
+			await expect(
+				root.run((scope) => new ActiveUses(root).use(scope, version.ref, async () => {})),
+			).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+		});
+	});
+
+	it("does not hide an inaccessible versions directory behind an absent manifest", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const paths = root.artefactPaths(version.ref.artefactId);
+			await rm(paths.manifest);
+			await chmod(paths.versions, 0o000);
+			try {
+				await expect(
+					root.run((scope) => new ActiveUses(root).use(scope, version.ref, async () => {})),
+				).rejects.toBeInstanceOf(StorageIoError);
+			} finally {
+				await chmod(paths.versions, 0o700);
+			}
+		});
+	});
+
+	it.each([
+		{ state: "allocated", offset: 0 },
+		{ state: "never-allocated", offset: 1 },
+	])("reports an unpublished $state version without a manifest as missing", async ({ offset }) => {
+		await withReferenceStore(async (root) => {
+			const claim = await root.run((scope) =>
+				new VersionAllocations(root).allocate(allocation.ref.artefactId, referenceOperation(root), scope),
+			);
+			const ref = { ...claim.ref, version: claim.ref.version + offset };
+			await expect(root.run((scope) => new ActiveUses(root).use(scope, ref, async () => {}))).rejects.toStrictEqual(
+				new PublishedReferenceMissingError(ref),
+			);
+			await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+		});
+	});
+
+	it("does not hide corrupt allocation metadata behind an absent manifest", async () => {
+		await withReferenceStore(async (root) => {
+			const claim = await root.run((scope) =>
+				new VersionAllocations(root).allocate(allocation.ref.artefactId, referenceOperation(root), scope),
+			);
+			await writeFile(root.allocationPath(claim.ref), "{}");
+			await expect(
+				root.run((scope) => new ActiveUses(root).use(scope, claim.ref, async () => {})),
+			).rejects.toBeInstanceOf(StorageRecordError);
 		});
 	});
 

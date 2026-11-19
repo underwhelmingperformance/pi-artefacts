@@ -9,6 +9,7 @@ import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
+import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
 import {
 	ReferenceConflictError,
 	ReferenceProtectionError,
@@ -86,7 +87,7 @@ async function corruptAuthority(root: StoreRoot, version: VersionInfo, fault: st
 			: { ...checked, storageId: allocation.operation.storageId };
 	await replaceAtomicText(paths.directory, "manifest.json", JSON.stringify(value));
 	return fault === "unlisted"
-		? new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member"))
+		? new PublishedReferenceMissingError(version.ref)
 		: new StorageRecordError(
 				"artefact manifest",
 				new InputValidationError("Manifest scope or format does not match its location"),
@@ -229,9 +230,7 @@ describe("retained references", () => {
 				root.run((admission) =>
 					ledger.run(admission, (fence) => fence.retainPublished({ id: "read", owner: owners[0], ref: request.ref })),
 				),
-			).rejects.toStrictEqual(
-				new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member")),
-			);
+			).rejects.toStrictEqual(new PublishedReferenceMissingError(request.ref));
 		});
 	});
 

@@ -6,19 +6,27 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
-import type { CallOptions, Failure, OperationId } from "../api/types.ts";
+import type { CallOptions, Failure, OperationId, ReadSnapshot } from "../api/types.ts";
+import { decodeWireFiles } from "../api/wire-files.ts";
+import { encodeWireReadSnapshot } from "../api/wire-read.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError } from "../domain/binding-create.ts";
 import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
-import { DraftSourceChangedError } from "../domain/draft.ts";
+import { DraftDirectoryLimitError, DraftSourceChangedError } from "../domain/draft.ts";
 import { dataFields, InputLimitError, InputValidationError } from "../domain/input-errors.ts";
-import { PublicationConflictError, PublicationFailedError } from "../domain/publication.ts";
+import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
+import { PublicationConflictError, PublicationFailedError, PublicationLimitError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { ReferenceLimitError } from "../domain/retained-reference.ts";
-import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
+import {
+	AuthoringAdmissionError,
+	AuthoringCallCancelledError,
+	AuthoringReadMissingError,
+} from "../service/authoring-service.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from "../storage/errors.ts";
 import { PublicationOperationLimitError, PublicationOperationMissingError } from "../storage/publication-namespace.ts";
+import { PublishedReferenceMissingError } from "../storage/retained-reference-metadata.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
 import {
 	artefactToolOutputSchema,
@@ -36,6 +44,8 @@ export type ArtefactToolClient = Pick<
 	| "create"
 	| "attach"
 	| "checkout"
+	| "publish"
+	| "read"
 	| "bindingsPage"
 	| "operationsPage"
 	| "operation"
@@ -84,8 +94,17 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 	if (error instanceof InputValidationError) {
 		return { code: "invalid_input", message: "Invalid artefact tool input.", retryable: false, ...identity };
 	}
+	if (error instanceof PublicationLimitError) {
+		return {
+			code: "limit_exceeded",
+			message: "Artefact has reached its published version limit.",
+			retryable: false,
+			...identity,
+		};
+	}
 	if (
 		error instanceof InputLimitError ||
+		error instanceof DraftDirectoryLimitError ||
 		error instanceof PublicationOperationLimitError ||
 		error instanceof ReferenceLimitError
 	) {
@@ -107,6 +126,18 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 	}
 	if (error instanceof DraftSourceChangedError) {
 		return { code: "source_changed", message: "The authoring source changed.", retryable: false, ...identity };
+	}
+	if (error instanceof AuthoringReadMissingError) {
+		return {
+			code: "missing",
+			message:
+				error.reason === "binding" ? "Artefact binding was not found." : "Artefact binding has no published version.",
+			retryable: false,
+			...identity,
+		};
+	}
+	if (error instanceof PublishedReferenceMissingError) {
+		return { code: "missing", message: "Artefact version was not found.", retryable: false, ...identity };
 	}
 	if (error instanceof PublicationOperationMissingError) {
 		return { code: "missing", message: "Artefact operation was not found.", retryable: false, ...identity };
@@ -153,7 +184,28 @@ function resultOf(value: unknown, toolCallId: string, scope?: ToolOperationScope
 	};
 }
 
-function invokeAuthoring(
+function encodeBoundedRead(snapshot: ReadonlyDeep<ReadSnapshot>) {
+	const { files: maxFiles, versionBytes } = DEFAULT_FILE_INPUT_LIMITS;
+	let remaining = versionBytes;
+	const files: (typeof snapshot.files)[number][] = [];
+	for (const file of snapshot.files) {
+		const bytes = file.data.byteLength;
+		if (file.info.bytes !== bytes) {
+			throw new ArtefactToolOutputError(new InputValidationError("Read content does not match its reported size"));
+		}
+		if (files.length < maxFiles && bytes <= remaining) {
+			files.push(file);
+			remaining -= bytes;
+		}
+	}
+	return encodeWireReadSnapshot({
+		version: snapshot.version,
+		files,
+		truncated: snapshot.truncated || files.length !== snapshot.files.length,
+	});
+}
+
+async function invokeAuthoring(
 	client: Readonly<ArtefactToolClient>,
 	fields: ReadonlyMap<string, unknown>,
 	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
@@ -192,6 +244,31 @@ function invokeAuthoring(
 					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
 				},
 				options,
+			);
+		}
+		case "publish": {
+			return client.publish(
+				{
+					bindingId: fields.get("bindingId"),
+					expectedBindingGeneration: fields.get("expectedBindingGeneration"),
+					versionDescription: fields.get("versionDescription"),
+					source: fields.get("source"),
+					...(fields.has("base_version") ? { base_version: fields.get("base_version") } : {}),
+					...(fields.has("title") ? { title: fields.get("title") } : {}),
+				},
+				mutation,
+			);
+		}
+		case "read": {
+			return encodeBoundedRead(
+				await client.read(
+					{
+						target: fields.get("target"),
+						...(fields.has("paths") ? { paths: fields.get("paths") } : {}),
+						...(fields.has("limitBytes") ? { limitBytes: fields.get("limitBytes") } : {}),
+					},
+					options,
+				),
 			);
 		}
 		case "bindings": {
@@ -242,7 +319,7 @@ export function registerArtefactTool(
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
 		description:
-			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Reuse operation_id when retrying a mutation.",
+			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, and read published content. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",
@@ -251,14 +328,20 @@ export function registerArtefactTool(
 			try {
 				// Pi's tool_call hooks may replace arguments after its initial schema validation.
 				validateArtefactToolInput(params);
-				const fields = dataFields(params);
+				const fields = new Map(dataFields(params));
+				if (fields.get("action") === "publish") {
+					const source = dataFields(fields.get("source"));
+					if (source.get("kind") === "files") {
+						fields.set("source", { kind: "files", files: decodeWireFiles(source.get("files")) });
+					}
+				}
 				if (signal?.aborted === true) {
 					throw new ArtefactToolCancelledError();
 				}
 				const { scope, client } = options.resolve(ctx);
 				recovery.scope = scope;
 				const action = fields.get("action");
-				if (action === "create" || action === "attach" || action === "checkout") {
+				if (action === "create" || action === "attach" || action === "checkout" || action === "publish") {
 					({ operationId: recovery.operationId } = resolveToolOperationKey(scope, {
 						toolCallId,
 						...(fields.has("operation_id") ? { operation_id: fields.get("operation_id") } : {}),

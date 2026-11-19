@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { PublicationReceipt } from "../../src/api/types.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { DraftDirectoryLimitError } from "../../src/domain/draft.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { PublicationConflictError, publicationRecordId } from "../../src/domain/publication.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
@@ -886,6 +887,35 @@ describe("native Pi authoring publication", () => {
 		"publishes %s through a verified Pi reference and preserves its original replay origin",
 		async (kind) => {
 			await expect(verifyPublicationReplay(kind)).resolves.toBeUndefined();
+		},
+	);
+
+	it.each([
+		{ limit: "entries", directoryLimits: { entries: 2, depth: 1 }, directories: ["one", "two"], maximum: 2, actual: 3 },
+		{ limit: "depth", directoryLimits: { entries: 10, depth: 1 }, directories: ["one/two"], maximum: 1, actual: 2 },
+	] as const)(
+		"preserves the native draft $limit limit diagnostic",
+		async ({ limit, directoryLimits, directories, maximum, actual }) => {
+			const { client, created, draft } = await fixture({
+				create: { publication: { drafts: { directoryLimits } } },
+			});
+			await Promise.all(directories.map((path) => mkdir(join(draft.directory, path), { recursive: true })));
+			const pending = client.publish(
+				{
+					bindingId: created.binding.id,
+					expectedBindingGeneration: created.binding.generation,
+					versionDescription: "Bounded draft",
+					source: { kind: "draft", draftId: draft.id },
+				},
+				{ operationId: newOperationId() },
+			);
+			const diagnostic = new DraftDirectoryLimitError(limit, maximum, actual);
+			await expect(pending).rejects.toBeInstanceOf(DraftDirectoryLimitError);
+			await expect(pending).rejects.toMatchObject({
+				limit: diagnostic.limit,
+				maximum: diagnostic.maximum,
+				actual: diagnostic.actual,
+			});
 		},
 	);
 

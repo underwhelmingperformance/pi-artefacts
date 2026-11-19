@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rm, writeFile } from "node:fs/promises";
+import { chmod, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { ReadonlyDeep } from "type-fest";
@@ -8,16 +8,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { ReadSnapshot, VersionInfo } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
-import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { AuthoringAdmissionError, AuthoringReadMissingError } from "../../src/service/authoring-service.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
-import { LockCancelledError } from "../../src/storage/errors.ts";
+import { LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
+import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
+import { VersionEnvelopeError } from "../../src/storage/version-envelope-evidence.ts";
+import { absentReadTargets, invalidReadEvidence, prepareReadFailure } from "./authoring-read-failure-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
@@ -229,7 +232,45 @@ describe("released Pi authoring published reads", () => {
 		);
 		await expect(
 			client.read({ target: { kind: "version", ref: { ...published.version.ref, version: 99 } } }),
-		).rejects.toBeInstanceOf(StorageRecordError);
+		).rejects.toStrictEqual(new PublishedReferenceMissingError({ ...published.version.ref, version: 99 }));
+	});
+
+	it.each(absentReadTargets)("reports checked %s absence as a typed exact-version failure", async (state) => {
+		const { client, published, root } = await fixture();
+		const ref = await prepareReadFailure(client, root, published.version.ref, state);
+		const pending = client.read({ target: { kind: "version", ref } });
+		await expect(pending).rejects.toBeInstanceOf(PublishedReferenceMissingError);
+		await expect(pending).rejects.toMatchObject({ ref });
+	});
+
+	it("preserves unrelated access failures rather than reporting a missing version", async () => {
+		const { client, published, root } = await fixture();
+		const { ref } = published.version;
+		const artefact = join(root.paths.artefacts, ref.artefactId);
+		await chmod(artefact, 0o600);
+		try {
+			const pending = client.read({ target: { kind: "version", ref } });
+			await expect(pending).rejects.toBeInstanceOf(StorageIoError);
+			await expect(pending).rejects.toMatchObject({ cause: { code: "EACCES" } });
+		} finally {
+			await chmod(artefact, 0o700);
+		}
+	});
+
+	it.each([
+		...invalidReadEvidence.map((state) => ({ state, error: StorageRecordError })),
+		{ state: "missing-envelope", error: StorageIoError },
+		{ state: "missing-claim", error: VersionEnvelopeError },
+		{ state: "unsafe-artefact", error: UnsafeStoreEntryError },
+		{ state: "missing-parent", error: StorageIoError },
+	] as const)("does not treat $state as checked exact-version absence", async ({ state, error }) => {
+		const { client, published, root } = await fixture();
+		const ref = await prepareReadFailure(client, root, published.version.ref, state);
+		await expect(client.read({ target: { kind: "version", ref } })).rejects.toBeInstanceOf(error);
+	});
+
+	it("preserves independent absent-manifest inspection and artefact-fence release failures", async () => {
+		await expect(verifyAbsentManifestFailures()).resolves.toBeUndefined();
 	});
 
 	it("rejects inactive binding reads while exact versions remain readable in the admitted client lifetime", async () => {
@@ -319,6 +360,43 @@ describe("released Pi authoring published reads", () => {
 
 	it.each(["cancel", "shutdown", "branch"] as const)("drains admitted native pin work across %s", verifyDrainage);
 });
+
+async function verifyAbsentManifestFailures() {
+	const native = new KernelLocks();
+	const releaseFailure = new Error("Independent artefact fence release failure");
+	const failure: { path?: string } = {};
+	const { client, published, root } = await fixture({
+		store: {
+			locks: {
+				probe: (path) => native.probe(path),
+				acquire: async (path, options) => {
+					const lock = await native.acquire(path, options);
+					return {
+						...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+						run: (use, signal) => lock.run(use, signal),
+						close: async () => {
+							await lock.close();
+							if (path === failure.path) {
+								throw releaseFailure;
+							}
+						},
+					};
+				},
+			},
+		},
+	});
+	const ref = await prepareReadFailure(client, root, published.version.ref, "lost-manifest");
+	failure.path = root.artefactPaths(ref.artefactId).lock;
+	const primary = new StorageRecordError(
+		"published reference",
+		new InputValidationError("Missing manifest with version installation evidence"),
+	);
+	await expect(client.read({ target: { kind: "version", ref } })).rejects.toStrictEqual(
+		new AggregateError([primary, releaseFailure], "Absent manifest inspection and artefact lock release failed", {
+			cause: primary,
+		}),
+	);
+}
 
 async function verifyRevocation(mode: "dispose" | "shutdown") {
 	const { host, client, published } = await fixture();

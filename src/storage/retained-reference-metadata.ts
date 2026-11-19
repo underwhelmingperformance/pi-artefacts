@@ -5,7 +5,7 @@ import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { parseLibraryBundleId } from "../domain/library-bundle.ts";
 import { sameReference } from "../domain/retained-reference.ts";
-import { StorageRecordError } from "../domain/storage-errors.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeAllocationClaim, decodeArtefactManifest, operationKeyDigest } from "../domain/storage-model.ts";
 import type { AllocationClaim, ArtefactManifest } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
@@ -15,10 +15,20 @@ import type { LockScope } from "./kernel-lock.ts";
 import { decodeLibraryBundleDescriptor, LibraryBundleEvidenceError } from "./library-bundle-evidence.ts";
 import { DEFAULT_LIBRARY_BUNDLE_LIMITS } from "./library-bundles.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
+import { referenceFailure } from "./reference-fence.ts";
 import type { StoreRoot } from "./store-root.ts";
 import { VERSION_ALLOCATION_LIMITS } from "./version-allocations.ts";
 import { checkEnvelopeEvidence, readEnvelopeRecord, VersionEnvelopeError } from "./version-envelope-evidence.ts";
 import type { EnvelopeEvidence } from "./version-envelope-evidence.ts";
+
+export class PublishedReferenceMissingError extends Error {
+	override readonly name = "PublishedReferenceMissingError";
+	readonly ref: VersionRef;
+	constructor(ref: Readonly<VersionRef>, options?: Readonly<ErrorOptions>) {
+		super("Version is not a manifest member", options);
+		this.ref = { ...ref };
+	}
+}
 
 const manifestReader = new CheckedJsonRecordReader({
 	maximumBytes: VERSION_ALLOCATION_LIMITS.manifestBytes,
@@ -38,6 +48,7 @@ async function readCheckedManifest(
 	options: { readonly signal?: Readonly<AbortSignal> | undefined },
 ): Promise<ArtefactManifest | undefined> {
 	if (!(await directory.file("manifest.json"))) {
+		await directory.verify();
 		return undefined;
 	}
 	const record = await manifestReader.read(directory, "manifest.json", options);
@@ -159,15 +170,100 @@ async function checkBundleMetadata(root: StoreRoot, version: VersionInfo, scope:
 	}
 }
 
+async function verifyNoInstalledVersion(
+	root: StoreRoot,
+	ref: VersionRef,
+	directory: ManagedDirectory,
+	scope: LockScope,
+): Promise<void> {
+	const versions = await directory.child("versions");
+	const names = await versions.names(VERSION_ALLOCATION_LIMITS.entries);
+	if (names.length > 0) {
+		throw new StorageRecordError(
+			"published reference",
+			new InputValidationError("Missing manifest with version installation evidence"),
+		);
+	}
+	const allocations = await directory.child("allocations");
+	if (await allocations.file(basename(root.allocationPath(ref)))) {
+		await readPermanentReferenceClaim(root, ref, scope);
+	}
+}
+
+async function readManifestCheckingAbsentEvidence(
+	root: StoreRoot,
+	ref: VersionRef,
+	directory: ManagedDirectory,
+	scope: LockScope,
+): Promise<ArtefactManifest | undefined> {
+	const manifest = await readCheckedManifest(root, ref.artefactId, directory, scope);
+	if (manifest) {
+		return manifest;
+	}
+	// Installation precedes the manifest commit. Exclude cooperating installers before inspecting absence;
+	// an unlisted envelope cannot prove publication, but it prevents treating a lost manifest as genuine absence.
+	const ancestor = await ManagedDirectory.admit(root.path);
+	const locks = await ancestor.child("locks");
+	const name = basename(root.artefactPaths(ref.artefactId).lock);
+	const prior = await locks.file(name);
+	const lock = await root.locks.acquire(`${locks.path}/${name}`, scope.signal ? { signal: scope.signal } : {});
+	const [result] = await Promise.allSettled([
+		Promise.try(async () => {
+			await prior?.();
+			const verify = await locks.file(name);
+			if (!verify) {
+				throw new UnsafeStoreEntryError(locks.path);
+			}
+			const value = await lock.run(async (inspectionScope) => {
+				const current = await readCheckedManifest(root, ref.artefactId, directory, inspectionScope);
+				if (current === undefined) {
+					await verifyNoInstalledVersion(root, ref, directory, inspectionScope);
+				}
+				return current;
+			}, scope.signal);
+			await verify();
+			return value;
+		}),
+	]);
+	try {
+		await lock.close();
+	} catch (error) {
+		if (result.status === "rejected") {
+			throw referenceFailure(result.reason, error, "Absent manifest inspection and artefact lock release failed");
+		}
+		throw errorCause(error);
+	}
+	if (result.status === "rejected") {
+		throw errorCause(result.reason);
+	}
+	return result.value;
+}
+
 /** Bounded metadata consistency only: neither authored payload nor bundle content is rehashed here. */
 export async function checkedPublishedReference(
 	root: StoreRoot,
 	ref: VersionRef,
 	scope: LockScope,
 ): Promise<VersionInfo> {
-	const manifest = await readReferenceManifest(root, ref, scope);
+	const ancestor = await ManagedDirectory.admit(root.path);
+	const artefacts = await ancestor.child("artefacts");
+	const directory = await artefacts.child(ref.artefactId).catch(async (error: unknown) => {
+		if (
+			error instanceof StorageIoError &&
+			error.path === `${artefacts.path}/${ref.artefactId}` &&
+			hasFileErrorCode(error.cause, "ENOENT")
+		) {
+			await artefacts.verify();
+			throw new PublishedReferenceMissingError(ref, { cause: error });
+		}
+		throw errorCause(error);
+	});
+	const manifest = await readManifestCheckingAbsentEvidence(root, ref, directory, scope);
 	const version = manifest?.versions.find((entry) => sameReference(entry.ref, ref));
 	const publication = manifest?.publications.find((entry) => sameReference(entry.ref, ref));
+	if (!version && !publication) {
+		throw new PublishedReferenceMissingError(ref);
+	}
 	if (!version || !publication) {
 		throw new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member"));
 	}

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { createCodemodeExtension, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -9,31 +10,52 @@ import type { ReadonlyDeep } from "type-fest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { BindingReceipt, OperationReceipt } from "../../src/api/types.ts";
+import type {
+	BindingReceipt,
+	OperationReceipt,
+	PublishInput,
+	ReadInput,
+	WirePublishInput,
+} from "../../src/api/types.ts";
+import { decodeWireFiles } from "../../src/api/wire-files.ts";
+import { encodeWireReadSnapshot } from "../../src/api/wire-read.ts";
+import { DraftDirectoryLimitError } from "../../src/domain/draft.ts";
 import { dataFields, InputValidationError } from "../../src/domain/input-errors.ts";
+import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-files.ts";
+import { PublicationLimitError } from "../../src/domain/publication.ts";
 import { ReferenceLimitError } from "../../src/domain/retained-reference.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { DEFAULT_STORAGE_MODEL_LIMITS } from "../../src/domain/storage-model.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { registerArtefactTool, ArtefactToolOutputError } from "../../src/pi/artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import type { AuthoringClient, PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/registry-reference.ts";
 import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
-import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
+import {
+	AuthoringAdmissionError,
+	AuthoringCallCancelledError,
+	AuthoringReadMissingError,
+} from "../../src/service/authoring-service.ts";
+import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
-import { errorCause, StorageIoError } from "../../src/storage/errors.ts";
+import { errorCause, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
+import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { artefactToolFixture, loadSdkPublicExport } from "./artefact-tool-fixture.ts";
+import { absentReadTargets, invalidReadEvidence, prepareReadFailure } from "./authoring-read-failure-fixture.ts";
 import { committedCreateDrain } from "./authoring-runtime-fixture.ts";
 import { namespaceCloseBarrier } from "./authoring-runtime-review-fixture.ts";
 
@@ -139,7 +161,7 @@ async function fixture(
 		readonly hook?: (event: ReadonlyDeep<ToolCallEvent>) => void;
 		readonly client?: (client: Readonly<AuthoringClient>) => AuthoringClient;
 		readonly diagnostic?: () => void;
-		readonly create?: BindingCreateOptions;
+		readonly create?: AuthoringOptions;
 		readonly store?: StoreRootOptions;
 		readonly nestedSignal?: Readonly<AbortSignal>;
 		readonly projector?: PiAuthoringComposition["createProjector"];
@@ -252,7 +274,10 @@ async function publishedVersions(value: ReadonlyDeep<Awaited<ReturnType<typeof f
 				expectedBindingGeneration: binding.generation,
 				...(base_version === undefined ? {} : { base_version }),
 				versionDescription: `Version after ${base_version ?? 0}`,
-				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Version</h1>" } }] },
+				source: {
+					kind: "files",
+					files: [{ path: "index.html", content: { kind: "bytes", data: Buffer.from("<h1>Version</h1>") } }],
+				},
 			},
 			{ operationId: newOperationId() },
 		);
@@ -278,6 +303,44 @@ function selectedVersionsClient(
 ) {
 	return state.client ?? client;
 }
+function toolPublicationBinding(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>) {
+	return value.host
+		.active()
+		.connect("artefact-tool")
+		.create(
+			{ format: "html", title: "Wire publication", description: "", feedback: "pi" },
+			{ operationId: resolveToolOperationKey(value.scope(), { toolCallId: "publication-binding" }).operationId },
+		);
+}
+function wirePublication(binding: ReadonlyDeep<BindingReceipt["binding"]>) {
+	return {
+		bindingId: binding.id,
+		expectedBindingGeneration: binding.generation,
+		versionDescription: "Exact bytes £ 😀",
+		source: {
+			kind: "files",
+			files: [
+				{ path: "./index.html", content: { kind: "base64", data: Buffer.from("<h1>£ 😀</h1>").toString("base64") } },
+				{ path: "data.bin", content: { kind: "base64", data: "AP+AAQ==" } },
+				{ path: "note.txt", content: { kind: "utf8", text: "n".repeat(70_000) } },
+			],
+		},
+	} satisfies WirePublishInput;
+}
+function nativePublication(input: ReadonlyDeep<WirePublishInput>): PublishInput {
+	assert.ok(input.source.kind === "files");
+	return {
+		...input,
+		source: {
+			kind: "files",
+			files: OwnedFiles.filesOf(decodeWireFiles(input.source.files)).map(({ info, data }) => ({
+				path: info.path,
+				content: { kind: "bytes", data },
+			})),
+		},
+	};
+}
+
 function success(action: string, value: unknown) {
 	return { schemaVersion: 1, ok: true, action, value };
 }
@@ -621,6 +684,271 @@ function assertTranscript(session: ReadonlyDeep<AgentSession>, created: Readonly
 	}).toStrictEqual({ count: 5, structured: false, details: created.result.details, content: created.result.content });
 }
 
+async function observeWireCompletion(pending: Promise<ObservedOutput>, complete: () => void): Promise<ObservedOutput> {
+	try {
+		return await pending;
+	} finally {
+		complete();
+	}
+}
+
+function assertPublishedWireTranscript(path: string, toolOutput: ReadonlyDeep<ObservedOutput>) {
+	const messages = SessionManager.open(path)
+		.buildSessionContext()
+		.messages.filter((message) => message.role === "toolResult");
+	const published = messages.find(
+		(message) => message.role === "toolResult" && message.toolCallId === "parent/opaque|118",
+	);
+	assert.ok(published?.role === "toolResult");
+	expect({
+		details: published.details,
+		content: published.content,
+		structured: Object.hasOwn(published, "structuredContent"),
+	}).toStrictEqual({
+		details: toolOutput.result.details,
+		content: toolOutput.result.content,
+		structured: false,
+	});
+}
+
+async function verifyWirePublication({ mode, explicit }: { readonly mode: string; readonly explicit: boolean }) {
+	const value = await fixture();
+	const { binding } = await toolPublicationBinding(value);
+	const request = wirePublication(binding);
+	const input = { action: "publish", ...request, ...(explicit ? { operation_id: explicitId } : {}) };
+	const observed = await value.dispatch(parityCall(mode, input));
+	const call = value.calls.at(-1);
+	assert.ok(call);
+	const { operationId } = resolveToolOperationKey(value.scope(), {
+		toolCallId: call.id,
+		...(explicit ? { operation_id: explicitId } : {}),
+	});
+	const client = value.host.active().connect("artefact-tool");
+	const receipt = await client.publish(nativePublication(request), { operationId });
+	const result = success("publish", receipt);
+	const toolOutput = value.outputs.find((event) => event.toolName === "artefact");
+	assert.ok(toolOutput);
+	expect({ isError: observed.isError, result: toolOutput.result, calls: value.calls }).toStrictEqual({
+		isError: false,
+		result: {
+			content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+			structuredContent: result,
+			details: { schemaVersion: 1, tool: "artefact", toolCallId: call.id, scope: value.scope(), result },
+		},
+		calls: [expectedCall(mode, input)],
+	});
+	const readInput = { target: { kind: "binding", bindingId: binding.id } } satisfies ReadInput;
+	const readCall = parityCall(mode, { action: "read", ...readInput });
+	const readObserved = await value.dispatch({ ...readCall, id: "read-parent/opaque|125" });
+	const snapshot = await client.read(readInput);
+	expect(snapshot.files.map(({ info, data }) => ({ path: info.path, data }))).toStrictEqual([
+		{ path: "data.bin", data: new Uint8Array([0, 255, 128, 1]) },
+		{ path: "index.html", data: new TextEncoder().encode("<h1>£ 😀</h1>") },
+		{ path: "note.txt", data: new TextEncoder().encode("n".repeat(70_000)) },
+	]);
+	const encoded = encodeWireReadSnapshot(snapshot);
+	const readOutput = value.outputs.findLast((event) => event.toolName === "artefact");
+	assert.ok(readOutput);
+	expect({ isError: readObserved.isError, structured: readOutput.result.structuredContent }).toStrictEqual({
+		isError: false,
+		structured: success("read", encoded),
+	});
+	expect(encoded.files.map(({ info, content }) => ({ path: info.path, kind: content.kind }))).toStrictEqual([
+		{ path: "data.bin", kind: "base64" },
+		{ path: "index.html", kind: "utf8" },
+		{ path: "note.txt", kind: "utf8" },
+	]);
+	const wireFiles = encoded.files.map(({ info, content }) => ({ path: info.path, content }));
+	const owned = decodeWireFiles(wireFiles);
+	expect(OwnedFiles.filesOf(owned)).toStrictEqual(
+		snapshot.files.map(({ info, data }) => ({
+			info: { path: info.path, bytes: info.bytes, sha256: info.sha256 },
+			data,
+		})),
+	);
+	const path = value.host.runtime.session.sessionManager.getSessionFile();
+	assert.ok(path !== undefined);
+	if (mode !== "codemode") {
+		assertPublishedWireTranscript(path, toolOutput);
+	}
+}
+
+async function verifyMalformedWireBase64(data: string) {
+	let nativeCalls = 0;
+	const value = await fixture({
+		hook: (event) => {
+			if (dataFields(event.input).get("action") === "publish") {
+				Object.assign(event.input, {
+					source: {
+						kind: "files",
+						files: [{ path: "index.html", content: { kind: "base64", data } }],
+					},
+				});
+			}
+		},
+		client: (client) => ({
+			...client,
+			publish: (input, options) => {
+				nativeCalls += 1;
+				return client.publish(input, options);
+			},
+		}),
+	});
+	const { binding } = await toolPublicationBinding(value);
+	const observed = await value.dispatch({
+		id: "malformed-encoding",
+		name: "artefact",
+		arguments: { action: "publish", ...wirePublication(binding) },
+	});
+	expect({ isError: observed.isError, output: observed.result.structuredContent, nativeCalls }).toStrictEqual({
+		isError: true,
+		output: failure("invalid_input", "Invalid artefact tool input.", false),
+		nativeCalls: 0,
+	});
+}
+
+async function verifyMalformedWirePublication(replacement: Readonly<Record<string, unknown>>) {
+	const value = await fixture({
+		hook: (event) => {
+			if (dataFields(event.input).get("action") === "publish") {
+				Object.assign(event.input, replacement);
+			}
+		},
+	});
+	const { binding } = await toolPublicationBinding(value);
+	const observed = await value.dispatch({
+		id: "invalid-publish",
+		name: "artefact",
+		arguments: { action: "publish", ...wirePublication(binding) },
+	});
+	expect({ isError: observed.isError, result: observed.result.structuredContent }).toStrictEqual({
+		isError: true,
+		result: failure("invalid_input", "Invalid artefact tool input.", false),
+	});
+}
+
+async function verifyWirePublicationOverflow() {
+	let nativeCalls = 0;
+	const value = await fixture({
+		hook: (event) => {
+			if (dataFields(event.input).get("action") === "publish") {
+				Object.assign(event.input, {
+					source: {
+						kind: "files",
+						files: [
+							{ path: "index.html", content: { kind: "utf8", text: "a".repeat(8 * 1024 * 1024 + 1) } },
+							{ path: "other.txt", content: { kind: "utf8", text: "b".repeat(8 * 1024 * 1024) } },
+						],
+					},
+				});
+			}
+		},
+		client: (client) => ({
+			...client,
+			publish: (input, options) => {
+				nativeCalls += 1;
+				return client.publish(input, options);
+			},
+		}),
+	});
+	const { binding } = await toolPublicationBinding(value);
+	const observed = await value.dispatch({
+		id: "overflow",
+		name: "artefact",
+		arguments: { action: "publish", ...wirePublication(binding) },
+	});
+	expect({ isError: observed.isError, result: observed.result.structuredContent, nativeCalls }).toStrictEqual({
+		isError: true,
+		result: failure("limit_exceeded", "Artefact operation exceeds a limit.", false),
+		nativeCalls: 0,
+	});
+}
+
+async function verifyWireReadDrainage(mode: string) {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	cleanups.push(() => {
+		release.resolve();
+		return Promise.resolve();
+	});
+	const native = new KernelLocks();
+	let locks: KernelLockProvider = native;
+	const nested = new AbortController();
+	const nativeError = new StorageIoError("/published-read", new Error("Native pin completion failed"));
+	const value = await fixture({
+		nestedSignal: nested.signal,
+		store: {
+			locks: {
+				probe: (path) => native.probe(path),
+				acquire: (path, options) => locks.acquire(path, options),
+			},
+		},
+	});
+	const { binding } = await toolPublicationBinding(value);
+	const client = value.host.active().connect("artefact-tool");
+	const published = await client.publish(nativePublication(wirePublication(binding)), { operationId: explicitId });
+	let held = false;
+	locks = {
+		probe: (path) => native.probe(path),
+		acquire: async (path, options) => {
+			const lock = await native.acquire(path, options);
+			return {
+				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						const result = await use(scope);
+						if (!held && path.endsWith("/references.lock")) {
+							held = true;
+							entered.resolve();
+							await release.promise;
+							if (mode === "io") {
+								throw nativeError;
+							}
+						}
+						return result;
+					}, signal),
+				close: () => lock.close(),
+			};
+		},
+	};
+	let settled = false;
+	const pending = observeWireCompletion(
+		value.dispatch({
+			id: "draining-read",
+			name: "nested_authoring",
+			arguments: { input: { action: "read", target: { kind: "version", ref: { ...published.version.ref } } } },
+		}),
+		() => {
+			settled = true;
+		},
+	);
+	await entered.promise;
+	nested.abort(new Error("Cancel only this read"));
+	const root = value.host.roots.at(-1);
+	assert.ok(root);
+	expect(settled).toBe(false);
+	await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+	release.resolve();
+	const output = await pending;
+	expect({
+		isError: output.isError,
+		result: output.result.structuredContent,
+		parentAborted: value.parentAborted,
+	}).toStrictEqual({
+		isError: true,
+		result:
+			mode === "cancel"
+				? failure("cancelled", "Artefact operation was cancelled.", true)
+				: failure("io", "Artefact storage is unavailable.", true),
+		parentAborted: [false],
+	});
+	const cancelledDiagnostic: unknown = expect.any(LockCancelledError);
+	expect(value.diagnostics).toStrictEqual([mode === "io" ? nativeError : cancelledDiagnostic]);
+	await expect(client.read({ target: { kind: "version", ref: { ...published.version.ref } } })).resolves.toStrictEqual(
+		await client.read({ target: { kind: "binding", bindingId: binding.id } }),
+	);
+}
+
 describe("artefact tool registration in Pi 1.5.0", () => {
 	beforeEach(() => {
 		assert.equal(vi.isFakeTimers(), false, "Artefact tool cases must start with real timers");
@@ -933,6 +1261,437 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		},
 	);
 
+	it.each(["direct", "nested", "codemode"].flatMap((mode) => [false, true].map((explicit) => ({ mode, explicit }))))(
+		"publishes and reads exact wire bytes with native parity via $mode (explicit=$explicit)",
+		verifyWirePublication,
+	);
+
+	it("publishes a draft and treats omitted base_version as no-head CAS", async () => {
+		const value = await fixture();
+		const { binding } = await toolPublicationBinding(value);
+		assert.ok(binding.draft);
+		await writeFile(join(binding.draft.directory, "index.html"), "<h1>Draft £</h1>");
+		const request = {
+			bindingId: binding.id,
+			expectedBindingGeneration: binding.generation,
+			versionDescription: "Draft",
+			source: { kind: "draft", draftId: binding.draft.id },
+		} satisfies WirePublishInput;
+		const first = await value.dispatch({
+			id: "draft-publication",
+			name: "artefact",
+			arguments: { action: "publish", ...request },
+		});
+		const client = value.host.active().connect("artefact-tool");
+		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: "draft-publication" });
+		const receipt = await client.publish(request, { operationId });
+		expect(first.result.structuredContent).toStrictEqual(success("publish", receipt));
+		const updated = { ...request, expectedBindingGeneration: receipt.binding.generation };
+		const conflict = await value.dispatch({
+			id: "omitted-base",
+			name: "artefact",
+			arguments: { action: "publish", ...updated },
+		});
+		const conflictId = resolveToolOperationKey(value.scope(), { toolCallId: "omitted-base" }).operationId;
+		expect(conflict.result.structuredContent).toStrictEqual(
+			failure("conflict", "Artefact operation conflicts with current state.", false, conflictId),
+		);
+		const second = await value.dispatch({
+			id: "correct-base",
+			name: "artefact",
+			arguments: { action: "publish", ...updated, base_version: 1 },
+		});
+		const next = await client.publish(
+			{ ...updated, base_version: 1 },
+			{ operationId: resolveToolOperationKey(value.scope(), { toolCallId: "correct-base" }).operationId },
+		);
+		expect({
+			isError: second.isError,
+			result: second.result.structuredContent,
+			version: next.version.ref.version,
+		}).toStrictEqual({ isError: false, result: success("publish", next), version: 3 });
+		const bounded = await value.dispatch({
+			id: "bounded-read",
+			name: "artefact",
+			arguments: {
+				action: "read",
+				target: { kind: "version", ref: { ...receipt.version.ref } },
+				paths: ["index.html"],
+				limitBytes: 0,
+			},
+		});
+		expect(bounded.result.structuredContent).toStrictEqual(
+			success("read", { version: receipt.version, files: [], truncated: true }),
+		);
+	});
+
+	it.each([
+		{ limit: "entries", directoryLimits: { entries: 2, depth: 1 }, directories: ["one", "two"], maximum: 2, actual: 3 },
+		{ limit: "depth", directoryLimits: { entries: 10, depth: 1 }, directories: ["one/two"], maximum: 1, actual: 2 },
+	] as const)(
+		"returns a non-retryable draft $limit limit with the publication identity and diagnostic",
+		async ({ limit, directoryLimits, directories, maximum, actual }) => {
+			const value = await fixture({
+				create: { publication: { drafts: { directoryLimits } } },
+			});
+			const { binding } = await toolPublicationBinding(value);
+			const { draft } = binding;
+			assert.ok(draft);
+			await Promise.all(directories.map((path) => mkdir(join(draft.directory, path), { recursive: true })));
+			const toolCallId = `draft-${limit}-limit`;
+			const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId });
+			const observed = await value.dispatch({
+				id: toolCallId,
+				name: "artefact",
+				arguments: {
+					action: "publish",
+					bindingId: binding.id,
+					expectedBindingGeneration: binding.generation,
+					versionDescription: "Bounded draft",
+					source: { kind: "draft", draftId: draft.id },
+				},
+			});
+			const result = failure("limit_exceeded", "Artefact operation exceeds a limit.", false, operationId);
+			expect(observed).toStrictEqual({
+				toolCallId,
+				toolName: "artefact",
+				isError: true,
+				result: {
+					content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+					structuredContent: result,
+					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
+				},
+			});
+			const diagnostic = new DraftDirectoryLimitError(limit, maximum, actual);
+			expect(value.diagnostics).toStrictEqual([diagnostic]);
+			expect(value.diagnostics[0]).toMatchObject({
+				limit: diagnostic.limit,
+				maximum: diagnostic.maximum,
+				actual: diagnostic.actual,
+			});
+		},
+	);
+
+	it.each([
+		...absentReadTargets.map((state) => ({
+			state,
+			result: failure("missing", "Artefact version was not found.", false),
+			diagnostic: PublishedReferenceMissingError,
+		})),
+		...invalidReadEvidence.map((state) => ({
+			state,
+			result: failure("unavailable", "Artefact tool result is unavailable; inspect operations before retrying.", true),
+			diagnostic: StorageRecordError,
+		})),
+	])(
+		"classifies an exact read of $state without hiding publication evidence failures",
+		async ({ state, result, diagnostic }) => {
+			const value = await fixture();
+			const { binding } = await toolPublicationBinding(value);
+			const client = value.host.active().connect("artefact-tool");
+			const published = await client.publish(nativePublication(wirePublication(binding)), { operationId: explicitId });
+			const root = value.host.roots.at(-1);
+			assert.ok(root);
+			const ref = await prepareReadFailure(client, root, published.version.ref, state);
+			const toolCallId = `exact-read-${state}`;
+			const observed = await value.dispatch({
+				id: toolCallId,
+				name: "artefact",
+				arguments: { action: "read", target: { kind: "version", ref: { ...ref } } },
+			});
+			expect(observed).toStrictEqual({
+				toolCallId,
+				toolName: "artefact",
+				isError: true,
+				result: {
+					content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+					structuredContent: result,
+					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
+				},
+			});
+			expect(value.diagnostics).toHaveLength(1);
+			expect(value.diagnostics[0]).toBeInstanceOf(diagnostic);
+		},
+	);
+
+	it("returns a non-retryable version-cap failure with the publication identity", async () => {
+		const value = await fixture({ store: { modelLimits: { ...DEFAULT_STORAGE_MODEL_LIMITS, versions: 1 } } });
+		const { binding } = await toolPublicationBinding(value);
+		const client = value.host.active().connect("artefact-tool");
+		const published = await client.publish(nativePublication(wirePublication(binding)), { operationId: explicitId });
+		const toolCallId = "version-cap";
+		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId });
+		const observed = await value.dispatch({
+			id: toolCallId,
+			name: "artefact",
+			arguments: {
+				action: "publish",
+				...wirePublication(published.binding),
+				base_version: published.version.ref.version,
+			},
+		});
+		const result = failure("limit_exceeded", "Artefact has reached its published version limit.", false, operationId);
+		expect(observed).toStrictEqual({
+			toolCallId,
+			toolName: "artefact",
+			isError: true,
+			result: {
+				content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+				structuredContent: result,
+				details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
+			},
+		});
+		expect(value.diagnostics).toStrictEqual([new PublicationLimitError(1)]);
+	});
+
+	it.each([
+		{
+			state: "absent",
+			reason: "binding",
+			message: "Artefact binding was not found.",
+			bindingId: () => "binding_11800000-0000-8000-8000-000000000001",
+		},
+		{
+			state: "unpublished",
+			reason: "selected-version",
+			message: "Artefact binding has no published version.",
+			bindingId: (createdId: string) => createdId,
+		},
+	] as const)(
+		"returns a non-retryable missing read for an $state binding",
+		async ({ state, reason, message, bindingId }) => {
+			const value = await fixture();
+			const { binding } = await toolPublicationBinding(value);
+			const toolCallId = `missing-read-${state}`;
+			const observed = await value.dispatch({
+				id: toolCallId,
+				name: "artefact",
+				arguments: {
+					action: "read",
+					target: {
+						kind: "binding",
+						bindingId: bindingId(binding.id),
+					},
+				},
+			});
+			const result = failure("missing", message, false);
+			expect(observed).toStrictEqual({
+				toolCallId,
+				toolName: "artefact",
+				isError: true,
+				result: {
+					content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+					structuredContent: result,
+					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
+				},
+			});
+			expect(value.diagnostics).toStrictEqual([new AuthoringReadMissingError(reason)]);
+		},
+	);
+
+	it("preserves above-default version metadata in publication, recovery and zero-byte read results", async () => {
+		const files = DEFAULT_FILE_INPUT_LIMITS.files + 2;
+		const largeFileBytes = DEFAULT_FILE_INPUT_LIMITS.versionBytes + 1;
+		const value = await fixture({
+			store: { modelLimits: { ...DEFAULT_STORAGE_MODEL_LIMITS, files, versionBytes: largeFileBytes + files } },
+		});
+		const { binding } = await toolPublicationBinding(value);
+		assert.ok(binding.draft);
+		const { directory, id: draftId } = binding.draft;
+		await writeFile(join(directory, "index.html"), "x".repeat(largeFileBytes));
+		await Promise.all(
+			Array.from({ length: files - 1 }, (_, index) =>
+				writeFile(join(directory, `z-asset-${String(index).padStart(3, "0")}.txt`), "a"),
+			),
+		);
+		const published = await value.dispatch({
+			id: "configured-publish",
+			name: "artefact",
+			arguments: {
+				action: "publish",
+				bindingId: binding.id,
+				expectedBindingGeneration: binding.generation,
+				versionDescription: "Configured limits",
+				source: { kind: "draft", draftId },
+				operation_id: explicitId,
+			},
+		});
+		const client = value.host.active().connect("artefact-tool");
+		const operation = await client.operation(explicitId);
+		assert.equal(operation.kind, "publish");
+		assert.equal(operation.status, "committed");
+		const { receipt } = operation;
+		expect({ count: receipt.version.files.length, largeFile: receipt.version.files[0] }).toStrictEqual({
+			count: files,
+			largeFile: {
+				path: "index.html",
+				mediaType: "text/html",
+				bytes: largeFileBytes,
+				sha256: createHash("sha256").update("x".repeat(largeFileBytes)).digest("hex"),
+			},
+		});
+		const cases = [
+			{ action: "operation", arguments: { action: "operation", operation_id: explicitId }, value: operation },
+			{ action: "operations", arguments: { action: "operations" }, value: { items: await client.operations() } },
+			{
+				action: "read",
+				arguments: { action: "read", target: { kind: "binding", bindingId: binding.id }, limitBytes: 0 },
+				value: { version: receipt.version, files: [], truncated: true },
+			},
+		];
+		const outputs = await cases.reduce(
+			async (previous, entry) => {
+				const collected = await previous;
+				const observed = await value.dispatch({
+					id: `configured-${entry.action}`,
+					name: "artefact",
+					arguments: entry.arguments,
+				});
+				return [...collected, observed];
+			},
+			Promise.resolve([published]),
+		);
+		expect(outputs).toStrictEqual(
+			[{ action: "publish", value: receipt }, ...cases].map((entry) => {
+				const toolCallId = `configured-${entry.action}`;
+				const result = success(entry.action, entry.value);
+				return {
+					toolCallId,
+					toolName: "artefact",
+					isError: false,
+					result: {
+						content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+						structuredContent: result,
+						details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
+					},
+				};
+			}),
+		);
+		const read = await value.dispatch({
+			id: "configured-full-read",
+			name: "artefact",
+			arguments: { action: "read", target: { kind: "binding", bindingId: binding.id } },
+		});
+		expect({ isError: read.isError, result: read.result.structuredContent }).toStrictEqual({
+			isError: false,
+			result: success("read", {
+				version: receipt.version,
+				files: receipt.version.files
+					.slice(1, 1 + DEFAULT_FILE_INPUT_LIMITS.files)
+					.map((info) => ({ info, content: { kind: "utf8", text: "a" } })),
+				truncated: true,
+			}),
+		});
+		expect(value.diagnostics).toStrictEqual([]);
+	});
+
+	it.each(["Zh==", "Zg", "====", "-_=="])(
+		"rejects malformed post-hook base64 %s without native publication",
+		verifyMalformedWireBase64,
+	);
+
+	it.each([
+		{ source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "\uD800" } }] } },
+		{ base_version: Number.NaN },
+		{ source: { kind: "files", files: [{ path: "../index.html", content: { kind: "utf8", text: "" } }] } },
+		{ target: { kind: "version", ref: { artefactId: "bad", version: 1 } } },
+	])("rejects malformed post-hook publish fields %#", verifyMalformedWirePublication);
+
+	it("rejects post-hook aggregate byte overflow before native admission", verifyWirePublicationOverflow);
+
+	it("preserves a committed publication receipt after nested cancellation and native drainage", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		cleanups.push(() => {
+			release.resolve();
+			return Promise.resolve();
+		});
+		const native = new KernelLocks();
+		let locks: KernelLockProvider = native;
+		const nested = new AbortController();
+		const value = await fixture({
+			nestedSignal: nested.signal,
+			store: {
+				locks: {
+					probe: (path) => native.probe(path),
+					acquire: (path, options) => locks.acquire(path, options),
+				},
+			},
+		});
+		const { binding } = await toolPublicationBinding(value);
+		locks = committedCreateDrain(entered.resolve, release.promise, native);
+		let settled = false;
+		const pending = observeWireCompletion(
+			value.dispatch({
+				id: "draining-publication",
+				name: "nested_authoring",
+				arguments: { input: { action: "publish", ...wirePublication(binding), operation_id: explicitId } },
+			}),
+			() => {
+				settled = true;
+			},
+		);
+		await entered.promise;
+		nested.abort(new Error("Cancel only this publication"));
+		const root = value.host.roots.at(-1);
+		assert.ok(root);
+		expect(settled).toBe(false);
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+		release.resolve();
+		const output = await pending;
+		const operation = await value.host.active().connect("artefact-tool").operation(explicitId);
+		assert.equal(operation.status, "committed");
+		assert.equal(operation.kind, "publish");
+		const receipt = {
+			...operation.receipt,
+			registry: { status: "pending", recordId: operation.receipt.registry.recordId, reason: "stale-branch" },
+		};
+		expect({
+			isError: output.isError,
+			result: output.result.structuredContent,
+			parentAborted: value.parentAborted,
+			diagnostics: value.diagnostics,
+		}).toStrictEqual({
+			isError: false,
+			result: success("publish", receipt),
+			parentAborted: [false],
+			diagnostics: [],
+		});
+	});
+
+	it.each(["cancel", "io"])("drains native read pins while preserving %s provenance", verifyWireReadDrainage);
+
+	it("rejects read bytes that disagree with the reported size", async () => {
+		const value = await fixture({
+			client: (client) => ({
+				...client,
+				read: async (input, options) => {
+					const snapshot = await client.read(input, options);
+					const [file] = snapshot.files;
+					assert.ok(file);
+					return { ...snapshot, files: [{ ...file, data: new Uint8Array(16 * 1024 * 1024 + 1) }] };
+				},
+			}),
+		});
+		const { binding } = await toolPublicationBinding(value);
+		const published = await value.host
+			.active()
+			.connect("artefact-tool")
+			.publish(nativePublication(wirePublication(binding)), { operationId: explicitId });
+		const output = await value.dispatch({
+			id: "oversized-output",
+			name: "artefact",
+			arguments: { action: "read", target: { kind: "version", ref: { ...published.version.ref } } },
+		});
+		expect({ isError: output.isError, result: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			result: failure("unavailable", "Artefact tool result is unavailable; inspect operations before retrying.", true),
+		});
+		expect(value.diagnostics).toHaveLength(1);
+		expect(value.diagnostics[0]).toBeInstanceOf(ArtefactToolOutputError);
+	});
+
 	it("hashes the entire opaque nested call ID without splitting it", async () => {
 		const value = await fixture();
 		await value.dispatch({ id: "already/nested|opaque", name: "nested_authoring", arguments: { input: createInput } });
@@ -948,6 +1707,8 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		{ action: "versions", artefactId: "bad" },
 		{ action: "versions", artefactId: "artefact_11800000-0000-8000-8000-000000000099", operation_id: explicitId },
 		{ action: "publish" },
+		{ action: "read", target: { kind: "binding", bindingId: "bad" } },
+		{ action: "read", target: { kind: "version", ref: {} }, limitBytes: "all" },
 		{ ...createInput, feedback: "consumer" },
 		{ ...createInput, format: "markdown" },
 		{ action: "bindings", limit: 101 },

@@ -22,7 +22,7 @@ import type {
 	PiAuthoringRuntime,
 } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
-import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
+import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
@@ -45,7 +45,7 @@ export async function artefactToolFixture(
 		options: Parameters<typeof registerPiAuthoringLifecycle>[1],
 	) => ReturnType<typeof registerPiAuthoringLifecycle>,
 	options: {
-		readonly create?: BindingCreateOptions;
+		readonly create?: AuthoringOptions;
 		readonly store?: StoreRootOptions;
 		readonly projector?: PiAuthoringComposition["createProjector"];
 	} = {},

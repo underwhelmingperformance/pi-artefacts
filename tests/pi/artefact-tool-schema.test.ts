@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
@@ -41,13 +41,15 @@ const operation = {
 };
 const version = {
 	ref: { artefactId, version: 1 },
-	title: "Published title",
-	versionDescription: "First version",
+	title: "Published",
+	versionDescription: "First",
 	createdAt: "2026-01-01T00:00:00.000Z",
 	sha256: "a".repeat(64),
-	files: [{ path: "index.html", mediaType: "text/html", bytes: 42, sha256: "b".repeat(64) }],
-	libraryBundleId: "c".repeat(64),
+	libraryBundleId: "b".repeat(64),
+	files: [{ path: "index.html", mediaType: "text/html", bytes: 0, sha256: "c".repeat(64) }],
 };
+const publication = { ...receipt, version };
+const read = { version, files: [{ info: version.files[0], content: { kind: "utf8", text: "" } }], truncated: false };
 const versionCursor = JSON.stringify({ context: "a".repeat(64), generation: "b".repeat(64), after: 1 });
 const failure = {
 	schemaVersion: 1,
@@ -78,6 +80,29 @@ describe("artefact tool portable schemas", () => {
 		{ action: "checkout", bindingId, expectedBindingGeneration: generation, ref: { artefactId, version: 2 } },
 		{ action: "versions", artefactId },
 		{ action: "versions", artefactId, limit: 100, cursor: versionCursor },
+		{
+			action: "publish",
+			bindingId,
+			expectedBindingGeneration: generation,
+			versionDescription: "First",
+			source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>😀</h1>" } }] },
+		},
+		{
+			action: "publish",
+			bindingId,
+			expectedBindingGeneration: generation,
+			versionDescription: "Next",
+			base_version: 1,
+			source: { kind: "draft", draftId: binding.draft.id },
+			operation_id: operationId,
+		},
+		{ action: "read", target: { kind: "binding", bindingId } },
+		{
+			action: "read",
+			target: { kind: "version", ref: { artefactId, version: 1 } },
+			paths: ["index.html"],
+			limitBytes: 0,
+		},
 		{ action: "bindings" },
 		{ action: "operations" },
 		{ action: "bindings", limit: 100, cursor: "opaque_cursor" },
@@ -104,6 +129,17 @@ describe("artefact tool portable schemas", () => {
 		{ action: "versions", artefactId, extra: true },
 		{ action: "publish" },
 		{ action: "read" },
+		{ action: "read", target: { kind: "binding", bindingId }, limitBytes: -1 },
+		{ action: "read", target: { kind: "binding", bindingId }, limitBytes: 16 * 1024 * 1024 + 1 },
+		{ action: "read", target: { kind: "draft", draftId: binding.draft.id } },
+		{ action: "read", target: { kind: "binding", bindingId }, signal: {} },
+		{
+			action: "publish",
+			bindingId,
+			expectedBindingGeneration: generation,
+			versionDescription: "",
+			source: { kind: "files", files: [{ path: "index.html", content: { kind: "bytes", data: [] } }] },
+		},
 		{ action: "open" },
 		{ action: "list" },
 		{ action: "create", format: "markdown", title: "", description: "" },
@@ -138,6 +174,9 @@ describe("artefact tool portable schemas", () => {
 		{ schemaVersion: 1, ok: true, action: "reconcile", value: operation },
 		{ schemaVersion: 1, ok: true, action: "versions", value: { items: [] } },
 		{ schemaVersion: 1, ok: true, action: "versions", value: { items: [version], nextCursor: versionCursor } },
+		{ schemaVersion: 1, ok: true, action: "publish", value: publication },
+		{ schemaVersion: 1, ok: true, action: "read", value: read },
+		{ schemaVersion: 1, ok: true, action: "read", value: { version, files: [], truncated: true } },
 		failure,
 	])("validates serialised output with the released TypeBox checker %#", (output) => {
 		const serialised = JSON.stringify(output);
@@ -159,13 +198,6 @@ describe("artefact tool portable schemas", () => {
 		},
 		{ schemaVersion: 1, ok: true, action: "operation", value: { ...operation, kind: "publish" } },
 		{ schemaVersion: 1, ok: true, action: "operations", value: { items: [{ ...operation, status: "unknown" }] } },
-		{ schemaVersion: 1, ok: true, action: "bindings", value: { items: Array.from({ length: 101 }, () => binding) } },
-		{
-			schemaVersion: 1,
-			ok: true,
-			action: "operations",
-			value: { items: Array.from({ length: 101 }, () => operation) },
-		},
 		{ schemaVersion: 1, ok: true, action: "bindings", value: { items: [], nextCursor: "x".repeat(257) } },
 		{ schemaVersion: 1, ok: true, action: "create" },
 		...[
@@ -175,16 +207,125 @@ describe("artefact tool portable schemas", () => {
 			{ items: [{ ...version, sha256: "invalid" }] },
 			{ items: [{ ...version, createdAt: "yesterday" }] },
 			{ items: [{ ...version, libraryBundleId: "invalid" }] },
-			{ items: Array.from({ length: 101 }, () => version) },
 			{ items: [], nextCursor: "x".repeat(1025) },
 			{ items: [], extra: true },
 		].map((value) => ({ schemaVersion: 1, ok: true, action: "versions", value })),
+		{ schemaVersion: 1, ok: true, action: "publish", value: receipt },
+		{ schemaVersion: 1, ok: true, action: "read", value: { ...read, truncated: "yes" } },
+		{ schemaVersion: 1, ok: true, action: "read", value: { ...read, files: [{ info: version.files[0], data: [] }] } },
+		{
+			schemaVersion: 1,
+			ok: true,
+			action: "read",
+			value: { ...read, files: [{ info: version.files[0], content: { kind: "base64", data: "-_==" } }] },
+		},
 		{ ...failure, error: { ...failure.error, cause: "internal-error" } },
 	])("rejects invalid structured output with both checkers %#", (output) => {
 		expect(check(artefactToolOutputSchema, output)).toBe(false);
 		expect(() => {
 			validateArtefactToolOutput(output);
 		}).toThrow(InputValidationError);
+	});
+
+	it.each([
+		{ action: "bindings", item: binding },
+		{ action: "operations", item: operation },
+		{ action: "versions", item: version },
+	])("rejects excessive $action page counts with the portable schema and a typed limit", ({ action, item }) => {
+		const output = {
+			schemaVersion: 1,
+			ok: true,
+			action,
+			value: { items: Array.from({ length: 101 }, () => item) },
+		};
+		expect(check(artefactToolOutputSchema, output)).toBe(false);
+		expect(() => {
+			validateArtefactToolOutput(output);
+		}).toThrow(InputLimitError);
+	});
+
+	it.each([
+		{ files: Array.from({ length: 10_000 }, (_, index) => ({ ...version.files[0], path: `file-${index}.txt` })) },
+		{ files: [{ ...version.files[0], bytes: Number.MAX_SAFE_INTEGER }] },
+	])("keeps version metadata bounds independent of wire payload defaults %#", ({ files }) => {
+		const output = {
+			schemaVersion: 1,
+			ok: true,
+			action: "publish",
+			value: { ...publication, version: { ...version, files } },
+		};
+		expect(check(artefactToolOutputSchema, output)).toBe(true);
+		expect(() => {
+			validateArtefactToolOutput(output);
+		}).not.toThrow();
+	});
+
+	it.each([
+		{ files: Array.from({ length: 10_001 }, () => version.files[0]), error: InputLimitError },
+		{ files: [{ ...version.files[0], bytes: Number.MAX_SAFE_INTEGER + 1 }], error: InputValidationError },
+	])("rejects version metadata above its independent bounds %#", ({ files, error }) => {
+		const output = {
+			schemaVersion: 1,
+			ok: true,
+			action: "publish",
+			value: { ...publication, version: { ...version, files } },
+		};
+		expect(check(artefactToolOutputSchema, output)).toBe(false);
+		expect(() => {
+			validateArtefactToolOutput(output);
+		}).toThrow(error);
+	});
+
+	it("bounds returned wire file counts independently of version metadata", () => {
+		const files = Array.from({ length: 201 }, (_, index) => ({ ...version.files[0], path: `file-${index}.txt` }));
+		const output = {
+			schemaVersion: 1,
+			ok: true,
+			action: "read",
+			value: {
+				version: { ...version, files },
+				files: files.map((info) => ({ info, content: { kind: "utf8", text: "" } })),
+				truncated: false,
+			},
+		};
+		expect(check(artefactToolOutputSchema, output)).toBe(false);
+		expect(() => {
+			validateArtefactToolOutput(output);
+		}).toThrow(InputLimitError);
+	});
+
+	it("rejects excessive read path counts with the portable schema and a typed limit", () => {
+		const input = {
+			action: "read",
+			target: { kind: "binding", bindingId },
+			paths: Array.from({ length: 201 }, () => "index.html"),
+		};
+		expect(check(artefactToolParameters, input)).toBe(false);
+		expect(() => {
+			validateArtefactToolInput(input);
+		}).toThrow(InputLimitError);
+	});
+
+	it("bounds aggregate read output bytes beyond its per-file schema limits", () => {
+		const oversized = {
+			schemaVersion: 1,
+			ok: true,
+			action: "read",
+			value: {
+				version,
+				truncated: false,
+				files: [
+					{ info: version.files[0], content: { kind: "utf8", text: "x".repeat(8 * 1024 * 1024 + 1) } },
+					{
+						info: { ...version.files[0], path: "other.txt" },
+						content: { kind: "utf8", text: "y".repeat(8 * 1024 * 1024) },
+					},
+				],
+			},
+		};
+		expect(() => {
+			validateArtefactToolOutput(oversized);
+		}).toThrow(InputLimitError);
 	});
 
 	it("rejects accessor fields after hooks without invoking them", () => {

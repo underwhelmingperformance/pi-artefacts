@@ -1,7 +1,9 @@
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 
+import { decodeWireFiles } from "../api/wire-files.ts";
 import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
 import { arrayValues, dataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import { RECOVERY_CURSOR_LIMIT, RECOVERY_PAGE_LIMIT } from "../service/recovery-page.ts";
 
 // This closed JSON Schema subset is also accepted by Pi 1.5's TypeBox-shaped tool contract.
@@ -68,23 +70,53 @@ const registry = union(
 const receiptFields = { operationId, binding, registry };
 const receipt = object(receiptFields);
 const sha256: Schema = { type: "string", maxLength: 64, pattern: "^[0-9a-f]{64}$" };
+const filePath: Schema = { type: "string", maxLength: FILE_PATH_LIMITS.characters };
+const fileInfo = object({
+	path: filePath,
+	mediaType: { type: "string", maxLength: 256 },
+	bytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+	sha256,
+});
+const fileArray = (items: Schema): Schema => ({ type: "array", items, maxItems: DEFAULT_FILE_INPUT_LIMITS.files });
+const wireContent = union(
+	object({ kind: literal("utf8"), text: { type: "string", maxLength: DEFAULT_FILE_INPUT_LIMITS.versionBytes } }),
+	object({
+		kind: literal("base64"),
+		data: {
+			type: "string",
+			maxLength: 4 * Math.ceil(DEFAULT_FILE_INPUT_LIMITS.versionBytes / 3),
+			pattern: "^[A-Za-z0-9+/]*={0,2}$",
+		},
+	}),
+);
+const wireFile = object({ path: filePath, content: wireContent });
+const source = union(
+	object({ kind: literal("draft"), draftId: id("draft") }),
+	object({ kind: literal("files"), files: fileArray(wireFile) }),
+);
+const target = union(
+	object({ kind: literal("binding"), bindingId: id("binding") }),
+	object({ kind: literal("version"), ref }),
+);
+const versionNumber: Schema = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
+const limitBytes: Schema = { type: "integer", minimum: 0, maximum: DEFAULT_FILE_INPUT_LIMITS.versionBytes };
+const paths = fileArray(filePath);
 const version = object({
 	ref,
 	title: text,
 	versionDescription: text,
 	createdAt: { type: "string", maxLength: 24, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
 	sha256,
-	files: array(
-		object({
-			path: { type: "string", maxLength: FILE_PATH_LIMITS.characters },
-			mediaType: { type: "string", maxLength: 256 },
-			bytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
-			sha256,
-		}),
-	),
+	// Version metadata describes configured store limits, independently of bounded wire content.
+	files: array(fileInfo),
 	libraryBundleId: sha256,
 });
 const publicationReceipt = object({ ...receiptFields, version });
+const readSnapshot = object({
+	version,
+	files: fileArray(object({ info: fileInfo, content: wireContent })),
+	truncated: literal(true, false),
+});
 const failure = object(
 	{
 		code: literal(
@@ -151,7 +183,18 @@ export const artefactToolParameters = {
 	$id: "urn:pi-artefacts:tool:authoring-input:v1",
 	...object(
 		{
-			action: literal("create", "attach", "checkout", "bindings", "operations", "operation", "reconcile", "versions"),
+			action: literal(
+				"create",
+				"attach",
+				"checkout",
+				"publish",
+				"read",
+				"bindings",
+				"operations",
+				"operation",
+				"reconcile",
+				"versions",
+			),
 			format: literal("html"),
 			title: text,
 			description: text,
@@ -163,6 +206,12 @@ export const artefactToolParameters = {
 			operation_id: operationId,
 			...versionPageInput,
 			status: operationStatus,
+			base_version: versionNumber,
+			versionDescription: text,
+			source,
+			target,
+			paths,
+			limitBytes,
 		},
 		[
 			"format",
@@ -177,6 +226,12 @@ export const artefactToolParameters = {
 			"cursor",
 			"limit",
 			"status",
+			"base_version",
+			"versionDescription",
+			"source",
+			"target",
+			"paths",
+			"limitBytes",
 		],
 	),
 	...union(
@@ -200,6 +255,20 @@ export const artefactToolParameters = {
 		object({ action: literal("versions"), artefactId: id("artefact"), ...versionPageInput }, ["cursor", "limit"]),
 		object({ action: literal("bindings"), ...pageInput }, ["cursor", "limit"]),
 		object({ action: literal("operations"), ...pageInput, status: operationStatus }, ["cursor", "limit", "status"]),
+		object(
+			{
+				action: literal("publish"),
+				bindingId: id("binding"),
+				expectedBindingGeneration: id("generation"),
+				base_version: versionNumber,
+				versionDescription: text,
+				title: text,
+				source,
+				operation_id: operationId,
+			},
+			["base_version", "title", "operation_id"],
+		),
+		object({ action: literal("read"), target, paths, limitBytes }, ["paths", "limitBytes"]),
 		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
 	),
 };
@@ -224,6 +293,8 @@ export const artefactToolOutputSchema = {
 			value: receipt,
 		}),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("versions"), value: versionItems }),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("publish"), value: publicationReceipt }),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("read"), value: readSnapshot }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("bindings"), value: bindingItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("operations"), value: operationItems }),
 		object({
@@ -235,6 +306,24 @@ export const artefactToolOutputSchema = {
 		object({ schemaVersion: literal(1), ok: literal(false), error: failure }),
 	),
 };
+
+function codePointLengthWithin(value: string, maximum: number): boolean {
+	if (value.length <= maximum) {
+		return true;
+	}
+	let length = 0;
+	for (let index = 0; index < value.length; index += 1) {
+		const point = value.codePointAt(index);
+		if (point !== undefined && point > 0xff_ff) {
+			index += 1;
+		}
+		length += 1;
+		if (length > maximum) {
+			return false;
+		}
+	}
+	return true;
+}
 
 function matches(schema: Schema, value: unknown): boolean {
 	if ("anyOf" in schema) {
@@ -249,7 +338,7 @@ function matches(schema: Schema, value: unknown): boolean {
 				typeof value === "string" &&
 				value.isWellFormed() &&
 				value.length <= schema.maxLength * 2 &&
-				(value.match(/./gsu)?.length ?? 0) <= schema.maxLength &&
+				codePointLengthWithin(value, schema.maxLength) &&
 				(schema.pattern === undefined || new RegExp(schema.pattern, "u").test(value))
 			);
 		}
@@ -259,11 +348,7 @@ function matches(schema: Schema, value: unknown): boolean {
 			);
 		}
 		case "array": {
-			return (
-				Array.isArray(value) &&
-				value.length <= schema.maxItems &&
-				arrayValues(value, schema.maxItems).every((item) => matches(schema.items, item))
-			);
+			return Array.isArray(value) && arrayValues(value, schema.maxItems).every((item) => matches(schema.items, item));
 		}
 		case "object": {
 			if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -298,6 +383,18 @@ export function validateArtefactToolOutput(
 	validateInput(() => {
 		if (!matches(artefactToolOutputSchema, value)) {
 			throw new InputValidationError("Invalid artefact tool output");
+		}
+		const fields = dataFields(value);
+		if (fields.get("ok") === true && fields.get("action") === "read") {
+			const files = arrayValues(dataFields(fields.get("value")).get("files"), DEFAULT_FILE_INPUT_LIMITS.files);
+			if (files.length > 0) {
+				decodeWireFiles(
+					files.map((file) => {
+						const entry = dataFields(file);
+						return { path: dataFields(entry.get("info")).get("path"), content: entry.get("content") };
+					}),
+				);
+			}
 		}
 	});
 }
