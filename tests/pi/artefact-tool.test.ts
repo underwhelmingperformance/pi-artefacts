@@ -627,48 +627,95 @@ function blockedJournalStage(stage: string, entered: () => void, release: Promis
 		},
 	};
 }
-function parityCall(mode: string, input: ReadonlyDeep<Call["arguments"]>): Call {
+function parityCall(mode: string, input: ReadonlyDeep<Call["arguments"]>, toolCallId = "parent/opaque|118"): Call {
 	if (mode === "direct") {
-		return { id: "parent/opaque|118", name: "artefact", arguments: structuredClone(input) };
+		return { id: toolCallId, name: "artefact", arguments: structuredClone(input) };
 	}
 	if (mode === "nested") {
-		return { id: "parent/opaque|118", name: "nested_authoring", arguments: { input: structuredClone(input) } };
+		return { id: toolCallId, name: "nested_authoring", arguments: { input: structuredClone(input) } };
 	}
 	return {
-		id: "parent/opaque|118",
+		id: toolCallId,
 		name: "codemode",
 		arguments: { code: `const result = await tools.artefact(${JSON.stringify(input)}); text(JSON.stringify(result));` },
 	};
 }
-function expectedCall(mode: string, input: ReadonlyDeep<Call["arguments"]>) {
-	return mode === "direct"
-		? { id: "parent/opaque|118", input }
-		: { id: "parent/opaque|118/1", parent: "parent/opaque|118", input };
+function expectedCall(mode: string, input: ReadonlyDeep<Call["arguments"]>, toolCallId = "parent/opaque|118") {
+	return mode === "direct" ? { id: toolCallId, input } : { id: `${toolCallId}/1`, parent: toolCallId, input };
+}
+async function assertParitySuccess<Value>(
+	value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>,
+	mode: string,
+	toolCallId: string,
+	input: ReadonlyDeep<Call["arguments"]> & { readonly action: string },
+	companion: () => Promise<Value>,
+): Promise<Value> {
+	const observed = await value.dispatch(parityCall(mode, input, toolCallId));
+	const output = value.outputs.findLast((event) => event.toolName === "artefact");
+	const call = value.calls.at(-1);
+	assert.ok(output && call, JSON.stringify(observed));
+	const references = referenceEntries(value.host);
+	const canonical = await companion();
+	const result = success(input.action, canonical);
+	expect({ isError: observed.isError, output, call, references: referenceEntries(value.host) }).toStrictEqual({
+		isError: false,
+		output: {
+			toolCallId: call.id,
+			toolName: "artefact",
+			isError: false,
+			result: {
+				content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+				structuredContent: result,
+				details: { schemaVersion: 1, tool: "artefact", toolCallId: call.id, scope: value.scope(), result },
+			},
+		},
+		call: expectedCall(mode, input, toolCallId),
+		references,
+	});
+	assert.ok(Array.isArray(observed.result.content));
+	const outerContent = mode === "codemode" ? observed.result.content.slice(1) : observed.result.content;
+	expect(outerContent).toStrictEqual([
+		{ type: "text", text: JSON.stringify(result, undefined, mode === "codemode" ? undefined : 2) },
+	]);
+	const path = value.host.runtime.session.sessionManager.getSessionFile();
+	assert.ok(path !== undefined);
+	assertWireTranscript(path, observed, toolCallId);
+	return canonical;
 }
 async function assertRecovery(
 	value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>,
 	receipt: ReadonlyDeep<BindingReceipt>,
+	mode = "direct",
 ) {
-	const operation = await value.host.active().connect("artefact-tool").operation(receipt.operationId);
+	const client = value.host.active().connect("artefact-tool");
 	const cases = [
-		{ action: "bindings", arguments: { action: "bindings" }, expected: { items: [receipt.binding] } },
-		{ action: "operations", arguments: { action: "operations" }, expected: { items: [operation] } },
-		{ action: "operation", arguments: { action: "operation", operation_id: receipt.operationId }, expected: operation },
-		{ action: "reconcile", arguments: { action: "reconcile", operation_id: receipt.operationId }, expected: operation },
+		{ action: "bindings", companion: () => client.bindingsPage() },
+		{ action: "operations", companion: () => client.operationsPage() },
+		{ action: "operation", companion: () => client.operation(receipt.operationId) },
 	];
 	// A single real session serialises requests; chaining makes the ordering explicit without timing assumptions.
 	await cases.reduce(async (previous, entry) => {
 		await previous;
-		const result = await value.dispatch({
-			id: `inspect-${entry.action}`,
-			name: "artefact",
-			arguments: entry.arguments,
-		});
-		expect({ isError: result.isError, output: result.result.structuredContent }).toStrictEqual({
-			isError: false,
-			output: success(entry.action, entry.expected),
-		});
+		const references = referenceEntries(value.host);
+		await assertParitySuccess<unknown>(
+			value,
+			mode,
+			`inspect-${receipt.operationId}-${entry.action}`,
+			{
+				action: entry.action,
+				...(entry.action === "operation" ? { operation_id: receipt.operationId } : {}),
+			},
+			entry.companion,
+		);
+		expect(referenceEntries(value.host)).toStrictEqual(references);
 	}, Promise.resolve());
+	await assertParitySuccess(
+		value,
+		mode,
+		`inspect-${receipt.operationId}-reconcile`,
+		{ action: "reconcile", operation_id: receipt.operationId },
+		() => client.reconcile(receipt.operationId),
+	);
 }
 function assertTranscript(session: ReadonlyDeep<AgentSession>, created: Readonly<ObservedOutput>) {
 	const path = session.sessionManager.getSessionFile();
@@ -694,18 +741,20 @@ async function observeWireCompletion(pending: Promise<ObservedOutput>, complete:
 	}
 }
 
-function assertPublishedWireTranscript(path: string, toolOutput: ReadonlyDeep<ObservedOutput>) {
+function assertWireTranscript(
+	path: string,
+	toolOutput: ReadonlyDeep<ObservedOutput>,
+	toolCallId = "parent/opaque|118",
+) {
 	const messages = SessionManager.open(path)
 		.buildSessionContext()
 		.messages.filter((message) => message.role === "toolResult");
-	const published = messages.find(
-		(message) => message.role === "toolResult" && message.toolCallId === "parent/opaque|118",
-	);
-	assert.ok(published?.role === "toolResult");
+	const persisted = messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCallId);
+	assert.ok(persisted?.role === "toolResult");
 	expect({
-		details: published.details,
-		content: published.content,
-		structured: Object.hasOwn(published, "structuredContent"),
+		details: persisted.details,
+		content: persisted.content,
+		structured: Object.hasOwn(persisted, "structuredContent"),
 	}).toStrictEqual({
 		details: toolOutput.result.details,
 		content: toolOutput.result.content,
@@ -771,7 +820,7 @@ async function verifyWirePublication({ mode, explicit }: { readonly mode: string
 	const path = value.host.runtime.session.sessionManager.getSessionFile();
 	assert.ok(path !== undefined);
 	if (mode !== "codemode") {
-		assertPublishedWireTranscript(path, toolOutput);
+		assertWireTranscript(path, toolOutput);
 	}
 }
 
@@ -1465,51 +1514,91 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		await expect(value.host.active().connect("artefact-tool").operations()).resolves.toStrictEqual([]);
 	});
 
-	it("returns canonical publication receipts through each recovery action", async () => {
-		const value = await fixture();
-		const client = value.host.active().connect("artefact-tool");
-		const createdId = resolveToolOperationKey(value.scope(), { toolCallId: "create-for-publication" }).operationId;
-		const { binding } = await client.create(
-			{ format: "html", title: "Published tool draft", description: "Recovery fixture", feedback: "pi" },
-			{ operationId: createdId },
-		);
-		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: "native-publication" });
-		const receipt = await client.publish(
-			{
-				bindingId: binding.id,
-				expectedBindingGeneration: binding.generation,
-				versionDescription: "First published version",
-				source: {
-					kind: "files",
-					files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Published</h1>" } }],
+	it.each(["direct", "nested", "codemode"])(
+		"returns canonical publication receipts through each recovery action via %s",
+		async (mode) => {
+			const value = await fixture();
+			const client = value.host.active().connect("artefact-tool");
+			const createdId = resolveToolOperationKey(value.scope(), { toolCallId: "create-for-publication" }).operationId;
+			const { binding } = await client.create(
+				{ format: "html", title: "Published tool draft", description: "Recovery fixture", feedback: "pi" },
+				{ operationId: createdId },
+			);
+			const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: "native-publication" });
+			const receipt = await client.publish(
+				{
+					bindingId: binding.id,
+					expectedBindingGeneration: binding.generation,
+					versionDescription: "First published version",
+					source: {
+						kind: "files",
+						files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Published</h1>" } }],
+					},
 				},
-			},
-			{ operationId },
-		);
-		const operation = await client.operation(operationId);
-		assert.equal(operation.kind, "publish");
-		assert.equal(operation.status, "committed");
-		assert.deepEqual(operation.receipt, receipt);
-		const cases = [
-			{ action: "operations", arguments: { action: "operations" }, value: { items: await client.operations() } },
-			{ action: "operation", arguments: { action: "operation", operation_id: operationId }, value: operation },
-			{ action: "reconcile", arguments: { action: "reconcile", operation_id: operationId }, value: operation },
-		];
-		await cases.reduce(async (previous, entry) => {
-			await previous;
-			const toolCallId = `publication-${entry.action}`;
-			const observed = await value.dispatch({ id: toolCallId, name: "artefact", arguments: entry.arguments });
-			const result = success(entry.action, entry.value);
-			expect({ isError: observed.isError, result: observed.result }).toStrictEqual({
-				isError: false,
-				result: {
-					content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
-					structuredContent: result,
-					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
-				},
+				{ operationId },
+			);
+			const operation = await client.operation(operationId);
+			assert.equal(operation.kind, "publish");
+			assert.equal(operation.status, "committed");
+			assert.deepEqual(operation.receipt, receipt);
+			await assertRecovery(value, receipt, mode);
+		},
+	);
+
+	it.each(["direct", "nested", "codemode"])(
+		"recovers committed-but-unrecorded operations with companion parity via %s",
+		async (mode) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => {
+				release.resolve();
+				return Promise.resolve();
 			});
-		}, Promise.resolve());
-	});
+			const value = await fixture({ store: { locks: committedCreateDrain(entered.resolve, release.promise) } });
+			const client = value.host.active().connect("artefact-tool");
+			const cancelled = new AbortController();
+			const pending = client.create(
+				{ format: "html", title: "Unrecorded recovery", description: "", feedback: "pi" },
+				{ operationId: explicitId, signal: cancelled.signal },
+			);
+			await entered.promise;
+			cancelled.abort();
+			release.resolve();
+			await pending;
+			const operation = committedBindingOperation(await client.operation(explicitId));
+			expect({ registry: operation.receipt.registry, references: referenceEntries(value.host) }).toStrictEqual({
+				registry: { status: "pending", recordId: operation.receipt.registry.recordId, reason: "unrecorded" },
+				references: [],
+			});
+			const { draft } = operation.receipt.binding;
+			assert.ok(draft);
+			await writeFile(join(draft.directory, "index.html"), "Dirty unrecorded draft");
+			await assertRecovery(value, operation.receipt, mode);
+			const recorded = {
+				...operation,
+				receipt: {
+					...operation.receipt,
+					registry: {
+						status: "recorded",
+						recordId: operation.receipt.registry.recordId,
+						persistence: "session-managed",
+					},
+				},
+			};
+			expect({
+				operation: await client.operation(explicitId),
+				bindings: await client.bindings(),
+				referenceCount: referenceEntries(value.host).length,
+				draft: await readFile(join(draft.directory, "index.html"), "utf8"),
+			}).toStrictEqual({
+				operation: recorded,
+				bindings: [operation.receipt.binding],
+				referenceCount: 1,
+				draft: "Dirty unrecorded draft",
+			});
+		},
+	);
 
 	it.each(["direct", "nested", "codemode"])(
 		"retains explicit operation_id and native/API parity via %s dispatch",
@@ -1536,6 +1625,7 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 			expect(toolOutput.result.structuredContent).toStrictEqual(expected);
 			expect(JSON.stringify(output.result.content)).toContain("schemaVersion");
 			expect(value.calls).toStrictEqual([expectedCall(mode, input)]);
+			await assertRecovery(value, operation.receipt, mode);
 		},
 	);
 
@@ -2047,68 +2137,142 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		expect(operation.status).toBe("committed");
 	});
 
-	it("dispatches reference/copy attachment and checkout without publishing or rerouting feedback", async () => {
-		const value = await fixture();
-		const [root] = value.host.roots;
-		assert.ok(root);
-		const source = await seedSource(await StoreRoot.open(root.path));
-		const attached = await value.dispatch({
-			id: "attach-reference",
-			name: "artefact",
-			arguments: { action: "attach", mode: "reference", ref: { ...source.first.version.ref } },
-		});
-		const receipt = await receiptFor(value, "attach-reference");
-		expect({ attached: attached.isError, output: attached.result.structuredContent }).toStrictEqual({
-			attached: false,
-			output: success("attach", receipt),
-		});
-		const checked = await value.dispatch({
-			id: "checkout",
-			name: "artefact",
-			arguments: {
-				action: "checkout",
+	it.each(["direct", "nested", "codemode"])(
+		"dispatches reference/copy attachment and checkout with companion parity via %s",
+		async (mode) => {
+			const value = await fixture();
+			const [root] = value.host.roots;
+			assert.ok(root);
+			const source = await seedSource(await StoreRoot.open(root.path));
+			const client = value.host.active().connect("artefact-tool");
+			const referenceId = newOperationId();
+			const reference = { mode: "reference", ref: { ...source.first.version.ref } } as const;
+			const receipt = await assertParitySuccess(
+				value,
+				mode,
+				"attach-reference",
+				{ action: "attach", ...reference, operation_id: referenceId },
+				() => client.attach({ ...reference, feedback: "pi" }, { operationId: referenceId }),
+			);
+			assert.ok(receipt.binding.draft);
+			const referenceAsset = await readFile(join(receipt.binding.draft.directory, "assets/binary.bin"));
+			expect({
+				artefactId: receipt.binding.artefactId,
+				selectedVersion: receipt.binding.selectedVersion,
+				sourceVersion: receipt.binding.draft.sourceVersion,
+				feedback: receipt.binding.feedback,
+				entry: await readFile(join(receipt.binding.draft.directory, source.entry), "utf8"),
+				asset: new Uint8Array(referenceAsset),
+			}).toStrictEqual({
+				artefactId: source.first.version.ref.artefactId,
+				selectedVersion: source.first.version.ref,
+				sourceVersion: source.first.version.ref,
+				feedback: { kind: "pi", sessionId: value.scope().sessionId, bindingId: receipt.binding.id },
+				entry: "<h1>Original immutable version</h1>",
+				asset: new Uint8Array([0, 255, 1, 128]),
+			});
+			await assertRecovery(value, receipt, mode);
+			await writeFile(join(receipt.binding.draft.directory, source.entry), "Dirty predecessor draft");
+
+			const checkoutId = newOperationId();
+			const checkout = {
 				bindingId: receipt.binding.id,
 				expectedBindingGeneration: receipt.binding.generation,
 				ref: { ...source.second.version.ref },
-			},
-		});
+			};
+			const checked = await assertParitySuccess(
+				value,
+				mode,
+				"checkout",
+				{ action: "checkout", ...checkout, operation_id: checkoutId },
+				() => client.checkout(checkout, { operationId: checkoutId }),
+			);
+			assert.ok(checked.binding.draft);
+			expect({
+				bindingId: checked.binding.id,
+				artefactId: checked.binding.artefactId,
+				selectedVersion: checked.binding.selectedVersion,
+				feedback: checked.binding.feedback,
+				newGeneration: checked.binding.generation !== receipt.binding.generation,
+				newDraft: checked.binding.draft.id !== receipt.binding.draft.id,
+				oldEntry: await readFile(join(receipt.binding.draft.directory, source.entry), "utf8"),
+				entry: await readFile(join(checked.binding.draft.directory, source.entry), "utf8"),
+			}).toStrictEqual({
+				bindingId: receipt.binding.id,
+				artefactId: receipt.binding.artefactId,
+				selectedVersion: source.second.version.ref,
+				feedback: receipt.binding.feedback,
+				newGeneration: true,
+				newDraft: true,
+				oldEntry: "Dirty predecessor draft",
+				entry: "<h1>New head</h1>",
+			});
+			await assertRecovery(value, checked, mode);
 
-		const checkReceipt = await receiptFor(value, "checkout");
-		expect({
-			isError: checked.isError,
-			selectedVersion: checkReceipt.binding.selectedVersion,
-			feedback: checkReceipt.binding.feedback,
-		}).toStrictEqual({
-			isError: false,
-			selectedVersion: source.second.version.ref,
-			feedback: receipt.binding.feedback,
-		});
-		const copy = await value.dispatch({
-			id: "attach-copy",
-			name: "artefact",
-			arguments: { action: "attach", mode: "copy", ref: { ...source.first.version.ref } },
-		});
-
-		const copyReceipt = await receiptFor(value, "attach-copy");
-		expect({
-			isError: copy.isError,
-			selected: Object.hasOwn(copyReceipt.binding, "selectedVersion"),
-			sameArtefact: copyReceipt.binding.artefactId === receipt.binding.artefactId,
-		}).toStrictEqual({ isError: false, selected: false, sameArtefact: false });
-		const operation: OperationReceipt = await value.host
-			.active()
-			.connect("artefact-tool")
-			.operation(copyReceipt.operationId);
-		expect(copy.result.structuredContent).toStrictEqual(success("attach", copyReceipt));
-		expect(operation).toStrictEqual({
-			operationId: copyReceipt.operationId,
-			origin: operation.origin,
-			requestDigest: operation.requestDigest,
-			kind: "attach",
-			status: "committed",
-			receipt: copyReceipt,
-		});
-	});
+			const copyId = newOperationId();
+			const copy = { mode: "copy", ref: { ...source.first.version.ref } } as const;
+			const copyReceipt = await assertParitySuccess(
+				value,
+				mode,
+				"attach-copy",
+				{ action: "attach", ...copy, operation_id: copyId },
+				() => client.attach({ ...copy, feedback: "pi" }, { operationId: copyId }),
+			);
+			assert.ok(copyReceipt.binding.draft);
+			const copyAsset = await readFile(join(copyReceipt.binding.draft.directory, "assets/binary.bin"));
+			expect({
+				selected: Object.hasOwn(copyReceipt.binding, "selectedVersion"),
+				sourceVersion: Object.hasOwn(copyReceipt.binding.draft, "sourceVersion"),
+				newArtefact: copyReceipt.binding.artefactId !== receipt.binding.artefactId,
+				newBinding: copyReceipt.binding.id !== receipt.binding.id,
+				newGeneration: copyReceipt.binding.generation !== receipt.binding.generation,
+				newDraft: copyReceipt.binding.draft.id !== receipt.binding.draft.id,
+				feedback: copyReceipt.binding.feedback,
+				versions: await client.versions({ artefactId: copyReceipt.binding.artefactId }),
+				entry: await readFile(join(copyReceipt.binding.draft.directory, source.entry), "utf8"),
+				asset: new Uint8Array(copyAsset),
+			}).toStrictEqual({
+				selected: false,
+				sourceVersion: false,
+				newArtefact: true,
+				newBinding: true,
+				newGeneration: true,
+				newDraft: true,
+				feedback: { kind: "pi", sessionId: value.scope().sessionId, bindingId: copyReceipt.binding.id },
+				versions: { items: [] },
+				entry: "<h1>Original immutable version</h1>",
+				asset: new Uint8Array([0, 255, 1, 128]),
+			});
+			await assertRecovery(value, copyReceipt, mode);
+			await writeFile(join(copyReceipt.binding.draft.directory, source.entry), "Dirty copy draft");
+			const beforeReplay = {
+				bindings: await client.bindings(),
+				operations: await client.operations(),
+				references: referenceEntries(value.host),
+			};
+			await assertParitySuccess(
+				value,
+				mode,
+				"attach-copy-replay",
+				{ action: "attach", ...copy, operation_id: copyId },
+				() => client.attach({ ...copy, feedback: "pi" }, { operationId: copyId }),
+			);
+			expect({
+				bindings: await client.bindings(),
+				operations: await client.operations(),
+				references: referenceEntries(value.host),
+			}).toStrictEqual(beforeReplay);
+			expect({
+				dirtyCopy: await readFile(join(copyReceipt.binding.draft.directory, source.entry), "utf8"),
+				oldEntry: await readFile(join(receipt.binding.draft.directory, source.entry), "utf8"),
+				sourceVersions: await client.versions({ artefactId: receipt.binding.artefactId }),
+			}).toStrictEqual({
+				dirtyCopy: "Dirty copy draft",
+				oldEntry: "Dirty predecessor draft",
+				sourceVersions: { items: [source.first.version, source.second.version] },
+			});
+		},
+	);
 
 	it("replays explicit mutation identities across calls and rejects conflicting reuse with a stable DTO", async () => {
 		const value = await fixture();
