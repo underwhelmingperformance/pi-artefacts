@@ -3,6 +3,59 @@ import { expect, test } from "@playwright/test";
 import { listenNodeLoopback, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
 import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
 
+test("keyboard file selection shows exact inert source and reports unsupported and binary files", async ({ page }) => {
+	const css = "/* Published styles */\r\nbody > p { color: blue; }";
+	const snapshot = publishedPreviewFixture("<h1>Published entry</h1>", [
+		{ path: "styles/theme.css", mediaType: "text/css", data: css },
+		{ path: "images/logo.png", mediaType: "image/png", data: new Uint8Array([137, 80, 78, 71]) },
+		{ path: "data.txt", mediaType: "text/plain", data: new Uint8Array([0xff]) },
+	]);
+	const preview = await startNodeInertPreview(snapshot.version.ref, {
+		readPublished: () => Promise.resolve(snapshot),
+	});
+	try {
+		await page.goto(preview.url);
+		const links = page.getByRole("navigation", { name: "Published files" }).getByRole("link");
+		await page.keyboard.press("Tab");
+		await expect(links.nth(0)).toBeFocused();
+		await page.keyboard.press("Tab");
+		await expect(links.nth(1)).toBeFocused();
+		await page.keyboard.press("Enter");
+		await expect(links.nth(1)).toHaveAttribute("aria-current", "page");
+		await expect(page.frameLocator("iframe").locator("code")).toHaveText(css);
+		expect(await page.frameLocator("iframe").locator("code").textContent()).toBe(css);
+		await expect(page.frameLocator("iframe").locator("body *")).toHaveCount(2);
+		expect(await page.locator("iframe").getAttribute("sandbox")).toBe("");
+		expect(
+			await page
+				.frameLocator("iframe")
+				.locator("body")
+				.evaluate(() => globalThis.origin),
+		).toBe("null");
+		await page.getByRole("link", { name: "images/logo.png", exact: true }).focus();
+		await page.keyboard.press("Enter");
+		await expect(page.getByRole("link", { name: "images/logo.png", exact: true })).toHaveAttribute(
+			"aria-current",
+			"page",
+		);
+		await expect(page.frameLocator("iframe").getByRole("status")).toHaveText(
+			"Unsupported file type (image/png); source is unavailable.",
+		);
+		await page.getByRole("link", { name: "data.txt", exact: true }).focus();
+		await page.keyboard.press("Enter");
+		await expect(page.getByRole("link", { name: "data.txt", exact: true })).toHaveAttribute("aria-current", "page");
+		await expect(page.frameLocator("iframe").getByRole("status")).toHaveText(
+			"Binary or invalid UTF-8 file; source is unavailable.",
+		);
+		await page.getByRole("link", { name: "index.html", exact: true }).focus();
+		await page.keyboard.press("Enter");
+		await expect(page).toHaveURL(preview.url);
+		await expect(page.frameLocator("iframe").locator("code")).toHaveText("<h1>Published entry</h1>");
+	} finally {
+		await preview.close();
+	}
+});
+
 test("exact published source stays inert in an opaque frame and on direct navigation", async ({ page, context }) => {
 	const canaryRequests: string[] = [];
 	const canary = await listenNodeLoopback((request) => {

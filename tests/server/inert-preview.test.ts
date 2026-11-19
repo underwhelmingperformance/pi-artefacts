@@ -47,7 +47,131 @@ function failSecondListener(listen: LoopbackListener, error: Readonly<Error>): L
 }
 
 describe(startInertPreview, () => {
-	it("reads only the exact entry and detaches the target and bytes", async () => {
+	it("selects exact immutable files through finite routes from one bounded detached snapshot", async () => {
+		const snapshot = publishedPreviewFixture("<h1>Entry</h1>", [
+			{ path: "styles/theme.css", mediaType: "text/css", data: "body > p { color: red; }\r\n" },
+			{ path: "images/logo.png", mediaType: "image/png", data: Buffer.from([137, 80, 78, 71]) },
+			{ path: "data.txt", mediaType: "text/plain", data: Buffer.from([0xff]) },
+		]);
+		const sockets = listeners();
+		const calls: unknown[] = [];
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: (input) => {
+				calls.push(structuredClone(input));
+				return Promise.resolve(snapshot);
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		snapshot.files[1]!.data.fill(0);
+		Object.assign(snapshot.version.files[1]!, { path: "changed.css" });
+		const selected = sockets.request(0, preview.url, { target: `/p/${capability}/viewer?file=1` });
+		const content = sockets.request(1, previewContentUrl(selected.body), {
+			target: `/p/${capability}/index.html?file=1`,
+		});
+		expect(calls).toStrictEqual([{ ref: snapshot.version.ref, limitBytes: 16 * 1024 * 1024 }]);
+		expect(selected.status).toBe(200);
+		expect(selected.body).toContain('aria-label="Published files"');
+		expect(selected.body).toContain('aria-current="page">styles/theme.css</a>');
+		expect(content.body).toContain("body &gt; p { color: red; }&#13;\n");
+		for (const [index, message] of [
+			[2, "Unsupported file type"],
+			[3, "Binary or invalid UTF-8 file"],
+		] as const) {
+			const shell = sockets.request(0, preview.url, { target: `/p/${capability}/viewer?file=${index}` });
+			expect(shell.body).toContain(message);
+		}
+		for (const target of [
+			`/p/${capability}/viewer?file=01`,
+			`/p/${capability}/viewer?file=4`,
+			`/p/${capability}/viewer?file=1&active=true`,
+		]) {
+			expect(sockets.request(0, preview.url, { target }).status).toBe(404);
+		}
+		await preview.close();
+	});
+
+	it.each([
+		(snapshot: CheckedPublishedSnapshot) => ({ ...snapshot, truncated: true }),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			version: { ...snapshot.version, createdAt: "Invalid timestamp" },
+		}),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			version: { ...snapshot.version, ref: { ...snapshot.version.ref, version: 2 } },
+		}),
+		(snapshot: CheckedPublishedSnapshot) => ({ ...snapshot, files: [] }),
+		(snapshot: CheckedPublishedSnapshot) => ({ ...snapshot, files: [...snapshot.files, ...snapshot.files] }),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			files: [{ info: { ...snapshot.files[0]!.info, path: "index.html" }, data: snapshot.files[0]!.data }],
+		}),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			files: [{ info: { ...snapshot.files[0]!.info, path: "unexpected.css" }, data: snapshot.files[0]!.data }],
+		}),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			files: [{ info: { ...snapshot.files[0]!.info, mediaType: "text/plain" }, data: snapshot.files[0]!.data }],
+		}),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			files: [{ info: snapshot.files[0]!.info, data: new Uint8Array(new SharedArrayBuffer(3)) }],
+		}),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			files: [{ info: snapshot.files[0]!.info, data: Buffer.from("bad") }],
+		}),
+		(snapshot: CheckedPublishedSnapshot) => ({
+			...snapshot,
+			files: [{ info: snapshot.files[0]!.info, data: Buffer.from("longer") }],
+		}),
+	])("rejects mismatched or incomplete snapshot members before listening: %j", async (change) => {
+		const snapshot = publishedPreviewFixture("entry", [{ path: "style.css", mediaType: "text/css", data: "css" }]);
+		const calls: unknown[] = [];
+		const changed = change({ ...snapshot, files: [snapshot.files[1]!] });
+		await expect(
+			startInertPreview(snapshot.version.ref, {
+				readPublished: () => Promise.resolve({ ...changed, files: [snapshot.files[0]!, ...changed.files] }),
+				listen: () => {
+					calls.push("listen");
+					throw new Error("Unexpected listener");
+				},
+				capability: () => capability,
+			}),
+		).rejects.toMatchObject({ name: "InertPreviewError" });
+		expect(calls).toStrictEqual([]);
+	});
+
+	it.each([
+		{ path: "notes.txt", mediaType: "text/plain", bytes: 16 * 1024 * 1024 + 1, sha256: "a".repeat(64) },
+		{ path: "notes.txt", mediaType: "text/plain", bytes: -1, sha256: "a".repeat(64) },
+		{ path: "notes.txt", mediaType: "text/plain", bytes: 0, sha256: "invalid digest" },
+		{ path: "index.html", mediaType: "text/html", bytes: 0, sha256: "a".repeat(64) },
+	])("rejects invalid immutable file metadata before listening: %j", async (info) => {
+		const snapshot = publishedPreviewFixture("entry");
+		const calls: unknown[] = [];
+		await expect(
+			startInertPreview(snapshot.version.ref, {
+				readPublished: (input) => {
+					calls.push(structuredClone(input));
+					return Promise.resolve({
+						...snapshot,
+						version: { ...snapshot.version, files: [...snapshot.version.files, info] },
+					});
+				},
+				listen: () => {
+					calls.push("listen");
+					throw new Error("Unexpected listener");
+				},
+				capability: () => capability,
+			}),
+		).rejects.toMatchObject({ name: "InertPreviewError" });
+		expect(calls).toStrictEqual([{ ref: snapshot.version.ref, limitBytes: 16 * 1024 * 1024 }]);
+	});
+
+	it("reads the exact version once and detaches the target and bytes", async () => {
 		const snapshot = publishedPreviewFixture("<script>alert('authored')</script>\r\n& source");
 		const ref = { ...snapshot.version.ref };
 		const expectedRef = structuredClone(ref);
@@ -67,7 +191,7 @@ describe(startInertPreview, () => {
 		const contentUrl = previewContentUrl(shell.body);
 		const content = sockets.request(1, contentUrl);
 		expect({ calls, ref: preview.ref, execution: preview.execution, contentUrl }).toStrictEqual({
-			calls: [{ ref: expectedRef, paths: ["index.html"] }],
+			calls: [{ ref: expectedRef, limitBytes: 16 * 1024 * 1024 }],
 			ref: expectedRef,
 			execution: { status: "inert", reason: "Escaped source only; authored content is not rendered." },
 			contentUrl: `http://127.0.0.1:41001/p/${capability}/index.html`,
@@ -181,18 +305,17 @@ describe(startInertPreview, () => {
 	});
 
 	it.each([Buffer.from([0xff]), Buffer.from([0xc0, 0x80]), Buffer.from([0xe2, 0x82]), Buffer.from("\0")])(
-		"rejects invalid fallback text even with matching published byte evidence: %j",
+		"reports binary or invalid UTF-8 text with matching published byte evidence: %j",
 		async (data) => {
 			const snapshot = publishedPreviewFixture(data);
 			const sockets = listeners();
-			await expect(
-				startInertPreview(snapshot.version.ref, {
-					readPublished: () => Promise.resolve(snapshot),
-					listen: sockets.listen,
-					capability: () => capability,
-				}),
-			).rejects.toMatchObject({ name: "InertPreviewError" });
-			expect(sockets.closed).toStrictEqual([]);
+			const preview = await startInertPreview(snapshot.version.ref, {
+				readPublished: () => Promise.resolve(snapshot),
+				listen: sockets.listen,
+				capability: () => capability,
+			});
+			expect(sockets.request(0, preview.url).body).toContain("Binary or invalid UTF-8 file");
+			await preview.close();
 		},
 	);
 

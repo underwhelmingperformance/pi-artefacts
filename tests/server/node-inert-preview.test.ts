@@ -72,6 +72,37 @@ function rejectedRequests(url: string, otherUrl: string): readonly Promise<HttpO
 }
 
 describe("node inert preview", () => {
+	it("serves selected files only at exact capability and Host targets on their assigned origin", async () => {
+		const snapshot = publishedPreviewFixture("<h1>Published entry</h1>", [
+			{ path: "notes & examples.txt", mediaType: "text/plain", data: "A < B & C\r\n" },
+		]);
+		const preview = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+		});
+		try {
+			const selectedUrl = `${preview.url}?file=1`;
+			const shell = await observe(selectedUrl, `${new URL(preview.url).pathname}?file=1`);
+			const contentUrl = previewContentUrl(shell.body);
+			const contentPath = `${new URL(contentUrl).pathname}?file=1`;
+			const content = await observe(contentUrl, contentPath);
+			expect([shell.status, content.status]).toStrictEqual([200, 200]);
+			expect(shell.body).toContain('aria-current="page">notes &amp; examples.txt</a>');
+			expect(content.body).toContain("A &lt; B &amp; C&#13;\n");
+			const rejected = await Promise.all([
+				observe(selectedUrl, contentPath),
+				observe(contentUrl, `${new URL(preview.url).pathname}?file=1`),
+				observe(contentUrl, contentPath, ["Host", "localhost"]),
+				observe(contentUrl, contentPath, ["Host", new URL(contentUrl).host, "Host", new URL(contentUrl).host]),
+				observe(contentUrl, `${contentPath}&active=true`),
+				observe(contentUrl, contentPath, undefined, "POST"),
+				observe(contentUrl, contentPath.replace("file=1", "file=0")),
+			]);
+			expect(rejected.map((result) => result.status)).toStrictEqual([404, 404, 404, 404, 404, 404, 404]);
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("serves only exact per-origin capability routes over independent real loopback connections", async () => {
 		const snapshot = publishedPreviewFixture('<svg onload="alert(1)"><a href="https://example.invalid">link</a></svg>');
 		const preview = await startNodeInertPreview(snapshot.version.ref, {

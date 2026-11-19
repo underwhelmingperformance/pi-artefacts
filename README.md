@@ -525,16 +525,26 @@ await preview.close();
 ```
 
 The reader must verify actual published manifest membership and snapshot bytes; drafts, selected-head substitution and
-arbitrary file reads are not valid adapters. The consumer requests only `index.html`, rejects a different version,
-truncation, invalid UTF-8 and NUL characters, checks the entry against its manifest metadata and digest, and detaches
-the bytes before listening. The published source is never rewritten. The fallback displays escaped source, including
-literal entities and carriage returns; it does not render authored HTML. No publication assets or library routes exist.
+arbitrary file reads are not valid adapters. The consumer requests one complete snapshot with an explicit 16 MiB byte
+limit, checking the complete immutable version metadata under the existing 200-file/16 MiB limits. Each member must
+match its exact metadata, byte length and digest. A different version, invalid metadata, truncation, missing or
+duplicate members and shared byte buffers fail closed before listening. The concrete `PublishedReads` adapter verifies
+the entire version and library bundle once per preview, including unsupported members. Only detached metadata and
+bounded escaped supported text are retained; navigation requires no further storage reads.
+
+The default URL still shows `index.html`. A labelled file navigation list uses ordinary keyboard-accessible links and
+marks the current file. Text HTML, CSS, JavaScript, Markdown, plain text, JSON and SVG members display only escaped
+source, including literal entities and carriage returns. Unsupported media types and binary/invalid UTF-8 text have an
+explicit unavailable message; unsupported member bytes are verified but not retained or exposed by the preview. The
+published source is never rewritten or actively rendered. There are no raw-file, filesystem, publication-asset or
+library routes.
 
 Each preview binds two independent ephemeral IPv4 loopback listeners: trusted shell and content. A fresh random 256-bit
 capability scopes exactly one version and those listeners' lifetime. Only the exact GET target and one exact numeric
-Host are accepted; queries, encoded aliases, absolute request targets, other methods and cross-origin route reuse fail
-closed. The URL is a bearer capability for **inert source**, not a grant of execution. Keep it private; there is no
-ordinary-browser attestation, cookie, CORS API or execution activation parameter.
+Host are accepted. File selection admits only precomputed `?file=N` targets for the displayed members; filenames never
+become request paths. Other queries, encoded aliases, absolute request targets, other methods and cross-origin route
+reuse fail closed. The URL is a bearer capability for **inert source**, not a grant of execution. Keep it private; there
+is no ordinary-browser attestation, cookie, CORS API or execution activation parameter.
 
 All application responses use `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
 `X-Content-Type-Options: nosniff`. Success is UTF-8 HTML; errors are fixed UTF-8 plain text, never authored data. The
@@ -551,9 +561,10 @@ failure closes any listener already created. The caller owns teardown; the retur
 retain mutable reader objects or require continued storage access.
 
 Unit tests use injected readers/listeners, real loopback tests independently exercise route rejection and incomplete
-socket teardown, and Playwright observes literal hostile source, opaque-origin isolation, absent authored requests and
-listener closure. These tests verify inert serving only. Active browser preview requires separate verification of
-browser policy enforcement, preflight in the content frame and network restrictions for locked browser profiles.
+socket teardown, and Playwright checks ordinary keyboard file selection, unavailable-file messages, literal escaped
+source, opaque-origin isolation, absent authored requests and listener closure. These tests verify inert serving only.
+Active browser preview requires separate verification of browser policy enforcement, preflight in the content frame and
+network restrictions for locked browser profiles.
 
 ## Licence
 

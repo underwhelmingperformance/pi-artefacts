@@ -48,7 +48,10 @@ export class PublishedReads {
 			) {
 				throw new InputValidationError("Read does not match the pinned manifest member");
 			}
-			await new LibraryBundles(this.#root).open(pin.libraryBundleId, scope);
+			await new LibraryBundles(this.#root, undefined, this.#io === undefined ? {} : { read: this.#io }).open(
+				pin.libraryBundleId,
+				scope,
+			);
 			const ancestor = await ManagedDirectory.admit(this.#root.path);
 			const artefacts = await ancestor.child("artefacts");
 			const artefact = await artefacts.child(input.ref.artefactId);

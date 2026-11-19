@@ -2,9 +2,12 @@
 
 import { Buffer, isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { parseVersionRef } from "../api/identifiers.ts";
-import type { ExecutionState, ReadSnapshot, VersionRef } from "../api/types.ts";
+import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
+import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
+import { decodeVersionInfo } from "../domain/storage-model.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	readonly files: readonly {
@@ -13,11 +16,11 @@ export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	}[];
 };
 
-/** The adapter must use checked published-snapshot authority, never draft or arbitrary filesystem reads. */
+/** Return one complete bounded checked publication, never draft or arbitrary filesystem reads. */
 export interface CheckedPublishedReader {
 	readonly readPublished: (input: {
 		readonly ref: VersionRef;
-		readonly paths: readonly ["index.html"];
+		readonly limitBytes: number;
 	}) => Promise<CheckedPublishedSnapshot>;
 }
 
@@ -86,35 +89,94 @@ function escapeSource(value: string): string {
 		.replaceAll("\r", "&#13;");
 }
 
-function checkedSource(snapshot: CheckedPublishedSnapshot, ref: VersionRef): string {
-	const [file] = snapshot.files;
-	const manifest = snapshot.version.files.find((entry) => entry.path === "index.html");
-	if (
-		snapshot.truncated ||
-		snapshot.version.ref.artefactId !== ref.artefactId ||
-		snapshot.version.ref.version !== ref.version ||
-		snapshot.files.length !== 1 ||
-		file?.info.path !== "index.html" ||
-		file.info.mediaType !== "text/html" ||
-		manifest === undefined ||
-		file.info.mediaType !== manifest.mediaType ||
-		file.info.bytes !== manifest.bytes ||
-		file.info.sha256 !== manifest.sha256 ||
-		!(file.data instanceof Uint8Array) ||
-		file.data.buffer instanceof SharedArrayBuffer
-	) {
-		throw new InertPreviewError("An exact, complete published index.html snapshot is required.");
+type FileSource =
+	| { readonly kind: "text"; readonly source: string }
+	| { readonly kind: "unavailable"; readonly reason: string };
+
+interface PublishedSource {
+	readonly info: FileInfo;
+	readonly content: FileSource;
+}
+
+const sourceMediaTypes = new Set([
+	"text/html",
+	"text/css",
+	"text/javascript",
+	"text/plain",
+	"text/markdown",
+	"application/json",
+	"image/svg+xml",
+]);
+
+function checkedVersion(snapshot: CheckedPublishedSnapshot, ref: VersionRef): VersionInfo {
+	try {
+		const version = decodeVersionInfo(snapshot.version);
+		if (version.ref.artefactId !== ref.artefactId || version.ref.version !== ref.version) {
+			throw new InertPreviewError("An exact published version is required.");
+		}
+		return version;
+	} catch (error) {
+		throw new InertPreviewError("Invalid published file metadata.", { cause: error });
 	}
-	const bytes = Buffer.from(file.data);
-	if (
-		bytes.byteLength !== manifest.bytes ||
-		createHash("sha256").update(bytes).digest("hex") !== manifest.sha256 ||
-		!isUtf8(bytes) ||
-		bytes.includes(0)
-	) {
-		throw new InertPreviewError("Published source is not complete, valid UTF-8 text without NUL characters.");
+}
+
+function detachedSourceBytes(data: Readonly<Uint8Array>, expectedBytes: number): Buffer {
+	try {
+		const view = inspectByteView(data);
+		if (view.bytes !== expectedBytes) {
+			throw new InertPreviewError("Published source byte length differs from its metadata.");
+		}
+		return Buffer.from(new Uint8Array(view.data));
+	} catch (error) {
+		throw new InertPreviewError("Published source must contain bounded, detached bytes.", { cause: error });
 	}
-	return escapeSource(bytes.toString("utf8"));
+}
+
+function checkedSource(file: CheckedPublishedSnapshot["files"][number] | undefined, info: FileInfo): FileSource {
+	if (file === undefined || !isDeepStrictEqual(file.info, info)) {
+		throw new InertPreviewError("An exact, complete published file snapshot is required.");
+	}
+	const bytes = detachedSourceBytes(file.data, info.bytes);
+	if (createHash("sha256").update(bytes).digest("hex") !== info.sha256) {
+		throw new InertPreviewError("Published source digest differs from its metadata.");
+	}
+	if (!sourceMediaTypes.has(info.mediaType)) {
+		return {
+			kind: "unavailable",
+			reason: `Unsupported file type (${info.mediaType}); source is unavailable.`,
+		};
+	}
+	if (!isUtf8(bytes) || bytes.some((byte) => byte === 127 || (byte < 32 && ![9, 10, 12, 13].includes(byte)))) {
+		return { kind: "unavailable", reason: "Binary or invalid UTF-8 file; source is unavailable." };
+	}
+	return { kind: "text", source: escapeSource(bytes.toString("utf8")) };
+}
+
+async function readSources(ref: VersionRef, reader: CheckedPublishedReader): Promise<readonly PublishedSource[]> {
+	const snapshot = await reader.readPublished({
+		ref: { ...ref },
+		limitBytes: DEFAULT_FILE_INPUT_LIMITS.versionBytes,
+	});
+	const version = checkedVersion(snapshot, ref);
+	const index = version.files.find((info) => info.path === "index.html");
+	if (index?.mediaType !== "text/html") {
+		throw new InertPreviewError("Published index.html metadata is required.");
+	}
+	if (snapshot.truncated || snapshot.files.length !== version.files.length) {
+		throw new InertPreviewError("An exact, complete published version snapshot is required.");
+	}
+	const files = new Map(snapshot.files.map((file) => [file.info.path, file]));
+	if (files.size !== version.files.length) {
+		throw new InertPreviewError("Duplicate published snapshot members.");
+	}
+	return [index, ...version.files.filter((info) => info.path !== "index.html")].map((info) => ({
+		info,
+		content: checkedSource(files.get(info.path), info),
+	}));
+}
+
+function selectionPath(path: string, index: number): string {
+	return index === 0 ? path : `${path}?file=${index}`;
 }
 
 function checkedOrigin(listener: PreviewListener): string {
@@ -142,14 +204,14 @@ async function closeListeners(listeners: readonly PreviewListener[]): Promise<vo
 	}
 }
 
-/** One immutable version, one capability, two private origins; no active rendering or source/asset routes. */
+/** One immutable version, one capability, two private origins; no active rendering or raw-file/asset routes. */
 export async function startInertPreview(value: unknown, dependencies: InertPreviewDependencies): Promise<InertPreview> {
 	const parsed = parseVersionRef(value);
 	if (!parsed.ok) {
 		throw new InertPreviewError(parsed.error.message);
 	}
 	const ref = parsed.value;
-	const source = checkedSource(await dependencies.readPublished({ ref: { ...ref }, paths: ["index.html"] }), ref);
+	const sources = await readSources(ref, dependencies);
 	const capability = dependencies.capability();
 	if (!/^[0-9a-f]{64}$/u.test(capability)) {
 		throw new InertPreviewError("Invalid preview capability.");
@@ -160,40 +222,65 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	let ready = false;
 	let shellHost = "";
 	let contentHost = "";
-	let shellResponse = response(404, "Not found");
-	let contentResponse = response(404, "Not found");
-	function route(host: string, path: string, document: PreviewResponse, request: PreviewRequest): PreviewResponse {
+	const shellResponses = new Map<string, PreviewResponse>();
+	const contentResponses = new Map<string, PreviewResponse>();
+	function route(
+		host: string,
+		documents: ReadonlyMap<string, PreviewResponse>,
+		request: PreviewRequest,
+	): PreviewResponse {
+		const document = documents.get(request.target);
 		if (
 			!ready ||
 			request.method !== "GET" ||
 			request.hosts.length !== 1 ||
 			request.hosts[0] !== host ||
-			request.target !== path
+			document === undefined
 		) {
 			return response(404, "Not found");
 		}
 		return { ...document, headers: { ...document.headers } };
 	}
 	try {
-		const shell = await dependencies.listen((request) => route(shellHost, shellPath, shellResponse, request));
+		const shell = await dependencies.listen((request) => route(shellHost, shellResponses, request));
 		listeners.push(shell);
 		shellHost = checkedOrigin(shell);
-		const content = await dependencies.listen((request) => route(contentHost, contentPath, contentResponse, request));
+		const content = await dependencies.listen((request) => route(contentHost, contentResponses, request));
 		listeners.push(content);
 		contentHost = checkedOrigin(content);
 		if (shell.origin === content.origin) {
 			throw new InertPreviewError("Trusted and content origins must differ.");
 		}
-		contentResponse = response(
-			200,
-			`<!doctype html><html lang="en"><meta charset="utf-8"><title>Inert published source</title><body><pre><code>${source}</code></pre></body></html>`,
-			`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
-		);
-		shellResponse = response(
-			200,
-			`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview</title><body><h1>Inert artefact preview</h1><p>Version ${ref.version}. Escaped source only. Authored content is not rendered.</p><iframe title="Published source" sandbox="" referrerpolicy="no-referrer" src="${content.origin}${contentPath}"></iframe></body></html>`,
-			`default-src 'none'; frame-src ${content.origin}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
-		);
+		for (const [index, selected] of sources.entries()) {
+			const navigation = sources
+				.map(
+					(file, candidate) =>
+						`<li><a href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
+				)
+				.join("");
+			const source =
+				selected.content.kind === "text"
+					? `<pre><code>${selected.content.source}</code></pre>`
+					: `<p role="status">${escapeSource(selected.content.reason)}</p>`;
+			const status =
+				selected.content.kind === "unavailable" ? `<p role="status">${escapeSource(selected.content.reason)}</p>` : "";
+			contentResponses.set(
+				selectionPath(contentPath, index),
+				response(
+					200,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><title>Inert published source: ${escapeSource(selected.info.path)}</title><body>${source}</body></html>`,
+					`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
+				),
+			);
+			shellResponses.set(
+				selectionPath(shellPath, index),
+				response(
+					200,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Escaped source only. Authored content is not rendered.</p><nav aria-label="Published files"><ul>${navigation}</ul></nav><h2>${escapeSource(selected.info.path)}</h2>${status}<iframe title="Published source" sandbox="" referrerpolicy="no-referrer" src="${content.origin}${selectionPath(contentPath, index)}"></iframe></main></body></html>`,
+					`default-src 'none'; frame-src ${content.origin}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+				),
+			);
+		}
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
 		return {
