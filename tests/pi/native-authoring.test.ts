@@ -169,6 +169,23 @@ describe("native Pi authoring", () => {
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
 	});
 
+	it("adds HTML authoring guidance only while the artefact tool is active", async () => {
+		const { host, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const authoring = "Author artefacts as HTML with `index.html` at the root of the draft.";
+		const recovery = "If a tool response is lost, inspect `bindings` and `operations` before repeating a mutation.";
+		const hostGuidance = "Show file paths clearly when working with files";
+		session.setActiveToolsByName(["artefact"]);
+		const active = session.systemPrompt;
+		session.setActiveToolsByName([]);
+		const inactive = session.systemPrompt;
+		expect({
+			active: [authoring, recovery, hostGuidance].map((guideline) => active.includes(guideline)),
+			inactive: [authoring, recovery, hostGuidance].map((guideline) => inactive.includes(guideline)),
+		}).toStrictEqual({ active: [true, true, true], inactive: [false, false, true] });
+		unsubscribe();
+	});
+
 	it("registers the tool against the admitted store and replays the same operation after reload", async () => {
 		const { host, roots, unsubscribe } = await fixture();
 		const { session } = host.runtime;

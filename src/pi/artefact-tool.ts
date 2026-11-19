@@ -189,6 +189,12 @@ export function registerArtefactTool(
 		name: "artefact",
 		label: "Artefact",
 		namespace: { name: "pi-artefacts", description: "Local HTML artefact authoring" },
+		promptSnippet: "Create and recover local HTML artefact drafts",
+		promptGuidelines: [
+			"Author artefacts as HTML with `index.html` at the root of the draft.",
+			"Use the draft directory from the tool result. Keep supporting files inside it and use relative paths in the HTML.",
+			"If a tool response is lost, inspect `bindings` and `operations` before repeating a mutation.",
+		],
 		description:
 			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Inspect bindings and operations, or reconcile a known operation. Use Pi file tools on the returned authoring paths. Reuse operation_id when retrying a mutation.",
 		parameters: artefactToolParameters,
