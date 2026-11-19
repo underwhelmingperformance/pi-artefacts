@@ -42,13 +42,14 @@ import { Publications } from "../storage/publications.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import type { PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
+import {
+	draftInheritanceRequest,
+	inheritanceConsumer,
+	inheritanceOperation,
+	sourceAdopted,
+} from "./binding-inheritance.ts";
 import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
 import { PiPublicationRegistryAppend } from "./publication-registry.ts";
-import {
-	publishedInheritanceOperation,
-	publishedSourceAdopted,
-	PUBLISHED_INHERITANCE_CONSUMER,
-} from "./published-binding-inheritance.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import {
 	bindingMutationRecordId,
@@ -76,6 +77,7 @@ export type PiAuthoringService = Pick<
 	AuthoringService,
 	| "create"
 	| "attach"
+	| "attachDraft"
 	| "checkout"
 	| "publish"
 	| "read"
@@ -237,7 +239,7 @@ export class PiAuthoringRuntime {
 		const selected = await root.run((scope) => this.#project(branch, revision, scope), this.#lifetime.signal);
 		try {
 			if (selected !== undefined) {
-				await this.#inheritPublished(root, selected.branch, revision);
+				await this.#inheritBindings(root, selected.branch, revision);
 			}
 		} finally {
 			this.requestReconciliation();
@@ -660,7 +662,7 @@ export class PiAuthoringRuntime {
 		}
 	}
 
-	async #inheritPublished(
+	async #inheritBindings(
 		root: StoreRoot,
 		branch: PiRegistryBranch,
 		revision: number,
@@ -676,21 +678,20 @@ export class PiAuthoringRuntime {
 				if (revision !== this.#revision || this.#lifetime.signal.aborted) {
 					throw new AuthoringAdmissionError("stale_runtime");
 				}
-				if (
-					source.binding.selectedVersion === undefined ||
-					publishedSourceAdopted(root.identity.storageId, source, branch)
-				) {
+				if (sourceAdopted(root.identity.storageId, source, branch)) {
 					return false;
 				}
 				const service = this.#service;
 				if (!service) {
 					throw new AuthoringAdmissionError("stale_runtime");
 				}
-				const operation = publishedInheritanceOperation(root.identity.storageId, branch.sessionId, source);
+				const operation = inheritanceOperation(root.identity.storageId, branch.sessionId, source);
 				const signal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal]);
-				const context = this.#context(PUBLISHED_INHERITANCE_CONSUMER, signal, branch);
+				const context = this.#context(inheritanceConsumer(source), signal, branch);
 				let { origin } = context;
 				try {
+					// Earlier adoptions may have appended references in this pass; eligibility needs checked ancestry.
+					await root.run((scope) => context.bindings(scope), context.signal);
 					try {
 						// Replay keeps the canonical destination admission, never the foreign source's ancestry alone.
 						({ origin } = await service.operation(context, operation.operationId));
@@ -706,17 +707,22 @@ export class PiAuthoringRuntime {
 					// Its own pending inspection must not request another immediate pass and reset backoff.
 					const attachmentContext: AuthoringContext =
 						recording === "immediate"
-							? context
+							? { ...context, origin }
 							: {
 									...context,
+									origin,
 									record: (record, _mode, recordingSignal) => context.record(record, "inspect", recordingSignal),
 									requestReconciliation: () => {},
 								};
-					await service.attach(
-						attachmentContext,
-						{ mode: "reference", ref: source.binding.selectedVersion, feedback: "pi" },
-						{ operationId: operation.operationId },
-					);
+					await (source.binding.selectedVersion === undefined
+						? service.attachDraft(attachmentContext, draftInheritanceRequest(source), {
+								operationId: operation.operationId,
+							})
+						: service.attach(
+								attachmentContext,
+								{ mode: "reference", ref: source.binding.selectedVersion, feedback: "pi" },
+								{ operationId: operation.operationId },
+							));
 					return false;
 				} catch (error) {
 					if (context.signal.aborted || revision !== this.#revision || !branchExtends(branch, branchOf(this.#ctx))) {
@@ -755,7 +761,7 @@ export class PiAuthoringRuntime {
 		if (selected === undefined || !this.#ready || !branchExtends(selected.branch, branchOf(this.#ctx))) {
 			return true;
 		}
-		const inheritedPending = await this.#inheritPublished(root, selected.branch, this.#revision, "deferred");
+		const inheritedPending = await this.#inheritBindings(root, selected.branch, this.#revision, "deferred");
 		const pending = await service.reconcilePending(this.#context("pi-artefacts:reconciliation", this.#lifetime.signal));
 		return inheritedPending || pending;
 	}

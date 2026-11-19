@@ -12,6 +12,7 @@ import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { PiAuthoringRuntime } from "../../src/pi/authoring-runtime.ts";
 import type { PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
+import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { bindingMutationRecordId, BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/binding-mutation-registry.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
@@ -844,7 +845,7 @@ describe("live Pi CREATE authoring", () => {
 		await expect(client.bindings()).resolves.toStrictEqual([receipt.binding, next.binding]);
 	});
 
-	it("reconstructs a labelled foreign fork as a source without adopting authority or dirty files", async () => {
+	it("adopts a labelled foreign draft into independent authority without changing the source", async () => {
 		const value = await fixture({ persistent: true });
 		const manager = activeManager(value);
 		const target = manager.appendCustomEntry("target", {});
@@ -860,8 +861,17 @@ describe("live Pi CREATE authoring", () => {
 		manager.appendMessage({ role: "user", content: "Flush", timestamp: 0 });
 		await value.runtime.fork(selected, { position: "at" });
 		const forked = value.active().connect("companion");
+		const [adoption] = await value.active().connect(UNPUBLISHED_INHERITANCE_CONSUMER).operations();
+		assert.ok(adoption?.status === "committed");
+		assert.ok(adoption.kind === "attach");
+		const inherited = adoption.receipt.binding;
+		assert.ok(inherited.draft);
 		expect({
 			bindings: await forked.bindings(),
+			sameBinding: inherited.id === receipt.binding.id,
+			sameArtefact: inherited.artefactId === receipt.binding.artefactId,
+			copiedContent: await readFile(join(inherited.draft.directory, "index.html"), "utf8"),
+			feedback: inherited.feedback,
 			operations: await forked.operations(),
 			oldRevoked: client.signal.aborted,
 			missingLabel: activeManager(value)
@@ -869,12 +879,27 @@ describe("live Pi CREATE authoring", () => {
 				.some((entry) => entry.id === label),
 			reference: referenceEntries(value).map((entry) => entry.data),
 		}).toStrictEqual({
-			bindings: [],
+			bindings: [inherited],
+			sameBinding: false,
+			sameArtefact: false,
+			copiedContent: "Original dirty draft",
+			feedback: { kind: "pi", sessionId: activeManager(value).getSessionId(), bindingId: inherited.id },
 			operations: [],
 			oldRevoked: true,
 			missingLabel: false,
 			reference: [
 				{ schemaVersion: 1, kind: "create", operation: record.operation, recordId: receipt.registry.recordId },
+				{
+					schemaVersion: 1,
+					kind: "attach",
+					operation: {
+						storageId: record.operation.storageId,
+						sessionId: adoption.origin.sessionId,
+						consumerId: UNPUBLISHED_INHERITANCE_CONSUMER,
+						operationId: adoption.operationId,
+					},
+					recordId: adoption.receipt.registry.recordId,
+				},
 			],
 		});
 		const independent = await forked.create(request, { operationId: newOperationId() });

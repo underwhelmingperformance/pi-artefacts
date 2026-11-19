@@ -19,11 +19,7 @@ import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
-import {
-	DEFAULT_PUBLICATION_OPERATION_LIMITS,
-	PublicationNamespace,
-	PublicationOperationMissingError,
-} from "../../src/storage/publication-namespace.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
@@ -517,14 +513,14 @@ describe("live Pi reference authoring", () => {
 		await expect(current.reconcile(receipt.operationId)).rejects.toBeInstanceOf(AuthoringAdmissionError);
 	});
 
-	it("inspects pending reference without appending and excludes private draft COPY from the joined service", async () => {
+	it("inspects pending reference and native draft COPY without appending", async () => {
 		const { host, root, request } = await fixture();
 		vi.useFakeTimers();
 		const manager = host.runtime.session.sessionManager;
 		const client = host.active().connect("companion");
 		const copyId = newOperationId();
 		const sourceDraft = await root.run((scope) => new Drafts(root).create({ ...draftAccess, format: "html" }, scope));
-		await root.run((scope) =>
+		const copy = await root.run((scope) =>
 			new CopyAttachments(root, { validate: () => true, consume: () => {} }).attachDraft(
 				{
 					operationId: copyId,
@@ -556,24 +552,47 @@ describe("live Pi reference authoring", () => {
 		});
 		const inspection = await client.operation(receipt.operationId);
 		assertAttachment(inspection);
+		const copyInspection = await client.operation(copyId);
+		assertAttachment(copyInspection);
+		const operations = await client.operations();
 		expect({
 			inspection: inspection.receipt,
-			operations: await client.operations(),
+			copy: copyInspection.receipt,
+			operations: operations.toSorted((left, right) => left.operationId.localeCompare(right.operationId)),
 			calls: append.length,
 		}).toStrictEqual({
 			inspection: {
 				...receipt,
 				registry: { status: "pending", recordId: receipt.registry.recordId, reason: "unrecorded" },
 			},
-			operations: [inspection],
+			copy: {
+				operationId: copyId,
+				binding: copy.binding,
+				registry: { status: "pending", recordId: copyInspection.receipt.registry.recordId, reason: "unrecorded" },
+			},
+			operations: [inspection, copyInspection].toSorted((left, right) =>
+				left.operationId.localeCompare(right.operationId),
+			),
 			calls: 1,
 		});
-		await expect(client.operation(copyId)).rejects.toBeInstanceOf(PublicationOperationMissingError);
-		await expect(client.reconcile(copyId)).rejects.toBeInstanceOf(PublicationOperationMissingError);
+		await expect(client.reconcile(copyId)).resolves.toStrictEqual({
+			...copyInspection,
+			receipt: {
+				...copyInspection.receipt,
+				registry: {
+					status: "recorded",
+					recordId: copyInspection.receipt.registry.recordId,
+					persistence: "session-managed",
+				},
+			},
+		});
 		const pass = observePass(host);
 		await vi.advanceTimersByTimeAsync(0);
 		await pass;
-		await expect(client.bindings()).resolves.toStrictEqual([receipt.binding]);
+		const bindings = await client.bindings();
+		expect(bindings.toSorted((left, right) => left.id.localeCompare(right.id))).toStrictEqual(
+			[receipt.binding, copy.binding].toSorted((left, right) => left.id.localeCompare(right.id)),
+		);
 	});
 
 	it("recovers reserved reference with its original identities through explicit reconciliation", async () => {

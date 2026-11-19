@@ -21,8 +21,8 @@ import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { ownBindingCreate } from "../domain/binding-create.ts";
 import type { BindingCreateRecord, CreateOrigin } from "../domain/binding-create.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
-import { ownCopyAttachment } from "../domain/copy-attachment.ts";
-import type { CopyAttachmentRecord, PublishedCopyRequest } from "../domain/copy-attachment.ts";
+import { ownCopyAttachment, ownDraftCopyAttachment } from "../domain/copy-attachment.ts";
+import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { normaliseFilePath } from "../domain/file-path.ts";
 import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { OwnedFiles } from "../domain/owned-files.ts";
@@ -82,7 +82,7 @@ export type AuthoringRecord =
 	| StoredPublicationRecord
 	| BindingCheckoutRecord
 	| ReferenceAttachmentRecord
-	| (CopyAttachmentRecord & { readonly request: PublishedCopyRequest });
+	| CopyAttachmentRecord;
 
 function isAuthoringRecord(record: StoredOperation | undefined): record is AuthoringRecord {
 	return (
@@ -91,7 +91,7 @@ function isAuthoringRecord(record: StoredOperation | undefined): record is Autho
 			record.kind === "create" ||
 			record.kind === "checkout" ||
 			isReferenceAttachment(record) ||
-			(isCopyAttachment(record) && "ref" in record.request))
+			isCopyAttachment(record))
 	);
 }
 
@@ -270,10 +270,22 @@ export class AuthoringService {
 	}
 
 	attach(context: AuthoringContext, value: unknown, options: unknown): Promise<BindingReceipt> {
+		return this.#attach(context, value, options, false);
+	}
+
+	/** Native-only checked draft adoption; public attachment remains exact-version addressed. */
+	attachDraft(context: AuthoringContext, value: unknown, options: unknown): Promise<BindingReceipt> {
+		return this.#attach(context, value, options, true);
+	}
+
+	#attach(context: AuthoringContext, value: unknown, options: unknown, draft: boolean): Promise<BindingReceipt> {
 		const mutation = mutationOptions(options, context.signal);
-		const fields = validateInput(() => fixedDataFields(value, [["mode", "ref", "feedback"]]));
+		const fields = validateInput(() =>
+			fixedDataFields(value, [draft ? ["mode", "source", "feedback"] : ["mode", "ref", "feedback"]]),
+		);
 		const copy = fields.get("mode") === "copy";
-		const input = (copy ? ownCopyAttachment : ownReferenceAttachment)(
+		const ownCopy = draft ? ownDraftCopyAttachment : ownCopyAttachment;
+		const input = (copy ? ownCopy : ownReferenceAttachment)(
 			{ operationId: mutation.operationId, origin: context.origin, workspaceId: context.workspaceId, request: value },
 			this.#root.identity.storageId,
 		);
@@ -282,7 +294,7 @@ export class AuthoringService {
 			await context.bindings(scope);
 			this.#require(context);
 			let recordingMode: AuthoringRecordingMode = "explicit";
-			const record = await new (copy ? CopyAttachments : ReferenceAttachments)(
+			const attachments = new (copy ? CopyAttachments : ReferenceAttachments)(
 				this.#root,
 				{
 					validate: context.validate,
@@ -308,18 +320,16 @@ export class AuthoringService {
 					},
 				},
 				copy ? this.#copyNamespace : this.#referenceNamespace,
-			).attachRecord(
-				{
-					operationId: mutation.operationId,
-					origin: input.origin,
-					workspaceId: input.workspaceId,
-					request: input.request,
-				},
-				scope,
 			);
-			if (!isAuthoringRecord(record)) {
-				throw new InputValidationError("Expected a public attachment record");
-			}
+			const request = {
+				operationId: mutation.operationId,
+				origin: input.origin,
+				workspaceId: input.workspaceId,
+				request: input.request,
+			};
+			const record = await (draft && attachments instanceof CopyAttachments
+				? attachments.attachDraftRecord(request, scope)
+				: attachments.attachRecord(request, scope));
 			return this.#receipt(context, record, recordingMode, mutation.signal);
 		}, mutation.signal);
 	}
@@ -685,7 +695,9 @@ export class AuthoringService {
 		if (record.kind === "checkout") {
 			return this.checkout(scoped, record.request, options);
 		}
-		return this.attach(scoped, record.request, options);
+		return "source" in record.request
+			? this.attachDraft(scoped, record.request, options)
+			: this.attach(scoped, record.request, options);
 	}
 
 	/** Reread canonical records each time; no second receipt, binding or pending-operation store. */

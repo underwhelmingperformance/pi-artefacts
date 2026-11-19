@@ -10,7 +10,7 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationReceipt } from "../../src/api/types.ts";
 import { BindingCheckoutConflictError } from "../../src/domain/binding-checkout.ts";
 import { decodeReferenceAttachmentRecord } from "../../src/domain/reference-attachment.ts";
-import { PUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/published-binding-inheritance.ts";
+import { PUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { Drafts } from "../../src/storage/drafts.ts";

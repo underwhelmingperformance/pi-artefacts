@@ -117,7 +117,12 @@ export class CopyAttachments {
 
 	/** Private inheritance entry; public AttachInput remains version-addressed. */
 	attachDraft(value: unknown, admission: LockScope): Promise<CommittedBinding> {
-		return this.#receipt(this.#attach(ownDraftCopyAttachment(value, this.#root.identity.storageId), admission));
+		return this.#receipt(this.attachDraftRecord(value, admission));
+	}
+
+	/** The same checked commit boundary as public copy attachment, for native inheritance recording. */
+	attachDraftRecord(value: unknown, admission: LockScope): Promise<CopyAttachmentRecord> {
+		return this.#attach(ownDraftCopyAttachment(value, this.#root.identity.storageId), admission);
 	}
 
 	#receipt(record: Promise<CopyAttachmentRecord>): Promise<CommittedBinding> {
