@@ -71,6 +71,8 @@ export async function authoringRuntimeFixture(
 		) => ReturnType<typeof registerPiAuthoringLifecycle>;
 		readonly mode?: "print" | "json" | "rpc";
 		readonly persistent?: boolean;
+		readonly storageRoot?: string;
+		readonly initialManager?: (cwd: string, sessionDir: string) => SessionManager;
 		readonly create?: AuthoringOptions;
 		readonly store?: StoreRootOptions;
 		readonly composition?: PiAuthoringComposition;
@@ -97,6 +99,7 @@ export async function authoringRuntimeFixture(
 	const controls: {
 		cancel: boolean;
 		appendFailure?: Readonly<Error>;
+		persistentAppendFailure?: Readonly<Error>;
 		beforeTree?: () => Promise<void>;
 		beforeAgent?: () => Promise<void>;
 		tree?: () => Promise<void>;
@@ -121,10 +124,10 @@ export async function authoringRuntimeFixture(
 							...pi,
 							appendEntry: (customType, data) => {
 								appendCalls.push([customType, data]);
-								const { appendFailure } = controls;
+								const failure = controls.persistentAppendFailure ?? controls.appendFailure;
 								delete controls.appendFailure;
-								if (appendFailure) {
-									throw errorCause(appendFailure);
+								if (failure) {
+									throw errorCause(failure);
 								}
 								pi.appendEntry(customType, data);
 							},
@@ -223,7 +226,7 @@ export async function authoringRuntimeFixture(
 							...(options.create ? { createOptions: options.create } : {}),
 							openStore: async (ctx) => {
 								state.context = ctx;
-								const root = await StoreRoot.open(join(directory, "store"), options.store);
+								const root = await StoreRoot.open(options.storageRoot ?? join(directory, "store"), options.store);
 								roots.push(root);
 								return root;
 							},
@@ -252,9 +255,10 @@ export async function authoringRuntimeFixture(
 		};
 	};
 	const manager =
-		options.persistent === true
+		options.initialManager?.(cwd, join(directory, "sessions")) ??
+		(options.persistent === true
 			? SessionManager.create(cwd, join(directory, "sessions"))
-			: SessionManager.inMemory(cwd);
+			: SessionManager.inMemory(cwd));
 	const runtime = await createAgentSessionRuntime(factory, { cwd, agentDir, sessionManager: manager });
 	async function bind() {
 		const { session } = runtime;
