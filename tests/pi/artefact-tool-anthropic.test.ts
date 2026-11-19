@@ -114,12 +114,15 @@ describe("artefact tool Anthropic request", () => {
 			properties: [
 				"action",
 				"bindingId",
+				"cursor",
 				"description",
 				"expectedBindingGeneration",
 				"format",
+				"limit",
 				"mode",
 				"operation_id",
 				"ref",
+				"status",
 				"title",
 			],
 		});

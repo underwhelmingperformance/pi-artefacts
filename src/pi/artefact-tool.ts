@@ -29,8 +29,13 @@ import type { AuthoringClient } from "./authoring-runtime.ts";
 import { resolveToolOperationKey } from "./tool-operation-identity.ts";
 import type { ToolOperationScope } from "./tool-operation-identity.ts";
 
+export type ArtefactToolClient = Pick<
+	AuthoringClient,
+	"signal" | "create" | "attach" | "checkout" | "bindingsPage" | "operationsPage" | "operation" | "reconcile"
+>;
+
 export interface ArtefactToolAdmission {
-	readonly client: AuthoringClient;
+	readonly client: ArtefactToolClient;
 	readonly scope: ToolOperationScope;
 }
 
@@ -131,8 +136,8 @@ function resultOf(value: unknown, toolCallId: string, scope?: ToolOperationScope
 	};
 }
 
-async function invokeAuthoring(
-	client: Readonly<AuthoringClient>,
+function invokeAuthoring(
+	client: Readonly<ArtefactToolClient>,
 	fields: ReadonlyMap<string, unknown>,
 	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
 ): Promise<unknown> {
@@ -163,10 +168,23 @@ async function invokeAuthoring(
 			);
 		}
 		case "bindings": {
-			return { items: await client.bindings(options) };
+			return client.bindingsPage(
+				{
+					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
+					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
+				},
+				options,
+			);
 		}
 		case "operations": {
-			return { items: await client.operations(options) };
+			return client.operationsPage(
+				{
+					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
+					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
+					...(fields.has("status") ? { status: fields.get("status") } : {}),
+				},
+				options,
+			);
 		}
 		case "operation": {
 			return client.operation(mutation.operationId, options);

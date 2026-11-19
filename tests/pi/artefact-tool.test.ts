@@ -727,7 +727,7 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		{ action: "publish" },
 		{ ...createInput, feedback: "consumer" },
 		{ ...createInput, format: "markdown" },
-		{ action: "bindings", limit: 5 },
+		{ action: "bindings", limit: 101 },
 		{ action: "operation", operation_id: "bad-id" },
 	])("rejects hook-replaced input after SDK validation %#", async (replacement) => {
 		const value = await fixture({

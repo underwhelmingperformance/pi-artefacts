@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -71,6 +72,8 @@ export interface AuthoringClient {
 	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
 	readonly bindings: (options?: CallOptions) => Promise<readonly BindingSnapshot[]>;
 	readonly operations: (options?: CallOptions) => Promise<readonly OperationReceipt[]>;
+	readonly bindingsPage: (input?: unknown, options?: CallOptions) => Promise<Page<BindingSnapshot>>;
+	readonly operationsPage: (input?: unknown, options?: CallOptions) => Promise<Page<OperationReceipt>>;
 	readonly operation: (id: unknown, options?: CallOptions) => Promise<OperationReceipt>;
 	readonly reconcile: (id: unknown, options?: CallOptions) => Promise<OperationReceipt>;
 	readonly dispose: () => void;
@@ -87,6 +90,8 @@ export type PiAuthoringService = Pick<
 	| "versions"
 	| "bindings"
 	| "operations"
+	| "bindingsPage"
+	| "operationsPage"
 	| "operation"
 	| "reconcile"
 	| "reconcilePending"
@@ -262,6 +267,7 @@ export class PiAuthoringRuntime {
 		const disposed = new AbortController();
 		const signal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, disposed.signal]);
 		const connected = branchOf(this.#ctx);
+		const recoveryClientId = randomUUID();
 		const context = (callerSignal?: Readonly<AbortSignal>) =>
 			this.#context(consumerId, signal, connected, callerSignal);
 		return {
@@ -282,6 +288,10 @@ export class PiAuthoringRuntime {
 			versions: (input, options) => service.versions({ signal }, input, options),
 			bindings: (options) => service.bindings(context(callOptionsSignal(options))),
 			operations: (options) => service.operations(context(callOptionsSignal(options))),
+			bindingsPage: (input, options) =>
+				service.bindingsPage({ ...context(callOptionsSignal(options)), recoveryClientId }, input),
+			operationsPage: (input, options) =>
+				service.operationsPage({ ...context(callOptionsSignal(options)), recoveryClientId }, input),
 			operation: (id, options) => service.operation(context(callOptionsSignal(options)), id),
 			reconcile: (id, options) => service.reconcile(context(callOptionsSignal(options)), id),
 			dispose: () => {

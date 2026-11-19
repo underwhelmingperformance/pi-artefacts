@@ -2,7 +2,10 @@ import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 
-export function namespaceCloseBarrier(count = 1) {
+export function namespaceCloseBarrier(
+	count = 1,
+	matchesAdmission: (signal: Readonly<AbortSignal> | undefined) => boolean = () => true,
+) {
 	const native = new KernelLocks();
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -16,7 +19,7 @@ export function namespaceCloseBarrier(count = 1) {
 				run: (use, signal) => lock.run(use, signal),
 				close: async () => {
 					await lock.close();
-					if (path.endsWith("/operations.lock") && remaining > 0) {
+					if (path.endsWith("/operations.lock") && remaining > 0 && matchesAdmission(options?.signal)) {
 						remaining -= 1;
 						if (remaining === 0) {
 							entered.resolve();

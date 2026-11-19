@@ -2,6 +2,7 @@ import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 
 import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
 import { arrayValues, dataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { RECOVERY_CURSOR_LIMIT, RECOVERY_PAGE_LIMIT } from "../service/recovery-page.ts";
 
 // This closed JSON Schema subset is also accepted by Pi 1.5's TypeBox-shaped tool contract.
 type Schema =
@@ -140,6 +141,10 @@ const operation = union(
 	object({ ...operationBase, kind: literal("publish"), status: literal("committed"), receipt: publicationReceipt }),
 );
 
+const cursor: Schema = { type: "string", maxLength: RECOVERY_CURSOR_LIMIT, pattern: "^[A-Za-z0-9_-]+$" };
+const pageInput = { cursor, limit: { type: "integer", minimum: 1, maximum: RECOVERY_PAGE_LIMIT } as const };
+const operationStatus = literal("pending", "committed", "failed");
+
 export const artefactToolParameters = {
 	$id: "urn:pi-artefacts:tool:authoring-input:v1",
 	...object(
@@ -153,8 +158,22 @@ export const artefactToolParameters = {
 			bindingId: id("binding"),
 			expectedBindingGeneration: id("generation"),
 			operation_id: operationId,
+			...pageInput,
+			status: operationStatus,
 		},
-		["format", "title", "description", "ref", "mode", "bindingId", "expectedBindingGeneration", "operation_id"],
+		[
+			"format",
+			"title",
+			"description",
+			"ref",
+			"mode",
+			"bindingId",
+			"expectedBindingGeneration",
+			"operation_id",
+			"cursor",
+			"limit",
+			"status",
+		],
 	),
 	...union(
 		object(
@@ -174,12 +193,19 @@ export const artefactToolParameters = {
 			},
 			["operation_id"],
 		),
-		object({ action: literal("bindings", "operations") }),
+		object({ action: literal("bindings"), ...pageInput }, ["cursor", "limit"]),
+		object({ action: literal("operations"), ...pageInput, status: operationStatus }, ["cursor", "limit", "status"]),
 		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
 	),
 };
-const bindingItems = object({ items: array(binding) });
-const operationItems = object({ items: array(operation) });
+const bindingItems = object(
+	{ items: { type: "array", items: binding, maxItems: RECOVERY_PAGE_LIMIT }, nextCursor: cursor },
+	["nextCursor"],
+);
+const operationItems = object(
+	{ items: { type: "array", items: operation, maxItems: RECOVERY_PAGE_LIMIT }, nextCursor: cursor },
+	["nextCursor"],
+);
 export const artefactToolOutputSchema = {
 	$id: "urn:pi-artefacts:tool:authoring-output:v1",
 	...union(
@@ -224,7 +250,11 @@ function matches(schema: Schema, value: unknown): boolean {
 			);
 		}
 		case "array": {
-			return Array.isArray(value) && arrayValues(value, schema.maxItems).every((item) => matches(schema.items, item));
+			return (
+				Array.isArray(value) &&
+				value.length <= schema.maxItems &&
+				arrayValues(value, schema.maxItems).every((item) => matches(schema.items, item))
+			);
 		}
 		case "object": {
 			if (typeof value !== "object" || value === null || Array.isArray(value)) {

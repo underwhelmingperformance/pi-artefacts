@@ -63,6 +63,7 @@ import { readArtefactManifest } from "../storage/retained-reference-metadata.ts"
 import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { VersionPage } from "../storage/version-pages.ts";
+import { recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
 
 export interface AuthoringOptions extends BindingCreateOptions {
 	readonly loadLibraries?: () => Promise<OfflineLibraryCatalogue>;
@@ -629,6 +630,100 @@ export class AuthoringService {
 			};
 			return merge(projected);
 		}, context.signal);
+	}
+
+	async bindingsPage(
+		context: AuthoringContext & { readonly recoveryClientId: string },
+		value: unknown = {},
+	): Promise<Page<BindingSnapshot>> {
+		const input = recoveryPageInput(value);
+		this.#require(context);
+		try {
+			return await this.#root.run(async () => {
+				const scan = this.#pageScan<BindingSnapshot>(context, "bindings", input);
+				const bindings = await this.bindings(context);
+				this.#requireCurrentBranch(context);
+				for (const binding of bindings.toSorted((left, right) => left.id.localeCompare(right.id))) {
+					scan.add(binding);
+				}
+				return scan.finish();
+			}, context.signal);
+		} catch (error) {
+			return this.#recoveryPageFailure(context, error);
+		}
+	}
+
+	async operationsPage(
+		context: AuthoringContext & { readonly recoveryClientId: string },
+		value: unknown = {},
+	): Promise<Page<OperationReceipt>> {
+		const input = recoveryPageInput(value, true);
+		this.#require(context);
+		try {
+			return await this.#root.run(async (scope) => {
+				const result = await this.#locked(scope, async () => {
+					const scan = this.#pageScan<OperationReceipt>(context, "operations", input);
+					const directory = await this.#namespace.directory();
+					const names = await directory.names(
+						(this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS).entries,
+					);
+					// Namespace capacity and record-byte contracts bound the scan; retain at most one decoded record at a time.
+					await pMap(
+						names.filter((entry) => /^[a-f\d]{64}\.json$/u.test(entry)).toSorted(),
+						async (name) => {
+							this.#require(context);
+							let record = await this.#namespace.readName(name);
+							if (
+								!isAuthoringRecord(record) ||
+								record.operation.sessionId !== context.sessionId ||
+								record.operation.consumerId !== context.consumerId
+							) {
+								return;
+							}
+							if (record.kind === "publish") {
+								record = await this.#provePublication(record, scope);
+							}
+							this.#require(context);
+							const inspection = this.#inspection(context, record);
+							if (input.status === undefined || inspection.status === input.status) {
+								scan.add(inspection, [record, inspection]);
+							}
+						},
+						{ concurrency: 1 },
+					);
+					this.#require(context);
+					return scan.finish();
+				});
+				this.#require(context);
+				return result;
+			}, context.signal);
+		} catch (error) {
+			return this.#recoveryPageFailure(context, error);
+		}
+	}
+
+	#recoveryPageFailure(context: AuthoringContext, error: unknown): never {
+		// Only classify signal-only rejection after the admitted native scope has drained, never wrappers or aggregates.
+		if (context.signal.aborted && (error instanceof LockCancelledError || error === context.signal.reason)) {
+			this.#require(context);
+		}
+		throw errorCause(error);
+	}
+
+	#pageScan<Value>(
+		context: AuthoringContext & { readonly recoveryClientId: string },
+		kind: "bindings" | "operations",
+		input: ReturnType<typeof recoveryPageInput>,
+	): RecoveryPageScan<Value> {
+		return new RecoveryPageScan(input, context.recoveryClientId, {
+			storageId: this.#root.identity.storageId,
+			sessionId: context.sessionId,
+			consumerId: context.consumerId,
+			workspaceId: context.workspaceId,
+			kind,
+			limit: input.limit,
+			...(input.status === undefined ? {} : { status: input.status }),
+		});
 	}
 
 	operations(context: AuthoringContext): Promise<readonly OperationReceipt[]> {

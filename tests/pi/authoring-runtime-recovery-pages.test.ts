@@ -1,0 +1,403 @@
+import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import pMap from "p-map";
+import type { ReadonlyDeep } from "type-fest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { newOperationId } from "../../src/api/identifiers.ts";
+import type { BindingSnapshot, OperationReceipt } from "../../src/api/types.ts";
+import { DraftSourceChangedError } from "../../src/domain/draft.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
+import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
+import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
+import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+import {
+	interruptedPublicationJournal,
+	recoveryPageCloseBarrier,
+} from "./authoring-runtime-recovery-cancellation-fixture.ts";
+
+type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
+const fixtures: Fixture[] = [];
+const releases: (() => void)[] = [];
+
+async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = {}) {
+	const host = await authoringRuntimeFixture(options);
+	fixtures.push(host);
+	host.runtime.session.sessionManager.appendCustomEntry("Recovery anchor", {});
+	return host;
+}
+
+function create(client: Readonly<AuthoringClient>) {
+	return client.create(
+		{ format: "html", title: "Recovery", description: "Paged", feedback: "consumer" },
+		{ operationId: newOperationId() },
+	);
+}
+
+function createMany(client: Readonly<AuthoringClient>, count: number) {
+	return pMap(Array.from({ length: count }), () => create(client), { concurrency: 1 });
+}
+
+function sorted(bindings: readonly BindingSnapshot[]) {
+	return bindings.toSorted((left, right) => left.id.localeCompare(right.id));
+}
+
+function pendingRegistry(operation: ReadonlyDeep<OperationReceipt>, reason: "unrecorded" | "stale-branch") {
+	assert.ok(operation.status === "committed" && operation.kind === "create");
+	return {
+		...operation,
+		receipt: {
+			...operation.receipt,
+			registry: { status: "pending", recordId: operation.receipt.registry.recordId, reason },
+		},
+	};
+}
+
+function inspectPage(
+	client: Readonly<AuthoringClient>,
+	action: "bindings" | "operations",
+	signal: Readonly<AbortSignal>,
+) {
+	return action === "bindings" ? client.bindingsPage({}, { signal }) : client.operationsPage({}, { signal });
+}
+
+function changedSource() {
+	let changed = false;
+	return {
+		...nodeDraftSourceIo,
+		openRead: async (path: string) => {
+			if (!changed) {
+				changed = true;
+				await writeFile(path, "Changed source with a different length");
+			}
+			return nodeDraftSourceIo.openRead(path);
+		},
+	};
+}
+
+function namespaceBarrier() {
+	const namespace = recoveryPageCloseBarrier();
+	releases.push(() => {
+		namespace.release.resolve();
+	});
+	return namespace;
+}
+
+describe("released Pi bounded recovery pages", () => {
+	afterEach(async () => {
+		for (const release of releases.splice(0)) {
+			release();
+		}
+		vi.useRealTimers();
+		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+	});
+
+	it("pages detached active bindings and canonical operations without appending", async () => {
+		const host = await fixture();
+		const client = host.active().connect("recovery");
+		const created = await createMany(client, 3);
+		const appends = structuredClone(host.appendCalls);
+		const bindings = sorted(created.map((receipt) => receipt.binding));
+		const first = await client.bindingsPage({ limit: 2 });
+		const operations = await client.operations();
+		const page = await client.operationsPage({ limit: 2, status: "committed" });
+		assert.ok(first.nextCursor !== undefined);
+		assert.ok(page.nextCursor !== undefined);
+		expect({ first, page }).toStrictEqual({
+			first: { items: bindings.slice(0, 2), nextCursor: first.nextCursor },
+			page: { items: operations.slice(0, 2), nextCursor: page.nextCursor },
+		});
+		expect({
+			bindings: await client.bindingsPage({ limit: 2, cursor: first.nextCursor }),
+			operations: await client.operationsPage({ limit: 2, status: "committed", cursor: page.nextCursor }),
+			pending: await client.operationsPage({ status: "pending" }),
+			failed: await client.operationsPage({ status: "failed" }),
+		}).toStrictEqual({
+			bindings: { items: bindings.slice(2) },
+			operations: { items: operations.slice(2) },
+			pending: { items: [] },
+			failed: { items: [] },
+		});
+		const [firstBinding] = first.items;
+		const [firstOperation] = page.items;
+		assert.ok(firstBinding !== undefined);
+		assert.ok(firstOperation !== undefined);
+		Reflect.set(firstBinding, "generation", "mutated");
+		Reflect.set(firstOperation.origin, "sessionId", "mutated");
+		expect({
+			bindings: await client.bindingsPage(),
+			operations: await client.operationsPage(),
+			appends: host.appendCalls,
+		}).toStrictEqual({ bindings: { items: bindings }, operations: { items: operations }, appends });
+	});
+
+	it("rejects foreign query/client cursors and changed generations", async () => {
+		const host = await fixture();
+		const client = host.active().connect("recovery");
+		await createMany(client, 2);
+		const first = await client.bindingsPage({ limit: 1 });
+		const operations = await client.operationsPage({ limit: 1 });
+		assert.ok(first.nextCursor !== undefined);
+		assert.ok(operations.nextCursor !== undefined);
+		const inputs = [
+			{ limit: 1, cursor: first.nextCursor },
+			{ limit: 1, cursor: operations.nextCursor, status: "committed" },
+			{ limit: 2, cursor: operations.nextCursor },
+		];
+		await pMap(
+			inputs,
+			async (input) => {
+				await expect(Promise.try(() => client.operationsPage(input))).rejects.toBeInstanceOf(InputValidationError);
+			},
+			{ concurrency: 1 },
+		);
+		await expect(
+			host.active().connect("recovery").bindingsPage({ limit: 1, cursor: first.nextCursor }),
+		).rejects.toBeInstanceOf(InputValidationError);
+		await create(client);
+		await expect(client.bindingsPage({ limit: 1, cursor: first.nextCursor })).rejects.toBeInstanceOf(
+			InputValidationError,
+		);
+		await expect(client.operationsPage({ limit: 1, cursor: operations.nextCursor })).rejects.toBeInstanceOf(
+			InputValidationError,
+		);
+	});
+
+	it.each([
+		{ input: JSON.parse("null") as unknown },
+		{ input: [] },
+		{ input: { limit: 0 } },
+		{ input: { limit: 101 } },
+		{ input: { limit: 1.5 } },
+		{ input: { limit: undefined } },
+		{ input: { cursor: "x".repeat(257) } },
+		{ input: { cursor: "" } },
+		{ input: { status: "unknown" } },
+		{ input: { extra: true } },
+	])("checks closed page input: $input", async ({ input }) => {
+		const host = await fixture();
+		const client = host.active().connect("recovery");
+		await expect(Promise.try(() => client.operationsPage(input))).rejects.toBeInstanceOf(InputValidationError);
+	});
+
+	it("defaults native pages to 50 and accepts the maximum page size", async () => {
+		const host = await fixture();
+		const client = host.active().connect("recovery");
+		const created = await createMany(client, 51);
+		const bindings = sorted(created.map((receipt) => receipt.binding));
+		const operations = await client.operations();
+		const bindingPage = await client.bindingsPage();
+		const operationPage = await client.operationsPage();
+		expect({ bindingPage, operationPage }).toStrictEqual({
+			bindingPage: { items: bindings.slice(0, 50), nextCursor: bindingPage.nextCursor },
+			operationPage: { items: operations.slice(0, 50), nextCursor: operationPage.nextCursor },
+		});
+		expect({
+			bindings: await client.bindingsPage({ cursor: bindingPage.nextCursor }),
+			operations: await client.operationsPage({ cursor: operationPage.nextCursor }),
+			maxBindings: await client.bindingsPage({ limit: 100 }),
+			maxOperations: await client.operationsPage({ limit: 100 }),
+		}).toStrictEqual({
+			bindings: { items: bindings.slice(50) },
+			operations: { items: operations.slice(50) },
+			maxBindings: { items: bindings },
+			maxOperations: { items: operations },
+		});
+	});
+
+	it("filters reserved work and committed pending registry receipts without recording", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const host = await fixture({ create: { recordIo: interruptedReservation() } });
+		const client = host.active().connect("recovery");
+		await expect(create(client)).rejects.toBeInstanceOf(AtomicFileError);
+		const pending = await client.operations();
+		const [reserved] = pending;
+		assert.ok(reserved?.status === "pending");
+		expect({
+			pending: await client.operationsPage({ status: "pending" }),
+			committed: await client.operationsPage({ status: "committed" }),
+		}).toStrictEqual({ pending: { items: pending }, committed: { items: [] } });
+		host.controls.persistentAppendFailure = new Error("Keep registry reference pending");
+		const receipt = await client.reconcile(reserved.operationId);
+		const appends = structuredClone(host.appendCalls);
+		expect({
+			committed: await client.operationsPage({ status: "committed" }),
+			pending: await client.operationsPage({ status: "pending" }),
+			appends: host.appendCalls,
+		}).toStrictEqual({
+			committed: { items: [pendingRegistry(receipt, "unrecorded")] },
+			pending: { items: [] },
+			appends,
+		});
+	});
+
+	it("filters canonical failed publications without appending", async () => {
+		const host = await fixture({ create: { publication: { drafts: { sourceIo: changedSource() } } } });
+		const client = host.active().connect("recovery");
+		const created = await create(client);
+		assert.ok(created.binding.draft !== undefined);
+		await writeFile(join(created.binding.draft.directory, "index.html"), "Original");
+		const operationId = newOperationId();
+		await expect(
+			client.publish(
+				{
+					bindingId: created.binding.id,
+					expectedBindingGeneration: created.binding.generation,
+					versionDescription: "Changed source",
+					source: { kind: "draft", draftId: created.binding.draft.id },
+				},
+				{ operationId },
+			),
+		).rejects.toBeInstanceOf(DraftSourceChangedError);
+		const failed = await client.operation(operationId);
+		assert.ok(failed.status === "failed");
+		const appends = structuredClone(host.appendCalls);
+		expect({
+			failed: await client.operationsPage({ status: "failed" }),
+			pending: await client.operationsPage({ status: "pending" }),
+			appends: host.appendCalls,
+		}).toStrictEqual({ failed: { items: [failed] }, pending: { items: [] }, appends });
+	});
+
+	it("inspects manifest commitment without completing an interrupted publication journal", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const journal = interruptedPublicationJournal();
+		const host = await fixture({ create: { publication: journal.options } });
+		const client = host.active().connect("recovery");
+		const created = await create(client);
+		const createdOperations = await client.operations();
+		const operationId = newOperationId();
+		const receipt = await client.publish(
+			{
+				bindingId: created.binding.id,
+				expectedBindingGeneration: created.binding.generation,
+				versionDescription: "Manifest committed",
+				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "Committed" } }] },
+			},
+			{ operationId },
+		);
+		const [root] = host.roots;
+		assert.ok(root !== undefined);
+		const key = {
+			storageId: root.identity.storageId,
+			sessionId: host.runtime.session.sessionManager.getSessionId(),
+			consumerId: "recovery",
+			operationId,
+		};
+		const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+		const record = await namespace.read(key);
+		assert.ok(record?.kind === "publish");
+		expect(record.state).toBe("capturing");
+		expect(journal.interruptedWrites()).toBeGreaterThan(0);
+		const snapshot = async () => ({
+			journal: await readFile(root.operationPaths(key).record),
+			manifest: await readFile(root.artefactPaths(created.binding.artefactId).manifest),
+			appends: structuredClone(host.appendCalls),
+			interruptedWrites: journal.interruptedWrites(),
+		});
+		const before = await snapshot();
+		const page = await client.operationsPage({ status: "committed" });
+		expect({
+			...page,
+			items: page.items.toSorted((left, right) => left.operationId.localeCompare(right.operationId)),
+		}).toStrictEqual({
+			items: [
+				...createdOperations,
+				{
+					operationId,
+					origin: record.origin,
+					requestDigest: record.requestDigest,
+					kind: "publish",
+					status: "committed",
+					receipt,
+				},
+			].toSorted((left, right) => left.operationId.localeCompare(right.operationId)),
+		});
+		await expect(client.operationsPage({ status: "pending" })).resolves.toStrictEqual({ items: [] });
+		expect({ snapshot: await snapshot(), record: await namespace.read(key) }).toStrictEqual({
+			snapshot: before,
+			record,
+		});
+	});
+
+	it("drains an admitted native page before releasing the runtime lease", async () => {
+		const namespace = namespaceBarrier();
+		const host = await fixture({ store: { locks: namespace.locks }, composition: namespace.composition });
+		const client = host.active().connect("recovery");
+		await create(client);
+		const [root] = host.roots;
+		assert.ok(root !== undefined);
+		namespace.arm();
+		const pending = Promise.allSettled([client.operationsPage()]);
+		await namespace.entered.promise;
+		const closing = host.active().close();
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+		namespace.release.resolve();
+		await expect(pending).resolves.toStrictEqual([
+			{ status: "rejected", reason: new AuthoringAdmissionError("stale_runtime") },
+		]);
+		await closing;
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+	});
+
+	it.each(["bindings", "operations"] as const)(
+		"preserves caller cancellation after native %s scan drainage",
+		async (action) => {
+			const namespace = namespaceBarrier();
+			const host = await fixture({ store: { locks: namespace.locks }, composition: namespace.composition });
+			const client = host.active().connect("recovery");
+			await create(client);
+			const caller = new AbortController();
+			namespace.arm();
+			const pending = Promise.allSettled([inspectPage(client, action, caller.signal)]);
+			await namespace.entered.promise;
+			const reason = new Error("Cancel only the draining page");
+			caller.abort(reason);
+			namespace.release.resolve();
+			await expect(pending).resolves.toStrictEqual([
+				{ status: "rejected", reason: new AuthoringCallCancelledError(reason) },
+			]);
+			expect({ revoked: client.signal.aborted, page: await client.operationsPage() }).toStrictEqual({
+				revoked: false,
+				page: { items: await client.operations() },
+			});
+		},
+	);
+
+	it("keeps canonical inspection in the originating consumer and session", async () => {
+		const host = await fixture();
+		const manager = host.runtime.session.sessionManager;
+		const client = host.active().connect("recovery");
+		const created = await create(client);
+		const operations = await client.operations();
+		await expect(host.active().connect("other").operationsPage()).resolves.toStrictEqual({ items: [] });
+		manager.appendCustomEntry("Other branch", {});
+		const [anchor] = manager.getBranch();
+		assert.ok(anchor !== undefined);
+		await host.runtime.session.navigateTree(anchor.id, { summarize: false });
+		const active = host.active().connect("recovery");
+		expect({
+			bindings: await active.bindingsPage(),
+			operations: await active.operationsPage(),
+			session: created.binding.feedback.sessionId,
+		}).toStrictEqual({
+			bindings: { items: [] },
+			operations: { items: operations.map((operation) => pendingRegistry(operation, "stale-branch")) },
+			session: manager.getSessionId(),
+		});
+		await expect(Promise.try(() => client.bindingsPage())).rejects.toBeInstanceOf(AuthoringAdmissionError);
+		await expect(host.runtime.newSession()).resolves.toStrictEqual({ cancelled: false });
+		const nextSession = host.active().connect("recovery");
+		expect({
+			bindings: await nextSession.bindingsPage(),
+			operations: await nextSession.operationsPage(),
+		}).toStrictEqual({ bindings: { items: [] }, operations: { items: [] } });
+	});
+});

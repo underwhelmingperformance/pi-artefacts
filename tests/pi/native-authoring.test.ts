@@ -3,6 +3,7 @@ import { access, readFile, realpath, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 
 import type { AgentSession, AgentSessionEvent, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import pMap from "p-map";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
@@ -105,10 +106,13 @@ function hasStreamFactory(value: unknown): value is { readonly createAssistantMe
 	);
 }
 
-async function createThroughTool(
+const nativeCreateInput = { action: "create", format: "html", title: "Native tool", description: "Editable HTML" };
+
+async function invokeTool(
 	session: Readonly<Pick<AgentSession, "prompt" | "subscribe">>,
 	installStream: (stream: AgentSession["agent"]["streamFunction"]) => () => void,
 	toolCallId: string,
+	input: Readonly<Record<string, string | number>> = nativeCreateInput,
 ) {
 	const sdk = await loadSdkPublicExport("@earendil-works/pi-ai");
 	assert.ok(hasStreamFactory(sdk));
@@ -137,7 +141,7 @@ async function createThroughTool(
 								type: "toolCall",
 								id: toolCallId,
 								name: "artefact",
-								arguments: { action: "create", format: "html", title: "Native tool", description: "Editable HTML" },
+								arguments: input,
 							},
 						],
 				stopReason: reason,
@@ -156,7 +160,7 @@ async function createThroughTool(
 		return stream;
 	});
 	try {
-		await session.prompt("Create an artefact through the native tool");
+		await session.prompt("Exercise the native artefact tool");
 		return outcomes;
 	} finally {
 		restoreStream();
@@ -194,7 +198,7 @@ describe("native Pi authoring", () => {
 		const scope = { storageId: lastRoot(roots).identity.storageId, sessionId, consumerId: "artefact-tool" };
 		const { operationId } = resolveToolOperationKey(scope, { toolCallId });
 		const invoke = () =>
-			createThroughTool(
+			invokeTool(
 				session,
 				(stream) => {
 					const previous = session.agent.streamFunction;
@@ -235,6 +239,77 @@ describe("native Pi authoring", () => {
 			operations: [operation],
 			errors: [],
 		});
+		unsubscribe();
+	});
+
+	it("continues bounded tool recovery pages across turns with the admitted client", async () => {
+		const { host, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const client = host.active().connect("artefact-tool");
+		const created = await pMap(
+			Array.from({ length: 3 }),
+			() =>
+				client.create(
+					{ format: "html", title: "Recovery", description: "Native page", feedback: "pi" },
+					{ operationId: newOperationId() },
+				),
+			{ concurrency: 1 },
+		);
+		const appends = structuredClone(host.appendCalls);
+		const bindings = created
+			.map((receipt) => receipt.binding)
+			.toSorted((left, right) => left.id.localeCompare(right.id, "en"));
+		const operations = await client.operations();
+		const invoke = (toolCallId: string, input: Readonly<Record<string, string | number>>) =>
+			invokeTool(
+				session,
+				(stream) => {
+					const previous = session.agent.streamFunction;
+					session.agent.streamFunction = stream;
+					return () => {
+						session.agent.streamFunction = previous;
+					};
+				},
+				toolCallId,
+				input,
+			);
+		await pMap(
+			[
+				{ action: "bindings", items: bindings, query: { action: "bindings", limit: 2 } },
+				{ action: "operations", items: operations, query: { action: "operations", limit: 2, status: "committed" } },
+			],
+			async ({ action, items, query }) => {
+				const first = await invoke(`${action}-first`, query);
+				const [outcome] = first;
+				assert.ok(outcome !== undefined);
+				const page = dataFields(dataFields(outcome.structuredContent).get("value"));
+				const cursor = page.get("nextCursor");
+				assert.ok(typeof cursor === "string");
+				assert.ok(cursor.length <= 256);
+				expect(first).toStrictEqual([
+					{
+						isError: false,
+						structuredContent: {
+							schemaVersion: 1,
+							ok: true,
+							action,
+							value: { items: items.slice(0, 2), nextCursor: cursor },
+						},
+					},
+				]);
+				await expect(invoke(`${action}-last`, { ...query, cursor })).resolves.toStrictEqual([
+					{
+						isError: false,
+						structuredContent: { schemaVersion: 1, ok: true, action, value: { items: items.slice(2) } },
+					},
+				]);
+			},
+			{ concurrency: 1 },
+		);
+		await expect(invoke("pending-page", { action: "operations", status: "pending" })).resolves.toStrictEqual([
+			{ isError: false, structuredContent: { schemaVersion: 1, ok: true, action: "operations", value: { items: [] } } },
+		]);
+		expect(host.appendCalls).toStrictEqual(appends);
 		unsubscribe();
 	});
 
