@@ -6,10 +6,15 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ArtefactSettings } from "../config/artefact-settings.ts";
 import type { ArtefactSettingsContext, ArtefactSettingsIo } from "../config/artefact-settings.ts";
 import { nativeArtefactSettingsIo } from "../config/native-settings-io.ts";
+import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
 import { registerArtefactConfigurationCommand } from "./artefact-configuration-command.ts";
+import { registerArtefactTool } from "./artefact-tool.ts";
+import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
+
+const TOOL_CONSUMER = "artefact-tool";
 
 export interface NativePiAuthoringOptions extends Omit<
 	Parameters<typeof registerPiAuthoringLifecycle>[1],
@@ -22,9 +27,9 @@ export interface NativePiAuthoringOptions extends Omit<
 	readonly openStore?: (storageRoot: string) => Promise<StoreRoot>;
 }
 
-/** Internal composition only; the installable extension and tool entrypoint are not advertised here. */
+/** Compose the Pi tool, configuration command and authoring lifecycle for a native host. */
 export function registerNativePiAuthoring(
-	pi: Readonly<Pick<ExtensionAPI, "on" | "appendEntry" | "registerCommand" | "sendMessage">>,
+	pi: Readonly<Pick<ExtensionAPI, "on" | "appendEntry" | "registerCommand" | "registerTool" | "sendMessage">>,
 	options: NativePiAuthoringOptions,
 ): ReturnType<typeof registerPiAuthoringLifecycle> {
 	const settings = new ArtefactSettings({
@@ -33,26 +38,47 @@ export function registerNativePiAuthoring(
 		...(options.storageRoot === undefined ? {} : { storageRoot: options.storageRoot }),
 	});
 	let context: ArtefactSettingsContext | undefined = undefined;
-	let activeStorageRoot: string | undefined = undefined;
+	let activeStore:
+		| { readonly configuredPath: string; readonly storageId: string; readonly sessionId: string }
+		| undefined = undefined;
 	// The lifecycle's registry context is deliberately narrower than the SDK's settings/trust context.
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
 	});
-	registerArtefactConfigurationCommand(pi, settings, () => activeStorageRoot);
-	return registerPiAuthoringLifecycle(pi, {
+	registerArtefactConfigurationCommand(pi, settings, () => activeStore?.configuredPath);
+	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId,
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
 		...(options.composition === undefined ? {} : { composition: options.composition }),
 		...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
-		openStore: async () => {
+		openStore: async (registry) => {
 			if (context === undefined) {
 				throw new Error("Pi authoring has no session-start configuration context.");
 			}
+			const sessionId = registry.sessionManager.getSessionId();
 			const selected = await settings.resolve(context);
 			const root = await (options.openStore?.(selected.storageRoot) ??
 				StoreRoot.open(selected.storageRoot, options.storeOptions));
-			activeStorageRoot = selected.storageRoot;
+			activeStore = { configuredPath: selected.storageRoot, storageId: root.identity.storageId, sessionId };
 			return root;
 		},
 	});
+	let admission: ArtefactToolAdmission | undefined = undefined;
+	registerArtefactTool(pi, {
+		resolve(ctx) {
+			const runtime = lifecycle.current();
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (runtime === undefined || activeStore === undefined || sessionId !== activeStore.sessionId) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			if (admission === undefined || admission.client.signal.aborted) {
+				admission = {
+					client: runtime.connect(TOOL_CONSUMER),
+					scope: { storageId: activeStore.storageId, sessionId, consumerId: TOOL_CONSUMER },
+				};
+			}
+			return admission;
+		},
+	});
+	return lifecycle;
 }

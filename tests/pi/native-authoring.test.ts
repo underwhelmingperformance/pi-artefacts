@@ -6,11 +6,15 @@ import type { AgentSession, AgentSessionEvent, ExtensionUIContext } from "@earen
 import { afterEach, describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
+import { dataFields } from "../../src/domain/input-errors.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
+import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
+type Stream = Awaited<ReturnType<AgentSession["agent"]["streamFunction"]>>;
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
 
@@ -22,6 +26,7 @@ async function fixture(
 	const state: { ui?: ExtensionUIContext } = {};
 	const host = await authoringRuntimeFixture({
 		mode,
+		extensionTools: true,
 		register: (pi, lifecycle, paths) => {
 			pi.on("session_start", (_event, ctx) => {
 				state.ui = ctx.ui;
@@ -91,9 +96,129 @@ function configurationResult(
 	};
 }
 
-describe("native Pi authoring configuration", () => {
+function hasStreamFactory(value: unknown): value is { readonly createAssistantMessageEventStream: () => Stream } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"createAssistantMessageEventStream" in value &&
+		typeof value.createAssistantMessageEventStream === "function"
+	);
+}
+
+async function createThroughTool(
+	session: Readonly<Pick<AgentSession, "prompt" | "subscribe">>,
+	installStream: (stream: AgentSession["agent"]["streamFunction"]) => () => void,
+	toolCallId: string,
+) {
+	const sdk = await loadSdkPublicExport("@earendil-works/pi-ai");
+	assert.ok(hasStreamFactory(sdk));
+	const outcomes: { readonly isError: boolean; readonly structuredContent: unknown }[] = [];
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "tool_execution_end" && event.toolCallId === toolCallId) {
+			outcomes.push({ isError: event.isError, structuredContent: dataFields(event.result).get("structuredContent") });
+		}
+	});
+	let called = false;
+	const restoreStream = installStream((model) => {
+		const stream = sdk.createAssistantMessageEventStream();
+		const reason = called ? "stop" : "toolUse";
+		stream.push({
+			type: "done",
+			reason,
+			message: {
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: called
+					? [{ type: "text", text: "Finished" }]
+					: [
+							{
+								type: "toolCall",
+								id: toolCallId,
+								name: "artefact",
+								arguments: { action: "create", format: "html", title: "Native tool", description: "Editable HTML" },
+							},
+						],
+				stopReason: reason,
+				timestamp: 1,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			},
+		});
+		called = true;
+		return stream;
+	});
+	try {
+		await session.prompt("Create an artefact through the native tool");
+		return outcomes;
+	} finally {
+		restoreStream();
+		unsubscribe();
+	}
+}
+
+describe("native Pi authoring", () => {
 	afterEach(async () => {
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+	});
+
+	it("registers the tool against the admitted store and replays the same operation after reload", async () => {
+		const { host, roots, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const toolCallId = "native/opaque|create";
+		const sessionId = session.sessionManager.getSessionId();
+		const scope = { storageId: lastRoot(roots).identity.storageId, sessionId, consumerId: "artefact-tool" };
+		const { operationId } = resolveToolOperationKey(scope, { toolCallId });
+		const invoke = () =>
+			createThroughTool(
+				session,
+				(stream) => {
+					const previous = session.agent.streamFunction;
+					session.agent.streamFunction = stream;
+					return () => {
+						session.agent.streamFunction = previous;
+					};
+				},
+				toolCallId,
+			);
+		const first = await invoke();
+		assert.deepEqual(
+			first.map(({ isError }) => isError),
+			[false],
+			JSON.stringify(first),
+		);
+		const client = host.active().connect(scope.consumerId);
+		const operation = await client.operation(operationId);
+		assert.equal(operation.kind, "create");
+		assert.equal(operation.status, "committed");
+		const expected = [
+			{
+				isError: false,
+				structuredContent: { schemaVersion: 1, ok: true, action: "create", value: operation.receipt },
+			},
+		];
+		expect(first).toStrictEqual(expected);
+		await session.reload();
+		const replay = await invoke();
+		expect({
+			replay,
+			revoked: client.signal.aborted,
+			operations: await host.active().connect(scope.consumerId).operations(),
+			errors: host.errors,
+		}).toStrictEqual({
+			replay: expected,
+			revoked: true,
+			operations: [operation],
+			errors: [],
+		});
+		unsubscribe();
 	});
 
 	it.each(["json", "rpc"] as const)(

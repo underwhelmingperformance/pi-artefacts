@@ -70,6 +70,7 @@ export async function authoringRuntimeFixture(
 			paths: { readonly directory: string; readonly cwd: string; readonly agentDir: string },
 		) => ReturnType<typeof registerPiAuthoringLifecycle>;
 		readonly mode?: "print" | "json" | "rpc";
+		readonly extensionTools?: true;
 		readonly persistent?: boolean;
 		readonly storageRoot?: string;
 		readonly initialManager?: (cwd: string, sessionDir: string) => SessionManager;
@@ -248,7 +249,7 @@ export async function authoringRuntimeFixture(
 				model,
 				sessionManager: input.sessionManager,
 				...(input.sessionStartEvent ? { sessionStartEvent: input.sessionStartEvent } : {}),
-				noTools: "all",
+				noTools: options.extensionTools === true ? "builtin" : "all",
 			})),
 			services,
 			diagnostics: services.diagnostics,
