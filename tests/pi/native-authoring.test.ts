@@ -1,0 +1,287 @@
+import assert from "node:assert/strict";
+import { access, readFile, realpath, writeFile } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
+
+import type { AgentSession, AgentSessionEvent, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { newOperationId } from "../../src/api/identifiers.ts";
+import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
+import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+
+type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
+const fixtures: Fixture[] = [];
+
+async function fixture(
+	mode: "json" | "rpc" | "print" = "json",
+	agentDirectory: (directory: string) => string = (directory) => directory,
+) {
+	const roots: StoreRoot[] = [];
+	const state: { ui?: ExtensionUIContext } = {};
+	const host = await authoringRuntimeFixture({
+		mode,
+		register: (pi, lifecycle, paths) => {
+			pi.on("session_start", (_event, ctx) => {
+				state.ui = ctx.ui;
+			});
+			return registerNativePiAuthoring(pi, {
+				...lifecycle,
+				getAgentDir: () => agentDirectory(paths.agentDir),
+				openStore: async (path) => {
+					const root = await StoreRoot.open(path);
+					roots.push(root);
+					return root;
+				},
+			});
+		},
+	});
+	fixtures.push(host);
+	return {
+		host,
+		roots,
+		...observeConfiguration(host.runtime.session),
+		ui: () => {
+			assert.ok(state.ui);
+			return state.ui;
+		},
+	};
+}
+
+function observeConfiguration(session: Readonly<Pick<AgentSession, "subscribe">>) {
+	const results: unknown[] = [];
+	const events: AgentSessionEvent[] = [];
+	const messages: unknown[] = [];
+	const unsubscribe = session.subscribe((event) => {
+		events.push(event);
+		if (event.type === "message_end" && event.message.role === "custom") {
+			results.push(event.message.details);
+			const { customType, content, display, details } = event.message;
+			messages.push({ customType, content, display, details });
+		}
+	});
+	return { results, events, messages, unsubscribe };
+}
+
+function lastRoot(roots: readonly StoreRoot[]): StoreRoot {
+	const root = roots.at(-1);
+	assert.ok(root);
+	return root;
+}
+
+function configurationResult(
+	directory: string,
+	activeRoot: string,
+	agent: { readonly schemaVersion: 1; readonly storageRoot?: string },
+	action = "view",
+) {
+	const storageRoot = agent.storageRoot ?? join(directory, "agent/artefacts");
+	return {
+		schemaVersion: 1,
+		ok: true,
+		action,
+		configuration: {
+			agentFile: join(directory, "agent/artefacts.json"),
+			agent,
+			effective: { storageRoot, source: agent.storageRoot === undefined ? "default" : "agent" },
+			activeStorageRoot: activeRoot,
+			reloadRequired: activeRoot !== storageRoot,
+		},
+	};
+}
+
+describe("native Pi authoring configuration", () => {
+	afterEach(async () => {
+		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+	});
+
+	it.each(["json", "rpc"] as const)(
+		"returns structured configuration results in %s without a model turn",
+		async (mode) => {
+			const value = await fixture(mode);
+			const { host, results, events } = value;
+			const before = host.runtime.session.sessionManager.getBranch().map((entry) => entry.type);
+			await host.runtime.session.prompt("/artefacts config");
+			expect(results).toStrictEqual([
+				configurationResult(host.directory, join(host.directory, "agent/artefacts"), { schemaVersion: 1 }),
+			]);
+			expect(events.map((event) => event.type)).toStrictEqual(["message_start", "message_end"]);
+			expect(host.runtime.session.sessionManager.getBranch().map((entry) => entry.type)).toStrictEqual([
+				...before,
+				"custom_message",
+			]);
+			const details = configurationResult(host.directory, join(host.directory, "agent/artefacts"), {
+				schemaVersion: 1,
+			});
+			expect(value.messages).toStrictEqual([
+				{
+					customType: "pi-artefacts:configuration",
+					content: JSON.stringify(details, undefined, 2),
+					display: true,
+					details,
+				},
+			]);
+			expect(host.errors).toStrictEqual([]);
+			value.unsubscribe();
+		},
+	);
+
+	it("resolves relative host agent directories before opening storage or reading configuration", async () => {
+		const value = await fixture("json", (directory) => relative(resolve("."), directory));
+		const { host } = value;
+		await host.runtime.session.prompt("/artefacts config");
+		expect(value.results).toStrictEqual([
+			configurationResult(host.directory, join(host.directory, "agent/artefacts"), { schemaVersion: 1 }),
+		]);
+		expect({ root: lastRoot(value.roots).path, errors: host.errors }).toStrictEqual({
+			root: await realpath(join(host.directory, "agent/artefacts")),
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("saves agent settings without switching the active root and applies them on reload without migration", async () => {
+		const value = await fixture();
+		const { host } = value;
+		const initial = lastRoot(value.roots);
+		const coreSettings = structuredClone(host.pi().getSettings());
+		const anchor = host.runtime.session.sessionManager.appendCustomEntry("Configuration reload anchor", {});
+		const created = await host
+			.active()
+			.connect("companion")
+			.create(
+				{ format: "html", title: "Original", description: "Retained in original storage", feedback: "consumer" },
+				{ operationId: newOperationId() },
+			);
+		const { draft } = created.binding;
+		assert.ok(draft);
+		await writeFile(join(draft.directory, "index.html"), "<html>Existing draft</html>");
+		// Leave the original binding on its own branch; changing roots does not resolve foreign-store references.
+		await host.runtime.session.navigateTree(anchor);
+		const client = host.active().connect("companion");
+		const retained = join(initial.paths.exports, "retained.html");
+		await writeFile(retained, "<html>Existing local artefact export</html>");
+		const next = join(host.directory, "next storage");
+		await host.runtime.session.prompt(`/artefacts config storageRoot ${next}`);
+		const saved = { schemaVersion: 1, storageRoot: next } as const;
+		const persisted: unknown = JSON.parse(await readFile(join(host.directory, "agent/artefacts.json"), "utf8"));
+		expect({
+			results: value.results,
+			active: lastRoot(value.roots).path,
+			opened: value.roots.length,
+			revoked: client.signal.aborted,
+			persisted,
+			coreSettings: host.pi().getSettings(),
+		}).toStrictEqual({
+			results: [configurationResult(host.directory, join(host.directory, "agent/artefacts"), saved, "save")],
+			active: initial.path,
+			opened: 1,
+			revoked: false,
+			persisted: saved,
+			coreSettings,
+		});
+		await expect(access(next)).rejects.toMatchObject({ code: "ENOENT" });
+		await host.runtime.session.reload();
+		const current = lastRoot(value.roots);
+		expect({
+			opened: value.roots.length,
+			root: current.path,
+			revoked: client.signal.aborted,
+			newStorage: current.identity.storageId !== initial.identity.storageId,
+			oldLease: await probeRuntimeLease(initial.paths.leases, initial.leaseId),
+			retained: await readFile(retained, "utf8"),
+			draft: await readFile(join(draft.directory, "index.html"), "utf8"),
+			bindings: await host.active().connect("companion").bindings(),
+		}).toStrictEqual({
+			opened: 2,
+			root: await realpath(next),
+			revoked: true,
+			newStorage: true,
+			oldLease: "free",
+			retained: "<html>Existing local artefact export</html>",
+			draft: "<html>Existing draft</html>",
+			bindings: [],
+		});
+		await expect(access(join(current.paths.exports, "retained.html"))).rejects.toMatchObject({ code: "ENOENT" });
+		value.unsubscribe();
+		const after = observeConfiguration(host.runtime.session);
+		await host.runtime.session.prompt("/artefacts");
+		after.unsubscribe();
+		await host.runtime.dispose();
+		expect({
+			results: after.results,
+			lease: await probeRuntimeLease(current.paths.leases, current.leaseId),
+			errors: host.errors,
+		}).toStrictEqual({ results: [configurationResult(host.directory, next, saved)], lease: "free", errors: [] });
+	});
+
+	it("preserves canonical authoring across an unchanged-root reload and releases its native lease on shutdown", async () => {
+		const value = await fixture();
+		const { host } = value;
+		const client = host.active().connect("companion");
+		const receipt = await client.create(
+			{ format: "html", title: "Retained", description: "Existing artefact", feedback: "consumer" },
+			{ operationId: newOperationId() },
+		);
+		const original = lastRoot(value.roots);
+		await host.runtime.session.reload();
+		const current = lastRoot(value.roots);
+		expect({ path: current.path, storageId: current.identity.storageId, revoked: client.signal.aborted }).toStrictEqual(
+			{ path: original.path, storageId: original.identity.storageId, revoked: true },
+		);
+		await expect(host.active().connect("companion").bindings()).resolves.toStrictEqual([receipt.binding]);
+		await expect(probeRuntimeLease(original.paths.leases, original.leaseId)).resolves.toBe("free");
+		await host.runtime.dispose();
+		await expect(probeRuntimeLease(current.paths.leases, current.leaseId)).resolves.toBe("free");
+		expect(host.errors).toStrictEqual([]);
+		value.unsubscribe();
+	});
+
+	it("uses only native UI notifications in TUI mode", async () => {
+		const value = await fixture();
+		const notifications: { readonly message: string; readonly type: string | undefined }[] = [];
+		await value.host.runtime.session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...value.ui(),
+				notify: (message, type) => {
+					notifications.push({ message, type });
+				},
+			},
+		});
+		await value.host.runtime.session.prompt("/artefacts config");
+		const expected = configurationResult(value.host.directory, join(value.host.directory, "agent/artefacts"), {
+			schemaVersion: 1,
+		});
+		expect(notifications).toStrictEqual([{ message: JSON.stringify(expected, undefined, 2), type: "info" }]);
+		expect({ messages: value.results, opened: value.roots.length }).toStrictEqual({ messages: [], opened: 1 });
+		value.unsubscribe();
+	});
+
+	it("returns a checked failure without saving invalid command input", async () => {
+		const value = await fixture();
+		await value.host.runtime.session.prompt("/artefacts config storageRoot relative");
+		expect(value.results).toStrictEqual([
+			{ schemaVersion: 1, ok: false, error: { code: "invalid_input", message: "Artefact configuration is invalid." } },
+		]);
+		await expect(access(join(value.host.directory, "agent/artefacts.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		expect(value.host.errors).toStrictEqual([]);
+		value.unsubscribe();
+	});
+
+	it("rejects plain print mode before saving or sending configuration messages", async () => {
+		const value = await fixture("print");
+		await value.host.runtime.session.prompt(`/artefacts config storageRoot ${join(value.host.directory, "unused")}`);
+		expect(value.results).toStrictEqual([]);
+		await expect(access(join(value.host.directory, "agent/artefacts.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		expect(value.host.errors).toStrictEqual([
+			{
+				extensionPath: "command:artefacts",
+				event: "command",
+				error: "/artefacts configuration does not support plain print mode. Use TUI, JSON or RPC.",
+			},
+		]);
+		value.unsubscribe();
+	});
+});

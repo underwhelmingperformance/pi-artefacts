@@ -63,6 +63,12 @@ export function committedCreateDrain(
 
 export async function authoringRuntimeFixture(
 	options: {
+		readonly register?: (
+			pi: Readonly<ExtensionAPI>,
+			lifecycle: Parameters<typeof registerPiAuthoringLifecycle>[1],
+			paths: { readonly directory: string; readonly cwd: string; readonly agentDir: string },
+		) => ReturnType<typeof registerPiAuthoringLifecycle>;
+		readonly mode?: "print" | "json" | "rpc";
 		readonly persistent?: boolean;
 		readonly create?: BindingCreateOptions;
 		readonly store?: StoreRootOptions;
@@ -154,7 +160,7 @@ export async function authoringRuntimeFixture(
 						pi.on("session_tree", async () => {
 							await controls.tree?.();
 						});
-						const lifecycle = registerPiAuthoringLifecycle(authoringPi, {
+						const lifecycleOptions: Parameters<typeof registerPiAuthoringLifecycle>[1] = {
 							workspaceId: "workspace",
 							composition: {
 								createService: (root, createOptions) => {
@@ -220,7 +226,9 @@ export async function authoringRuntimeFixture(
 								roots.push(root);
 								return root;
 							},
-						});
+						};
+						const register = options.register ?? registerPiAuthoringLifecycle;
+						const lifecycle = register(authoringPi, lifecycleOptions, { directory, cwd, agentDir });
 						state.current = lifecycle.current;
 					},
 				],
@@ -250,7 +258,7 @@ export async function authoringRuntimeFixture(
 	async function bind() {
 		const { session } = runtime;
 		await session.bindExtensions({
-			mode: "print",
+			mode: options.mode ?? "print",
 			onError: (error) => {
 				errors.push(error);
 			},
