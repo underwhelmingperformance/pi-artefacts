@@ -1,0 +1,245 @@
+import type {
+	AgentToolResult,
+	ExtensionAPI,
+	ExtensionToolContext,
+	ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import type { ReadonlyDeep } from "type-fest";
+
+import type { CallOptions, Failure, OperationId } from "../api/types.ts";
+import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
+import { BindingCreateConflictError } from "../domain/binding-create.ts";
+import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
+import { DraftSourceChangedError } from "../domain/draft.ts";
+import { dataFields, InputLimitError, InputValidationError } from "../domain/input-errors.ts";
+import { PublicationConflictError, PublicationFailedError } from "../domain/publication.ts";
+import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
+import { ReferenceLimitError } from "../domain/retained-reference.ts";
+import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
+import { AtomicFileError } from "../storage/atomic-errors.ts";
+import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from "../storage/errors.ts";
+import { PublicationOperationLimitError, PublicationOperationMissingError } from "../storage/publication-namespace.ts";
+import {
+	artefactToolOutputSchema,
+	artefactToolParameters,
+	validateArtefactToolInput,
+	validateArtefactToolOutput,
+} from "./artefact-tool-schema.ts";
+import type { AuthoringClient } from "./authoring-runtime.ts";
+import { resolveToolOperationKey } from "./tool-operation-identity.ts";
+import type { ToolOperationScope } from "./tool-operation-identity.ts";
+
+export interface ArtefactToolAdmission {
+	readonly client: AuthoringClient;
+	readonly scope: ToolOperationScope;
+}
+
+export interface ArtefactToolOptions {
+	/** The consumer supplies the client and the exact identity under which it was admitted. */
+	readonly resolve: (ctx: ReadonlyDeep<ExtensionToolContext>) => ArtefactToolAdmission;
+	readonly onDiagnostic?: (error: Readonly<Error>) => void;
+}
+
+export class ArtefactToolOutputError extends Error {
+	override readonly name = "ArtefactToolOutputError";
+	constructor(cause: Readonly<Error>) {
+		super("Artefact tool returned an invalid output", { cause });
+	}
+}
+
+class ArtefactToolCancelledError extends Error {
+	override readonly name = "ArtefactToolCancelledError";
+}
+
+function failureOf(error: Readonly<Error>, operationId: OperationId | undefined): Failure {
+	const identity = operationId === undefined ? {} : { operationId };
+	if (error instanceof PublicationFailedError) {
+		return { ...error.failure, ...identity };
+	}
+	if (error instanceof AuthoringAdmissionError) {
+		return { code: error.reason, message: "Authoring admission is unavailable.", retryable: true, ...identity };
+	}
+	if (error instanceof InputValidationError) {
+		return { code: "invalid_input", message: "Invalid artefact tool input.", retryable: false, ...identity };
+	}
+	if (
+		error instanceof InputLimitError ||
+		error instanceof PublicationOperationLimitError ||
+		error instanceof ReferenceLimitError
+	) {
+		return { code: "limit_exceeded", message: "Artefact operation exceeds a limit.", retryable: false, ...identity };
+	}
+	if (
+		error instanceof BindingCreateConflictError ||
+		error instanceof BindingCheckoutConflictError ||
+		error instanceof CopyAttachmentConflictError ||
+		error instanceof ReferenceAttachmentConflictError ||
+		error instanceof PublicationConflictError
+	) {
+		return {
+			code: "conflict",
+			message: "Artefact operation conflicts with current state.",
+			retryable: false,
+			...identity,
+		};
+	}
+	if (error instanceof DraftSourceChangedError) {
+		return { code: "source_changed", message: "The authoring source changed.", retryable: false, ...identity };
+	}
+	if (error instanceof PublicationOperationMissingError) {
+		return { code: "missing", message: "Artefact operation was not found.", retryable: false, ...identity };
+	}
+	if (
+		error instanceof AuthoringCallCancelledError ||
+		error instanceof LockCancelledError ||
+		error instanceof ArtefactToolCancelledError ||
+		(error instanceof AtomicFileError && error.kind === "cancelled")
+	) {
+		return { code: "cancelled", message: "Artefact operation was cancelled.", retryable: true, ...identity };
+	}
+	if (error instanceof LockTimeoutError) {
+		return { code: "timeout", message: "Artefact operation timed out.", retryable: true, ...identity };
+	}
+	if (error instanceof StorageIoError) {
+		return { code: "io", message: "Artefact storage is unavailable.", retryable: true, ...identity };
+	}
+	return {
+		code: "unavailable",
+		message: "Artefact tool result is unavailable; inspect operations before retrying.",
+		retryable: true,
+		...identity,
+	};
+}
+
+type ToolResult = AgentToolResult<unknown>;
+
+function resultOf(value: unknown, toolCallId: string, scope?: ToolOperationScope): ToolResult {
+	validateArtefactToolOutput(value);
+	// Pi persists details and text, not structuredContent. These are detached copies, not another receipt store.
+	const serialised = JSON.stringify(value, undefined, 2);
+	return {
+		content: [{ type: "text", text: serialised }],
+		structuredContent: structuredClone(value),
+		details: {
+			schemaVersion: 1,
+			tool: "artefact",
+			toolCallId,
+			...(scope === undefined ? {} : { scope: { ...scope } }),
+			result: structuredClone(value),
+		},
+		...(dataFields(value).get("ok") === false ? { isError: true } : {}),
+	};
+}
+
+async function invokeAuthoring(
+	client: Readonly<AuthoringClient>,
+	fields: ReadonlyMap<string, unknown>,
+	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
+): Promise<unknown> {
+	const options: CallOptions = mutation.signal === undefined ? {} : { signal: mutation.signal };
+	switch (fields.get("action")) {
+		case "create": {
+			return client.create(
+				{
+					format: fields.get("format"),
+					title: fields.get("title"),
+					description: fields.get("description"),
+					feedback: "pi",
+				},
+				mutation,
+			);
+		}
+		case "attach": {
+			return client.attach({ ref: fields.get("ref"), mode: fields.get("mode"), feedback: "pi" }, mutation);
+		}
+		case "checkout": {
+			return client.checkout(
+				{
+					bindingId: fields.get("bindingId"),
+					expectedBindingGeneration: fields.get("expectedBindingGeneration"),
+					ref: fields.get("ref"),
+				},
+				mutation,
+			);
+		}
+		case "bindings": {
+			return { items: await client.bindings(options) };
+		}
+		case "operations": {
+			return { items: await client.operations(options) };
+		}
+		case "operation": {
+			return client.operation(mutation.operationId, options);
+		}
+		case "reconcile": {
+			return client.reconcile(mutation.operationId, options);
+		}
+		default: {
+			throw new InputValidationError("Invalid artefact action");
+		}
+	}
+}
+
+/** Internal registration; no storage startup, shell transport or agent turn is performed here. */
+export function registerArtefactTool(
+	pi: Readonly<Pick<ExtensionAPI, "registerTool">>,
+	options: ArtefactToolOptions,
+): void {
+	const definition: ToolDefinition = {
+		name: "artefact",
+		label: "Artefact",
+		namespace: { name: "pi-artefacts", description: "Local HTML artefact authoring" },
+		description:
+			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Inspect bindings and operations, or reconcile a known operation. Use Pi file tools on the returned authoring paths. Reuse operation_id when retrying a mutation.",
+		parameters: artefactToolParameters,
+		outputSchema: artefactToolOutputSchema,
+		executionMode: "sequential",
+		async execute(toolCallId, params: unknown, signal, _onUpdate, ctx) {
+			const recovery: { operationId?: OperationId; scope?: ToolOperationScope } = {};
+			try {
+				// Pi's tool_call hooks may replace arguments after its initial schema validation.
+				validateArtefactToolInput(params);
+				const fields = dataFields(params);
+				if (signal?.aborted === true) {
+					throw new ArtefactToolCancelledError();
+				}
+				const { scope, client } = options.resolve(ctx);
+				recovery.scope = scope;
+				const action = fields.get("action");
+				if (action === "create" || action === "attach" || action === "checkout") {
+					({ operationId: recovery.operationId } = resolveToolOperationKey(scope, {
+						toolCallId,
+						...(fields.has("operation_id") ? { operation_id: fields.get("operation_id") } : {}),
+					}));
+				} else if (action === "operation" || action === "reconcile") {
+					({ operationId: recovery.operationId } = resolveToolOperationKey(scope, {
+						toolCallId,
+						operation_id: fields.get("operation_id"),
+					}));
+				}
+				const value = await invokeAuthoring(client, fields, {
+					...(recovery.operationId === undefined ? {} : { operationId: recovery.operationId }),
+					...(signal === undefined ? {} : { signal }),
+				});
+				try {
+					return resultOf({ schemaVersion: 1, ok: true, action, value }, toolCallId, scope);
+				} catch (error) {
+					throw new ArtefactToolOutputError(errorCause(error));
+				}
+			} catch (error) {
+				const cause = errorCause(error);
+				try {
+					options.onDiagnostic?.(cause);
+				} catch {
+					// Diagnostic observers cannot replace a committed receipt or its recoverable failure.
+				}
+				return resultOf(
+					{ schemaVersion: 1, ok: false, error: failureOf(cause, recovery.operationId) },
+					toolCallId,
+					recovery.scope,
+				);
+			}
+		},
+	};
+	pi.registerTool(definition);
+}

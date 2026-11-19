@@ -1,0 +1,264 @@
+import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
+
+import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
+import { arrayValues, dataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+
+// This closed JSON Schema subset is also accepted by Pi 1.5's TypeBox-shaped tool contract.
+type Schema =
+	| { readonly type: "string"; readonly maxLength: number; readonly pattern?: string }
+	| { readonly type: "integer"; readonly minimum: number; readonly maximum: number }
+	| { readonly enum: readonly (string | number | boolean)[] }
+	| { readonly anyOf: readonly Schema[] }
+	| { readonly type: "array"; readonly items: Schema; readonly maxItems: number }
+	| {
+			readonly type: "object";
+			readonly properties: Readonly<Record<string, Schema>>;
+			readonly required: readonly string[];
+			readonly additionalProperties: false;
+	  };
+
+const text: Schema = { type: "string", maxLength: 65_536 };
+const label: Schema = { type: "string", maxLength: 4096 };
+const literal = (...values: readonly (string | number | boolean)[]): Schema => ({ enum: values });
+const union = (...schemas: readonly Schema[]): Schema => ({ anyOf: schemas });
+const array = (items: Schema): Schema => ({ type: "array", items, maxItems: 10_000 });
+const object = (properties: Readonly<Record<string, Schema>>, optional: readonly string[] = []): Schema => ({
+	type: "object",
+	properties,
+	required: Object.keys(properties).filter((key) => !optional.includes(key)),
+	additionalProperties: false,
+});
+const id = (kind: string): Schema => ({
+	type: "string",
+	maxLength: 64,
+	pattern: `^${kind}_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
+});
+const operationId = id("operation");
+const ref = object({
+	artefactId: id("artefact"),
+	version: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+});
+const draft = object({ id: id("draft"), directory: text, entryFile: literal("index.html"), sourceVersion: ref }, [
+	"sourceVersion",
+]);
+const feedback = union(
+	object({ kind: literal("pi"), sessionId: label, bindingId: id("binding") }),
+	object({ kind: literal("consumer"), sessionId: label, bindingId: id("binding"), consumerId: label }),
+);
+const binding = object(
+	{
+		id: id("binding"),
+		artefactId: id("artefact"),
+		generation: id("generation"),
+		selectedVersion: ref,
+		draft,
+		feedback,
+	},
+	["selectedVersion", "draft"],
+);
+const registry = union(
+	object({ status: literal("recorded"), recordId: label, persistence: literal("session-managed") }),
+	object({
+		status: literal("pending"),
+		recordId: label,
+		reason: literal("transition", "stale-branch", "append-failed", "unrecorded"),
+	}),
+);
+const receiptFields = { operationId, binding, registry };
+const receipt = object(receiptFields);
+const sha256: Schema = { type: "string", maxLength: 64, pattern: "^[0-9a-f]{64}$" };
+const version = object({
+	ref,
+	title: text,
+	versionDescription: text,
+	createdAt: { type: "string", maxLength: 24, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
+	sha256,
+	files: array(
+		object({
+			path: { type: "string", maxLength: FILE_PATH_LIMITS.characters },
+			mediaType: { type: "string", maxLength: 256 },
+			bytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+			sha256,
+		}),
+	),
+	libraryBundleId: sha256,
+});
+const publicationReceipt = object({ ...receiptFields, version });
+const failure = object(
+	{
+		code: literal(
+			"invalid_input",
+			"conflict",
+			"source_changed",
+			"limit_exceeded",
+			"missing",
+			"stale_runtime",
+			"session_busy",
+			"binding_pending",
+			"owner_unavailable",
+			"browser_unavailable",
+			"cancelled",
+			"timeout",
+			"io",
+			"unavailable",
+			"incompatible",
+			"ambiguous",
+		),
+		message: text,
+		retryable: literal(true, false),
+		operationId,
+		currentBindingGeneration: id("generation"),
+		currentHead: ref,
+	},
+	["operationId", "currentBindingGeneration", "currentHead"],
+);
+const operationBase = {
+	operationId,
+	origin: object(
+		{
+			sessionId: label,
+			consumerId: label,
+			anchorEntryId: label,
+			bindingId: id("binding"),
+			bindingGeneration: id("generation"),
+		},
+		["anchorEntryId", "bindingId", "bindingGeneration"],
+	),
+	requestDigest: sha256,
+};
+const bindingOperationKind = literal("create", "attach", "checkout");
+const operationKind = literal("create", "attach", "checkout", "publish");
+const operation = union(
+	object({
+		...operationBase,
+		kind: operationKind,
+		status: literal("pending"),
+		phase: literal("capturing", "recovering", "awaiting-branch", "needs-confirmation"),
+	}),
+	object({ ...operationBase, kind: operationKind, status: literal("failed"), error: failure }),
+	object({ ...operationBase, kind: bindingOperationKind, status: literal("committed"), receipt }),
+	object({ ...operationBase, kind: literal("publish"), status: literal("committed"), receipt: publicationReceipt }),
+);
+
+export const artefactToolParameters = {
+	$id: "urn:pi-artefacts:tool:authoring-input:v1",
+	...object(
+		{
+			action: literal("create", "attach", "checkout", "bindings", "operations", "operation", "reconcile"),
+			format: literal("html"),
+			title: text,
+			description: text,
+			ref,
+			mode: literal("reference", "copy"),
+			bindingId: id("binding"),
+			expectedBindingGeneration: id("generation"),
+			operation_id: operationId,
+		},
+		["format", "title", "description", "ref", "mode", "bindingId", "expectedBindingGeneration", "operation_id"],
+	),
+	...union(
+		object(
+			{ action: literal("create"), format: literal("html"), title: text, description: text, operation_id: operationId },
+			["operation_id"],
+		),
+		object({ action: literal("attach"), ref, mode: literal("reference", "copy"), operation_id: operationId }, [
+			"operation_id",
+		]),
+		object(
+			{
+				action: literal("checkout"),
+				bindingId: id("binding"),
+				expectedBindingGeneration: id("generation"),
+				ref,
+				operation_id: operationId,
+			},
+			["operation_id"],
+		),
+		object({ action: literal("bindings", "operations") }),
+		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
+	),
+};
+const bindingItems = object({ items: array(binding) });
+const operationItems = object({ items: array(operation) });
+export const artefactToolOutputSchema = {
+	$id: "urn:pi-artefacts:tool:authoring-output:v1",
+	...union(
+		object({
+			schemaVersion: literal(1),
+			ok: literal(true),
+			action: literal("create", "attach", "checkout"),
+			value: receipt,
+		}),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("bindings"), value: bindingItems }),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("operations"), value: operationItems }),
+		object({
+			schemaVersion: literal(1),
+			ok: literal(true),
+			action: literal("operation", "reconcile"),
+			value: operation,
+		}),
+		object({ schemaVersion: literal(1), ok: literal(false), error: failure }),
+	),
+};
+
+function matches(schema: Schema, value: unknown): boolean {
+	if ("anyOf" in schema) {
+		return schema.anyOf.some((branch) => matches(branch, value));
+	}
+	if ("enum" in schema) {
+		return schema.enum.some((entry) => entry === value);
+	}
+	switch (schema.type) {
+		case "string": {
+			return (
+				typeof value === "string" &&
+				value.isWellFormed() &&
+				value.length <= schema.maxLength * 2 &&
+				(value.match(/./gsu)?.length ?? 0) <= schema.maxLength &&
+				(schema.pattern === undefined || new RegExp(schema.pattern, "u").test(value))
+			);
+		}
+		case "integer": {
+			return (
+				typeof value === "number" && Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum
+			);
+		}
+		case "array": {
+			return Array.isArray(value) && arrayValues(value, schema.maxItems).every((item) => matches(schema.items, item));
+		}
+		case "object": {
+			if (typeof value !== "object" || value === null || Array.isArray(value)) {
+				return false;
+			}
+			const fields = dataFields(value);
+			return (
+				schema.required.every((key) => fields.has(key)) &&
+				[...fields].every(([key, field]) => {
+					const property = Object.hasOwn(schema.properties, key) ? schema.properties[key] : undefined;
+					return property !== undefined && matches(property, field);
+				})
+			);
+		}
+		default: {
+			return false;
+		}
+	}
+}
+
+export function validateArtefactToolInput(value: unknown): void {
+	validateInput(() => {
+		if (!matches(artefactToolParameters, value)) {
+			throw new InputValidationError("Invalid artefact tool arguments");
+		}
+	});
+}
+
+export function validateArtefactToolOutput(
+	value: unknown,
+): asserts value is NonNullable<AgentToolResult["structuredContent"]> {
+	validateInput(() => {
+		if (!matches(artefactToolOutputSchema, value)) {
+			throw new InputValidationError("Invalid artefact tool output");
+		}
+	});
+}

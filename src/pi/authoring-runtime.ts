@@ -6,12 +6,14 @@ import pMap from "p-map";
 import type {
 	BindingReceipt,
 	BindingSnapshot,
+	CallOptions,
 	OperationReceipt,
 	PublicationReceipt,
 	ReadSnapshot,
 	RegistryStatus,
 } from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
+import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationRecordId } from "../domain/publication.ts";
 import type { PublicationRecord } from "../domain/publication.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
@@ -21,6 +23,7 @@ import {
 	authoringBinding,
 	authoringPredecessor,
 	AuthoringAdmissionError,
+	AuthoringCallCancelledError,
 	AuthoringService,
 } from "../service/authoring-service.ts";
 import type {
@@ -62,10 +65,10 @@ export interface AuthoringClient {
 	readonly checkout: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
 	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
-	readonly bindings: () => Promise<readonly BindingSnapshot[]>;
-	readonly operations: () => Promise<readonly OperationReceipt[]>;
-	readonly operation: (id: unknown) => Promise<OperationReceipt>;
-	readonly reconcile: (id: unknown) => Promise<OperationReceipt>;
+	readonly bindings: (options?: CallOptions) => Promise<readonly BindingSnapshot[]>;
+	readonly operations: (options?: CallOptions) => Promise<readonly OperationReceipt[]>;
+	readonly operation: (id: unknown, options?: CallOptions) => Promise<OperationReceipt>;
+	readonly reconcile: (id: unknown, options?: CallOptions) => Promise<OperationReceipt>;
 	readonly dispose: () => void;
 }
 
@@ -95,6 +98,17 @@ type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on">>;
 interface RecordingAdmission {
 	readonly order: number;
 	readonly signal: Readonly<AbortSignal> | undefined;
+}
+
+function callOptionsSignal(value: unknown = {}): Readonly<AbortSignal> | undefined {
+	return validateInput(() => {
+		const fields = fixedDataFields(value, [[], ["signal"]]);
+		const signal = fields.get("signal");
+		if (fields.has("signal") && !(signal instanceof AbortSignal)) {
+			throw new InputValidationError("Invalid authoring call signal");
+		}
+		return signal instanceof AbortSignal ? signal : undefined;
+	});
 }
 
 function branchOf(ctx: PiRegistryContext): PiRegistryBranch {
@@ -242,7 +256,8 @@ export class PiAuthoringRuntime {
 		const disposed = new AbortController();
 		const signal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, disposed.signal]);
 		const connected = branchOf(this.#ctx);
-		const context = () => this.#context(consumerId, signal, connected);
+		const context = (callerSignal?: Readonly<AbortSignal>) =>
+			this.#context(consumerId, signal, connected, callerSignal);
 		return {
 			signal,
 			create: (input, options) => service.create(context(), input, options),
@@ -258,10 +273,10 @@ export class PiAuthoringRuntime {
 					input,
 					options,
 				),
-			bindings: () => service.bindings(context()),
-			operations: () => service.operations(context()),
-			operation: (id) => service.operation(context(), id),
-			reconcile: (id) => service.reconcile(context(), id),
+			bindings: (options) => service.bindings(context(callOptionsSignal(options))),
+			operations: (options) => service.operations(context(callOptionsSignal(options))),
+			operation: (id, options) => service.operation(context(callOptionsSignal(options)), id),
+			reconcile: (id, options) => service.reconcile(context(callOptionsSignal(options)), id),
 			dispose: () => {
 				disposed.abort();
 			},
@@ -287,7 +302,12 @@ export class PiAuthoringRuntime {
 		await root.close();
 	}
 
-	#context(consumerId: string, signal: Readonly<AbortSignal>, connected?: PiRegistryBranch): AuthoringContext {
+	#context(
+		consumerId: string,
+		signal: Readonly<AbortSignal>,
+		connected?: PiRegistryBranch,
+		callerSignal?: Readonly<AbortSignal>,
+	): AuthoringContext {
 		if (signal.aborted || !this.#ready) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
@@ -310,16 +330,22 @@ export class PiAuthoringRuntime {
 		let selectedBranch = branch;
 		let checkedBranch = this.#checkedBranch;
 		const admittedSignal = this.#ctx.signal;
-		const callSignal = AbortSignal.any([signal, ...(admittedSignal ? [admittedSignal] : [])]);
+		// Caller cancellation survives branch-compatible client replacement; branch eligibility is checked separately.
+		const recordingAdmissionSignal = AbortSignal.any([
+			...(admittedSignal ? [admittedSignal] : []),
+			...(callerSignal ? [callerSignal] : []),
+		]);
+		const callSignal = AbortSignal.any([signal, recordingAdmissionSignal]);
 		const origin: CreateOrigin = {
 			sessionId: branch.sessionId,
 			consumerId,
 			...(branch.leafId === null ? {} : { anchorEntryId: branch.leafId }),
 		};
-		const bindings = async (scope: LockScope): Promise<readonly BindingSnapshot[]> => {
+		const requireAdmission = (): void => {
 			const current = branchOf(this.#ctx);
 			if (
-				callSignal.aborted ||
+				signal.aborted ||
+				admittedSignal?.aborted === true ||
 				revision !== this.#revision ||
 				!this.#ready ||
 				!branchExtends(selectedBranch, current) ||
@@ -328,10 +354,18 @@ export class PiAuthoringRuntime {
 			) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
+			if (callerSignal?.aborted === true) {
+				throw new AuthoringCallCancelledError(errorCause(callerSignal.reason));
+			}
+		};
+		const bindings = async (scope: LockScope): Promise<readonly BindingSnapshot[]> => {
+			const current = branchOf(this.#ctx);
+			requireAdmission();
 			const selected = await this.#project(current, revision, scope);
-			if (selected === undefined || callSignal.aborted || revision !== this.#revision || !this.#ready) {
+			if (selected === undefined) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
+			requireAdmission();
 			selectedBranch = selected.branch;
 			checkedBranch = selected.branch;
 			const advanced = branchOf(this.#ctx);
@@ -367,6 +401,7 @@ export class PiAuthoringRuntime {
 			consumerId,
 			workspaceId: this.#workspaceId,
 			signal: callSignal,
+			requireAdmission,
 			origin,
 			validate,
 			checkout: {
@@ -405,8 +440,8 @@ export class PiAuthoringRuntime {
 					operationKeyDigest(operation),
 					admissionOrder,
 					recordingSignal === undefined
-						? admittedSignal
-						: AbortSignal.any([recordingSignal, ...(admittedSignal ? [admittedSignal] : [])]),
+						? recordingAdmissionSignal
+						: AbortSignal.any([recordingSignal, recordingAdmissionSignal]),
 				);
 			},
 			record: (record, mode, recordingSignal) =>

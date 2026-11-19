@@ -1192,18 +1192,16 @@ describe("live CREATE review regressions", () => {
 
 	it.each([
 		{
-			recovery: "automatic",
+			recovery: "after an automatic pass",
 			progress: completeAutomaticReconciliation,
-			registry: { status: "recorded", persistence: "session-managed" },
 		},
 		{
-			recovery: "explicit",
+			recovery: "without an automatic pass",
 			progress: () => Promise.resolve(),
-			registry: { status: "pending", reason: "unrecorded" },
 		},
 	])(
-		"retains canonical CREATE after per-call post-rename abort and permits fresh $recovery recording",
-		async ({ progress, registry }) => {
+		"retains cancelled per-call canonical CREATE and requires fresh explicit recording $recovery",
+		async ({ progress }) => {
 			vi.useFakeTimers();
 			const caller = new AbortController();
 			const value = await fixture({
@@ -1257,9 +1255,17 @@ describe("live CREATE review regressions", () => {
 				lease: "held",
 			});
 			await progress(value);
-			await expect(client.operation(operationId)).resolves.toStrictEqual({
-				...committed,
-				receipt: { ...pending, registry: { ...registry, recordId } },
+			expect({
+				operation: await client.operation(operationId),
+				references: references(value),
+				appends: append.mock.calls,
+			}).toStrictEqual({
+				operation: {
+					...committed,
+					receipt: { ...pending, registry: { status: "pending", reason: "unrecorded", recordId } },
+				},
+				references: [],
+				appends: [],
 			});
 			await expect(client.reconcile(operationId)).resolves.toStrictEqual(committed);
 			expect(append).toHaveBeenCalledExactlyOnceWith(BINDING_MUTATION_REFERENCE_TYPE, {

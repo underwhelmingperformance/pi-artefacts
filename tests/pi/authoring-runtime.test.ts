@@ -629,14 +629,11 @@ describe("live Pi CREATE authoring", () => {
 	});
 
 	it("retains a committed receipt but stops automatic retry after the original real agent signal aborts", async () => {
-		const control: { abort?: () => Promise<void>; stopping?: Promise<void> | undefined } = {};
+		vi.useFakeTimers();
+		const committed = Promise.withResolvers<void>();
+		const drain = releaseBarrier();
 		const value = await fixture({
-			create: {
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
-					control.stopping = control.abort?.();
-				},
-			},
+			store: { locks: committedCreateDrain(committed.resolve, drain.promise) },
 		});
 		const entered = Promise.withResolvers<void>();
 		const release = releaseBarrier();
@@ -647,12 +644,17 @@ describe("live Pi CREATE authoring", () => {
 		const client = value.active().connect("companion");
 		const run = Promise.allSettled([value.runtime.session.prompt("Offline authoring admission")]);
 		await entered.promise;
-		control.abort = () => value.runtime.session.abort();
-		vi.useFakeTimers();
-		const receipt = await client.create(request, { operationId: newOperationId() });
+		const pending = client.create(request, { operationId: newOperationId() });
+		await committed.promise;
+		const admitted = value.context().signal;
+		assert.ok(admitted);
+		const stopping = value.runtime.session.abort();
+		expect(admitted.aborted).toBe(true);
 		release.resolve();
-		await control.stopping;
+		await stopping;
 		await run;
+		drain.resolve();
+		const receipt = await pending;
 		const record = await canonical(value, receipt);
 		expect(receipt).toStrictEqual({
 			operationId: receipt.operationId,

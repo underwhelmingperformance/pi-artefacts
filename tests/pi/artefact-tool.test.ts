@@ -1,0 +1,1550 @@
+import assert from "node:assert/strict";
+import { constants } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { createCodemodeExtension, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, AgentSessionEvent, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import type { ReadonlyDeep } from "type-fest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { BindingReceipt, OperationReceipt } from "../../src/api/types.ts";
+import { dataFields, InputValidationError } from "../../src/domain/input-errors.ts";
+import { ReferenceLimitError } from "../../src/domain/retained-reference.ts";
+import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
+import { registerArtefactTool, ArtefactToolOutputError } from "../../src/pi/artefact-tool.ts";
+import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
+import type { AuthoringClient, PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
+import { BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/registry-reference.ts";
+import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
+import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
+import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
+import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
+import { errorCause, StorageIoError } from "../../src/storage/errors.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { Publications } from "../../src/storage/publications.ts";
+import type { StoreRootOptions } from "../../src/storage/store-root.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
+import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
+import { artefactToolFixture, loadSdkPublicExport } from "./artefact-tool-fixture.ts";
+import { committedCreateDrain } from "./authoring-runtime-fixture.ts";
+import { namespaceCloseBarrier } from "./authoring-runtime-review-fixture.ts";
+
+type Host = Awaited<ReturnType<typeof artefactToolFixture>>;
+type Stream = Awaited<ReturnType<AgentSession["agent"]["streamFunction"]>>;
+type Assistant = Awaited<ReturnType<Stream["result"]>>;
+type Call = Pick<Extract<Assistant["content"][number], { type: "toolCall" }>, "id" | "name" | "arguments">;
+const hosts: Host[] = [];
+const cleanups: (() => Promise<void>)[] = [];
+const explicitId = "operation_11800000-0000-8000-8000-000000000001";
+const createInput = { action: "create", format: "html", title: "Tool draft", description: "Editable HTML" };
+const cancellableCallCases = [
+	{ action: "bindings", input: { action: "bindings" }, operationId: undefined },
+	{ action: "operations", input: { action: "operations" }, operationId: undefined },
+	{ action: "operation", input: { action: "operation", operation_id: explicitId }, operationId: explicitId },
+	{ action: "reconcile", input: { action: "reconcile", operation_id: explicitId }, operationId: explicitId },
+];
+const namespaceReadCases = cancellableCallCases.filter(({ action }) => action !== "bindings");
+const revokedNamespaceReadCases = namespaceReadCases.flatMap((entry) =>
+	["client", "runtime", "parent"].map((mode) => ({
+		action: entry.action,
+		input: entry.input,
+		operationId: entry.operationId,
+		mode,
+		parentAborted: mode === "parent",
+	})),
+);
+
+// Load the SDK's own released public stream factory without adding a direct application dependency.
+function hasStreamFactory(value: unknown): value is { readonly createAssistantMessageEventStream: () => Stream } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"createAssistantMessageEventStream" in value &&
+		typeof value.createAssistantMessageEventStream === "function"
+	);
+}
+async function sdkStreamFactory() {
+	const sdkAi = await loadSdkPublicExport("@earendil-works/pi-ai");
+	assert.ok(hasStreamFactory(sdkAi));
+	return sdkAi.createAssistantMessageEventStream;
+}
+
+// Only provider responses are scripted; the stream and complete dispatch pipeline are released SDK implementations.
+function scriptedStream(
+	model: ReadonlyDeep<Parameters<AgentSession["agent"]["streamFunction"]>[0]>,
+	calls: readonly ReadonlyDeep<Call>[],
+	createAssistantMessageEventStream: () => Stream,
+): Stream {
+	const message: Assistant = {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		content:
+			calls.length === 0
+				? [{ type: "text", text: "Finished" }]
+				: calls.map((call) => ({
+						type: "toolCall",
+						id: call.id,
+						name: call.name,
+						arguments: structuredClone(call.arguments),
+					})),
+		stopReason: calls.length === 0 ? "stop" : "toolUse",
+		timestamp: 1,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+	};
+	const stream = createAssistantMessageEventStream();
+	stream.push({ type: "done", reason: calls.length === 0 ? "stop" : "toolUse", message });
+	return stream;
+}
+
+interface ObservedOutput {
+	readonly toolCallId: string;
+	readonly toolName: string;
+	readonly isError: boolean;
+	readonly result: { readonly content: unknown; readonly details: unknown; readonly structuredContent: unknown };
+}
+function observedOutput(event: Readonly<Extract<AgentSessionEvent, { type: "tool_execution_end" }>>): ObservedOutput {
+	const result: unknown = event.result;
+	const fields = dataFields(result);
+	return {
+		toolCallId: event.toolCallId,
+		toolName: event.toolName,
+		isError: event.isError,
+		result: {
+			content: fields.get("content"),
+			details: fields.get("details"),
+			structuredContent: fields.get("structuredContent"),
+		},
+	};
+}
+
+async function fixture(
+	options: {
+		readonly hook?: (event: ReadonlyDeep<ToolCallEvent>) => void;
+		readonly client?: (client: Readonly<AuthoringClient>) => AuthoringClient;
+		readonly diagnostic?: () => void;
+		readonly create?: BindingCreateOptions;
+		readonly store?: StoreRootOptions;
+		readonly nestedSignal?: Readonly<AbortSignal>;
+		readonly projector?: PiAuthoringComposition["createProjector"];
+	} = {},
+) {
+	const createStream = await sdkStreamFactory();
+	const diagnostics: Readonly<Error>[] = [];
+	const calls: { readonly id: string; readonly parent?: string; readonly input: unknown }[] = [];
+	const outputs: ObservedOutput[] = [];
+	const parentAborted: boolean[] = [];
+	const host = await artefactToolFixture((pi, lifecycleOptions) => {
+		const state: { root?: StoreRoot } = {};
+		const lifecycle = registerPiAuthoringLifecycle(pi, {
+			...lifecycleOptions,
+			openStore: async (ctx) => {
+				state.root = await lifecycleOptions.openStore(ctx);
+				return state.root;
+			},
+		});
+		registerArtefactTool(pi, {
+			resolve: (ctx) => {
+				const runtime = lifecycle.current();
+				const { root } = state;
+				assert.ok(runtime && root);
+				const client = runtime.connect("artefact-tool");
+				return {
+					client: options.client?.(client) ?? client,
+					scope: {
+						storageId: root.identity.storageId,
+						sessionId: ctx.sessionManager.getSessionId(),
+						consumerId: "artefact-tool",
+					},
+				};
+			},
+			onDiagnostic: (error) => {
+				diagnostics.push(error);
+				options.diagnostic?.();
+			},
+		});
+		void createCodemodeExtension({ models: false })(pi);
+		pi.registerTool({
+			name: "nested_authoring",
+			label: "Nested authoring",
+			description: "Exercise released nested dispatch",
+			parameters: { type: "object", properties: { input: { type: "object" } }, required: ["input"] },
+			execute: async (_id, params: Readonly<{ input: unknown }>, _signal, _update, ctx) => {
+				const outcome = await ctx.executeTool(
+					"artefact",
+					params.input,
+					options.nestedSignal === undefined ? {} : { signal: options.nestedSignal },
+				);
+				parentAborted.push(ctx.signal?.aborted === true);
+				return { ...outcome.result, isError: outcome.isError };
+			},
+		});
+		pi.on("tool_call", (event) => {
+			if (event.toolName === "artefact") {
+				calls.push({
+					id: event.toolCallId,
+					...(event.parentToolCallId === undefined ? {} : { parent: event.parentToolCallId }),
+					input: structuredClone(event.input),
+				});
+				options.hook?.(event);
+			}
+		});
+		return lifecycle;
+	}, options);
+	hosts.push(host);
+	host.runtime.session.subscribe((event) => {
+		if (event.type === "tool_execution_end") {
+			outputs.push(observedOutput(event));
+		}
+	});
+	let providerCalls = 0;
+	async function dispatch(call: ReadonlyDeep<Call>) {
+		let pending = true;
+		host.runtime.session.agent.streamFunction = (model) => {
+			providerCalls += 1;
+			const selected = pending ? [call] : [];
+			pending = false;
+			return scriptedStream(model, selected, createStream);
+		};
+		await host.runtime.session.prompt("Exercise the requested fixture call");
+		const output = outputs.findLast((event) => event.toolCallId === call.id);
+		assert.ok(output);
+		return output;
+	}
+	function scope() {
+		const root = host.roots.at(-1);
+		assert.ok(root);
+		return {
+			storageId: root.identity.storageId,
+			sessionId: host.runtime.session.sessionManager.getSessionId(),
+			consumerId: "artefact-tool",
+		};
+	}
+	return { host, diagnostics, calls, outputs, dispatch, scope, parentAborted, providerCalls: () => providerCalls };
+}
+
+function success(action: string, value: unknown) {
+	return { schemaVersion: 1, ok: true, action, value };
+}
+function failure(code: string, message: string, retryable: boolean, operationId?: string) {
+	return {
+		schemaVersion: 1,
+		ok: false,
+		error: { code, message, retryable, ...(operationId === undefined ? {} : { operationId }) },
+	};
+}
+async function receiptFor(
+	value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>,
+	toolCallId: string,
+): Promise<BindingReceipt> {
+	const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId });
+	const operation = await value.host.active().connect("artefact-tool").operation(operationId);
+	assert.ok(
+		operation.status === "committed" &&
+			(operation.kind === "create" || operation.kind === "attach" || operation.kind === "checkout"),
+	);
+	return operation.receipt;
+}
+async function seedSource(root: StoreRoot) {
+	try {
+		return await attachmentSource(root);
+	} finally {
+		await root.close();
+	}
+}
+function reconcileWaitLocks(entered: () => void) {
+	const state: { path?: string; signal: Readonly<AbortSignal> | undefined } = { signal: undefined };
+	const native = new KernelLocks();
+	const locks: KernelLockProvider = {
+		probe: (path) => native.probe(path),
+		acquire: (path, options) => {
+			if (path === state.path) {
+				state.signal = options?.signal;
+				entered();
+			}
+			return native.acquire(path, options);
+		},
+	};
+	return {
+		locks,
+		cancelled: () => state.signal?.aborted === true,
+		arm: (path: string) => {
+			state.path = path;
+		},
+	};
+}
+async function reserveCreate(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>) {
+	await expect(
+		value.host
+			.active()
+			.connect("artefact-tool")
+			.create({ format: "html", title: "Reserved", description: "", feedback: "pi" }, { operationId: explicitId }),
+	).rejects.toBeInstanceOf(AtomicFileError);
+	const pending = await value.host.active().connect("artefact-tool").operation(explicitId);
+	expect(pending.status).toBe("pending");
+}
+function cancelledCommittedOutcome(operation: ReadonlyDeep<OperationReceipt>) {
+	assert.ok(operation.status === "committed" && operation.kind === "create");
+	expect(operation.receipt.registry).toStrictEqual({
+		status: "pending",
+		recordId: operation.receipt.registry.recordId,
+		reason: "unrecorded",
+	});
+	return success("reconcile", {
+		...operation,
+		receipt: {
+			...operation.receipt,
+			registry: { status: "pending", recordId: operation.receipt.registry.recordId, reason: "stale-branch" },
+		},
+	});
+}
+function projectionBarrier() {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let armed = false;
+	const state: { error: Error | undefined } = { error: undefined };
+	cleanups.push(() => {
+		release.resolve();
+		return Promise.resolve();
+	});
+	const create: NonNullable<PiAuthoringComposition["createProjector"]> = (root) => {
+		const publications = new Publications(root, {
+			eligible: () => false,
+			validate: (): undefined => {},
+			consume: () => {},
+		});
+		const native = new PiActiveBranchBindingProjection(root, new BindingOperationReads(root, publications));
+		return {
+			project: async (branch, scope) => {
+				const projected = await native.project(branch, scope);
+				if (armed) {
+					armed = false;
+					entered.resolve();
+					await release.promise;
+					if (state.error !== undefined) {
+						throw state.error;
+					}
+				}
+				return projected;
+			},
+		};
+	};
+	return {
+		create,
+		entered: entered.promise,
+		release: () => {
+			release.resolve();
+		},
+		arm(error?: Readonly<Error>) {
+			state.error = error;
+			armed = true;
+		},
+	};
+}
+function nestedFailureOutput(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>, id: string, expected: unknown) {
+	const [call] = value.calls;
+	assert.ok(call);
+	return {
+		toolCallId: id,
+		toolName: "nested_authoring",
+		isError: true,
+		result: {
+			content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+			structuredContent: expected,
+			details: { schemaVersion: 1, tool: "artefact", toolCallId: call.id, scope: value.scope(), result: expected },
+		},
+	};
+}
+async function seedProjectionCall(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>, action: string) {
+	if (action !== "reconcile") {
+		return [];
+	}
+	const receipt = await value.host
+		.active()
+		.connect("artefact-tool")
+		.create({ format: "html", title: "Projection", description: "", feedback: "pi" }, { operationId: explicitId });
+	return [receipt.binding];
+}
+function revokeProjectionAdmission(mode: string, host: ReadonlyDeep<Host>, client: Readonly<AuthoringClient>) {
+	if (mode === "client") {
+		client.dispose();
+		return Promise.resolve();
+	}
+	return host.active().rebuild();
+}
+function namespaceDrain() {
+	const namespace = namespaceCloseBarrier();
+	cleanups.push(() => {
+		namespace.release.resolve();
+		return Promise.resolve();
+	});
+	return namespace;
+}
+async function seedUnrecorded(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>) {
+	const client = value.host.active().connect("artefact-tool");
+	const append = vi.spyOn(value.host.runtime.session.sessionManager, "appendCustomEntry");
+	append.mockImplementationOnce(() => {
+		throw new Error("Initial registry append unavailable");
+	});
+	try {
+		await client.create(
+			{ format: "html", title: "Namespace read", description: "", feedback: "pi" },
+			{ operationId: explicitId },
+		);
+	} finally {
+		append.mockRestore();
+	}
+	const operation = committedBindingOperation(await client.operation(explicitId));
+	return { client, operation, bindings: [operation.receipt.binding] };
+}
+function revokeServiceAdmission(mode: string, host: ReadonlyDeep<Host>, client: Readonly<AuthoringClient>) {
+	if (mode === "parent") {
+		host.runtime.session.agent.abort();
+		return Promise.resolve();
+	}
+	return revokeProjectionAdmission(mode, host, client);
+}
+function referenceEntries(host: ReadonlyDeep<Host>) {
+	return host.runtime.session.sessionManager
+		.getBranch()
+		.filter((entry) => entry.type === "custom" && entry.customType === BINDING_MUTATION_REFERENCE_TYPE);
+}
+function observeAutomaticPass(host: ReadonlyDeep<Host>) {
+	const complete = Promise.withResolvers<boolean>();
+	const service = host.service();
+	const reconcilePending = service.reconcilePending.bind(service);
+	const spy = vi.spyOn(service, "reconcilePending");
+	spy.mockImplementationOnce(async (context) => {
+		try {
+			const retry = await reconcilePending(context);
+			complete.resolve(retry);
+			return retry;
+		} catch (error) {
+			complete.reject(error);
+			throw error;
+		}
+	});
+	return complete.promise.finally(() => {
+		spy.mockRestore();
+	});
+}
+async function committedCallInput(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>, mode: string) {
+	if (mode === "reconcile") {
+		await reserveCreate(value);
+		return { action: "reconcile", operation_id: explicitId };
+	}
+	if (mode === "create") {
+		return { ...createInput, operation_id: explicitId };
+	}
+	const source = await seedSource(await StoreRoot.open(join(value.host.directory, "store")));
+	return {
+		action: "attach",
+		mode: mode === "attach-reference" ? "reference" : "copy",
+		ref: { ...source.first.version.ref },
+		operation_id: explicitId,
+	};
+}
+function committedBindingOperation(operation: ReadonlyDeep<OperationReceipt>) {
+	assert.ok(operation.status === "committed" && (operation.kind === "create" || operation.kind === "attach"));
+	return operation;
+}
+function inspectAuthoring(client: Readonly<AuthoringClient>, action: string, options: unknown): unknown {
+	switch (action) {
+		case "bindings": {
+			return Reflect.apply(client.bindings, client, [options]);
+		}
+		case "operations": {
+			return Reflect.apply(client.operations, client, [options]);
+		}
+		case "operation": {
+			return Reflect.apply(client.operation, client, [explicitId, options]);
+		}
+		default: {
+			return Reflect.apply(client.reconcile, client, [explicitId, options]);
+		}
+	}
+}
+function recordingOptions(mode: string): BindingCreateOptions {
+	return mode === "reconcile" ? { recordIo: interruptedReservation() } : {};
+}
+function cancelledDrainOutcome(operation: ReadonlyDeep<OperationReceipt>, action: string) {
+	const { receipt: committed } = committedBindingOperation(operation);
+	const receipt = {
+		...committed,
+		registry: { status: "pending", recordId: committed.registry.recordId, reason: "stale-branch" },
+	};
+	return success(action, action === "reconcile" ? { ...operation, receipt } : receipt);
+}
+function blockedJournalStage(stage: string, entered: () => void, release: Promise<void>): AtomicFileIo {
+	let blocked = false;
+	async function pause(phase: string) {
+		if (blocked || phase !== stage) {
+			return;
+		}
+		blocked = true;
+		entered();
+		await release;
+	}
+	return {
+		...nodeAtomicFileIo,
+		open: async (path, flags, mode) => {
+			const handle = await nodeAtomicFileIo.open(path, flags, mode);
+			if ((flags & constants.O_WRONLY) === 0) {
+				return handle;
+			}
+			return {
+				...handle,
+				write: async (...args) => {
+					const result = await handle.write(...args);
+					await pause("write");
+					return result;
+				},
+				close: async () => {
+					await handle.close();
+					await pause("close");
+				},
+			};
+		},
+	};
+}
+function parityCall(mode: string, input: ReadonlyDeep<Call["arguments"]>): Call {
+	if (mode === "direct") {
+		return { id: "parent/opaque|118", name: "artefact", arguments: structuredClone(input) };
+	}
+	if (mode === "nested") {
+		return { id: "parent/opaque|118", name: "nested_authoring", arguments: { input: structuredClone(input) } };
+	}
+	return {
+		id: "parent/opaque|118",
+		name: "codemode",
+		arguments: { code: `const result = await tools.artefact(${JSON.stringify(input)}); text(JSON.stringify(result));` },
+	};
+}
+function expectedCall(mode: string, input: ReadonlyDeep<Call["arguments"]>) {
+	return mode === "direct"
+		? { id: "parent/opaque|118", input }
+		: { id: "parent/opaque|118/1", parent: "parent/opaque|118", input };
+}
+async function assertRecovery(
+	value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>,
+	receipt: ReadonlyDeep<BindingReceipt>,
+) {
+	const operation = await value.host.active().connect("artefact-tool").operation(receipt.operationId);
+	const cases = [
+		{ action: "bindings", arguments: { action: "bindings" }, expected: { items: [receipt.binding] } },
+		{ action: "operations", arguments: { action: "operations" }, expected: { items: [operation] } },
+		{ action: "operation", arguments: { action: "operation", operation_id: receipt.operationId }, expected: operation },
+		{ action: "reconcile", arguments: { action: "reconcile", operation_id: receipt.operationId }, expected: operation },
+	];
+	// A single real session serialises requests; chaining makes the ordering explicit without timing assumptions.
+	await cases.reduce(async (previous, entry) => {
+		await previous;
+		const result = await value.dispatch({
+			id: `inspect-${entry.action}`,
+			name: "artefact",
+			arguments: entry.arguments,
+		});
+		expect({ isError: result.isError, output: result.result.structuredContent }).toStrictEqual({
+			isError: false,
+			output: success(entry.action, entry.expected),
+		});
+	}, Promise.resolve());
+}
+function assertTranscript(session: ReadonlyDeep<AgentSession>, created: Readonly<ObservedOutput>) {
+	const path = session.sessionManager.getSessionFile();
+	assert.ok(path !== undefined);
+	const reconstructed = SessionManager.open(path)
+		.buildSessionContext()
+		.messages.filter((message) => message.role === "toolResult");
+	const [first] = reconstructed;
+	assert.ok(first?.role === "toolResult");
+	expect({
+		count: reconstructed.length,
+		structured: Object.hasOwn(first, "structuredContent"),
+		details: first.details,
+		content: first.content,
+	}).toStrictEqual({ count: 5, structured: false, details: created.result.details, content: created.result.content });
+}
+
+describe("artefact tool registration in Pi 1.5.0", () => {
+	beforeEach(() => {
+		assert.equal(vi.isFakeTimers(), false, "Artefact tool cases must start with real timers");
+	});
+
+	afterEach(async () => {
+		try {
+			const released = await Promise.allSettled(cleanups.splice(0).map((cleanup) => Promise.try(cleanup)));
+			const closed = await Promise.allSettled(hosts.splice(0).map((host) => host.close()));
+			const failures = [...released, ...closed].filter((result) => result.status === "rejected");
+			if (failures.length > 0) {
+				throw new AggregateError(
+					failures.map((result) => errorCause(result.reason)),
+					"Artefact tool test cleanup failed",
+				);
+			}
+		} finally {
+			vi.restoreAllMocks();
+			vi.useRealTimers();
+		}
+	});
+
+	it("dispatches create and recovery through the SDK, with durable metadata and no automatic turn", async () => {
+		const value = await fixture();
+		expect(value.providerCalls()).toBe(0);
+		const created = await value.dispatch({ id: "opaque/direct|118", name: "artefact", arguments: createInput });
+		const receipt = await receiptFor(value, "opaque/direct|118");
+		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: "opaque/direct|118" });
+		expect({
+			operationId: receipt.operationId,
+			isError: created.isError,
+			feedback: receipt.binding.feedback,
+		}).toStrictEqual({
+			operationId,
+			isError: false,
+			feedback: { kind: "pi", sessionId: value.scope().sessionId, bindingId: receipt.binding.id },
+		});
+		expect(created.result).toStrictEqual({
+			content: [{ type: "text", text: JSON.stringify(success("create", receipt), undefined, 2) }],
+			structuredContent: success("create", receipt),
+			details: {
+				schemaVersion: 1,
+				tool: "artefact",
+				toolCallId: "opaque/direct|118",
+				scope: value.scope(),
+				result: success("create", receipt),
+			},
+		});
+		assert.ok(receipt.binding.draft);
+		await expect(readFile(join(receipt.binding.draft.directory, "index.html"), "utf8")).resolves.toBe("");
+		await assertRecovery(value, receipt);
+		assertTranscript(value.host.runtime.session, created);
+		expect({ providerCalls: value.providerCalls(), errors: value.host.errors }).toStrictEqual({
+			providerCalls: 10,
+			errors: [],
+		});
+	});
+
+	it("returns canonical publication receipts through each recovery action", async () => {
+		const value = await fixture();
+		const client = value.host.active().connect("artefact-tool");
+		const createdId = resolveToolOperationKey(value.scope(), { toolCallId: "create-for-publication" }).operationId;
+		const { binding } = await client.create(
+			{ format: "html", title: "Published tool draft", description: "Recovery fixture", feedback: "pi" },
+			{ operationId: createdId },
+		);
+		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: "native-publication" });
+		const receipt = await client.publish(
+			{
+				bindingId: binding.id,
+				expectedBindingGeneration: binding.generation,
+				versionDescription: "First published version",
+				source: {
+					kind: "files",
+					files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Published</h1>" } }],
+				},
+			},
+			{ operationId },
+		);
+		const operation = await client.operation(operationId);
+		assert.equal(operation.kind, "publish");
+		assert.equal(operation.status, "committed");
+		assert.deepEqual(operation.receipt, receipt);
+		const cases = [
+			{ action: "operations", arguments: { action: "operations" }, value: { items: await client.operations() } },
+			{ action: "operation", arguments: { action: "operation", operation_id: operationId }, value: operation },
+			{ action: "reconcile", arguments: { action: "reconcile", operation_id: operationId }, value: operation },
+		];
+		await cases.reduce(async (previous, entry) => {
+			await previous;
+			const toolCallId = `publication-${entry.action}`;
+			const observed = await value.dispatch({ id: toolCallId, name: "artefact", arguments: entry.arguments });
+			const result = success(entry.action, entry.value);
+			expect({ isError: observed.isError, result: observed.result }).toStrictEqual({
+				isError: false,
+				result: {
+					content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+					structuredContent: result,
+					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
+				},
+			});
+		}, Promise.resolve());
+	});
+
+	it.each(["direct", "nested", "codemode"])(
+		"retains explicit operation_id and native/API parity via %s dispatch",
+		async (mode) => {
+			const value = await fixture();
+			const input = { ...createInput, operation_id: explicitId };
+			const call = parityCall(mode, input);
+			const output = await value.dispatch(call);
+			expect(output.isError).toBe(false);
+			const operation = await value.host.active().connect("artefact-tool").operation(explicitId);
+			assert.ok(operation.status === "committed");
+			assert.equal(operation.kind, "create");
+			const expected = success("create", operation.receipt);
+			const native = await value.host
+				.active()
+				.connect("artefact-tool")
+				.create(
+					{ format: "html", title: "Tool draft", description: "Editable HTML", feedback: "pi" },
+					{ operationId: explicitId },
+				);
+			expect(native).toStrictEqual(operation.receipt);
+			const toolOutput = value.outputs.find((event) => event.toolName === "artefact");
+			assert.ok(toolOutput);
+			expect(toolOutput.result.structuredContent).toStrictEqual(expected);
+			expect(JSON.stringify(output.result.content)).toContain("schemaVersion");
+			expect(value.calls).toStrictEqual([expectedCall(mode, input)]);
+		},
+	);
+
+	it("hashes the entire opaque nested call ID without splitting it", async () => {
+		const value = await fixture();
+		await value.dispatch({ id: "already/nested|opaque", name: "nested_authoring", arguments: { input: createInput } });
+		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: "already/nested|opaque/1" });
+		const operation = await value.host.active().connect("artefact-tool").operation(operationId);
+		expect(operation.operationId).toBe(operationId);
+		expect(value.calls).toStrictEqual([
+			{ id: "already/nested|opaque/1", parent: "already/nested|opaque", input: createInput },
+		]);
+	});
+
+	it.each([
+		{ action: "publish" },
+		{ ...createInput, feedback: "consumer" },
+		{ ...createInput, format: "markdown" },
+		{ action: "bindings", limit: 5 },
+		{ action: "operation", operation_id: "bad-id" },
+	])("rejects hook-replaced input after SDK validation %#", async (replacement) => {
+		const value = await fixture({
+			hook: (event) => {
+				for (const key of Object.keys(event.input)) {
+					Reflect.deleteProperty(event.input, key);
+				}
+				Object.assign(event.input, replacement);
+			},
+		});
+		const output = await value.dispatch({ id: "hook", name: "artefact", arguments: createInput });
+		expect(output.isError).toBe(true);
+		expect(output.result.structuredContent).toStrictEqual(
+			failure("invalid_input", "Invalid artefact tool input.", false),
+		);
+		await expect(value.host.active().connect("artefact-tool").operations()).resolves.toStrictEqual([]);
+		expect(value.diagnostics).toHaveLength(1);
+		expect(value.diagnostics[0]).toBeInstanceOf(InputValidationError);
+	});
+
+	it("rejects invalid successful output and preserves the typed diagnostic even if its observer throws", async () => {
+		const value = await fixture({
+			client: (client) => ({
+				...client,
+				create: async (input, options) => {
+					const receipt = await client.create(input, options);
+					return { ...receipt, unexpected: true };
+				},
+			}),
+			diagnostic: () => {
+				throw new Error("Diagnostic observer failure");
+			},
+		});
+		const output = await value.dispatch({
+			id: "invalid-output",
+			name: "artefact",
+			arguments: { ...createInput, operation_id: explicitId },
+		});
+		expect(output.isError).toBe(true);
+		expect(output.result.structuredContent).toStrictEqual(
+			failure(
+				"unavailable",
+				"Artefact tool result is unavailable; inspect operations before retrying.",
+				true,
+				explicitId,
+			),
+		);
+		expect({
+			length: value.diagnostics.length,
+			outputError: value.diagnostics[0] instanceof ArtefactToolOutputError,
+		}).toStrictEqual({ length: 1, outputError: true });
+		assert.ok(value.diagnostics[0] instanceof ArtefactToolOutputError);
+		expect(value.diagnostics[0].cause).toBeInstanceOf(InputValidationError);
+		const operation = await value.host.active().connect("artefact-tool").operation(explicitId);
+		expect(operation.status).toBe("committed");
+	});
+
+	it("dispatches reference/copy attachment and checkout without publishing or rerouting feedback", async () => {
+		const value = await fixture();
+		const [root] = value.host.roots;
+		assert.ok(root);
+		const source = await seedSource(await StoreRoot.open(root.path));
+		const attached = await value.dispatch({
+			id: "attach-reference",
+			name: "artefact",
+			arguments: { action: "attach", mode: "reference", ref: { ...source.first.version.ref } },
+		});
+		const receipt = await receiptFor(value, "attach-reference");
+		expect({ attached: attached.isError, output: attached.result.structuredContent }).toStrictEqual({
+			attached: false,
+			output: success("attach", receipt),
+		});
+		const checked = await value.dispatch({
+			id: "checkout",
+			name: "artefact",
+			arguments: {
+				action: "checkout",
+				bindingId: receipt.binding.id,
+				expectedBindingGeneration: receipt.binding.generation,
+				ref: { ...source.second.version.ref },
+			},
+		});
+
+		const checkReceipt = await receiptFor(value, "checkout");
+		expect({
+			isError: checked.isError,
+			selectedVersion: checkReceipt.binding.selectedVersion,
+			feedback: checkReceipt.binding.feedback,
+		}).toStrictEqual({
+			isError: false,
+			selectedVersion: source.second.version.ref,
+			feedback: receipt.binding.feedback,
+		});
+		const copy = await value.dispatch({
+			id: "attach-copy",
+			name: "artefact",
+			arguments: { action: "attach", mode: "copy", ref: { ...source.first.version.ref } },
+		});
+
+		const copyReceipt = await receiptFor(value, "attach-copy");
+		expect({
+			isError: copy.isError,
+			selected: Object.hasOwn(copyReceipt.binding, "selectedVersion"),
+			sameArtefact: copyReceipt.binding.artefactId === receipt.binding.artefactId,
+		}).toStrictEqual({ isError: false, selected: false, sameArtefact: false });
+		const operation: OperationReceipt = await value.host
+			.active()
+			.connect("artefact-tool")
+			.operation(copyReceipt.operationId);
+		expect(copy.result.structuredContent).toStrictEqual(success("attach", copyReceipt));
+		expect(operation).toStrictEqual({
+			operationId: copyReceipt.operationId,
+			origin: operation.origin,
+			requestDigest: operation.requestDigest,
+			kind: "attach",
+			status: "committed",
+			receipt: copyReceipt,
+		});
+	});
+
+	it("replays explicit mutation identities across calls and rejects conflicting reuse with a stable DTO", async () => {
+		const value = await fixture();
+		const input = { ...createInput, operation_id: explicitId };
+		const created = await value.dispatch({ id: "first", name: "artefact", arguments: input });
+		const replay = await value.dispatch({ id: "retry/different|opaque", name: "artefact", arguments: input });
+		expect(replay.result.structuredContent).toStrictEqual(created.result.structuredContent);
+		const conflict = await value.dispatch({
+			id: "conflicting",
+			name: "artefact",
+			arguments: { ...input, title: "Different" },
+		});
+		expect({ isError: conflict.isError, output: conflict.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("conflict", "Artefact operation conflicts with current state.", false, explicitId),
+		});
+		await expect(value.host.active().connect("artefact-tool").operations()).resolves.toHaveLength(1);
+	});
+
+	it("returns a recoverable missing-operation failure without earlier model context", async () => {
+		const value = await fixture();
+		const output = await value.dispatch({
+			id: "unknown-operation",
+			name: "artefact",
+			arguments: { action: "operation", operation_id: explicitId },
+		});
+		const expected = failure("missing", "Artefact operation was not found.", false, explicitId);
+		expect({
+			isError: output.isError,
+			output: output.result.structuredContent,
+			text: output.result.content,
+		}).toStrictEqual({
+			isError: true,
+			output: expected,
+			text: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+		});
+	});
+
+	it("rejects stale admitted clients rather than silently acquiring another authoring identity", async () => {
+		const value = await fixture({
+			client: (client) => {
+				client.dispose();
+				return client;
+			},
+		});
+		const output = await value.dispatch({
+			id: "disposed-client",
+			name: "artefact",
+			arguments: { ...createInput, operation_id: explicitId },
+		});
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("stale_runtime", "Authoring admission is unavailable.", true, explicitId),
+		});
+		await expect(value.host.active().connect("artefact-tool").operations()).resolves.toStrictEqual([]);
+	});
+
+	it("recovers codemode mutations when the script omits their output and Pi records only nested-call summaries", async () => {
+		const value = await fixture();
+		const output = await value.dispatch({
+			id: "silent-codemode/opaque",
+			name: "codemode",
+			arguments: { code: `await tools.artefact(${JSON.stringify(createInput)});` },
+		});
+		expect(output.isError).toBe(false);
+		const path = value.host.runtime.session.sessionManager.getSessionFile();
+		assert.ok(path !== undefined);
+		const messages = SessionManager.open(path)
+			.buildSessionContext()
+			.messages.filter((message) => message.role === "toolResult");
+		const [message] = messages;
+		assert.ok(message?.role === "toolResult");
+		assert.ok(message.nestedCalls !== undefined);
+		const [nested] = message.nestedCalls.calls;
+		assert.ok(nested !== undefined);
+		const { durationMs: _duration, ...record } = nested;
+		expect({ messages: messages.length, complete: message.nestedCalls?.complete, record }).toStrictEqual({
+			messages: 1,
+			complete: true,
+			record: { id: "silent-codemode/opaque/1", name: "artefact", arguments: createInput, status: "ok" },
+		});
+		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: nested.id });
+		const operation = await value.host.active().connect("artefact-tool").operation(operationId);
+		const recovered = await value.dispatch({
+			id: "recover-after-codemode",
+			name: "artefact",
+			arguments: { action: "operations" },
+		});
+		expect(recovered.result.structuredContent).toStrictEqual(success("operations", { items: [operation] }));
+	});
+
+	it("classifies retained-reference exhaustion as a non-retryable limit with the operation identity", async () => {
+		const exhausted = new ReferenceLimitError("records", 1);
+		const value = await fixture({ client: (client) => ({ ...client, attach: () => Promise.reject(exhausted) }) });
+		const output = await value.dispatch({
+			id: "retention-limit",
+			name: "artefact",
+			arguments: {
+				action: "attach",
+				mode: "reference",
+				ref: { artefactId: "artefact_11800000-0000-8000-8000-000000000001", version: 1 },
+				operation_id: explicitId,
+			},
+		});
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("limit_exceeded", "Artefact operation exceeds a limit.", false, explicitId),
+		});
+		expect(value.diagnostics).toStrictEqual([exhausted]);
+	});
+
+	it("cancels a reserved reconcile before commitment when only the nested signal aborts", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		cleanups.push(() => {
+			release.resolve();
+			return Promise.resolve();
+		});
+		const nested = new AbortController();
+		const value = await fixture({
+			nestedSignal: nested.signal,
+			create: {
+				recordIo: interruptedReservation(),
+				drafts: {
+					destinationIo: blockedDraftClose(() => {
+						entered.resolve();
+					}, release.promise),
+				},
+			},
+		});
+		await reserveCreate(value);
+		const pending = value.dispatch({
+			id: "cancel-reconcile",
+			name: "nested_authoring",
+			arguments: { input: { action: "reconcile", operation_id: explicitId } },
+		});
+		await entered.promise;
+		nested.abort();
+		release.resolve();
+		const output = await pending;
+		const operation = await value.host.active().connect("artefact-tool").operation(explicitId);
+		expect({ isError: output.isError, status: operation.status, parentAborted: value.parentAborted }).toStrictEqual({
+			isError: true,
+			status: "pending",
+			parentAborted: [false],
+		});
+		await expect(value.host.active().connect("artefact-tool").bindings()).resolves.toStrictEqual([]);
+	});
+
+	it("cancels the actual kernel-lock wait of a nested reconcile without cancelling the parent", async () => {
+		const entered = Promise.withResolvers<void>();
+		const waiting = reconcileWaitLocks(() => {
+			entered.resolve();
+		});
+		const nested = new AbortController();
+		const value = await fixture({
+			nestedSignal: nested.signal,
+			create: { recordIo: interruptedReservation() },
+			store: { locks: waiting.locks },
+		});
+		await reserveCreate(value);
+		const root = value.host.roots.at(-1);
+		assert.ok(root);
+		const key = resolveToolOperationKey(value.scope(), { toolCallId: "reserved", operation_id: explicitId });
+		const path = root.operationPaths(key).lock;
+		const held = await root.locks.acquire(path);
+		cleanups.push(() => held.close());
+		waiting.arm(path);
+		const pending = value.dispatch({
+			id: "waiting-reconcile",
+			name: "nested_authoring",
+			arguments: { input: { action: "reconcile", operation_id: explicitId } },
+		});
+		await entered.promise;
+		nested.abort();
+		await held.close();
+		const output = await pending;
+		const operation = await value.host.active().connect("artefact-tool").operation(explicitId);
+		expect({ isError: output.isError, status: operation.status, parentAborted: value.parentAborted }).toStrictEqual({
+			isError: true,
+			status: "pending",
+			parentAborted: [false],
+		});
+	});
+
+	it("returns the committed reconcile outcome after nested cancellation during owned native drainage", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		cleanups.push(() => {
+			release.resolve();
+			return Promise.resolve();
+		});
+		const nested = new AbortController();
+		const value = await fixture({
+			nestedSignal: nested.signal,
+			create: { recordIo: interruptedReservation() },
+			store: {
+				locks: committedCreateDrain(() => {
+					entered.resolve();
+				}, release.promise),
+			},
+		});
+		await reserveCreate(value);
+		const pending = value.dispatch({
+			id: "committed-reconcile",
+			name: "nested_authoring",
+			arguments: { input: { action: "reconcile", operation_id: explicitId } },
+		});
+		await entered.promise;
+		nested.abort();
+		release.resolve();
+		const output = await pending;
+		const operation = await value.host.active().connect("artefact-tool").operation(explicitId);
+		expect({ isError: output.isError, status: operation.status, parentAborted: value.parentAborted }).toStrictEqual({
+			isError: false,
+			status: "committed",
+			parentAborted: [false],
+		});
+		expect(output.result.structuredContent).toStrictEqual(cancelledCommittedOutcome(operation));
+	});
+
+	it.each(["create", "attach-reference", "attach-copy", "reconcile"])(
+		"retains revoked nested %s recording admission through an observed automatic pass",
+		async (mode) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => {
+				release.resolve();
+				return Promise.resolve();
+			});
+			const nested = new AbortController();
+			const value = await fixture({
+				nestedSignal: nested.signal,
+				create: recordingOptions(mode),
+				store: { locks: committedCreateDrain(entered.resolve, release.promise) },
+			});
+			const input = await committedCallInput(value, mode);
+			const pending = value.dispatch({
+				id: "revoked-recording",
+				name: "nested_authoring",
+				arguments: { input },
+			});
+			await entered.promise;
+			nested.abort();
+			release.resolve();
+			const output = await pending;
+			const client = value.host.active().connect("artefact-tool");
+			const operation = committedBindingOperation(await client.operation(explicitId));
+			expect({
+				isError: output.isError,
+				parentAborted: value.parentAborted,
+				output: output.result.structuredContent,
+				entries: referenceEntries(value.host),
+			}).toStrictEqual({
+				isError: false,
+				parentAborted: [false],
+				output: cancelledDrainOutcome(operation, input.action),
+				entries: [],
+			});
+
+			const pass = observeAutomaticPass(value.host);
+			value.host.active().requestReconciliation();
+			await vi.advanceTimersByTimeAsync(0);
+			expect({
+				retry: await pass,
+				entries: referenceEntries(value.host),
+				recovered: await client.operation(explicitId),
+				registry: operation.receipt.registry,
+			}).toStrictEqual({
+				retry: false,
+				entries: [],
+				recovered: operation,
+				registry: { status: "pending", recordId: operation.receipt.registry.recordId, reason: "unrecorded" },
+			});
+
+			const fresh = await value.dispatch({
+				id: "fresh-recording",
+				name: "artefact",
+				arguments: { action: "reconcile", operation_id: explicitId },
+			});
+			const recorded = {
+				...operation,
+				receipt: {
+					...operation.receipt,
+					registry: {
+						status: "recorded",
+						recordId: operation.receipt.registry.recordId,
+						persistence: "session-managed",
+					},
+				},
+			};
+			expect({
+				isError: fresh.isError,
+				output: fresh.result.structuredContent,
+				operation: await client.operation(explicitId),
+				entries: referenceEntries(value.host).length,
+			}).toStrictEqual({
+				isError: false,
+				output: success("reconcile", recorded),
+				operation: recorded,
+				entries: 1,
+			});
+		},
+	);
+
+	it.each([
+		{ action: "bindings", input: { action: "bindings" }, operationId: undefined },
+		{ action: "operations", input: { action: "operations" }, operationId: undefined },
+		{ action: "operation", input: { action: "operation", operation_id: explicitId }, operationId: explicitId },
+	])(
+		"cancels nested $action before releasing its real kernel lock without aborting the parent",
+		async ({ input, operationId }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const entered = Promise.withResolvers<void>();
+			const waiting = reconcileWaitLocks(entered.resolve);
+			const nested = new AbortController();
+			const value = await fixture({ nestedSignal: nested.signal, store: { locks: waiting.locks } });
+			const client = value.host.active().connect("artefact-tool");
+			await client.create(
+				{ format: "html", title: "Inspection", description: "", feedback: "pi" },
+				{ operationId: explicitId },
+			);
+			const seeded = await client.operation(explicitId);
+			const root = value.host.roots.at(-1);
+			assert.ok(root);
+			const path = join(root.paths.locks, "operations.lock");
+			const held = await root.locks.acquire(path);
+			cleanups.push(() => held.close());
+			waiting.arm(path);
+			const pending = value.dispatch({ id: "cancel-inspection", name: "nested_authoring", arguments: { input } });
+			try {
+				await entered.promise;
+				nested.abort();
+				expect(waiting.cancelled()).toBe(true);
+				const output = await pending;
+				expect({
+					isError: output.isError,
+					output: output.result.structuredContent,
+					parentAborted: value.parentAborted,
+				}).toStrictEqual({
+					isError: true,
+					output: failure("cancelled", "Artefact operation was cancelled.", true, operationId),
+					parentAborted: [false],
+				});
+				await expect(root.locks.probe(path)).resolves.toBe("held");
+			} finally {
+				await held.close();
+				await pending;
+			}
+			await expect(client.operation(explicitId)).resolves.toStrictEqual(seeded);
+		},
+	);
+
+	it.each(["bindings", "operations", "operation", "reconcile"])(
+		"checks optional %s call options at native admission",
+		async (action) => {
+			const value = await fixture();
+			const client = value.host.active().connect("artefact-tool");
+			expect(() => inspectAuthoring(client, action, { signal: { aborted: false } })).toThrow(InputValidationError);
+			expect(() => inspectAuthoring(client, action, { extra: true })).toThrow(InputValidationError);
+		},
+	);
+
+	it.each(cancellableCallCases)(
+		"rejects pre-aborted native $action options with the caller cause and a live client",
+		async ({ action }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const value = await fixture();
+			const seeded = await seedUnrecorded(value);
+			const reason = new Error("Only this native call was cancelled");
+			const results = await Promise.allSettled([
+				Promise.try(() => inspectAuthoring(seeded.client, action, { signal: AbortSignal.abort(reason) })),
+			]);
+			expect(results).toStrictEqual([{ status: "rejected", reason: new AuthoringCallCancelledError(reason) }]);
+			const [result] = results;
+			assert.ok(result?.status === "rejected");
+			assert.ok(result.reason instanceof AuthoringCallCancelledError);
+			expect(result.reason.cause).toBe(reason);
+			expect({
+				revoked: seeded.client.signal.aborted,
+				operation: await seeded.client.operation(explicitId),
+				bindings: await seeded.client.bindings(),
+				entries: referenceEntries(value.host),
+			}).toStrictEqual({ revoked: false, operation: seeded.operation, bindings: seeded.bindings, entries: [] });
+		},
+	);
+
+	it.each(namespaceReadCases)(
+		"reports nested $action cancellation at service admission after namespace drainage",
+		async ({ input, operationId }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const namespace = namespaceDrain();
+			const nested = new AbortController();
+			const state: { client?: Readonly<AuthoringClient> } = {};
+			const value = await fixture({
+				store: { locks: namespace.locks },
+				nestedSignal: nested.signal,
+				client: (client) => {
+					state.client = client;
+					return client;
+				},
+			});
+			const seeded = await seedUnrecorded(value);
+			namespace.arm();
+			const pending = value.dispatch({ id: "namespace/opaque|118", name: "nested_authoring", arguments: { input } });
+			await namespace.entered.promise;
+			const reason = new Error("Only this draining namespace read was cancelled");
+			nested.abort(reason);
+			namespace.release.resolve();
+			const output = await pending;
+			assert.ok(state.client);
+			expect(output).toStrictEqual(
+				nestedFailureOutput(
+					value,
+					"namespace/opaque|118",
+					failure("cancelled", "Artefact operation was cancelled.", true, operationId),
+				),
+			);
+			expect({
+				parentAborted: value.parentAborted,
+				revoked: state.client.signal.aborted,
+				operation: await state.client.operation(explicitId),
+				bindings: await state.client.bindings(),
+				entries: referenceEntries(value.host),
+			}).toStrictEqual({
+				parentAborted: [false],
+				revoked: false,
+				operation: seeded.operation,
+				bindings: seeded.bindings,
+				entries: [],
+			});
+			expect(value.diagnostics).toHaveLength(1);
+			expect(value.diagnostics[0]).toBeInstanceOf(AuthoringCallCancelledError);
+			expect(value.diagnostics[0]?.cause).toBe(reason);
+		},
+	);
+
+	it.each(revokedNamespaceReadCases)(
+		"keeps stale $mode precedence for nested $action at service admission after namespace drainage",
+		async ({ input, operationId, mode, parentAborted }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const namespace = namespaceDrain();
+			const nested = new AbortController();
+			const state: { client?: Readonly<AuthoringClient> } = {};
+			const value = await fixture({
+				store: { locks: namespace.locks },
+				nestedSignal: nested.signal,
+				client: (client) => {
+					state.client = client;
+					return client;
+				},
+			});
+			const seeded = await seedUnrecorded(value);
+			namespace.arm();
+			const pending = value.dispatch({ id: "stale-namespace", name: "nested_authoring", arguments: { input } });
+			await namespace.entered.promise;
+			assert.ok(state.client);
+			await revokeServiceAdmission(mode, value.host, state.client);
+			nested.abort(new Error("Caller cancellation must not replace stale admission"));
+			namespace.release.resolve();
+			const output = await pending;
+			expect(output).toStrictEqual(
+				nestedFailureOutput(
+					value,
+					"stale-namespace",
+					failure("stale_runtime", "Authoring admission is unavailable.", true, operationId),
+				),
+			);
+			expect({
+				parentAborted: value.parentAborted,
+				operation: await seeded.client.operation(explicitId),
+				entries: referenceEntries(value.host),
+				diagnostics: value.diagnostics,
+			}).toStrictEqual({
+				parentAborted: [parentAborted],
+				operation: seeded.operation,
+				entries: [],
+				diagnostics: [new AuthoringAdmissionError("stale_runtime")],
+			});
+		},
+	);
+
+	it.each([
+		{ action: "bindings", input: { action: "bindings" }, operationId: undefined },
+		{ action: "reconcile", input: { action: "reconcile", operation_id: explicitId }, operationId: explicitId },
+	])(
+		"reports nested $action cancellation observed at projection without revoking its client",
+		async ({ action, input, operationId }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const projection = projectionBarrier();
+			const nested = new AbortController();
+			const state: { client?: Readonly<AuthoringClient> } = {};
+			const value = await fixture({
+				projector: projection.create,
+				nestedSignal: nested.signal,
+				client: (client) => {
+					state.client = client;
+					return client;
+				},
+			});
+			const bindings = await seedProjectionCall(value, action);
+			projection.arm();
+			const pending = value.dispatch({ id: "projection/opaque|118", name: "nested_authoring", arguments: { input } });
+			await projection.entered;
+			const reason = new Error("This nested projection call was cancelled");
+			nested.abort(reason);
+			projection.release();
+			const output = await pending;
+			assert.ok(state.client);
+			expect(output).toStrictEqual(
+				nestedFailureOutput(
+					value,
+					"projection/opaque|118",
+					failure("cancelled", "Artefact operation was cancelled.", true, operationId),
+				),
+			);
+			expect({
+				parentAborted: value.parentAborted,
+				revoked: state.client.signal.aborted,
+				bindings: await state.client.bindings(),
+			}).toStrictEqual({ parentAborted: [false], revoked: false, bindings });
+			expect(value.diagnostics).toHaveLength(1);
+			expect(value.diagnostics[0]).toBeInstanceOf(AuthoringCallCancelledError);
+			expect(value.diagnostics[0]?.cause).toBe(reason);
+		},
+	);
+
+	it("reports caller cancellation before refreshing projection after native namespace drainage", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const projection = projectionBarrier();
+		const namespace = namespaceCloseBarrier();
+		cleanups.push(() => {
+			namespace.release.resolve();
+			return Promise.resolve();
+		});
+		const nested = new AbortController();
+		const state: { client?: Readonly<AuthoringClient> } = {};
+		const value = await fixture({
+			projector: projection.create,
+			store: { locks: namespace.locks },
+			nestedSignal: nested.signal,
+			client: (client) => {
+				state.client = client;
+				return client;
+			},
+		});
+		projection.arm();
+		namespace.arm();
+		const pending = value.dispatch({
+			id: "refresh-projection",
+			name: "nested_authoring",
+			arguments: { input: { action: "bindings" } },
+		});
+		await projection.entered;
+		projection.release();
+		await namespace.entered.promise;
+		const reason = new Error("This projection refresh was cancelled");
+		nested.abort(reason);
+		namespace.release.resolve();
+		const output = await pending;
+		assert.ok(state.client);
+		expect(output).toStrictEqual(
+			nestedFailureOutput(value, "refresh-projection", failure("cancelled", "Artefact operation was cancelled.", true)),
+		);
+		expect({
+			parentAborted: value.parentAborted,
+			revoked: state.client.signal.aborted,
+			bindings: await state.client.bindings(),
+		}).toStrictEqual({ parentAborted: [false], revoked: false, bindings: [] });
+		expect(value.diagnostics).toHaveLength(1);
+		expect(value.diagnostics[0]).toBeInstanceOf(AuthoringCallCancelledError);
+		expect(value.diagnostics[0]?.cause).toBe(reason);
+	});
+
+	it.each(["client", "runtime"])(
+		"preserves actual stale %s admission when the nested projection caller also aborts",
+		async (mode) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const projection = projectionBarrier();
+			const nested = new AbortController();
+			const state: { client?: Readonly<AuthoringClient> } = {};
+			const value = await fixture({
+				projector: projection.create,
+				nestedSignal: nested.signal,
+				client: (client) => {
+					state.client = client;
+					return client;
+				},
+			});
+			projection.arm();
+			const pending = value.dispatch({
+				id: "stale-projection",
+				name: "nested_authoring",
+				arguments: { input: { action: "bindings" } },
+			});
+			await projection.entered;
+			assert.ok(state.client);
+			await revokeProjectionAdmission(mode, value.host, state.client);
+			nested.abort();
+			projection.release();
+			const output = await pending;
+			expect(output).toStrictEqual(
+				nestedFailureOutput(
+					value,
+					"stale-projection",
+					failure("stale_runtime", "Authoring admission is unavailable.", true),
+				),
+			);
+			expect(value.parentAborted).toStrictEqual([false]);
+			expect(value.diagnostics).toHaveLength(1);
+			expect(value.diagnostics[0]).toBeInstanceOf(AuthoringAdmissionError);
+		},
+	);
+
+	it("preserves a projector's actual I/O error even when the nested caller aborts before rejection", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const projection = projectionBarrier();
+		const nested = new AbortController();
+		const value = await fixture({ projector: projection.create, nestedSignal: nested.signal });
+		const error = new StorageIoError("/projection", new Error("Native projection unavailable"));
+		projection.arm(error);
+		const pending = value.dispatch({
+			id: "failed-projection",
+			name: "nested_authoring",
+			arguments: { input: { action: "bindings" } },
+		});
+		await projection.entered;
+		nested.abort();
+		projection.release();
+		const output = await pending;
+		expect(output).toStrictEqual(
+			nestedFailureOutput(value, "failed-projection", failure("io", "Artefact storage is unavailable.", true)),
+		);
+		expect(value.parentAborted).toStrictEqual([false]);
+		expect(value.diagnostics).toHaveLength(1);
+		expect(value.diagnostics[0]).toBe(error);
+	});
+
+	it.each(["write", "close"])(
+		"maps actual journal %s cancellation without losing its error or scoped identity",
+		async (stage) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => {
+				release.resolve();
+				return Promise.resolve();
+			});
+			const nested = new AbortController();
+			const original: unknown[] = [];
+			const value = await fixture({
+				nestedSignal: nested.signal,
+				create: { recordIo: blockedJournalStage(stage, entered.resolve, release.promise) },
+				client: (client) => ({
+					...client,
+					create: async (input, options) => {
+						try {
+							return await client.create(input, options);
+						} catch (error) {
+							original.push(error);
+							throw error;
+						}
+					},
+				}),
+			});
+			const pending = value.dispatch({
+				id: "atomic-cancel/opaque|118",
+				name: "nested_authoring",
+				arguments: { input: createInput },
+			});
+			await entered.promise;
+			const reason = new Error("Only this nested journal call was cancelled");
+			nested.abort(reason);
+			release.resolve();
+			const output = await pending;
+			const [call] = value.calls;
+			assert.ok(call);
+			const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: call.id });
+			const expected = failure("cancelled", "Artefact operation was cancelled.", true, operationId);
+			expect(output).toStrictEqual({
+				toolCallId: "atomic-cancel/opaque|118",
+				toolName: "nested_authoring",
+				isError: true,
+				result: {
+					content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+					structuredContent: expected,
+					details: { schemaVersion: 1, tool: "artefact", toolCallId: call.id, scope: value.scope(), result: expected },
+				},
+			});
+			const [error] = original;
+			assert.ok(error instanceof AtomicFileError);
+			expect({ kind: error.kind, cause: error.cause, parentAborted: value.parentAborted }).toStrictEqual({
+				kind: "cancelled",
+				cause: reason,
+				parentAborted: [false],
+			});
+			expect(value.diagnostics).toHaveLength(1);
+			expect(value.diagnostics[0]).toBe(error);
+		},
+	);
+});

@@ -101,6 +101,8 @@ export interface AuthoringContext {
 	readonly consumerId: string;
 	readonly workspaceId: string;
 	readonly signal: Readonly<AbortSignal>;
+	/** Recheck captured admission and caller provenance before interpreting the combined signal. */
+	readonly requireAdmission?: () => void;
 	readonly origin: CreateOrigin;
 	readonly validate: (origin: CreateOrigin) => boolean;
 	readonly checkout: BindingCheckoutGate;
@@ -124,6 +126,15 @@ export class AuthoringAdmissionError extends Error {
 	constructor(reason: AuthoringAdmissionError["reason"]) {
 		super("Authoring admission is unavailable");
 		this.reason = reason;
+	}
+}
+
+export class AuthoringCallCancelledError extends Error {
+	override readonly name = "AuthoringCallCancelledError";
+	override readonly cause: Error;
+	constructor(cause: Readonly<Error>) {
+		super("Authoring call was cancelled", { cause });
+		this.cause = cause;
 	}
 }
 
@@ -238,7 +249,7 @@ export class AuthoringService {
 					...this.#options,
 					// Only the checked canonical commit reaches this synchronous, pre-visibility boundary.
 					rename: (temporary, path) => {
-						context.admitRecording(input.operation);
+						context.admitRecording(input.operation, mutation.callerSignal);
 						recordingMode = "completion";
 						(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
 					},
@@ -291,7 +302,7 @@ export class AuthoringService {
 				{
 					...this.#options,
 					rename: (temporary, path) => {
-						context.admitRecording(input.operation);
+						context.admitRecording(input.operation, mutation.callerSignal);
 						recordingMode = "completion";
 						(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
 					},
@@ -706,6 +717,7 @@ export class AuthoringService {
 	}
 
 	#require(context: AuthoringContext): void {
+		context.requireAdmission?.();
 		if (context.signal.aborted) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
