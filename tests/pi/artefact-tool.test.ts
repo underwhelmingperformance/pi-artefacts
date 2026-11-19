@@ -8,6 +8,7 @@ import type { AgentSession, AgentSessionEvent, ToolCallEvent } from "@earendil-w
 import type { ReadonlyDeep } from "type-fest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingReceipt, OperationReceipt } from "../../src/api/types.ts";
 import { dataFields, InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReferenceLimitError } from "../../src/domain/retained-reference.ts";
@@ -29,6 +30,7 @@ import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { artefactToolFixture, loadSdkPublicExport } from "./artefact-tool-fixture.ts";
@@ -237,6 +239,45 @@ async function fixture(
 	return { host, diagnostics, calls, outputs, dispatch, scope, parentAborted, providerCalls: () => providerCalls };
 }
 
+async function publishedVersions(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>) {
+	const client = value.host.active().connect("artefact-tool");
+	const created = await client.create(
+		{ format: "html", title: "Version inventory", description: "Published versions", feedback: "pi" },
+		{ operationId: newOperationId() },
+	);
+	const publish = (binding = created.binding, base_version?: number) =>
+		client.publish(
+			{
+				bindingId: binding.id,
+				expectedBindingGeneration: binding.generation,
+				...(base_version === undefined ? {} : { base_version }),
+				versionDescription: `Version after ${base_version ?? 0}`,
+				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Version</h1>" } }] },
+			},
+			{ operationId: newOperationId() },
+		);
+	const first = await publish();
+	const second = await publish(first.binding, first.version.ref.version);
+	return { client, first, second, publish, artefactId: created.binding.artefactId };
+}
+async function invalidatedVersionCursor(
+	versions: ReadonlyDeep<Awaited<ReturnType<typeof publishedVersions>>>,
+	kind: string,
+): Promise<string> {
+	if (kind === "invalid") {
+		return "not-json";
+	}
+	const page = await versions.client.versions({ artefactId: versions.artefactId, limit: 1 });
+	assert.ok(page.nextCursor !== undefined);
+	await versions.publish(versions.second.binding, versions.second.version.ref.version);
+	return page.nextCursor;
+}
+function selectedVersionsClient(
+	state: { readonly client?: Readonly<AuthoringClient> },
+	client: Readonly<AuthoringClient>,
+) {
+	return state.client ?? client;
+}
 function success(action: string, value: unknown) {
 	return { schemaVersion: 1, ok: true, action, value };
 }
@@ -638,6 +679,186 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		});
 	});
 
+	it.each(["direct", "nested", "codemode"])(
+		"pages native versions via %s without mutation identity and persists the full result",
+		async (mode) => {
+			const value = await fixture();
+			const { client, first, second, artefactId } = await publishedVersions(value);
+			const operations = await client.operations();
+			const native = await client.versions({ artefactId, limit: 1 });
+			assert.ok(native.nextCursor !== undefined);
+			const input = { action: "versions", artefactId, limit: 1 };
+			const output = await value.dispatch(parityCall(mode, input));
+			const toolOutput = value.outputs.find((event) => event.toolName === "artefact");
+			assert.ok(toolOutput);
+			const expected = success("versions", native);
+			expect({ native, calls: value.calls, isError: output.isError, result: toolOutput.result }).toStrictEqual({
+				native: { items: [first.version], nextCursor: native.nextCursor },
+				calls: [expectedCall(mode, input)],
+				isError: false,
+				result: {
+					content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+					structuredContent: expected,
+					details: {
+						schemaVersion: 1,
+						tool: "artefact",
+						toolCallId: expectedCall(mode, input).id,
+						scope: value.scope(),
+						result: expected,
+					},
+				},
+			});
+			const next = await value.dispatch({
+				id: "versions-next",
+				name: "artefact",
+				arguments: { action: "versions", artefactId, cursor: native.nextCursor, limit: 2 },
+			});
+			expect(next.result.structuredContent).toStrictEqual(success("versions", { items: [second.version] }));
+			const missing = await value.dispatch({
+				id: "versions-absent",
+				name: "artefact",
+				arguments: { action: "versions", artefactId: "artefact_11800000-0000-8000-8000-000000000099" },
+			});
+			expect({ isError: missing.isError, output: missing.result.structuredContent }).toStrictEqual({
+				isError: false,
+				output: success("versions", { items: [] }),
+			});
+			await expect(client.operations()).resolves.toStrictEqual(operations);
+			const path = value.host.runtime.session.sessionManager.getSessionFile();
+			assert.ok(path !== undefined);
+			const persisted = SessionManager.open(path)
+				.buildSessionContext()
+				.messages.filter((message) => message.role === "toolResult");
+			const nextMessage = persisted.find((message) => message.toolCallId === "versions-next");
+			assert.ok(nextMessage?.role === "toolResult");
+			expect({
+				structured: Object.hasOwn(nextMessage, "structuredContent"),
+				content: nextMessage.content,
+				details: nextMessage.details,
+			}).toStrictEqual({ structured: false, content: next.result.content, details: next.result.details });
+		},
+	);
+
+	it.each(
+		["direct", "nested", "codemode"].flatMap((mode) =>
+			["invalid", "stale"].map((cursorKind) => ({ mode, cursorKind })),
+		),
+	)("returns actionable non-retryable $cursorKind cursor failures via $mode", async ({ mode, cursorKind }) => {
+		const value = await fixture();
+		const versions = await publishedVersions(value);
+		const { client, artefactId } = versions;
+		const cursor = await invalidatedVersionCursor(versions, cursorKind);
+		const operations = await client.operations();
+		await value.dispatch(
+			parityCall(mode, {
+				action: "versions",
+				artefactId,
+				cursor,
+			}),
+		);
+		const observed = value.outputs.find((event) => event.toolName === "artefact");
+		assert.ok(observed);
+		expect({ isError: observed.isError, output: observed.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("invalid_input", "Version cursor is invalid or stale; restart versions without cursor.", false),
+		});
+		expect(value.diagnostics).toHaveLength(1);
+		expect(value.diagnostics[0]).toBeInstanceOf(VersionCursorError);
+		await expect(client.operations()).resolves.toStrictEqual(operations);
+	});
+
+	it("keeps versions independent of branch admission for an already admitted native client", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const state: { client?: Readonly<AuthoringClient> } = {};
+		const value = await fixture({ client: (client) => selectedVersionsClient(state, client) });
+		const manager = value.host.runtime.session.sessionManager;
+		manager.appendCustomEntry("Versions branch anchor", {});
+		const anchor = manager.getLeafId();
+		assert.ok(anchor !== null);
+		const { client, first, second, artefactId } = await publishedVersions(value);
+		state.client = client;
+		manager.branch(anchor);
+		const bindings = vi.spyOn(value.host.service(), "bindings");
+		const output = await value.dispatch({
+			id: "versions-branch",
+			name: "artefact",
+			arguments: { action: "versions", artefactId },
+		});
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: false,
+			output: success("versions", { items: [first.version, second.version] }),
+		});
+		expect(bindings).not.toHaveBeenCalled();
+	});
+
+	it.each(["direct", "nested", "codemode"])("validates successful versions output via %s", async (mode) => {
+		const value = await fixture({
+			client: (client) => ({ ...client, versions: () => Promise.resolve({ items: [], unexpected: true }) }),
+		});
+		await value.dispatch(
+			parityCall(mode, { action: "versions", artefactId: "artefact_11800000-0000-8000-8000-000000000099" }),
+		);
+		const output = value.outputs.find((event) => event.toolName === "artefact");
+		assert.ok(output);
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("unavailable", "Artefact tool result is unavailable; inspect operations before retrying.", true),
+		});
+		expect(value.diagnostics).toHaveLength(1);
+		expect(value.diagnostics[0]).toBeInstanceOf(ArtefactToolOutputError);
+		expect(value.diagnostics[0]?.cause).toBeInstanceOf(InputValidationError);
+	});
+
+	it("cancels a nested versions kernel-lock wait without aborting its parent or native client", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const entered = Promise.withResolvers<void>();
+		const waiting = reconcileWaitLocks(entered.resolve);
+		const nested = new AbortController();
+		const state: { client?: Readonly<AuthoringClient> } = {};
+		const value = await fixture({
+			nestedSignal: nested.signal,
+			store: { locks: waiting.locks },
+			client: (client) => {
+				state.client = client;
+				return client;
+			},
+		});
+		const { client, artefactId, first, second } = await publishedVersions(value);
+		const root = value.host.roots.at(-1);
+		assert.ok(root);
+		const path = root.artefactPaths(artefactId).lock;
+		const held = await root.locks.acquire(path);
+		cleanups.push(() => held.close());
+		waiting.arm(path);
+		const pending = value.dispatch({
+			id: "cancel-versions",
+			name: "nested_authoring",
+			arguments: { input: { action: "versions", artefactId } },
+		});
+		try {
+			await entered.promise;
+			nested.abort();
+			expect(waiting.cancelled()).toBe(true);
+			const output = await pending;
+			expect({
+				isError: output.isError,
+				output: output.result.structuredContent,
+				parentAborted: value.parentAborted,
+				revoked: state.client?.signal.aborted,
+			}).toStrictEqual({
+				isError: true,
+				output: failure("cancelled", "Artefact operation was cancelled.", true),
+				parentAborted: [false],
+				revoked: false,
+			});
+			await expect(root.locks.probe(path)).resolves.toBe("held");
+		} finally {
+			await held.close();
+			await pending;
+		}
+		await expect(client.versions({ artefactId })).resolves.toStrictEqual({ items: [first.version, second.version] });
+	});
+
 	it("returns canonical publication receipts through each recovery action", async () => {
 		const value = await fixture();
 		const client = value.host.active().connect("artefact-tool");
@@ -724,6 +945,8 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 	});
 
 	it.each([
+		{ action: "versions", artefactId: "bad" },
+		{ action: "versions", artefactId: "artefact_11800000-0000-8000-8000-000000000099", operation_id: explicitId },
 		{ action: "publish" },
 		{ ...createInput, feedback: "consumer" },
 		{ ...createInput, format: "markdown" },

@@ -142,6 +142,8 @@ const operation = union(
 );
 
 const cursor: Schema = { type: "string", maxLength: RECOVERY_CURSOR_LIMIT, pattern: "^[A-Za-z0-9_-]+$" };
+const versionCursor: Schema = { type: "string", maxLength: 1024 };
+const versionPageInput = { cursor: versionCursor, limit: { type: "integer", minimum: 1, maximum: 100 } as const };
 const pageInput = { cursor, limit: { type: "integer", minimum: 1, maximum: RECOVERY_PAGE_LIMIT } as const };
 const operationStatus = literal("pending", "committed", "failed");
 
@@ -149,16 +151,17 @@ export const artefactToolParameters = {
 	$id: "urn:pi-artefacts:tool:authoring-input:v1",
 	...object(
 		{
-			action: literal("create", "attach", "checkout", "bindings", "operations", "operation", "reconcile"),
+			action: literal("create", "attach", "checkout", "bindings", "operations", "operation", "reconcile", "versions"),
 			format: literal("html"),
 			title: text,
 			description: text,
 			ref,
+			artefactId: id("artefact"),
 			mode: literal("reference", "copy"),
 			bindingId: id("binding"),
 			expectedBindingGeneration: id("generation"),
 			operation_id: operationId,
-			...pageInput,
+			...versionPageInput,
 			status: operationStatus,
 		},
 		[
@@ -166,6 +169,7 @@ export const artefactToolParameters = {
 			"title",
 			"description",
 			"ref",
+			"artefactId",
 			"mode",
 			"bindingId",
 			"expectedBindingGeneration",
@@ -193,6 +197,7 @@ export const artefactToolParameters = {
 			},
 			["operation_id"],
 		),
+		object({ action: literal("versions"), artefactId: id("artefact"), ...versionPageInput }, ["cursor", "limit"]),
 		object({ action: literal("bindings"), ...pageInput }, ["cursor", "limit"]),
 		object({ action: literal("operations"), ...pageInput, status: operationStatus }, ["cursor", "limit", "status"]),
 		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
@@ -206,6 +211,9 @@ const operationItems = object(
 	{ items: { type: "array", items: operation, maxItems: RECOVERY_PAGE_LIMIT }, nextCursor: cursor },
 	["nextCursor"],
 );
+const versionItems = object({ items: { type: "array", items: version, maxItems: 100 }, nextCursor: versionCursor }, [
+	"nextCursor",
+]);
 export const artefactToolOutputSchema = {
 	$id: "urn:pi-artefacts:tool:authoring-output:v1",
 	...union(
@@ -215,6 +223,7 @@ export const artefactToolOutputSchema = {
 			action: literal("create", "attach", "checkout"),
 			value: receipt,
 		}),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("versions"), value: versionItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("bindings"), value: bindingItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("operations"), value: operationItems }),
 		object({

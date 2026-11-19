@@ -39,6 +39,16 @@ const operation = {
 	status: "committed",
 	receipt,
 };
+const version = {
+	ref: { artefactId, version: 1 },
+	title: "Published title",
+	versionDescription: "First version",
+	createdAt: "2026-01-01T00:00:00.000Z",
+	sha256: "a".repeat(64),
+	files: [{ path: "index.html", mediaType: "text/html", bytes: 42, sha256: "b".repeat(64) }],
+	libraryBundleId: "c".repeat(64),
+};
+const versionCursor = JSON.stringify({ context: "a".repeat(64), generation: "b".repeat(64), after: 1 });
 const failure = {
 	schemaVersion: 1,
 	ok: false,
@@ -66,6 +76,8 @@ describe("artefact tool portable schemas", () => {
 		{ action: "attach", ref: { artefactId, version: 1 }, mode: "reference" },
 		{ action: "attach", ref: { artefactId, version: 1 }, mode: "copy", operation_id: operationId },
 		{ action: "checkout", bindingId, expectedBindingGeneration: generation, ref: { artefactId, version: 2 } },
+		{ action: "versions", artefactId },
+		{ action: "versions", artefactId, limit: 100, cursor: versionCursor },
 		{ action: "bindings" },
 		{ action: "operations" },
 		{ action: "bindings", limit: 100, cursor: "opaque_cursor" },
@@ -80,6 +92,16 @@ describe("artefact tool portable schemas", () => {
 	});
 
 	it.each([
+		{ action: "versions" },
+		{ action: "versions", artefactId: "bad" },
+		{ action: "versions", artefactId, limit: 0 },
+		{ action: "versions", artefactId, limit: 101 },
+		{ action: "versions", artefactId, limit: 1.5 },
+		{ action: "versions", artefactId, cursor: "x".repeat(1025) },
+		{ action: "versions", artefactId, operation_id: operationId },
+		{ action: "versions", artefactId, status: "committed" },
+		{ action: "versions", artefactId, signal: {} },
+		{ action: "versions", artefactId, extra: true },
 		{ action: "publish" },
 		{ action: "read" },
 		{ action: "open" },
@@ -114,6 +136,8 @@ describe("artefact tool portable schemas", () => {
 		{ schemaVersion: 1, ok: true, action: "operations", value: { items: [operation], nextCursor: "opaque_cursor" } },
 		{ schemaVersion: 1, ok: true, action: "operation", value: operation },
 		{ schemaVersion: 1, ok: true, action: "reconcile", value: operation },
+		{ schemaVersion: 1, ok: true, action: "versions", value: { items: [] } },
+		{ schemaVersion: 1, ok: true, action: "versions", value: { items: [version], nextCursor: versionCursor } },
 		failure,
 	])("validates serialised output with the released TypeBox checker %#", (output) => {
 		const serialised = JSON.stringify(output);
@@ -144,6 +168,17 @@ describe("artefact tool portable schemas", () => {
 		},
 		{ schemaVersion: 1, ok: true, action: "bindings", value: { items: [], nextCursor: "x".repeat(257) } },
 		{ schemaVersion: 1, ok: true, action: "create" },
+		...[
+			{ items: [{ ...version, extra: true }] },
+			{ items: [{ ...version, ref: { ...version.ref, extra: true } }] },
+			{ items: [{ ...version, files: [{ ...version.files[0], extra: true }] }] },
+			{ items: [{ ...version, sha256: "invalid" }] },
+			{ items: [{ ...version, createdAt: "yesterday" }] },
+			{ items: [{ ...version, libraryBundleId: "invalid" }] },
+			{ items: Array.from({ length: 101 }, () => version) },
+			{ items: [], nextCursor: "x".repeat(1025) },
+			{ items: [], extra: true },
+		].map((value) => ({ schemaVersion: 1, ok: true, action: "versions", value })),
 		{ ...failure, error: { ...failure.error, cause: "internal-error" } },
 	])("rejects invalid structured output with both checkers %#", (output) => {
 		expect(check(artefactToolOutputSchema, output)).toBe(false);

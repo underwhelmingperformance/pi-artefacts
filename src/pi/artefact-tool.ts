@@ -19,6 +19,7 @@ import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from "../storage/errors.ts";
 import { PublicationOperationLimitError, PublicationOperationMissingError } from "../storage/publication-namespace.ts";
+import { VersionCursorError } from "../storage/version-pages.ts";
 import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
@@ -31,7 +32,15 @@ import type { ToolOperationScope } from "./tool-operation-identity.ts";
 
 export type ArtefactToolClient = Pick<
 	AuthoringClient,
-	"signal" | "create" | "attach" | "checkout" | "bindingsPage" | "operationsPage" | "operation" | "reconcile"
+	| "signal"
+	| "create"
+	| "attach"
+	| "checkout"
+	| "bindingsPage"
+	| "operationsPage"
+	| "operation"
+	| "reconcile"
+	| "versions"
 >;
 
 export interface ArtefactToolAdmission {
@@ -63,6 +72,14 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 	}
 	if (error instanceof AuthoringAdmissionError) {
 		return { code: error.reason, message: "Authoring admission is unavailable.", retryable: true, ...identity };
+	}
+	if (error instanceof VersionCursorError) {
+		return {
+			code: "invalid_input",
+			message: "Version cursor is invalid or stale; restart versions without cursor.",
+			retryable: false,
+			...identity,
+		};
 	}
 	if (error instanceof InputValidationError) {
 		return { code: "invalid_input", message: "Invalid artefact tool input.", retryable: false, ...identity };
@@ -167,6 +184,16 @@ function invokeAuthoring(
 				mutation,
 			);
 		}
+		case "versions": {
+			return client.versions(
+				{
+					artefactId: fields.get("artefactId"),
+					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
+					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
+				},
+				options,
+			);
+		}
 		case "bindings": {
 			return client.bindingsPage(
 				{
@@ -207,14 +234,15 @@ export function registerArtefactTool(
 		name: "artefact",
 		label: "Artefact",
 		namespace: { name: "pi-artefacts", description: "Local HTML artefact authoring" },
-		promptSnippet: "Create and recover local HTML artefact drafts",
+		promptSnippet: "Create and recover local HTML artefact drafts; inspect published versions",
 		promptGuidelines: [
 			"Author artefacts as HTML with `index.html` at the root of the draft.",
 			"Use the draft directory from the tool result. Keep supporting files inside it and use relative paths in the HTML.",
 			"If a tool response is lost, inspect `bindings` and `operations` before repeating a mutation.",
+			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
 		description:
-			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Inspect bindings and operations, or reconcile a known operation. Use Pi file tools on the returned authoring paths. Reuse operation_id when retrying a mutation.",
+			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Reuse operation_id when retrying a mutation.",
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",

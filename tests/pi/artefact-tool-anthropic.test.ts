@@ -113,6 +113,7 @@ describe("artefact tool Anthropic request", () => {
 			required: ["action"],
 			properties: [
 				"action",
+				"artefactId",
 				"bindingId",
 				"cursor",
 				"description",
@@ -126,8 +127,22 @@ describe("artefact tool Anthropic request", () => {
 				"title",
 			],
 		});
-		expect(properties.get("action")).toStrictEqual({
-			enum: ["create", "attach", "checkout", "bindings", "operations", "operation", "reconcile"],
+		expect({
+			action: properties.get("action"),
+			artefactId: properties.get("artefactId"),
+			cursor: properties.get("cursor"),
+			limit: properties.get("limit"),
+		}).toStrictEqual({
+			action: {
+				enum: ["create", "attach", "checkout", "bindings", "operations", "operation", "reconcile", "versions"],
+			},
+			artefactId: {
+				type: "string",
+				maxLength: 64,
+				pattern: "^artefact_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+			},
+			cursor: { type: "string", maxLength: 1024 },
+			limit: { type: "integer", minimum: 1, maximum: 100 },
 		});
 		expect(properties.get("ref")).toStrictEqual({
 			type: "object",
