@@ -7,6 +7,7 @@ import pMap from "p-map";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
+	ArtefactSummary,
 	BindingReceipt,
 	BindingSnapshot,
 	OperationReceipt,
@@ -35,6 +36,8 @@ import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.t
 import { referenceRef } from "../domain/retained-reference.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
+import { CataloguePage, readCatalogue } from "../storage/artefact-catalogue.ts";
+import type { CatalogueOrigin } from "../storage/artefact-catalogue.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../storage/binding-checkouts.ts";
 import type { BindingCheckoutGate } from "../storage/binding-checkouts.ts";
@@ -542,6 +545,44 @@ export class AuthoringService {
 			}
 			return read(binding.selectedVersion);
 		}, signal);
+	}
+
+	list(
+		context: Pick<AuthoringReadContext, "signal"> & CatalogueOrigin,
+		value: unknown,
+		options?: unknown,
+	): Promise<Page<ArtefactSummary>> {
+		const page = new CataloguePage(this.#root.identity.storageId, context, value);
+		const signal = validateInput(() => {
+			if (options === undefined) {
+				return context.signal;
+			}
+			const fields = fixedDataFields(options, [[], ["signal"]]);
+			if (!fields.has("signal")) {
+				return context.signal;
+			}
+			const caller = fields.get("signal");
+			if (!(caller instanceof AbortSignal)) {
+				throw new InputValidationError("Invalid catalogue cancellation signal");
+			}
+			return AbortSignal.any([context.signal, caller]);
+		});
+		if (context.signal.aborted) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		return this.#root.run(
+			(scope) =>
+				this.#locked(scope, () =>
+					readCatalogue(
+						this.#root,
+						this.#namespace,
+						this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+						page,
+						scope,
+					),
+				),
+			signal,
+		);
 	}
 
 	versions(

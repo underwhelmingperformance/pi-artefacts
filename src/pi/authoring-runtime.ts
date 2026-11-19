@@ -5,6 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
 
 import type {
+	ArtefactSummary,
 	BindingReceipt,
 	BindingSnapshot,
 	CallOptions,
@@ -69,6 +70,7 @@ export interface AuthoringClient {
 	readonly checkout: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
 	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
+	readonly list: (input: unknown, options?: unknown) => Promise<Page<ArtefactSummary>>;
 	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
 	readonly bindings: (options?: CallOptions) => Promise<readonly BindingSnapshot[]>;
 	readonly operations: (options?: CallOptions) => Promise<readonly OperationReceipt[]>;
@@ -87,6 +89,7 @@ export type PiAuthoringService = Pick<
 	| "checkout"
 	| "publish"
 	| "read"
+	| "list"
 	| "versions"
 	| "bindings"
 	| "operations"
@@ -285,6 +288,8 @@ export class PiAuthoringRuntime {
 					input,
 					options,
 				),
+			list: (input, options) =>
+				service.list({ signal, sessionId: connected.sessionId, workspaceId: this.#workspaceId }, input, options),
 			versions: (input, options) => service.versions({ signal }, input, options),
 			bindings: (options) => service.bindings(context(callOptionsSignal(options))),
 			operations: (options) => service.operations(context(callOptionsSignal(options))),
