@@ -2,8 +2,8 @@
 
 A Pi extension for local HTML artefacts.
 
-The project currently contains typed contracts, local storage primitives and bounded HTML rendering. Artefact tools and
-browser features are not implemented yet.
+The project currently includes typed contracts, local storage, native Pi authoring, bounded HTML rendering and private
+inert source preview. The package does not yet register an extension entry point or provide active browser preview.
 
 ## Development
 
@@ -503,7 +503,57 @@ version-scoped local URLs and apply real execution authorisation, inert-mode tra
 HTML transformation is **not** an outbound network boundary: authored links/images can still refer to remote
 destinations. Trusted link proposals and activation belong outside the document. The renderer injects no trusted UI
 controls or host capabilities. The separate browser suite checks renderer output against the actual offline catalogue;
-production serving and execution authorisation remain later integration work.
+active production serving and execution authorisation remain later integration work. The inert preview below does not
+serve renderer output.
+
+## Inert exact-version preview
+
+`startNodeInertPreview` in `src/server/node-inert-preview.ts` is a private host consumer, not an M4 runtime API or a Pi
+command. It takes an exact `VersionRef` and a narrow checked published reader. For an already admitted store, compose
+that reader with the existing published-snapshot authority:
+
+```ts
+import { startNodeInertPreview } from "./src/server/node-inert-preview.ts";
+import { PublishedReads } from "./src/storage/published-reads.ts";
+
+const preview = await startNodeInertPreview(ref, {
+  readPublished: (input) => root.run((scope) => new PublishedReads(root).read(input, scope)),
+});
+// Present preview.url privately to the caller. No browser is launched automatically.
+// Close the preview when its owner shuts down.
+await preview.close();
+```
+
+The reader must verify actual published manifest membership and snapshot bytes; drafts, selected-head substitution and
+arbitrary file reads are not valid adapters. The consumer requests only `index.html`, rejects a different version,
+truncation, invalid UTF-8 and NUL characters, checks the entry against its manifest metadata and digest, and detaches
+the bytes before listening. The published source is never rewritten. The fallback displays escaped source, including
+literal entities and carriage returns; it does not render authored HTML. No publication assets or library routes exist.
+
+Each preview binds two independent ephemeral IPv4 loopback listeners: trusted shell and content. A fresh random 256-bit
+capability scopes exactly one version and those listeners' lifetime. Only the exact GET target and one exact numeric
+Host are accepted; queries, encoded aliases, absolute request targets, other methods and cross-origin route reuse fail
+closed. The URL is a bearer capability for **inert source**, not a grant of execution. Keep it private; there is no
+ordinary-browser attestation, cookie, CORS API or execution activation parameter.
+
+All application responses use `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
+`X-Content-Type-Options: nosniff`. Success is UTF-8 HTML; errors are fixed UTF-8 plain text, never authored data. The
+shell CSP is
+`default-src 'none'; frame-src <content-origin>; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The
+content CSP is `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors <shell-origin>; sandbox`.
+Errors use the content restrictions with `frame-ancestors 'none'`. Both omitted resource directives and scripts are
+blocked by `default-src 'none'`; neither document contains scripts, styles, resource hints or authored links. The frame
+has an empty `sandbox` and `referrerpolicy="no-referrer"`. The CSP sandbox also keeps direct content navigation opaque
+and script-free. No same-origin permission, forms, popups, top navigation, downloads or bridge is granted.
+
+Closing revokes both routes immediately and drains both listeners, destroying incomplete/keep-alive sockets. Startup
+failure closes any listener already created. The caller owns teardown; the returned version and rendered text do not
+retain mutable reader objects or require continued storage access.
+
+Unit tests use injected readers/listeners, real loopback tests independently exercise route rejection and incomplete
+socket teardown, and Playwright observes literal hostile source, opaque-origin isolation, absent authored requests and
+listener closure. These tests verify inert serving only. Active browser preview requires separate verification of
+browser policy enforcement, preflight in the content frame and network restrictions for locked browser profiles.
 
 ## Licence
 

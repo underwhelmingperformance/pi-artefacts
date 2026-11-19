@@ -1,0 +1,58 @@
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { Socket } from "node:net";
+
+import { startInertPreview } from "./inert-preview.ts";
+import type { CheckedPublishedReader, InertPreview, LoopbackListener } from "./inert-preview.ts";
+
+export const listenNodeLoopback: LoopbackListener = async (handler) => {
+	const sockets = new Set<Socket>();
+	const server = createServer((request, response) => {
+		const hosts: string[] = [];
+		for (let index = 0; index < request.rawHeaders.length; index += 2) {
+			if (request.rawHeaders[index]?.toLowerCase() === "host") {
+				hosts.push(request.rawHeaders[index + 1] ?? "");
+			}
+		}
+		const result = handler({ method: request.method ?? "", target: request.url ?? "", hosts });
+		response.writeHead(result.status, result.headers);
+		response.end(result.body);
+	});
+	server.on("connection", (socket) => {
+		sockets.add(socket);
+		socket.once("close", () => {
+			sockets.delete(socket);
+		});
+	});
+	server.on("upgrade", (_request, socket) => {
+		socket.destroy();
+	});
+	const listening = once(server, "listening");
+	server.listen(0, "127.0.0.1");
+	await listening;
+	const address = server.address();
+	if (address === null || typeof address === "string") {
+		await server[Symbol.asyncDispose]();
+		throw new Error("Expected an IPv4 loopback listener");
+	}
+	return {
+		origin: `http://127.0.0.1:${address.port}`,
+		close: () => {
+			const closed = server[Symbol.asyncDispose]();
+			sockets.forEach((socket) => {
+				socket.destroy();
+			});
+			return closed;
+		},
+	};
+};
+
+/** Composition boundary: the caller supplies its admitted, checked published reader. */
+export function startNodeInertPreview(ref: unknown, reader: CheckedPublishedReader): Promise<InertPreview> {
+	return startInertPreview(ref, {
+		readPublished: reader.readPublished,
+		listen: listenNodeLoopback,
+		capability: () => randomBytes(32).toString("hex"),
+	});
+}
