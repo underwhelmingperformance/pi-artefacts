@@ -8,7 +8,7 @@ import {
 	decodeBindingCheckoutRecord,
 	ownBindingCheckout,
 } from "../domain/binding-checkout.ts";
-import type { BindingCheckoutInput, BindingCheckoutRecord, CommittedCheckout } from "../domain/binding-checkout.ts";
+import type { BindingCheckoutInput, BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -37,8 +37,8 @@ export interface BindingCheckoutGate {
 	readonly eligible: (candidate: CommittedPredecessor) => boolean;
 	/** Actual active membership, current session/workspace and runtime lifetime, checked synchronously without mutation. */
 	readonly validate: (origin: OperationOrigin, workspaceId: string) => BindingSnapshot | undefined;
-	/** Installs the successor idempotently; must not append to Pi. */
-	readonly consume: (origin: OperationOrigin, result: CommittedCheckout) => void;
+	/** Receives the verified detached committed record synchronously; must not append to Pi. */
+	readonly consume: (record: BindingCheckoutRecord) => void;
 }
 
 export interface BindingCheckoutOptions {
@@ -90,30 +90,30 @@ export class BindingCheckouts {
 		);
 	}
 
-	checkout(value: unknown, admission: LockScope): Promise<CommittedCheckout> {
+	checkout(value: unknown, admission: LockScope): Promise<BindingCheckoutRecord> {
 		const input = ownBindingCheckout(value, this.#root.identity.storageId);
-		const known: { core?: CommittedCheckout } = {};
-		const operation = async (): Promise<CommittedCheckout> => {
+		const known: { record?: BindingCheckoutRecord } = {};
+		const operation = async (): Promise<BindingCheckoutRecord> => {
 			const recovery: {
 				record?: BindingCheckoutRecord;
 				failure?: Error;
 			} = {};
-			const complete = (record: BindingCheckoutRecord): CommittedCheckout => {
-				if (known.core) {
-					return structuredClone(known.core);
+			const complete = (record: BindingCheckoutRecord): BindingCheckoutRecord => {
+				if (known.record) {
+					return structuredClone(known.record);
 				}
-				known.core = structuredClone(record.result);
+				known.record = structuredClone(record);
 				this.#consume(record);
-				return structuredClone(known.core);
+				return structuredClone(known.record);
 			};
 			const operationConflict = (): BindingCheckoutConflictError => {
 				const failure = new BindingCheckoutConflictError("operation");
 				recovery.failure = failure;
 				return failure;
 			};
-			const recover = async (primary: unknown): Promise<CommittedCheckout> => {
-				if (known.core) {
-					return structuredClone(known.core);
+			const recover = async (primary: unknown): Promise<BindingCheckoutRecord> => {
+				if (known.record) {
+					return structuredClone(known.record);
 				}
 				const failure = errorCause(primary);
 				if (recovery.failure) {
@@ -146,10 +146,10 @@ export class BindingCheckouts {
 				return complete(stored);
 			};
 			try {
-				const recovered = await this.#locked<CommittedCheckout | false>(
+				const recovered = await this.#locked<BindingCheckoutRecord | false>(
 					join(this.#root.paths.locks, "operations.lock"),
 					admission,
-					async (scope): Promise<CommittedCheckout | false> => {
+					async (scope): Promise<BindingCheckoutRecord | false> => {
 						const existing = await this.#namespace.read(input.operation);
 						if (existing && !matchesCheckout(input, existing)) {
 							throw operationConflict();
@@ -245,7 +245,7 @@ export class BindingCheckouts {
 											}
 											throw error;
 										}
-										return structuredClone(committed.result);
+										return structuredClone(committed);
 									},
 									recover,
 								);
@@ -260,8 +260,8 @@ export class BindingCheckouts {
 			}
 		};
 		return this.#root.track(admission, operation, (failure) => {
-			if (known.core) {
-				return structuredClone(known.core);
+			if (known.record) {
+				return structuredClone(known.record);
 			}
 			throw errorCause(failure);
 		});
@@ -331,7 +331,7 @@ export class BindingCheckouts {
 		try {
 			const current = this.#gate.validate(structuredClone(record.origin), record.workspaceId);
 			if (current && JSON.stringify(decodeBindingSnapshot(current)) === JSON.stringify(record.expectedBinding)) {
-				this.#gate.consume(structuredClone(record.origin), structuredClone(record.result));
+				this.#gate.consume(structuredClone(record));
 			}
 		} catch {
 			// Notification cannot revoke an independently committed binding.

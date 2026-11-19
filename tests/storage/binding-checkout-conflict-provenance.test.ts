@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { CommittedCheckout } from "../../src/domain/binding-checkout.ts";
+import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { hasFileErrorCode } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
@@ -125,8 +125,8 @@ function acquisitionLocks(root: StoreRoot, prior?: Readonly<Error>) {
 }
 
 function invoke(root: StoreRoot, checkout: BindingCheckouts, input: unknown, mode: Invocation) {
-	const state: { pending?: Promise<CommittedCheckout> } = {};
-	const owner = root.run<CommittedCheckout | string>((scope) => {
+	const state: { pending?: Promise<BindingCheckoutRecord> } = {};
+	const owner = root.run<BindingCheckoutRecord | string>((scope) => {
 		state.pending = checkout.checkout(input, scope);
 		return mode === "detached" ? Promise.resolve("callback returned") : state.pending;
 	});
@@ -134,8 +134,8 @@ function invoke(root: StoreRoot, checkout: BindingCheckouts, input: unknown, mod
 }
 
 async function settledCheckout(invocation: {
-	readonly owner: Promise<CommittedCheckout | string>;
-	readonly state: { readonly pending?: Promise<CommittedCheckout> };
+	readonly owner: Promise<BindingCheckoutRecord | string>;
+	readonly state: { readonly pending?: Promise<BindingCheckoutRecord> };
 }) {
 	const [owner] = await Promise.allSettled([invocation.owner]);
 	if (!invocation.state.pending) {
@@ -232,7 +232,7 @@ async function olderConflict(scope: "matching" | "conflicting", mode: Invocation
 		const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
 		const { record } = root.operationPaths(operation);
 		const before = await readFile(record, "utf8");
-		await writeFile(join(committed.binding.draft.directory, "index.html"), "dirty original clone");
+		await writeFile(join(committed.result.binding.draft.directory, "index.html"), "dirty original clone");
 		const control = acquisitionLocks(root, prior);
 		const admitted = await StoreRoot.open(root.path, { locks: control.locks });
 		const gate = new CheckoutProtocol(source.binding);
@@ -252,7 +252,7 @@ async function olderConflict(scope: "matching" | "conflicting", mode: Invocation
 				cause: Error.isError(failure) ? failure.cause : undefined,
 				stored: await readFile(record, "utf8"),
 				consumed: gate.consumed,
-				dirty: await readFile(join(committed.binding.draft.directory, "index.html"), "utf8"),
+				dirty: await readFile(join(committed.result.binding.draft.directory, "index.html"), "utf8"),
 			}).toStrictEqual({
 				owner: successful
 					? { status: "fulfilled", value: mode === "detached" ? "callback returned" : committed }

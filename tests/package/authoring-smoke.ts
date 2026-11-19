@@ -33,6 +33,8 @@ const context: AuthoringContext = {
 	workspaceId: "packed",
 	signal: new AbortController().signal,
 	validate: () => true,
+	checkout: { eligible: () => false, validate: (): undefined => {}, consume: () => {} },
+	consume: () => {},
 	bindings: () => Promise.resolve([]),
 	admitRecording: () => {},
 	record: (record, mode) => {

@@ -42,7 +42,7 @@ describe("binding checkout reservations", () => {
 				]),
 			);
 			expect(second).toStrictEqual(first);
-			await writeFile(join(first.binding.draft.directory, "index.html"), "edited clone");
+			await writeFile(join(first.result.binding.draft.directory, "index.html"), "edited clone");
 			const reopened = await StoreRoot.open(root.path);
 			try {
 				const originalGate = new CheckoutProtocol(source.binding);
@@ -54,7 +54,7 @@ describe("binding checkout reservations", () => {
 						),
 					),
 				).resolves.toStrictEqual(first);
-				expect(originalGate.consumed).toStrictEqual([{ origin: source.input.origin, result: first }]);
+				expect(originalGate.consumed).toStrictEqual([{ origin: source.input.origin, result: first.result }]);
 				originalGate.active = false;
 				await expect(
 					reopened.run((scope) => new BindingCheckouts(reopened, originalGate).checkout(source.input, scope)),
@@ -62,7 +62,9 @@ describe("binding checkout reservations", () => {
 			} finally {
 				await reopened.close();
 			}
-			await expect(readFile(join(first.binding.draft.directory, "index.html"), "utf8")).resolves.toBe("edited clone");
+			await expect(readFile(join(first.result.binding.draft.directory, "index.html"), "utf8")).resolves.toBe(
+				"edited clone",
+			);
 		});
 	});
 
@@ -94,7 +96,7 @@ describe("binding checkout reservations", () => {
 					drafts: before,
 				});
 				await lock.close();
-				await expect(pending).resolves.toStrictEqual(record.result);
+				await expect(pending).resolves.toStrictEqual({ ...record, state: "committed" });
 			} finally {
 				await lock.close();
 				await Promise.allSettled([pending]);
@@ -277,7 +279,10 @@ describe("binding checkout reservations", () => {
 			await expect(
 				root.run((scope) => capped.checkout({ ...source.input, operationId: newOperationId() }, scope)),
 			).rejects.toStrictEqual(new PublicationOperationLimitError("entries", maximum));
-			await expect(root.run((scope) => capped.checkout(source.input, scope))).resolves.toStrictEqual(record.result);
+			await expect(root.run((scope) => capped.checkout(source.input, scope))).resolves.toStrictEqual({
+				...record,
+				state: "committed",
+			});
 			const partial = { ...source.input, operationId: newOperationId() };
 			const owned = ownBindingCheckout(partial, root.identity.storageId);
 			const path = root.operationPaths(owned.operation).capture;

@@ -6,6 +6,7 @@ import type { BindingReceipt, BindingSnapshot, OperationReceipt, RegistryStatus 
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import { parsePublicationScope } from "../domain/publication.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../service/authoring-service.ts";
 import type { AuthoringContext, AuthoringRecord, AuthoringRecordingMode } from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
@@ -31,6 +32,7 @@ export interface AuthoringClient {
 	readonly signal: Readonly<AbortSignal>;
 	readonly create: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly attach: (input: unknown, options: unknown) => Promise<BindingReceipt>;
+	readonly checkout: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly bindings: () => Promise<readonly BindingSnapshot[]>;
 	readonly operations: () => Promise<readonly OperationReceipt[]>;
 	readonly operation: (id: unknown) => Promise<OperationReceipt>;
@@ -40,7 +42,7 @@ export interface AuthoringClient {
 
 export type PiAuthoringService = Pick<
 	AuthoringService,
-	"create" | "attach" | "bindings" | "operations" | "operation" | "reconcile" | "reconcilePending"
+	"create" | "attach" | "checkout" | "bindings" | "operations" | "operation" | "reconcile" | "reconcilePending"
 >;
 
 export type PiAuthoringProjector = Pick<PiActiveBranchBindingProjection, "project">;
@@ -96,6 +98,16 @@ export class PiAuthoringRuntime {
 	readonly #createOptions: BindingCreateOptions;
 	readonly #composition: PiAuthoringComposition;
 	readonly #admissions = new Map<string, RecordingAdmission>();
+	// Synchronous canonical consumption fences generations before registry recording or native drainage.
+	readonly #consumedBindings = new Map<
+		string,
+		{
+			readonly origin: CreateOrigin;
+			readonly operation: OperationKey;
+			readonly expected?: BindingSnapshot;
+			readonly binding: BindingSnapshot;
+		}
+	>();
 	readonly #onDiagnostic: ((error: Readonly<Error>) => void | Promise<void>) | undefined;
 	#clients = new AbortController();
 	#revision = 0;
@@ -130,6 +142,7 @@ export class PiAuthoringRuntime {
 
 	rebuild(replace = false): Promise<void> {
 		if (replace) {
+			this.#consumedBindings.clear();
 			this.#clients.abort();
 			this.#clients = new AbortController();
 		}
@@ -189,6 +202,7 @@ export class PiAuthoringRuntime {
 			signal,
 			create: (input, options) => service.create(context(), input, options),
 			attach: (input, options) => service.attach(context(), input, options),
+			checkout: (input, options) => service.checkout(context(), input, options),
 			bindings: () => service.bindings(context()),
 			operations: () => service.operations(context()),
 			operation: (id) => service.operation(context(), id),
@@ -269,9 +283,28 @@ export class PiAuthoringRuntime {
 			if (!branchExtends(selectedBranch, advanced)) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
-			return registryCurrent(checkedBranch, advanced)
-				? structuredClone(selected.projection.bindings.map((fact) => fact.binding))
-				: bindings(scope);
+			return registryCurrent(checkedBranch, advanced) ? this.#bindings(advanced) : bindings(scope);
+		};
+		const validate = (original: CreateOrigin): boolean =>
+			!callSignal.aborted &&
+			revision === this.#revision &&
+			this.#ready &&
+			this.#ctx.signal?.aborted !== true &&
+			(this.#ctx.isIdle() || this.#ctx.signal !== undefined) &&
+			branchExtends(selectedBranch, branchOf(this.#ctx)) &&
+			this.#eligible(original, branchOf(this.#ctx), checkedBranch);
+		const consume = (record: AuthoringRecord): void => {
+			if (record.state === "committed" && validate(record.origin) && this.#available(record, branchOf(this.#ctx))) {
+				this.#consumedBindings.set(
+					record.result.binding.generation,
+					structuredClone({
+						origin: record.origin,
+						operation: record.operation,
+						...(record.kind === "checkout" ? { expected: record.expectedBinding } : {}),
+						binding: record.result.binding,
+					}),
+				);
+			}
 		};
 		return {
 			sessionId: branch.sessionId,
@@ -279,17 +312,32 @@ export class PiAuthoringRuntime {
 			workspaceId: this.#workspaceId,
 			signal: callSignal,
 			origin,
-			validate: (original) =>
-				!callSignal.aborted &&
-				revision === this.#revision &&
-				this.#ready &&
-				this.#ctx.signal?.aborted !== true &&
-				(this.#ctx.isIdle() || this.#ctx.signal !== undefined) &&
-				branchExtends(selectedBranch, branchOf(this.#ctx)) &&
-				this.#eligible(original, branchOf(this.#ctx), checkedBranch),
+			validate,
+			checkout: {
+				eligible: (candidate) => this.#available(candidate, branchOf(this.#ctx)),
+				validate: (original, workspaceId) => {
+					const current =
+						workspaceId === this.#workspaceId && validate(original) ? this.#bindings(branchOf(this.#ctx)) : [];
+					const projected = this.#projection?.bindings.find((fact) => fact.binding.id === original.bindingId)?.binding;
+					return current.find(
+						(binding) =>
+							binding.id === original.bindingId &&
+							binding.generation === original.bindingGeneration &&
+							isDeepStrictEqual(binding, projected),
+					);
+				},
+				consume,
+			},
 			bindings,
-			admitRecording: (operation) => {
-				this.#admitRecording(operationKeyDigest(operation), admissionOrder, admittedSignal);
+			consume,
+			admitRecording: (operation, recordingSignal) => {
+				this.#admitRecording(
+					operationKeyDigest(operation),
+					admissionOrder,
+					recordingSignal === undefined
+						? admittedSignal
+						: AbortSignal.any([recordingSignal, ...(admittedSignal ? [admittedSignal] : [])]),
+				);
 			},
 			record: (record, mode, recordingSignal) =>
 				this.#record(
@@ -306,6 +354,27 @@ export class PiAuthoringRuntime {
 				this.requestReconciliation();
 			},
 		};
+	}
+
+	#bindings(branch: PiRegistryBranch): readonly BindingSnapshot[] {
+		const bindings = new Map(this.#projection?.bindings.map((fact) => [fact.binding.id, fact.binding]));
+		for (let pass = 0; pass < this.#consumedBindings.size; pass += 1) {
+			let advanced = false;
+			for (const fact of this.#consumedBindings.values()) {
+				if (!this.#available(fact, branch)) {
+					continue;
+				}
+				const current = bindings.get(fact.binding.id);
+				if (fact.expected === undefined ? current === undefined : isDeepStrictEqual(current, fact.expected)) {
+					bindings.set(fact.binding.id, fact.binding);
+					advanced = true;
+				}
+			}
+			if (!advanced) {
+				break;
+			}
+		}
+		return structuredClone([...bindings.values()]);
 	}
 
 	async #project(
@@ -352,14 +421,22 @@ export class PiAuthoringRuntime {
 		);
 	}
 
-	#available(record: AuthoringRecord, branch: PiRegistryBranch, checked = this.#checkedBranch): boolean {
+	#available(
+		record: { readonly origin: CreateOrigin; readonly operation: OperationKey },
+		branch: PiRegistryBranch,
+		checked = this.#checkedBranch,
+	): boolean {
 		if (!this.#eligible(record.origin, branch, checked)) {
 			return false;
 		}
 		const key = operationKeyDigest(record.operation);
 		const active = new Set(branch.entries.map((entry) => entry.id));
 		return !this.#ctx.sessionManager.getEntries().some((entry) => {
-			if (entry.type !== "custom" || entry.customType !== BINDING_MUTATION_REFERENCE_TYPE || active.has(entry.id)) {
+			if (
+				entry.type !== "custom" ||
+				(entry.customType !== BINDING_MUTATION_REFERENCE_TYPE && entry.customType !== PUBLICATION_REFERENCE_TYPE) ||
+				active.has(entry.id)
+			) {
 				return false;
 			}
 			const reference = readRegistryReference(entry.customType, entry.data);
@@ -392,13 +469,17 @@ export class PiAuthoringRuntime {
 				this.#ctx,
 				this.#lifetime.signal,
 				(origin, result, branch) => {
-					const current = this.#projection?.bindings.find((fact) => fact.binding.id === record.result.binding.id);
+					const current = this.#projection?.bindings.find(
+						(fact) => fact.binding.id === record.result.binding.id,
+					)?.binding;
 					return (
 						this.#available(record, branch) &&
 						isDeepStrictEqual(origin, record.origin) &&
 						result.kind === record.kind &&
 						isDeepStrictEqual(result.binding, record.result.binding) &&
-						(current === undefined || isDeepStrictEqual(current.binding, record.result.binding))
+						((current === undefined && record.kind !== "checkout") ||
+							isDeepStrictEqual(current, record.result.binding) ||
+							(record.kind === "checkout" && isDeepStrictEqual(current, record.expectedBinding)))
 					);
 				},
 				{ signal: mode === "automatic" ? this.#admissions.get(key)?.signal : recordingSignal },

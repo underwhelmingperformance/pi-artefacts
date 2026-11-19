@@ -211,7 +211,7 @@ describe("binding checkout reservation identity", () => {
 					await replaceRecord(root, committed);
 					gate.active = false;
 					barrier.release();
-					await expect(pending).resolves.toStrictEqual(original.result);
+					await expect(pending).resolves.toStrictEqual(committed);
 					expect({
 						stored: await checkoutRecord(root, source.input),
 						consumed: gate.consumed,
@@ -244,7 +244,7 @@ describe("binding checkout reservation identity", () => {
 				const regressed = decodeBindingCheckoutRecord({ ...committed, state: "reserved" }, committed.operation);
 				await replaceRecord(root, regressed);
 				barrier.release();
-				await expect(pending).resolves.toStrictEqual(committed.result);
+				await expect(pending).resolves.toStrictEqual(committed);
 				expect({ first, stored: await checkoutRecord(root, source.input), consumed: gate.consumed }).toStrictEqual({
 					first: "settled",
 					stored: regressed,
@@ -277,8 +277,8 @@ describe("binding checkout reservation identity", () => {
 				new BindingCheckouts(admitted, {
 					eligible: (candidate) => gate.eligible(candidate),
 					validate: () => source.binding,
-					consume: (origin, result) => {
-						consumed.push(structuredClone({ origin, result }));
+					consume: (record) => {
+						consumed.push(structuredClone({ origin: record.origin, result: record.result }));
 					},
 				}).checkout(source.input, scope),
 			);
@@ -293,7 +293,7 @@ describe("binding checkout reservation identity", () => {
 				const result = await pending;
 				expect({ first, result, consumed, stored: await checkoutRecord(root, source.input) }).toStrictEqual({
 					first: "settled",
-					result: original.result,
+					result: original,
 					consumed: [{ origin: original.origin, result: original.result }],
 					stored: replacement,
 				});

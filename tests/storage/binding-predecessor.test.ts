@@ -103,9 +103,13 @@ function mutationAttempt(
 	};
 	const run = (): Promise<CommittedCheckout | CommittedPublication> => {
 		if (request.kind === "checkout") {
-			return root.run((scope) =>
-				new BindingCheckouts(root, gate, request.options).checkout({ ...source.input, operationId, origin }, scope),
-			);
+			return root.run(async (scope) => {
+				const record = await new BindingCheckouts(root, gate, request.options).checkout(
+					{ ...source.input, operationId, origin },
+					scope,
+				);
+				return record.result;
+			});
 		}
 		const { initialArtefact: _initialArtefact, ...input } = publicationInput();
 		const publication = {

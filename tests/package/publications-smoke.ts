@@ -356,7 +356,7 @@ try {
 				ref: result.version.ref,
 			},
 		};
-		const checked = await restarted.run((scope) =>
+		const checkedRecord = await restarted.run((scope) =>
 			new BindingCheckouts(restarted, {
 				eligible: (candidate) =>
 					candidate.origin.sessionId === "attached" && candidate.origin.anchorEntryId === "checkout-anchor",
@@ -364,6 +364,7 @@ try {
 				consume: () => {},
 			}).checkout(checkout, scope),
 		);
+		const checked = checkedRecord.result;
 		assert.deepStrictEqual(checked.binding.feedback, attached.binding.feedback);
 		assert.strictEqual(checked.binding.id, attached.binding.id);
 		assert.strictEqual(checked.binding.artefactId, attached.binding.artefactId);
@@ -563,7 +564,7 @@ try {
 						consume: () => {},
 					}).checkout(checkout, scope),
 				),
-				checked,
+				checkedRecord,
 			);
 			assert.strictEqual(
 				await readFile(join(checked.binding.draft.directory, "index.html"), "utf8"),

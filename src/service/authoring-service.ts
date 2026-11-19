@@ -1,11 +1,14 @@
 /// <reference lib="esnext.error" />
 
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import pMap from "p-map";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { BindingReceipt, BindingSnapshot, OperationReceipt, RegistryStatus } from "../api/types.ts";
+import { ownBindingCheckout } from "../domain/binding-checkout.ts";
+import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { ownBindingCreate } from "../domain/binding-create.ts";
 import type { BindingCreateRecord, CreateOrigin } from "../domain/binding-create.ts";
 import { ownCopyAttachment } from "../domain/copy-attachment.ts";
@@ -16,6 +19,8 @@ import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
+import { BindingCheckouts } from "../storage/binding-checkouts.ts";
+import type { BindingCheckoutGate } from "../storage/binding-checkouts.ts";
 import { BindingCreates } from "../storage/binding-creates.ts";
 import type { BindingCreateOptions } from "../storage/binding-creates.ts";
 import { CopyAttachments } from "../storage/copy-attachments.ts";
@@ -38,13 +43,17 @@ import type { StoreRoot } from "../storage/store-root.ts";
 export type AuthoringRecordingMode = "inspect" | "explicit" | "completion" | "automatic";
 export type AuthoringRecord =
 	| BindingCreateRecord
+	| BindingCheckoutRecord
 	| ReferenceAttachmentRecord
 	| (CopyAttachmentRecord & { readonly request: PublishedCopyRequest });
 
 function isAuthoringRecord(record: StoredOperation | undefined): record is AuthoringRecord {
 	return (
 		record !== undefined &&
-		(record.kind === "create" || isReferenceAttachment(record) || (isCopyAttachment(record) && "ref" in record.request))
+		(record.kind === "create" ||
+			record.kind === "checkout" ||
+			isReferenceAttachment(record) ||
+			(isCopyAttachment(record) && "ref" in record.request))
 	);
 }
 
@@ -56,8 +65,10 @@ export interface AuthoringContext {
 	readonly signal: Readonly<AbortSignal>;
 	readonly origin: CreateOrigin;
 	readonly validate: (origin: CreateOrigin) => boolean;
+	readonly checkout: BindingCheckoutGate;
+	readonly consume: (record: AuthoringRecord) => void;
 	readonly bindings: (scope: LockScope) => Promise<readonly BindingSnapshot[]>;
-	readonly admitRecording: (operation: OperationKey) => void;
+	readonly admitRecording: (operation: OperationKey, signal?: Readonly<AbortSignal>) => void;
 	readonly record: (
 		record: AuthoringRecord,
 		mode: AuthoringRecordingMode,
@@ -88,7 +99,7 @@ function isAuthoringAdmissionError(value: unknown): value is AuthoringAdmissionE
 function mutationOptions(
 	value: unknown,
 	admission: Readonly<AbortSignal>,
-): { readonly operationId: string; readonly signal: AbortSignal } {
+): { readonly operationId: string; readonly signal: AbortSignal; readonly callerSignal?: AbortSignal } {
 	return validateInput(() => {
 		const fields = fixedDataFields(value, [["operationId"], ["operationId", "signal"]]);
 		const id = parseIdentifier("operation", fields.get("operationId"));
@@ -99,11 +110,12 @@ function mutationOptions(
 		return {
 			operationId: id.value,
 			signal: AbortSignal.any([admission, ...(signal instanceof AbortSignal ? [signal] : [])]),
+			...(signal instanceof AbortSignal ? { callerSignal: signal } : {}),
 		};
 	});
 }
 
-/** Shared CREATE and published attachment recovery, independent of Pi, tools and wire transports. */
+/** Shared native authoring recovery, independent of Pi, tools and wire transports. */
 export class AuthoringService {
 	readonly #root: StoreRoot;
 	readonly #options: BindingCreateOptions;
@@ -231,6 +243,47 @@ export class AuthoringService {
 		}, mutation.signal);
 	}
 
+	checkout(context: AuthoringContext, value: unknown, options: unknown): Promise<BindingReceipt> {
+		const mutation = mutationOptions(options, context.signal);
+		const fields = validateInput(() => fixedDataFields(value, [["bindingId", "expectedBindingGeneration", "ref"]]));
+		const input = ownBindingCheckout(
+			{
+				operationId: mutation.operationId,
+				origin: {
+					...context.origin,
+					bindingId: fields.get("bindingId"),
+					bindingGeneration: fields.get("expectedBindingGeneration"),
+				},
+				workspaceId: context.workspaceId,
+				request: value,
+			},
+			this.#root.identity.storageId,
+		);
+		this.#require(context);
+		return this.#root.run(async (scope) => {
+			await this.bindings(context);
+			this.#requireCurrentBranch(context);
+			let recordingMode: AuthoringRecordingMode = "explicit";
+			const record = await new BindingCheckouts(this.#root, context.checkout, {
+				...this.#options,
+				rename: (temporary, path) => {
+					context.admitRecording(input.operation, mutation.callerSignal);
+					recordingMode = "completion";
+					(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
+				},
+			}).checkout(
+				{
+					operationId: input.operation.operationId,
+					origin: input.origin,
+					workspaceId: input.workspaceId,
+					request: input.request,
+				},
+				scope,
+			);
+			return this.#receipt(context, record, recordingMode, mutation.signal);
+		}, mutation.signal);
+	}
+
 	bindings(context: AuthoringContext): Promise<readonly BindingSnapshot[]> {
 		this.#require(context);
 		return this.#root.run(async (scope) => {
@@ -243,9 +296,30 @@ export class AuthoringService {
 				}
 				this.#requireCurrentBranch(context);
 				const bindings = new Map(selected.map((binding) => [binding.id, binding]));
-				for (const record of records) {
-					if (record.state === "committed" && context.eligible(record) && !bindings.has(record.result.binding.id)) {
+				const eligible = records.filter((record) => record.state === "committed" && context.eligible(record));
+				for (const record of eligible) {
+					if (record.kind !== "checkout" && !bindings.has(record.result.binding.id)) {
 						bindings.set(record.result.binding.id, record.result.binding);
+						context.consume(record);
+					}
+				}
+				// Namespace order is not generation order. Advance only exact canonical predecessor links.
+				let remaining = eligible.length;
+				while (remaining > 0) {
+					remaining -= 1;
+					let advanced = false;
+					for (const record of eligible) {
+						if (
+							record.kind === "checkout" &&
+							isDeepStrictEqual(bindings.get(record.expectedBinding.id), record.expectedBinding)
+						) {
+							bindings.set(record.result.binding.id, record.result.binding);
+							context.consume(record);
+							advanced = true;
+						}
+					}
+					if (!advanced) {
+						break;
 					}
 				}
 				return structuredClone([...bindings.values()]);
@@ -296,22 +370,7 @@ export class AuthoringService {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			if (record.state === "reserved") {
-				const original = { ...context, origin: record.origin };
-				const receipt =
-					record.kind === "create"
-						? await this.create(
-								{ ...original, workspaceId: record.result.initialArtefact.workspaceId },
-								{
-									format: record.result.initialArtefact.format,
-									title: record.result.initialArtefact.title,
-									description: record.result.initialArtefact.description,
-									feedback: record.result.binding.feedback.kind,
-								},
-								{ operationId: record.operation.operationId },
-							)
-						: await this.attach({ ...original, workspaceId: record.workspaceId }, record.request, {
-								operationId: record.operation.operationId,
-							});
+				const receipt = await this.#resumeReserved(context, record);
 				return { ...this.#identity(record), status: "committed", kind: record.kind, receipt };
 			}
 			return {
@@ -323,10 +382,34 @@ export class AuthoringService {
 		}, context.signal);
 	}
 
+	#resumeReserved(context: AuthoringContext, record: AuthoringRecord): Promise<BindingReceipt> {
+		const original = { ...context, origin: record.origin };
+		const options = { operationId: record.operation.operationId };
+		if (record.kind === "create") {
+			const artefact = record.result.initialArtefact;
+			return this.create(
+				{ ...original, workspaceId: artefact.workspaceId },
+				{
+					format: artefact.format,
+					title: artefact.title,
+					description: artefact.description,
+					feedback: record.result.binding.feedback.kind,
+				},
+				options,
+			);
+		}
+		const scoped = { ...original, workspaceId: record.workspaceId };
+		if (record.kind === "checkout") {
+			return this.checkout(scoped, record.request, options);
+		}
+		return this.attach(scoped, record.request, options);
+	}
+
 	/** Reread canonical records each time; no second receipt, binding or pending-operation store. */
 	reconcilePending(context: AuthoringContext): Promise<boolean> {
 		this.#require(context);
 		return this.#root.run(async (scope) => {
+			await this.bindings(context);
 			const records = await this.#records(scope);
 			const retries = await pMap(
 				records,

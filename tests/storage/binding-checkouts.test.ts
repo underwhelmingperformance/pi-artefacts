@@ -24,7 +24,7 @@ describe("binding checkouts", () => {
 				await writeFile(join(source.binding.draft.directory, source.entry), "old dirty draft");
 				const manifestPath = root.artefactPaths(source.binding.artefactId).manifest;
 				const manifest = await readFile(manifestPath, "utf8");
-				const result = await root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
+				const { result } = await root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
 				expect(result).toStrictEqual({
 					binding: {
 						...source.binding,
@@ -101,7 +101,9 @@ describe("binding checkouts", () => {
 			]);
 			expect(outcomes.map((outcome) => outcome.status).toSorted()).toStrictEqual(["fulfilled", "rejected"]);
 			const successes = outcomes.filter((outcome) => outcome.status === "fulfilled");
-			expect(gate.consumed.map((entry) => entry.result)).toStrictEqual(successes.map((outcome) => outcome.value));
+			expect(gate.consumed.map((entry) => entry.result)).toStrictEqual(
+				successes.map((outcome) => outcome.value.result),
+			);
 			expect(gate.consumed.map((entry) => entry.result.binding)).toStrictEqual([gate.binding]);
 		});
 	});

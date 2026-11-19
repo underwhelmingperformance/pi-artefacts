@@ -186,7 +186,9 @@ export function projectionFixture(root: StoreRoot, persistent = false) {
 				new BindingCheckouts(root, {
 					eligible: (candidate) => admitted(candidate.origin),
 					validate: currentBinding,
-					consume,
+					consume: (committed) => {
+						consume(committed.origin, committed.result);
+					},
 				}).checkout(
 					{
 						operationId,

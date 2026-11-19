@@ -34,7 +34,7 @@ describe("binding checkout lifecycle", () => {
 				request: record.request,
 				origin: record.origin,
 				workspaceId: record.workspaceId,
-				ref: result.binding.selectedVersion,
+				ref: result.result.binding.selectedVersion,
 				digest: record.requestDigest,
 			}).toStrictEqual({
 				request: original.request,
@@ -102,7 +102,7 @@ describe("binding checkout lifecycle", () => {
 				const lock = await root.locks.acquire(join(root.paths.locks, "operations.lock"));
 				await lock.close();
 				release.resolve();
-				await expect(pending).resolves.toStrictEqual(record.result);
+				await expect(pending).resolves.toStrictEqual({ ...record, state: "committed" });
 			} finally {
 				release.resolve();
 				await Promise.allSettled([pending]);
@@ -114,7 +114,9 @@ describe("binding checkout lifecycle", () => {
 		await withReferenceStore(async (root) => {
 			const source = await checkoutSource(root);
 			const gate = new CheckoutProtocol(source.binding);
-			const checked = await root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
+			const { result: checked } = await root.run((scope) =>
+				new BindingCheckouts(root, gate).checkout(source.input, scope),
+			);
 			const record = await checkoutRecord(root, source.input);
 			const collected = await root.run((scope) =>
 				new Drafts(root).collect({ id: checked.binding.draft.id, owner: checkoutOwner(record) }, scope),

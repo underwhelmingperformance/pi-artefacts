@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationOrigin, VersionRef } from "../../src/api/types.ts";
 import { decodeBindingCheckoutRecord, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
-import type { CommittedCheckout } from "../../src/domain/binding-checkout.ts";
+import type { BindingCheckoutRecord, CommittedCheckout } from "../../src/domain/binding-checkout.ts";
 import type { BindingCheckoutGate } from "../../src/storage/binding-checkouts.ts";
 import type { CommittedPredecessor } from "../../src/storage/publication-namespace.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
@@ -48,7 +48,8 @@ export class CheckoutProtocol implements BindingCheckoutGate {
 			? structuredClone(this.binding)
 			: undefined;
 	}
-	consume(origin: OperationOrigin, result: CommittedCheckout): void {
+	consume(record: BindingCheckoutRecord): void {
+		const { origin, result } = record;
 		this.consumed.push(structuredClone({ origin, result }));
 		this.binding = structuredClone(result.binding);
 	}

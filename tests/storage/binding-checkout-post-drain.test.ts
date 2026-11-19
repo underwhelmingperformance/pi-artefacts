@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import type { CommittedCheckout } from "../../src/domain/binding-checkout.ts";
+import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
 import { ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
@@ -72,7 +72,7 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 		const state: {
 			child?: Error;
 			precommit?: Error;
-			pending?: Promise<CommittedCheckout>;
+			pending?: Promise<BindingCheckoutRecord>;
 			closedAtReceipt?: readonly string[];
 		} = {};
 		let armed = false;
@@ -135,7 +135,7 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 				}
 			},
 		});
-		const pending = admitted.run<CommittedCheckout | string>((scope) => {
+		const pending = admitted.run<BindingCheckoutRecord | string>((scope) => {
 			armed = true;
 			state.pending = Promise.try(async () => {
 				const receipt = await checkout.checkout(source.input, scope);
@@ -197,10 +197,10 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 			}).toStrictEqual({
 				before: "held",
 				after: "free",
-				checkout: successful ? { status: "fulfilled", value: record.result } : "rejected",
+				checkout: successful ? { status: "fulfilled", value: record } : "rejected",
 				owner:
 					successful && !unrelated
-						? { status: "fulfilled", value: detached ? "callback returned" : record.result }
+						? { status: "fulfilled", value: detached ? "callback returned" : record }
 						: "rejected",
 				independent: unrelated,
 				precommitCause: state.precommit,
@@ -265,9 +265,9 @@ async function replayAfterFirstRead(later: "close" | "operation", detached: bool
 		};
 		const admitted = await StoreRoot.open(root.path, { locks });
 		const gate = new CheckoutProtocol(source.binding);
-		const state: { pending?: Promise<CommittedCheckout> } = {};
+		const state: { pending?: Promise<BindingCheckoutRecord> } = {};
 		try {
-			const owner = await admitted.run<CommittedCheckout | string>((scope) => {
+			const owner = await admitted.run<BindingCheckoutRecord | string>((scope) => {
 				state.pending = new BindingCheckouts(admitted, gate, { recordIo }).checkout(source.input, scope);
 				return detached ? Promise.resolve("callback returned") : state.pending;
 			});
@@ -286,7 +286,7 @@ async function replayAfterFirstRead(later: "close" | "operation", detached: bool
 				receipt,
 				reads: 1,
 				operationAcquisitions: 0,
-				consumed: [{ origin: source.input.origin, result: receipt }],
+				consumed: [{ origin: source.input.origin, result: receipt.result }],
 				closed: [join(root.paths.locks, "operations.lock")],
 			});
 		} finally {
@@ -303,7 +303,7 @@ async function synchronousClose(committed: boolean, detached: boolean) {
 					new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 				)
 			: undefined;
-		const state: { primary?: Error; release?: Error; pending?: Promise<CommittedCheckout> } = {};
+		const state: { primary?: Error; release?: Error; pending?: Promise<BindingCheckoutRecord> } = {};
 		let closures = 0;
 		const target = join(root.paths.locks, "operations.lock");
 		const locks: KernelLockProvider = {
@@ -349,12 +349,12 @@ async function synchronousClose(committed: boolean, detached: boolean) {
 				}
 				return gate.validate(origin, workspace);
 			},
-			consume: (origin, result) => {
-				gate.consume(origin, result);
+			consume: (record) => {
+				gate.consume(record);
 			},
 		});
 		try {
-			const owner = admitted.run<CommittedCheckout | string>((scope) => {
+			const owner = admitted.run<BindingCheckoutRecord | string>((scope) => {
 				state.pending = checkout.checkout(source.input, scope);
 				return detached ? Promise.resolve("callback returned") : state.pending;
 			});
@@ -380,7 +380,7 @@ async function synchronousClose(committed: boolean, detached: boolean) {
 				errors: committed ? [] : [state.primary, state.release],
 				closures: 1,
 				free: "free",
-				consumed: committed ? [{ origin: source.input.origin, result: expected }] : [],
+				consumed: committed ? [{ origin: source.input.origin, result: expected?.result }] : [],
 			});
 		} finally {
 			await admitted.close();

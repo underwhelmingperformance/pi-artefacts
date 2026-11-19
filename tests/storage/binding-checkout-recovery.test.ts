@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationOrigin } from "../../src/api/types.ts";
-import type { CommittedCheckout } from "../../src/domain/binding-checkout.ts";
+import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
@@ -80,7 +80,7 @@ class UnavailableCheckoutProtocol extends CheckoutProtocol {
 		}
 		return super.validate(origin, workspaceId);
 	}
-	override consume(_origin: OperationOrigin, _result: CommittedCheckout): void {
+	override consume(_record: BindingCheckoutRecord): void {
 		throw new Error("Consumer failed");
 	}
 }
@@ -106,7 +106,7 @@ describe("binding checkout recovery", () => {
 			try {
 				await expect(
 					reopened.run((scope) => new BindingCheckouts(reopened, gate).checkout(source.input, scope)),
-				).resolves.toStrictEqual(record.result);
+				).resolves.toStrictEqual({ ...record, state: "committed" });
 			} finally {
 				await reopened.close();
 			}
@@ -160,7 +160,7 @@ describe("binding checkout recovery", () => {
 				gate.binding = source.binding;
 				await expect(
 					root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope)),
-				).resolves.toStrictEqual(record.result);
+				).resolves.toStrictEqual({ ...record, state: "committed" });
 				await expect(readFile(join(record.result.binding.draft.directory, "index.html"), "utf8")).resolves.toBe(
 					"reserved edit",
 				);
@@ -175,7 +175,7 @@ describe("binding checkout recovery", () => {
 				const source = await checkoutSource(root);
 				const gate = new CheckoutProtocol(source.binding);
 				const abort = new AbortController();
-				const result = await root.run(
+				const { result } = await root.run(
 					(scope) =>
 						new BindingCheckouts(root, gate, {
 							rename: commitRenameFault(fault, () => {
@@ -208,7 +208,7 @@ describe("binding checkout recovery", () => {
 				},
 			};
 
-			const result = await root.run((scope) =>
+			const { result } = await root.run((scope) =>
 				new BindingCheckouts(root, gate, {
 					rename: (from, to) => {
 						nodeAtomicMetadataIo.rename(from, to);
@@ -241,7 +241,7 @@ describe("binding checkout recovery", () => {
 				locks: closingCreateLocks(root, target, phase, () => committed),
 			});
 			try {
-				const result = await admitted.run((scope) =>
+				const { result } = await admitted.run((scope) =>
 					new BindingCheckouts(admitted, new CheckoutProtocol(source.binding), {
 						rename: (from, to) => {
 							nodeAtomicMetadataIo.rename(from, to);
@@ -276,7 +276,7 @@ describe("binding checkout recovery", () => {
 						),
 					),
 				).resolves.toStrictEqual(result);
-				expect(gate.consumed).toStrictEqual([{ origin: source.input.origin, result }]);
+				expect(gate.consumed).toStrictEqual([{ origin: source.input.origin, result: result.result }]);
 				await expect(
 					initialFailure(root, phase, (admitted) =>
 						admitted.run((scope) =>

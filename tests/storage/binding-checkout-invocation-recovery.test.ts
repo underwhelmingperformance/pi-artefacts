@@ -273,7 +273,8 @@ describe("binding checkout invocation-local recovery", () => {
 					}).toStrictEqual({ settled: false, held: "held", consumed: 1 });
 					const first = structuredClone(gate.consumed);
 					control.release();
-					await expect(pending).resolves.toStrictEqual(first[0]?.result);
+					const returned = await pending;
+					expect(returned.result).toStrictEqual(first[0]?.result);
 					expect({
 						consumed: gate.consumed,
 						released: await root.locks.probe(control.heldPath()),
@@ -281,9 +282,10 @@ describe("binding checkout invocation-local recovery", () => {
 					}).toStrictEqual({ consumed: first, released: "free", closed: 4 });
 					const raw: unknown = JSON.parse(await readFile(`${root.operationPaths(operation).record}.proved`, "utf8"));
 					const record = decodeBindingCheckoutRecord(raw, operation);
-					expect({ state: record.state, result: record.result }).toStrictEqual({
+					expect({ state: record.state, result: record.result, returned }).toStrictEqual({
 						state: "committed",
 						result: first[0]?.result,
+						returned: record,
 					});
 				} finally {
 					control.release();
@@ -302,7 +304,7 @@ describe("binding checkout invocation-local recovery", () => {
 			);
 			const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
 			const before = await readFile(root.operationPaths(operation).record, "utf8");
-			await writeFile(join(committed.binding.draft.directory, "index.html"), "dirty committed clone");
+			await writeFile(join(committed.result.binding.draft.directory, "index.html"), "dirty committed clone");
 			const prior = await priorRecoveryFailure(root, source.input);
 			const causes: readonly unknown[] = prior.errors;
 			expect({
@@ -320,7 +322,7 @@ describe("binding checkout invocation-local recovery", () => {
 				).resolves.toStrictEqual(committed);
 				expect({
 					stored: await readFile(root.operationPaths(operation).record, "utf8"),
-					dirty: await readFile(join(committed.binding.draft.directory, "index.html"), "utf8"),
+					dirty: await readFile(join(committed.result.binding.draft.directory, "index.html"), "utf8"),
 					consumed: gate.consumed,
 				}).toStrictEqual({ stored: before, dirty: "dirty committed clone", consumed: [] });
 			} finally {
