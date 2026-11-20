@@ -12,7 +12,7 @@ import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { publicationInput, PublicationProtocol } from "../storage/publication-fixtures.ts";
 import { withReferenceStore } from "../storage/retained-reference-fixtures.ts";
-import { previewContentUrl } from "./published-preview-fixture.ts";
+import { sourceFragmentUrl } from "./published-preview-fixture.ts";
 
 function manyFilePublication() {
 	const input = publicationInput();
@@ -89,18 +89,15 @@ describe("inert preview through concrete published reads", () => {
 				const urls = [preview.url, ...orderedFiles.slice(1).map((_file, index) => `${preview.url}?file=${index + 1}`)];
 				for (const [index, file] of orderedFiles.entries()) {
 					const shell = sockets.request(0, urls[index]!);
-					const content = sockets.request(1, previewContentUrl(shell.body));
+					const content = sockets.request(0, sourceFragmentUrl(urls[index]!));
 					expect([shell.status, content.status]).toStrictEqual([200, 200]);
 					expect(shell.body).toContain(`aria-current="page">${file.path}</a>`);
 				}
 				const noteIndex = orderedFiles.findIndex((file) => file.path === "notes/0.txt");
-				const note = sockets.request(0, `${preview.url}?file=${noteIndex}`);
-				expect(sockets.request(1, previewContentUrl(note.body)).body).toContain(
-					"Published note 0: A &lt; B &amp; C&#13;\n",
-				);
+				const note = sockets.request(0, sourceFragmentUrl(`${preview.url}?file=${noteIndex}`));
+				expect(note.body).toContain("Published note 0: A &lt; B &amp; C&#13;\n");
 				const imageIndex = orderedFiles.findIndex((file) => file.path === "image.png");
-				const image = sockets.request(0, `${preview.url}?file=${imageIndex}`);
-				const unavailable = sockets.request(1, previewContentUrl(image.body));
+				const unavailable = sockets.request(0, sourceFragmentUrl(`${preview.url}?file=${imageIndex}`));
 				expect(unavailable.body).toContain("Unsupported file type (image/png); source is unavailable.");
 				expect(unavailable.body).not.toContain("Unsupported member bytes");
 				expect(opened.toSorted()).toStrictEqual(expectedReads);

@@ -6,7 +6,7 @@ import { connect } from "node:net";
 import { describe, expect, it } from "vitest";
 
 import { startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
-import { previewContentUrl, publishedPreviewFixture } from "./published-preview-fixture.ts";
+import { publishedPreviewFixture, sourceFragmentUrl } from "./published-preview-fixture.ts";
 
 interface HttpObservation {
 	readonly status: number | undefined;
@@ -72,7 +72,7 @@ function rejectedRequests(url: string, otherUrl: string): readonly Promise<HttpO
 }
 
 describe("node inert preview", () => {
-	it("serves selected files only at exact capability and Host targets on their assigned origin", async () => {
+	it("serves selected files only at exact capability and Host targets", async () => {
 		const snapshot = publishedPreviewFixture("<h1>Published entry</h1>", [
 			{ path: "notes & examples.txt", mediaType: "text/plain", data: "A < B & C\r\n" },
 		]);
@@ -82,40 +82,38 @@ describe("node inert preview", () => {
 		try {
 			const selectedUrl = `${preview.url}?file=1`;
 			const shell = await observe(selectedUrl, `${new URL(preview.url).pathname}?file=1`);
-			const contentUrl = previewContentUrl(shell.body);
+			const contentUrl = sourceFragmentUrl(preview.url);
 			const contentPath = `${new URL(contentUrl).pathname}?file=1`;
 			const content = await observe(contentUrl, contentPath);
 			expect([shell.status, content.status]).toStrictEqual([200, 200]);
 			expect(shell.body).toContain('aria-current="page">notes &amp; examples.txt</a>');
 			expect(content.body).toContain("A &lt; B &amp; C&#13;\n");
 			const rejected = await Promise.all([
-				observe(selectedUrl, contentPath),
-				observe(contentUrl, `${new URL(preview.url).pathname}?file=1`),
 				observe(contentUrl, contentPath, ["Host", "localhost"]),
 				observe(contentUrl, contentPath, ["Host", new URL(contentUrl).host, "Host", new URL(contentUrl).host]),
 				observe(contentUrl, `${contentPath}&active=true`),
 				observe(contentUrl, contentPath, undefined, "POST"),
 				observe(contentUrl, contentPath.replace("file=1", "file=0")),
 			]);
-			expect(rejected.map((result) => result.status)).toStrictEqual([404, 404, 404, 404, 404, 404, 404]);
+			expect(rejected.map((result) => result.status)).toStrictEqual([404, 404, 404, 404, 404]);
 		} finally {
 			await preview.close();
 		}
 	});
 
-	it("serves only exact per-origin capability routes over independent real loopback connections", async () => {
+	it("serves only exact viewer and fragment routes over real loopback connections", async () => {
 		const snapshot = publishedPreviewFixture('<svg onload="alert(1)"><a href="https://example.invalid">link</a></svg>');
 		const preview = await startNodeInertPreview(snapshot.version.ref, {
 			readPublished: () => Promise.resolve(snapshot),
 		});
 		try {
 			const shell = await observe(preview.url);
-			const contentUrl = previewContentUrl(shell.body);
+			const contentUrl = sourceFragmentUrl(preview.url);
 			const content = await observe(contentUrl);
 			expect({
 				status: shell.status,
 				sameOrigin: new URL(contentUrl).origin === new URL(preview.url).origin,
-			}).toStrictEqual({ status: 200, sameOrigin: false });
+			}).toStrictEqual({ status: 200, sameOrigin: true });
 			expect({
 				status: content.status,
 				mime: content.headers["content-type"],
@@ -135,8 +133,8 @@ describe("node inert preview", () => {
 			});
 			expect(content.body).toContain("&lt;svg onload=&quot;alert(1)&quot;&gt;");
 			const outcomes = await Promise.all([
-				...rejectedRequests(preview.url, contentUrl),
-				...rejectedRequests(contentUrl, preview.url),
+				...rejectedRequests(preview.url, `${preview.url}/missing`),
+				...rejectedRequests(contentUrl, `${contentUrl}/missing`),
 			]);
 			expect(outcomes.map((outcome) => outcome.status)).toStrictEqual(Array.from({ length: 32 }, () => 404));
 		} finally {
@@ -145,13 +143,12 @@ describe("node inert preview", () => {
 		await expect(observe(preview.url)).rejects.toMatchObject({ code: "ECONNREFUSED" });
 	});
 
-	it("closes incomplete connections on both listeners without waiting for client activity", async () => {
+	it("closes incomplete connections without waiting for client activity", async () => {
 		const snapshot = publishedPreviewFixture("source");
 		const preview = await startNodeInertPreview(snapshot.version.ref, {
 			readPublished: () => Promise.resolve(snapshot),
 		});
-		const shell = await observe(preview.url);
-		const contentUrl = previewContentUrl(shell.body);
+		const contentUrl = sourceFragmentUrl(preview.url);
 		const sockets = [preview.url, contentUrl].map((url) =>
 			connect({ host: "127.0.0.1", port: Number(new URL(url).port) }),
 		);

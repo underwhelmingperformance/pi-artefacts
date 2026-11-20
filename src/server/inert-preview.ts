@@ -8,8 +8,9 @@ import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
 import { decodeVersionInfo } from "../domain/storage-model.ts";
-import { createSourceHighlighter, escapeSource, sourceStylesheet } from "./source-highlighting.ts";
+import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
+import { sourceViewScript, sourceViewStylesheet } from "./source-view.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	readonly files: readonly {
@@ -81,7 +82,8 @@ function response(status: number, body: string, policy = deniedPolicy): PreviewR
 	};
 }
 
-const sourceStyleHash = createHash("sha256").update(sourceStylesheet).digest("base64");
+const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
+const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
 
 type FileSource =
 	| { readonly kind: "text"; readonly html: string }
@@ -178,6 +180,12 @@ function selectionPath(path: string, index: number): string {
 	return index === 0 ? path : `${path}?file=${index}`;
 }
 
+function sourceMarkup(source: FileSource): string {
+	return source.kind === "text"
+		? `<pre><code>${source.html}</code></pre>`
+		: `<p role="status">${escapeSource(source.reason)}</p>`;
+}
+
 function checkedOrigin(listener: PreviewListener): string {
 	if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u.test(listener.origin)) {
 		throw new InertPreviewError("The preview listener must bind an IPv4 loopback port.");
@@ -203,7 +211,7 @@ async function closeListeners(listeners: readonly PreviewListener[]): Promise<vo
 	}
 }
 
-/** One immutable version, one capability, two private origins; no active rendering or raw-file/asset routes. */
+/** One immutable version and private source viewer; no active rendering or raw-file/asset routes. */
 export async function startInertPreview(value: unknown, dependencies: InertPreviewDependencies): Promise<InertPreview> {
 	const parsed = parseVersionRef(value);
 	if (!parsed.ok) {
@@ -216,18 +224,13 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		throw new InertPreviewError("Invalid preview capability.");
 	}
 	const shellPath = `/p/${capability}/viewer`;
-	const contentPath = `/p/${capability}/index.html`;
+	const sourcePath = `/p/${capability}/source`;
 	const listeners: PreviewListener[] = [];
 	let ready = false;
 	let shellHost = "";
-	let contentHost = "";
-	const shellResponses = new Map<string, PreviewResponse>();
-	const contentResponses = new Map<string, PreviewResponse>();
-	function route(
-		host: string,
-		documents: ReadonlyMap<string, PreviewResponse>,
-		request: PreviewRequest,
-	): PreviewResponse {
+	// Retain each checked escaped file once, not the entire corpus in every selectable page.
+	const documents = new Map<string, () => PreviewResponse>();
+	function route(host: string, request: PreviewRequest): PreviewResponse {
 		const document = documents.get(request.target);
 		if (
 			!ready ||
@@ -238,47 +241,27 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		) {
 			return response(404, "Not found");
 		}
-		return { ...document, headers: { ...document.headers } };
+		return document();
 	}
 	try {
-		const shell = await dependencies.listen((request) => route(shellHost, shellResponses, request));
+		const shell = await dependencies.listen((request) => route(shellHost, request));
 		listeners.push(shell);
 		shellHost = checkedOrigin(shell);
-		const content = await dependencies.listen((request) => route(contentHost, contentResponses, request));
-		listeners.push(content);
-		contentHost = checkedOrigin(content);
-		if (shell.origin === content.origin) {
-			throw new InertPreviewError("Trusted and content origins must differ.");
-		}
 		for (const [index, selected] of sources.entries()) {
-			const navigation = sources
-				.map(
-					(file, candidate) =>
-						`<li><a href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
-				)
-				.join("");
-			const source =
-				selected.content.kind === "text"
-					? `<pre><code>${selected.content.html}</code></pre>`
-					: `<p role="status">${escapeSource(selected.content.reason)}</p>`;
-			const status =
-				selected.content.kind === "unavailable" ? `<p role="status">${escapeSource(selected.content.reason)}</p>` : "";
-			contentResponses.set(
-				selectionPath(contentPath, index),
-				response(
+			documents.set(selectionPath(sourcePath, index), () => response(200, sourceMarkup(selected.content)));
+			documents.set(selectionPath(shellPath, index), () => {
+				const navigation = sources
+					.map(
+						(file, candidate) =>
+							`<li><a data-source="${selectionPath(sourcePath, candidate)}" href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
+					)
+					.join("");
+				return response(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><title>Inert published source: ${escapeSource(selected.info.path)}</title><style>${sourceStylesheet}</style><body>${source}</body></html>`,
-					`default-src 'none'; style-src 'sha256-${sourceStyleHash}'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
-				),
-			);
-			shellResponses.set(
-				selectionPath(shellPath, index),
-				response(
-					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Escaped source only. Authored content is not rendered.</p><nav aria-label="Published files"><ul>${navigation}</ul></nav><h2>${escapeSource(selected.info.path)}</h2>${status}<iframe title="Published source" sandbox="" referrerpolicy="no-referrer" src="${content.origin}${selectionPath(contentPath, index)}"></iframe></main></body></html>`,
-					`default-src 'none'; frame-src ${content.origin}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
-				),
-			);
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${sourceViewStylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Escaped source only. Authored content is not rendered.</p><nav aria-label="Published files"><ul>${navigation}</ul></nav><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div><p id="selection-status" role="status" aria-live="polite"></p></main><script>${sourceViewScript}</script></body></html>`,
+					`default-src 'none'; script-src 'sha256-${sourceScriptHash}'; style-src 'sha256-${sourceStyleHash}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+				);
+			});
 		}
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;

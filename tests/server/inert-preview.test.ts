@@ -11,7 +11,7 @@ import type {
 	PreviewRequest,
 } from "../../src/server/inert-preview.ts";
 import { elements } from "../render/fixtures.ts";
-import { previewContentUrl, publishedPreviewFixture } from "./published-preview-fixture.ts";
+import { publishedPreviewFixture, sourceFragmentUrl } from "./published-preview-fixture.ts";
 
 const capability = "ab".repeat(32);
 
@@ -38,17 +38,50 @@ function listeners() {
 	return { listen, closed, request };
 }
 
-function failSecondListener(listen: LoopbackListener, error: Readonly<Error>): LoopbackListener {
-	let count = 0;
-	return (handler) => {
-		if (count++ === 1) {
-			return Promise.reject(error);
-		}
-		return listen(handler);
-	};
-}
-
 describe(startInertPreview, () => {
+	it("returns only the selected source, not an embedded corpus, and finite denied fragments", async () => {
+		const snapshot = publishedPreviewFixture(
+			"Entry",
+			Array.from({ length: 40 }, (_, index) => ({
+				path: `notes-${index}.txt`,
+				mediaType: "text/plain",
+				data: `Note ${index}\n`.padEnd(10 * 1024, "x"),
+			})),
+		);
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const selected = sockets.request(0, preview.url, { target: `/p/${capability}/viewer?file=1` });
+		expect({
+			text: elements(selected.body, ["code"]).map((element) => element.text),
+			extraReaders: elements(selected.body, ["iframe", "template"]),
+		}).toStrictEqual({ text: ["Note 0\n".padEnd(10 * 1024, "x")], extraReaders: [] });
+		expect(Buffer.byteLength(selected.body)).toBeLessThan(32 * 1024);
+		const fragment = sockets.request(0, sourceFragmentUrl(preview.url), { target: `/p/${capability}/source?file=1` });
+		expect({
+			text: elements(fragment.body, ["code"]).map((element) => element.text),
+			policy: fragment.headers["Content-Security-Policy"],
+		}).toStrictEqual({
+			text: ["Note 0\n".padEnd(10 * 1024, "x")],
+			policy: "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox;",
+		});
+		for (const target of [
+			`/p/${capability}/source?file=0`,
+			`/p/${capability}/source?file=01`,
+			`/p/${capability}/source?file=41`,
+			`/p/${capability}/source?file=1&extra=true`,
+			`/p/${capability}/%73ource`,
+			`/p/${capability}/source/notes-0.txt`,
+		]) {
+			expect(sockets.request(0, preview.url, { target }).status).toBe(404);
+		}
+		await preview.close();
+		expect(sockets.request(0, sourceFragmentUrl(preview.url)).status).toBe(404);
+	});
+
 	it("shares highlighting work across the complete checked publication and retains exact fallback", async () => {
 		const source = "/* Theme */\r\n".padEnd(64 * 1024, " ");
 		const snapshot = publishedPreviewFixture(
@@ -62,8 +95,8 @@ describe(startInertPreview, () => {
 			capability: () => capability,
 		});
 		const results = [1, 2, 3, 4].map((index) => {
-			const content = sockets.request(1, `http://127.0.0.1:41001/p/${capability}/index.html`, {
-				target: `/p/${capability}/index.html?file=${index}`,
+			const content = sockets.request(0, sourceFragmentUrl(preview.url), {
+				target: `/p/${capability}/source?file=${index}`,
 			});
 			return {
 				status: content.status,
@@ -99,8 +132,8 @@ describe(startInertPreview, () => {
 		snapshot.files[1]!.data.fill(0);
 		Object.assign(snapshot.version.files[1]!, { path: "changed.css" });
 		const selected = sockets.request(0, preview.url, { target: `/p/${capability}/viewer?file=1` });
-		const content = sockets.request(1, previewContentUrl(selected.body), {
-			target: `/p/${capability}/index.html?file=1`,
+		const content = sockets.request(0, sourceFragmentUrl(preview.url), {
+			target: `/p/${capability}/source?file=1`,
 		});
 		expect(calls).toStrictEqual([{ ref: snapshot.version.ref, limitBytes: 16 * 1024 * 1024 }]);
 		expect(selected.status).toBe(200);
@@ -224,23 +257,21 @@ describe(startInertPreview, () => {
 		ref.version = 99;
 		snapshot.files[0]?.data.fill(0);
 		const shell = sockets.request(0, preview.url);
-		const contentUrl = previewContentUrl(shell.body);
-		const content = sockets.request(1, contentUrl);
+		const contentUrl = sourceFragmentUrl(preview.url);
+		const content = sockets.request(0, contentUrl);
 		expect({ calls, ref: preview.ref, execution: preview.execution, contentUrl }).toStrictEqual({
 			calls: [{ ref: expectedRef, limitBytes: 16 * 1024 * 1024 }],
 			ref: expectedRef,
 			execution: { status: "inert", reason: "Escaped source only; authored content is not rendered." },
-			contentUrl: `http://127.0.0.1:41001/p/${capability}/index.html`,
+			contentUrl: `http://127.0.0.1:41000/p/${capability}/source`,
 		});
 		expect(elements(content.body, ["code"]).map((element) => element.text)).toStrictEqual([originalSource]);
-		expect({ sandbox: shell.body.includes('sandbox=""'), authored: shell.body.includes("alert") }).toStrictEqual({
-			sandbox: true,
-			authored: false,
-		});
+		expect(elements(shell.body, ["iframe", "img", "svg", "form"])).toStrictEqual([]);
+		expect(elements(shell.body, ["code"]).map((element) => element.text)).toStrictEqual([originalSource]);
 		await preview.close();
 		await preview.close();
 		expect({ closed: sockets.closed, status: sockets.request(0, preview.url).status }).toStrictEqual({
-			closed: [1, 0],
+			closed: [0],
 			status: 404,
 		});
 	});
@@ -254,25 +285,28 @@ describe(startInertPreview, () => {
 			capability: () => capability,
 		});
 		const shell = sockets.request(0, preview.url);
-		const content = sockets.request(1, previewContentUrl(shell.body));
-		const styles = elements(content.body, ["style"]);
+		const content = sockets.request(0, sourceFragmentUrl(preview.url));
+		const styles = elements(shell.body, ["style"]);
+		const scripts = elements(shell.body, ["script"]);
 		expect(styles).toHaveLength(1);
+		expect(scripts).toHaveLength(1);
 		const hash = createHash("sha256").update(styles[0]!.text).digest("base64");
+		const scriptHash = createHash("sha256").update(scripts[0]!.text).digest("base64");
 		expect([shell.headers, content.headers]).toStrictEqual([
 			{
 				"Cache-Control": "no-store",
 				"Referrer-Policy": "no-referrer",
 				"X-Content-Type-Options": "nosniff",
 				"Content-Type": "text/html; charset=utf-8",
-				"Content-Security-Policy":
-					"default-src 'none'; frame-src http://127.0.0.1:41001; base-uri 'none'; form-action 'none'; frame-ancestors 'none';",
+				"Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${hash}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 			},
 			{
 				"Cache-Control": "no-store",
 				"Referrer-Policy": "no-referrer",
 				"X-Content-Type-Options": "nosniff",
 				"Content-Type": "text/html; charset=utf-8",
-				"Content-Security-Policy": `default-src 'none'; style-src 'sha256-${hash}'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:41000; sandbox;`,
+				"Content-Security-Policy":
+					"default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox;",
 			},
 		]);
 		await preview.close();
@@ -378,21 +412,21 @@ describe(startInertPreview, () => {
 		expect(calls).toStrictEqual([]);
 	});
 
-	it("drains the first listener when the second listener fails, preserving the cause", async () => {
+	it("preserves the listener startup failure cause", async () => {
 		const sockets = listeners();
 		const cause = new Error("bind failed");
 		const snapshot = publishedPreviewFixture("source");
 		await expect(
 			startInertPreview(snapshot.version.ref, {
 				readPublished: () => Promise.resolve(snapshot),
-				listen: failSecondListener(sockets.listen, cause),
+				listen: () => Promise.reject(cause),
 				capability: () => capability,
 			}),
 		).rejects.toMatchObject({ name: "InertPreviewError", cause });
-		expect(sockets.closed).toStrictEqual([0]);
+		expect(sockets.closed).toStrictEqual([]);
 	});
 
-	it("revokes routes and attempts both listener closures even when one closure fails", async () => {
+	it("revokes routes even when listener closure fails", async () => {
 		const sockets = listeners();
 		const snapshot = publishedPreviewFixture("source");
 		const cause = new Error("close failed");
@@ -412,9 +446,9 @@ describe(startInertPreview, () => {
 		});
 		const closing = preview.close();
 		expect(preview.close()).toBe(closing);
-		await expect(closing).rejects.toMatchObject({ name: "AggregateError", errors: [cause, cause] });
+		await expect(closing).rejects.toMatchObject({ name: "AggregateError", errors: [cause] });
 		expect({ closed: sockets.closed, status: sockets.request(0, preview.url).status }).toStrictEqual({
-			closed: [1, 0],
+			closed: [0],
 			status: 404,
 		});
 	});

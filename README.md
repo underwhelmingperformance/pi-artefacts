@@ -546,35 +546,48 @@ Highlighting has per-file and per-publication limits on scanned text, token span
 those limits display the complete escaped source without colours. The DOM text preserves the decoded source, including
 BOM, CRLF, lone CR and literal entity spellings. A native clipboard may convert newlines.
 
-Each preview binds two independent ephemeral IPv4 loopback listeners: trusted shell and content. A fresh random 256-bit
-capability scopes exactly one version and those listeners' lifetime. Only the exact GET target and one exact numeric
-Host are accepted. File selection admits only precomputed `?file=N` targets for the displayed members; filenames never
-become request paths. Other queries, encoded aliases, absolute request targets, other methods and cross-origin route
-reuse fail closed. The URL is a bearer capability for **inert source**, not a grant of execution. Keep it private; there
-is no ordinary-browser attestation, cookie, CORS API or execution activation parameter.
+The single source region remembers each file's vertical and horizontal reading position while this viewer document is
+open. A fixed trusted controller progressively enhances the same file links, retaining keyboard focus and using the
+canonical URLs for Back/Forward. Re-selecting the displayed file does not add history. Back/Forward restores the latest
+remembered position for that file, not a separate position per history entry. Without JavaScript the same links load a
+complete selected-file page. Modified clicks retain ordinary browser behaviour. Failed fragment loads fall back to that
+ordinary page navigation; superseded loads cannot replace the latest selection.
+
+Source is unwrapped, with a fixed line height. Position uses an immutable file-relative reading row and pixel offset,
+plus horizontal offset, with a clamped proportional fallback if row geometry is unavailable. Viewport changes clamp at
+the available edges. Memory is bounded by the admitted file inventory and belongs only to this open document: reloads,
+other viewers and other versions do not share it. Cross-version semantic relocation, source/active-preview position
+switching, delayed authored layout and persisted last-good rendering remain separate work.
+
+Each preview binds one ephemeral IPv4 loopback listener. A fresh random 256-bit capability scopes exactly one version
+and that listener's lifetime. Only the exact GET target and one exact numeric Host are accepted. File selection admits
+only precomputed `?file=N` viewer and escaped-source fragment targets for the displayed members; filenames never become
+request paths. Other queries, encoded aliases, absolute request targets and other methods fail closed. A page contains
+only its selected file, not templates for the entire publication. Escaped fragments are retained once per file; pages
+are assembled on demand and selecting files requires no storage reads or browser-side corpus cache. The URL is a bearer
+capability for **inert source**, not a grant of execution. Keep it private; there is no ordinary-browser attestation,
+cookie, CORS API or execution activation parameter.
 
 All application responses use `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
 `X-Content-Type-Options: nosniff`. Success is UTF-8 HTML; errors are fixed UTF-8 plain text, never authored data. The
-shell CSP is
-`default-src 'none'; frame-src <content-origin>; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The
-content CSP adds only `style-src 'sha256-<fixed-stylesheet-hash>'` to
-`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors <shell-origin>; sandbox`. The sole content
-stylesheet is fixed trusted light/dark token CSS, authorised by its exact SHA-256 hash; there are no style attributes or
-asset requests. Errors retain the original denied policy with `frame-ancestors 'none'` and no style permission. Omitted
-resource directives and scripts remain blocked by `default-src 'none'`; neither document contains scripts, resource
-hints or authored links. The frame has an empty `sandbox` and `referrerpolicy="no-referrer"`. The CSP sandbox also keeps
-direct content navigation opaque and script-free. No same-origin permission, forms, popups, top navigation, downloads or
-bridge is granted.
+viewer CSP is `default-src 'none'` with only exact SHA-256 hashes for the fixed build-owned controller and stylesheet,
+`connect-src 'self'`, `base-uri 'none'`, `form-action 'none'` and `frame-ancestors 'none'`. The controller can retrieve
+only the finite same-origin escaped-source inventory. It validates the fixed wrapper/token grammar before attaching a
+fragment. Authored markup, styles, scripts, links and resources are never rendered. There is no content bridge or host
+API. Fragment and error policies retain
+`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox`, so direct fragment
+navigation is opaque and script-free. The source-only iframe and its second listener are removed; this does not relax
+the independent isolation required for a future authored-preview frame.
 
-Closing revokes both routes immediately and drains both listeners, destroying incomplete/keep-alive sockets. Startup
+Closing revokes all routes immediately and drains the listener, destroying incomplete/keep-alive sockets. Startup
 failure closes any listener already created. The caller owns teardown; the returned version and rendered text do not
 retain mutable reader objects or require continued storage access.
 
 Unit tests use injected readers/listeners, real loopback tests independently exercise route rejection and incomplete
-socket teardown, and Playwright checks ordinary keyboard file selection, unavailable-file messages, literal escaped
-source, opaque-origin isolation, absent authored requests and listener closure. These tests verify inert serving only.
-Active browser preview requires separate verification of browser policy enforcement, preflight in the content frame and
-network restrictions for locked browser profiles.
+socket teardown, and Playwright checks canonical history, remembered positions, asynchronous selection, keyboard focus,
+no-script links, unavailable-file messages, exact escaped source, fixed token structure and listener closure. These
+tests verify inert serving only. Active browser preview requires separate verification of browser policy enforcement,
+preflight in the content frame and network restrictions for locked browser profiles.
 
 ## Licence
 

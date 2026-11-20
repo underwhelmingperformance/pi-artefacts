@@ -4,12 +4,8 @@ import { createHash } from "node:crypto";
 import { parseVersionRef } from "../../src/api/identifiers.ts";
 import type { ReadSnapshot } from "../../src/api/types.ts";
 
-export function previewContentUrl(shell: string): string {
-	const url = shell.split('src="')[1]?.split('"')[0];
-	if (url === undefined) {
-		throw new Error("Missing content URL");
-	}
-	return url;
+export function sourceFragmentUrl(viewerUrl: string): string {
+	return viewerUrl.replace("/viewer", "/source");
 }
 
 export function publishedPreviewFixture(

@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
-import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
+import { publishedPreviewFixture, sourceFragmentUrl } from "../server/published-preview-fixture.ts";
 
 const entry = '\uFEFF<h1 title="Café">\r\n\t😀 e\u0301 &amp; &#60;</h1>\rEnd';
 const companions = [
@@ -38,22 +38,19 @@ for (const layout of [
 		context.on("request", (request) => requests.push(request.url()));
 		try {
 			await page.goto(preview.url);
-			const contentUrl = await page.locator("iframe").getAttribute("src");
-			if (contentUrl === null) {
-				throw new Error("Missing content URL");
-			}
-			const source = page.frameLocator("iframe");
+			const contentUrl = sourceFragmentUrl(preview.url);
+			const source = page.getByRole("region", { name: "Published source" });
 			await expect(source.locator("code > .syntax-tag").first()).toBeVisible();
 			expect(await source.locator("code").textContent()).toBe(entry);
-			const expectedRequests = [preview.url, contentUrl];
+			const expectedRequests = [preview.url];
 			await companions.reduce(async (previous, companion, index) => {
 				await previous;
 				await page.getByRole("link", { name: companion.path, exact: true }).click();
 				await expect(source.locator("code")).toHaveJSProperty("textContent", companion.data);
 				await expect(page.getByRole("heading", { name: companion.path, exact: true })).toBeVisible();
-				await expect(source.locator("body :not(pre, code, code > span)")).toHaveCount(0);
-				await expect(source.locator("script, img, svg, iframe, form, link, a, body style")).toHaveCount(0);
-				await expect(source.locator("head > style")).toHaveCount(1);
+				await expect(source.locator(":scope > :not(pre), pre > :not(code), code > :not(span)")).toHaveCount(0);
+				await expect(source.locator("script, img, svg, iframe, form, link, a, style")).toHaveCount(0);
+				await expect(page.locator("head > style")).toHaveCount(1);
 				expect(
 					await source
 						.locator("code > span")
@@ -72,8 +69,7 @@ for (const layout of [
 							),
 						),
 				).toBe(true);
-				expect(await page.locator("iframe").getAttribute("sandbox")).toBe("");
-				expectedRequests.push(`${preview.url}?file=${index + 1}`, `${contentUrl}?file=${index + 1}`);
+				expectedRequests.push(`${contentUrl}?file=${index + 1}`);
 			}, Promise.resolve());
 			await expect(source.locator("code > span")).toHaveCount(0);
 			await page.getByRole("link", { name: "greeting.js", exact: true }).click();
@@ -84,15 +80,12 @@ for (const layout of [
 				string: getComputedStyle(code.querySelector(".syntax-string")!).color,
 			}));
 			expect(new Set(Object.values(colours)).size).toBe(3);
-			expect(
-				await source.locator("body").evaluate(() => ({ origin: globalThis.origin, referrer: document.referrer })),
-			).toStrictEqual({ origin: "null", referrer: "" });
-			expectedRequests.push(`${preview.url}?file=2`, `${contentUrl}?file=2`);
-			await page.goto(`${contentUrl}?file=2`);
+			expect(await page.evaluate(() => document.referrer)).toBe("");
+			expectedRequests.push(`${contentUrl}?file=2`);
+			await page.goto(`${preview.url}?file=2`);
 			expect(await page.locator("code").textContent()).toBe(companions[1]!.data);
 			await expect(page.locator(".syntax-keyword")).toHaveCSS("color", layout.keyword);
-			expect(await page.evaluate(() => globalThis.origin)).toBe("null");
-			expectedRequests.push(`${contentUrl}?file=2`);
+			expectedRequests.push(`${preview.url}?file=2`);
 			expect(requests).toStrictEqual(expectedRequests);
 		} finally {
 			await preview.close();
