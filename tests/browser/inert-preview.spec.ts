@@ -24,7 +24,8 @@ test("keyboard file selection shows exact inert source and reports unsupported a
 		await expect(links.nth(1)).toHaveAttribute("aria-current", "page");
 		await expect(page.frameLocator("iframe").locator("code")).toHaveText(css);
 		expect(await page.frameLocator("iframe").locator("code").textContent()).toBe(css);
-		await expect(page.frameLocator("iframe").locator("body *")).toHaveCount(2);
+		await expect(page.frameLocator("iframe").locator("body :not(pre, code, code > span)")).toHaveCount(0);
+		await expect(page.frameLocator("iframe").locator("code > .syntax-comment")).toHaveCount(1);
 		expect(await page.locator("iframe").getAttribute("sandbox")).toBe("");
 		expect(
 			await page
@@ -92,8 +93,28 @@ test("exact published source stays inert in an opaque frame and on direct naviga
 		expect(await frameElement.getAttribute("sandbox")).toBe("");
 		expect(await frame.locator("code").textContent()).toBe(source);
 		expect(
-			await frame.locator("body *").evaluateAll((elements) => elements.map((element) => element.tagName)),
+			await frame
+				.locator("body *:not(code > span)")
+				.evaluateAll((elements) => elements.map((element) => element.tagName)),
 		).toStrictEqual(["PRE", "CODE"]);
+		expect(
+			await frame
+				.locator("code > span")
+				.evaluateAll((spans) =>
+					spans.every(
+						(span) =>
+							span.attributes.length === 1 &&
+							[
+								"syntax-tag",
+								"syntax-comment",
+								"syntax-string",
+								"syntax-keyword",
+								"syntax-number",
+								"syntax-punctuation",
+							].includes(span.getAttribute("class") ?? ""),
+					),
+				),
+		).toBe(true);
 		expect(
 			await frame.evaluate(() => {
 				let parentAccess = "unexpected access";
@@ -116,7 +137,8 @@ test("exact published source stays inert in an opaque frame and on direct naviga
 		await page.goto(contentUrl);
 		expect(await page.locator("code").textContent()).toBe(source);
 		expect(await page.evaluate(() => globalThis.origin)).toBe("null");
-		expect(await page.locator("a, script, img, svg, iframe, form, link, style").count()).toBe(0);
+		expect(await page.locator("a, script, img, svg, iframe, form, link, body style").count()).toBe(0);
+		await expect(page.locator("head > style")).toHaveCount(1);
 		expect(canaryRequests).toStrictEqual([]);
 		await preview.close();
 		await expect(context.request.get(preview.url)).rejects.toThrow();

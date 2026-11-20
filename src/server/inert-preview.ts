@@ -8,6 +8,8 @@ import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
 import { decodeVersionInfo } from "../domain/storage-model.ts";
+import { createSourceHighlighter, escapeSource, sourceStylesheet } from "./source-highlighting.ts";
+import type { SourceHighlighter } from "./source-highlighting.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	readonly files: readonly {
@@ -79,18 +81,10 @@ function response(status: number, body: string, policy = deniedPolicy): PreviewR
 	};
 }
 
-function escapeSource(value: string): string {
-	return value
-		.replaceAll("&", "&amp;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;")
-		.replaceAll('"', "&quot;")
-		.replaceAll("'", "&#39;")
-		.replaceAll("\r", "&#13;");
-}
+const sourceStyleHash = createHash("sha256").update(sourceStylesheet).digest("base64");
 
 type FileSource =
-	| { readonly kind: "text"; readonly source: string }
+	| { readonly kind: "text"; readonly html: string }
 	| { readonly kind: "unavailable"; readonly reason: string };
 
 interface PublishedSource {
@@ -132,7 +126,11 @@ function detachedSourceBytes(data: Readonly<Uint8Array>, expectedBytes: number):
 	}
 }
 
-function checkedSource(file: CheckedPublishedSnapshot["files"][number] | undefined, info: FileInfo): FileSource {
+function checkedSource(
+	file: CheckedPublishedSnapshot["files"][number] | undefined,
+	info: FileInfo,
+	highlighter: SourceHighlighter,
+): FileSource {
 	if (file === undefined || !isDeepStrictEqual(file.info, info)) {
 		throw new InertPreviewError("An exact, complete published file snapshot is required.");
 	}
@@ -149,7 +147,7 @@ function checkedSource(file: CheckedPublishedSnapshot["files"][number] | undefin
 	if (!isUtf8(bytes) || bytes.some((byte) => byte === 127 || (byte < 32 && ![9, 10, 12, 13].includes(byte)))) {
 		return { kind: "unavailable", reason: "Binary or invalid UTF-8 file; source is unavailable." };
 	}
-	return { kind: "text", source: escapeSource(bytes.toString("utf8")) };
+	return { kind: "text", html: highlighter.render(bytes.toString("utf8"), info.mediaType).html };
 }
 
 async function readSources(ref: VersionRef, reader: CheckedPublishedReader): Promise<readonly PublishedSource[]> {
@@ -169,9 +167,10 @@ async function readSources(ref: VersionRef, reader: CheckedPublishedReader): Pro
 	if (files.size !== version.files.length) {
 		throw new InertPreviewError("Duplicate published snapshot members.");
 	}
+	const highlighter = createSourceHighlighter();
 	return [index, ...version.files.filter((info) => info.path !== "index.html")].map((info) => ({
 		info,
-		content: checkedSource(files.get(info.path), info),
+		content: checkedSource(files.get(info.path), info, highlighter),
 	}));
 }
 
@@ -260,7 +259,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				.join("");
 			const source =
 				selected.content.kind === "text"
-					? `<pre><code>${selected.content.source}</code></pre>`
+					? `<pre><code>${selected.content.html}</code></pre>`
 					: `<p role="status">${escapeSource(selected.content.reason)}</p>`;
 			const status =
 				selected.content.kind === "unavailable" ? `<p role="status">${escapeSource(selected.content.reason)}</p>` : "";
@@ -268,8 +267,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				selectionPath(contentPath, index),
 				response(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><title>Inert published source: ${escapeSource(selected.info.path)}</title><body>${source}</body></html>`,
-					`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><title>Inert published source: ${escapeSource(selected.info.path)}</title><style>${sourceStylesheet}</style><body>${source}</body></html>`,
+					`default-src 'none'; style-src 'sha256-${sourceStyleHash}'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
 				),
 			);
 			shellResponses.set(

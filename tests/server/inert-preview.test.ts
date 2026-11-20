@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 
 import { describe, expect, it } from "vitest";
 
@@ -9,6 +10,7 @@ import type {
 	LoopbackListener,
 	PreviewRequest,
 } from "../../src/server/inert-preview.ts";
+import { elements } from "../render/fixtures.ts";
 import { previewContentUrl, publishedPreviewFixture } from "./published-preview-fixture.ts";
 
 const capability = "ab".repeat(32);
@@ -47,6 +49,37 @@ function failSecondListener(listen: LoopbackListener, error: Readonly<Error>): L
 }
 
 describe(startInertPreview, () => {
+	it("shares highlighting work across the complete checked publication and retains exact fallback", async () => {
+		const source = "/* Theme */\r\n".padEnd(64 * 1024, " ");
+		const snapshot = publishedPreviewFixture(
+			" ".repeat(64 * 1024),
+			Array.from({ length: 4 }, (_, index) => ({ path: `theme-${index}.css`, mediaType: "text/css", data: source })),
+		);
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const results = [1, 2, 3, 4].map((index) => {
+			const content = sockets.request(1, `http://127.0.0.1:41001/p/${capability}/index.html`, {
+				target: `/p/${capability}/index.html?file=${index}`,
+			});
+			return {
+				status: content.status,
+				text: elements(content.body, ["code"])[0]!.text,
+				spans: elements(content.body, ["span"]).length,
+			};
+		});
+		expect(results).toStrictEqual([
+			{ status: 200, text: source, spans: 1 },
+			{ status: 200, text: source, spans: 1 },
+			{ status: 200, text: source, spans: 1 },
+			{ status: 200, text: source, spans: 0 },
+		]);
+		await preview.close();
+	});
+
 	it("selects exact immutable files through finite routes from one bounded detached snapshot", async () => {
 		const snapshot = publishedPreviewFixture("<h1>Entry</h1>", [
 			{ path: "styles/theme.css", mediaType: "text/css", data: "body > p { color: red; }\r\n" },
@@ -73,7 +106,9 @@ describe(startInertPreview, () => {
 		expect(selected.status).toBe(200);
 		expect(selected.body).toContain('aria-label="Published files"');
 		expect(selected.body).toContain('aria-current="page">styles/theme.css</a>');
-		expect(content.body).toContain("body &gt; p { color: red; }&#13;\n");
+		expect(elements(content.body, ["code"]).map((element) => element.text)).toStrictEqual([
+			"body > p { color: red; }\r\n",
+		]);
 		for (const [index, message] of [
 			[2, "Unsupported file type"],
 			[3, "Binary or invalid UTF-8 file"],
@@ -173,6 +208,7 @@ describe(startInertPreview, () => {
 
 	it("reads the exact version once and detaches the target and bytes", async () => {
 		const snapshot = publishedPreviewFixture("<script>alert('authored')</script>\r\n& source");
+		const originalSource = Buffer.from(snapshot.files[0]!.data).toString("utf8");
 		const ref = { ...snapshot.version.ref };
 		const expectedRef = structuredClone(ref);
 		const calls: unknown[] = [];
@@ -196,7 +232,7 @@ describe(startInertPreview, () => {
 			execution: { status: "inert", reason: "Escaped source only; authored content is not rendered." },
 			contentUrl: `http://127.0.0.1:41001/p/${capability}/index.html`,
 		});
-		expect(content.body).toContain("&lt;script&gt;alert(&#39;authored&#39;)&lt;/script&gt;&#13;\n&amp; source");
+		expect(elements(content.body, ["code"]).map((element) => element.text)).toStrictEqual([originalSource]);
 		expect({ sandbox: shell.body.includes('sandbox=""'), authored: shell.body.includes("alert") }).toStrictEqual({
 			sandbox: true,
 			authored: false,
@@ -219,6 +255,9 @@ describe(startInertPreview, () => {
 		});
 		const shell = sockets.request(0, preview.url);
 		const content = sockets.request(1, previewContentUrl(shell.body));
+		const styles = elements(content.body, ["style"]);
+		expect(styles).toHaveLength(1);
+		const hash = createHash("sha256").update(styles[0]!.text).digest("base64");
 		expect([shell.headers, content.headers]).toStrictEqual([
 			{
 				"Cache-Control": "no-store",
@@ -233,8 +272,7 @@ describe(startInertPreview, () => {
 				"Referrer-Policy": "no-referrer",
 				"X-Content-Type-Options": "nosniff",
 				"Content-Type": "text/html; charset=utf-8",
-				"Content-Security-Policy":
-					"default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:41000; sandbox;",
+				"Content-Security-Policy": `default-src 'none'; style-src 'sha256-${hash}'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:41000; sandbox;`,
 			},
 		]);
 		await preview.close();

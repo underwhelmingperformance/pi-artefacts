@@ -539,6 +539,13 @@ explicit unavailable message; unsupported member bytes are verified but not reta
 published source is never rewritten or actively rendered. There are no raw-file, filesystem, publication-asset or
 library routes.
 
+The source view colours basic tokens in HTML, SVG, CSS, JavaScript and JSON. It uses the file's media type, does not
+highlight embedded languages and treats template strings as single tokens. Markdown and plain text remain uncoloured.
+
+Highlighting has per-file and per-publication limits on scanned text, token spans and added markup. Files that exceed
+those limits display the complete escaped source without colours. The DOM text preserves the decoded source, including
+BOM, CRLF, lone CR and literal entity spellings. A native clipboard may convert newlines.
+
 Each preview binds two independent ephemeral IPv4 loopback listeners: trusted shell and content. A fresh random 256-bit
 capability scopes exactly one version and those listeners' lifetime. Only the exact GET target and one exact numeric
 Host are accepted. File selection admits only precomputed `?file=N` targets for the displayed members; filenames never
@@ -550,11 +557,14 @@ All application responses use `Cache-Control: no-store`, `Referrer-Policy: no-re
 `X-Content-Type-Options: nosniff`. Success is UTF-8 HTML; errors are fixed UTF-8 plain text, never authored data. The
 shell CSP is
 `default-src 'none'; frame-src <content-origin>; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The
-content CSP is `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors <shell-origin>; sandbox`.
-Errors use the content restrictions with `frame-ancestors 'none'`. Both omitted resource directives and scripts are
-blocked by `default-src 'none'`; neither document contains scripts, styles, resource hints or authored links. The frame
-has an empty `sandbox` and `referrerpolicy="no-referrer"`. The CSP sandbox also keeps direct content navigation opaque
-and script-free. No same-origin permission, forms, popups, top navigation, downloads or bridge is granted.
+content CSP adds only `style-src 'sha256-<fixed-stylesheet-hash>'` to
+`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors <shell-origin>; sandbox`. The sole content
+stylesheet is fixed trusted light/dark token CSS, authorised by its exact SHA-256 hash; there are no style attributes or
+asset requests. Errors retain the original denied policy with `frame-ancestors 'none'` and no style permission. Omitted
+resource directives and scripts remain blocked by `default-src 'none'`; neither document contains scripts, resource
+hints or authored links. The frame has an empty `sandbox` and `referrerpolicy="no-referrer"`. The CSP sandbox also keeps
+direct content navigation opaque and script-free. No same-origin permission, forms, popups, top navigation, downloads or
+bridge is granted.
 
 Closing revokes both routes immediately and drains both listeners, destroying incomplete/keep-alive sockets. Startup
 failure closes any listener already created. The caller owns teardown; the returned version and rendered text do not
