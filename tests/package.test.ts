@@ -53,7 +53,7 @@ describe("the package contract", () => {
 			private: true,
 			license: "MIT",
 			keywords: ["pi-package"],
-			pi: { extensions: [], skills: [], prompts: [], themes: [] },
+			pi: { extensions: ["./src/extension.ts"], skills: [], prompts: [], themes: [] },
 			files: ["src", "dist/offline-libraries", "dist/node", "LICENSE", "README.md"],
 			dependencies: {
 				"fs-native-extensions": "1.5.3",

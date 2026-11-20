@@ -47,6 +47,7 @@ describe("packed kernel locks", () => {
 			COREPACK_ENABLE_NETWORK: "0",
 			NODE_PATH: "",
 			NODE_OPTIONS: "",
+			PI_PACKAGE_DIR: "",
 		};
 		try {
 			const pnpm = runningPnpm();
@@ -102,7 +103,7 @@ describe("packed kernel locks", () => {
 				{ cwd: packaged, env: environment },
 			);
 			const installed = await readdir(join(packaged, "node_modules"));
-			// Node strips TypeScript outside node_modules; installed Pi-loader support is a separate milestone.
+			// Direct storage drivers use Node's TypeScript support outside node_modules.
 			const result = await execute(process.execPath, ["tests/package/kernel-lock-smoke.ts", storage], {
 				cwd: packaged,
 				env: environment,
@@ -148,6 +149,21 @@ describe("packed kernel locks", () => {
 				cwd: consumer,
 				env: environment,
 			});
+			const extensionFile = "pi-extension-smoke.mts";
+			await copyFile(join(repository, "tests/package", extensionFile), join(consumer, extensionFile));
+			const extensionDirectory = join(storage, "pi-extension");
+			const extension = await execute(
+				process.execPath,
+				[extensionFile, import.meta.resolve("@earendil-works/pi-coding-agent"), extensionDirectory],
+				{
+					cwd: consumer,
+					env: {
+						...environment,
+						PI_CODING_AGENT_DIR: join(extensionDirectory, "agent"),
+						JITI_FS_CACHE: "false",
+					},
+				},
+			);
 			const contractFile = "contract-import-smoke.mts";
 			await copyFile(join(repository, "tests/package", contractFile), join(consumer, contractFile));
 			await execute(
@@ -203,6 +219,7 @@ describe("packed kernel locks", () => {
 				publication,
 				authoring,
 				imported,
+				extension,
 				contract,
 				render,
 				corepackCache: await readdir(corepackHome),
@@ -211,6 +228,10 @@ describe("packed kernel locks", () => {
 				corepackCache: [],
 				imported: {
 					stdout: `${JSON.stringify({ files: 69, entrypoints: 8, stored: true, reopened: true })}\n`,
+					stderr: "",
+				},
+				extension: {
+					stdout: `${JSON.stringify({ packageEntry: true, authoring: true, configuration: true, workspace: true, leaseReleased: true })}\n`,
 					stderr: "",
 				},
 				contract: {

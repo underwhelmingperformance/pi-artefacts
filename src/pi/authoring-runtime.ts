@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
 
 import type {
@@ -787,12 +787,12 @@ export class PiAuthoringRuntime {
 	}
 }
 
-/** Lifecycle registration for a native host; no installable extension or tool surface is advertised. */
+/** Bind authoring admission and shutdown to the current Pi session. */
 export function registerPiAuthoringLifecycle(
 	pi: AuthoringPi,
 	options: {
 		readonly openStore: (ctx: PiRegistryContext) => Promise<StoreRoot>;
-		readonly workspaceId: string;
+		readonly workspaceId: string | ((ctx: Readonly<Pick<ExtensionContext, "cwd">>) => string);
 		readonly createOptions?: AuthoringOptions;
 		readonly composition?: PiAuthoringComposition;
 		readonly onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>;
@@ -803,11 +803,12 @@ export function registerPiAuthoringLifecycle(
 		if (current) {
 			return current.rebuild();
 		}
+		const workspaceId = typeof options.workspaceId === "string" ? options.workspaceId : options.workspaceId(ctx);
 		current = new PiAuthoringRuntime(
 			pi,
 			ctx,
 			options.openStore(ctx),
-			options.workspaceId,
+			workspaceId,
 			options.createOptions,
 			options.onDiagnostic,
 			options.composition,

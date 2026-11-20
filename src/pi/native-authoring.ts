@@ -13,13 +13,15 @@ import { registerArtefactConfigurationCommand } from "./artefact-configuration-c
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
+import { standaloneWorkspaceId } from "./standalone-workspace.ts";
 
 const TOOL_CONSUMER = "artefact-tool";
 
 export interface NativePiAuthoringOptions extends Omit<
 	Parameters<typeof registerPiAuthoringLifecycle>[1],
-	"openStore"
+	"openStore" | "workspaceId"
 > {
+	readonly workspaceId?: string;
 	readonly storageRoot?: string;
 	readonly getAgentDir?: () => string;
 	readonly settingsIo?: ArtefactSettingsIo;
@@ -30,7 +32,7 @@ export interface NativePiAuthoringOptions extends Omit<
 /** Compose the Pi tool, configuration command and authoring lifecycle for a native host. */
 export function registerNativePiAuthoring(
 	pi: Readonly<Pick<ExtensionAPI, "on" | "appendEntry" | "registerCommand" | "registerTool" | "sendMessage">>,
-	options: NativePiAuthoringOptions,
+	options: NativePiAuthoringOptions = {},
 ): ReturnType<typeof registerPiAuthoringLifecycle> {
 	const settings = new ArtefactSettings({
 		agentDir: resolve((options.getAgentDir ?? getAgentDir)()),
@@ -47,7 +49,7 @@ export function registerNativePiAuthoring(
 	});
 	registerArtefactConfigurationCommand(pi, settings, () => activeStore?.configuredPath);
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
-		workspaceId: options.workspaceId,
+		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
 		...(options.composition === undefined ? {} : { composition: options.composition }),
 		...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),

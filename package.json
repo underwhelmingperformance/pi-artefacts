@@ -71,7 +71,9 @@
 	},
 	"packageManager": "pnpm@12.11.2",
 	"pi": {
-		"extensions": [],
+		"extensions": [
+			"./src/extension.ts"
+		],
 		"skills": [],
 		"prompts": [],
 		"themes": []

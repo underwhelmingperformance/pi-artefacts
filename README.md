@@ -3,7 +3,20 @@
 A Pi extension for local HTML artefacts.
 
 The project currently includes typed contracts, local storage, native Pi authoring, bounded HTML rendering and private
-inert source preview. The package does not yet register an extension entry point or provide active browser preview.
+inert source preview. The explicit Pi package resource `src/extension.ts` registers the real `artefact` authoring tool
+and `/artefacts` configuration command through Pi 1.5.0. Active browser preview and a complete discoverable runtime
+offer are not provided by this distribution slice.
+
+## Pi package authoring
+
+Load the package directory through Pi's package resource loading, rather than importing its source entry with ordinary
+Node. The extension uses the host's public SDK and the package's production dependencies. `/artefacts config` displays
+storage settings in TUI, JSON or RPC mode; plain print mode is not supported by that command.
+
+Standalone workspace provenance is the lexically normalised absolute working directory supplied by Pi for the current
+session. It uses the existing bounded scope rules, with no Git lookup, filesystem canonicalisation, ambient working
+directory fallback or workspace setting. Embedded hosts can still supply `registerNativePiAuthoring` with an explicit
+`workspaceId`, which is retained unchanged. Session shutdown drains authoring work and releases the store lease.
 
 ## Development
 
@@ -354,8 +367,8 @@ open storage or start a runtime. A Pi runtime must register an offer before disc
 ## Offline library catalogue
 
 `pnpm build` creates ignored browser resources in `dist/offline-libraries/` and ordinary Node ESM/declarations in
-`dist/node/`. Tests and packing build first. The packed allowlist includes both outputs; production loading needs
-neither development dependencies nor Pi. Build scripts are checked alongside application TypeScript.
+`dist/node/`. Tests and packing build first. The packed allowlist includes both outputs; catalogue loading needs neither
+development dependencies nor Pi. Build scripts are checked alongside application TypeScript.
 
 ```ts
 import { loadOfflineLibraries } from "pi-artefacts/offline-libraries";
@@ -409,8 +422,11 @@ the catalogue maintains no second checksum manifest.
 
 Packed tests use the prepared store selected by `pnpm store path`. Both the extracted package and an independently
 installed consumer use frozen `--prod --offline --ignore-scripts` installations, followed by ordinary Node loading,
-bundle installation and reopening with an empty Corepack cache. Prepare the locked production dependencies before
-running verification; Vitest does not fetch or resolve them.
+bundle installation and reopening with an empty Corepack cache. The independent consumer also loads the installed
+package directory through the released Pi SDK's resource loader, exercises real authoring and configuration, checks
+session workspace provenance and awaits runtime shutdown to verify lease release. The host SDK is supplied through its
+public export; it is not installed as an artefact production dependency. Prepare the locked production dependencies
+before running verification; Vitest does not fetch or resolve them.
 
 `tests/package/consumer/` is a separate test application's manifest, workspace policy and lockfile, not another copy of
 the package's dependency declarations. Its `file:../unpacked/package` dependency installs the actual extracted package

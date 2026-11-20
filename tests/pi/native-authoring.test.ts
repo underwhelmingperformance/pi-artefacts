@@ -22,6 +22,7 @@ const fixtures: Fixture[] = [];
 async function fixture(
 	mode: "json" | "rpc" | "print" = "json",
 	agentDirectory: (directory: string) => string = (directory) => directory,
+	standalone = false,
 ) {
 	const roots: StoreRoot[] = [];
 	const state: { ui?: ExtensionUIContext } = {};
@@ -32,8 +33,11 @@ async function fixture(
 			pi.on("session_start", (_event, ctx) => {
 				state.ui = ctx.ui;
 			});
+			const { workspaceId, ...lifecycleOptions } = lifecycle;
+			assert.equal(typeof workspaceId, "string");
 			return registerNativePiAuthoring(pi, {
-				...lifecycle,
+				...lifecycleOptions,
+				...(standalone ? {} : { workspaceId: "embedded:workspace/../unchanged" }),
 				getAgentDir: () => agentDirectory(paths.agentDir),
 				openStore: async (path) => {
 					const root = await StoreRoot.open(path);
@@ -171,6 +175,24 @@ async function invokeTool(
 describe("native Pi authoring", () => {
 	afterEach(async () => {
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+	});
+
+	it.each([
+		{ standalone: false, expected: (_directory: string) => "embedded:workspace/../unchanged" },
+		{ standalone: true, expected: (directory: string) => join(directory, "work") },
+	])("records workspace provenance for standalone=$standalone", async ({ standalone, expected }) => {
+		const { host, unsubscribe } = await fixture("json", (directory) => directory, standalone);
+		const client = host.active().connect("artefact-tool");
+		await client.create(
+			{ format: "html", title: "Workspace", description: "Session provenance", feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const page = await client.list({ scope: "session" });
+		expect({ workspaces: page.items.map((item) => item.workspaceId), errors: host.errors }).toStrictEqual({
+			workspaces: [expected(host.directory)],
+			errors: [],
+		});
+		unsubscribe();
 	});
 
 	it("adds HTML authoring guidance only while the artefact tool is active", async () => {
