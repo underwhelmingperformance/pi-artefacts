@@ -1,0 +1,1062 @@
+/// <reference lib="es2023" />
+
+import assert from "node:assert/strict";
+import { join } from "node:path";
+
+import type { AgentSessionEvent, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ReadonlyDeep } from "type-fest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { newOperationId } from "../../src/api/identifiers.ts";
+import type { ArtefactSummary, BindingReceipt, Page } from "../../src/api/types.ts";
+import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
+import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
+import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
+import { AuthoringService } from "../../src/service/authoring-service.ts";
+import { LockCancelledError } from "../../src/storage/errors.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
+import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+
+type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
+const fixtures: Fixture[] = [];
+const releases: (() => void)[] = [];
+
+async function fixture(
+	mode: "json" | "rpc" | "print" = "json",
+	options: Pick<NativePiAuthoringOptions, "storageRoot" | "composition" | "storeOptions"> & {
+		readonly workspaceId?: string;
+	} = {},
+) {
+	const state: { ui?: ExtensionUIContext; context?: ExtensionContext; storageRoot?: string } = {};
+	const host = await authoringRuntimeFixture({
+		mode,
+		register: (pi, lifecycle, paths) => {
+			pi.on("session_start", (_event, ctx) => {
+				state.ui = ctx.ui;
+				state.context = ctx;
+			});
+			return registerNativePiAuthoring(pi, {
+				...lifecycle,
+				...options,
+				workspaceId: options.workspaceId ?? "workspace",
+				getAgentDir: () => paths.agentDir,
+				openStore: (path) => {
+					state.storageRoot = path;
+					return StoreRoot.open(path, options.storeOptions);
+				},
+			});
+		},
+	});
+	fixtures.push(host);
+	const results: unknown[] = [];
+	const messages: unknown[] = [];
+	const events: AgentSessionEvent[] = [];
+	const unsubscribe = host.runtime.session.subscribe((event) => {
+		events.push(event);
+		if (event.type === "message_end" && event.message.role === "custom") {
+			results.push(event.message.details);
+			const { customType, content, display, details } = event.message;
+			messages.push({ customType, content, display, details });
+		}
+	});
+	return { host, state, results, messages, events, unsubscribe };
+}
+
+function create(host: ReadonlyDeep<Fixture>, title: string, description = "Description") {
+	return host
+		.active()
+		.connect("catalogue-fixture")
+		.create({ format: "html", title, description, feedback: "consumer" }, { operationId: newOperationId() });
+}
+
+function summary(
+	host: ReadonlyDeep<Fixture>,
+	receipt: ReadonlyDeep<BindingReceipt>,
+	title: string,
+	workspaceId = "workspace",
+): ArtefactSummary {
+	return {
+		id: receipt.binding.artefactId,
+		format: "html",
+		title,
+		description: "Description",
+		workspaceId,
+		sessionId: host.runtime.session.sessionManager.getSessionId(),
+		versionCount: 0,
+	};
+}
+
+function result(items: readonly ArtefactSummary[], scope = "session", query = "") {
+	return { schemaVersion: 1, ok: true, action: "list", selection: { scope, query }, value: { items } };
+}
+
+function completedCatalogue(
+	outcome: "page" | "failure",
+	page: ReadonlyDeep<Page<ArtefactSummary>>,
+): Page<ArtefactSummary> {
+	if (outcome === "failure") {
+		throw new Error("Delayed read failed");
+	}
+	return page;
+}
+
+async function bindCatalogueUi(mode: "json" | "tui", bind: () => Promise<void>): Promise<void> {
+	if (mode === "tui") {
+		await bind();
+	}
+}
+
+function heldCatalogueLocks(
+	state: { readonly hold: () => boolean; readonly close: () => void },
+	entered: (signal: Readonly<AbortSignal>) => void,
+	release: Promise<void>,
+): KernelLockProvider {
+	const native = new KernelLocks();
+	return {
+		probe: (path) => native.probe(path),
+		acquire: async (path, options) => {
+			const lock = await native.acquire(path, options);
+			let held = false;
+			return {
+				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						if (path.endsWith("/operations.lock") && state.hold()) {
+							held = true;
+							assert.ok(scope.signal);
+							entered(scope.signal);
+							await release;
+						}
+						return use(scope);
+					}, signal),
+				close: async () => {
+					await lock.close();
+					if (held) {
+						state.close();
+					}
+				},
+			};
+		},
+	};
+}
+
+function closeCatalogueDialogue(): Promise<string> {
+	return Promise.resolve("Close");
+}
+
+async function observeCompletion(operation: Promise<void>, complete: () => void): Promise<void> {
+	await operation;
+	complete();
+}
+
+describe("native catalogue command in released Pi", () => {
+	afterEach(async () => {
+		vi.useRealTimers();
+		for (const release of releases.splice(0)) {
+			release();
+		}
+		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+	});
+
+	it.each(["json", "rpc"] as const)(
+		"lists canonical metadata and origin provenance in %s without authoring appends or a turn",
+		async (mode) => {
+			const source = await fixture(mode, { workspaceId: "source-workspace" });
+			const created = await create(source.host, "Original");
+			const published = await source.host
+				.active()
+				.connect("catalogue-fixture")
+				.publish(
+					{
+						bindingId: created.binding.id,
+						expectedBindingGeneration: created.binding.generation,
+						title: "Published title",
+						versionDescription: "First publication",
+						source: {
+							kind: "files",
+							files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Content</h1>" } }],
+						},
+					},
+					{ operationId: newOperationId() },
+				);
+			const latest = await source.host
+				.active()
+				.connect("catalogue-fixture")
+				.publish(
+					{
+						bindingId: published.binding.id,
+						expectedBindingGeneration: published.binding.generation,
+						base_version: 1,
+						title: "Published title",
+						versionDescription: "Later catalogue head",
+						source: {
+							kind: "files",
+							files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Later content</h1>" } }],
+						},
+					},
+					{ operationId: newOperationId() },
+				);
+			assert.ok(source.state.storageRoot !== undefined);
+			const target = await fixture(mode, { storageRoot: source.state.storageRoot });
+			const client = target.host.active().connect("catalogue-fixture");
+			await client.attach(
+				{ mode: "reference", ref: published.version.ref, feedback: "consumer" },
+				{ operationId: newOperationId() },
+			);
+			const copy = await client.attach(
+				{ mode: "copy", ref: published.version.ref, feedback: "consumer" },
+				{ operationId: newOperationId() },
+			);
+			const { session } = target.host.runtime;
+			const appends = [...target.host.appendCalls];
+			const bindings = await client.bindings();
+			const operations = await client.operations();
+			const before = session.sessionManager.getBranch();
+			target.events.length = 0;
+			await session.prompt("/artefacts list");
+			await session.prompt('/artefacts list {"scope":"workspace","query":"PUBLISHED TITLE"}');
+			await session.prompt('/artefacts list {"scope":"global","query":"multi word"}');
+			await session.prompt('/artefacts list {"scope":"global"}');
+			await session.prompt('/artefacts list {"cursor":"invalid"}');
+			await session.prompt('/artefacts list {"scope":"active"}');
+			const own = summary(target.host, copy, "Published title");
+			const original = {
+				...summary(source.host, created, "Published title", "source-workspace"),
+				head: latest.version.ref,
+				versionCount: 2,
+			};
+			const expected = [
+				result([own]),
+				result([own], "workspace", "PUBLISHED TITLE"),
+				result([], "global", "multi word"),
+				result(
+					[original, own].toSorted((first: ArtefactSummary, second: ArtefactSummary) =>
+						first.id.localeCompare(second.id),
+					),
+					"global",
+				),
+				{
+					schemaVersion: 1,
+					ok: false,
+					error: { code: "stale_cursor", message: "Catalogue changed or cursor is invalid. Refresh without a cursor." },
+				},
+				{
+					schemaVersion: 1,
+					ok: false,
+					error: {
+						code: "invalid_input",
+						message:
+							"Use /artefacts list [JSON object with scope, query and cursor]; query is at most 1024 UTF-8 bytes.",
+					},
+				},
+			];
+			expect(target.results).toStrictEqual(expected);
+			expect(target.messages).toStrictEqual(
+				expected.map((details) => ({
+					customType: "pi-artefacts:catalogue",
+					content: JSON.stringify(details, undefined, 2),
+					display: true,
+					details,
+				})),
+			);
+			expect({
+				appends: target.host.appendCalls,
+				bindings: await client.bindings(),
+				operations: await client.operations(),
+				events: target.events.map((event) => event.type),
+				errors: target.host.errors,
+			}).toStrictEqual({
+				appends,
+				bindings,
+				operations,
+				events: Array.from({ length: 6 }, () => ["message_start", "message_end"]).flat(),
+				errors: [],
+			});
+			expect(session.sessionManager.getBranch().slice(0, before.length)).toStrictEqual(before);
+			expect(
+				session.sessionManager
+					.getBranch()
+					.slice(before.length)
+					.map((entry) => entry.type),
+			).toStrictEqual(Array.from({ length: 6 }, () => "custom_message"));
+			target.unsubscribe();
+			source.unsubscribe();
+		},
+	);
+
+	it("uses native selection and metadata notifications in TUI without a transcript message", async () => {
+		const value = await fixture();
+		const created = await create(value.host, "Unpublished");
+		assert.ok(value.state.ui);
+		const notifications: unknown[] = [];
+		const selections: unknown[] = [];
+		const choices = ["1. Unpublished — unpublished", "Back", "Close"];
+		await value.host.runtime.session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...value.state.ui,
+				select: (title, options) => {
+					selections.push({ title, options });
+					return Promise.resolve(choices.shift());
+				},
+				notify: (message, type) => {
+					notifications.push({ message, type });
+				},
+			},
+		});
+		const before = value.host.runtime.session.sessionManager.getBranch();
+		const appends = [...value.host.appendCalls];
+		value.events.length = 0;
+		await value.host.runtime.session.prompt("/artefacts list");
+		expect(notifications).toStrictEqual([
+			{
+				type: "info",
+				message: `Unpublished\nDescription\nArtefact: ${created.binding.artefactId}\nFormat: html\nOrigin session: ${value.host.runtime.session.sessionManager.getSessionId()}\nOrigin workspace: workspace\nVersions: 0\nUnpublished; no catalogue head`,
+			},
+		]);
+		const dialog = {
+			title: "Artefacts — session origins\nAll titles/descriptions\nItems 1–1: select for metadata",
+			options: [
+				"1. Unpublished — unpublished",
+				"Refresh / first page",
+				"Search titles/descriptions",
+				"Change origin scope",
+				"Close",
+			],
+		};
+		expect(selections).toStrictEqual([
+			dialog,
+			{ title: "Details · PgUp/PgDn to scroll", options: ["Back", "Close"] },
+			dialog,
+		]);
+		expect({
+			messages: value.results,
+			events: value.events,
+			appends: value.host.appendCalls,
+			branch: value.host.runtime.session.sessionManager.getBranch(),
+			errors: value.host.errors,
+		}).toStrictEqual({ messages: [], events: [], appends, branch: before, errors: [] });
+		value.unsubscribe();
+	});
+
+	it.each(["tree", "reload"] as const)(
+		"discards a pending page when %s revokes its origin, then admits a fresh command",
+		async (transition) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			releases.push(() => {
+				release.resolve();
+			});
+			class DelayedCatalogue extends AuthoringService {
+				override async list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
+					const page = await super.list(...args);
+					entered.resolve();
+					await release.promise;
+					return page;
+				}
+			}
+			const value = await fixture("json", {
+				composition: {
+					createService: (root, options) =>
+						new DelayedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options }),
+				},
+			});
+			const anchor = value.host.runtime.session.sessionManager.appendCustomEntry("Catalogue lifecycle anchor", {});
+			const created = await create(value.host, "Old origin data");
+			value.events.length = 0;
+			const command = value.host.runtime.session.prompt("/artefacts list");
+			await entered.promise;
+			const appends = [...value.host.appendCalls];
+			const transitions = {
+				tree: () => value.host.runtime.session.navigateTree(anchor),
+				reload: () => value.host.runtime.session.reload(),
+			};
+			await transitions[transition]();
+			release.resolve();
+			await command;
+			expect({
+				results: value.results,
+				appends: value.host.appendCalls,
+				events: value.events.map((event) => event.type),
+				errors: value.host.errors,
+			}).toStrictEqual({ results: [], appends, events: [], errors: [] });
+			await value.host.runtime.session.prompt("/artefacts list");
+			expect(value.results.at(-1)).toStrictEqual(result([summary(value.host, created, "Old origin data")]));
+			value.unsubscribe();
+		},
+	);
+
+	it.each(["tree", "reload", "new"] as const)(
+		"dismisses an open detail stage on real %s revocation without reopening it",
+		async (transition) => {
+			const value = await fixture();
+			const { session } = value.host.runtime;
+			const anchor = session.sessionManager.appendCustomEntry("Detail origin anchor", {});
+			await create(value.host, "Example");
+			value.events.length = 0;
+			const before = session.sessionManager.getBranch();
+			const appends = [...value.host.appendCalls];
+			const entered = Promise.withResolvers<void>();
+			const closed = Promise.withResolvers<string>();
+			releases.push(() => {
+				closed.resolve("Close");
+			});
+			const notifications: unknown[] = [];
+			const signals: ReadonlyDeep<AbortSignal>[] = [];
+			const titles: string[] = [];
+			const handlers = [
+				() => Promise.resolve("1. Example — unpublished"),
+				(_title: string, _options: readonly string[], opts: ReadonlyDeep<{ signal?: AbortSignal }> | undefined) => {
+					assert.ok(opts?.signal);
+					signals.push(opts.signal);
+					opts.signal.addEventListener(
+						"abort",
+						() => {
+							closed.resolve("Back");
+						},
+						{ once: true },
+					);
+					entered.resolve();
+					return closed.promise;
+				},
+			];
+			assert.ok(value.state.ui);
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: {
+					...value.state.ui,
+					select: (title, options, opts) => {
+						titles.push(title);
+						const handler = handlers.shift();
+						assert.ok(handler);
+						return handler(title, options, opts);
+					},
+					notify: (message, type) => {
+						notifications.push({ message, type });
+					},
+				},
+			});
+			const command = session.prompt("/artefacts list");
+			await entered.promise;
+			expect({
+				branch: session.sessionManager.getBranch(),
+				aborted: signals.map((signal) => signal.aborted),
+			}).toStrictEqual({ branch: before, aborted: [false] });
+			const transitions = {
+				tree: () => session.navigateTree(anchor),
+				reload: () => session.reload(),
+				new: () => value.host.runtime.newSession(),
+			};
+			await transitions[transition]();
+			const destination = value.host.runtime.session.sessionManager.getBranch();
+			await command;
+			expect({
+				titles,
+				notifications: notifications.length,
+				aborted: signals.map((signal) => signal.aborted),
+				results: value.results,
+				events: value.events,
+				appends: value.host.appendCalls,
+				branch: value.host.runtime.session.sessionManager.getBranch(),
+				errors: value.host.errors,
+			}).toStrictEqual({
+				titles: [
+					"Artefacts — session origins\nAll titles/descriptions\nItems 1–1: select for metadata",
+					"Details · PgUp/PgDn to scroll",
+				],
+				notifications: 1,
+				aborted: [true],
+				results: [],
+				events: [],
+				appends,
+				branch: destination,
+				errors: [],
+			});
+			value.unsubscribe();
+		},
+	);
+
+	it.each(
+		(
+			[
+				{ outcome: "page", mode: "json" },
+				{ outcome: "failure", mode: "json" },
+				{ outcome: "page", mode: "tui" },
+				{ outcome: "failure", mode: "tui" },
+			] as const
+		).flatMap((test) =>
+			(
+				[
+					{ direction: "ancestor", phase: "tree" },
+					{ direction: "descendant", phase: "tree" },
+					{ direction: "descendant", phase: "beforeTree" },
+				] as const
+			).map(({ direction, phase }) => ({ outcome: test.outcome, mode: test.mode, direction, phase })),
+		),
+	)(
+		"discards an old $outcome in $mode during $direction navigation before an earlier $phase handler releases with a live signal",
+		async ({ outcome, mode, direction, phase }) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const treeEntered = Promise.withResolvers<void>();
+			const treeRelease = Promise.withResolvers<void>();
+			releases.push(() => {
+				release.resolve();
+				treeRelease.resolve();
+			});
+			class DelayedCatalogue extends AuthoringService {
+				override async list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
+					const page = await super.list(...args);
+					entered.resolve();
+					await release.promise;
+					return completedCatalogue(outcome, page);
+				}
+			}
+			const value = await fixture("json", {
+				composition: {
+					createService: (root, options) =>
+						new DelayedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options }),
+				},
+			});
+			const { session } = value.host.runtime;
+			const uiCalls: unknown[] = [];
+			await bindCatalogueUi(mode, async () => {
+				assert.ok(value.state.ui);
+				await session.bindExtensions({
+					mode: "tui",
+					uiContext: {
+						...value.state.ui,
+						select: (title, options) => {
+							uiCalls.push({ title, options });
+							return Promise.resolve("Close");
+						},
+						notify: (message, type) => {
+							uiCalls.push({ message, type });
+						},
+					},
+				});
+			});
+			const anchor = session.sessionManager.appendCustomEntry("Earlier anchor", {});
+			await create(value.host, "Old origin data");
+			const liveClient = value.host.active().connect("live-signal-witness");
+			const origin = session.sessionManager.getLeafId();
+			assert.ok(origin !== null);
+			const ancestry = session.sessionManager.getBranch();
+			const descendant = session.sessionManager.appendCustomEntry("Existing descendant", {});
+			session.sessionManager.branch(origin);
+			assert.ok(value.state.context);
+			value.host.controls[phase] = async () => {
+				treeEntered.resolve();
+				await treeRelease.promise;
+			};
+			const command = session.prompt("/artefacts list");
+			await entered.promise;
+			const targets = { ancestor: anchor, descendant };
+			const navigation = session.navigateTree(targets[direction]);
+			await treeEntered.promise;
+			expect({
+				changed: session.sessionManager.getLeafId() !== origin,
+				originPrefix: ancestry.every((entry, index) => session.sessionManager.getBranch()[index]?.id === entry.id),
+				aborted: liveClient.signal.aborted,
+				idle: value.state.context.isIdle(),
+				signal: value.state.context.signal,
+			}).toStrictEqual({
+				changed: phase === "tree",
+				originPrefix: direction === "descendant",
+				aborted: false,
+				idle: false,
+				signal: undefined,
+			});
+			const destination = session.sessionManager.getBranch();
+			release.resolve();
+			await command;
+			expect({
+				results: value.results,
+				uiCalls,
+				branch: session.sessionManager.getBranch(),
+				errors: value.host.errors,
+			}).toStrictEqual({ results: [], uiCalls: [], branch: destination, errors: [] });
+			treeRelease.resolve();
+			await navigation;
+			liveClient.dispose();
+			value.unsubscribe();
+		},
+	);
+
+	it("does not present selected TUI metadata after the branch changes ahead of lifecycle revocation", async () => {
+		const value = await fixture();
+		const { session } = value.host.runtime;
+		const anchor = session.sessionManager.appendCustomEntry("Earlier TUI anchor", {});
+		await create(value.host, "Example");
+		const witness = value.host.active().connect("live-tui-signal-witness");
+		const entered = Promise.withResolvers<void>();
+		const selected = Promise.withResolvers<string>();
+		const treeEntered = Promise.withResolvers<void>();
+		const treeRelease = Promise.withResolvers<void>();
+		releases.push(() => {
+			selected.resolve("Close");
+			treeRelease.resolve();
+		});
+		const notifications: unknown[] = [];
+		assert.ok(value.state.ui);
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...value.state.ui,
+				select: () => {
+					entered.resolve();
+					return selected.promise;
+				},
+				notify: (message, type) => {
+					notifications.push({ message, type });
+				},
+			},
+		});
+		value.host.controls.tree = async () => {
+			treeEntered.resolve();
+			await treeRelease.promise;
+		};
+		const command = session.prompt("/artefacts list");
+		await entered.promise;
+		const navigation = session.navigateTree(anchor);
+		await treeEntered.promise;
+		expect({ aborted: witness.signal.aborted, leaf: session.sessionManager.getLeafId() }).toStrictEqual({
+			aborted: false,
+			leaf: anchor,
+		});
+		const destination = session.sessionManager.getBranch();
+		selected.resolve("1. Example — unpublished");
+		await command;
+		expect({
+			results: value.results,
+			notifications,
+			branch: session.sessionManager.getBranch(),
+			errors: value.host.errors,
+		}).toStrictEqual({ results: [], notifications: [], branch: destination, errors: [] });
+		treeRelease.resolve();
+		await navigation;
+		witness.dispose();
+		value.unsubscribe();
+	});
+
+	it("allows ordinary leaf advancement while a catalogue read is pending in the same session and lifetime", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		releases.push(() => {
+			release.resolve();
+		});
+		class DelayedCatalogue extends AuthoringService {
+			override async list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
+				const page = await super.list(...args);
+				entered.resolve();
+				await release.promise;
+				return page;
+			}
+		}
+		const value = await fixture("json", {
+			composition: {
+				createService: (root, options) =>
+					new DelayedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options }),
+			},
+		});
+		const { session } = value.host.runtime;
+		const command = session.prompt("/artefacts list");
+		await entered.promise;
+		session.sessionManager.appendCustomEntry("Ordinary leaf advancement", {});
+		const advanced = session.sessionManager.getBranch();
+		release.resolve();
+		await command;
+		expect({ results: value.results, errors: value.host.errors }).toStrictEqual({ results: [result([])], errors: [] });
+		expect(session.sessionManager.getBranch().slice(0, advanced.length)).toStrictEqual(advanced);
+		value.unsubscribe();
+	});
+
+	it.each(["beforeTree", "tree"] as const)(
+		"refuses catalogue admission during %s without reading or reporting into the destination",
+		async (phase) => {
+			const reads: unknown[] = [];
+			class ObservedCatalogue extends AuthoringService {
+				override list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
+					reads.push(args);
+					return super.list(...args);
+				}
+			}
+			const value = await fixture("json", {
+				composition: {
+					createService: (root, options) =>
+						new ObservedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options }),
+				},
+			});
+			const { session } = value.host.runtime;
+			const origin = session.sessionManager.appendCustomEntry("Admission origin", {});
+			const descendant = session.sessionManager.appendCustomEntry("Admission descendant", {});
+			session.sessionManager.branch(origin);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			releases.push(() => {
+				release.resolve();
+			});
+			value.host.controls[phase] = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const navigation = session.navigateTree(descendant);
+			await entered.promise;
+			assert.ok(value.state.context);
+			expect({ idle: value.state.context.isIdle(), signal: value.state.context.signal }).toStrictEqual({
+				idle: false,
+				signal: undefined,
+			});
+			const branch = session.sessionManager.getBranch();
+			await session.prompt("/artefacts list");
+			await session.prompt('/artefacts list {"scope":"invalid"}');
+			expect({
+				reads,
+				results: value.results,
+				events: value.events,
+				branch: session.sessionManager.getBranch(),
+				errors: value.host.errors,
+			}).toStrictEqual({ reads: [], results: [], events: [], branch, errors: [] });
+			release.resolve();
+			await navigation;
+			value.unsubscribe();
+		},
+	);
+
+	it("allows catalogue admission and completion during an active Pi run with a live signal", async () => {
+		const value = await fixture();
+		const { session } = value.host.runtime;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		releases.push(() => {
+			release.resolve();
+		});
+		value.host.controls.beforeAgent = async () => {
+			entered.resolve();
+			await release.promise;
+		};
+		vi.useFakeTimers();
+		const run = Promise.allSettled([session.prompt("Active catalogue run")]);
+		await entered.promise;
+		assert.ok(value.state.context);
+		expect({ idle: value.state.context.isIdle(), signalAborted: value.state.context.signal?.aborted }).toStrictEqual({
+			idle: false,
+			signalAborted: false,
+		});
+		await session.prompt("/artefacts list");
+		const stopping = session.abort();
+		release.resolve();
+		await stopping;
+		await run;
+		expect({ results: value.results, errors: value.host.errors }).toStrictEqual({ results: [result([])], errors: [] });
+		value.unsubscribe();
+	});
+
+	it.each(["page", "details", "search", "scope"] as const)(
+		"dismisses the pending %s dialogue when its captured active run is aborted, then admits fresh browsing",
+		async (stage) => {
+			vi.useFakeTimers();
+			const value = await fixture();
+			await create(value.host, "Example");
+			const { session } = value.host.runtime;
+			const runEntered = Promise.withResolvers<void>();
+			const runRelease = Promise.withResolvers<void>();
+			const dialogueEntered = Promise.withResolvers<Readonly<AbortSignal>>();
+			const dialogueClosed = Promise.withResolvers<string>();
+			releases.push(() => {
+				runRelease.resolve();
+				dialogueClosed.resolve("Close");
+			});
+			value.host.controls.beforeAgent = async () => {
+				runEntered.resolve();
+				await runRelease.promise;
+			};
+			let dismissed = false;
+			const notifications: unknown[] = [];
+			const titles: string[] = [];
+			const waitForAbort = (opts: ReadonlyDeep<{ signal?: AbortSignal }> | undefined) => {
+				assert.ok(opts?.signal);
+				opts.signal.addEventListener(
+					"abort",
+					() => {
+						dismissed = true;
+						dialogueClosed.resolve("Close");
+					},
+					{ once: true },
+				);
+				dialogueEntered.resolve(opts.signal);
+				return dialogueClosed.promise;
+			};
+			const selectPending: ExtensionUIContext["select"] = (_title, _options, opts) => waitForAbort(opts);
+			const handlers = {
+				page: [selectPending, closeCatalogueDialogue],
+				details: [() => Promise.resolve("1. Example — unpublished"), selectPending, closeCatalogueDialogue],
+				search: [() => Promise.resolve("Search titles/descriptions"), closeCatalogueDialogue],
+				scope: [() => Promise.resolve("Change origin scope"), selectPending, closeCatalogueDialogue],
+			}[stage];
+			assert.ok(value.state.ui);
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: {
+					...value.state.ui,
+					select: (title, options, opts) => {
+						titles.push(title);
+						const handler = handlers.shift();
+						assert.ok(handler);
+						return handler(title, options, opts);
+					},
+					input: (_title, _placeholder, opts) => waitForAbort(opts),
+					notify: (message, type) => {
+						notifications.push({ message, type });
+					},
+				},
+			});
+			const run = Promise.allSettled([session.prompt("Run owning catalogue dialogue")]);
+			await runEntered.promise;
+			assert.ok(value.state.context?.signal);
+			const runSignal = value.state.context.signal;
+			const witness = value.host.active().connect("dialogue-runtime-witness");
+			const appends = [...value.host.appendCalls];
+			const command = session.prompt("/artefacts list");
+			const signal = await dialogueEntered.promise;
+			const before = { titles: [...titles], notifications: [...notifications] };
+			try {
+				expect({ run: runSignal.aborted, dialogue: signal.aborted }).toStrictEqual({ run: false, dialogue: false });
+				const stopping = session.abort();
+				runRelease.resolve();
+				await stopping;
+				await run;
+				expect({
+					run: runSignal.aborted,
+					dialogue: signal.aborted,
+					dismissed,
+					runtime: witness.signal.aborted,
+				}).toStrictEqual({ run: true, dialogue: true, dismissed: true, runtime: false });
+				await command;
+				expect({
+					titles,
+					notifications,
+					results: value.results,
+					appends: value.host.appendCalls,
+					errors: value.host.errors,
+				}).toStrictEqual({ ...before, results: [], appends, errors: [] });
+				await session.prompt("/artefacts list");
+				expect({
+					titles: titles.length,
+					notifications,
+					results: value.results,
+					errors: value.host.errors,
+				}).toStrictEqual({
+					titles: before.titles.length + 1,
+					notifications: before.notifications,
+					results: [],
+					errors: [],
+				});
+			} finally {
+				runRelease.resolve();
+				dialogueClosed.resolve("Close");
+				await session.abort();
+				await run;
+				await command;
+				witness.dispose();
+				value.unsubscribe();
+			}
+		},
+	);
+
+	it("cancels checked inventory on active-run abort and retains browsing ownership until the read drains", async () => {
+		vi.useFakeTimers();
+		const runEntered = Promise.withResolvers<void>();
+		const runRelease = Promise.withResolvers<void>();
+		const readEntered = Promise.withResolvers<Readonly<AbortSignal>>();
+		const readRelease = Promise.withResolvers<void>();
+		releases.push(() => {
+			runRelease.resolve();
+			readRelease.resolve();
+		});
+		const readState = { hold: false, closed: false };
+		const readError = Promise.withResolvers<unknown>();
+		let operationsLock = "";
+		class ObservedCatalogue extends AuthoringService {
+			override async list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
+				try {
+					return await super.list(...args);
+				} catch (error) {
+					readError.resolve(error);
+					throw error;
+				}
+			}
+		}
+		const value = await fixture("json", {
+			storeOptions: {
+				locks: heldCatalogueLocks(
+					{
+						hold: () => {
+							const held = readState.hold;
+							readState.hold = false;
+							return held;
+						},
+						close: () => {
+							readState.closed = true;
+						},
+					},
+					(signal) => {
+						readEntered.resolve(signal);
+					},
+					readRelease.promise,
+				),
+			},
+			composition: {
+				createService: (root, options) => {
+					operationsLock = join(root.paths.locks, "operations.lock");
+					return new ObservedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options });
+				},
+			},
+		});
+		const created = await create(value.host, "Example");
+		const appends = [...value.host.appendCalls];
+		const { session } = value.host.runtime;
+		value.host.controls.beforeAgent = async () => {
+			runEntered.resolve();
+			await runRelease.promise;
+		};
+		const run = Promise.allSettled([session.prompt("Run owning checked catalogue inventory")]);
+		await runEntered.promise;
+		assert.ok(value.state.context?.signal);
+		const runSignal = value.state.context.signal;
+		const witness = value.host.active().connect("inventory-runtime-witness");
+		readState.hold = true;
+		let settled = false;
+		const command = observeCompletion(session.prompt("/artefacts list"), () => {
+			settled = true;
+		});
+		try {
+			const signal = await readEntered.promise;
+			assert.equal(runSignal.aborted, false);
+			assert.equal(signal.aborted, false);
+			const stopping = session.abort();
+			runRelease.resolve();
+			await stopping;
+			await run;
+			expect({ run: runSignal.aborted, read: signal.aborted, runtime: witness.signal.aborted }).toStrictEqual({
+				run: true,
+				read: true,
+				runtime: false,
+			});
+			expect({
+				closed: readState.closed,
+				settled,
+				lock: await new KernelLocks().probe(operationsLock),
+				results: value.results,
+			}).toStrictEqual({ closed: false, settled: false, lock: "held", results: [] });
+			await session.prompt("/artefacts list");
+			const busy = {
+				schemaVersion: 1,
+				ok: false,
+				error: { code: "session_busy", message: "A catalogue command is already open. Close it before reopening." },
+			};
+			expect(value.results).toStrictEqual([busy]);
+			const branch = session.sessionManager.getBranch();
+			readRelease.resolve();
+			await command;
+			assert.ok((await readError.promise) instanceof LockCancelledError);
+			expect({
+				closed: readState.closed,
+				settled,
+				lock: await new KernelLocks().probe(operationsLock),
+				results: value.results,
+				branch: session.sessionManager.getBranch(),
+				appends: value.host.appendCalls,
+				errors: value.host.errors,
+			}).toStrictEqual({ closed: true, settled: true, lock: "free", results: [busy], branch, appends, errors: [] });
+			await session.prompt("/artefacts list");
+			expect({ results: value.results, errors: value.host.errors }).toStrictEqual({
+				results: [busy, result([summary(value.host, created, "Example")])],
+				errors: [],
+			});
+		} finally {
+			runRelease.resolve();
+			readRelease.resolve();
+			await session.abort();
+			await run;
+			await command;
+			witness.dispose();
+			value.unsubscribe();
+		}
+	});
+
+	it("bounds concurrent catalogue work and clears the busy state on completion", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		releases.push(() => {
+			release.resolve();
+		});
+		class DelayedCatalogue extends AuthoringService {
+			override async list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
+				const page = await super.list(...args);
+				entered.resolve();
+				await release.promise;
+				return page;
+			}
+		}
+		const value = await fixture("json", {
+			composition: {
+				createService: (root, options) =>
+					new DelayedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options }),
+			},
+		});
+		const first = value.host.runtime.session.prompt("/artefacts list");
+		await entered.promise;
+		await value.host.runtime.session.prompt("/artefacts list");
+		release.resolve();
+		await first;
+		await value.host.runtime.session.prompt("/artefacts list");
+		expect(value.results).toStrictEqual([
+			{
+				schemaVersion: 1,
+				ok: false,
+				error: { code: "session_busy", message: "A catalogue command is already open. Close it before reopening." },
+			},
+			result([]),
+			result([]),
+		]);
+		expect({
+			appends: value.host.appendCalls,
+			events: value.events.map((event) => event.type),
+			errors: value.host.errors,
+		}).toStrictEqual({
+			appends: [],
+			events: Array.from({ length: 3 }, () => ["message_start", "message_end"]).flat(),
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("rejects plain print catalogue commands without a turn, append or message", async () => {
+		const value = await fixture("print");
+		const before = value.host.runtime.session.sessionManager.getBranch();
+		await value.host.runtime.session.prompt("/artefacts list");
+		expect({
+			results: value.results,
+			events: value.events,
+			appends: value.host.appendCalls,
+			branch: value.host.runtime.session.sessionManager.getBranch(),
+			errors: value.host.errors,
+		}).toStrictEqual({
+			results: [],
+			events: [],
+			appends: [],
+			branch: before,
+			errors: [
+				{
+					extensionPath: "command:artefacts",
+					event: "command",
+					error: "/artefacts list does not support plain print mode. Use the artefact list tool, TUI, JSON or RPC.",
+				},
+			],
+		});
+		value.unsubscribe();
+	});
+});

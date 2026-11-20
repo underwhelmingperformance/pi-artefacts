@@ -2,10 +2,9 @@
 
 A Pi extension for local HTML artefacts.
 
-The project currently includes typed contracts, local storage, native Pi authoring, bounded HTML rendering and private
-inert source preview. The explicit Pi package resource `src/extension.ts` registers the real `artefact` authoring tool
-and `/artefacts` configuration command through Pi 1.5.0. Active browser preview and a complete discoverable runtime
-offer are not provided by this distribution slice.
+The project includes typed contracts, local storage, native Pi authoring, bounded HTML rendering and private inert
+source preview. The Pi package resource `src/extension.ts` registers the `artefact` authoring tool and `/artefacts`
+command through Pi 1.5.0. The package does not provide active browser preview or a complete discoverable runtime offer.
 
 ## Pi package authoring
 
@@ -21,6 +20,57 @@ Standalone workspace provenance is the lexically normalised absolute working dir
 session. It uses the existing bounded scope rules, with no Git lookup, filesystem canonicalisation, ambient working
 directory fallback or workspace setting. Embedded hosts can still supply `registerNativePiAuthoring` with an explicit
 `workspaceId`, which is retained unchanged. Session shutdown drains authoring work and releases the store lease.
+
+## Native catalogue command
+
+Both the installed package and embedded hosts that call `registerNativePiAuthoring` provide `/artefacts list`.
+`/artefacts` and `/artefacts config` display configuration. Use `/artefacts config storageRoot <absolute path>` to save
+agent settings for the next reload. Saving does not switch or migrate the active store.
+
+Use `/artefacts list` to browse checked catalogue metadata. In TUI mode, Pi's native dialogues let users search, change
+scope, page through results, refresh to the first page and inspect details. Escape cancels the current dialogue.
+Cancelling the catalogue selector closes the catalogue. Selecting an artefact displays its metadata above a Back/Close
+prompt. Use Page Up and Page Down to scroll the fullscreen transcript. Back returns to the same page without rereading
+it. Close or Escape exits. Details show the title, description, artefact ID, format, origin session and workspace,
+version count and published catalogue head reference. If the artefact has no published version, the details say so.
+Browsing does not select a version, attach an artefact or create a draft.
+
+The default **session** scope means artefacts originating in this session. **Workspace** means artefacts originating in
+the workspace identity supplied by the native host; **global** means all origins in the active store. These are
+provenance filters, not current branch bindings or access-control scopes. A reference attachment keeps its source
+provenance and therefore need not appear in the receiving session's list; a copy has the copying session's provenance.
+The catalogue head is not necessarily a binding's selected historical version.
+
+An optional JSON object selects the initial scope and search without ambiguous quoting of multiword queries:
+
+```text
+/artefacts list {"scope":"workspace","query":"release notes"}
+```
+
+Only `scope`, `query` and `cursor` are accepted. Search is a case-insensitive substring of title or artefact
+description, not document contents or version descriptions. Queries are limited to 1024 UTF-8 bytes. Each read returns
+at most 20 artefacts; there are no new public settings for catalogue defaults or page size.
+
+JSON and RPC modes do not prompt: each invocation sends one `pi-artefacts:catalogue` custom message with
+`triggerTurn: false`. Its `details` (also serialised in `content`) contain `schemaVersion: 1`, `ok`, `action: "list"`,
+`selection: { scope, query }` and `value: { items, nextCursor? }` on success. For another page, pass the returned
+`value.nextCursor` as the JSON object's `cursor`, with the same scope and exact query. The complete selection object is
+limited to 8192 UTF-8 bytes and the decoded cursor to 1024 UTF-8 bytes. A changed inventory or invalid cursor returns
+`ok: false` with `error.code: "stale_cursor"`; refresh by omitting the cursor. In TUI mode Pi shows a warning and
+restarts from the first page.
+
+Empty origin scopes and no search matches are labelled separately in TUI; machine results retain the selection with an
+empty `items` array. Unavailable or invalid catalogue evidence is an error, never an empty success. Only one catalogue
+invocation may be open at once. When the runtime revokes the catalogue client, the command dismisses native dialogues
+and discards late results. Run the command again to use the current session context. The command disposes its client
+when it exits. JSON and RPC results appear as Pi custom messages. The command does not append authoring registry entries
+or start a model turn.
+
+Plain print mode remains deliberately unsupported for `/artefacts`; use the implemented `artefact` tool's `list` action
+for machine-readable print workflows. No direct stdout presentation is used.
+
+The command lists catalogue metadata. It does not index document text, browse checks or reviews, report full storage
+usage or delete content.
 
 ## Development
 

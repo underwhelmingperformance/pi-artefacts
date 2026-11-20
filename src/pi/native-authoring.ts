@@ -47,7 +47,43 @@ export function registerNativePiAuthoring(
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
 	});
-	registerArtefactConfigurationCommand(pi, settings, () => activeStore?.configuredPath);
+	registerArtefactConfigurationCommand(
+		pi,
+		settings,
+		() => activeStore?.configuredPath,
+		(ctx) => {
+			const runtime = lifecycle.current();
+			if (
+				runtime === undefined ||
+				activeStore === undefined ||
+				ctx.sessionManager.getSessionId() !== activeStore.sessionId
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const client = runtime.connect("artefact-catalogue-command");
+			const sessionId = ctx.sessionManager.getSessionId();
+			const ancestry = ctx.sessionManager.getBranch().map((entry) => entry.id);
+			const { signal } = ctx;
+			return {
+				signal: signal === undefined ? client.signal : AbortSignal.any([client.signal, signal]),
+				list: client.list,
+				dispose: client.dispose,
+				isOriginActive: () => {
+					// Descendant navigation can preserve this prefix before lifecycle handlers run.
+					// A busy host without a run signal is transitioning, not an admitted active run.
+					const branch = ctx.sessionManager.getBranch();
+					return (
+						lifecycle.current() === runtime &&
+						signal?.aborted !== true &&
+						ctx.signal?.aborted !== true &&
+						(ctx.isIdle() || ctx.signal !== undefined) &&
+						ctx.sessionManager.getSessionId() === sessionId &&
+						ancestry.every((id, index) => branch[index]?.id === id)
+					);
+				},
+			};
+		},
+	);
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
