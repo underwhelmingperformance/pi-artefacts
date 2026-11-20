@@ -10,8 +10,12 @@ permissions:
 jobs:
   check:
     name: Project checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15]
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -26,6 +30,14 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+        env:
+          VITEST_MAX_WORKERS: 3
+      - name: Install Chromium for browser tests
+        if: runner.os == 'macOS'
+        run: pnpm exec playwright install chromium
+      - name: Check the viewer in Chromium
+        if: runner.os == 'macOS'
+        run: pnpm test:browser
 
   packed-package:
     name: Sandboxed package (${{ matrix.system }})
