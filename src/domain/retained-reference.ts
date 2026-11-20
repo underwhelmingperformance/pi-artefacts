@@ -6,6 +6,8 @@ import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BatchId, BindingId, DraftId, Generation, IdentifierTypes, VersionRef } from "../api/types.ts";
 import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
+import { reviewOwner } from "./review-owner.ts";
+import type { ReviewOwner } from "./review-owner.ts";
 import { StorageRecordError } from "./storage-errors.ts";
 import { decodeStorageIdentity, parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
@@ -25,6 +27,7 @@ export type ReferenceOwner =
 			readonly generation: Generation;
 			readonly recordId: string;
 	  }
+	| (ReviewOwner & { readonly kind: "review-composition" })
 	| { readonly kind: "operation"; readonly operation: OperationKey }
 	| { readonly kind: "feedback"; readonly sessionId: string; readonly batchId: BatchId; readonly submissionId: string }
 	| {
@@ -153,6 +156,7 @@ export function parseReferenceOwner(value: unknown, storageId: string): Referenc
 		["kind", "sessionId", "bindingId", "generation", "recordId"],
 		["kind", "sessionId", "draftId", "generation", "recordId"],
 		["kind", "operation"],
+		["kind", "sessionId", "workspaceId", "bindingId", "branchId"],
 		["kind", "sessionId", "batchId", "submissionId"],
 		["kind", "viewerId", "bindingId", "promotionId"],
 		["kind", "viewerId", "promotionId"],
@@ -175,6 +179,15 @@ export function parseReferenceOwner(value: unknown, storageId: string): Referenc
 			generation: identifier("generation", fields.get("generation")),
 			recordId: referenceText(fields.get("recordId")),
 		};
+	}
+	if (kind === "review-composition" && fields.has("branchId")) {
+		const owner = reviewOwner({
+			sessionId: fields.get("sessionId"),
+			workspaceId: fields.get("workspaceId"),
+			bindingId: fields.get("bindingId"),
+			branchId: fields.get("branchId"),
+		});
+		return { kind, ...owner };
 	}
 	if (kind === "operation" && fields.has("operation")) {
 		const operation = parseOperationKey(fields.get("operation"));

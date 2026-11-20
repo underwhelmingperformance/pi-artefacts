@@ -1,0 +1,243 @@
+import { describe, expect, it } from "vitest";
+
+import { parseIdentifier } from "../../src/api/identifiers.ts";
+import type { AnnotationResolution, AnnotationSnapshot, VersionRef } from "../../src/api/types.ts";
+import { resolveAnnotation } from "../../src/domain/annotation-resolution.ts";
+import type { AnnotationDocument, OriginalAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
+
+function identifier<Kind extends "artefact" | "annotation" | "generation">(
+	kind: Kind,
+	uuid = "11111111-1111-4111-8111-111111111111",
+) {
+	const parsed = parseIdentifier(kind, `${kind}_${uuid}`);
+	if (!parsed.ok) {
+		throw new Error("Invalid fixture identifier");
+	}
+	return parsed.value;
+}
+
+const originalRef: VersionRef = { artefactId: identifier("artefact"), version: 1 };
+const laterRef: VersionRef = { ...originalRef, version: 2 };
+const generation = identifier("generation");
+const quote: OriginalAnnotationAnchor = { kind: "quote", exact: "hello", start: 0 };
+const pin: OriginalAnnotationAnchor = { kind: "pin", stableId: "chart", position: { x: 0.25, y: 0.75 } };
+
+function annotation(kind: AnnotationSnapshot["kind"]): AnnotationSnapshot {
+	return {
+		id: identifier("annotation"),
+		ref: { ...originalRef },
+		kind,
+		userComment: "My comment, not document text",
+		quotedContext: "Original document-controlled context",
+		submittedFrom: "trusted-shell",
+	};
+}
+
+function document(textNodes: readonly string[], overrides: Partial<AnnotationDocument> = {}): AnnotationDocument {
+	return { ref: originalRef, textNodes, elements: [], ...overrides };
+}
+
+function expected(status: AnnotationResolution["status"], target: AnnotationDocument): AnnotationResolution {
+	return {
+		annotationId: identifier("annotation"),
+		resolvedAgainst: { ...target.ref },
+		...(target.bindingGeneration === undefined ? {} : { bindingGeneration: target.bindingGeneration }),
+		status,
+	};
+}
+
+describe(resolveAnnotation, () => {
+	it.each([originalRef, laterRef])("reports no positional anchor for a whole-document comment against %j", (ref) => {
+		const target = document([], { ref, bindingGeneration: generation });
+		expect(resolveAnnotation(annotation("document"), { kind: "document" }, target)).toStrictEqual(
+			expected("not-applicable", target),
+		);
+	});
+
+	it.each([
+		{ label: "original position", textNodes: ["hello"], ref: originalRef, status: "exact" },
+		{ label: "moved text", textNodes: ["before hello"], ref: laterRef, status: "relocated" },
+		{ label: "same offset in another version", textNodes: ["hello"], ref: laterRef, status: "relocated" },
+		{ label: "missing text", textNodes: ["goodbye"], ref: laterRef, status: "missing" },
+		{ label: "empty document", textNodes: [], ref: laterRef, status: "missing" },
+	] as const)("resolves $label", ({ textNodes, ref, status }) => {
+		const target = document(textNodes, { ref });
+		expect(resolveAnnotation(annotation("quote"), quote, target)).toStrictEqual(expected(status, target));
+	});
+
+	it("matches Unicode across text nodes using DOM-compatible offsets without normalising recorded text", () => {
+		const target = document(["😀 pre ", "cafe", "\u0301 🌍", " end"], { bindingGeneration: generation });
+		const anchor: OriginalAnnotationAnchor = { kind: "quote", exact: "cafe\u0301 🌍", start: 7 };
+		expect(resolveAnnotation(annotation("quote"), anchor, target)).toStrictEqual(expected("exact", target));
+	});
+
+	it.each([
+		{ label: "Unicode normalisation", textNodes: ["café 🌍"], exact: "cafe\u0301 🌍" },
+		{ label: "whitespace folding", textNodes: ["cafe", "\u0301\n🌍"], exact: "cafe\u0301 🌍" },
+		{ label: "inserted text-node separators", textNodes: ["hello", "world"], exact: "hello world" },
+	])("does not match through $label", ({ textNodes, exact }) => {
+		const target = document(textNodes);
+		const anchor: OriginalAnnotationAnchor = { kind: "quote", exact, start: 0 };
+		expect(resolveAnnotation(annotation("quote"), anchor, target)).toStrictEqual(expected("missing", target));
+	});
+
+	it.each([
+		{ label: "no evidence", anchor: quote },
+		{ label: "stale context", anchor: { ...quote, prefix: "gone", suffix: "gone" } },
+		{ label: "missing stable ID", anchor: { ...quote, stableId: "gone" } },
+	])("keeps duplicates ambiguous with $label, even when one retains the old offset", ({ anchor }) => {
+		const target = document(["hello hello"], { ref: laterRef });
+		expect(resolveAnnotation(annotation("quote"), anchor, target)).toStrictEqual(expected("ambiguous", target));
+	});
+
+	it("uses verified original position only against the original version", () => {
+		const target = document(["hello hello"]);
+		expect(resolveAnnotation(annotation("quote"), { ...quote, start: 6 }, target)).toStrictEqual(
+			expected("exact", target),
+		);
+	});
+
+	it("includes overlapping quote candidates", () => {
+		const target = document(["banana"], { ref: laterRef });
+		const anchor: OriginalAnnotationAnchor = { kind: "quote", exact: "ana", start: 1 };
+		expect(resolveAnnotation(annotation("quote"), anchor, target)).toStrictEqual(expected("ambiguous", target));
+	});
+
+	it.each([
+		{ prefix: "second " },
+		{ suffix: "!" },
+		{ prefix: "second ", suffix: "!" },
+		{ stableId: "chosen" },
+		{ stableId: "chosen", prefix: "second ", suffix: "!" },
+	])("uses distinguishing context/stable-ID evidence %j", (evidence) => {
+		const target = document(["first hello? second ", "hel", "lo!"], {
+			ref: laterRef,
+			elements: [{ stableId: "chosen", start: 13, end: 26 }],
+		});
+		expect(resolveAnnotation(annotation("quote"), { ...quote, ...evidence }, target)).toStrictEqual(
+			expected("relocated", target),
+		);
+	});
+
+	it("does not resolve conflicting stable-ID and context evidence by arbitrary priority", () => {
+		const target = document(["one hello two hello"], {
+			ref: laterRef,
+			elements: [{ stableId: "chosen", start: 0, end: 9 }],
+		});
+		expect(
+			resolveAnnotation(annotation("quote"), { ...quote, stableId: "chosen", prefix: "two " }, target),
+		).toStrictEqual(expected("ambiguous", target));
+	});
+
+	it("requires both supplied context sides to agree on a candidate", () => {
+		const target = document(["one hello! two hello?"], { ref: laterRef });
+		expect(resolveAnnotation(annotation("quote"), { ...quote, prefix: "one ", suffix: "?" }, target)).toStrictEqual(
+			expected("ambiguous", target),
+		);
+	});
+
+	it("does not guess among repeated stable identifiers containing duplicate quotes", () => {
+		const target = document(["hello hello"], {
+			ref: laterRef,
+			elements: [
+				{ stableId: "chosen", start: 0, end: 5 },
+				{ stableId: "chosen", start: 6, end: 11 },
+			],
+		});
+		expect(resolveAnnotation(annotation("quote"), { ...quote, stableId: "chosen" }, target)).toStrictEqual(
+			expected("ambiguous", target),
+		);
+	});
+
+	it("relocates unique text when context and element identity have disappeared", () => {
+		const target = document(["hello"], { ref: laterRef });
+		expect(
+			resolveAnnotation(annotation("quote"), { ...quote, stableId: "gone", prefix: "old", suffix: "old" }, target),
+		).toStrictEqual(expected("relocated", target));
+	});
+
+	it.each([
+		{
+			label: "original element",
+			ref: originalRef,
+			elements: [{ stableId: "chart", start: 0, end: 0 }],
+			status: "exact",
+		},
+		{
+			label: "responsive element in a later version",
+			ref: laterRef,
+			elements: [{ stableId: "chart", start: 4, end: 4 }],
+			status: "relocated",
+		},
+		{ label: "removed element", ref: laterRef, elements: [], status: "missing" },
+		{
+			label: "duplicate element identifiers",
+			ref: laterRef,
+			elements: [
+				{ stableId: "chart", start: 0, end: 0 },
+				{ stableId: "chart", start: 4, end: 4 },
+			],
+			status: "ambiguous",
+		},
+	] as const)("resolves a pin with $label independently of viewport geometry", ({ ref, elements, status }) => {
+		const target = document(["text"], { ref, elements, bindingGeneration: generation });
+		expect(resolveAnnotation(annotation("pin"), pin, target)).toStrictEqual(expected(status, target));
+	});
+
+	it.each([
+		{ x: 0, y: 0 },
+		{ x: 1, y: 1 },
+	])("accepts normalised pin boundary positions %j", (position) => {
+		const target = document([], { elements: [{ stableId: "chart", start: 0, end: 0 }] });
+		expect(resolveAnnotation(annotation("pin"), { ...pin, position }, target)).toStrictEqual(expected("exact", target));
+	});
+
+	it.each([
+		{ x: -0.1, y: 0 },
+		{ x: 0, y: 1.1 },
+		{ x: Number.NaN, y: 0 },
+		{ x: 0, y: Number.POSITIVE_INFINITY },
+	])("rejects non-normalised pin positions %j rather than clamping the original", (position) => {
+		expect(() => resolveAnnotation(annotation("pin"), { ...pin, position }, document([]))).toThrow(
+			new InputValidationError("Pin coordinates must be finite values between zero and one."),
+		);
+	});
+
+	it("rejects a mismatched original anchor kind", () => {
+		expect(() => resolveAnnotation(annotation("pin"), quote, document([]))).toThrow(
+			new InputValidationError("Annotation and original anchor kinds must agree."),
+		);
+	});
+
+	it("rejects empty quote text instead of matching every offset", () => {
+		expect(() => resolveAnnotation(annotation("quote"), { ...quote, exact: "" }, document(["hello"]))).toThrow(
+			new InputValidationError("Quote text must not be empty."),
+		);
+	});
+
+	it("does not apply an anchor to another artefact with identical text and stable IDs", () => {
+		const target = document(["hello"], {
+			ref: { ...laterRef, artefactId: identifier("artefact", "22222222-1111-4111-8111-111111111111") },
+		});
+		expect(resolveAnnotation(annotation("quote"), quote, target)).toStrictEqual(expected("not-applicable", target));
+	});
+
+	it("preserves recorded provenance and reports each exact target and generation in detached results", () => {
+		const recorded = Object.freeze(annotation("quote"));
+		Object.freeze(recorded.ref);
+		const anchor = Object.freeze({ ...quote, prefix: "original context" });
+		const original = document(["hello"]);
+		const later = document(["new hello"], { ref: laterRef, bindingGeneration: generation });
+		const originalResult = resolveAnnotation(recorded, anchor, original);
+		const laterResult = resolveAnnotation(recorded, anchor, later);
+		expect({ originalResult, laterResult, recorded, anchor }).toStrictEqual({
+			originalResult: expected("exact", original),
+			laterResult: expected("relocated", later),
+			recorded: annotation("quote"),
+			anchor: { kind: "quote", exact: "hello", start: 0, prefix: "original context" },
+		});
+		expect(originalResult.resolvedAgainst).not.toBe(original.ref);
+		expect(laterResult.resolvedAgainst).not.toBe(later.ref);
+	});
+});
