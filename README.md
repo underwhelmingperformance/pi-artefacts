@@ -676,13 +676,14 @@ remembered position for that file, not a separate position per history entry. Wi
 complete selected-file page. Modified clicks retain ordinary browser behaviour. Failed fragment loads fall back to that
 ordinary page navigation; superseded loads cannot replace the latest selection.
 
-Source is unwrapped, with a fixed line height. Position uses an immutable file-relative reading row and pixel offset,
-plus horizontal offset, with a clamped proportional fallback if row geometry is unavailable. Viewport changes clamp at
-the available edges. Memory is bounded by the admitted file inventory and belongs only to this open document: reloads,
-other viewers and other versions do not share it. Switching to the limited preview preserves the source position;
-returning to that preview retains the same isolated frame and its browser-owned reading position. File selection returns
-to source. Cross-version semantic relocation, active preview, delayed authored layout and persisted last-good rendering
-remain separate work.
+Source is unwrapped by default, with typography sized relative to the browser's root font size. The viewer anchors the
+reading position to a character in the immutable source with a vertical pixel offset and remembers the horizontal
+scroll. If the anchor cannot be measured or restored at that offset, the viewer restores the saved proportion of
+vertical scroll. Both axes are clamped to the available scroll range. Memory is bounded by the admitted file inventory
+and belongs only to this open document: reloads, other viewers and other versions do not share it. Switching to the
+limited preview preserves the source position; returning to that preview retains the same isolated frame and its
+browser-owned reading position. File selection returns to source. Cross-version semantic relocation, active preview,
+delayed authored layout and persisted last-good rendering remain separate work.
 
 Each preview binds one ephemeral IPv4 loopback listener. A fresh random 256-bit capability scopes exactly one version
 and that listener's lifetime. Only the exact GET target and one exact numeric Host are accepted. File selection admits
