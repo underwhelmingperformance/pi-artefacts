@@ -67,6 +67,7 @@ export function registerNativePiAuthoring(
 			return {
 				signal: signal === undefined ? client.signal : AbortSignal.any([client.signal, signal]),
 				list: client.list,
+				publishedContentUsage: client.publishedContentUsage,
 				dispose: client.dispose,
 				isOriginActive: () => {
 					// Descendant navigation can preserve this prefix before lifecycle handlers run.

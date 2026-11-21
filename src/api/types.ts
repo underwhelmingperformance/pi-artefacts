@@ -194,6 +194,15 @@ export type ExportReceipt = ExportBase &
 		| { readonly format: "png"; readonly viewport: Viewport; readonly scheme: Scheme }
 		| { readonly format: "pdf"; readonly page: "A4" | "Letter"; readonly landscape: boolean }
 	);
+/** Published inventories only; not filesystem allocation, whole-store accounting or reclaimable bytes. */
+export interface PublishedContentUsage {
+	readonly label: "Published content usage";
+	readonly scope: Scope;
+	readonly origin: { readonly sessionId: string; readonly workspaceId: string };
+	readonly versionCount: number;
+	readonly declaredPayloadBytes: number;
+}
+
 export interface UsageReport {
 	readonly scope: Scope;
 	readonly bytes: {

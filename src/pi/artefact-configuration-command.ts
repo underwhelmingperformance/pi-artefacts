@@ -12,6 +12,8 @@ import type {
 } from "../config/artefact-settings.ts";
 import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
+import { publishedContentUsageCommand } from "./published-content-usage-command.ts";
+import type { PublishedContentUsageClient, PublishedContentUsageResult } from "./published-content-usage-command.ts";
 
 interface ConfigurationView {
 	readonly agentFile: string;
@@ -116,15 +118,21 @@ export function registerArtefactConfigurationCommand(
 	pi: Readonly<Pick<ExtensionAPI, "registerCommand" | "sendMessage">>,
 	settings: ArtefactSettings,
 	activeStorageRoot: () => string | undefined,
-	resolveCatalogue: (ctx: ReadonlyDeep<ExtensionCommandContext>) => CatalogueClient,
+	resolveCatalogue: (ctx: ReadonlyDeep<ExtensionCommandContext>) => CatalogueClient & PublishedContentUsageClient,
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Published content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			const list = text === "list" || text.startsWith("list ");
+			const usage = text === "usage" || text.startsWith("usage ");
+			if (ctx.mode === "print" && usage) {
+				throw new ArtefactConfigurationCommandError(
+					"/artefacts usage does not support plain print mode. Use TUI, JSON or RPC.",
+				);
+			}
 			if (ctx.mode === "print") {
 				throw new ArtefactConfigurationCommandError(
 					list
@@ -132,18 +140,23 @@ export function registerArtefactConfigurationCommand(
 						: "/artefacts configuration does not support plain print mode. Use TUI, JSON or RPC.",
 				);
 			}
-			if (list) {
+			if (list || usage) {
 				if (ctx.signal?.aborted === true || (!ctx.isIdle() && ctx.signal === undefined)) {
 					return;
 				}
-				const present = (result: CatalogueResult): void => {
+				const present = (result: CatalogueResult | PublishedContentUsageResult): void => {
 					const content = JSON.stringify(result, undefined, 2);
 					if (ctx.mode === "tui") {
 						ctx.ui.notify(content, result.ok ? "info" : "error");
 						return;
 					}
 					pi.sendMessage(
-						{ customType: "pi-artefacts:catalogue", content, display: true, details: result },
+						{
+							customType: usage ? "pi-artefacts:published-content-usage" : "pi-artefacts:catalogue",
+							content,
+							display: true,
+							details: result,
+						},
 						{ triggerTurn: false },
 					);
 				};
@@ -157,8 +170,9 @@ export function registerArtefactConfigurationCommand(
 				}
 				browsing = true;
 				try {
-					await catalogueCommand(
-						text.slice(4).trim(),
+					const command = usage ? publishedContentUsageCommand : catalogueCommand;
+					await command(
+						text.slice(usage ? 5 : 4).trim(),
 						() => resolveCatalogue(ctx),
 						present,
 						ctx.mode === "tui" ? ctx.ui : undefined,

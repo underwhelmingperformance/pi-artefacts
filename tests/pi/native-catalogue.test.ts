@@ -286,6 +286,150 @@ describe("native catalogue command in released Pi", () => {
 		},
 	);
 
+	it.each(["json", "rpc"] as const)("reports explicitly bounded published content usage in %s", async (mode) => {
+		const value = await fixture(mode);
+		const created = await create(value.host, "Published");
+		await value.host
+			.active()
+			.connect("usage-fixture")
+			.publish(
+				{
+					bindingId: created.binding.id,
+					expectedBindingGeneration: created.binding.generation,
+					title: "Published",
+					versionDescription: "Usage inventory",
+					source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>£</h1>" } }] },
+				},
+				{ operationId: newOperationId() },
+			);
+		const appends = [...value.host.appendCalls];
+		value.events.length = 0;
+		await value.host.runtime.session.prompt('/artefacts usage {"scope":"workspace"}');
+		const details = {
+			schemaVersion: 1,
+			ok: true,
+			action: "published-content-usage",
+			value: {
+				label: "Published content usage",
+				scope: "workspace",
+				origin: { sessionId: value.host.runtime.session.sessionManager.getSessionId(), workspaceId: "workspace" },
+				versionCount: 1,
+				declaredPayloadBytes: 11,
+			},
+		};
+		expect({
+			messages: value.messages,
+			appends: value.host.appendCalls,
+			events: value.events.map((event) => event.type),
+			errors: value.host.errors,
+		}).toStrictEqual({
+			messages: [
+				{
+					customType: "pi-artefacts:published-content-usage",
+					content: JSON.stringify(details, undefined, 2),
+					display: true,
+					details,
+				},
+			],
+			appends,
+			events: ["message_start", "message_end"],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it.each(["tree", "reload"] as const)(
+		"discards pending usage after native %s origin replacement",
+		async (transition) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			releases.push(() => {
+				release.resolve();
+			});
+			class DelayedUsage extends AuthoringService {
+				override async publishedContentUsage(
+					...args: ReadonlyDeep<Parameters<AuthoringService["publishedContentUsage"]>>
+				) {
+					const usage = await super.publishedContentUsage(...args);
+					entered.resolve();
+					await release.promise;
+					return usage;
+				}
+			}
+			const value = await fixture("json", {
+				composition: { createService: (root, options) => new DelayedUsage(root, options) },
+			});
+			const { session } = value.host.runtime;
+			const anchor = session.sessionManager.appendCustomEntry("Usage origin anchor", {});
+			await create(value.host, "Origin lineage");
+			value.events.length = 0;
+			const pending = session.prompt("/artefacts usage");
+			await entered.promise;
+			const transitions = { tree: () => session.navigateTree(anchor), reload: () => session.reload() };
+			await transitions[transition]();
+			release.resolve();
+			await pending;
+			expect({
+				results: value.results,
+				events: value.events.map((event) => event.type),
+				errors: value.host.errors,
+			}).toStrictEqual({ results: [], events: [], errors: [] });
+			value.unsubscribe();
+		},
+	);
+
+	it("presents published-only measurement and exclusions in TUI without a transcript message", async () => {
+		const value = await fixture();
+		assert.ok(value.state.ui);
+		const notifications: unknown[] = [];
+		await value.host.runtime.session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...value.state.ui,
+				notify: (message, type) => {
+					notifications.push({ message, type });
+				},
+			},
+		});
+		const before = value.host.runtime.session.sessionManager.getBranch();
+		await value.host.runtime.session.prompt("/artefacts usage");
+		expect({
+			notifications,
+			results: value.results,
+			branch: value.host.runtime.session.sessionManager.getBranch(),
+		}).toStrictEqual({
+			notifications: [
+				{
+					type: "info",
+					message:
+						"Published content usage — session origins\nManifest-listed versions: 0\nDeclared logical payload bytes: 0\nCreation provenance, not binding or feedback ownership.\nNot measured: libraries, drafts, reviews, caches, exports, metadata, temporary or trash.\nNot filesystem allocation, verified payload size or reclaimable space. Full accounting and cleanup remain unimplemented.",
+				},
+			],
+			results: [],
+			branch: before,
+		});
+		value.unsubscribe();
+	});
+
+	it.each(["global", '{"scope":"active"}', '{"scope":"global","query":""}', '{"scope":"global","cursor":"x"}'])(
+		"rejects unsupported usage syntax %s rather than falling through to configuration",
+		async (args) => {
+			const value = await fixture();
+			await value.host.runtime.session.prompt(`/artefacts usage ${args}`);
+			expect(value.results).toStrictEqual([
+				{
+					schemaVersion: 1,
+					ok: false,
+					error: {
+						code: "invalid_input",
+						message: "Use /artefacts usage [JSON object with scope: session, workspace or global].",
+					},
+				},
+			]);
+			value.unsubscribe();
+		},
+	);
+
 	it("uses native selection and metadata notifications in TUI without a transcript message", async () => {
 		const value = await fixture();
 		const created = await create(value.host, "Unpublished");
@@ -866,126 +1010,137 @@ describe("native catalogue command in released Pi", () => {
 		},
 	);
 
-	it("cancels checked inventory on active-run abort and retains browsing ownership until the read drains", async () => {
-		vi.useFakeTimers();
-		const runEntered = Promise.withResolvers<void>();
-		const runRelease = Promise.withResolvers<void>();
-		const readEntered = Promise.withResolvers<Readonly<AbortSignal>>();
-		const readRelease = Promise.withResolvers<void>();
-		releases.push(() => {
-			runRelease.resolve();
-			readRelease.resolve();
-		});
-		const readState = { hold: false, closed: false };
-		const readError = Promise.withResolvers<unknown>();
-		let operationsLock = "";
-		class ObservedCatalogue extends AuthoringService {
-			override async list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
-				try {
-					return await super.list(...args);
-				} catch (error) {
-					readError.resolve(error);
-					throw error;
+	it.each(["list", "usage"] as const)(
+		"cancels /artefacts %s on active-run abort and stays busy until the read drains",
+		async (action) => {
+			vi.useFakeTimers();
+			const runEntered = Promise.withResolvers<void>();
+			const runRelease = Promise.withResolvers<void>();
+			const readEntered = Promise.withResolvers<Readonly<AbortSignal>>();
+			const readRelease = Promise.withResolvers<void>();
+			releases.push(() => {
+				runRelease.resolve();
+				readRelease.resolve();
+			});
+			const readState = { hold: false, closed: false };
+			const readError = Promise.withResolvers<unknown>();
+			let operationsLock = "";
+			class ObservedCatalogue extends AuthoringService {
+				override list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
+					return this.#observe(super.list(...args));
+				}
+
+				override publishedContentUsage(...args: ReadonlyDeep<Parameters<AuthoringService["publishedContentUsage"]>>) {
+					return this.#observe(super.publishedContentUsage(...args));
+				}
+
+				async #observe<Value>(read: Promise<Value>): Promise<Value> {
+					try {
+						return await read;
+					} catch (error) {
+						readError.resolve(error);
+						throw error;
+					}
 				}
 			}
-		}
-		const value = await fixture("json", {
-			storeOptions: {
-				locks: heldCatalogueLocks(
-					{
-						hold: () => {
-							const held = readState.hold;
-							readState.hold = false;
-							return held;
+			const value = await fixture("json", {
+				storeOptions: {
+					locks: heldCatalogueLocks(
+						{
+							hold: () => {
+								const held = readState.hold;
+								readState.hold = false;
+								return held;
+							},
+							close: () => {
+								readState.closed = true;
+							},
 						},
-						close: () => {
-							readState.closed = true;
+						(signal) => {
+							readEntered.resolve(signal);
 						},
-					},
-					(signal) => {
-						readEntered.resolve(signal);
-					},
-					readRelease.promise,
-				),
-			},
-			composition: {
-				createService: (root, options) => {
-					operationsLock = join(root.paths.locks, "operations.lock");
-					return new ObservedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options });
+						readRelease.promise,
+					),
 				},
-			},
-		});
-		const created = await create(value.host, "Example");
-		const appends = [...value.host.appendCalls];
-		const { session } = value.host.runtime;
-		value.host.controls.beforeAgent = async () => {
-			runEntered.resolve();
-			await runRelease.promise;
-		};
-		const run = Promise.allSettled([session.prompt("Run owning checked catalogue inventory")]);
-		await runEntered.promise;
-		assert.ok(value.state.context?.signal);
-		const runSignal = value.state.context.signal;
-		const witness = value.host.active().connect("inventory-runtime-witness");
-		readState.hold = true;
-		let settled = false;
-		const command = observeCompletion(session.prompt("/artefacts list"), () => {
-			settled = true;
-		});
-		try {
-			const signal = await readEntered.promise;
-			assert.equal(runSignal.aborted, false);
-			assert.equal(signal.aborted, false);
-			const stopping = session.abort();
-			runRelease.resolve();
-			await stopping;
-			await run;
-			expect({ run: runSignal.aborted, read: signal.aborted, runtime: witness.signal.aborted }).toStrictEqual({
-				run: true,
-				read: true,
-				runtime: false,
+				composition: {
+					createService: (root, options) => {
+						operationsLock = join(root.paths.locks, "operations.lock");
+						return new ObservedCatalogue(root, { loadLibraries: loadOfflineLibraries, ...options });
+					},
+				},
 			});
-			expect({
-				closed: readState.closed,
-				settled,
-				lock: await new KernelLocks().probe(operationsLock),
-				results: value.results,
-			}).toStrictEqual({ closed: false, settled: false, lock: "held", results: [] });
-			await session.prompt("/artefacts list");
-			const busy = {
-				schemaVersion: 1,
-				ok: false,
-				error: { code: "session_busy", message: "A catalogue command is already open. Close it before reopening." },
+			const created = await create(value.host, "Example");
+			const appends = [...value.host.appendCalls];
+			const { session } = value.host.runtime;
+			value.host.controls.beforeAgent = async () => {
+				runEntered.resolve();
+				await runRelease.promise;
 			};
-			expect(value.results).toStrictEqual([busy]);
-			const branch = session.sessionManager.getBranch();
-			readRelease.resolve();
-			await command;
-			assert.ok((await readError.promise) instanceof LockCancelledError);
-			expect({
-				closed: readState.closed,
-				settled,
-				lock: await new KernelLocks().probe(operationsLock),
-				results: value.results,
-				branch: session.sessionManager.getBranch(),
-				appends: value.host.appendCalls,
-				errors: value.host.errors,
-			}).toStrictEqual({ closed: true, settled: true, lock: "free", results: [busy], branch, appends, errors: [] });
-			await session.prompt("/artefacts list");
-			expect({ results: value.results, errors: value.host.errors }).toStrictEqual({
-				results: [busy, result([summary(value.host, created, "Example")])],
-				errors: [],
+			const run = Promise.allSettled([session.prompt("Run owning checked catalogue inventory")]);
+			await runEntered.promise;
+			assert.ok(value.state.context?.signal);
+			const runSignal = value.state.context.signal;
+			const witness = value.host.active().connect("inventory-runtime-witness");
+			readState.hold = true;
+			let settled = false;
+			const command = observeCompletion(session.prompt(`/artefacts ${action}`), () => {
+				settled = true;
 			});
-		} finally {
-			runRelease.resolve();
-			readRelease.resolve();
-			await session.abort();
-			await run;
-			await command;
-			witness.dispose();
-			value.unsubscribe();
-		}
-	});
+			try {
+				const signal = await readEntered.promise;
+				assert.equal(runSignal.aborted, false);
+				assert.equal(signal.aborted, false);
+				const stopping = session.abort();
+				runRelease.resolve();
+				await stopping;
+				await run;
+				expect({ run: runSignal.aborted, read: signal.aborted, runtime: witness.signal.aborted }).toStrictEqual({
+					run: true,
+					read: true,
+					runtime: false,
+				});
+				expect({
+					closed: readState.closed,
+					settled,
+					lock: await new KernelLocks().probe(operationsLock),
+					results: value.results,
+				}).toStrictEqual({ closed: false, settled: false, lock: "held", results: [] });
+				await session.prompt("/artefacts list");
+				const busy = {
+					schemaVersion: 1,
+					ok: false,
+					error: { code: "session_busy", message: "A catalogue command is already open. Close it before reopening." },
+				};
+				expect(value.results).toStrictEqual([busy]);
+				const branch = session.sessionManager.getBranch();
+				readRelease.resolve();
+				await command;
+				assert.ok((await readError.promise) instanceof LockCancelledError);
+				expect({
+					closed: readState.closed,
+					settled,
+					lock: await new KernelLocks().probe(operationsLock),
+					results: value.results,
+					branch: session.sessionManager.getBranch(),
+					appends: value.host.appendCalls,
+					errors: value.host.errors,
+				}).toStrictEqual({ closed: true, settled: true, lock: "free", results: [busy], branch, appends, errors: [] });
+				await session.prompt("/artefacts list");
+				expect({ results: value.results, errors: value.host.errors }).toStrictEqual({
+					results: [busy, result([summary(value.host, created, "Example")])],
+					errors: [],
+				});
+			} finally {
+				runRelease.resolve();
+				readRelease.resolve();
+				await session.abort();
+				await run;
+				await command;
+				witness.dispose();
+				value.unsubscribe();
+			}
+		},
+	);
 
 	it("bounds concurrent catalogue work and clears the busy state on completion", async () => {
 		const entered = Promise.withResolvers<void>();
@@ -1009,7 +1164,7 @@ describe("native catalogue command in released Pi", () => {
 		});
 		const first = value.host.runtime.session.prompt("/artefacts list");
 		await entered.promise;
-		await value.host.runtime.session.prompt("/artefacts list");
+		await value.host.runtime.session.prompt("/artefacts usage");
 		release.resolve();
 		await first;
 		await value.host.runtime.session.prompt("/artefacts list");
@@ -1034,10 +1189,16 @@ describe("native catalogue command in released Pi", () => {
 		value.unsubscribe();
 	});
 
-	it("rejects plain print catalogue commands without a turn, append or message", async () => {
+	it.each([
+		{
+			command: "list",
+			message: "/artefacts list does not support plain print mode. Use the artefact list tool, TUI, JSON or RPC.",
+		},
+		{ command: "usage", message: "/artefacts usage does not support plain print mode. Use TUI, JSON or RPC." },
+	])("rejects plain print $command commands without a turn, append or message", async ({ command, message }) => {
 		const value = await fixture("print");
 		const before = value.host.runtime.session.sessionManager.getBranch();
-		await value.host.runtime.session.prompt("/artefacts list");
+		await value.host.runtime.session.prompt(`/artefacts ${command}`);
 		expect({
 			results: value.results,
 			events: value.events,
@@ -1053,7 +1214,7 @@ describe("native catalogue command in released Pi", () => {
 				{
 					extensionPath: "command:artefacts",
 					event: "command",
-					error: "/artefacts list does not support plain print mode. Use the artefact list tool, TUI, JSON or RPC.",
+					error: message,
 				},
 			],
 		});

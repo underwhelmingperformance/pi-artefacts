@@ -13,6 +13,7 @@ import type {
 	OperationReceipt,
 	Page,
 	PublicationReceipt,
+	PublishedContentUsage,
 	ReadInput,
 	ReadSnapshot,
 	RegistryStatus,
@@ -36,7 +37,7 @@ import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.t
 import { referenceRef } from "../domain/retained-reference.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
-import { CataloguePage, readCatalogue } from "../storage/artefact-catalogue.ts";
+import { CataloguePage, readCatalogue, readCatalogueInventory } from "../storage/artefact-catalogue.ts";
 import type { CatalogueOrigin } from "../storage/artefact-catalogue.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../storage/binding-checkouts.ts";
@@ -59,6 +60,7 @@ import {
 import type { StoredOperation } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
 import type { PublicationOptions, PublicationGate } from "../storage/publications.ts";
+import { PublishedContentUsageScan } from "../storage/published-content-usage.ts";
 import { PublishedReads } from "../storage/published-reads.ts";
 import { ReferenceAttachments } from "../storage/reference-attachments.ts";
 import type { ReferenceAttachmentNamespace } from "../storage/reference-attachments.ts";
@@ -581,6 +583,50 @@ export class AuthoringService {
 						scope,
 					),
 				),
+			signal,
+		);
+	}
+
+	publishedContentUsage(
+		context: Pick<AuthoringReadContext, "signal"> & CatalogueOrigin,
+		value: unknown,
+		options?: unknown,
+	): Promise<PublishedContentUsage> {
+		const usage = new PublishedContentUsageScan(context, value);
+		const signal = validateInput(() => {
+			if (options === undefined) {
+				return context.signal;
+			}
+			const fields = fixedDataFields(options, [[], ["signal"]]);
+			if (!fields.has("signal")) {
+				return context.signal;
+			}
+			const caller = fields.get("signal");
+			if (!(caller instanceof AbortSignal)) {
+				throw new InputValidationError("Invalid published content usage cancellation signal");
+			}
+			return AbortSignal.any([context.signal, caller]);
+		});
+		if (context.signal.aborted) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		return this.#root.run(
+			(scope) =>
+				this.#locked(scope, async () => {
+					await readCatalogueInventory(
+						this.#root,
+						this.#namespace,
+						this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+						{
+							unpublished: () => {},
+							published: (manifest) => {
+								usage.add(manifest);
+							},
+						},
+						scope,
+					);
+					return usage.finish();
+				}),
 			signal,
 		);
 	}

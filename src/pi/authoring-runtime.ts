@@ -12,6 +12,7 @@ import type {
 	OperationReceipt,
 	Page,
 	PublicationReceipt,
+	PublishedContentUsage,
 	ReadSnapshot,
 	RegistryStatus,
 	VersionInfo,
@@ -72,6 +73,7 @@ export interface AuthoringClient {
 	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
 	readonly list: (input: unknown, options?: unknown) => Promise<Page<ArtefactSummary>>;
 	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
+	readonly publishedContentUsage: (input: unknown, options?: unknown) => Promise<PublishedContentUsage>;
 	readonly bindings: (options?: CallOptions) => Promise<readonly BindingSnapshot[]>;
 	readonly operations: (options?: CallOptions) => Promise<readonly OperationReceipt[]>;
 	readonly bindingsPage: (input?: unknown, options?: CallOptions) => Promise<Page<BindingSnapshot>>;
@@ -90,6 +92,7 @@ export type PiAuthoringService = Pick<
 	| "publish"
 	| "read"
 	| "list"
+	| "publishedContentUsage"
 	| "versions"
 	| "bindings"
 	| "operations"
@@ -290,6 +293,12 @@ export class PiAuthoringRuntime {
 				),
 			list: (input, options) =>
 				service.list({ signal, sessionId: connected.sessionId, workspaceId: this.#workspaceId }, input, options),
+			publishedContentUsage: (input, options) =>
+				service.publishedContentUsage(
+					{ signal, sessionId: connected.sessionId, workspaceId: this.#workspaceId },
+					input,
+					options,
+				),
 			versions: (input, options) => service.versions({ signal }, input, options),
 			bindings: (options) => service.bindings(context(callOptionsSignal(options))),
 			operations: (options) => service.operations(context(callOptionsSignal(options))),

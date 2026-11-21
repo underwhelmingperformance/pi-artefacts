@@ -278,6 +278,7 @@ describe("released Pi authoring artefact catalogue", () => {
 		const publication = await publish(await create("Missing manifest"));
 		await rm(root.artefactPaths(publication.binding.artefactId).manifest);
 		await expect(client.list({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
+		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
 	it("bounds both native namespace scans by the admitted operation budget", async () => {
@@ -290,6 +291,9 @@ describe("released Pi authoring artefact catalogue", () => {
 			indexes.map((index) => writeFile(join(root.paths.operations, `unknown-${index}`), "", { mode: 0o600 })),
 		);
 		await expect(service.list(context, { scope: "global" })).rejects.toBeInstanceOf(ManagedEntryLimitError);
+		await expect(service.publishedContentUsage(context, { scope: "global" })).rejects.toBeInstanceOf(
+			ManagedEntryLimitError,
+		);
 		await Promise.all(
 			indexes.map(async (index) => {
 				await rm(join(root.paths.operations, `unknown-${index}`));
@@ -299,6 +303,9 @@ describe("released Pi authoring artefact catalogue", () => {
 			}),
 		);
 		await expect(service.list(context, { scope: "global" })).rejects.toBeInstanceOf(ManagedEntryLimitError);
+		await expect(service.publishedContentUsage(context, { scope: "global" })).rejects.toBeInstanceOf(
+			ManagedEntryLimitError,
+		);
 	});
 
 	it("fails closed for unsafe native catalogue descendants", async () => {
@@ -310,6 +317,7 @@ describe("released Pi authoring artefact catalogue", () => {
 		await rm(path);
 		await symlink(saved, path);
 		await expect(client.list({ scope: "global" })).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(UnsafeStoreEntryError);
 	});
 
 	it("uses lifetime admission without branch selection, then rejects revoked clients", async () => {
@@ -328,7 +336,16 @@ describe("released Pi authoring artefact catalogue", () => {
 
 	it.each(["cancel", "dispose", "replace", "shutdown"] as const)(
 		"drains namespace reads before lock and lease release across %s",
-		verifyCatalogueDrainage,
+		async (mode) => {
+			await expect(verifyCatalogueDrainage(mode, "list")).resolves.toBeUndefined();
+		},
+	);
+
+	it.each(["cancel", "dispose", "replace", "shutdown"] as const)(
+		"drains published content usage reads before lock and lease release across %s",
+		async (mode) => {
+			await expect(verifyCatalogueDrainage(mode, "publishedContentUsage")).resolves.toBeUndefined();
+		},
 	);
 
 	it.each(["initial", "continuation"] as const)(
@@ -346,6 +363,7 @@ describe("released Pi authoring artefact catalogue", () => {
 		const value = await jsonObject(path);
 		await writeFile(path, JSON.stringify({ ...value, publications: [] }));
 		await expect(client.list({ scope: "global", limit: 1 })).rejects.toBeInstanceOf(StorageRecordError);
+		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 });
 
@@ -355,7 +373,10 @@ async function jsonObject(path: string): Promise<object> {
 	return value;
 }
 
-async function verifyCatalogueDrainage(mode: "cancel" | "dispose" | "replace" | "shutdown") {
+async function verifyCatalogueDrainage(
+	mode: "cancel" | "dispose" | "replace" | "shutdown",
+	read: "list" | "publishedContentUsage" = "list",
+) {
 	const entered = barrier();
 	const release = barrier();
 	const native = new KernelLocks();
@@ -383,12 +404,12 @@ async function verifyCatalogueDrainage(mode: "cancel" | "dispose" | "replace" | 
 			},
 		},
 	});
-	await expect(client.list({ scope: "global" }, { signal: AbortSignal.abort() })).rejects.toBeInstanceOf(
+	await expect(client[read]({ scope: "global" }, { signal: AbortSignal.abort() })).rejects.toBeInstanceOf(
 		LockCancelledError,
 	);
 	const caller = new AbortController();
 	hold = true;
-	const pending = client.list({ scope: "global" }, { signal: caller.signal });
+	const pending = client[read]({ scope: "global" }, { signal: caller.signal });
 	const observed = Promise.allSettled([pending]);
 	await entered.promise;
 	if (mode === "cancel") {

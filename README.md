@@ -72,6 +72,31 @@ for machine-readable print workflows. No direct stdout presentation is used.
 The command lists catalogue metadata. It does not index document text, browse checks or reviews, report full storage
 usage or delete content.
 
+## Published content usage
+
+Use `/artefacts usage` to count published versions and their declared payload bytes. The optional JSON object accepts
+`scope` and uses the same creation provenance and `session` default as `/artefacts list`:
+
+```text
+/artefacts usage {"scope":"workspace"}
+```
+
+The report counts every manifest-listed version in the selected scope. `declaredPayloadBytes` sums the logical file
+sizes declared in checked manifests. Published copies count separately even when their hashes match. Reference
+attachments do not change the source artefact's provenance. Unpublished artefacts contribute no versions or payload
+bytes.
+
+TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
+message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
+`action: "published-content-usage"` and `value`. The value includes `label: "Published content usage"`, `scope`,
+`origin: { sessionId, workspaceId }`, `versionCount` and `declaredPayloadBytes`. `origin` identifies the caller's
+context. Global scope includes all origins in the active store. Plain print mode is unsupported.
+
+An incomplete or inconsistent inventory produces an error. Cancellation discards the result. The command neither
+modifies the store nor starts a model turn. It does not measure libraries, drafts, reviews, caches, exports, metadata,
+temporary files or trash. The totals describe declared published payloads, not verified payload sizes, disk allocation
+or reclaimable space.
+
 ## Development
 
 Use Node 24.15 or later in the 24.x series, or Node 26 or newer, and the pinned pnpm version. `.node-version` specifies

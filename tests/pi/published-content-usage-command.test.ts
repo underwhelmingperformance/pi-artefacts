@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+
+import type { PublishedContentUsage } from "../../src/api/types.ts";
+import { publishedContentUsageCommand } from "../../src/pi/published-content-usage-command.ts";
+import type {
+	PublishedContentUsageClient,
+	PublishedContentUsageResult,
+} from "../../src/pi/published-content-usage-command.ts";
+
+const value: PublishedContentUsage = {
+	label: "Published content usage",
+	scope: "session",
+	origin: { sessionId: "session", workspaceId: "workspace" },
+	versionCount: 2,
+	declaredPayloadBytes: 25,
+};
+function fixture(read: PublishedContentUsageClient["publishedContentUsage"] = () => Promise.resolve(value)) {
+	const state = { active: true, disposed: false };
+	const calls: Parameters<PublishedContentUsageClient["publishedContentUsage"]>[] = [];
+	const results: PublishedContentUsageResult[] = [];
+	const { signal } = new AbortController();
+	const client: PublishedContentUsageClient = {
+		signal,
+		isOriginActive: () => state.active,
+		publishedContentUsage: (...args) => {
+			calls.push(args);
+			return read(...args);
+		},
+		dispose: () => {
+			state.disposed = true;
+		},
+	};
+	const run = (args = "") =>
+		publishedContentUsageCommand(
+			args,
+			() => client,
+			(result) => {
+				results.push(result);
+			},
+		);
+	return { state, calls, results, run, signal };
+}
+
+describe("published content usage native presentation boundary", () => {
+	it.each(["session", "workspace", "global"] as const)(
+		"accepts the same JSON scope syntax as list: %s",
+		async (scope) => {
+			const selected = { ...value, scope };
+			const host = fixture(() => Promise.resolve(selected));
+			await host.run(JSON.stringify({ scope }));
+			expect({ results: host.results, calls: host.calls, state: host.state }).toStrictEqual({
+				results: [{ schemaVersion: 1, ok: true, action: "published-content-usage", value: selected }],
+				calls: [[{ scope }, { signal: host.signal }]],
+				state: { active: true, disposed: true },
+			});
+		},
+	);
+
+	it.each([
+		{ ...value, declaredPayloadBytes: -1 },
+		{ ...value, declaredPayloadBytes: Number.POSITIVE_INFINITY },
+		{ ...value, versionCount: 0 },
+		{ ...value, scope: "workspace" },
+	] as const)("rejects malformed service output rather than presenting a plausible total %#", async (invalid) => {
+		const host = fixture(() => Promise.resolve(invalid));
+		await host.run();
+		expect({ results: host.results, disposed: host.state.disposed }).toStrictEqual({
+			results: [
+				{
+					schemaVersion: 1,
+					ok: false,
+					error: {
+						code: "unavailable",
+						message: "Published content usage could not be read. No zero total has been substituted.",
+					},
+				},
+			],
+			disposed: true,
+		});
+	});
+
+	it.each([false, true])(
+		"discards a delayed result or failure after origin revocation (failure: %s)",
+		async (failure) => {
+			const read = Promise.withResolvers<PublishedContentUsage>();
+			const host = fixture(() => read.promise);
+			const pending = host.run();
+			host.state.active = false;
+			settle(read, failure);
+			await pending;
+			expect({ results: host.results, state: host.state }).toStrictEqual({
+				results: [],
+				state: { active: false, disposed: true },
+			});
+		},
+	);
+});
+
+function settle(
+	read: Readonly<ReturnType<typeof Promise.withResolvers<PublishedContentUsage>>>,
+	failure: boolean,
+): void {
+	if (failure) {
+		read.reject(new Error("Read failed"));
+		return;
+	}
+	read.resolve(value);
+}

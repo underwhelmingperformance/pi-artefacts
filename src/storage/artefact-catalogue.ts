@@ -170,7 +170,6 @@ function publishedSummary(manifest: ArtefactManifest): ArtefactSummary {
 	};
 }
 
-/** Caller retains the common operations fence, which serialises CREATE/COPY and manifest commitment. */
 export async function readCatalogue(
 	root: StoreRoot,
 	namespace: PublicationNamespace,
@@ -178,6 +177,34 @@ export async function readCatalogue(
 	page: CataloguePage,
 	scope: LockScope,
 ): Promise<Page<ArtefactSummary>> {
+	await readCatalogueInventory(
+		root,
+		namespace,
+		limits,
+		{
+			unpublished: (summary, generation) => {
+				page.add(summary, generation);
+			},
+			published: (manifest) => {
+				page.add(publishedSummary(manifest), publicationListingDigest(manifest));
+			},
+		},
+		scope,
+	);
+	return page.finish();
+}
+
+/** Caller retains the common operations fence, which serialises CREATE/COPY and manifest commitment. */
+export async function readCatalogueInventory(
+	root: StoreRoot,
+	namespace: PublicationNamespace,
+	limits: PublicationOperationLimits,
+	consumer: {
+		readonly unpublished: (summary: ArtefactSummary, generation: string) => void;
+		readonly published: (manifest: ArtefactManifest) => void;
+	},
+	scope: LockScope,
+): Promise<void> {
 	const requireActive = (): void => {
 		if (scope.signal?.aborted === true) {
 			throw new LockCancelledError(root.path);
@@ -217,7 +244,7 @@ export async function readCatalogue(
 		if (manifest?.head) {
 			return;
 		}
-		page.add(
+		consumer.unpublished(
 			{ id: artefactId, ...record.result.initialArtefact, versionCount: 0 },
 			publicationListingDigest(record.result.initialArtefact),
 		);
@@ -235,9 +262,8 @@ export async function readCatalogue(
 		await artefacts.child(name);
 		const manifest = await readArtefactManifest(root, id.value, scope);
 		if (manifest?.head) {
-			page.add(publishedSummary(manifest), publicationListingDigest(manifest));
+			consumer.published(manifest);
 		}
 	});
 	requireActive();
-	return page.finish();
 }
