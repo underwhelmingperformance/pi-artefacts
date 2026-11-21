@@ -344,7 +344,7 @@ describe("released Pi authoring artefact catalogue", () => {
 		verifyUnavailableText,
 	);
 
-	it("performs no content I/O for empty queries, usage or out-of-scope heads", async () => {
+	it("performs no content I/O for empty queries or out-of-scope heads", async () => {
 		let reads = 0;
 		const { client, root, create, publish } = await fixture({
 			create: {
@@ -358,7 +358,6 @@ describe("released Pi authoring artefact catalogue", () => {
 		});
 		await publish(await create("Metadata"));
 		await client.list({ scope: "global", query: " \n " });
-		await client.publishedContentUsage({ scope: "global" });
 		const service = new AuthoringService(root, {
 			catalogueTextReadIo: {
 				openRead: () => {

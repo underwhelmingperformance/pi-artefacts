@@ -201,6 +201,7 @@ export interface PublishedContentUsage {
 	readonly origin: { readonly sessionId: string; readonly workspaceId: string };
 	readonly versionCount: number;
 	readonly declaredPayloadBytes: number;
+	readonly checkedLibraryBundleBytes: number;
 }
 
 export interface UsageReport {

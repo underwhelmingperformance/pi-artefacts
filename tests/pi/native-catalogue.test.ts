@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { ArtefactSummary, BindingReceipt, BindingSnapshot, Page } from "../../src/api/types.ts";
+import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
@@ -311,8 +312,10 @@ describe("native catalogue command in released Pi", () => {
 		},
 	);
 
-	it.each(["json", "rpc"] as const)("reports explicitly bounded published content usage in %s", async (mode) => {
+	it.each(["json", "rpc"] as const)("reports separate authored and checked library byte totals in %s", async (mode) => {
 		const value = await fixture(mode);
+		const { files } = await loadOfflineLibraries();
+		const libraryBytes = OwnedFiles.inventoryOf(files).reduce((sum, file) => sum + file.bytes, 0);
 		const created = await create(value.host, "Published");
 		await value.host
 			.active()
@@ -340,6 +343,7 @@ describe("native catalogue command in released Pi", () => {
 				origin: { sessionId: value.host.runtime.session.sessionManager.getSessionId(), workspaceId: "workspace" },
 				versionCount: 1,
 				declaredPayloadBytes: 11,
+				checkedLibraryBundleBytes: libraryBytes,
 			},
 		};
 		expect({
@@ -403,7 +407,7 @@ describe("native catalogue command in released Pi", () => {
 		},
 	);
 
-	it("presents published-only measurement and exclusions in TUI without a transcript message", async () => {
+	it("explains the separate measurements and overlapping scopes in TUI without a transcript message", async () => {
 		const value = await fixture();
 		assert.ok(value.state.ui);
 		const notifications: unknown[] = [];
@@ -426,8 +430,16 @@ describe("native catalogue command in released Pi", () => {
 			notifications: [
 				{
 					type: "info",
-					message:
-						"Published content usage — session origins\nManifest-listed versions: 0\nDeclared logical payload bytes: 0\nCreation provenance, not binding or feedback ownership.\nNot measured: libraries, drafts, reviews, caches, exports, metadata, temporary or trash.\nNot filesystem allocation, verified payload size or reclaimable space. Full accounting and cleanup remain unimplemented.",
+					message: [
+						"Published content usage — session origins",
+						"Manifest-listed versions: 0",
+						"Declared logical payload bytes: 0",
+						"Checked logical bytes of distinct referenced library bundles: 0",
+						"Creation provenance, not binding or feedback ownership.",
+						"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
+						"Not measured: drafts, reviews, caches, exports, metadata, temporary or trash.",
+						"Not disk usage, verified authored payload size or a deletion estimate. Full accounting and cleanup remain unimplemented.",
+					].join("\n"),
 				},
 			],
 			results: [],

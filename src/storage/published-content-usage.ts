@@ -4,10 +4,22 @@ import { parsePublicationScope, publicationFields } from "../domain/publication.
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { ArtefactManifest } from "../domain/storage-model.ts";
 import type { CatalogueOrigin } from "./artefact-catalogue.ts";
+import { mapDrained } from "./sealed-tree-io.ts";
+import { checkTreeCancellation } from "./sealed-tree.ts";
+
+const MAX_USAGE_LIBRARY_BUNDLES = 32;
+
+export class PublishedContentUsageLimitError extends Error {
+	override readonly name = "PublishedContentUsageLimitError";
+	constructor() {
+		super(`Published content usage exceeds ${MAX_USAGE_LIBRARY_BUNDLES} distinct library bundles`);
+	}
+}
 
 export class PublishedContentUsageScan {
 	readonly #scope: Scope;
 	readonly #origin: CatalogueOrigin;
+	readonly #bundleIds = new Set<string>();
 	#versionCount = 0;
 	#declaredPayloadBytes = 0;
 
@@ -34,19 +46,36 @@ export class PublishedContentUsageScan {
 		}
 		this.#versionCount = checkedSum(this.#versionCount, manifest.versions.length);
 		for (const version of manifest.versions) {
+			if (this.#bundleIds.size === MAX_USAGE_LIBRARY_BUNDLES && !this.#bundleIds.has(version.libraryBundleId)) {
+				throw new PublishedContentUsageLimitError();
+			}
+			this.#bundleIds.add(version.libraryBundleId);
 			for (const file of version.files) {
 				this.#declaredPayloadBytes = checkedSum(this.#declaredPayloadBytes, file.bytes);
 			}
 		}
 	}
 
-	finish(): PublishedContentUsage {
+	async finish(
+		readBundleBytes: (id: string) => Promise<number>,
+		signal?: Readonly<AbortSignal>,
+	): Promise<PublishedContentUsage> {
+		const sizes = await mapDrained(
+			[...this.#bundleIds],
+			(id) => {
+				checkTreeCancellation("published content usage", signal);
+				return readBundleBytes(id);
+			},
+			1,
+		);
+		checkTreeCancellation("published content usage", signal);
 		return {
 			label: "Published content usage",
 			scope: this.#scope,
 			origin: { ...this.#origin },
 			versionCount: this.#versionCount,
 			declaredPayloadBytes: this.#declaredPayloadBytes,
+			checkedLibraryBundleBytes: sizes.reduce((total, bytes) => checkedSum(total, bytes), 0),
 		};
 	}
 }

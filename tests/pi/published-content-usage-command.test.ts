@@ -13,6 +13,7 @@ const value: PublishedContentUsage = {
 	origin: { sessionId: "session", workspaceId: "workspace" },
 	versionCount: 2,
 	declaredPayloadBytes: 25,
+	checkedLibraryBundleBytes: 13,
 };
 function fixture(read: PublishedContentUsageClient["publishedContentUsage"] = () => Promise.resolve(value)) {
 	const state = { active: true, disposed: false };
@@ -60,6 +61,10 @@ describe("published content usage native presentation boundary", () => {
 		{ ...value, declaredPayloadBytes: -1 },
 		{ ...value, declaredPayloadBytes: Number.POSITIVE_INFINITY },
 		{ ...value, versionCount: 0 },
+		{ ...value, versionCount: 0, declaredPayloadBytes: 0 },
+		{ ...value, checkedLibraryBundleBytes: -1 },
+		{ ...value, checkedLibraryBundleBytes: 0.5 },
+		{ ...value, checkedLibraryBundleBytes: Number.MAX_SAFE_INTEGER + 1 },
 		{ ...value, scope: "workspace" },
 	] as const)("rejects malformed service output rather than presenting a plausible total %#", async (invalid) => {
 		const host = fixture(() => Promise.resolve(invalid));

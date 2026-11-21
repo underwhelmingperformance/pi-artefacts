@@ -61,12 +61,12 @@ not execute scripts or compute CSS visibility, and cannot find script-generated 
 selections, drafts and supporting files are not searched. Queries are limited to 1024 UTF-8 bytes. Each read returns at
 most 20 artefacts; there are no new public settings for catalogue defaults or page size.
 
-Empty or whitespace-only queries and published-content usage remain metadata-only. Nonempty queries check every
-scope-eligible published head, even if its metadata matches. A bounded in-memory LRU saves parsing but never replaces a
-fresh checked published read; missing or corrupt payloads or library bundles fail the entire search. It creates no
-persistent index or retention authority. Search snapshots checked inventory under the common operations fence, releases
-that fence for sequential content reads, then rechecks the full authoritative inventory generation before returning.
-Concurrent persisted changes invalidate the search; cache eviction does not invalidate a cursor.
+Empty or whitespace-only queries remain metadata-only. Nonempty queries check every scope-eligible published head, even
+if its metadata matches. A bounded in-memory LRU saves parsing but never replaces a fresh checked published read;
+missing or corrupt payloads or library bundles fail the entire search. It creates no persistent index or retention
+authority. Search snapshots checked inventory under the common operations fence, releases that fence for sequential
+content reads, then rechecks the full authoritative inventory generation before returning. Concurrent persisted changes
+invalidate the search; cache eviction does not invalidate a cursor.
 
 This bounded slice is not an incremental large-store search engine. Each request allows 256 eligible artefacts, at most
 64 heads, a 4 MiB detached snapshot, 8 MiB total extracted text and a 4 MiB result. It reserves at most 1 GiB for the
@@ -102,28 +102,36 @@ reviews, report full storage usage or delete content.
 
 ## Published content usage
 
-Use `/artefacts usage` to count published versions and their declared payload bytes. The optional JSON object accepts
-`scope` and uses the same creation provenance and `session` default as `/artefacts list`:
+Use `/artefacts usage` to count published versions and report their declared authored payload bytes separately from the
+checked logical bytes of referenced library bundles. The optional JSON object accepts `scope` and uses the same creation
+provenance and `session` default as `/artefacts list`:
 
 ```text
 /artefacts usage {"scope":"workspace"}
 ```
 
-The report counts every manifest-listed version in the selected scope. `declaredPayloadBytes` sums the logical file
-sizes declared in checked manifests. Published copies count separately even when their hashes match. Reference
-attachments do not change the source artefact's provenance. Unpublished artefacts contribute no versions or payload
-bytes.
+The report counts every manifest-listed version in the selected scope, including historical versions.
+`declaredPayloadBytes` sums the logical file sizes declared in checked manifests. Published copies count separately even
+when their hashes match. Reference attachments do not change the source artefact's provenance. Unpublished artefacts
+contribute no versions or bytes.
+
+`checkedLibraryBundleBytes` sums the file bytes in distinct sealed library bundles referenced by those versions. Each
+bundle counts once per report, regardless of the number of versions or artefacts that reference it. Unreferenced bundles
+are not measured. Shared bundles can contribute to multiple scope totals; do not add those totals together.
 
 TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
 message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
 `action: "published-content-usage"` and `value`. The value includes `label: "Published content usage"`, `scope`,
-`origin: { sessionId, workspaceId }`, `versionCount` and `declaredPayloadBytes`. `origin` identifies the caller's
-context. Global scope includes all origins in the active store. Plain print mode is unsupported.
+`origin: { sessionId, workspaceId }`, `versionCount`, `declaredPayloadBytes` and `checkedLibraryBundleBytes`. `origin`
+identifies the caller's context. Global scope includes all origins in the active store. Plain print mode is unsupported.
 
-An incomplete or inconsistent inventory produces an error. Cancellation discards the result. The command neither
-modifies the store nor starts a model turn. It does not measure libraries, drafts, reviews, caches, exports, metadata,
-temporary files or trash. The totals describe declared published payloads, not verified payload sizes, disk allocation
-or reclaimable space.
+The command takes a checked inventory snapshot under the operations fence, then checks the immutable bundle file trees
+against their seals outside that fence. Each request is limited to 32 distinct bundles with up to 200 files and 16 MiB
+of file bytes per bundle, plus their bounded descriptors. Missing, corrupt or over-budget evidence fails the whole
+report. Cancellation discards the result. The command does not change the inventory or start a model turn.
+
+This is not disk usage, verified authored payload size or a deletion estimate. Drafts, reviews, caches, exports,
+metadata, temporary files and trash are not measured.
 
 ## Development
 

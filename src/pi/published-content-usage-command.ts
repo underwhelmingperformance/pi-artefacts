@@ -47,7 +47,14 @@ function selection(args: string): Scope {
 
 function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 	try {
-		const fields = publicationFields(value, ["label", "scope", "origin", "versionCount", "declaredPayloadBytes"]);
+		const fields = publicationFields(value, [
+			"label",
+			"scope",
+			"origin",
+			"versionCount",
+			"declaredPayloadBytes",
+			"checkedLibraryBundleBytes",
+		]);
 		const origin = publicationFields(fields.get("origin"), ["sessionId", "workspaceId"]);
 		const checkedOrigin = parsePublicationScope({
 			sessionId: origin.get("sessionId"),
@@ -55,6 +62,7 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 		});
 		const versionCount = fields.get("versionCount");
 		const declaredPayloadBytes = fields.get("declaredPayloadBytes");
+		const checkedLibraryBundleBytes = fields.get("checkedLibraryBundleBytes");
 		if (
 			fields.get("label") !== "Published content usage" ||
 			fields.get("scope") !== scope ||
@@ -64,7 +72,10 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			typeof declaredPayloadBytes !== "number" ||
 			!Number.isSafeInteger(declaredPayloadBytes) ||
 			declaredPayloadBytes < 0 ||
-			(versionCount === 0 && declaredPayloadBytes !== 0)
+			typeof checkedLibraryBundleBytes !== "number" ||
+			!Number.isSafeInteger(checkedLibraryBundleBytes) ||
+			checkedLibraryBundleBytes < 0 ||
+			(versionCount === 0 && (declaredPayloadBytes !== 0 || checkedLibraryBundleBytes !== 0))
 		) {
 			throw new InputValidationError("Invalid published content usage result");
 		}
@@ -74,6 +85,7 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			origin: { sessionId: checkedOrigin.sessionId, workspaceId: checkedOrigin.consumerId },
 			versionCount,
 			declaredPayloadBytes,
+			checkedLibraryBundleBytes,
 		};
 	} catch (error) {
 		throw new PublishedContentUsagePresentationError("Invalid published content usage result", {
@@ -138,7 +150,16 @@ export async function publishedContentUsageCommand(
 		presenting = true;
 		if (ui) {
 			ui.notify(
-				`${value.label} — ${value.scope} origins\nManifest-listed versions: ${value.versionCount}\nDeclared logical payload bytes: ${value.declaredPayloadBytes}\nCreation provenance, not binding or feedback ownership.\nNot measured: libraries, drafts, reviews, caches, exports, metadata, temporary or trash.\nNot filesystem allocation, verified payload size or reclaimable space. Full accounting and cleanup remain unimplemented.`,
+				[
+					`${value.label} — ${value.scope} origins`,
+					`Manifest-listed versions: ${value.versionCount}`,
+					`Declared logical payload bytes: ${value.declaredPayloadBytes}`,
+					`Checked logical bytes of distinct referenced library bundles: ${value.checkedLibraryBundleBytes}`,
+					"Creation provenance, not binding or feedback ownership.",
+					"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
+					"Not measured: drafts, reviews, caches, exports, metadata, temporary or trash.",
+					"Not disk usage, verified authored payload size or a deletion estimate. Full accounting and cleanup remain unimplemented.",
+				].join("\n"),
 				"info",
 			);
 			return;

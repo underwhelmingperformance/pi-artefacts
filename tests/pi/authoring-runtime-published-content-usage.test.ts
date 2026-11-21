@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,16 +7,35 @@ import { afterEach, describe, expect, it } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingReceipt, Scope } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { OFFLINE_LIBRARY_ENTRYPOINTS } from "../../src/offline-libraries/assets.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { LockCancelledError } from "../../src/storage/errors.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { DEFAULT_LIBRARY_BUNDLE_LIMITS, LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
 import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
-async function fixture(storageRoot?: string) {
-	const host = await authoringRuntimeFixture(storageRoot === undefined ? {} : { storageRoot });
+async function fixture(storageRoot?: string, locks?: KernelLockProvider) {
+	let library = "£";
+	const host = await authoringRuntimeFixture({
+		...(storageRoot === undefined ? {} : { storageRoot }),
+		...(locks === undefined ? {} : { store: { locks } }),
+		create: {
+			loadLibraries: () =>
+				Promise.resolve({
+					entrypoints: OFFLINE_LIBRARY_ENTRYPOINTS,
+					files: new OwnedFiles([{ path: "library.js", content: { kind: "utf8", text: library } }]),
+				}),
+		},
+	});
 	fixtures.push(host);
 	host.runtime.session.sessionManager.appendCustomEntry("Usage anchor", {});
 	const client = host.active().connect("usage-consumer");
@@ -39,14 +58,30 @@ async function fixture(storageRoot?: string) {
 			},
 			{ operationId: newOperationId() },
 		);
-	const expected = (scope: Scope, versionCount: number, declaredPayloadBytes: number) => ({
+	const expected = (
+		scope: Scope,
+		versionCount: number,
+		declaredPayloadBytes: number,
+		checkedLibraryBundleBytes = 0,
+	) => ({
 		label: "Published content usage",
 		scope,
 		origin: { sessionId: host.runtime.session.sessionManager.getSessionId(), workspaceId: "workspace" },
 		versionCount,
 		declaredPayloadBytes,
+		checkedLibraryBundleBytes,
 	});
-	return { host, client, root, create, publish, expected };
+	return {
+		host,
+		client,
+		root,
+		create,
+		publish,
+		expected,
+		changeLibrary: (text: string) => {
+			library = text;
+		},
+	};
 }
 
 async function jsonObject(path: string): Promise<object> {
@@ -55,19 +90,50 @@ async function jsonObject(path: string): Promise<object> {
 	return value;
 }
 
+function pauseBundleLock(entered: () => void, release: Promise<void>) {
+	const native = new KernelLocks();
+	let pausedPath = "";
+	const locks: KernelLockProvider = {
+		probe: (path) => native.probe(path),
+		acquire: async (path, options) => {
+			const lock = await native.acquire(path, options);
+			if (path !== pausedPath) {
+				return lock;
+			}
+			return {
+				close: () => lock.close(),
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						entered();
+						await release;
+						return use(scope);
+					}, signal),
+			};
+		},
+	};
+	return {
+		locks,
+		pause: (path: string) => {
+			pausedPath = path;
+		},
+	};
+}
+
 describe("released Pi published content usage", () => {
 	afterEach(async () => {
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
 	});
 
-	it("counts all manifest-listed inventories, not heads, references, drafts or authored file sizes", async () => {
+	it("counts all manifest-listed payloads and each distinct referenced library bundle within the scope", async () => {
 		const source = await fixture();
 		await expect(source.client.publishedContentUsage({ scope: "session" })).resolves.toStrictEqual(
 			source.expected("session", 0, 0),
 		);
 		const first = await source.publish(await source.create(), "<h1>£</h1>");
+		source.changeLibrary("newer");
 		const second = await source.publish(first, "<h1>Later</h1>", 1);
 		await source.create();
+		await mkdir(join(source.root.paths.libraries, "0".repeat(64)), { mode: 0o700 });
 		const target = await fixture(source.root.path);
 		await target.client.attach(
 			{ mode: "reference", ref: first.version.ref, feedback: "consumer" },
@@ -98,10 +164,10 @@ describe("released Pi published content usage", () => {
 			appends: target.host.appendCalls,
 			operations: await target.client.operations(),
 		}).toStrictEqual({
-			source: source.expected("session", 2, 25),
-			target: target.expected("session", 1, 11),
-			workspace: target.expected("workspace", 3, 36),
-			global: target.expected("global", 3, 36),
+			source: source.expected("session", 2, 25, 7),
+			target: target.expected("session", 1, 11, 2),
+			workspace: target.expected("workspace", 3, 36, 7),
+			global: target.expected("global", 3, 36, 7),
 			appends,
 			operations,
 		});
@@ -126,7 +192,9 @@ describe("released Pi published content usage", () => {
 		const reserved = JSON.stringify({ ...record, state: "reserved" });
 		await writeFile(path, reserved);
 		const appends = [...host.appendCalls];
-		await expect(client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(expected("global", 1, 11));
+		await expect(client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
+			expected("global", 1, 11, 2),
+		);
 		expect({ journal: await readFile(path, "utf8"), appends: host.appendCalls }).toStrictEqual({
 			journal: reserved,
 			appends,
@@ -134,6 +202,80 @@ describe("released Pi published content usage", () => {
 		await writeFile(path, JSON.stringify(record));
 		await writeFile(root.artefactPaths(publication.binding.artefactId).manifest, "invalid JSON");
 		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
+	});
+
+	it.each([
+		{
+			kind: "missing",
+			damage: (path: string) => rm(path, { recursive: true }),
+			error: LibraryBundleEvidenceError,
+		},
+		{
+			kind: "invalid descriptor",
+			damage: (path: string) => writeFile(join(path, "sealed.json"), "{}"),
+			error: LibraryBundleEvidenceError,
+		},
+		{
+			kind: "oversized descriptor",
+			damage: (path: string) =>
+				writeFile(join(path, "sealed.json"), " ".repeat(DEFAULT_LIBRARY_BUNDLE_LIMITS.descriptorBytes + 1)),
+			error: LibraryBundleEvidenceError,
+		},
+		{
+			kind: "changed payload",
+			damage: (path: string) => writeFile(join(path, "files", "library.js"), "xx"),
+			error: TreeVerificationError,
+		},
+	])(
+		"fails closed on $kind historical bundle evidence, but does not measure out-of-scope bundles",
+		async ({ damage, error }) => {
+			const source = await fixture();
+			const first = await source.publish(await source.create(), "first");
+			source.changeLibrary("later");
+			await source.publish(first, "second", 1);
+			await damage(join(source.root.paths.libraries, first.version.libraryBundleId));
+			const other = await fixture(source.root.path);
+			await expect(source.client.publishedContentUsage({ scope: "session" })).rejects.toBeInstanceOf(error);
+			await expect(other.client.publishedContentUsage({ scope: "workspace" })).rejects.toBeInstanceOf(error);
+			await expect(other.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(error);
+			await expect(other.client.publishedContentUsage({ scope: "session" })).resolves.toStrictEqual(
+				other.expected("session", 0, 0),
+			);
+		},
+	);
+
+	it("drains a cancelled bundle check before releasing its lock and store lease, outside the operations fence", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { locks, pause } = pauseBundleLock(entered.resolve, release.promise);
+		const { host, client, root, create, publish } = await fixture(undefined, locks);
+		const published = await publish(await create(), "first");
+		const operationsLock = join(root.paths.locks, "operations.lock");
+		const bundleLock = join(root.paths.locks, `library-${published.version.libraryBundleId}.lock`);
+		pause(bundleLock);
+		const caller = new AbortController();
+		const pending = client.publishedContentUsage({ scope: "global" }, { signal: caller.signal });
+		const observed = Promise.allSettled([pending]);
+		const stage = await Promise.race([entered.promise.then(() => "bundle"), observed.then(() => "finished")]);
+		assert.equal(stage, "bundle");
+		caller.abort();
+		const close = host.active().close();
+		try {
+			await expect(
+				Promise.all([
+					locks.probe(operationsLock),
+					locks.probe(bundleLock),
+					probeRuntimeLease(root.paths.leases, root.leaseId),
+				]),
+			).resolves.toStrictEqual(["free", "held", "held"]);
+		} finally {
+			release.resolve();
+			await close;
+		}
+		await expect(pending).rejects.toBeInstanceOf(LockCancelledError);
+		await expect(
+			Promise.all([locks.probe(bundleLock), probeRuntimeLease(root.paths.leases, root.leaseId)]),
+		).resolves.toStrictEqual(["free", "free"]);
 	});
 
 	it("owns closed scope and cancellation inputs, and rejects revoked native clients", async () => {

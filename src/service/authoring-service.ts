@@ -56,7 +56,7 @@ import { CopyAttachments } from "../storage/copy-attachments.ts";
 import type { CopyAttachmentNamespace } from "../storage/copy-attachments.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import { LibraryBundleEvidenceError, LibraryBundles } from "../storage/library-bundles.ts";
+import { LibraryBundleEvidenceError, libraryBundleInfo, LibraryBundles } from "../storage/library-bundles.ts";
 import { PublicationCommitReads, isDraftReservation } from "../storage/publication-commit.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
@@ -665,25 +665,25 @@ export class AuthoringService {
 		if (context.signal.aborted) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
-		return this.#root.run(
-			(scope) =>
-				this.#locked(scope, async () => {
-					await readCatalogueInventory(
-						this.#root,
-						this.#namespace,
-						this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-						{
-							unpublished: () => {},
-							published: (manifest) => {
-								usage.add(manifest);
-							},
+		return this.#root.run(async (scope) => {
+			await this.#locked(scope, () =>
+				readCatalogueInventory(
+					this.#root,
+					this.#namespace,
+					this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+					{
+						unpublished: () => {},
+						published: (manifest) => {
+							usage.add(manifest);
 						},
-						scope,
-					);
-					return usage.finish();
-				}),
-			signal,
-		);
+					},
+					scope,
+				),
+			);
+			// Manifest members are immutable; verify their bundles outside the operations fence.
+			const bundles = new LibraryBundles(this.#root);
+			return usage.finish(async (id) => libraryBundleInfo(await bundles.open(id, scope)).totalBytes, scope.signal);
+		}, signal);
 	}
 
 	versions(
