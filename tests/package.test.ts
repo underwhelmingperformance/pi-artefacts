@@ -1,13 +1,52 @@
 import { readdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
+import { DefaultPackageManager, loadSkills, SettingsManager } from "@earendil-works/pi-coding-agent";
 import nativeManifest from "fs-native-extensions/package.json" with { type: "json" };
 import { describe, expect, it } from "vitest";
 
 import manifest from "../package.json" with { type: "json" };
 
 describe("the package contract", () => {
+	it("loads the explicitly declared authoring skill through the released Pi package resolver", async () => {
+		const directory = fileURLToPath(new URL("../", import.meta.url));
+		const manager = new DefaultPackageManager({
+			cwd: directory,
+			agentDir: directory,
+			settingsManager: SettingsManager.inMemory({}, { projectTrusted: false }),
+		});
+		const resources = await manager.resolveExtensionSources([directory], { temporary: true });
+		const loaded = loadSkills({
+			cwd: directory,
+			agentDir: directory,
+			skillPaths: resources.skills.filter((resource) => resource.enabled).map((resource) => resource.path),
+			includeDefaults: false,
+		});
+		expect({
+			paths: resources.skills.map(({ path, enabled }) => ({ path, enabled })),
+			diagnostics: loaded.diagnostics,
+			skills: loaded.skills.map(({ name, filePath, baseDir, disableModelInvocation }) => ({
+				name,
+				filePath,
+				baseDir,
+				disableModelInvocation,
+			})),
+		}).toStrictEqual({
+			paths: [{ path: join(directory, "resources/skills/artefacts-authoring/SKILL.md"), enabled: true }],
+			diagnostics: [],
+			skills: [
+				{
+					name: "artefacts-authoring",
+					filePath: join(directory, "resources/skills/artefacts-authoring/SKILL.md"),
+					baseDir: join(directory, "resources/skills/artefacts-authoring"),
+					disableModelInvocation: false,
+				},
+			],
+		});
+	});
+
 	it("declares the adapter host as a wildcard peer with exact released development types", () => {
 		expect({
 			peers: manifest.peerDependencies,
@@ -53,8 +92,20 @@ describe("the package contract", () => {
 			private: true,
 			license: "MIT",
 			keywords: ["pi-package"],
-			pi: { extensions: ["./src/extension.ts"], skills: [], prompts: [], themes: [] },
-			files: ["src", "dist/offline-libraries", "dist/node", "LICENSE", "README.md"],
+			pi: {
+				extensions: ["./src/extension.ts"],
+				skills: ["./resources/skills/artefacts-authoring"],
+				prompts: [],
+				themes: [],
+			},
+			files: [
+				"src",
+				"resources/skills/artefacts-authoring",
+				"dist/offline-libraries",
+				"dist/node",
+				"LICENSE",
+				"README.md",
+			],
 			dependencies: {
 				"fs-native-extensions": "1.5.3",
 				koffi: "3.3.7",

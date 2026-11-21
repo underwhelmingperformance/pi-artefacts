@@ -122,6 +122,24 @@ const factory: CreateAgentSessionRuntimeFactory = async (input) => {
 		},
 	});
 	assert.deepEqual(services.diagnostics, []);
+	const skills = services.resourceLoader.getSkills();
+	assert.deepEqual(skills.diagnostics, []);
+	assert.deepEqual(
+		skills.skills.map(({ name, filePath, baseDir, disableModelInvocation }) => ({
+			name,
+			filePath,
+			baseDir,
+			disableModelInvocation,
+		})),
+		[
+			{
+				name: "artefacts-authoring",
+				filePath: join(packageRoot, "resources/skills/artefacts-authoring/SKILL.md"),
+				baseDir: join(packageRoot, "resources/skills/artefacts-authoring"),
+				disableModelInvocation: false,
+			},
+		],
+	);
 	const loaded = services.resourceLoader.getExtensions();
 	assert.deepEqual(loaded.errors, []);
 	assert.deepEqual(
@@ -263,5 +281,12 @@ assert.ok(leaseFile !== undefined);
 assert.equal(await new locks.KernelLocks().probe(join(runtimeLeases, leaseFile)), "free");
 assert.deepEqual(errors, []);
 console.log(
-	JSON.stringify({ packageEntry: true, authoring: true, configuration: true, workspace: true, leaseReleased: true }),
+	JSON.stringify({
+		packageEntry: true,
+		skill: true,
+		authoring: true,
+		configuration: true,
+		workspace: true,
+		leaseReleased: true,
+	}),
 );

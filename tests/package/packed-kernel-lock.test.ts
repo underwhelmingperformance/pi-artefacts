@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
@@ -71,11 +71,28 @@ describe("packed kernel locks", () => {
 			const inventory = await execute("tar", ["-tzf", join(archives, "pi-artefacts-0.0.0.tgz")]);
 			const entries = inventory.stdout.trim().split("\n");
 			const entryMatcher: unknown = expect.stringMatching(
-				/^package\/(?:src\/.+|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|LICENSE)$/u,
+				/^package\/(?:src\/.+|resources\/skills\/artefacts-authoring\/SKILL\.md|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|LICENSE)$/u,
 			);
-			expect(entries).toStrictEqual(entries.map(() => entryMatcher));
 			await execute("tar", ["-xzf", join(archives, "pi-artefacts-0.0.0.tgz"), "-C", unpacked]);
 			const packaged = join(unpacked, "package");
+			const packedManifest: unknown = JSON.parse(await readFile(join(packaged, "package.json"), "utf8"));
+			const manifestMatcher: unknown = expect.objectContaining({
+				pi: {
+					extensions: ["./src/extension.ts"],
+					skills: ["./resources/skills/artefacts-authoring"],
+					prompts: [],
+					themes: [],
+				},
+			});
+			expect({
+				entries,
+				skillEntries: entries.filter((entry) => entry.startsWith("package/resources/")),
+				manifest: packedManifest,
+			}).toStrictEqual({
+				entries: entries.map(() => entryMatcher),
+				skillEntries: ["package/resources/skills/artefacts-authoring/SKILL.md"],
+				manifest: manifestMatcher,
+			});
 			const driverDirectory = join(packaged, "tests", "package");
 			await mkdir(driverDirectory, { recursive: true });
 			await Promise.all(
@@ -231,7 +248,7 @@ describe("packed kernel locks", () => {
 					stderr: "",
 				},
 				extension: {
-					stdout: `${JSON.stringify({ packageEntry: true, authoring: true, configuration: true, workspace: true, leaseReleased: true })}\n`,
+					stdout: `${JSON.stringify({ packageEntry: true, skill: true, authoring: true, configuration: true, workspace: true, leaseReleased: true })}\n`,
 					stderr: "",
 				},
 				contract: {

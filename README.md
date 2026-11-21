@@ -13,6 +13,10 @@ Load the package directory through Pi's package resource loading, rather than im
 Node. The extension uses the host's public SDK and the package's production dependencies. `/artefacts config` displays
 storage settings in TUI, JSON or RPC mode; plain print mode is not supported by that command.
 
+The explicit package skill [`artefacts-authoring`](resources/skills/artefacts-authoring/SKILL.md) covers HTML draft
+creation, local file editing, publication, inspection and recovery with the `artefact` tool. Load it with
+`/skill:artefacts-authoring` in Pi. It adds guidance, not preview, export or other runtime capabilities.
+
 Standalone workspace provenance is the lexically normalised absolute working directory supplied by Pi for the current
 session. It uses the existing bounded scope rules, with no Git lookup, filesystem canonicalisation, ambient working
 directory fallback or workspace setting. Embedded hosts can still supply `registerNativePiAuthoring` with an explicit

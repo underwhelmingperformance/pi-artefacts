@@ -8,6 +8,7 @@
 	"license": "MIT",
 	"files": [
 		"src",
+		"resources/skills/artefacts-authoring",
 		"dist/offline-libraries",
 		"dist/node",
 		"LICENSE",
@@ -74,7 +75,9 @@
 		"extensions": [
 			"./src/extension.ts"
 		],
-		"skills": [],
+		"skills": [
+			"./resources/skills/artefacts-authoring"
+		],
 		"prompts": [],
 		"themes": []
 	}

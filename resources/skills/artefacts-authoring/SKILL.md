@@ -1,0 +1,95 @@
+---
+name: artefacts-authoring
+description:
+  Create and revise local HTML artefacts with the artefact tool. Use when authoring HTML documents, publishing draft
+  revisions, or inspecting and recovering published artefact versions in Pi.
+---
+
+# Artefacts authoring
+
+Use the `artefact` tool supplied by this package in Pi 1.5.0. Author HTML, not Markdown: the document entry file is
+`index.html` at the draft root. This skill supplies instructions, not another tool or runtime.
+
+## Create and write
+
+1. Call `artefact` with `action: "create"`, `format: "html"`, a `title` and a `description`.
+2. Check `ok` before using the result. From `value`, retain `operationId`, `binding.id`, `binding.artefactId`,
+   `binding.generation` and `binding.draft`. Use those returned identities, never guessed IDs or paths.
+3. Use Pi's ordinary file tools to write `index.html` inside `binding.draft.directory`. Keep CSS, JavaScript, images and
+   other supporting assets inside that directory and refer to them with relative paths. Finish writing before
+   publishing; concurrent edits can reject collection with `source_changed`.
+4. Write a complete HTML document with a useful title, semantic headings, accessible controls and a responsive layout.
+   Use local assets. Avoid CDNs, remote fonts and runtime downloads. Do not put credentials or host capabilities in the
+   document.
+
+## Publish a revision
+
+Call `artefact` with these fields, substituting identities from the latest checked binding:
+
+- `action: "publish"`
+- `bindingId`: `binding.id`
+- `expectedBindingGeneration`: `binding.generation`
+- `source`: `{ "kind": "draft", "draftId": binding.draft.id }`
+- `versionDescription`: a concise description of this revision
+
+Omit `base_version` only for the first publication when there must be no published head. For later publications, set
+`base_version` to the inspected head version number. Omission is a no-head assertion, not an unconditional write. Both
+the binding generation and the global head are compare-and-swap checks; a branch's selected version need not be the
+current global head. On `conflict`, inspect bindings, operations and published metadata before deciding how to proceed.
+Do not remove the checks, overwrite another revision or blindly retry with a newer base.
+
+Alternatively, publish a complete file set with `source: { "kind": "files", "files": [...] }`. Each member has a
+relative `path` and `content: { "kind": "utf8", "text": "..." }` or `{ "kind": "base64", "data": "..." }`. Include
+`index.html` and every required local asset; this is a complete snapshot, not a patch.
+
+On success, retain `value.version.ref`, `value.operationId` and the returned successor `value.binding`, including its
+new generation. Published versions are immutable. Check `value.registry.status` separately: committed content with
+pending registry recording is not proof of current branch recording. Do not publish it again as a new operation merely
+to obtain a recorded status.
+
+## Inspect and recover
+
+- `action: "bindings"` pages the current branch's bindings. Recover the current binding generation and draft from these
+  results after losing context or changing branches.
+- `action: "operations"` pages mutation records, optionally filtered by `status` (`pending`, `committed` or `failed`).
+  Use `action: "operation"` with `operation_id` to inspect a known operation; `action: "reconcile"` with that same ID
+  requests recovery. A pending operation is not a confirmed publication.
+- When a mutation response is lost, inspect bindings and operations before repeating it. Retain returned operation IDs;
+  an explicit `operation_id` makes a retry use the same identity. Reuse that ID only with the same request semantics,
+  not changed files or a different base. A fresh ID means a new mutation.
+- `action: "list"` requires `scope: "session"`, `"workspace"` or `"global"`; it accepts optional `query`, `cursor` and
+  `limit` (1–100). Results include canonical artefact IDs and optional heads, not binding or mutation authority.
+- `action: "versions"` with `artefactId` pages immutable published metadata. Use its exact `ref` when inspecting a
+  historical revision. Drafts have no published version until publication succeeds.
+- `action: "read"` takes `target: { "kind": "version", "ref": ... }` for an exact version, or
+  `{ "kind": "binding", "bindingId": ... }` for that binding's selected published version, not its editable draft.
+  Optional `paths` and `limitBytes` bound content. Check `truncated`; read results contain file metadata plus UTF-8 or
+  base64 content, and a bounded read must not be treated as the complete source.
+
+For paged actions, follow `value.nextCursor` with the same query until absent. If a cursor becomes invalid or stale,
+restart without it. Inspect the structured `error.code`, `retryable` and any `operationId` on failure. An error or
+cancellation does not prove that no content committed; inspect the operation before attempting a replacement.
+
+## Bundled library markup
+
+The package documents local Mermaid, Chart.js, D3, highlight.js and KaTeX resources. Its HTML renderer recognises
+`data-artefact-library` on script and stylesheet tags, for example:
+
+```html
+<script data-artefact-library="d3"></script>
+<script>
+  d3.select("body").append("p").text("Local D3");
+</script>
+```
+
+The exact keys are `mermaid`, `chartjs`, `d3`, `highlight`, `highlightLightCss`, `highlightDarkCss`, `katex` and
+`katexCss`. Use script tags for JavaScript and `<link rel="stylesheet" data-artefact-library="katexCss">` (or a
+highlight CSS key) for styles. Write the initialisation yourself; there is no automatic diagram, maths or code
+conversion. Do not guess store paths or library URLs: a rendering host supplies version-scoped local URLs. Publication
+stores the offline bundle but does not run the document or demonstrate that its scripts work.
+
+## Current limits
+
+Use this workflow for creation, file editing, publication and inspection only. This package slice does not provide an
+executable preview, browser checks, annotation or feedback workflow, export, cleanup or a discoverable runtime client.
+Do not promise those capabilities, call unregistered tools or infer execution safety from successful publication.
