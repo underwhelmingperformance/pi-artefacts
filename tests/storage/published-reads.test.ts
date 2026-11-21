@@ -100,6 +100,34 @@ describe("capture-independent historical reads", () => {
 		});
 	});
 
+	it("checks supporting files even when paths and returned-byte bounds select only index.html", async () => {
+		await withReferenceStore(async (root) => {
+			const original = publicationInput();
+			const input = {
+				...original,
+				request: {
+					...original.request,
+					source: {
+						kind: "files",
+						files: [
+							...original.request.source.files,
+							{ path: "extra.txt", content: { kind: "utf8", text: "Private supporting text" } },
+						],
+					},
+				},
+			};
+			const result = await root.run((scope) => new Publications(root, new PublicationProtocol()).publish(input, scope));
+			await writeFile(join(root.versionPath(result.version.ref), "files", "extra.txt"), "Corrupt supporting text", {
+				mode: 0o600,
+			});
+			await expect(
+				root.run((scope) =>
+					new PublishedReads(root).read({ ref: result.version.ref, paths: ["index.html"], limitBytes: 100 }, scope),
+				),
+			).rejects.toBeInstanceOf(TreeVerificationError);
+		});
+	});
+
 	it("hashes the returned payload bytes, not an earlier or unchecked second read", async () => {
 		await withReferenceStore(async (root) => {
 			const result = await root.run((scope) =>

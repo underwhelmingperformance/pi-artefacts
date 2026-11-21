@@ -486,11 +486,11 @@ describe("native catalogue command in released Pi", () => {
 			},
 		]);
 		const dialog = {
-			title: "Artefacts — session origins\nAll titles/descriptions\nItems 1–1: select for metadata",
+			title: "Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
 			options: [
 				"1. Unpublished — unpublished",
 				"Refresh / first page",
-				"Search titles/descriptions",
+				"Search catalogue text",
 				"Change origin scope",
 				"Close",
 			],
@@ -632,7 +632,7 @@ describe("native catalogue command in released Pi", () => {
 				errors: value.host.errors,
 			}).toStrictEqual({
 				titles: [
-					"Artefacts — session origins\nAll titles/descriptions\nItems 1–1: select for metadata",
+					"Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
 					"Details · PgUp/PgDn to scroll",
 				],
 				notifications: 1,
@@ -962,7 +962,7 @@ describe("native catalogue command in released Pi", () => {
 			const handlers = {
 				page: [selectPending, closeCatalogueDialogue],
 				details: [() => Promise.resolve("1. Example — unpublished"), selectPending, closeCatalogueDialogue],
-				search: [() => Promise.resolve("Search titles/descriptions"), closeCatalogueDialogue],
+				search: [() => Promise.resolve("Search catalogue text"), closeCatalogueDialogue],
 				scope: [() => Promise.resolve("Change origin scope"), selectPending, closeCatalogueDialogue],
 			}[stage];
 			assert.ok(value.state.ui);

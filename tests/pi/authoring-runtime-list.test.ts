@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { Buffer } from "node:buffer";
+import { constants } from "node:fs";
+import { mkdir, open, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,10 +13,13 @@ import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/stor
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { LockCancelledError } from "../../src/storage/errors.ts";
+import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
+import { LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import { DEFAULT_LIBRARY_BUNDLE_LIMITS, LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
 import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
@@ -36,7 +41,12 @@ async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = 
 	assert.ok(root);
 	const create = (title: string, description = "Description") =>
 		client.create({ format: "html", title, description, feedback: "consumer" }, { operationId: newOperationId() });
-	const publish = (receipt: BindingReceipt, base_version?: number, title = "Published title") =>
+	const publish = (
+		receipt: BindingReceipt,
+		base_version?: number,
+		title = "Published title",
+		text = "<h1>Content</h1>",
+	) =>
 		client.publish(
 			{
 				bindingId: receipt.binding.id,
@@ -44,7 +54,7 @@ async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = 
 				...(base_version === undefined ? {} : { base_version }),
 				title,
 				versionDescription: "Publication",
-				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Content</h1>" } }] },
+				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text } }] },
 			},
 			{ operationId: newOperationId() },
 		);
@@ -258,20 +268,125 @@ describe("released Pi authoring artefact catalogue", () => {
 		});
 	});
 
-	it("reads only catalogue metadata, independently of dirty drafts and authored payload changes", async () => {
+	it("keeps empty queries metadata-only but fails checked text search on changed payload bytes", async () => {
 		const { client, root, create, publish, summary } = await fixture();
 		const created = await create("Metadata");
 		const publication = await publish(created);
 		assert.ok(publication.binding.draft !== undefined);
 		await writeFile(join(publication.binding.draft.directory, "index.html"), "Dirty draft");
 		await writeFile(join(root.versionPath(publication.version.ref), "files", "index.html"), "Changed authored bytes");
-		await expect(client.list({ scope: "global", query: "Changed authored bytes" })).resolves.toStrictEqual({
-			items: [],
-		});
+		await expect(client.list({ scope: "global", query: "Changed authored bytes" })).rejects.toBeInstanceOf(
+			TreeVerificationError,
+		);
 		await expect(client.list({ scope: "global" })).resolves.toStrictEqual({
 			items: [{ ...summary(created, "Published title"), head: publication.version.ref, versionCount: 1 }],
 		});
 	});
+
+	it("searches only the exact current head, retaining metadata matches without selected-version or draft leakage", async () => {
+		const { client, create, publish, summary } = await fixture();
+		const created = await create("Original");
+		const first = await publish(created, undefined, "First", "<p>Ancient token</p>");
+		await expect(client.list({ scope: "session", query: " ANCIENT  token " })).resolves.toStrictEqual({
+			items: [{ ...summary(created, "First"), head: first.version.ref, versionCount: 1 }],
+		});
+		const second = await publish(first, 1, "Live metadata", "<p>Current &amp; BODY</p><script>secret</script>");
+		await client.attach(
+			{ mode: "reference", ref: first.version.ref, feedback: "consumer" },
+			{ operationId: newOperationId() },
+		);
+		assert.ok(second.binding.draft);
+		await writeFile(join(second.binding.draft.directory, "index.html"), "private draft");
+		await Promise.all(
+			["current & body", "LIVE   metadata"].map(async (query) => {
+				await expect(client.list({ scope: "session", query })).resolves.toStrictEqual({
+					items: [{ ...summary(created, "Live metadata"), head: second.version.ref, versionCount: 2 }],
+				});
+			}),
+		);
+		await Promise.all(
+			["ancient", "secret", "private draft"].map(async (query) => {
+				await expect(client.list({ scope: "session", query })).resolves.toStrictEqual({ items: [] });
+			}),
+		);
+	});
+
+	it("invalidates a text cursor on a real head change while warm reads preserve it", async () => {
+		const { client, create, publish } = await fixture();
+		const first = await publish(await create("First"), undefined, "First", "<p>Shared body</p>");
+		await publish(await create("Second"), undefined, "Second", "<p>Shared body</p>");
+		const page = await client.list({ scope: "global", query: "shared body", limit: 1 });
+		assert.ok(page.nextCursor !== undefined);
+		await expect(client.list({ scope: "global", query: "shared body", limit: 1 })).resolves.toStrictEqual(page);
+		await publish(first, 1, "First changed", "<p>New body</p>");
+		await expect(
+			client.list({ scope: "global", query: "shared body", cursor: page.nextCursor }),
+		).rejects.toBeInstanceOf(CatalogueCursorError);
+	});
+
+	it("searches a head with a valid sealed bundle descriptor padded to the byte limit", async () => {
+		const { client, root, create, publish, summary } = await fixture();
+		const created = await create("Padded descriptor");
+		const published = await publish(created);
+		const seal = join(root.paths.libraries, published.version.libraryBundleId, "sealed.json");
+		const descriptor = await readFile(seal, "utf8");
+		await writeFile(
+			seal,
+			descriptor + " ".repeat(DEFAULT_LIBRARY_BUNDLE_LIMITS.descriptorBytes - Buffer.byteLength(descriptor)),
+		);
+		await expect(client.list({ scope: "global", query: "content" })).resolves.toStrictEqual({
+			items: [{ ...summary(created, "Published title"), head: published.version.ref, versionCount: 1 }],
+		});
+	});
+
+	it.each(["payload", "bundle"] as const)(
+		"never masks unavailable %s evidence with a warm text cache",
+		verifyUnavailableText,
+	);
+
+	it("performs no content I/O for empty queries, usage or out-of-scope heads", async () => {
+		let reads = 0;
+		const { client, root, create, publish } = await fixture({
+			create: {
+				catalogueTextReadIo: {
+					openRead: () => {
+						reads += 1;
+						throw new Error("No payload read expected");
+					},
+				},
+			},
+		});
+		await publish(await create("Metadata"));
+		await client.list({ scope: "global", query: " \n " });
+		await client.publishedContentUsage({ scope: "global" });
+		const service = new AuthoringService(root, {
+			catalogueTextReadIo: {
+				openRead: () => {
+					reads += 1;
+					throw new Error("No payload read expected");
+				},
+			},
+		});
+		await expect(
+			service.list(
+				{ signal: new AbortController().signal, sessionId: "other", workspaceId: "other" },
+				{ scope: "session", query: "body" },
+			),
+		).resolves.toStrictEqual({ items: [] });
+		expect(reads).toBe(0);
+	});
+
+	it("rejects oversized head HTML without returning a partial metadata match", async () => {
+		const { client, create, publish } = await fixture();
+		await create("Small prefix");
+		await publish(await create("Large"), undefined, "Small match", "x".repeat(262_145));
+		await expect(client.list({ scope: "global", query: "small", limit: 1 })).rejects.toBeInstanceOf(HeadTextLimitError);
+	});
+
+	it.each(["head", "metadata", "cancel"] as const)(
+		"rechecks fenced generation and drains a paused checked read after %s",
+		verifyTextSearchRace,
+	);
 
 	it("does not treat a committed publication's missing manifest as an unpublished artefact", async () => {
 		const { client, root, create, publish } = await fixture();
@@ -366,6 +481,76 @@ describe("released Pi authoring artefact catalogue", () => {
 		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 });
+
+async function verifyUnavailableText(kind: "payload" | "bundle") {
+	const { client, root, create, publish, summary } = await fixture();
+	const created = await create("Warm");
+	const published = await publish(created);
+	const expected = {
+		items: [{ ...summary(created, "Published title"), head: published.version.ref, versionCount: 1 }],
+	};
+	await expect(client.list({ scope: "global", query: "content" })).resolves.toStrictEqual(expected);
+	await rm(
+		kind === "payload"
+			? join(root.versionPath(published.version.ref), "files", "index.html")
+			: join(root.paths.libraries, published.version.libraryBundleId),
+		{ recursive: true },
+	);
+	await expect(client.list({ scope: "global", query: "content" })).rejects.toBeInstanceOf(
+		kind === "payload" ? StorageIoError : LibraryBundleEvidenceError,
+	);
+	await expect(client.list({ scope: "global" })).resolves.toStrictEqual(expected);
+}
+
+async function verifyTextSearchRace(change: "head" | "metadata" | "cancel") {
+	const entered = barrier();
+	const release = barrier();
+	let hold = false;
+	const { client, root, create, publish, summary } = await fixture({
+		create: {
+			catalogueTextReadIo: {
+				openRead: async (path) => {
+					const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+					if (hold && path.endsWith("/files/index.html")) {
+						hold = false;
+						entered.resolve();
+						await release.promise;
+					}
+					return handle;
+				},
+			},
+		},
+	});
+	const created = await create("Racing");
+	const first = await publish(created);
+	let expected = { ...summary(created, "Published title"), head: first.version.ref, versionCount: 1 };
+	const caller = new AbortController();
+	hold = true;
+	const pending = client.list({ scope: "global", query: "content" }, { signal: caller.signal });
+	const observed = Promise.allSettled([pending]);
+	await entered.promise;
+	try {
+		// Real common-fence mutations complete before releasing bulk I/O.
+		if (change === "head") {
+			const second = await publish(first, 1, "New head", "<p>Replacement</p>");
+			expected = { ...summary(created, "New head"), head: second.version.ref, versionCount: 2 };
+		} else if (change === "metadata") {
+			await create("Nonmatching new member");
+		} else {
+			caller.abort();
+		}
+	} finally {
+		release.resolve();
+	}
+	const [result] = await observed;
+	assert.ok(result?.status === "rejected");
+	expect(result.reason).toBeInstanceOf(change === "cancel" ? LockCancelledError : CatalogueCursorError);
+	const pins: unknown = JSON.parse(await readFile(join(root.paths.activeUses, "pins.json"), "utf8"));
+	expect(pins).toStrictEqual({ schemaVersion: 1, storageId: root.identity.storageId, revision: 2, records: [] });
+	await expect(
+		client.list({ scope: "global", query: change === "head" ? "replacement" : "content" }),
+	).resolves.toStrictEqual({ items: [expected] });
+}
 
 async function jsonObject(path: string): Promise<object> {
 	const value: unknown = JSON.parse(await readFile(path, "utf8"));

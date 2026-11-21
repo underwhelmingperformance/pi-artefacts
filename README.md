@@ -51,9 +51,33 @@ An optional JSON object selects the initial scope and search without ambiguous q
 /artefacts list {"scope":"workspace","query":"release notes"}
 ```
 
-Only `scope`, `query` and `cursor` are accepted. Search is a case-insensitive substring of title or artefact
-description, not document contents or version descriptions. Queries are limited to 1024 UTF-8 bytes. Each read returns
-at most 20 artefacts; there are no new public settings for catalogue defaults or page size.
+Only `scope`, `query` and `cursor` are accepted. Search matches a substring of the title, artefact description or
+checked static body text from the current published catalogue head's exact `index.html`. Case is lowered and whitespace
+runs are collapsed, with leading/trailing whitespace removed. Text nodes are separated by spaces and HTML entities are
+decoded. Scripts, styles, templates, head content, comments, `noscript` and subtrees with a `hidden` attribute are
+excluded, including in SVG. Attributes, form values, private feedback and version descriptions are not searched.
+`aria-hidden` and CSS (including inline `display:none`) do not establish visibility for this static policy. Search does
+not execute scripts or compute CSS visibility, and cannot find script-generated text. Historical versions, binding
+selections, drafts and supporting files are not searched. Queries are limited to 1024 UTF-8 bytes. Each read returns at
+most 20 artefacts; there are no new public settings for catalogue defaults or page size.
+
+Empty or whitespace-only queries and published-content usage remain metadata-only. Nonempty queries check every
+scope-eligible published head, even if its metadata matches. A bounded in-memory LRU saves parsing but never replaces a
+fresh checked published read; missing or corrupt payloads or library bundles fail the entire search. It creates no
+persistent index or retention authority. Search snapshots checked inventory under the common operations fence, releases
+that fence for sequential content reads, then rechecks the full authoritative inventory generation before returning.
+Concurrent persisted changes invalidate the search; cache eviction does not invalidate a cursor.
+
+This bounded slice is not an incremental large-store search engine. Each request allows 256 eligible artefacts, at most
+64 heads, a 4 MiB detached snapshot, 8 MiB total extracted text and a 4 MiB result. It reserves at most 1 GiB for the
+heads' declared authored file bytes and 22 MiB per head for the maximum library bundle tree and six reads of its sealed
+descriptor at the descriptor byte limit. The effective head count can be lower. This reservation does not cover
+namespace scans or other checked storage records. Reads verify whole sealed payload trees, including supporting files.
+Each HTML input is limited to 256 KiB, 10,000 parser allocations and depth 128, with at most 256 KiB extracted text.
+Parsing is a bounded synchronous section; cancellation is checked around reads/parsing and before return, but cannot
+interrupt that section. The cache contains at most 64 entries and 2 MiB (UTF-8 keys/text, excluding runtime object
+overhead). Over-budget work fails as unavailable rather than returning a partial page; narrow the origin scope or clear
+the query. There is no background rebuild, persistent index, snippet output or cleanup operation.
 
 JSON and RPC modes do not prompt: each invocation sends one `pi-artefacts:catalogue` custom message with
 `triggerTurn: false`. Its `details` (also serialised in `content`) contain `schemaVersion: 1`, `ok`, `action: "list"`,
@@ -73,8 +97,8 @@ or start a model turn.
 Plain print mode remains deliberately unsupported for `/artefacts`; use the implemented `artefact` tool's `list` action
 for machine-readable print workflows. No direct stdout presentation is used.
 
-The command lists catalogue metadata. It does not index document text, browse checks or reviews, report full storage
-usage or delete content.
+The command returns catalogue metadata, including for text matches. It does not expose indexed text, browse checks or
+reviews, report full storage usage or delete content.
 
 ## Published content usage
 

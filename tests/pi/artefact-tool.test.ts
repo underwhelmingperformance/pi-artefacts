@@ -45,6 +45,7 @@ import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
+import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
@@ -1412,6 +1413,21 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		expect(value.diagnostics).toHaveLength(1);
 		expect(value.diagnostics[0]).toBeInstanceOf(InputValidationError);
 		await expect(value.host.active().connect("artefact-tool").operations()).resolves.toStrictEqual([]);
+	});
+
+	it("reports catalogue text work limits without a mutation identity or a misleading retry", async () => {
+		const error = new HeadTextLimitError();
+		const value = await fixture({ client: (client) => ({ ...client, list: () => Promise.reject(error) }) });
+		const output = await value.dispatch({
+			id: "text-limit",
+			name: "artefact",
+			arguments: { action: "list", scope: "global", query: "body" },
+		});
+		expect({ isError: output.isError, output: output.result.structuredContent }).toStrictEqual({
+			isError: true,
+			output: failure("unavailable", error.message, false),
+		});
+		expect(value.diagnostics).toStrictEqual([error]);
 	});
 
 	it("rejects malformed catalogue output with a typed diagnostic and no fabricated mutation identity", async () => {

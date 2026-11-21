@@ -1,13 +1,21 @@
 import { Buffer } from "node:buffer";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { ArtefactSummary, Page, Scope } from "../api/types.ts";
+import type { ArtefactSummary, Page, Scope, VersionInfo } from "../api/types.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationFields } from "../domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import type { ArtefactManifest } from "../domain/storage-model.ts";
+import {
+	HEAD_TEXT_POLICY,
+	HEAD_TEXT_SOURCE_BYTES,
+	HeadTextEvidenceError,
+	HeadTextLimitError,
+	normaliseCatalogueText,
+} from "./catalogue-head-text.ts";
 import { LockCancelledError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
+import { DEFAULT_LIBRARY_BUNDLE_LIMITS } from "./library-bundles.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { PublicationCommitReads } from "./publication-commit.ts";
 import { isCopyAttachment, PublicationOperationMissingError } from "./publication-namespace.ts";
@@ -77,7 +85,7 @@ export class CataloguePage {
 		);
 		this.#scope = input.scope;
 		this.#origin = input.origin;
-		this.#query = input.query.toLowerCase();
+		this.#query = normaliseCatalogueText(input.query);
 		this.#limit = input.limit;
 		const provenance = {
 			session: input.origin.sessionId,
@@ -85,7 +93,7 @@ export class CataloguePage {
 			global: "",
 		}[input.scope];
 		this.#context = publicationListingDigest({
-			kind: "catalogue:v1",
+			kind: `catalogue:${HEAD_TEXT_POLICY}`,
 			storageId,
 			scope: input.scope,
 			origin: provenance,
@@ -116,12 +124,22 @@ export class CataloguePage {
 		}
 	}
 
-	add(summary: ArtefactSummary, generation: string): void {
+	get searchesText(): boolean {
+		return this.#query !== "";
+	}
+
+	eligible(summary: ArtefactSummary): boolean {
+		return !(
+			(this.#scope === "session" && summary.sessionId !== this.#origin.sessionId) ||
+			(this.#scope === "workspace" && summary.workspaceId !== this.#origin.workspaceId)
+		);
+	}
+
+	add(summary: ArtefactSummary, generation: string, bodyText = ""): void {
 		this.#generation.push(publicationListingDigest([summary.id, generation]));
 		if (
-			(this.#scope === "session" && summary.sessionId !== this.#origin.sessionId) ||
-			(this.#scope === "workspace" && summary.workspaceId !== this.#origin.workspaceId) ||
-			![summary.title, summary.description].some((text) => text.toLowerCase().includes(this.#query))
+			!this.eligible(summary) ||
+			![summary.title, summary.description, bodyText].some((text) => normaliseCatalogueText(text).includes(this.#query))
 		) {
 			return;
 		}
@@ -139,8 +157,7 @@ export class CataloguePage {
 		this.#items.splice(this.#limit + 1);
 	}
 
-	finish(): Page<ArtefactSummary> {
-		const generation = publicationListingDigest(this.#generation.toSorted());
+	finish(generation = publicationListingDigest(this.#generation.toSorted())): Page<ArtefactSummary> {
 		if (this.#cursor && (this.#cursor.generation !== generation || !this.#foundCursor || this.#items.length === 0)) {
 			throw new CatalogueCursorError();
 		}
@@ -192,6 +209,96 @@ export async function readCatalogue(
 		scope,
 	);
 	return page.finish();
+}
+
+export interface CatalogueTextEntry {
+	readonly summary: ArtefactSummary;
+	readonly version?: VersionInfo;
+}
+
+/** Detached, bounded search work; no payload I/O is performed under the inventory fence. */
+export class CatalogueTextSnapshot {
+	readonly entries: CatalogueTextEntry[] = [];
+	readonly #generation: string[] = [];
+	readonly #page: CataloguePage;
+	#snapshotBytes = 0;
+	#checkedBytes = 0;
+	#heads = 0;
+
+	constructor(page: CataloguePage) {
+		this.#page = page;
+	}
+
+	add(summary: ArtefactSummary, generation: string, version?: VersionInfo): void {
+		this.#snapshotBytes += 64;
+		this.#generation.push(publicationListingDigest([summary.id, generation]));
+		if (this.#page.eligible(summary)) {
+			const entry = { summary, ...(version ? { version } : {}) };
+			this.#snapshotBytes += Buffer.byteLength(JSON.stringify(entry));
+			if (this.entries.length >= 256) {
+				throw new HeadTextLimitError();
+			}
+			if (version) {
+				const index = version.files.find((file) => file.path === "index.html");
+				if (!index) {
+					throw new HeadTextEvidenceError(new Error("Missing catalogue head index.html"));
+				}
+				if (index.bytes > HEAD_TEXT_SOURCE_BYTES) {
+					throw new HeadTextLimitError();
+				}
+				this.#heads += 1;
+				// Pin acquisition, the pinned reference check and LibraryBundles.open each read and reverify sealed.json.
+				this.#checkedBytes +=
+					DEFAULT_LIBRARY_BUNDLE_LIMITS.versionBytes + 6 * DEFAULT_LIBRARY_BUNDLE_LIMITS.descriptorBytes;
+				for (const file of version.files) {
+					this.#checkedBytes += file.bytes;
+					if (!Number.isSafeInteger(this.#checkedBytes) || this.#checkedBytes > 1_073_741_824) {
+						throw new HeadTextLimitError();
+					}
+				}
+				if (this.#heads > 64) {
+					throw new HeadTextLimitError();
+				}
+			}
+			this.entries.push(structuredClone(entry));
+		}
+		if (this.#snapshotBytes > 4_194_304) {
+			throw new HeadTextLimitError();
+		}
+	}
+
+	get generation(): string {
+		return publicationListingDigest(this.#generation.toSorted());
+	}
+}
+
+export async function readCatalogueTextSnapshot(
+	root: StoreRoot,
+	namespace: PublicationNamespace,
+	limits: PublicationOperationLimits,
+	page: CataloguePage,
+	scope: LockScope,
+): Promise<CatalogueTextSnapshot> {
+	const snapshot = new CatalogueTextSnapshot(page);
+	await readCatalogueInventory(
+		root,
+		namespace,
+		limits,
+		{
+			unpublished: (summary, generation) => {
+				snapshot.add(summary, generation);
+			},
+			published: (manifest) => {
+				const version = manifest.versions.find((member) => member.ref.version === manifest.head?.version);
+				if (!version) {
+					throw new StorageRecordError("catalogue head", new InputValidationError("Missing head member"));
+				}
+				snapshot.add(publishedSummary(manifest), publicationListingDigest(manifest), version);
+			},
+		},
+		scope,
+	);
+	return snapshot;
 }
 
 /** Caller retains the common operations fence, which serialises CREATE/COPY and manifest commitment. */

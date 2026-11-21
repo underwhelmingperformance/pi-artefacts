@@ -5,7 +5,9 @@ import { describe, expect, it } from "vitest";
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { ArtefactSummary } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
-import { CatalogueCursorError, CataloguePage } from "../../src/storage/artefact-catalogue.ts";
+import { CatalogueCursorError, CataloguePage, CatalogueTextSnapshot } from "../../src/storage/artefact-catalogue.ts";
+import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
+import { publishedManifest } from "../domain/storage-model-fixtures.ts";
 
 const storageId = "11111111-1111-4111-8111-111111111111";
 const origin = { sessionId: "session", workspaceId: "workspace" };
@@ -28,6 +30,88 @@ function page(input: unknown, order = [3, 1, 2]) {
 	}
 	return selected.finish();
 }
+
+describe("bounded catalogue text snapshots", () => {
+	it("bounds eligible members without retaining out-of-scope summaries", () => {
+		const selected = new CataloguePage(storageId, origin, { scope: "session", query: "body" });
+		const snapshot = new CatalogueTextSnapshot(selected);
+		for (let number = 1; number <= 256; number += 1) {
+			snapshot.add(summary(number), `generation-${number}`);
+		}
+		expect(snapshot.entries).toStrictEqual(
+			Array.from({ length: 256 }, (_, index) => ({ summary: summary(index + 1) })),
+		);
+		snapshot.add({ ...summary(257), sessionId: "other" }, "outside");
+		expect(() => {
+			snapshot.add(summary(258), "excess");
+		}).toThrow(HeadTextLimitError);
+	});
+
+	it("reserves all six bundle descriptor reads and declared supporting bytes at the preflight boundary", () => {
+		const selected = new CataloguePage(storageId, origin, { scope: "global", query: "body" });
+		const [version] = publishedManifest().versions;
+		const files = [{ path: "index.html", bytes: 0, mediaType: "text/html", sha256: "a".repeat(64) }];
+		const admitHeads = (attachmentBytes: number) => {
+			const snapshot = new CatalogueTextSnapshot(selected);
+			// 46 heads at 22 MiB each leave exactly 12 MiB for declared authored files.
+			for (let number = 1; number <= 45; number += 1) {
+				snapshot.add(summary(number), String(number), { ...version, files });
+			}
+			snapshot.add(summary(46), "boundary", {
+				...version,
+				files: [
+					...files,
+					{
+						path: "attachment.bin",
+						bytes: attachmentBytes,
+						mediaType: "application/octet-stream",
+						sha256: "b".repeat(64),
+					},
+				],
+			});
+			return snapshot.entries;
+		};
+		const remainingBytes = 12 * 1024 * 1024;
+		expect(admitHeads(remainingBytes)).toHaveLength(46);
+		expect(() => admitHeads(remainingBytes + 1)).toThrow(HeadTextLimitError);
+	});
+
+	it("rejects unsafe declared arithmetic and oversized detached snapshots", () => {
+		const selected = new CataloguePage(storageId, origin, { scope: "global", query: "body" });
+		const [version] = publishedManifest().versions;
+		expect(() => {
+			new CatalogueTextSnapshot(selected).add(summary(1), "overflow", {
+				...version,
+				files: [
+					{ path: "index.html", bytes: 0, mediaType: "text/html", sha256: "a".repeat(64) },
+					{ path: "attachment", bytes: Number.MAX_SAFE_INTEGER, mediaType: "text/plain", sha256: "b".repeat(64) },
+				],
+			});
+		}).toThrow(HeadTextLimitError);
+		const snapshot = new CatalogueTextSnapshot(selected);
+		expect(() => {
+			for (let number = 1; number <= 64; number += 1) {
+				snapshot.add({ ...summary(number), description: "x".repeat(65_536) }, String(number));
+			}
+		}).toThrow(HeadTextLimitError);
+	});
+
+	it("normalises query whitespace and binds text matches to persisted generation, not cache state", () => {
+		const first = new CataloguePage(storageId, origin, { scope: "global", query: " BODY  text ", limit: 1 });
+		first.add(summary(1), "one", "body text");
+		first.add(summary(2), "two", "body text");
+		const result = first.finish();
+		assert.ok(result.nextCursor !== undefined);
+		const second = new CataloguePage(storageId, origin, {
+			scope: "global",
+			query: " BODY  text ",
+			cursor: result.nextCursor,
+		});
+		second.add(summary(1), "one", "body text");
+		second.add(summary(2), "two", "body text");
+		expect(second.finish()).toStrictEqual({ items: [summary(2)] });
+	});
+});
 
 describe("artefact catalogue metadata pages", () => {
 	it("returns ascending detached pages independent of native enumeration order and page size", () => {

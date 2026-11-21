@@ -10,6 +10,7 @@ import { catalogueCommand as presentCatalogueCommand } from "../../src/pi/artefa
 import type { CatalogueClient, CatalogueResult } from "../../src/pi/artefact-catalogue-command.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
+import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { nativeCatalogueViewport } from "../harness/pi-native-catalogue-viewport.ts";
 import { nativeSelector } from "../harness/pi-native-selector.ts";
@@ -86,8 +87,8 @@ function dialogs(choices: readonly (string | undefined)[], queries: readonly (st
 	return { value, calls, signals, notifications };
 }
 
-const actions = ["Refresh / first page", "Search titles/descriptions", "Change origin scope", "Close"];
-const emptyTitle = "Artefacts — session origins\nAll titles/descriptions\nNo artefacts in this origin scope.";
+const actions = ["Refresh / first page", "Search catalogue text", "Change origin scope", "Close"];
+const emptyTitle = "Artefacts — session origins\nAll artefacts\nNo artefacts in this origin scope.";
 
 function summary(): ArtefactSummary {
 	const parsed = parseIdentifier("artefact", "artefact_00000000-0000-4000-8000-000000000001");
@@ -186,6 +187,17 @@ describe("artefact catalogue command", () => {
 		expect(source.state).toStrictEqual({ disposed: false, inputs: [] });
 	});
 
+	it("reports bounded text work as unavailable with an actionable message, not an empty page", async () => {
+		const error = new HeadTextLimitError();
+		const source = client(() => Promise.reject(error));
+		await expect(catalogueCommand('{"query":"body"}', () => source.value)).resolves.toStrictEqual({
+			schemaVersion: 1,
+			ok: false,
+			error: { code: "unavailable", message: error.message },
+		});
+		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "body", limit: 20 }] });
+	});
+
 	it("distinguishes stale pages and disposes its client", async () => {
 		const source = client(() => Promise.reject(new CatalogueCursorError()));
 		await expect(catalogueCommand('{"cursor":"old"}', () => source.value)).resolves.toStrictEqual({
@@ -199,7 +211,7 @@ describe("artefact catalogue command", () => {
 	it("shows empty, searched and refreshed states and resets the cursor on scope/query changes", async () => {
 		const source = client();
 		const ui = dialogs(
-			["Search titles/descriptions", "Change origin scope", "workspace", "Refresh / first page", "Close"],
+			["Search catalogue text", "Change origin scope", "workspace", "Refresh / first page", "Close"],
 			["multi word"],
 		);
 		await expect(catalogueCommand("", () => source.value, ui.value)).resolves.toBeUndefined();
@@ -215,7 +227,7 @@ describe("artefact catalogue command", () => {
 		expect(ui.calls).toStrictEqual([
 			{ title: emptyTitle, options: actions },
 			{
-				title: "Artefacts — session origins\nSearch: multi word\nNo matching titles or descriptions.",
+				title: "Artefacts — session origins\nSearch: multi word\nNo matching catalogue text.",
 				options: actions,
 			},
 			{
@@ -223,11 +235,11 @@ describe("artefact catalogue command", () => {
 				options: ["session", "workspace", "global"],
 			},
 			{
-				title: "Artefacts — workspace origins\nSearch: multi word\nNo matching titles or descriptions.",
+				title: "Artefacts — workspace origins\nSearch: multi word\nNo matching catalogue text.",
 				options: actions,
 			},
 			{
-				title: "Artefacts — workspace origins\nSearch: multi word\nNo matching titles or descriptions.",
+				title: "Artefacts — workspace origins\nSearch: multi word\nNo matching catalogue text.",
 				options: actions,
 			},
 		]);
@@ -284,12 +296,12 @@ describe("artefact catalogue command", () => {
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(ui.calls).toStrictEqual([
 			{
-				title: "Artefacts — session origins\nAll titles/descriptions\nItems 1–1: select for metadata",
+				title: "Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
 				options: ["1. Example — unpublished", ...actions],
 			},
 			{ title: "Details · PgUp/PgDn to scroll", options: ["Back", "Close"] },
 			...reopened.map(() => ({
-				title: "Artefacts — session origins\nAll titles/descriptions\nItems 1–1: select for metadata",
+				title: "Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
 				options: ["1. Example — unpublished", ...actions],
 			})),
 		]);
@@ -500,7 +512,7 @@ describe("artefact catalogue command", () => {
 			const choices = {
 				metadata: "1. Example — unpublished",
 				page: "Next page",
-				search: "Search titles/descriptions",
+				search: "Search catalogue text",
 				scope: "Change origin scope",
 			};
 			const notifications: unknown[] = [];
@@ -769,7 +781,7 @@ describe("artefact catalogue command", () => {
 	it("keeps cancellation and an invalid search on the current page without new reads", async () => {
 		const source = client();
 		const ui = dialogs(
-			["Search titles/descriptions", "Change origin scope", undefined, "Search titles/descriptions", "Close"],
+			["Search catalogue text", "Change origin scope", undefined, "Search catalogue text", "Close"],
 			[undefined, "x".repeat(1025)],
 		);
 		await catalogueCommand("", () => source.value, ui.value);

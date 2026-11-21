@@ -1,5 +1,6 @@
 /// <reference lib="esnext.error" />
 
+import { Buffer } from "node:buffer";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -37,13 +38,20 @@ import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.t
 import { referenceRef } from "../domain/retained-reference.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
-import { CataloguePage, readCatalogue, readCatalogueInventory } from "../storage/artefact-catalogue.ts";
+import {
+	CatalogueCursorError,
+	CataloguePage,
+	readCatalogue,
+	readCatalogueInventory,
+	readCatalogueTextSnapshot,
+} from "../storage/artefact-catalogue.ts";
 import type { CatalogueOrigin } from "../storage/artefact-catalogue.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../storage/binding-checkouts.ts";
 import type { BindingCheckoutGate } from "../storage/binding-checkouts.ts";
 import { BindingCreates } from "../storage/binding-creates.ts";
 import type { BindingCreateOptions } from "../storage/binding-creates.ts";
+import { CatalogueHeadText, HEAD_TEXT_SOURCE_BYTES, HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { CopyAttachments } from "../storage/copy-attachments.ts";
 import type { CopyAttachmentNamespace } from "../storage/copy-attachments.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
@@ -66,6 +74,7 @@ import { ReferenceAttachments } from "../storage/reference-attachments.ts";
 import type { ReferenceAttachmentNamespace } from "../storage/reference-attachments.ts";
 import { readArtefactManifest } from "../storage/retained-reference-metadata.ts";
 import { mapDrained } from "../storage/sealed-tree-io.ts";
+import type { TreeReadIo } from "../storage/sealed-tree.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { VersionPage } from "../storage/version-pages.ts";
 import { recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
@@ -73,6 +82,7 @@ import { recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
 export interface AuthoringOptions extends BindingCreateOptions {
 	readonly loadLibraries?: () => Promise<OfflineLibraryCatalogue>;
 	readonly publication?: PublicationOptions;
+	readonly catalogueTextReadIo?: TreeReadIo;
 }
 
 export function authoringBinding(record: AuthoringRecord): BindingSnapshot {
@@ -213,6 +223,7 @@ export class AuthoringService {
 	readonly #namespace: PublicationNamespace;
 	readonly #referenceNamespace: ReferenceAttachmentNamespace | undefined;
 	readonly #copyNamespace: CopyAttachmentNamespace | undefined;
+	readonly #headText = new CatalogueHeadText();
 
 	constructor(
 		root: StoreRoot,
@@ -572,19 +583,63 @@ export class AuthoringService {
 		if (context.signal.aborted) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
-		return this.#root.run(
-			(scope) =>
-				this.#locked(scope, () =>
-					readCatalogue(
-						this.#root,
-						this.#namespace,
-						this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-						page,
-						scope,
-					),
-				),
-			signal,
-		);
+		return this.#root.run(async (scope) => {
+			const limits = this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS;
+			if (!page.searchesText) {
+				return this.#locked(scope, () => readCatalogue(this.#root, this.#namespace, limits, page, scope));
+			}
+			const snapshot = await this.#locked(scope, () =>
+				readCatalogueTextSnapshot(this.#root, this.#namespace, limits, page, scope),
+			);
+			const requireActive = (): void => {
+				if (scope.signal?.aborted === true) {
+					throw new LockCancelledError(this.#root.path);
+				}
+			};
+			const reads = new PublishedReads(this.#root, this.#options.catalogueTextReadIo);
+			let extractedBytes = 0;
+			await pMap(
+				snapshot.entries,
+				async (entry) => {
+					requireActive();
+					let text = "";
+					if (entry.version) {
+						const checked = await reads.read(
+							{
+								ref: entry.version.ref,
+								paths: ["index.html"],
+								limitBytes: Math.min(HEAD_TEXT_SOURCE_BYTES, this.#root.modelLimits.versionBytes),
+							},
+							scope,
+						);
+						requireActive();
+						if (!isDeepStrictEqual(checked.version, entry.version)) {
+							throw new CatalogueCursorError();
+						}
+						text = this.#headText.text(this.#root.identity.storageId, checked);
+						extractedBytes += Buffer.byteLength(text);
+						if (extractedBytes > 8_388_608) {
+							throw new HeadTextLimitError();
+						}
+					}
+					requireActive();
+					page.add(entry.summary, "", text);
+				},
+				{ concurrency: 1 },
+			);
+			return this.#locked(scope, async () => {
+				const current = await readCatalogueTextSnapshot(this.#root, this.#namespace, limits, page, scope);
+				requireActive();
+				if (snapshot.generation !== current.generation) {
+					throw new CatalogueCursorError();
+				}
+				const result = page.finish(snapshot.generation);
+				if (Buffer.byteLength(JSON.stringify(result)) > 4_194_304) {
+					throw new HeadTextLimitError();
+				}
+				return result;
+			});
+		}, signal);
 	}
 
 	publishedContentUsage(

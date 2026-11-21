@@ -4,6 +4,7 @@ import type { ArtefactSummary, Page, Scope, VersionInfo } from "../api/types.ts"
 import { InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
+import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
 import { validateArtefactToolOutput } from "./artefact-tool-schema.ts";
@@ -78,6 +79,9 @@ function failure(error: unknown): CatalogueResult {
 				message: "Use /artefacts list [JSON object with scope, query and cursor]; query is at most 1024 UTF-8 bytes.",
 			},
 		};
+	}
+	if (error instanceof HeadTextLimitError) {
+		return { schemaVersion: 1, ok: false, error: { code: "unavailable", message: error.message } };
 	}
 	if (error instanceof CatalogueCursorError) {
 		return {
@@ -292,7 +296,7 @@ async function browse(
 		),
 	);
 	const emptyState =
-		selection.query === "" ? "No artefacts in this origin scope." : "No matching titles or descriptions.";
+		selection.query.trim() === "" ? "No artefacts in this origin scope." : "No matching catalogue text.";
 	const state =
 		page.items.length === 0 ? emptyState : `Items ${offset + 1}–${offset + visible.length}: select for metadata`;
 	const navigation: string[] = [];
@@ -306,8 +310,8 @@ async function browse(
 	}
 	checkOrigin(client);
 	const action = await ui.select(
-		`Artefacts — ${selection.scope} origins\n${selection.query === "" ? "All titles/descriptions" : `Search: ${terminalPreview(selection.query, 24)}`}\n${state}`,
-		[...labels, ...navigation, "Refresh / first page", "Search titles/descriptions", "Change origin scope", "Close"],
+		`Artefacts — ${selection.scope} origins\n${selection.query.trim() === "" ? "All artefacts" : `Search: ${terminalPreview(selection.query, 24)}`}\n${state}`,
+		[...labels, ...navigation, "Refresh / first page", "Search catalogue text", "Change origin scope", "Close"],
 		{ signal: client.signal },
 	);
 	checkOrigin(client);
@@ -330,8 +334,8 @@ async function browse(
 		return browse(client, { ...selection, cursor: page.nextCursor }, ui);
 	} else if (action === "Refresh / first page") {
 		return browse(client, { scope: selection.scope, query: selection.query }, ui);
-	} else if (action === "Search titles/descriptions") {
-		const query = await ui.input("Case-insensitive title/description search (empty clears)", selection.query, {
+	} else if (action === "Search catalogue text") {
+		const query = await ui.input("Title, description or static head body text (empty clears)", selection.query, {
 			signal: client.signal,
 		});
 		checkOrigin(client);

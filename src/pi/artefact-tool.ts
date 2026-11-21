@@ -25,6 +25,7 @@ import {
 } from "../service/authoring-service.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
+import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from "../storage/errors.ts";
 import { PublicationOperationLimitError, PublicationOperationMissingError } from "../storage/publication-namespace.ts";
 import { PublishedReferenceMissingError } from "../storage/retained-reference-metadata.ts";
@@ -101,6 +102,9 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 			retryable: false,
 			...identity,
 		};
+	}
+	if (error instanceof HeadTextLimitError) {
+		return { code: "unavailable", message: error.message, retryable: false, ...identity };
 	}
 	if (error instanceof InputValidationError) {
 		return { code: "invalid_input", message: "Invalid artefact tool input.", retryable: false, ...identity };
@@ -351,7 +355,7 @@ export function registerArtefactTool(
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
 		description:
-			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, read published content, or open an exact publication in an inert escaped-source viewer (static only). Optional launch requests use the host opener when available. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
+			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, read published content, or open an exact publication in an inert escaped-source viewer (static only). Optional launch requests use the host opener when available. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",
