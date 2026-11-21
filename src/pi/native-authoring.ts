@@ -69,6 +69,7 @@ export function registerNativePiAuthoring(
 			return {
 				signal: signal === undefined ? client.signal : AbortSignal.any([client.signal, signal]),
 				list: client.list,
+				versions: client.versions,
 				publishedContentUsage: client.publishedContentUsage,
 				dispose: client.dispose,
 				isOriginActive: () => {

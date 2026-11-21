@@ -1,10 +1,11 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
-import type { ArtefactSummary, Page, Scope } from "../api/types.ts";
+import type { ArtefactSummary, Page, Scope, VersionInfo } from "../api/types.ts";
 import { InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
+import { VersionCursorError } from "../storage/version-pages.ts";
 import { validateArtefactToolOutput } from "./artefact-tool-schema.ts";
 import type { AuthoringClient } from "./authoring-runtime.ts";
 
@@ -12,7 +13,7 @@ class CataloguePresentationError extends Error {
 	override readonly name = "CataloguePresentationError";
 }
 
-export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "dispose"> & {
+export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "versions" | "dispose"> & {
 	readonly isOriginActive: () => boolean;
 };
 type CatalogueUi = Pick<ExtensionUIContext, "select" | "input" | "notify">;
@@ -135,6 +136,129 @@ function summaryText(item: ArtefactSummary): string {
 	return `${terminalText(item.title)}\n${terminalText(item.description)}\nArtefact: ${item.id}\nFormat: ${item.format}\nOrigin session: ${terminalText(item.sessionId)}\nOrigin workspace: ${terminalText(item.workspaceId)}\nVersions: ${item.versionCount}\n${item.head ? `Published catalogue head: v${item.head.version} (not a binding selection)\nCatalogue head artefact: ${item.head.artefactId}` : "Unpublished; no catalogue head"}`;
 }
 
+const VERSION_PAGE_LIMIT = 4;
+type DetailExit = "Back" | "Close";
+
+async function readVersionsPage(
+	client: CatalogueClient,
+	artefactId: ArtefactSummary["id"],
+	cursor: string | undefined,
+): Promise<Page<VersionInfo>> {
+	checkOrigin(client);
+	try {
+		const page = await client.versions(
+			{ artefactId, limit: VERSION_PAGE_LIMIT, ...(cursor === undefined ? {} : { cursor }) },
+			{ signal: client.signal },
+		);
+		checkOrigin(client);
+		validateArtefactToolOutput({ schemaVersion: 1, ok: true, action: "versions", value: page });
+		if (
+			page.items.length > VERSION_PAGE_LIMIT ||
+			page.items.some(
+				({ ref }, index) => ref.artefactId !== artefactId || ref.version <= (page.items[index - 1]?.ref.version ?? 0),
+			) ||
+			(page.nextCursor !== undefined &&
+				(page.nextCursor === "" || page.nextCursor === cursor || page.items.length === 0))
+		) {
+			throw new CataloguePresentationError("Version history returned inconsistent pagination");
+		}
+		return page;
+	} catch (error) {
+		if (error instanceof InputValidationError) {
+			throw new CataloguePresentationError("Version history could not be checked", { cause: error });
+		}
+		throw errorCause(error);
+	}
+}
+
+async function showVersion(client: CatalogueClient, version: VersionInfo, ui: CatalogueUi): Promise<DetailExit> {
+	const fileCount = version.files.length;
+	const declaredBytes = version.files.reduce((bytes, file) => bytes + BigInt(file.bytes), 0n);
+	checkOrigin(client);
+	ui.notify(
+		[
+			`Immutable ref: ${version.ref.artefactId} v${version.ref.version}`,
+			`Title: ${terminalText(version.title)}`,
+			`Version description: ${terminalText(version.versionDescription)}`,
+			`Published at: ${version.createdAt}`,
+			`Declared inventory: ${fileCount} file${fileCount === 1 ? "" : "s"}`,
+			`Declared logical payload bytes: ${declaredBytes}`,
+		].join("\n"),
+		"info",
+	);
+	checkOrigin(client);
+	const action = await ui.select("Version details · PgUp/PgDn to scroll", ["Back", "Close"], { signal: client.signal });
+	checkOrigin(client);
+	return action === "Back" ? "Back" : "Close";
+}
+
+async function browseVersions(
+	client: CatalogueClient,
+	artefactId: ArtefactSummary["id"],
+	ui: CatalogueUi,
+	cursor?: string,
+	currentPage?: Page<VersionInfo>,
+): Promise<DetailExit> {
+	let page = currentPage;
+	if (page === undefined) {
+		try {
+			page = await readVersionsPage(client, artefactId, cursor);
+		} catch (error) {
+			checkOrigin(client);
+			if (!(error instanceof VersionCursorError) || cursor === undefined) {
+				throw error;
+			}
+			ui.notify("Version cursor is invalid or stale; restarting from the first page.", "warning");
+			return browseVersions(client, artefactId, ui);
+		}
+	}
+	const labels = page.items.map((version) => terminalPreview(`v${version.ref.version} — ${version.title}`, 34));
+	const options = [
+		...labels,
+		...(page.nextCursor === undefined ? [] : ["Next page"]),
+		...(cursor === undefined ? [] : ["First page"]),
+		"Back",
+		"Close",
+	];
+	checkOrigin(client);
+	const action = await ui.select(
+		page.items.length === 0 ? "No published versions" : "Version history · select for metadata",
+		options,
+		{ signal: client.signal },
+	);
+	checkOrigin(client);
+	const version = action === undefined ? undefined : page.items[labels.indexOf(action)];
+	if (version !== undefined) {
+		return (await showVersion(client, version, ui)) === "Back"
+			? browseVersions(client, artefactId, ui, cursor, page)
+			: "Close";
+	}
+	if (action === "Next page" && page.nextCursor !== undefined) {
+		return browseVersions(client, artefactId, ui, page.nextCursor);
+	}
+	if (action === "First page" && cursor !== undefined) {
+		return browseVersions(client, artefactId, ui);
+	}
+	return action === "Back" ? "Back" : "Close";
+}
+
+async function browseArtefactDetail(
+	client: CatalogueClient,
+	item: ArtefactSummary,
+	ui: CatalogueUi,
+): Promise<DetailExit> {
+	const options = item.head === undefined ? ["Back", "Close"] : ["Back", "Version history", "Close"];
+	checkOrigin(client);
+	ui.notify(summaryText(item), "info");
+	checkOrigin(client);
+	const action = await ui.select("Details · PgUp/PgDn to scroll", options, { signal: client.signal });
+	checkOrigin(client);
+	if (action !== "Version history" || item.head === undefined) {
+		return action === "Back" ? "Back" : "Close";
+	}
+	return (await browseVersions(client, item.id, ui)) === "Back" ? browseArtefactDetail(client, item, ui) : "Close";
+}
+
 async function browse(
 	client: CatalogueClient,
 	initial: Selection,
@@ -193,12 +317,7 @@ async function browse(
 	const index = labels.indexOf(action);
 	const item = visible[index];
 	if (item) {
-		ui.notify(summaryText(item), "info");
-		const detailAction = await ui.select("Details · PgUp/PgDn to scroll", ["Back", "Close"], {
-			signal: client.signal,
-		});
-		checkOrigin(client);
-		if (detailAction === "Back") {
+		if ((await browseArtefactDetail(client, item, ui)) === "Back") {
 			return browse(client, selection, ui, page, offset);
 		}
 		return;

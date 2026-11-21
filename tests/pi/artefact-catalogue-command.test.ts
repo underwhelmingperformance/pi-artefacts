@@ -4,11 +4,13 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
-import type { ArtefactSummary } from "../../src/api/types.ts";
+import type { ArtefactSummary, Page, VersionInfo } from "../../src/api/types.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { catalogueCommand as presentCatalogueCommand } from "../../src/pi/artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "../../src/pi/artefact-catalogue-command.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
+import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { nativeCatalogueViewport } from "../harness/pi-native-catalogue-viewport.ts";
 import { nativeSelector } from "../harness/pi-native-selector.ts";
 
@@ -29,12 +31,17 @@ async function catalogueCommand(
 	return result;
 }
 
-function client(list: CatalogueClient["list"] = () => Promise.resolve({ items: [] })) {
+function client(
+	list: CatalogueClient["list"] = () => Promise.resolve({ items: [] }),
+	versions: (input: unknown) => Promise<Page<VersionInfo>> = () => Promise.resolve({ items: [] }),
+) {
 	const controller = new AbortController();
 	const state = { disposed: false, inputs: [] as unknown[] };
+	const versionReads: { readonly input: unknown; readonly options: unknown }[] = [];
 	const origin = { active: true };
 	return {
 		state,
+		versionReads,
 		controller,
 		origin,
 		value: {
@@ -43,6 +50,10 @@ function client(list: CatalogueClient["list"] = () => Promise.resolve({ items: [
 			list: (input: unknown) => {
 				state.inputs.push(input);
 				return list(input);
+			},
+			versions: (input: unknown, options: unknown) => {
+				versionReads.push({ input, options });
+				return versions(input);
 			},
 			dispose: () => {
 				state.disposed = true;
@@ -92,6 +103,29 @@ function summary(): ArtefactSummary {
 	};
 }
 
+function versionInfo(version = 1): VersionInfo {
+	return {
+		ref: { artefactId: summary().id, version },
+		title: "Earlier title",
+		versionDescription: "Earlier description",
+		createdAt: "2026-01-02T03:04:05.000Z",
+		files: [{ path: "index.html", mediaType: "text/html", bytes: 11, sha256: "1".repeat(64) }],
+		sha256: "2".repeat(64),
+		libraryBundleId: "3".repeat(64),
+	};
+}
+
+function otherVersionInfo(): VersionInfo {
+	const otherArtefact = parseIdentifier("artefact", "artefact_00000000-0000-4000-8000-000000000002");
+	assert.ok(otherArtefact.ok);
+	return { ...versionInfo(), ref: { artefactId: otherArtefact.value, version: 1 } };
+}
+
+function publishedSummary(): ArtefactSummary {
+	const item = summary();
+	return { ...item, head: { artefactId: item.id, version: 7 }, versionCount: 7 };
+}
+
 type SelectorState = "unpublished" | "published" | "empty";
 const selectorStates: readonly SelectorState[] = ["unpublished", "published", "empty"];
 
@@ -134,6 +168,7 @@ describe("artefact catalogue command", () => {
 		'"global"',
 		'{"scope":"branch"}',
 		'{"limit":100}',
+		'{"versionCursor":"unsupported"}',
 		'{"query":1}',
 		JSON.stringify({ query: "é".repeat(513) }),
 		'{"cursor":""}',
@@ -266,18 +301,25 @@ describe("artefact catalogue command", () => {
 		[40, 80, 120].flatMap((width) => {
 			const item = summary();
 			return [
-				{ width, base: item, label: "unpublished", status: "Unpublished; no catalogue head" },
+				{
+					width,
+					base: item,
+					label: "unpublished",
+					status: "Unpublished; no catalogue head",
+					detail: ["Back", "Close"],
+				},
 				{
 					width,
 					base: { ...item, head: { artefactId: item.id, version: 123 }, versionCount: 123 },
 					label: "v123",
+					detail: ["Back", "Version history", "Close"],
 					status: `Published catalogue head: v123 (not a binding selection)\nCatalogue head artefact: ${item.id}`,
 				},
 			];
 		}),
 	)(
 		"reads complete $label details with a compact dock in Pi's composed $width × 24 fullscreen layout",
-		async ({ width, base, label, status }) => {
+		async ({ width, base, label, status, detail }) => {
 			vi.useFakeTimers();
 			const item = { ...base, description: `Description ${"readable 界 ".repeat(30)}` };
 			const source = client(() => Promise.resolve({ items: [item] }));
@@ -318,12 +360,14 @@ describe("artefact catalogue command", () => {
 							screen.frame().map((line) => line.replaceAll("│", "").replaceAll("┃", "").trimEnd()),
 						);
 						expect(bottom.filter((line) => !returned.has(line))).toStrictEqual([]);
-						screen.key("\n");
-						screen.key("j");
-						screen.key("\n");
-						screen.key("k");
+						expect(options).toStrictEqual(detail);
+						for (const option of detail) {
+							screen.key("\n");
+							expect(selections.at(-1)).toBe(option);
+							screen.key("j");
+						}
 						screen.key("\u001B");
-						expect(selections).toStrictEqual(["Back", "Close", "cancelled"]);
+						expect(selections).toStrictEqual([...detail, "cancelled"]);
 						return "Close";
 					} finally {
 						screen.dispose();
@@ -483,8 +527,218 @@ describe("artefact catalogue command", () => {
 		},
 	);
 
-	it("returns only one page in machine mode, with the supplied cursor", async () => {
-		const item = summary();
+	it("restarts version history without a cursor after a stale continuation", async () => {
+		const item = publishedSummary();
+		const version = versionInfo();
+		const reads = [
+			() => Promise.resolve({ items: [version], nextCursor: "opaque first cursor" }),
+			() => {
+				throw new VersionCursorError();
+			},
+			() => Promise.resolve({ items: [version], nextCursor: "opaque fresh cursor" }),
+			() => Promise.resolve({ items: [versionInfo(2)] }),
+		];
+		const source = client(
+			() => Promise.resolve({ items: [item] }),
+			() => {
+				const read = reads.shift();
+				assert.ok(read);
+				return read();
+			},
+		);
+		const ui = dialogs(["1. Example — v7", "Version history", "Next page", "Next page", "Close"]);
+		await catalogueCommand("", () => source.value, ui.value);
+		const page = { artefactId: item.id, limit: 4 };
+		expect(source.versionReads).toStrictEqual(
+			[page, { ...page, cursor: "opaque first cursor" }, page, { ...page, cursor: "opaque fresh cursor" }].map(
+				(input) => ({ input, options: { signal: source.controller.signal } }),
+			),
+		);
+		expect(ui.calls.slice(2).map(({ options }) => options)).toStrictEqual([
+			["v1 — Earlier title", "Next page", "Back", "Close"],
+			["v1 — Earlier title", "Next page", "Back", "Close"],
+			["v2 — Earlier title", "First page", "Back", "Close"],
+		]);
+		expect(ui.notifications.slice(1)).toStrictEqual([
+			{ message: "Version cursor is invalid or stale; restarting from the first page.", type: "warning" },
+		]);
+		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "", limit: 20 }] });
+	});
+
+	it.each([
+		{ kind: "schema-invalid", items: [{ ...versionInfo(), createdAt: "not a timestamp" }] },
+		{ kind: "oversized", items: [1, 2, 3, 4, 5].map((number) => versionInfo(number)) },
+		{ kind: "out-of-lineage", items: [otherVersionInfo()] },
+		{ kind: "duplicate", items: [versionInfo(), versionInfo()] },
+	])("rejects $kind version page output before presentation", async ({ items }) => {
+		const item = publishedSummary();
+		const source = client(
+			() => Promise.resolve({ items: [item] }),
+			() => Promise.resolve({ items }),
+		);
+		const ui = dialogs(["1. Example — v7", "Version history", "Close"]);
+		await catalogueCommand("", () => source.value, ui.value);
+		expect(ui.calls.map(({ options }) => options)).toStrictEqual([
+			["1. Example — v7", ...actions],
+			["Back", "Version history", "Close"],
+		]);
+		expect(ui.notifications.slice(1)).toStrictEqual([
+			{ message: "Catalogue could not be read. No empty result has been substituted.", type: "error" },
+		]);
+	});
+
+	it("does not mistake unsupported version pagination for invalid /artefacts list arguments", async () => {
+		const source = client(
+			() => Promise.resolve({ items: [publishedSummary()] }),
+			() => Promise.reject(new InputValidationError("Unsupported version pagination")),
+		);
+		const ui = dialogs(["1. Example — v7", "Version history"]);
+		await catalogueCommand("", () => source.value, ui.value);
+		expect(ui.notifications.slice(1)).toStrictEqual([
+			{ message: "Catalogue could not be read. No empty result has been substituted.", type: "error" },
+		]);
+	});
+
+	it.each([
+		{ choices: ["1. Example — v7", "Version history"], reads: 0, stage: "opening history" },
+		{ choices: ["1. Example — v7", "Version history", "Next page"], reads: 1, stage: "paging history" },
+		{ choices: ["1. Example — v7", "Version history", "v1 — Earlier title"], reads: 1, stage: "opening a version" },
+	])("does not act on replies to cancelled selections when $stage", async ({ choices, reads }) => {
+		const source = client(
+			() => Promise.resolve({ items: [publishedSummary()] }),
+			() => Promise.resolve({ items: [versionInfo()], nextCursor: "opaque cursor" }),
+		);
+		const ui = dialogs(choices);
+		const pending = Promise.withResolvers<string>();
+		const entered = Promise.withResolvers<"selected">();
+		const handlers = [
+			...choices.slice(0, -1).map(() => (result: Promise<string | undefined>) => result),
+			() => {
+				entered.resolve("selected");
+				return pending.promise;
+			},
+		];
+		const command = catalogueCommand("", () => source.value, {
+			...ui.value,
+			select: (title, options, opts) => {
+				const choose = handlers.shift();
+				assert.ok(choose);
+				return choose(ui.value.select(title, options, opts));
+			},
+		});
+		await expect(Promise.race([entered.promise, command])).resolves.toBe("selected");
+		source.controller.abort();
+		const action = choices.at(-1);
+		assert.ok(action !== undefined);
+		pending.resolve(action);
+		await command;
+		expect({
+			reads: source.versionReads.length,
+			notifications: ui.notifications.length,
+			calls: ui.calls.length,
+		}).toStrictEqual({
+			reads,
+			notifications: 1,
+			calls: choices.length,
+		});
+		expect(ui.signals.every((signal) => signal === source.controller.signal)).toBe(true);
+	});
+
+	it("keeps version choices and complete metadata readable in Pi's composed 40 × 24 fullscreen layout", async () => {
+		vi.useFakeTimers();
+		try {
+			const item = publishedSummary();
+			const version = {
+				...versionInfo(Number.MAX_SAFE_INTEGER),
+				title: "界".repeat(100),
+				versionDescription: `${"Description 界 ".repeat(30)}\u001B[31m\n`,
+			};
+			const reads: Page<VersionInfo>[] = [
+				{ items: [versionInfo()], nextCursor: "first cursor" },
+				{
+					items: [
+						version,
+						{ ...version, ref: { ...version.ref, version: version.ref.version - 1 } },
+						{ ...version, ref: { ...version.ref, version: version.ref.version - 2 } },
+						{ ...version, ref: { ...version.ref, version: version.ref.version - 3 } },
+					].toReversed(),
+					nextCursor: "second cursor",
+				},
+			];
+			const source = client(
+				() => Promise.resolve({ items: [item] }),
+				() => {
+					const page = reads.shift();
+					assert.ok(page);
+					return Promise.resolve(page);
+				},
+			);
+			const notifications: string[] = [];
+			const errors: unknown[] = [];
+			const inspect = async (title: string, options: readonly string[]) => {
+				const selected: string[] = [];
+				const renderer = await nativeSelector(title, options, (option) => {
+					selected.push(option);
+				});
+				const message = notifications.at(-1);
+				assert.ok(message !== undefined);
+				const screen = await nativeCatalogueViewport(message, renderer, 40);
+				try {
+					const seen = [...screen.frame()];
+					for (let remaining = screen.metadataLines.length; remaining > 0; remaining--) {
+						screen.key("\u001B[5~");
+						seen.push(...screen.frame());
+					}
+					for (const option of options) {
+						expect(renderer.render(40).length).toBeLessThanOrEqual(24);
+						screen.key("\n");
+						screen.key("j");
+						expect(selected.at(-1)).toBe(option);
+					}
+					const readableLines = new Set(seen.map((line) => line.replaceAll("│", "").replaceAll("┃", "").trimEnd()));
+					expect(screen.metadataLines.filter((line) => !readableLines.has(line))).toStrictEqual([]);
+					return selected[3];
+				} finally {
+					screen.dispose();
+					renderer.dispose();
+				}
+			};
+			const handlers = [
+				(_title: string, options: readonly string[]) => Promise.resolve(options[0]),
+				() => Promise.resolve("Version history"),
+				() => Promise.resolve("Next page"),
+				inspect,
+				async (title: string, options: readonly string[]) => {
+					await inspect(title, options);
+					return "Close";
+				},
+			];
+			await catalogueCommand("", () => source.value, {
+				input: () => Promise.reject(new Error("No input expected")),
+				notify: (message) => {
+					notifications.push(message);
+				},
+				select: (title, options) => {
+					const handler = handlers.shift();
+					assert.ok(handler);
+					return handler(title, options).catch((error: unknown) => {
+						errors.push(error);
+						throw error;
+					});
+				},
+			});
+			expect(errors).toStrictEqual([]);
+			expect(handlers).toStrictEqual([]);
+			expect(notifications.slice(1)).toStrictEqual([
+				`Immutable ref: ${version.ref.artefactId} v${version.ref.version}\nTitle: ${version.title}\nVersion description: ${"Description 界 ".repeat(30)}\\u001b[31m\\u000a\nPublished at: ${version.createdAt}\nDeclared inventory: 1 file\nDeclared logical payload bytes: 11`,
+			]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("returns only one catalogue page in machine mode, with the supplied cursor and no history read", async () => {
+		const item = publishedSummary();
 		const source = client(() => Promise.resolve({ items: [item], nextCursor: "next" }));
 		await expect(catalogueCommand('{"scope":"global","cursor":"previous"}', () => source.value)).resolves.toStrictEqual(
 			{
@@ -499,6 +753,7 @@ describe("artefact catalogue command", () => {
 			disposed: true,
 			inputs: [{ scope: "global", query: "", cursor: "previous", limit: 20 }],
 		});
+		expect(source.versionReads).toStrictEqual([]);
 	});
 
 	it.each([undefined, "Close"])("disposes on native dialog exit: %s", async (choice) => {

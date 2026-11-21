@@ -32,8 +32,12 @@ scope, page through results, refresh to the first page and inspect details. Esca
 Cancelling the catalogue selector closes the catalogue. Selecting an artefact displays its metadata above a Back/Close
 prompt. Use Page Up and Page Down to scroll the fullscreen transcript. Back returns to the same page without rereading
 it. Close or Escape exits. Details show the title, description, artefact ID, format, origin session and workspace,
-version count and published catalogue head reference. If the artefact has no published version, the details say so.
-Browsing does not select a version, attach an artefact or create a draft.
+version count and published catalogue head reference. If the artefact has no published version, the details say so. For
+published artefacts, **Version history** pages through immutable metadata. Each version's details show its exact
+artefact ID and version number, publication title and description, UTC timestamp, declared file count and logical
+payload bytes. This inventory does not verify payload contents. If a continuation becomes stale, Pi warns and restarts
+history from its first page. Back returns from version details to the same history page, or from history to the artefact
+details. Browsing does not change a binding's selected version, attach an artefact or create a draft.
 
 The default **session** scope means artefacts originating in this session. **Workspace** means artefacts originating in
 the workspace identity supplied by the native host; **global** means all origins in the active store. These are

@@ -8,8 +8,9 @@ import type { ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { ArtefactSummary, BindingReceipt, Page } from "../../src/api/types.ts";
+import type { ArtefactSummary, BindingReceipt, BindingSnapshot, Page } from "../../src/api/types.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
+import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
@@ -25,7 +26,7 @@ const releases: (() => void)[] = [];
 
 async function fixture(
 	mode: "json" | "rpc" | "print" = "json",
-	options: Pick<NativePiAuthoringOptions, "storageRoot" | "composition" | "storeOptions"> & {
+	options: Pick<NativePiAuthoringOptions, "storageRoot" | "composition" | "storeOptions" | "createOptions"> & {
 		readonly workspaceId?: string;
 	} = {},
 ) {
@@ -90,6 +91,30 @@ function summary(
 
 function result(items: readonly ArtefactSummary[], scope = "session", query = "") {
 	return { schemaVersion: 1, ok: true, action: "list", selection: { scope, query }, value: { items } };
+}
+
+function publishHistoryVersion(
+	client: Readonly<AuthoringClient>,
+	binding: ReadonlyDeep<BindingSnapshot>,
+	number: number,
+) {
+	return client.publish(
+		{
+			bindingId: binding.id,
+			expectedBindingGeneration: binding.generation,
+			...(binding.selectedVersion ? { base_version: binding.selectedVersion.version } : {}),
+			title: `Title ${number}`,
+			versionDescription: `Description ${number}`,
+			source: {
+				kind: "files",
+				files: [
+					{ path: "index.html", content: { kind: "utf8", text: `<p>${number}</p>` } },
+					{ path: "note.txt", content: { kind: "utf8", text: "£" } },
+				],
+			},
+		},
+		{ operationId: newOperationId() },
+	);
 }
 
 function completedCatalogue(
@@ -1186,6 +1211,189 @@ describe("native catalogue command in released Pi", () => {
 			events: Array.from({ length: 3 }, () => ["message_start", "message_end"]).flat(),
 			errors: [],
 		});
+		value.unsubscribe();
+	});
+
+	it("browses immutable version history across real pages without selecting a binding or recording anything", async () => {
+		const timestamp = "2026-01-02T03:04:05.000Z";
+		const value = await fixture("json", { createOptions: { publication: { now: () => new Date(timestamp) } } });
+		const client = value.host.active().connect("history-fixture");
+		const created = await create(value.host, "Original lineage");
+		const first = await publishHistoryVersion(client, created.binding, 1);
+		const second = await publishHistoryVersion(client, first.binding, 2);
+		const third = await publishHistoryVersion(client, second.binding, 3);
+		const fourth = await publishHistoryVersion(client, third.binding, 4);
+		const latest = await publishHistoryVersion(client, fourth.binding, 5);
+		const reference = await client.attach(
+			{ mode: "reference", ref: first.version.ref, feedback: "consumer" },
+			{ operationId: newOperationId() },
+		);
+		const { session } = value.host.runtime;
+		const appends = [...value.host.appendCalls];
+		const branch = session.sessionManager.getBranch();
+		const bindings = await client.bindings();
+		const operations = await client.operations();
+		value.events.length = 0;
+		const notifications: unknown[] = [];
+		const selections: (readonly string[])[] = [];
+		const choices = [
+			(options: readonly string[]) => options[0],
+			...[
+				"Version history",
+				"v1 — Title 1",
+				"Back",
+				"Next page",
+				"v5 — Title 5",
+				"Back",
+				"First page",
+				"Back",
+				"Back",
+				"Close",
+			].map((action) => () => action),
+		];
+		assert.ok(value.state.ui);
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...value.state.ui,
+				select: (_title, options, opts) => {
+					assert.ok(opts?.signal);
+					assert.equal(opts.signal.aborted, false);
+					selections.push(options);
+					const choose = choices.shift();
+					assert.ok(choose);
+					const action = choose(options);
+					assert.ok(action !== undefined);
+					assert.equal(options.includes(action), true);
+					return Promise.resolve(action);
+				},
+				notify: (message, type) => {
+					notifications.push({ message, type });
+				},
+			},
+		});
+		await session.prompt("/artefacts list");
+		const detail = ["Back", "Version history", "Close"];
+		const history = ["v1 — Title 1", "v2 — Title 2", "v3 — Title 3", "v4 — Title 4", "Next page", "Back", "Close"];
+		const lastPage = ["v5 — Title 5", "First page", "Back", "Close"];
+		expect(selections.slice(1, -1)).toStrictEqual([
+			detail,
+			history,
+			["Back", "Close"],
+			history,
+			lastPage,
+			["Back", "Close"],
+			lastPage,
+			history,
+			detail,
+		]);
+		expect(selections.at(-1)).toStrictEqual(selections[0]);
+		const { artefactId } = first.version.ref;
+		const catalogueDetail = {
+			type: "info",
+			message: `Title 5\nDescription\nArtefact: ${artefactId}\nFormat: html\nOrigin session: ${session.sessionManager.getSessionId()}\nOrigin workspace: workspace\nVersions: 5\nPublished catalogue head: v5 (not a binding selection)\nCatalogue head artefact: ${artefactId}`,
+		};
+		const versionDetails = [first.version, latest.version].map((version) => ({
+			type: "info",
+			message: `Immutable ref: ${artefactId} v${version.ref.version}\nTitle: ${version.title}\nVersion description: ${version.versionDescription}\nPublished at: ${timestamp}\nDeclared inventory: 2 files\nDeclared logical payload bytes: 10`,
+		}));
+		expect(notifications).toStrictEqual([catalogueDetail, ...versionDetails, catalogueDetail]);
+		expect(reference.binding.selectedVersion).toStrictEqual(first.version.ref);
+		expect({
+			choices,
+			bindings: await client.bindings(),
+			operations: await client.operations(),
+			branch: session.sessionManager.getBranch(),
+			appends: value.host.appendCalls,
+			events: value.events,
+			results: value.results,
+			errors: value.host.errors,
+		}).toStrictEqual({ choices: [], bindings, operations, branch, appends, events: [], results: [], errors: [] });
+		value.unsubscribe();
+	});
+
+	it("discards pending version history before Pi completes tree lifecycle revocation", async () => {
+		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const treeEntered = Promise.withResolvers<void>();
+		const treeRelease = Promise.withResolvers<void>();
+		releases.push(() => {
+			release.resolve();
+			treeRelease.resolve();
+		});
+		class DelayedVersions extends AuthoringService {
+			override async versions(
+				context: ReadonlyDeep<Parameters<AuthoringService["versions"]>[0]>,
+				input: unknown,
+				options?: unknown,
+			) {
+				const page = await super.versions(context, input, options);
+				entered.resolve(context.signal);
+				await release.promise;
+				return page;
+			}
+		}
+		const value = await fixture("json", {
+			composition: {
+				createService: (root, options) =>
+					new DelayedVersions(root, { loadLibraries: loadOfflineLibraries, ...options }),
+			},
+		});
+		const { session } = value.host.runtime;
+		const anchor = session.sessionManager.appendCustomEntry("Earlier history anchor", {});
+		const created = await create(value.host, "Original lineage");
+		const client = value.host.active().connect("history-fixture");
+		await publishHistoryVersion(client, created.binding, 1);
+		const notifications: unknown[] = [];
+		const selections: (readonly string[])[] = [];
+		const handlers = [
+			(options: readonly string[]) => Promise.resolve(options[0]),
+			() => Promise.resolve("Version history"),
+		];
+		assert.ok(value.state.ui);
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...value.state.ui,
+				select: (_title, options) => {
+					selections.push(options);
+					const choose = handlers.shift();
+					assert.ok(choose);
+					return choose(options);
+				},
+				notify: (message, type) => {
+					notifications.push({ message, type });
+				},
+			},
+		});
+		value.host.controls.tree = async () => {
+			treeEntered.resolve();
+			await treeRelease.promise;
+		};
+		const command = session.prompt("/artefacts list");
+		const signal = await Promise.race([entered.promise, command]);
+		assert.ok(signal, "the command must reach the versions read");
+		const navigation = session.navigateTree(anchor);
+		await treeEntered.promise;
+		expect({ aborted: signal.aborted, leaf: session.sessionManager.getLeafId() }).toStrictEqual({
+			aborted: false,
+			leaf: anchor,
+		});
+		const appends = [...value.host.appendCalls];
+		const destination = session.sessionManager.getBranch();
+		const detail = [...notifications];
+		release.resolve();
+		await command;
+		expect({
+			selections: selections.length,
+			notifications,
+			appends: value.host.appendCalls,
+			results: value.results,
+			branch: session.sessionManager.getBranch(),
+			errors: value.host.errors,
+		}).toStrictEqual({ selections: 2, notifications: detail, appends, results: [], branch: destination, errors: [] });
+		treeRelease.resolve();
+		await navigation;
 		value.unsubscribe();
 	});
 
