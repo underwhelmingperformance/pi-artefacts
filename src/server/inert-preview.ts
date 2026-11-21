@@ -220,8 +220,16 @@ function checkedOrigin(listener: PreviewListener): string {
 	return url.host;
 }
 
-async function closeListeners(listeners: readonly PreviewListener[]): Promise<void> {
-	const results = await Promise.allSettled(listeners.toReversed().map((listener) => Promise.try(listener.close)));
+async function closeListeners(
+	listeners: readonly PreviewListener[],
+	release: (listener: PreviewListener) => void,
+): Promise<void> {
+	const results = await Promise.allSettled(
+		listeners.toReversed().map(async (listener) => {
+			await listener.close();
+			release(listener);
+		}),
+	);
 	const errors: Error[] = [];
 	for (const result of results) {
 		if (result.status === "rejected") {
@@ -250,6 +258,10 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	const sourcePath = `/p/${capability}/source`;
 	const renditionPath = `/p/${capability}/rendition`;
 	const listeners: PreviewListener[] = [];
+	const drainListeners = () =>
+		closeListeners(listeners, (listener) => {
+			listeners.splice(listeners.indexOf(listener), 1);
+		});
 	let ready = false;
 	let shellHost = "";
 	// Retain each checked escaped file once, not the entire corpus in every selectable page.
@@ -303,20 +315,28 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		}
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
+		const drain = async (): Promise<void> => {
+			try {
+				await drainListeners();
+			} catch (error) {
+				closing = undefined;
+				throw error;
+			}
+		};
 		return {
 			ref: { ...ref },
 			url: `${shell.origin}${shellPath}`,
 			execution: { status: "inert", reason: "Exact source and limited source-derived preview; no authored execution." },
 			close: () => {
 				ready = false;
-				closing ??= closeListeners(listeners);
+				closing ??= drain();
 				return closing;
 			},
 		};
 	} catch (error) {
 		ready = false;
 		try {
-			await closeListeners(listeners);
+			await drainListeners();
 		} catch (cleanupError) {
 			throw new InertPreviewError("Preview startup and cleanup failed.", {
 				cause: new AggregateError([error, cleanupError], "Preview startup and cleanup failed"),

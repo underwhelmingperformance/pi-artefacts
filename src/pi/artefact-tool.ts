@@ -47,6 +47,7 @@ export type ArtefactToolClient = Pick<
 	| "checkout"
 	| "publish"
 	| "read"
+	| "open"
 	| "bindingsPage"
 	| "operationsPage"
 	| "operation"
@@ -280,6 +281,16 @@ async function invokeAuthoring(
 				mutation,
 			);
 		}
+		case "open": {
+			return client.open(
+				{
+					target: fields.get("target"),
+					viewer: fields.get("viewer"),
+					...(fields.has("launch") ? { launch: fields.get("launch") } : {}),
+				},
+				options,
+			);
+		}
 		case "read": {
 			return encodeBoundedRead(
 				await client.read(
@@ -340,7 +351,7 @@ export function registerArtefactTool(
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
 		description:
-			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, and read published content. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
+			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, read published content, or open an exact publication in an inert escaped-source viewer (static only). Optional launch requests use the host opener when available. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",

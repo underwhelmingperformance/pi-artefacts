@@ -604,9 +604,29 @@ serve renderer output.
 
 ## Inert exact-version preview
 
-`startNodeInertPreview` in `src/server/node-inert-preview.ts` is a private host consumer, not an M4 runtime API or a Pi
-command. It takes an exact `VersionRef` and a narrow checked published reader. For an already admitted store, compose
-that reader with the existing published-snapshot authority:
+The Pi package and embedded hosts using `registerNativePiAuthoring` expose the `artefact` tool action `open` with
+`viewer: "static"` and a `binding` or exact `version` target. A binding selects its checked published version, not the
+global head or a dirty draft. Admission captures the current session, branch and runtime generation synchronously and
+rechecks after startup; a changed binding generation cannot receive the earlier selection's URL. Opening creates no
+operation ID or registry entry. Gallery targets, locked/browser viewers, arbitrary paths and last-good selection are not
+implemented.
+
+The native runtime retains the exact version and its library bundle with an `ActiveUses` pin from before the checked
+read until listener closure drains. Client disposal, branch replacement and runtime shutdown revoke owned viewers;
+shutdown drains startup and listener work before releasing the runtime lease. Caller cancellation affects pending
+startup only, not a successfully returned viewer. If a listener starts after cancellation or revocation, the runtime
+closes it without returning a URL.
+
+Omitted or false `launch` does not invoke an opener. `launch: true` reports `failed` unless the host supplies a
+successful URL opener through `composition.staticPreview.launch(url, signal)`. This callback only hands off the URL; the
+runtime does not own a browser process. Startup cancellation or a five-second handoff deadline aborts the opener's
+signal and stops waiting for it, even if the callback ignores the signal. Opener failure or timeout leaves the original
+inert URL usable; cancellation still drains owned viewer work without returning a receipt. The package does not launch a
+platform opener by default.
+
+`startNodeInertPreview` in `src/server/node-inert-preview.ts` remains the lower-level starter. It takes an exact
+`VersionRef` and a narrow checked published reader. The following adapter checks each read but does not itself retain
+the version after startup; direct callers must own the pin and listener lifetime as the native runtime does:
 
 ```ts
 import { startNodeInertPreview } from "./src/server/node-inert-preview.ts";

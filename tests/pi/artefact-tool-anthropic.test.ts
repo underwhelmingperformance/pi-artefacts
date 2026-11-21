@@ -120,6 +120,7 @@ describe("artefact tool Anthropic request", () => {
 				"description",
 				"expectedBindingGeneration",
 				"format",
+				"launch",
 				"limit",
 				"limitBytes",
 				"mode",
@@ -133,6 +134,7 @@ describe("artefact tool Anthropic request", () => {
 				"target",
 				"title",
 				"versionDescription",
+				"viewer",
 			],
 		});
 		expect({
@@ -142,6 +144,8 @@ describe("artefact tool Anthropic request", () => {
 			query: properties.get("query"),
 			cursor: properties.get("cursor"),
 			limit: properties.get("limit"),
+			viewer: properties.get("viewer"),
+			launch: properties.get("launch"),
 		}).toStrictEqual({
 			action: {
 				enum: [
@@ -150,6 +154,7 @@ describe("artefact tool Anthropic request", () => {
 					"checkout",
 					"publish",
 					"read",
+					"open",
 					"bindings",
 					"operations",
 					"operation",
@@ -167,6 +172,8 @@ describe("artefact tool Anthropic request", () => {
 			query: { type: "string", maxLength: 1024 },
 			cursor: { type: "string", maxLength: 1024 },
 			limit: { type: "integer", minimum: 1, maximum: 100 },
+			viewer: { enum: ["static"] },
+			launch: { enum: [true, false] },
 		});
 		expect(properties.get("ref")).toStrictEqual({
 			type: "object",

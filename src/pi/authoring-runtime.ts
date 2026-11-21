@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { clearTimeout, setTimeout } from "node:timers";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -9,6 +10,7 @@ import type {
 	BindingReceipt,
 	BindingSnapshot,
 	CallOptions,
+	OpenReceipt,
 	OperationReceipt,
 	Page,
 	PublicationReceipt,
@@ -39,6 +41,8 @@ import type {
 } from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
+import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
+import type { StaticPreviewDependencies } from "../service/static-previews.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { isDraftReservation } from "../storage/publication-commit.ts";
@@ -71,6 +75,7 @@ export interface AuthoringClient {
 	readonly checkout: (input: unknown, options: unknown) => Promise<BindingReceipt>;
 	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
 	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
+	readonly open: (input: unknown, options?: unknown) => Promise<OpenReceipt>;
 	readonly list: (input: unknown, options?: unknown) => Promise<Page<ArtefactSummary>>;
 	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
 	readonly publishedContentUsage: (input: unknown, options?: unknown) => Promise<PublishedContentUsage>;
@@ -106,6 +111,7 @@ export type PiAuthoringService = Pick<
 export type PiAuthoringProjector = Pick<PiActiveBranchBindingProjection, "project">;
 
 export interface PiAuthoringComposition {
+	readonly staticPreview?: StaticPreviewDependencies;
 	readonly createService?: (root: StoreRoot, options: AuthoringOptions) => PiAuthoringService;
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
 }
@@ -190,6 +196,7 @@ export class PiAuthoringRuntime {
 	#admittedBranch: PiRegistryBranch | undefined;
 	#scheduler: PendingReconciliationScheduler | undefined;
 	#closing: Promise<void> | undefined;
+	readonly #previews: StaticPreviews;
 
 	constructor(
 		pi: AuthoringPi,
@@ -207,6 +214,18 @@ export class PiAuthoringRuntime {
 		this.#createOptions = createOptions;
 		this.#composition = composition;
 		this.#onDiagnostic = onDiagnostic;
+		this.#previews = new StaticPreviews(
+			(error) => {
+				void this.#diagnose(error);
+			},
+			composition.staticPreview?.scheduleLaunchTimeout ??
+				((expire, milliseconds) => {
+					const timer = setTimeout(expire, milliseconds);
+					return () => {
+						clearTimeout(timer);
+					};
+				}),
+		);
 	}
 
 	rebuild(replace = false): Promise<void> {
@@ -291,6 +310,39 @@ export class PiAuthoringRuntime {
 					input,
 					options,
 				),
+			open: (openInput, options) => {
+				const input = staticOpenInput(openInput);
+				const caller = callOptionsSignal(options);
+				// Capture branch admission before any asynchronous binding lookup or listener startup.
+				const admitted = context(caller);
+				const dependencies = this.#composition.staticPreview;
+				if (dependencies === undefined) {
+					throw new InputValidationError("Static viewing is unavailable in this host");
+				}
+				return this.#previews.open(
+					this.#root,
+					input,
+					{
+						signal,
+						admissionSignal: admitted.signal,
+						bindings: admitted.bindings,
+						requireAdmission: admitted.requireAdmission,
+						requireSelection: (selected) => {
+							const branch = branchOf(this.#ctx);
+							const current = this.#bindings(branch).find((binding) => binding.id === selected.id);
+							if (
+								this.#checkedBranch === undefined ||
+								!registryCurrent(this.#checkedBranch, branch) ||
+								current?.generation !== selected.generation ||
+								!isDeepStrictEqual(current.selectedVersion, selected.selectedVersion)
+							) {
+								throw new AuthoringAdmissionError("stale_runtime");
+							}
+						},
+					},
+					dependencies,
+				);
+			},
 			list: (input, options) =>
 				service.list({ signal, sessionId: connected.sessionId, workspaceId: this.#workspaceId }, input, options),
 			publishedContentUsage: (input, options) =>
@@ -318,7 +370,7 @@ export class PiAuthoringRuntime {
 		this.#scheduler?.request();
 	}
 
-	/** Revocation is synchronous; the returned promise drains native work before lease release. */
+	/** Revoke synchronously and drain before lease release; call again to retry failed drainage. */
 	close(): Promise<void> {
 		this.#lifetime.abort();
 		this.#clients.abort();
@@ -328,9 +380,19 @@ export class PiAuthoringRuntime {
 	}
 
 	async #drain(): Promise<void> {
-		await this.#scheduler?.drain();
-		const root = await this.#root;
-		await root.close();
+		let failure: Error | undefined = undefined;
+		try {
+			await this.#scheduler?.drain();
+			const root = await this.#root;
+			await this.#previews.drain();
+			await root.close();
+		} catch (error) {
+			this.#closing = undefined;
+			failure = errorCause(error);
+		}
+		if (failure !== undefined) {
+			throw new AggregateError([failure], "Authoring runtime drainage failed", { cause: failure });
+		}
 	}
 
 	#context(
@@ -338,7 +400,7 @@ export class PiAuthoringRuntime {
 		signal: Readonly<AbortSignal>,
 		connected?: PiRegistryBranch,
 		callerSignal?: Readonly<AbortSignal>,
-	): AuthoringContext {
+	): AuthoringContext & { readonly requireAdmission: () => void } {
 		if (signal.aborted || !this.#ready) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}

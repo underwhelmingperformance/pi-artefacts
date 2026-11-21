@@ -192,6 +192,7 @@ export const artefactToolParameters = {
 				"checkout",
 				"publish",
 				"read",
+				"open",
 				"bindings",
 				"operations",
 				"operation",
@@ -216,6 +217,8 @@ export const artefactToolParameters = {
 			versionDescription: text,
 			source,
 			target,
+			viewer: literal("static"),
+			launch: literal(true, false),
 			paths,
 			limitBytes,
 		},
@@ -236,6 +239,8 @@ export const artefactToolParameters = {
 			"versionDescription",
 			"source",
 			"target",
+			"viewer",
+			"launch",
 			"paths",
 			"limitBytes",
 			"scope",
@@ -286,6 +291,7 @@ export const artefactToolParameters = {
 			},
 			["base_version", "title", "operation_id"],
 		),
+		object({ action: literal("open"), target, viewer: literal("static"), launch: literal(true, false) }, ["launch"]),
 		object({ action: literal("read"), target, paths, limitBytes }, ["paths", "limitBytes"]),
 		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
 	),
@@ -318,6 +324,12 @@ const catalogueItems = object(
 	{ items: { type: "array", items: artefactSummary, maxItems: 100 }, nextCursor: catalogueText },
 	["nextCursor"],
 );
+const openReceipt = object({
+	viewerId: label,
+	url: { type: "string", maxLength: 4096, pattern: "^http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}/p/[0-9a-f]{64}/viewer$" },
+	launch: literal("not-requested", "opened", "failed"),
+	execution: object({ status: literal("inert"), reason: text }),
+});
 export const artefactToolOutputSchema = {
 	$id: "urn:pi-artefacts:tool:authoring-output:v1",
 	...union(
@@ -330,6 +342,7 @@ export const artefactToolOutputSchema = {
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("versions"), value: versionItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("publish"), value: publicationReceipt }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("read"), value: readSnapshot }),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("open"), value: openReceipt }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("list"), value: catalogueItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("bindings"), value: bindingItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("operations"), value: operationItems }),

@@ -509,10 +509,14 @@ describe(startInertPreview, () => {
 		expect(sockets.closed).toStrictEqual([]);
 	});
 
-	it("revokes routes even when listener closure fails", async () => {
+	it("retries uncertain listener closure, coalesces each attempt and never recloses a drained listener", async () => {
 		const sockets = listeners();
 		const snapshot = publishedPreviewFixture("source");
-		const cause = new Error("close failed");
+		const cause = new Error("close failed before termination");
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		const attempts = [first.promise, second.promise];
+		let calls = 0;
 		const preview = await startInertPreview(snapshot.version.ref, {
 			readPublished: () => Promise.resolve(snapshot),
 			capability: () => capability,
@@ -521,18 +525,62 @@ describe(startInertPreview, () => {
 				return {
 					...listener,
 					close: async () => {
+						calls += 1;
+						await attempts.shift();
 						await listener.close();
-						throw cause;
 					},
 				};
 			},
 		});
 		const closing = preview.close();
 		expect(preview.close()).toBe(closing);
-		await expect(closing).rejects.toMatchObject({ name: "AggregateError", errors: [cause] });
-		expect({ closed: sockets.closed, status: sockets.request(0, preview.url).status }).toStrictEqual({
-			closed: [0],
+		const failed = Promise.allSettled([closing]);
+		first.reject(cause);
+		await expect(closing).rejects.toStrictEqual(new AggregateError([cause], "Failed to close preview listeners"));
+		await failed;
+		expect({ calls, closed: sockets.closed, status: sockets.request(0, preview.url).status }).toStrictEqual({
+			calls: 1,
+			closed: [],
 			status: 404,
 		});
+		const retrying = preview.close();
+		expect(preview.close()).toBe(retrying);
+		second.resolve();
+		await retrying;
+		const completed = preview.close();
+		await completed;
+		expect({
+			same: completed === retrying,
+			calls,
+			closed: sockets.closed,
+			status: sockets.request(0, preview.url).status,
+		}).toStrictEqual({ same: true, calls: 2, closed: [0], status: 404 });
+	});
+
+	it("reports one-shot startup cleanup failure without returning a preview handle", async () => {
+		const snapshot = publishedPreviewFixture("source");
+		const cause = new Error("startup cleanup failed");
+		let calls = 0;
+		const invalidOrigin = new InertPreviewError("The preview listener must bind an IPv4 loopback port.");
+		const cleanup = new AggregateError([cause], "Failed to close preview listeners");
+		await expect(
+			startInertPreview(snapshot.version.ref, {
+				readPublished: () => Promise.resolve(snapshot),
+				capability: () => capability,
+				listen: () =>
+					Promise.resolve({
+						origin: "http://localhost:41000",
+						close: () => {
+							calls += 1;
+							return Promise.reject(cause);
+						},
+					}),
+			}),
+		).rejects.toStrictEqual(
+			new InertPreviewError("Preview startup and cleanup failed.", {
+				cause: new AggregateError([invalidOrigin, cleanup], "Preview startup and cleanup failed"),
+			}),
+		);
+		expect(calls).toBe(1);
 	});
 });

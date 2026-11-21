@@ -4,6 +4,7 @@ import { join, relative, resolve } from "node:path";
 
 import type { AgentSession, AgentSessionEvent, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
+import type { JsonObject, ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
@@ -116,7 +117,7 @@ async function invokeTool(
 	session: Readonly<Pick<AgentSession, "prompt" | "subscribe">>,
 	installStream: (stream: AgentSession["agent"]["streamFunction"]) => () => void,
 	toolCallId: string,
-	input: Readonly<Record<string, string | number>> = nativeCreateInput,
+	input: ReadonlyDeep<JsonObject> = nativeCreateInput,
 ) {
 	const sdk = await loadSdkPublicExport("@earendil-works/pi-ai");
 	assert.ok(hasStreamFactory(sdk));
@@ -261,6 +262,81 @@ describe("native Pi authoring", () => {
 			operations: [operation],
 			errors: [],
 		});
+		unsubscribe();
+	});
+
+	it("opens checked static source through the released Pi tool without an operation or registry write", async () => {
+		const { host, roots, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const client = host.active().connect("artefact-tool");
+		const created = await client.create(
+			{ format: "html", title: "Static source", description: "Benign source", feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const published = await client.publish(
+			{
+				bindingId: created.binding.id,
+				expectedBindingGeneration: created.binding.generation,
+				versionDescription: "First",
+				source: {
+					kind: "files",
+					files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Native tool source</h1>" } }],
+				},
+			},
+			{ operationId: newOperationId() },
+		);
+		const before = { appends: structuredClone(host.appendCalls), operations: await client.operations() };
+		const results = await invokeTool(
+			session,
+			(stream) => {
+				const previous = session.agent.streamFunction;
+				session.agent.streamFunction = stream;
+				return () => {
+					session.agent.streamFunction = previous;
+				};
+			},
+			"native/static/open",
+			{
+				action: "open",
+				target: { kind: "binding", bindingId: published.binding.id },
+				viewer: "static",
+				launch: true,
+			},
+		);
+		const result = dataFields(results[0]?.structuredContent);
+		const receipt = dataFields(result.get("value"));
+		const url = receipt.get("url");
+		assert.ok(typeof url === "string");
+		expect(results).toStrictEqual([
+			{
+				isError: false,
+				structuredContent: {
+					schemaVersion: 1,
+					ok: true,
+					action: "open",
+					value: {
+						viewerId: receipt.get("viewerId"),
+						url,
+						launch: "failed",
+						execution: {
+							status: "inert",
+							reason: "Exact source and limited source-derived preview; no authored execution.",
+						},
+					},
+				},
+			},
+		]);
+		const response = await fetch(url);
+		const source = await response.text();
+		expect({
+			status: response.status,
+			source: source.includes("Native tool source"),
+			appends: host.appendCalls,
+			operations: await client.operations(),
+		}).toStrictEqual({ status: 200, source: true, ...before });
+		await host.active().close();
+		await expect(fetch(url)).rejects.toBeInstanceOf(TypeError);
+		await expect(probeRuntimeLease(lastRoot(roots).paths.leases, lastRoot(roots).leaseId)).resolves.toBe("free");
 		unsubscribe();
 	});
 

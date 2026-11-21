@@ -59,6 +59,12 @@ const version = {
 };
 const publication = { ...receipt, version };
 const read = { version, files: [{ info: version.files[0], content: { kind: "utf8", text: "" } }], truncated: false };
+const opened = {
+	viewerId: "viewer",
+	url: `http://127.0.0.1:12345/p/${"a".repeat(64)}/viewer`,
+	launch: "not-requested",
+	execution: { status: "inert", reason: "Escaped source only." },
+};
 const versionCursor = JSON.stringify({ context: "a".repeat(64), generation: "b".repeat(64), after: 1 });
 const failure = {
 	schemaVersion: 1,
@@ -105,6 +111,9 @@ describe("artefact tool portable schemas", () => {
 			source: { kind: "draft", draftId: binding.draft.id },
 			operation_id: operationId,
 		},
+		{ action: "open", target: { kind: "binding", bindingId }, viewer: "static" },
+		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: true },
+		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: false },
 		{ action: "read", target: { kind: "binding", bindingId } },
 		{
 			action: "read",
@@ -153,6 +162,12 @@ describe("artefact tool portable schemas", () => {
 			source: { kind: "files", files: [{ path: "index.html", content: { kind: "bytes", data: [] } }] },
 		},
 		{ action: "open" },
+		{ action: "open", target: { kind: "gallery", scope: "global" }, viewer: "static" },
+		{ action: "open", target: { kind: "binding", bindingId }, viewer: "locked" },
+		{ action: "open", target: { kind: "binding", bindingId }, viewer: "browser" },
+		{ action: "open", target: { kind: "binding", bindingId }, viewer: "static", launch: "true" },
+		{ action: "open", target: { kind: "binding", bindingId }, viewer: "static", operation_id: operationId },
+		{ action: "open", target: { kind: "binding", bindingId }, viewer: "static", path: "/tmp/source.html" },
 		{ action: "list" },
 		{ action: "list", scope: "branch" },
 		{ action: "list", scope: "global", operation_id: operationId },
@@ -197,6 +212,12 @@ describe("artefact tool portable schemas", () => {
 		{ schemaVersion: 1, ok: true, action: "versions", value: { items: [version], nextCursor: versionCursor } },
 		{ schemaVersion: 1, ok: true, action: "publish", value: publication },
 		{ schemaVersion: 1, ok: true, action: "read", value: read },
+		...["not-requested", "opened", "failed"].map((launch) => ({
+			schemaVersion: 1,
+			ok: true,
+			action: "open",
+			value: { ...opened, launch },
+		})),
 		{ schemaVersion: 1, ok: true, action: "read", value: { version, files: [], truncated: true } },
 		{ schemaVersion: 1, ok: true, action: "list", value: { items: [] } },
 		{ schemaVersion: 1, ok: true, action: "list", value: { items: [summary], nextCursor: "opaque" } },
@@ -240,6 +261,16 @@ describe("artefact tool portable schemas", () => {
 			{ items: [], extra: true },
 		].map((value) => ({ schemaVersion: 1, ok: true, action: "versions", value })),
 		{ schemaVersion: 1, ok: true, action: "publish", value: receipt },
+		...[
+			{ ...opened, url: "http://localhost:12345/viewer" },
+			{ ...opened, url: "https://example.com/viewer" },
+			{ ...opened, launch: true },
+			{ ...opened, execution: { status: "locked" } },
+			{ ...opened, execution: { status: "inert" } },
+			{ ...opened, operationId },
+			{ ...opened, extra: true },
+			{ url: opened.url, launch: opened.launch, execution: opened.execution },
+		].map((value) => ({ schemaVersion: 1, ok: true, action: "open", value })),
 		{ schemaVersion: 1, ok: true, action: "read", value: { ...read, truncated: "yes" } },
 		{ schemaVersion: 1, ok: true, action: "read", value: { ...read, files: [{ info: version.files[0], data: [] }] } },
 		{

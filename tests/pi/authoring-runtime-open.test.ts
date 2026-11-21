@@ -1,0 +1,1277 @@
+import assert from "node:assert/strict";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { newOperationId } from "../../src/api/identifiers.ts";
+import type { PublicationReceipt, ReadSnapshot } from "../../src/api/types.ts";
+import { DEFAULT_FILE_INPUT_LIMITS } from "../../src/domain/owned-files.ts";
+import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
+import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
+import { InertPreviewError, startInertPreview } from "../../src/server/inert-preview.ts";
+import type { CheckedPublishedReader, InertPreview, PreviewListener } from "../../src/server/inert-preview.ts";
+import { listenNodeLoopback, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
+import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
+import { StaticPreviewLaunchTimeoutError } from "../../src/service/static-previews.ts";
+import type { StaticPreviewDependencies } from "../../src/service/static-previews.ts";
+import { ActiveUses } from "../../src/storage/active-uses.ts";
+import { LeaseClosedError, LockCancelledError } from "../../src/storage/errors.ts";
+import { probeFilesystem } from "../../src/storage/filesystem.ts";
+import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
+import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { PublishedReads } from "../../src/storage/published-reads.ts";
+import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
+import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+
+const hosts: Awaited<ReturnType<typeof authoringRuntimeFixture>>[] = [];
+const releases: (() => void)[] = [];
+function barrier() {
+	const deferred = Promise.withResolvers<void>();
+	releases.push(() => {
+		deferred.resolve();
+	});
+	return deferred;
+}
+
+function launchDeadline() {
+	const current: { expire?: () => void } = {};
+	const delays: number[] = [];
+	return {
+		delays,
+		schedule: (expire: () => void, milliseconds: number) => {
+			delays.push(milliseconds);
+			current.expire = expire;
+			return () => {
+				delete current.expire;
+			};
+		},
+		get scheduled() {
+			return current.expire !== undefined;
+		},
+		expire: () => {
+			assert.ok(current.expire);
+			current.expire();
+		},
+	};
+}
+
+function fetchLoopback(value: string): Promise<Response> {
+	const url = new URL(value);
+	assert.equal(url.protocol, "http:");
+	assert.equal(url.hostname, "127.0.0.1");
+	return fetch(url, { redirect: "error" });
+}
+
+async function fixture(
+	dependencies: Partial<StaticPreviewDependencies> = {},
+	onDiagnostic?: (error: Readonly<Error>) => void,
+	locks?: KernelLockProvider,
+) {
+	const roots: StoreRoot[] = [];
+	const host = await authoringRuntimeFixture({
+		...(onDiagnostic === undefined ? {} : { onDiagnostic }),
+		register: (pi, lifecycle, paths) =>
+			registerNativePiAuthoring(pi, {
+				...lifecycle,
+				workspaceId: "workspace",
+				getAgentDir: () => paths.agentDir,
+				composition: {
+					...lifecycle.composition,
+					staticPreview: {
+						start: startNodeInertPreview,
+						viewerId: () => "static-viewer",
+						...dependencies,
+					},
+				},
+				openStore: async (path) => {
+					const root = await StoreRoot.open(path, locks === undefined ? {} : { locks });
+					roots.push(root);
+					return root;
+				},
+			}),
+	});
+	hosts.push(host);
+	const manager = host.runtime.session.sessionManager;
+	manager.appendCustomEntry("Open anchor", {});
+	const anchor = manager.getLeafId();
+	assert.ok(anchor !== null);
+	const client = host.active().connect("static-open");
+	const created = await client.create(
+		{ format: "html", title: "Source", description: "Static source", feedback: "consumer" },
+		{ operationId: newOperationId() },
+	);
+	const published = await client.publish(
+		{
+			bindingId: created.binding.id,
+			expectedBindingGeneration: created.binding.generation,
+			versionDescription: "First",
+			source: {
+				kind: "files",
+				files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Benign published source</h1>" } }],
+			},
+		},
+		{ operationId: newOperationId() },
+	);
+	async function startRun() {
+		const entered = Promise.withResolvers<void>();
+		const release = barrier();
+		host.controls.beforeAgent = async () => {
+			entered.resolve();
+			await release.promise;
+		};
+		const { session } = host.runtime;
+		const run = Promise.allSettled([session.prompt("Offline Open admission")]);
+		await entered.promise;
+		const { signal } = session.agent;
+		assert.ok(signal && !signal.aborted);
+		return {
+			signal,
+			abort: async () => {
+				if (!signal.aborted) {
+					const stopping = session.abort();
+					release.resolve();
+					await stopping;
+				}
+				await run;
+			},
+		};
+	}
+	return { host, client, published, roots, anchor, startRun };
+}
+
+describe("native static open", () => {
+	afterEach(async () => {
+		try {
+			for (const release of releases.splice(0)) {
+				release();
+			}
+			await Promise.all(hosts.splice(0).map((host) => host.close()));
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("serves exact checked source and retains its real pin until client disposal drains the listener", async () => {
+		const { host, client, published, roots } = await fixture();
+		const appends = structuredClone(host.appendCalls);
+		const receipt = await client.open({
+			target: { kind: "binding", bindingId: published.binding.id },
+			viewer: "static",
+		});
+		expect(receipt).toStrictEqual({
+			viewerId: "static-viewer",
+			url: receipt.url,
+			launch: "not-requested",
+			execution: { status: "inert", reason: "Exact source and limited source-derived preview; no authored execution." },
+		});
+		const response = await fetch(receipt.url);
+		const source = await response.text();
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			status: response.status,
+			source: source.includes("Benign published source"),
+			pins: pins.records.map((pin) => pin.ref),
+			appends: host.appendCalls,
+		}).toStrictEqual({ status: 200, source: true, pins: [published.version.ref], appends });
+		client.dispose();
+		await host.active().close();
+		await expect(fetchLoopback(receipt.url)).rejects.toBeInstanceOf(TypeError);
+		expect(host.errors).toStrictEqual([]);
+	});
+
+	it.each([
+		{ options: {}, expected: "not-requested" },
+		{ options: { launch: false }, expected: "not-requested" },
+		{ options: { launch: true }, expected: "failed" },
+	])("reports launch truthfully with no opener ($expected)", async ({ options, expected }) => {
+		const { client, published } = await fixture();
+		const receipt = await client.open({
+			target: { kind: "version", ref: published.version.ref },
+			viewer: "static",
+			...options,
+		});
+		const response = await fetch(receipt.url);
+		expect({ launch: receipt.launch, status: response.status }).toStrictEqual({ launch: expected, status: 200 });
+	});
+
+	const openerError = new Error("Host opener unavailable");
+
+	it.each([
+		{ outcome: "opened", launch: () => Promise.resolve(), diagnostics: [] },
+		{ outcome: "failed", launch: () => Promise.reject(openerError), diagnostics: [openerError] },
+	])("uses only the injected opener and reports $outcome", async ({ outcome, launch, diagnostics }) => {
+		const urls: string[] = [];
+		const deadline = launchDeadline();
+		const { host, client, published } = await fixture({
+			scheduleLaunchTimeout: deadline.schedule,
+			launch: (url) => {
+				urls.push(url);
+				return launch();
+			},
+		});
+		const receipt = await client.open({
+			target: { kind: "version", ref: published.version.ref },
+			viewer: "static",
+			launch: true,
+		});
+		expect({ launch: receipt.launch, urls, scheduled: deadline.scheduled }).toStrictEqual({
+			launch: outcome,
+			urls: [receipt.url],
+			scheduled: false,
+		});
+		expect(host.diagnostics).toStrictEqual(diagnostics);
+		expect(host.diagnostics[0]).toBe(diagnostics[0]);
+		const response = await fetchLoopback(receipt.url);
+		expect(response.status).toBe(200);
+	});
+
+	it("returns the original usable inert receipt when the opener ignores its deadline", async () => {
+		const invoked = Promise.withResolvers<{ url: string; signal: Readonly<AbortSignal> }>();
+		const opener = barrier();
+		const deadline = launchDeadline();
+		const { client, host, published } = await fixture({
+			scheduleLaunchTimeout: deadline.schedule,
+			launch: (url: string, signal: Readonly<AbortSignal>) => {
+				invoked.resolve({ url, signal });
+				return opener.promise;
+			},
+		});
+		const pending = client.open({
+			target: { kind: "binding", bindingId: published.binding.id },
+			viewer: "static",
+			launch: true,
+		});
+		void Promise.allSettled([pending]);
+		const { url, signal } = await invoked.promise;
+		assert.ok(signal instanceof AbortSignal);
+		expect({ delays: deadline.delays, aborted: signal.aborted }).toStrictEqual({ delays: [5000], aborted: false });
+		deadline.expire();
+		const receipt = await pending;
+		const expected = {
+			viewerId: "static-viewer",
+			url,
+			launch: "failed",
+			execution: { status: "inert", reason: "Exact source and limited source-derived preview; no authored execution." },
+		};
+		const response = await fetchLoopback(url);
+		const source = await response.text();
+		expect({
+			receipt,
+			aborted: signal.aborted,
+			scheduled: deadline.scheduled,
+			status: response.status,
+			source: source.includes("Benign published source"),
+			diagnostics: host.diagnostics,
+		}).toStrictEqual({
+			receipt: expected,
+			aborted: true,
+			scheduled: false,
+			status: 200,
+			source: true,
+			diagnostics: [new StaticPreviewLaunchTimeoutError()],
+		});
+		expect(host.diagnostics[0]).toBe(signal.reason);
+		opener.resolve();
+		await host.active().close();
+		expect({ receipt, diagnostics: host.diagnostics }).toStrictEqual({
+			receipt: expected,
+			diagnostics: [signal.reason],
+		});
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
+	});
+
+	it.each([{}, { launch: false }])("does not invoke the injected opener without activation (%j)", async (options) => {
+		const urls: string[] = [];
+		const deadline = launchDeadline();
+		const { client, published } = await fixture({
+			scheduleLaunchTimeout: deadline.schedule,
+			launch: (url) => {
+				urls.push(url);
+				return Promise.resolve();
+			},
+		});
+		const receipt = await client.open({
+			target: { kind: "version", ref: published.version.ref },
+			viewer: "static",
+			...options,
+		});
+		expect({ urls, launch: receipt.launch, delays: deadline.delays }).toStrictEqual({
+			urls: [],
+			launch: "not-requested",
+			delays: [],
+		});
+	});
+
+	it("pins the branch-selected version rather than the newer global head", async () => {
+		const { client, published, roots } = await fixture();
+		const newer = await client.publish(
+			{
+				bindingId: published.binding.id,
+				expectedBindingGeneration: published.binding.generation,
+				base_version: 1,
+				versionDescription: "Second",
+				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "New global head" } }] },
+			},
+			{ operationId: newOperationId() },
+		);
+		const selected = await client.checkout(
+			{ bindingId: newer.binding.id, expectedBindingGeneration: newer.binding.generation, ref: published.version.ref },
+			{ operationId: newOperationId() },
+		);
+		const receipt = await client.open({
+			target: { kind: "binding", bindingId: selected.binding.id },
+			viewer: "static",
+		});
+		const response = await fetch(receipt.url);
+		const source = await response.text();
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			original: source.includes("Benign published source"),
+			newer: source.includes("New global head"),
+			refs: pins.records.map((pin) => pin.ref),
+		}).toStrictEqual({ original: true, newer: false, refs: [published.version.ref] });
+	});
+
+	it("rejects a binding generation changed during listener startup and drains that listener", async () => {
+		const entered = barrier();
+		const release = barrier();
+		const listener: { value?: InertPreview } = {};
+		const launches: string[] = [];
+		const { client, published, roots } = await fixture({
+			start: async (ref, reader) => {
+				listener.value = await startNodeInertPreview(ref, reader);
+				entered.resolve();
+				await release.promise;
+				return listener.value;
+			},
+			launch: (url) => {
+				launches.push(url);
+				return Promise.resolve();
+			},
+		});
+		const pending = client.open({
+			target: { kind: "binding", bindingId: published.binding.id },
+			viewer: "static",
+			launch: true,
+		});
+		const outcome = Promise.allSettled([pending]);
+		await entered.promise;
+		await client.publish(
+			{
+				bindingId: published.binding.id,
+				expectedBindingGeneration: published.binding.generation,
+				base_version: 1,
+				versionDescription: "Second",
+				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "New selection" } }] },
+			},
+			{ operationId: newOperationId() },
+		);
+		release.resolve();
+		await expect(pending).rejects.toBeInstanceOf(AuthoringAdmissionError);
+		await outcome;
+		assert.ok(listener.value);
+		await expect(fetch(listener.value.url)).rejects.toBeInstanceOf(TypeError);
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({ pins: pins.records, launches }).toStrictEqual({ pins: [], launches: [] });
+	});
+
+	it("permits an ordinary synchronous append immediately before URL readiness", async () => {
+		const { pending } = await openWithReadinessAppend("ordinary");
+		const receipt = await pending;
+		const response = await fetch(receipt.url);
+		expect({ status: response.status, viewerId: receipt.viewerId }).toStrictEqual({
+			status: 200,
+			viewerId: "static-viewer",
+		});
+	});
+
+	it("rejects an unchecked synchronous registry append immediately before URL readiness", async () => {
+		const { pending, listener, roots, launches } = await openWithReadinessAppend("registry");
+		await expect(pending).rejects.toBeInstanceOf(AuthoringAdmissionError);
+		assert.ok(listener.value);
+		await expect(fetch(listener.value.url)).rejects.toBeInstanceOf(TypeError);
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({ pins: pins.records, launches }).toStrictEqual({ pins: [], launches: [] });
+	});
+
+	it("uses the injected scoped checked reader and rejects an incomplete snapshot without retaining a pin", async () => {
+		const calls: unknown[] = [];
+		const { client, published, roots } = await fixture({
+			reader: (root, scope) => ({
+				readPublished: async (input) => {
+					calls.push(input);
+					const snapshot = await new PublishedReads(root).read(input, scope);
+					return { ...snapshot, truncated: true };
+				},
+			}),
+		});
+		await expect(
+			client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" }),
+		).rejects.toBeInstanceOf(InertPreviewError);
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({ calls, pins: pins.records }).toStrictEqual({
+			calls: [{ ref: published.version.ref, limitBytes: DEFAULT_FILE_INPUT_LIMITS.versionBytes }],
+			pins: [],
+		});
+	});
+
+	it.each(["caller", "dispose", "run"] as const)(
+		"interrupts an observed native reference-fence wait on %s without releasing the independent owner",
+		verifyFencedCancellation,
+	);
+
+	it("cancels checked startup storage work and drains its admitted read before releasing the pins", async () => {
+		const entered = barrier();
+		const release = barrier();
+		const checked = Promise.withResolvers<PromiseSettledResult<ReadSnapshot>[]>();
+		const { host, client, published, roots } = await fixture({
+			reader: (root, scope) => ({
+				readPublished: (input) => {
+					const file = join(root.versionPath(input.ref), "files", "index.html");
+					const read = new PublishedReads(root, {
+						openRead: (path) => gatedFileOpen(path, file, entered.resolve, release.promise),
+					}).read(input, scope);
+					checked.resolve(Promise.allSettled([read]));
+					return read;
+				},
+			}),
+		});
+		const root = roots.at(-1);
+		assert.ok(root);
+		const controller = new AbortController();
+		const reason = new Error("Caller stopped during checked source read");
+		const pending = client.open(
+			{ target: { kind: "version", ref: published.version.ref }, viewer: "static" },
+			{ signal: controller.signal },
+		);
+		const outcome = Promise.allSettled([pending]);
+		const inspectPins = () => root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		await Promise.race([entered.promise, pending.then(() => assert.fail("Preview opened without checked source"))]);
+		controller.abort(reason);
+		try {
+			const pins = await inspectPins();
+			expect({
+				refs: pins.records.map((pin) => pin.ref),
+				lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			}).toStrictEqual({ refs: [published.version.ref, published.version.ref], lease: "held" });
+		} finally {
+			release.resolve();
+			await outcome;
+		}
+		const payload = join(root.versionPath(published.version.ref), "files");
+		await expect(checked.promise).resolves.toStrictEqual([
+			{ status: "rejected", reason: new LockCancelledError(payload) },
+		]);
+		await expect(outcome).resolves.toStrictEqual([
+			{ status: "rejected", reason: new AuthoringCallCancelledError(reason) },
+		]);
+		const pins = await inspectPins();
+		expect({ pins: pins.records, diagnostics: host.diagnostics }).toStrictEqual({ pins: [], diagnostics: [] });
+		await host.active().close();
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+	});
+
+	it("preserves startup cancellation and an independent native close failure", async () => {
+		const entered = barrier();
+		const release = barrier();
+		const cleanup = new Error("Native close fixture failure");
+		const reason = new Error("Caller stopped startup");
+		let allowClose = false;
+		releases.push(() => {
+			allowClose = true;
+		});
+		const listener: { value?: InertPreview } = {};
+		const { client, published, roots, host } = await fixture({
+			start: async (ref, reader) => {
+				const preview = await startNodeInertPreview(ref, reader);
+				listener.value = preview;
+				entered.resolve();
+				await release.promise;
+				return {
+					...preview,
+					close: retryableClose(preview, () => allowClose, cleanup),
+				};
+			},
+		});
+		const controller = new AbortController();
+		const pending = client.open(
+			{ target: { kind: "version", ref: published.version.ref }, viewer: "static" },
+			{ signal: controller.signal },
+		);
+		const outcome = Promise.allSettled([pending]);
+		await entered.promise;
+		controller.abort(reason);
+		release.resolve();
+		const cancelled = new AuthoringCallCancelledError(reason);
+		const failure = new AggregateError([cancelled, cleanup], "Static viewer startup and cleanup failed", {
+			cause: cancelled,
+		});
+		await expect(pending).rejects.toStrictEqual(failure);
+		await outcome;
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		assert.ok(listener.value);
+		const response = await fetchLoopback(listener.value.url);
+		expect({
+			refs: pins.records.map((pin) => pin.ref),
+			lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			status: response.status,
+			diagnostics: host.diagnostics,
+		}).toStrictEqual({ refs: [published.version.ref], lease: "held", status: 200, diagnostics: [failure] });
+		allowClose = true;
+		await host.active().close();
+		await expect(fetchLoopback(listener.value.url)).rejects.toBeInstanceOf(TypeError);
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+	});
+
+	it("does not transfer ownership to a successful caller's abort signal", async () => {
+		const { host, client, published } = await fixture();
+		const controller = new AbortController();
+		const receipt = await client.open(
+			{ target: { kind: "version", ref: published.version.ref }, viewer: "static" },
+			{ signal: controller.signal },
+		);
+		controller.abort();
+		const response = await fetchLoopback(receipt.url);
+		expect(response.status).toBe(200);
+		await host.active().close();
+		await expect(fetchLoopback(receipt.url)).rejects.toBeInstanceOf(TypeError);
+	});
+
+	it.each(["caller", "run"] as const)(
+		"keeps the viewer and its checked reader usable after receipt and %s abort",
+		verifyReadyPreviewAfterAbort,
+	);
+
+	it.each(["caller", "dispose", "shutdown", "branch"] as const)(
+		"closes a late native listener after %s revokes startup",
+		verifyLateListener,
+	);
+
+	it("rejects binding admission while an earlier tree handler delays lifecycle revocation", async () => {
+		const { host, client, published, anchor } = await fixture();
+		const entered = barrier();
+		const release = barrier();
+		host.controls.tree = async () => {
+			entered.resolve();
+			await release.promise;
+		};
+		const navigation = host.runtime.session.navigateTree(anchor);
+		await entered.promise;
+		expect(client.signal.aborted).toBe(false);
+		await expect(
+			Promise.try(() =>
+				client.open({ target: { kind: "binding", bindingId: published.binding.id }, viewer: "static" }),
+			),
+		).rejects.toBeInstanceOf(AuthoringAdmissionError);
+		release.resolve();
+		await navigation;
+	});
+
+	it.each(["dispose", "branch"] as const)(
+		"revokes a successful viewer on %s without closing the runtime",
+		verifyOwnedRevocation,
+	);
+
+	it.each(["caller", "shutdown", "run", "caller and run"] as const)(
+		"drains the listener and pin on %s cancellation without waiting for the opener",
+		verifyPendingLaunchCancellation,
+	);
+
+	it("preserves the opener rejection that precedes caller cancellation in the same turn", async () => {
+		const entered = barrier();
+		const opener = barrier();
+		const controller = new AbortController();
+		const error = new Error("Host opener failed");
+		const reason = new Error("Caller cancelled after the opener failed");
+		const { host, client, published } = await fixture({
+			launch: () => {
+				entered.resolve();
+				return opener.promise;
+			},
+		});
+		const pending = client.open(
+			{ target: { kind: "version", ref: published.version.ref }, viewer: "static", launch: true },
+			{ signal: controller.signal },
+		);
+		const outcome = Promise.allSettled([pending]);
+		await entered.promise;
+		opener.reject(error);
+		controller.abort(reason);
+		await expect(outcome).resolves.toStrictEqual([
+			{ status: "rejected", reason: new AuthoringCallCancelledError(reason) },
+		]);
+		expect(host.diagnostics).toStrictEqual([error]);
+		expect(host.diagnostics[0]).toBe(error);
+	});
+
+	it.each(["publish", "checkout"] as const)(
+		"rejects a binding %s that races with the opener and drains the obsolete listener",
+		async (mutation) => {
+			const entered = barrier();
+			const release = barrier();
+			const urls: string[] = [];
+			const { client, published, roots } = await fixture({
+				launch: async (url) => {
+					urls.push(url);
+					entered.resolve();
+					await release.promise;
+				},
+			});
+			const pending = client.open({
+				target: { kind: "binding", bindingId: published.binding.id },
+				viewer: "static",
+				launch: true,
+			});
+			const outcome = Promise.allSettled([pending]);
+			await entered.promise;
+			await changeSelection(client, published, mutation);
+			release.resolve();
+			await expect(pending).rejects.toBeInstanceOf(AuthoringAdmissionError);
+			await outcome;
+			const [url] = urls;
+			assert.ok(url !== undefined);
+			await expect(fetch(url)).rejects.toBeInstanceOf(TypeError);
+			const root = roots.at(-1);
+			assert.ok(root);
+			const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+			expect({ launches: urls.length, pins: pins.records }).toStrictEqual({ launches: 1, pins: [] });
+		},
+	);
+
+	it.each(["dispose", "shutdown"] as const)(
+		"reports native close failure during %s without claiming runtime drainage succeeded",
+		verifyCloseFailure,
+	);
+
+	it(
+		"recovers a rejected close inside the actual preview listener before releasing its reader, pin and root",
+		verifyListenerCloseRecovery,
+	);
+
+	it("keeps the lease and pin until native listener closure drains", async () => {
+		const entered = barrier();
+		const release = barrier();
+		const { host, client, published, roots } = await fixture({
+			start: async (ref, reader) => {
+				const preview = await startNodeInertPreview(ref, reader);
+				return {
+					...preview,
+					close: async () => {
+						await preview.close();
+						entered.resolve();
+						await release.promise;
+					},
+				};
+			},
+		});
+		const receipt = await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
+		const root = roots.at(-1);
+		assert.ok(root);
+		const closing = host.active().close();
+		await entered.promise;
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect(pins.records.map((pin) => pin.ref)).toStrictEqual([published.version.ref]);
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+		await expect(fetch(receipt.url)).rejects.toBeInstanceOf(TypeError);
+		release.resolve();
+		await closing;
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+	});
+});
+
+async function verifyReadyPreviewAfterAbort(mode: "caller" | "run") {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const captured: { readPublished?: CheckedPublishedReader["readPublished"] } = {};
+	const { host, client, published, startRun } = await fixture({
+		reader: (root, scope) => {
+			const readPublished: CheckedPublishedReader["readPublished"] = (input) =>
+				new PublishedReads(root).read(input, scope);
+			captured.readPublished = readPublished;
+			return { readPublished };
+		},
+	});
+	const controller = new AbortController();
+	const run = mode === "run" ? await startRun() : undefined;
+	try {
+		const input = { target: { kind: "version", ref: published.version.ref }, viewer: "static" } as const;
+		const receipt = await (run === undefined ? client.open(input, { signal: controller.signal }) : client.open(input));
+		controller.abort();
+		await run?.abort();
+		const { readPublished } = captured;
+		assert.ok(readPublished);
+		const snapshot = await readPublished({
+			ref: published.version.ref,
+			limitBytes: DEFAULT_FILE_INPUT_LIMITS.versionBytes,
+		});
+		const response = await fetchLoopback(receipt.url);
+		expect({
+			aborted: (run?.signal ?? controller.signal).aborted,
+			clientAborted: client.signal.aborted,
+			ref: snapshot.version.ref,
+			truncated: snapshot.truncated,
+			status: response.status,
+		}).toStrictEqual({
+			aborted: true,
+			clientAborted: false,
+			ref: published.version.ref,
+			truncated: false,
+			status: 200,
+		});
+		await host.active().close();
+		await expect(fetchLoopback(receipt.url)).rejects.toBeInstanceOf(TypeError);
+	} finally {
+		await run?.abort();
+	}
+}
+
+async function verifyPendingLaunchCancellation(mode: "caller" | "shutdown" | "run" | "caller and run") {
+	// Pi schedules background reconciliation on settle; leave it queued through the shutdown assertions.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const invoked = Promise.withResolvers<{ url: string; signal: Readonly<AbortSignal> }>();
+	const opener = barrier();
+	const closeEntered = barrier();
+	const allowClose = barrier();
+	const deadline = launchDeadline();
+	const { client, host, published, roots, startRun } = await fixture({
+		scheduleLaunchTimeout: deadline.schedule,
+		start: async (ref, reader) => {
+			const preview = await startNodeInertPreview(ref, reader);
+			return {
+				...preview,
+				close: async () => {
+					closeEntered.resolve();
+					await allowClose.promise;
+					await preview.close();
+				},
+			};
+		},
+		launch: (url: string, signal: Readonly<AbortSignal>) => {
+			invoked.resolve({ url, signal });
+			return opener.promise;
+		},
+	});
+	const root = roots.at(-1);
+	assert.ok(root);
+	const observer = await StoreRoot.open(root.path);
+	const run = mode === "run" || mode === "caller and run" ? await startRun() : undefined;
+	try {
+		const controller = new AbortController();
+		const reason = new Error("Caller stopped waiting for the opener");
+		const input = {
+			target: { kind: "binding", bindingId: published.binding.id },
+			viewer: "static",
+			launch: true,
+		} as const;
+		const pending = mode === "run" ? client.open(input) : client.open(input, { signal: controller.signal });
+		let openSettled = false;
+		const outcome = Promise.try(async () => {
+			const result = await Promise.allSettled([pending]);
+			openSettled = true;
+			return result;
+		});
+		const { url, signal } = await invoked.promise;
+		assert.ok(signal instanceof AbortSignal && deadline.scheduled);
+		let shutdownSettled = false;
+		const shutdown =
+			mode === "shutdown"
+				? Promise.try(async () => {
+						await host.active().close();
+						shutdownSettled = true;
+					})
+				: undefined;
+		void Promise.allSettled(shutdown === undefined ? [] : [shutdown]);
+		if (mode === "caller" || mode === "caller and run") {
+			controller.abort(reason);
+		}
+		await run?.abort();
+		expect({
+			aborted: signal.aborted,
+			clientAborted: client.signal.aborted,
+			runAborted: run?.signal.aborted,
+		}).toStrictEqual({
+			aborted: true,
+			clientAborted: mode === "shutdown",
+			runAborted: run === undefined ? undefined : true,
+		});
+		await closeEntered.promise;
+		const pins = await observer.run((scope) => new ActiveUses(observer).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			pins: pins.records.map((pin) => pin.ref),
+			lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			openSettled,
+			shutdownSettled,
+		}).toStrictEqual({ pins: [published.version.ref], lease: "held", openSettled: false, shutdownSettled: false });
+		allowClose.resolve();
+		const failure =
+			mode === "caller" ? new AuthoringCallCancelledError(reason) : new AuthoringAdmissionError("stale_runtime");
+		await expect(outcome).resolves.toStrictEqual([{ status: "rejected", reason: failure }]);
+		await shutdown;
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
+		const remaining = await observer.run((scope) => new ActiveUses(observer).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			scheduled: deadline.scheduled,
+			pins: remaining.records,
+			diagnostics: host.diagnostics,
+			lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+		}).toStrictEqual({ scheduled: false, pins: [], diagnostics: [], lease: mode === "shutdown" ? "free" : "held" });
+		opener.reject(new Error("Late opener rejection"));
+		await host.active().close();
+		assert.deepStrictEqual(
+			{ lease: await probeRuntimeLease(root.paths.leases, root.leaseId), diagnostics: host.diagnostics },
+			{ lease: "free", diagnostics: [] },
+		);
+	} finally {
+		await run?.abort();
+		await observer.close();
+	}
+}
+
+async function verifyFencedCancellation(revocation: "caller" | "dispose" | "run") {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const native = new KernelLocks();
+	const waiting = Promise.withResolvers<Readonly<AbortSignal> | undefined>();
+	const unblock = barrier();
+	let contended = false;
+	const contender = new KernelLocks(
+		probeFilesystem,
+		{
+			tryLock: (descriptor) => {
+				const acquired = nativeLocks.tryLock(descriptor);
+				contended ||= !acquired;
+				return acquired;
+			},
+		},
+		{
+			...nodeKernelLockIo,
+			now: () => 0,
+			delay: async (_milliseconds, signal) => {
+				const interrupted = Promise.withResolvers<never>();
+				const abort = () => {
+					interrupted.reject(new Error("Controlled wait interrupted"));
+				};
+				signal?.addEventListener("abort", abort, { once: true });
+				try {
+					if (!contended) {
+						await interrupted.promise;
+						return;
+					}
+					waiting.resolve(signal);
+					await Promise.race([interrupted.promise, unblock.promise]);
+				} finally {
+					signal?.removeEventListener("abort", abort);
+				}
+			},
+		},
+	);
+	const heldPath: { value?: string } = {};
+	let starts = 0;
+	const { host, client, published, roots, startRun } = await fixture(
+		{
+			start: (ref, reader) => {
+				starts += 1;
+				return startNodeInertPreview(ref, reader);
+			},
+		},
+		undefined,
+		{
+			acquire: (path, options) => (path === heldPath.value ? contender : native).acquire(path, options),
+			probe: (path) => native.probe(path),
+		},
+	);
+	const root = roots.at(-1);
+	assert.ok(root);
+	const path = join(root.paths.locks, "references.lock");
+	const held = await native.acquire(path);
+	heldPath.value = path;
+	const controller = new AbortController();
+	const reason = new Error("Caller stopped during reference admission");
+	const run = revocation === "run" ? await startRun() : undefined;
+	const input = { target: { kind: "version", ref: published.version.ref }, viewer: "static" } as const;
+	const pending = run === undefined ? client.open(input, { signal: controller.signal }) : client.open(input);
+	const outcome = Promise.allSettled([pending]);
+	try {
+		const signal = await Promise.race([
+			waiting.promise,
+			pending.then(() => assert.fail("Preview opened while fenced")),
+		]);
+		if (revocation === "caller") {
+			controller.abort(reason);
+		} else if (revocation === "dispose") {
+			client.dispose();
+		}
+		await run?.abort();
+		expect({
+			aborted: signal?.aborted,
+			clientAborted: client.signal.aborted,
+			runAborted: run?.signal.aborted,
+		}).toStrictEqual({
+			aborted: true,
+			clientAborted: revocation === "dispose",
+			runAborted: run === undefined ? undefined : true,
+		});
+		const failure =
+			revocation === "caller" ? new AuthoringCallCancelledError(reason) : new AuthoringAdmissionError("stale_runtime");
+		await expect(outcome).resolves.toStrictEqual([{ status: "rejected", reason: failure }]);
+		await expect(native.probe(path)).resolves.toBe("held");
+	} finally {
+		delete heldPath.value;
+		await held.close();
+		unblock.resolve();
+		await run?.abort();
+		await outcome;
+	}
+	const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+	expect({ starts, pins: pins.records, diagnostics: host.diagnostics }).toStrictEqual({
+		starts: 0,
+		pins: [],
+		diagnostics: [],
+	});
+}
+
+async function gatedFileOpen(path: string, target: string, entered: () => void, release: Promise<void>) {
+	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	if (path === target) {
+		entered();
+		await release;
+	}
+	return handle;
+}
+
+function retryableClose(preview: InertPreview, allowed: () => boolean, failure: Readonly<Error>): () => Promise<void> {
+	return () => (allowed() ? preview.close() : Promise.reject(failure));
+}
+
+function changeSelection(client: AuthoringClient, published: PublicationReceipt, mutation: "publish" | "checkout") {
+	const binding = {
+		bindingId: published.binding.id,
+		expectedBindingGeneration: published.binding.generation,
+	};
+	return mutation === "publish"
+		? client.publish(
+				{
+					...binding,
+					base_version: 1,
+					versionDescription: "Changed during launch",
+					source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "New" } }] },
+				},
+				{ operationId: newOperationId() },
+			)
+		: client.checkout({ ...binding, ref: published.version.ref }, { operationId: newOperationId() });
+}
+
+async function openWithReadinessAppend(kind: "ordinary" | "registry") {
+	const listener: { value?: InertPreview } = {};
+	const launches: string[] = [];
+	const { host, client, published, roots } = await fixture({
+		start: async (ref, reader) => {
+			listener.value = await startNodeInertPreview(ref, reader);
+			return listener.value;
+		},
+		launch: (url) => {
+			launches.push(url);
+			return Promise.resolve();
+		},
+		viewerId: () => {
+			if (kind === "registry") {
+				const reference = host.appendCalls.at(-1);
+				assert.ok(reference);
+				host.pi().appendEntry(...reference);
+			} else {
+				host.runtime.session.sessionManager.appendCustomEntry("Open readiness note", {});
+			}
+			return "static-viewer";
+		},
+	});
+	const pending = client.open({
+		target: { kind: "binding", bindingId: published.binding.id },
+		viewer: "static",
+		launch: true,
+	});
+	return { pending, listener, roots, launches };
+}
+
+async function verifyCloseFailure(mode: "dispose" | "shutdown") {
+	const diagnosed = barrier();
+	const entered = barrier();
+	const release = barrier();
+	const cleanup = new Error("Native close completion failure");
+	let allowClose = false;
+	releases.push(() => {
+		allowClose = true;
+	});
+	const { host, client, published, roots } = await fixture(
+		{
+			start: async (ref, reader) => {
+				const preview = await startNodeInertPreview(ref, reader);
+				return {
+					...preview,
+					close: async () => {
+						if (allowClose) {
+							await preview.close();
+							return;
+						}
+						entered.resolve();
+						await release.promise;
+						throw cleanup;
+					},
+				};
+			},
+		},
+		() => {
+			diagnosed.resolve();
+		},
+	);
+	const receipt = await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
+	const root = roots.at(-1);
+	assert.ok(root);
+	if (mode === "dispose") {
+		client.dispose();
+	}
+	const pendingClose = mode === "shutdown" ? host.active().close() : undefined;
+	const outcome = Promise.allSettled(pendingClose === undefined ? [] : [pendingClose]);
+	await entered.promise;
+	const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+	expect({
+		refs: pins.records.map((pin) => pin.ref),
+		lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+	}).toStrictEqual({ refs: [published.version.ref], lease: "held" });
+	release.resolve();
+	await diagnosed.promise;
+	const closing = pendingClose ?? host.active().close();
+	const drainage = new AggregateError([cleanup], "Static viewer drainage failed");
+	const failure = new AggregateError([drainage], "Authoring runtime drainage failed", { cause: drainage });
+	await expect(closing).rejects.toStrictEqual(failure);
+	await outcome;
+	const retained = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+	const response = await fetch(receipt.url);
+	expect({
+		refs: retained.records.map((pin) => pin.ref),
+		lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+		status: response.status,
+		diagnostics: host.diagnostics,
+	}).toStrictEqual({
+		refs: [published.version.ref],
+		lease: "held",
+		status: 200,
+		diagnostics: mode === "dispose" ? [cleanup, cleanup] : [cleanup],
+	});
+	// A second failed attempt must remain recoverable too.
+	await expect(host.active().close()).rejects.toStrictEqual(failure);
+	allowClose = true;
+	await host.active().close();
+	const unavailable = await fetch(receipt.url).then(
+		() => false,
+		(error: unknown) => error instanceof TypeError,
+	);
+	expect({ unavailable, lease: await probeRuntimeLease(root.paths.leases, root.leaseId) }).toStrictEqual({
+		unavailable: true,
+		lease: "free",
+	});
+}
+
+async function verifyListenerCloseRecovery() {
+	const firstEntered = barrier();
+	const first = barrier();
+	const secondEntered = barrier();
+	const second = barrier();
+	const cause = new Error("Listener termination is not yet proved");
+	const reader: { probe?: () => Promise<string> } = {};
+	const resources: { native?: PreviewListener; observer?: StoreRoot } = {};
+	let terminated = false;
+	let listens = 0;
+	let closes = 0;
+	try {
+		const { host, client, published, roots } = await fixture({
+			reader: (root, scope) => {
+				reader.probe = () => root.track(scope, () => Promise.resolve("admitted"));
+				return { readPublished: (input) => new PublishedReads(root).read(input, scope) };
+			},
+			start: (ref, checkedReader) =>
+				startInertPreview(ref, {
+					readPublished: checkedReader.readPublished,
+					capability: () => "ef".repeat(32),
+					listen: async (handler) => {
+						listens += 1;
+						const listener = await listenNodeLoopback(handler);
+						resources.native = listener;
+						return {
+							...listener,
+							close: async () => {
+								closes += 1;
+								if (closes === 1) {
+									firstEntered.resolve();
+									await first.promise;
+								}
+								secondEntered.resolve();
+								await second.promise;
+								await listener.close();
+								terminated = true;
+							},
+						};
+					},
+				}),
+		});
+		const receipt = await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
+		const root = roots.at(-1);
+		const { probe } = reader;
+		assert.ok(root && probe);
+		const closing = host.active().close();
+		const failed = Promise.allSettled([closing]);
+		await firstEntered.promise;
+		first.reject(cause);
+		const cleanup = new AggregateError([cause], "Failed to close preview listeners");
+		const drainage = new AggregateError([cleanup], "Static viewer drainage failed");
+		await expect(closing).rejects.toStrictEqual(
+			new AggregateError([drainage], "Authoring runtime drainage failed", { cause: drainage }),
+		);
+		await failed;
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		const denied = await fetch(receipt.url);
+		expect({
+			reader: await probe(),
+			refs: pins.records.map((pin) => pin.ref),
+			lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			status: denied.status,
+			listens,
+			closes,
+		}).toStrictEqual({
+			reader: "admitted",
+			refs: [published.version.ref],
+			lease: "held",
+			status: 404,
+			listens: 1,
+			closes: 1,
+		});
+		const observer = await StoreRoot.open(root.path);
+		resources.observer = observer;
+		const recovering = host.active().close();
+		const recovered = Promise.allSettled([recovering]);
+		expect(host.active().close()).toBe(recovering);
+		await Promise.race([secondEntered.promise, recovering]);
+		const retainedReader = await probe();
+		second.resolve();
+		await recovering;
+		await recovered;
+		await host.active().close();
+		await expect(
+			Promise.allSettled([
+				probe(),
+				root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect())),
+			]),
+		).resolves.toStrictEqual([
+			{ status: "rejected", reason: new LeaseClosedError() },
+			{ status: "rejected", reason: new LeaseClosedError() },
+		]);
+		const released = await observer.run((scope) => new ActiveUses(observer).fenced(scope, (fence) => fence.inspect()));
+		const unavailable = await fetch(receipt.url).then(
+			() => false,
+			(error: unknown) => error instanceof TypeError,
+		);
+		expect({
+			retainedReader,
+			pins: released.records,
+			lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			unavailable,
+			listens,
+			closes,
+		}).toStrictEqual({ retainedReader: "admitted", pins: [], lease: "free", unavailable: true, listens: 1, closes: 2 });
+	} finally {
+		first.resolve();
+		second.resolve();
+		if (!terminated) {
+			await resources.native?.close();
+		}
+		await resources.observer?.close();
+	}
+}
+
+async function verifyOwnedRevocation(mode: "dispose" | "branch") {
+	const closed = barrier();
+	const { host, client, published, roots, anchor } = await fixture({
+		start: async (ref, reader) => {
+			const preview = await startNodeInertPreview(ref, reader);
+			return {
+				...preview,
+				close: async () => {
+					await preview.close();
+					closed.resolve();
+				},
+			};
+		},
+	});
+	const receipt = await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
+	if (mode === "dispose") {
+		client.dispose();
+	} else {
+		await host.runtime.session.navigateTree(anchor);
+	}
+	await closed.promise;
+	expect(client.signal.aborted).toBe(true);
+	await expect(fetch(receipt.url)).rejects.toBeInstanceOf(TypeError);
+	const root = roots.at(-1);
+	assert.ok(root);
+	await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+}
+
+async function verifyLateListener(mode: "caller" | "dispose" | "shutdown" | "branch") {
+	const entered = barrier();
+	const release = barrier();
+	const listener: { value?: InertPreview } = {};
+	const { host, client, published, roots, anchor } = await fixture({
+		start: async (ref, reader) => {
+			const snapshot = await reader.readPublished({ ref, limitBytes: DEFAULT_FILE_INPUT_LIMITS.versionBytes });
+			entered.resolve();
+			await release.promise;
+			listener.value = await startNodeInertPreview(ref, { readPublished: () => Promise.resolve(snapshot) });
+			return listener.value;
+		},
+	});
+	const controller = new AbortController();
+	const pending = client.open(
+		{ target: { kind: "binding", bindingId: published.binding.id }, viewer: "static" },
+		{ signal: controller.signal },
+	);
+	const result = Promise.allSettled([pending]);
+	await entered.promise;
+	const root = roots.at(-1);
+	assert.ok(root);
+	let closing = Promise.resolve();
+	if (mode === "caller") {
+		controller.abort();
+	}
+	if (mode === "dispose") {
+		client.dispose();
+	}
+	if (mode === "shutdown") {
+		closing = host.active().close();
+	}
+	if (mode === "branch") {
+		host.runtime.session.sessionManager.branch(anchor);
+	}
+	await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+	release.resolve();
+	await expect(pending).rejects.toBeInstanceOf(
+		mode === "caller" ? AuthoringCallCancelledError : AuthoringAdmissionError,
+	);
+	await result;
+	await closing;
+	assert.ok(listener.value);
+	await expect(fetch(listener.value.url)).rejects.toBeInstanceOf(TypeError);
+}

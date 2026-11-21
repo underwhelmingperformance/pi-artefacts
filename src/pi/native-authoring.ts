@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -6,6 +7,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ArtefactSettings } from "../config/artefact-settings.ts";
 import type { ArtefactSettingsContext, ArtefactSettingsIo } from "../config/artefact-settings.ts";
 import { nativeArtefactSettingsIo } from "../config/native-settings-io.ts";
+import { startNodeInertPreview } from "../server/node-inert-preview.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
@@ -88,7 +90,10 @@ export function registerNativePiAuthoring(
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
-		...(options.composition === undefined ? {} : { composition: options.composition }),
+		composition: {
+			...options.composition,
+			staticPreview: options.composition?.staticPreview ?? { start: startNodeInertPreview, viewerId: randomUUID },
+		},
 		...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
 		openStore: async (registry) => {
 			if (context === undefined) {
