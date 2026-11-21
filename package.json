@@ -12,7 +12,8 @@
 		"dist/offline-libraries",
 		"dist/node",
 		"LICENSE",
-		"README.md"
+		"README.md",
+		"CHANGELOG.md"
 	],
 	"type": "module",
 	"exports": {
@@ -27,7 +28,7 @@
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json && tsc -p tests/browser/tsconfig.json",
 		"lint": "oxlint src scripts tests vitest.config.ts playwright.config.ts",
-		"format": "oxfmt .github src scripts tests resources package.json tsconfig.json tsconfig.build.json vitest.config.ts playwright.config.ts .oxlintrc.json .oxfmtrc.json .markdownlint.json .markdownlint-cli2.jsonc pnpm-workspace.yaml README.md AGENTS.md",
+		"format": "oxfmt .github src scripts tests resources package.json tsconfig.json tsconfig.build.json vitest.config.ts playwright.config.ts .oxlintrc.json .oxfmtrc.json .markdownlint.json .markdownlint-cli2.jsonc pnpm-workspace.yaml README.md AGENTS.md CHANGELOG.md",
 		"format:check": "pnpm format --check",
 		"test": "vitest run",
 		"test:browser": "pnpm build:libraries && playwright test",

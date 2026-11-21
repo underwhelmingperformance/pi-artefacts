@@ -10,6 +10,35 @@ import { describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 
 describe("the package contract", () => {
+	it("resolves the package changelog for the enabled extension through the released Pi package resolver", async () => {
+		const directory = fileURLToPath(new URL("../", import.meta.url));
+		const manager = new DefaultPackageManager({
+			cwd: directory,
+			agentDir: directory,
+			settingsManager: SettingsManager.inMemory({}, { projectTrusted: false }),
+		});
+		const { extensions, installFailures } = await manager.resolveExtensionSources([directory], { temporary: true });
+		expect({
+			installFailures,
+			extensions: extensions.map(({ path, enabled, metadata: { origin, changelogPath } }) => ({
+				path,
+				enabled,
+				origin,
+				changelogPath,
+			})),
+		}).toStrictEqual({
+			installFailures: [],
+			extensions: [
+				{
+					path: join(directory, "src/extension.ts"),
+					enabled: true,
+					origin: "package",
+					changelogPath: join(directory, "CHANGELOG.md"),
+				},
+			],
+		});
+	});
+
 	it("loads the explicitly declared authoring skill through the released Pi package resolver", async () => {
 		const directory = fileURLToPath(new URL("../", import.meta.url));
 		const manager = new DefaultPackageManager({
@@ -105,6 +134,7 @@ describe("the package contract", () => {
 				"dist/node",
 				"LICENSE",
 				"README.md",
+				"CHANGELOG.md",
 			],
 			dependencies: {
 				"fs-native-extensions": "1.5.3",

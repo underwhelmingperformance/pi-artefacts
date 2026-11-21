@@ -71,7 +71,7 @@ describe("packed kernel locks", () => {
 			const inventory = await execute("tar", ["-tzf", join(archives, "pi-artefacts-0.0.0.tgz")]);
 			const entries = inventory.stdout.trim().split("\n");
 			const entryMatcher: unknown = expect.stringMatching(
-				/^package\/(?:src\/.+|resources\/skills\/artefacts-authoring\/SKILL\.md|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|LICENSE)$/u,
+				/^package\/(?:src\/.+|resources\/skills\/artefacts-authoring\/SKILL\.md|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|CHANGELOG\.md|LICENSE)$/u,
 			);
 			await execute("tar", ["-xzf", join(archives, "pi-artefacts-0.0.0.tgz"), "-C", unpacked]);
 			const packaged = join(unpacked, "package");
@@ -87,10 +87,12 @@ describe("packed kernel locks", () => {
 			expect({
 				entries,
 				skillEntries: entries.filter((entry) => entry.startsWith("package/resources/")),
+				changelogEntries: entries.filter((entry) => entry === "package/CHANGELOG.md"),
 				manifest: packedManifest,
 			}).toStrictEqual({
 				entries: entries.map(() => entryMatcher),
 				skillEntries: ["package/resources/skills/artefacts-authoring/SKILL.md"],
+				changelogEntries: ["package/CHANGELOG.md"],
 				manifest: manifestMatcher,
 			});
 			const driverDirectory = join(packaged, "tests", "package");

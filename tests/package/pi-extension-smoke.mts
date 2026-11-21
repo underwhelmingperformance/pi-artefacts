@@ -86,16 +86,18 @@ const factory: CreateAgentSessionRuntimeFactory = async (input) => {
 		cwd: input.cwd,
 		agentDir: input.agentDir,
 		settingsManager: sdk.SettingsManager.inMemory(
-			{ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" },
+			{
+				compaction: { enabled: false },
+				retry: { enabled: false },
+				cacheWarming: "off",
+				packages: [packageRoot],
+			},
 			{ projectTrusted: false },
 		),
 		resourceLoaderOptions: {
-			noExtensions: true,
-			noSkills: true,
 			noPromptTemplates: true,
 			noThemes: true,
 			agentsFilesOverride: () => ({ agentsFiles: [] }),
-			additionalExtensionPaths: [packageRoot],
 			extensionFactories: [
 				(pi) => {
 					pi.registerProvider("packed-fixture", {
@@ -147,10 +149,22 @@ const factory: CreateAgentSessionRuntimeFactory = async (input) => {
 			.filter((extension) => extension.path.startsWith(packageRoot))
 			.map((extension) => ({
 				path: extension.path,
+				origin: extension.sourceInfo.origin,
+				baseDir: extension.sourceInfo.baseDir,
+				changelogPath: extension.sourceInfo.changelogPath,
 				tools: [...extension.tools.keys()],
 				commands: [...extension.commands.keys()],
 			})),
-		[{ path: join(packageRoot, "src/extension.ts"), tools: ["artefact"], commands: ["artefacts"] }],
+		[
+			{
+				path: join(packageRoot, "src/extension.ts"),
+				origin: "package",
+				baseDir: packageRoot,
+				changelogPath: join(packageRoot, "CHANGELOG.md"),
+				tools: ["artefact"],
+				commands: ["artefacts"],
+			},
+		],
 	);
 	const model = services.modelRuntime.getModel("packed-fixture", "fixture");
 	assert.ok(model !== undefined);
