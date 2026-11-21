@@ -81,7 +81,7 @@ describe("node locked Chromium unavailable ownership", () => {
 		const preview = await startInertPreview(snapshot.version.ref, dependencies);
 		expect(preview.execution).toStrictEqual({
 			status: "inert",
-			reason: "Escaped source only; authored content is not rendered.",
+			reason: "Exact source and limited source-derived preview; no authored execution.",
 		});
 		await preview.close();
 		expect(events).toStrictEqual(["proxy", "listener:4101", "profile", "listener:4102"]);

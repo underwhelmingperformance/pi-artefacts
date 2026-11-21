@@ -625,15 +625,22 @@ arbitrary file reads are not valid adapters. The consumer requests one complete 
 limit, checking the complete immutable version metadata under the existing 200-file/16 MiB limits. Each member must
 match its exact metadata, byte length and digest. A different version, invalid metadata, truncation, missing or
 duplicate members and shared byte buffers fail closed before listening. The concrete `PublishedReads` adapter verifies
-the entire version and library bundle once per preview, including unsupported members. Only detached metadata and
-bounded escaped supported text are retained; navigation requires no further storage reads.
+the entire version and library bundle once per preview, including unsupported members. The consumer detaches and checks
+all bytes before transforming the same snapshot. Only detached metadata, bounded escaped supported text and the static
+rendition are retained; navigation requires no further storage reads.
 
 The default URL still shows `index.html`. A labelled file navigation list uses ordinary keyboard-accessible links and
 marks the current file. Text HTML, CSS, JavaScript, Markdown, plain text, JSON and SVG members display only escaped
 source, including literal entities and carriage returns. Unsupported media types and binary/invalid UTF-8 text have an
-explicit unavailable message; unsupported member bytes are verified but not retained or exposed by the preview. The
-published source is never rewritten or actively rendered. There are no raw-file, filesystem, publication-asset or
-library routes.
+explicit unavailable message. The published source is never rewritten or executed. There are no raw-file, filesystem,
+publication-asset or library routes.
+
+Trusted mode buttons distinguish **Exact source** from a **Limited source-derived preview** of `index.html`. The preview
+uses the bounded static HTML export transform on the exact checked snapshot, not the active renderer. It retains
+supported semantic content, inline styles and re-encoded local PNGs; scripts, forms, controls, active links and external
+resources are omitted. Its source-derived warnings remain visible. A transform refusal is labelled and leaves exact
+source and file selection available; corrupt checked reads still fail before listening. No last-good substitute is
+shown.
 
 The source view colours basic tokens in HTML, SVG, CSS, JavaScript and JSON. It uses the file's media type, does not
 highlight embedded languages and treats template strings as single tokens. Markdown and plain text remain uncoloured.
@@ -652,8 +659,10 @@ ordinary page navigation; superseded loads cannot replace the latest selection.
 Source is unwrapped, with a fixed line height. Position uses an immutable file-relative reading row and pixel offset,
 plus horizontal offset, with a clamped proportional fallback if row geometry is unavailable. Viewport changes clamp at
 the available edges. Memory is bounded by the admitted file inventory and belongs only to this open document: reloads,
-other viewers and other versions do not share it. Cross-version semantic relocation, source/active-preview position
-switching, delayed authored layout and persisted last-good rendering remain separate work.
+other viewers and other versions do not share it. Switching to the limited preview preserves the source position;
+returning to that preview retains the same isolated frame and its browser-owned reading position. File selection returns
+to source. Cross-version semantic relocation, active preview, delayed authored layout and persisted last-good rendering
+remain separate work.
 
 Each preview binds one ephemeral IPv4 loopback listener. A fresh random 256-bit capability scopes exactly one version
 and that listener's lifetime. Only the exact GET target and one exact numeric Host are accepted. File selection admits
@@ -661,19 +670,25 @@ only precomputed `?file=N` viewer and escaped-source fragment targets for the di
 request paths. Other queries, encoded aliases, absolute request targets and other methods fail closed. A page contains
 only its selected file, not templates for the entire publication. Escaped fragments are retained once per file; pages
 are assembled on demand and selecting files requires no storage reads or browser-side corpus cache. The URL is a bearer
-capability for **inert source**, not a grant of execution. Keep it private; there is no ordinary-browser attestation,
-cookie, CORS API or execution activation parameter.
+capability for **inert source and its limited rendition**, not a grant of execution. Keep it private; there is no
+ordinary-browser attestation, cookie, CORS API or execution activation parameter.
 
 All application responses use `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
 `X-Content-Type-Options: nosniff`. Success is UTF-8 HTML; errors are fixed UTF-8 plain text, never authored data. The
 viewer CSP is `default-src 'none'` with only exact SHA-256 hashes for the fixed build-owned controller and stylesheet,
-`connect-src 'self'`, `base-uri 'none'`, `form-action 'none'` and `frame-ancestors 'none'`. The controller can retrieve
-only the finite same-origin escaped-source inventory. It validates the fixed wrapper/token grammar before attaching a
-fragment. Authored markup, styles, scripts, links and resources are never rendered. There is no content bridge or host
-API. Fragment and error policies retain
+`connect-src 'self'`, `base-uri 'none'`, `form-action 'none'` and `frame-ancestors 'none'`. Its `frame-src` admits only
+the exact rendition route. The controller can retrieve only the finite same-origin escaped-source inventory. It
+validates the fixed wrapper/token grammar before attaching a fragment. The source region never renders authored markup.
+There is no content bridge or host API. Fragment and error policies retain
 `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox`, so direct fragment
-navigation is opaque and script-free. The source-only iframe and its second listener are removed; this does not relax
-the independent isolation required for a future authored-preview frame.
+navigation is opaque and script-free.
+
+The dedicated rendition route serves only static transform output. The shell lazily creates a titled iframe with an
+empty sandbox and no-referrer policy. The rendition response independently applies an empty CSP sandbox and
+`default-src 'none'`, permitting only inline styles and data images, with `base-uri 'none'` and `form-action 'none'`.
+Frame ancestors are restricted to the exact viewer origin; the viewer itself cannot be framed. The rendition has an
+opaque origin, no authored scripts, network, forms, popups, navigation or parent access. Direct navigation retains the
+same script-free response policy. This is not new execution admission or an ordinary-browser enforcement profile.
 
 Closing revokes all routes immediately and drains the listener, destroying incomplete/keep-alive sockets. Startup
 failure closes any listener already created. The caller owns teardown; the returned version and rendered text do not

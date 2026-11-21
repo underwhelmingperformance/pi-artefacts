@@ -1,6 +1,6 @@
 import { sourceStylesheet } from "./source-highlighting.ts";
 
-export const sourceViewStylesheet = `${sourceStylesheet}body{margin:1rem;font-family:system-ui,sans-serif}main{max-width:90rem;margin:auto}nav ul{display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;padding-left:1.5rem}nav li{min-width:0}a{color:var(--source-tag);overflow-wrap:anywhere}a[aria-current]{font-weight:bold}a:focus-visible,#source:focus-visible{outline:2px solid var(--source-tag);outline-offset:3px}#source{height:60vh;min-height:12rem;overflow:auto;border:1px solid var(--source-comment);line-height:20px;overflow-anchor:none}#source pre{margin:0;line-height:inherit}#source code{font-size:14px;line-height:inherit}#source p{margin:1rem}#selection-status{min-height:1.5em}`;
+export const sourceViewStylesheet = `${sourceStylesheet}body{margin:1rem;font-family:system-ui,sans-serif}main{max-width:90rem;margin:auto}nav ul{display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;padding-left:1.5rem}nav li{min-width:0}a{color:var(--source-tag);overflow-wrap:anywhere}a[aria-current]{font-weight:bold}a:focus-visible,#source:focus-visible{outline:2px solid var(--source-tag);outline-offset:3px}#source{height:60vh;min-height:12rem;overflow:auto;border:1px solid var(--source-comment);line-height:20px;overflow-anchor:none}#source pre{margin:0;line-height:inherit}#source code{font-size:14px;line-height:inherit}#source p{margin:1rem}#selection-status{min-height:1.5em}#view-mode{margin-block:1rem}button{font:inherit;color:inherit;background:var(--source-bg);border:1px solid var(--source-comment);padding:.5rem;cursor:pointer}button[aria-pressed="true"]{font-weight:bold}button:focus-visible{outline:2px solid var(--source-tag);outline-offset:3px}button:disabled{cursor:default;opacity:.6}#rendition-panel iframe{display:block;width:100%;height:60vh;min-height:12rem;border:1px solid var(--source-comment)}`;
 
 // Literal bytes keep Pi's host-side transpilation helpers out of the hash-authorised browser controller.
 export const sourceViewScript = String.raw`(() => {
@@ -14,8 +14,39 @@ export const sourceViewScript = String.raw`(() => {
 	let pending;
 	let sequence = 0;
 	const positions = new Map();
+	const sourcePanel = document.querySelector("#source-panel");
+	const renditionPanel = document.querySelector("#rendition-panel");
+	const modeControls = document.querySelector("#view-mode");
+	const sourceButton = document.querySelector("#show-source");
+	const renditionButton = document.querySelector("#show-rendition");
+	let mode = "source";
+	function showMode(next) {
+		if (!sourcePanel || !renditionPanel || !sourceButton || !renditionButton || next === mode) return;
+		if (next === "rendition") {
+			remember();
+			if (!renditionPanel.querySelector("iframe")) {
+				const frame = document.createElement("iframe");
+				frame.title = "Limited source-derived preview";
+				frame.setAttribute("sandbox", "");
+				frame.referrerPolicy = "no-referrer";
+				frame.src = renditionPanel.dataset.url;
+				renditionPanel.append(frame);
+			}
+		}
+		sourcePanel.hidden = next !== "source";
+		renditionPanel.hidden = next !== "rendition";
+		sourceButton.setAttribute("aria-pressed", String(next === "source"));
+		renditionButton.setAttribute("aria-pressed", String(next === "rendition"));
+		mode = next;
+		if (next === "source" && current) restore(current.href);
+	}
+	if (modeControls && sourceButton && renditionButton) {
+		modeControls.hidden = false;
+		sourceButton.addEventListener("click", () => showMode("source"));
+		renditionButton.addEventListener("click", () => showMode("rendition"));
+	}
 	function remember() {
-		if (!current) return;
+		if (!current || mode !== "source") return;
 		const height = Number(getComputedStyle(source).lineHeight.replace("px", ""));
 		const line = Math.floor(source.scrollTop / height);
 		positions.set(current.href, {
@@ -39,6 +70,7 @@ export const sourceViewScript = String.raw`(() => {
 			location.reload();
 			return;
 		}
+		showMode("source");
 		const request = ++sequence;
 		pending?.abort();
 		pending = undefined;

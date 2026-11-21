@@ -86,7 +86,7 @@ test("owned installed Chromium loads the exact inert preview and removes its fre
 	resources.own(preview.close);
 	expect(preview.execution).toStrictEqual({
 		status: "inert",
-		reason: "Escaped source only; authored content is not rendered.",
+		reason: "Exact source and limited source-derived preview; no authored execution.",
 	});
 	expect(origins).toStrictEqual([new URL(preview.url).origin]);
 	expect(observed).toContain(`/p/${"a".repeat(64)}/viewer`);

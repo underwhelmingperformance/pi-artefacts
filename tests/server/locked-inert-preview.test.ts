@@ -82,7 +82,7 @@ describe("locked inert preview lifecycle", () => {
 		const preview = await starting;
 		expect(preview.execution).toStrictEqual({
 			status: "inert",
-			reason: "Escaped source only; authored content is not rendered.",
+			reason: "Exact source and limited source-derived preview; no authored execution.",
 		});
 		await Promise.all([preview.close(), preview.close()]);
 		await expect(preview.closed).resolves.toBeUndefined();

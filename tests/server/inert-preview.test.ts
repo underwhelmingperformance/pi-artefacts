@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 
 import { describe, expect, it } from "vitest";
 
-import { startInertPreview } from "../../src/server/inert-preview.ts";
+import { transformStaticHtml } from "../../src/export/static-html.ts";
+import { InertPreviewError, startInertPreview } from "../../src/server/inert-preview.ts";
 import type {
 	CheckedPublishedSnapshot,
 	LoopbackHandler,
@@ -39,6 +40,88 @@ function listeners() {
 }
 
 describe(startInertPreview, () => {
+	it("serves only the bounded source-derived rendition under opaque viewer-only policy", async () => {
+		const snapshot = publishedPreviewFixture(
+			'<h1>Report</h1><script>parent.document.title = "changed"</script><a href="https://example.invalid">Link</a>',
+		);
+		const expected = await transformStaticHtml(snapshot);
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const renditionPath = `/p/${capability}/rendition`;
+		const rendition = sockets.request(0, preview.url, { target: renditionPath });
+		expect(rendition).toStrictEqual({
+			status: 200,
+			headers: {
+				"Cache-Control": "no-store",
+				"Referrer-Policy": "no-referrer",
+				"X-Content-Type-Options": "nosniff",
+				"Content-Type": "text/html; charset=utf-8",
+				"Content-Security-Policy":
+					"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:41000; sandbox;",
+			},
+			body: expected.html,
+		});
+		expect(sockets.request(0, preview.url).body).toContain("Limited source-derived preview");
+		for (const change of [
+			{ target: `${renditionPath}?file=1` },
+			{ target: `${renditionPath}?active=true` },
+			{ target: renditionPath.replace("rendition", "%72endition") },
+			{ target: `/p/${"cd".repeat(32)}/rendition` },
+			{ target: renditionPath, method: "POST" },
+			{ target: renditionPath, hosts: ["localhost:41000"] },
+			{ target: renditionPath, hosts: ["127.0.0.1:41000", "127.0.0.1:41000"] },
+		]) {
+			expect(sockets.request(0, preview.url, change).status).toBe(404);
+		}
+		await preview.close();
+		expect(sockets.request(0, preview.url, { target: renditionPath }).status).toBe(404);
+		expect(sockets.closed).toStrictEqual([0]);
+	});
+
+	it.each([
+		{ source: '<p>Exact source</p><img src="missing.png">', reason: "snapshot" },
+		{ source: "x".repeat(262_145), reason: "limit" },
+	])("labels a refused rendition without losing exact source: $reason", async ({ source, reason }) => {
+		const snapshot = publishedPreviewFixture(source);
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const shell = sockets.request(0, preview.url);
+		expect(shell.body).toContain(
+			`Limited source-derived preview unavailable (${reason}); exact source remains available.`,
+		);
+		expect(elements(shell.body, ["code"]).map((element) => element.text)).toStrictEqual([source]);
+		expect(sockets.request(0, preview.url, { target: `/p/${capability}/rendition` }).status).toBe(404);
+		await preview.close();
+	});
+
+	it("does not hide corrupt checked bytes behind a rendition refusal", async () => {
+		const snapshot = publishedPreviewFixture('<img src="missing.png">', [
+			{ path: "notes.txt", mediaType: "text/plain", data: "Notes" },
+		]);
+		snapshot.files[1]!.data.fill(0);
+		const calls: string[] = [];
+		const listen = () => {
+			calls.push("listen");
+			throw new Error("Corrupt source must fail before listening");
+		};
+		await expect(
+			startInertPreview(snapshot.version.ref, {
+				readPublished: () => Promise.resolve(snapshot),
+				listen,
+				capability: () => capability,
+			}),
+		).rejects.toStrictEqual(new InertPreviewError("Published source digest differs from its metadata."));
+		expect(calls).toStrictEqual([]);
+	});
+
 	it("returns only the selected source, not an embedded corpus, and finite denied fragments", async () => {
 		const snapshot = publishedPreviewFixture(
 			"Entry",
@@ -262,7 +345,7 @@ describe(startInertPreview, () => {
 		expect({ calls, ref: preview.ref, execution: preview.execution, contentUrl }).toStrictEqual({
 			calls: [{ ref: expectedRef, limitBytes: 16 * 1024 * 1024 }],
 			ref: expectedRef,
-			execution: { status: "inert", reason: "Escaped source only; authored content is not rendered." },
+			execution: { status: "inert", reason: "Exact source and limited source-derived preview; no authored execution." },
 			contentUrl: `http://127.0.0.1:41000/p/${capability}/source`,
 		});
 		expect(elements(content.body, ["code"]).map((element) => element.text)).toStrictEqual([originalSource]);
@@ -298,7 +381,7 @@ describe(startInertPreview, () => {
 				"Referrer-Policy": "no-referrer",
 				"X-Content-Type-Options": "nosniff",
 				"Content-Type": "text/html; charset=utf-8",
-				"Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${hash}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+				"Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${hash}'; connect-src 'self'; frame-src http://127.0.0.1:41000/p/${capability}/rendition; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 			},
 			{
 				"Cache-Control": "no-store",

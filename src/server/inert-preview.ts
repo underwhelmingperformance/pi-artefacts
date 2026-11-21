@@ -8,6 +8,7 @@ import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
 import { decodeVersionInfo } from "../domain/storage-model.ts";
+import { StaticHtmlError, transformStaticHtml } from "../export/static-html.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
 import { sourceViewScript, sourceViewStylesheet } from "./source-view.ts";
@@ -128,18 +129,7 @@ function detachedSourceBytes(data: Readonly<Uint8Array>, expectedBytes: number):
 	}
 }
 
-function checkedSource(
-	file: CheckedPublishedSnapshot["files"][number] | undefined,
-	info: FileInfo,
-	highlighter: SourceHighlighter,
-): FileSource {
-	if (file === undefined || !isDeepStrictEqual(file.info, info)) {
-		throw new InertPreviewError("An exact, complete published file snapshot is required.");
-	}
-	const bytes = detachedSourceBytes(file.data, info.bytes);
-	if (createHash("sha256").update(bytes).digest("hex") !== info.sha256) {
-		throw new InertPreviewError("Published source digest differs from its metadata.");
-	}
+function checkedSource(bytes: Readonly<Buffer>, info: FileInfo, highlighter: SourceHighlighter): FileSource {
 	if (!sourceMediaTypes.has(info.mediaType)) {
 		return {
 			kind: "unavailable",
@@ -152,7 +142,14 @@ function checkedSource(
 	return { kind: "text", html: highlighter.render(bytes.toString("utf8"), info.mediaType).html };
 }
 
-async function readSources(ref: VersionRef, reader: CheckedPublishedReader): Promise<readonly PublishedSource[]> {
+type InertRendition =
+	| { readonly kind: "available"; readonly html: string }
+	| { readonly kind: "unavailable"; readonly reason: string };
+
+async function readPublication(
+	ref: VersionRef,
+	reader: CheckedPublishedReader,
+): Promise<{ readonly sources: readonly PublishedSource[]; readonly rendition: InertRendition }> {
 	const snapshot = await reader.readPublished({
 		ref: { ...ref },
 		limitBytes: DEFAULT_FILE_INPUT_LIMITS.versionBytes,
@@ -169,11 +166,37 @@ async function readSources(ref: VersionRef, reader: CheckedPublishedReader): Pro
 	if (files.size !== version.files.length) {
 		throw new InertPreviewError("Duplicate published snapshot members.");
 	}
+	// Validate and detach every member before the asynchronous transform; refusal must not mask corruption.
+	const checkedFiles = version.files.map((info) => {
+		const file = files.get(info.path);
+		if (file === undefined || !isDeepStrictEqual(file.info, info)) {
+			throw new InertPreviewError("An exact, complete published file snapshot is required.");
+		}
+		const data = detachedSourceBytes(file.data, info.bytes);
+		if (createHash("sha256").update(data).digest("hex") !== info.sha256) {
+			throw new InertPreviewError("Published source digest differs from its metadata.");
+		}
+		return { info, data };
+	});
 	const highlighter = createSourceHighlighter();
-	return [index, ...version.files.filter((info) => info.path !== "index.html")].map((info) => ({
-		info,
-		content: checkedSource(files.get(info.path), info, highlighter),
-	}));
+	const sources = checkedFiles
+		.toSorted((left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"))
+		.map(({ info, data }) => ({ info, content: checkedSource(data, info, highlighter) }));
+	try {
+		const document = await transformStaticHtml({ version, files: checkedFiles, truncated: false });
+		return { sources, rendition: { kind: "available", html: document.html } };
+	} catch (error) {
+		if (!(error instanceof StaticHtmlError)) {
+			throw error;
+		}
+		return {
+			sources,
+			rendition: {
+				kind: "unavailable",
+				reason: `Limited source-derived preview unavailable (${error.code}); exact source remains available.`,
+			},
+		};
+	}
 }
 
 function selectionPath(path: string, index: number): string {
@@ -211,20 +234,21 @@ async function closeListeners(listeners: readonly PreviewListener[]): Promise<vo
 	}
 }
 
-/** One immutable version and private source viewer; no active rendering or raw-file/asset routes. */
+/** One checked immutable version; exact source and a script-free rendition, never raw-file/asset routes. */
 export async function startInertPreview(value: unknown, dependencies: InertPreviewDependencies): Promise<InertPreview> {
 	const parsed = parseVersionRef(value);
 	if (!parsed.ok) {
 		throw new InertPreviewError(parsed.error.message);
 	}
 	const ref = parsed.value;
-	const sources = await readSources(ref, dependencies);
+	const { sources, rendition } = await readPublication(ref, dependencies);
 	const capability = dependencies.capability();
 	if (!/^[0-9a-f]{64}$/u.test(capability)) {
 		throw new InertPreviewError("Invalid preview capability.");
 	}
 	const shellPath = `/p/${capability}/viewer`;
 	const sourcePath = `/p/${capability}/source`;
+	const renditionPath = `/p/${capability}/rendition`;
 	const listeners: PreviewListener[] = [];
 	let ready = false;
 	let shellHost = "";
@@ -247,6 +271,20 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		const shell = await dependencies.listen((request) => route(shellHost, request));
 		listeners.push(shell);
 		shellHost = checkedOrigin(shell);
+		if (rendition.kind === "available") {
+			documents.set(renditionPath, () =>
+				response(
+					200,
+					rendition.html,
+					`default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
+				),
+			);
+		}
+		const renditionMarkup =
+			rendition.kind === "available"
+				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}" hidden><h2>Limited source-derived preview</h2><p>Source-derived from index.html. Authored scripts, controls and navigation are omitted; visuals and layout may be absent.</p></section>`
+				: `<p role="status">${escapeSource(rendition.reason)}</p>`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button></div>`;
 		for (const [index, selected] of sources.entries()) {
 			documents.set(selectionPath(sourcePath, index), () => response(200, sourceMarkup(selected.content)));
 			documents.set(selectionPath(shellPath, index), () => {
@@ -258,8 +296,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 					.join("");
 				return response(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${sourceViewStylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Escaped source only. Authored content is not rendered.</p><nav aria-label="Published files"><ul>${navigation}</ul></nav><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div><p id="selection-status" role="status" aria-live="polite"></p></main><script>${sourceViewScript}</script></body></html>`,
-					`default-src 'none'; script-src 'sha256-${sourceScriptHash}'; style-src 'sha256-${sourceStyleHash}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${sourceViewStylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files"><ul>${navigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${renditionMarkup}${modeControls}<p id="selection-status" role="status" aria-live="polite"></p></main><script>${sourceViewScript}</script></body></html>`,
+					`default-src 'none'; script-src 'sha256-${sourceScriptHash}'; style-src 'sha256-${sourceStyleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});
 		}
@@ -268,7 +306,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		return {
 			ref: { ...ref },
 			url: `${shell.origin}${shellPath}`,
-			execution: { status: "inert", reason: "Escaped source only; authored content is not rendered." },
+			execution: { status: "inert", reason: "Exact source and limited source-derived preview; no authored execution." },
 			close: () => {
 				ready = false;
 				closing ??= closeListeners(listeners);
