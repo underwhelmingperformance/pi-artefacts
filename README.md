@@ -100,20 +100,24 @@ for machine-readable print workflows. No direct stdout presentation is used.
 The command returns catalogue metadata, including for text matches. It does not expose indexed text, browse checks or
 reviews, report full storage usage or delete content.
 
-## Published content usage
+## Artefact content usage
 
-Use `/artefacts usage` to count published versions and report their declared authored payload bytes separately from the
-checked logical bytes of referenced library bundles. The optional JSON object accepts `scope` and uses the same creation
-provenance and `session` default as `/artefacts list`:
+Use `/artefacts usage` to report three separate measurements: editable draft payload, published declared payload and
+checked shared library bytes. The optional JSON object accepts `scope` and defaults to `session`:
 
 ```text
 /artefacts usage {"scope":"workspace"}
 ```
 
-The report counts every manifest-listed version in the selected scope, including historical versions.
+`draftCount` counts installed editable drafts by the session or workspace of each draft record's birth owner, including
+unselected or detached drafts. `checkedDraftPayloadBytes` sums the logical sizes of current files in those drafts, not
+historical captures. Attachments and selection do not change existing attribution. An editable draft installed for an
+attachment counts for its own birth owner, not for its source.
+
+`versionCount` counts every manifest-listed version in the selected creation scope, including historical versions.
 `declaredPayloadBytes` sums the logical file sizes declared in checked manifests. Published copies count separately even
 when their hashes match. Reference attachments do not change the source artefact's provenance. Unpublished artefacts
-contribute no versions or bytes.
+contribute no published versions or published payload bytes.
 
 `checkedLibraryBundleBytes` sums the file bytes in distinct sealed library bundles referenced by those versions. Each
 bundle counts once per report, regardless of the number of versions or artefacts that reference it. Unreferenced bundles
@@ -121,17 +125,23 @@ are not measured. Shared bundles can contribute to multiple scope totals; do not
 
 TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
 message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
-`action: "published-content-usage"` and `value`. The value includes `label: "Published content usage"`, `scope`,
-`origin: { sessionId, workspaceId }`, `versionCount`, `declaredPayloadBytes` and `checkedLibraryBundleBytes`. `origin`
-identifies the caller's context. Global scope includes all origins in the active store. Plain print mode is unsupported.
+`action: "published-content-usage"` and `value`. The value includes `label: "Artefact content usage"`, `scope`,
+`origin: { sessionId, workspaceId }` and the three measurements above. `origin` identifies the caller's context. Global
+scope includes all origins in the active store. Plain print mode is unsupported.
 
-The command takes a checked inventory snapshot under the operations fence, then checks the immutable bundle file trees
-against their seals outside that fence. Each request is limited to 32 distinct bundles with up to 200 files and 16 MiB
-of file bytes per bundle, plus their bounded descriptors. Missing, corrupt or over-budget evidence fails the whole
-report. Cancellation discards the result. The command does not change the inventory or start a model turn.
+The draft scan checks up to 128 draft records across the store, even for a narrower scope, because unreadable identity
+cannot be attributed. It checks matching file trees with up to 4,096 entries and 32 directory levels per draft and up to
+8,192 entries across matching drafts. It checks membership, identity and file sizes under one draft lock at a time
+without reading draft file contents. Outside editors do not take these locks. Detected changes fail the report, but
+these observations are not an atomic snapshot and do not exclude concurrent or later edits.
 
-This is not disk usage, verified authored payload size or a deletion estimate. Drafts, reviews, caches, exports,
-metadata, temporary files and trash are not measured.
+The command reads the published inventory separately and checks immutable bundle file trees against their seals. Each
+request is limited to 32 distinct bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their bounded
+descriptors. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result. The
+command does not write usage data or start a model turn.
+
+This is not disk usage, published payload verification or a deletion estimate. Reviews, caches, exports, metadata,
+temporary files and trash are not measured.
 
 ## Development
 

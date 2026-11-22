@@ -37,11 +37,16 @@ export class PublishedContentUsageScan {
 		this.#origin = input.origin;
 	}
 
+	includesOrigin(origin: CatalogueOrigin): boolean {
+		return (
+			this.#scope === "global" ||
+			(this.#scope === "session" && origin.sessionId === this.#origin.sessionId) ||
+			(this.#scope === "workspace" && origin.workspaceId === this.#origin.workspaceId)
+		);
+	}
+
 	add(manifest: ArtefactManifest): void {
-		if (
-			(this.#scope === "session" && manifest.sessionId !== this.#origin.sessionId) ||
-			(this.#scope === "workspace" && manifest.workspaceId !== this.#origin.workspaceId)
-		) {
+		if (!this.includesOrigin(manifest)) {
 			return;
 		}
 		this.#versionCount = checkedSum(this.#versionCount, manifest.versions.length);
@@ -59,7 +64,7 @@ export class PublishedContentUsageScan {
 	async finish(
 		readBundleBytes: (id: string) => Promise<number>,
 		signal?: Readonly<AbortSignal>,
-	): Promise<PublishedContentUsage> {
+	): Promise<Omit<PublishedContentUsage, "draftCount" | "checkedDraftPayloadBytes">> {
 		const sizes = await mapDrained(
 			[...this.#bundleIds],
 			(id) => {
@@ -70,7 +75,7 @@ export class PublishedContentUsageScan {
 		);
 		checkTreeCancellation("published content usage", signal);
 		return {
-			label: "Published content usage",
+			label: "Artefact content usage",
 			scope: this.#scope,
 			origin: { ...this.#origin },
 			versionCount: this.#versionCount,

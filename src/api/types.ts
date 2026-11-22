@@ -194,11 +194,13 @@ export type ExportReceipt = ExportBase &
 		| { readonly format: "png"; readonly viewport: Viewport; readonly scheme: Scheme }
 		| { readonly format: "pdf"; readonly page: "A4" | "Letter"; readonly landscape: boolean }
 	);
-/** Published inventories only; not filesystem allocation, whole-store accounting or reclaimable bytes. */
+/** Logical payload measurements for editable drafts, published versions and referenced library bundles. */
 export interface PublishedContentUsage {
-	readonly label: "Published content usage";
+	readonly label: "Artefact content usage";
 	readonly scope: Scope;
 	readonly origin: { readonly sessionId: string; readonly workspaceId: string };
+	readonly draftCount: number;
+	readonly checkedDraftPayloadBytes: number;
 	readonly versionCount: number;
 	readonly declaredPayloadBytes: number;
 	readonly checkedLibraryBundleBytes: number;

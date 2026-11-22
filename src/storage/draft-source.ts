@@ -142,11 +142,10 @@ function names(reader: DraftDirectoryReader, path: string): AsyncIterable<unknow
 /** Serial maps retain at most one directory or payload descriptor, including empty-directory forests. */
 class DraftInventory {
 	readonly #root: ManagedDirectory;
-	readonly #fileLimits: FileInputLimits;
 	readonly #limits: DraftDirectoryLimits;
 	readonly #io: DraftSourceIo;
 	readonly #signal: Readonly<AbortSignal> | undefined;
-	readonly #keepBytes: boolean;
+	readonly #capture: { readonly fileLimits: FileInputLimits; readonly keepBytes: boolean } | undefined;
 	readonly entries: Entry[] = [];
 	readonly files: CapturedFile[] = [];
 	readonly #pending: Entry[] = [];
@@ -157,21 +156,24 @@ class DraftInventory {
 
 	constructor(
 		root: ManagedDirectory,
-		fileLimits: FileInputLimits,
 		limits: DraftDirectoryLimits,
 		io: DraftSourceIo,
 		signal: Readonly<AbortSignal> | undefined,
-		keepBytes: boolean,
+		capture?: { readonly fileLimits: FileInputLimits; readonly keepBytes: boolean },
 	) {
 		this.#root = root;
-		this.#fileLimits = fileLimits;
 		this.#limits = limits;
 		this.#io = io;
 		this.#signal = signal;
-		this.#keepBytes = keepBytes;
+		this.#capture = capture;
+	}
+
+	get totalBytes(): number {
+		return this.#totalBytes;
 	}
 
 	async collect(): Promise<void> {
+		checkTreeCancellation(this.#root.path, this.#signal);
 		await this.#root.verify();
 		const stat = await ioAt(this.#root.path, () => this.#io.lstat(this.#root.path));
 		this.#device = stat.dev;
@@ -182,6 +184,7 @@ class DraftInventory {
 		await pMap(
 			this.entries,
 			async (entry) => {
+				checkTreeCancellation(this.#root.path, this.#signal);
 				await ancestors(entry, this.#io);
 				await verify(entry, this.#io);
 			},
@@ -202,12 +205,17 @@ class DraftInventory {
 		await pMap(
 			children,
 			async (entry) => {
+				checkTreeCancellation(this.#root.path, this.#signal);
 				if (entry.directory) {
 					this.entries.push(entry);
 					this.#pending.push(entry);
 					return;
 				}
-				await this.#file(entry);
+				if (this.#capture) {
+					await this.#file(entry, this.#capture.keepBytes);
+				} else {
+					this.entries.push(entry);
+				}
 			},
 			{ concurrency: 1 },
 		);
@@ -255,17 +263,26 @@ class DraftInventory {
 			}
 			return;
 		}
-		this.#fileCount += 1;
-		this.#totalBytes += entry.stat.size;
-		if (this.#fileCount > this.#fileLimits.files) {
-			throw new InputLimitError("files", this.#fileLimits.files, this.#fileCount);
+		const bytes = entry.stat.size;
+		const total = this.#totalBytes + bytes;
+		if (bytes < 0 || !Number.isSafeInteger(bytes) || !Number.isSafeInteger(total)) {
+			throw new InputValidationError("Draft payload size exceeds safe integer range");
 		}
-		if (this.#totalBytes > this.#fileLimits.versionBytes) {
-			throw new InputLimitError("versionBytes", this.#fileLimits.versionBytes, this.#totalBytes);
+		this.#totalBytes = total;
+		const fileLimits = this.#capture?.fileLimits;
+		if (!fileLimits) {
+			return;
+		}
+		this.#fileCount += 1;
+		if (this.#fileCount > fileLimits.files) {
+			throw new InputLimitError("files", fileLimits.files, this.#fileCount);
+		}
+		if (this.#totalBytes > fileLimits.versionBytes) {
+			throw new InputLimitError("versionBytes", fileLimits.versionBytes, this.#totalBytes);
 		}
 	}
 
-	async #file(entry: Entry): Promise<void> {
+	async #file(entry: Entry, keepBytes: boolean): Promise<void> {
 		await this.#root.verify();
 		await ancestors(entry, this.#io);
 		await verify(entry, this.#io);
@@ -282,7 +299,7 @@ class DraftInventory {
 		await ancestors(entry, this.#io);
 		await verify(entry, this.#io);
 		this.entries.push({ ...entry, sha256: file.info.sha256 });
-		if (this.#keepBytes) {
+		if (keepBytes) {
 			this.files.push(file);
 		}
 	}
@@ -297,21 +314,11 @@ export async function collectDraftDirectory(
 	io: DraftSourceIo,
 	signal?: Readonly<AbortSignal>,
 ): Promise<OwnedFiles> {
-	const before = new DraftInventory(root, fileLimits, limits, io, signal, true);
+	const before = new DraftInventory(root, limits, io, signal, { fileLimits, keepBytes: true });
 	await before.collect();
-	const after = new DraftInventory(root, fileLimits, limits, io, signal, false);
+	const after = new DraftInventory(root, limits, io, signal, { fileLimits, keepBytes: false });
 	await after.collect();
-	const current = new Map(after.entries.map((entry) => [entry.relative, entry]));
-	if (before.entries.length !== current.size) {
-		throw new DraftSourceChangedError(root.path);
-	}
-	for (const entry of before.entries) {
-		const next = current.get(entry.relative);
-		if (!next || entry.directory !== next.directory || entry.sha256 !== next.sha256) {
-			throw new DraftSourceChangedError(entry.path);
-		}
-		same(entry, next.stat);
-	}
+	compareInventories(root.path, before.entries, after.entries);
 	const files = before.files.toSorted((left, right) => {
 		if (left.info.path === right.info.path) {
 			return 0;
@@ -327,4 +334,38 @@ export async function collectDraftDirectory(
 		files.map(({ info, data }) => ({ path: info.path, content: { kind: "bytes", data } })),
 		fileLimits,
 	);
+}
+
+export async function measureDraftDirectory(
+	root: ManagedDirectory,
+	format: Format,
+	limits: DraftDirectoryLimits,
+	io: DraftSourceIo,
+	signal?: Readonly<AbortSignal>,
+): Promise<{ readonly bytes: number; readonly entries: number }> {
+	const before = new DraftInventory(root, limits, io, signal);
+	await before.collect();
+	const after = new DraftInventory(root, limits, io, signal);
+	await after.collect();
+	compareInventories(root.path, before.entries, after.entries);
+	checkDraftPaths(
+		before.entries.filter((entry) => !entry.directory).map((entry) => entry.relative),
+		format,
+	);
+	checkTreeCancellation(root.path, signal);
+	return { bytes: before.totalBytes, entries: before.entries.length - 1 };
+}
+
+function compareInventories(path: string, before: readonly Entry[], after: readonly Entry[]): void {
+	const current = new Map(after.map((entry) => [entry.relative, entry]));
+	if (before.length !== current.size) {
+		throw new DraftSourceChangedError(path);
+	}
+	for (const entry of before) {
+		const next = current.get(entry.relative);
+		if (!next || entry.directory !== next.directory || entry.sha256 !== next.sha256) {
+			throw new DraftSourceChangedError(entry.path);
+		}
+		same(entry, next.stat);
+	}
 }

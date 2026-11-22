@@ -36,7 +36,8 @@ import type { StoredPublicationRecord, PublicationRecord, PublicationOperation }
 import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
-import type { OperationKey } from "../domain/storage-model.ts";
+import { UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import type { ArtefactManifest, OperationKey } from "../domain/storage-model.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
 import {
 	CatalogueCursorError,
@@ -54,9 +55,11 @@ import type { BindingCreateOptions } from "../storage/binding-creates.ts";
 import { CatalogueHeadText, HEAD_TEXT_SOURCE_BYTES, HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { CopyAttachments } from "../storage/copy-attachments.ts";
 import type { CopyAttachmentNamespace } from "../storage/copy-attachments.ts";
+import { Drafts } from "../storage/drafts.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { LibraryBundleEvidenceError, libraryBundleInfo, LibraryBundles } from "../storage/library-bundles.ts";
+import { ManagedDirectory } from "../storage/managed-descendants.ts";
 import { PublicationCommitReads, isDraftReservation } from "../storage/publication-commit.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
@@ -658,7 +661,7 @@ export class AuthoringService {
 			}
 			const caller = fields.get("signal");
 			if (!(caller instanceof AbortSignal)) {
-				throw new InputValidationError("Invalid published content usage cancellation signal");
+				throw new InputValidationError("Invalid artefact content usage cancellation signal");
 			}
 			return AbortSignal.any([context.signal, caller]);
 		});
@@ -666,24 +669,61 @@ export class AuthoringService {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		return this.#root.run(async (scope) => {
-			await this.#locked(scope, () =>
-				readCatalogueInventory(
-					this.#root,
-					this.#namespace,
-					this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-					{
-						unpublished: () => {},
-						published: (manifest) => {
-							usage.add(manifest);
-						},
-					},
-					scope,
-				),
-			);
-			// Manifest members are immutable; verify their bundles outside the operations fence.
+			await this.#usageInventory(scope, usage);
+			// Use one draft lock at a time and never nest it with the operations or library locks.
+			const drafts = await new Drafts(this.#root).payloadUsage((owner) => usage.includesOrigin(owner), scope);
 			const bundles = new LibraryBundles(this.#root);
-			return usage.finish(async (id) => libraryBundleInfo(await bundles.open(id, scope)).totalBytes, scope.signal);
+			const published = await usage.finish(
+				async (id) => libraryBundleInfo(await bundles.open(id, scope, { existingOnly: true })).totalBytes,
+				scope.signal,
+			);
+			return { ...published, ...drafts };
 		}, signal);
+	}
+
+	async #usageInventory(scope: LockScope, usage: PublishedContentUsageScan): Promise<void> {
+		if (scope.signal?.aborted === true) {
+			throw new LockCancelledError(this.#root.path);
+		}
+		const root = await ManagedDirectory.admit(this.#root.path);
+		const locks = await root.child("locks");
+		const name = "operations.lock";
+		let prior = await locks.file(name);
+		const scan = (published: (manifest: ArtefactManifest) => void) =>
+			readCatalogueInventory(
+				this.#root,
+				this.#namespace,
+				this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+				{ unpublished: () => {}, published },
+				scope,
+			);
+		if (!prior) {
+			// Writers create the fence before mutating and never unlink it. Never use unlocked published evidence.
+			let hasPublished = false;
+			await scan(() => {
+				hasPublished = true;
+			});
+			prior = await locks.file(name);
+			if (!prior) {
+				if (hasPublished) {
+					throw new UnsafeStoreEntryError(join(locks.path, name));
+				}
+				return;
+			}
+		}
+		const verify = prior;
+		await this.#locked(
+			scope,
+			async () => {
+				await verify();
+				await scan((manifest) => {
+					usage.add(manifest);
+				});
+				await verify();
+			},
+			join(locks.path, name),
+			true,
+		);
 	}
 
 	versions(
@@ -1159,8 +1199,12 @@ export class AuthoringService {
 		scope: LockScope,
 		use: () => Promise<Value>,
 		path = join(this.#root.paths.locks, "operations.lock"),
+		existingOnly = false,
 	): Promise<Value> {
-		const lock = await this.#root.locks.acquire(path, scope.signal ? { signal: scope.signal } : {});
+		const lock = await this.#root.locks.acquire(path, {
+			...(scope.signal ? { signal: scope.signal } : {}),
+			...(existingOnly ? { existingOnly } : {}),
+		});
 		const [result] = await Promise.allSettled([Promise.try(() => lock.run(use, scope.signal))]);
 		const [closed] = await Promise.allSettled([Promise.try(() => lock.close())]);
 		if (closed.status === "rejected") {

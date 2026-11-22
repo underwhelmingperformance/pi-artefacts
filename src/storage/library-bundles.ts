@@ -14,7 +14,7 @@ import type { CheckedRecordMetadataIo } from "./checked-json-record.ts";
 import { errorCause, StorageIoError } from "./errors.ts";
 import { FileTreeDestination } from "./file-tree.ts";
 import type { FileTreeIo } from "./file-tree.ts";
-import type { LockScope } from "./kernel-lock.ts";
+import type { LockOptions, LockScope } from "./kernel-lock.ts";
 import { decodeLibraryBundleDescriptor, LibraryBundleEvidenceError } from "./library-bundle-evidence.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
@@ -171,9 +171,13 @@ export class LibraryBundles {
 		}
 	}
 
-	open(value: unknown, admission: LockScope): Promise<VerifiedLibraryBundle> {
+	open(
+		value: unknown,
+		admission: LockScope,
+		options: Pick<LockOptions, "existingOnly"> = {},
+	): Promise<VerifiedLibraryBundle> {
 		const id = parseLibraryBundleId(value);
-		return admission.track(() => this.#locked(id, admission, (scope) => this.#open(id, scope)));
+		return admission.track(() => this.#locked(id, admission, (scope) => this.#open(id, scope), options));
 	}
 
 	/** Reads only a sealed immutable bundle; an absent envelope is not a partial/corrupt one. */
@@ -218,11 +222,12 @@ export class LibraryBundles {
 		id: LibraryBundleId,
 		admission: LockScope,
 		use: (scope: LockScope) => Promise<Value>,
+		options: Pick<LockOptions, "existingOnly"> = {},
 	): Promise<Value> {
-		const lock = await this.#root.locks.acquire(
-			join(this.#root.paths.locks, `library-${id}.lock`),
-			admission.signal ? { signal: admission.signal } : {},
-		);
+		const lock = await this.#root.locks.acquire(join(this.#root.paths.locks, `library-${id}.lock`), {
+			...options,
+			...(admission.signal ? { signal: admission.signal } : {}),
+		});
 		const [result] = await Promise.allSettled([Promise.try(() => lock.run(use, admission.signal))]);
 		try {
 			await lock.close();

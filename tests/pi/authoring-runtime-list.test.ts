@@ -576,7 +576,7 @@ async function verifyCatalogueDrainage(
 						close: () => lock.close(),
 						run: (use, signal) =>
 							lock.run(async (scope) => {
-								if (hold && path.endsWith("/operations.lock")) {
+								if (hold && path.endsWith("/operations.lock") && (read === "list" || options?.existingOnly === true)) {
 									hold = false;
 									entered.resolve();
 									await release.promise;
@@ -588,6 +588,9 @@ async function verifyCatalogueDrainage(
 			},
 		},
 	});
+	const lockPath = join(root.paths.locks, "operations.lock");
+	const initialLock = await native.acquire(lockPath);
+	await initialLock.close();
 	await expect(client[read]({ scope: "global" }, { signal: AbortSignal.abort() })).rejects.toBeInstanceOf(
 		LockCancelledError,
 	);
@@ -604,7 +607,6 @@ async function verifyCatalogueDrainage(
 	}
 	const rebuilt = Promise.allSettled([mode === "replace" ? host.active().rebuild(true) : Promise.resolve()]);
 	const close = host.active().close();
-	const lockPath = join(root.paths.locks, "operations.lock");
 	await expect(
 		Promise.all([native.probe(lockPath), probeRuntimeLease(root.paths.leases, root.leaseId)]),
 	).resolves.toStrictEqual(["held", "held"]);

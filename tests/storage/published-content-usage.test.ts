@@ -77,7 +77,7 @@ describe("published content usage inventory accumulator", () => {
 		const result = await scan.finish(() => Promise.resolve(13));
 		Object.assign(result.origin, { sessionId: "changed again" });
 		await expect(scan.finish(() => Promise.resolve(13))).resolves.toStrictEqual({
-			label: "Published content usage",
+			label: "Artefact content usage",
 			scope: "session",
 			origin,
 			versionCount: 1,

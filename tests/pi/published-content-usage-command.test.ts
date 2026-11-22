@@ -8,9 +8,11 @@ import type {
 } from "../../src/pi/published-content-usage-command.ts";
 
 const value: PublishedContentUsage = {
-	label: "Published content usage",
+	label: "Artefact content usage",
 	scope: "session",
 	origin: { sessionId: "session", workspaceId: "workspace" },
+	draftCount: 1,
+	checkedDraftPayloadBytes: 11,
 	versionCount: 2,
 	declaredPayloadBytes: 25,
 	checkedLibraryBundleBytes: 13,
@@ -58,6 +60,10 @@ describe("published content usage native presentation boundary", () => {
 	);
 
 	it.each([
+		{ ...value, draftCount: 0 },
+		{ ...value, draftCount: 0.5 },
+		{ ...value, checkedDraftPayloadBytes: -1 },
+		{ ...value, checkedDraftPayloadBytes: Number.MAX_SAFE_INTEGER + 1 },
 		{ ...value, declaredPayloadBytes: -1 },
 		{ ...value, declaredPayloadBytes: Number.POSITIVE_INFINITY },
 		{ ...value, versionCount: 0 },
@@ -76,7 +82,7 @@ describe("published content usage native presentation boundary", () => {
 					ok: false,
 					error: {
 						code: "unavailable",
-						message: "Published content usage could not be read. No zero total has been substituted.",
+						message: "Artefact content usage could not be read. No zero total has been substituted.",
 					},
 				},
 			],

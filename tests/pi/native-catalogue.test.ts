@@ -1,6 +1,7 @@
 /// <reference lib="es2023" />
 
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { AgentSessionEvent, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
@@ -312,11 +313,13 @@ describe("native catalogue command in released Pi", () => {
 		},
 	);
 
-	it.each(["json", "rpc"] as const)("reports separate authored and checked library byte totals in %s", async (mode) => {
+	it.each(["json", "rpc"] as const)("reports separate draft, published and library byte totals in %s", async (mode) => {
 		const value = await fixture(mode);
 		const { files } = await loadOfflineLibraries();
 		const libraryBytes = OwnedFiles.inventoryOf(files).reduce((sum, file) => sum + file.bytes, 0);
 		const created = await create(value.host, "Published");
+		assert.ok(created.binding.draft);
+		await writeFile(join(created.binding.draft.directory, "index.html"), "£");
 		await value.host
 			.active()
 			.connect("usage-fixture")
@@ -338,9 +341,11 @@ describe("native catalogue command in released Pi", () => {
 			ok: true,
 			action: "published-content-usage",
 			value: {
-				label: "Published content usage",
+				label: "Artefact content usage",
 				scope: "workspace",
 				origin: { sessionId: value.host.runtime.session.sessionManager.getSessionId(), workspaceId: "workspace" },
+				draftCount: 1,
+				checkedDraftPayloadBytes: 2,
 				versionCount: 1,
 				declaredPayloadBytes: 11,
 				checkedLibraryBundleBytes: libraryBytes,
@@ -431,14 +436,17 @@ describe("native catalogue command in released Pi", () => {
 				{
 					type: "info",
 					message: [
-						"Published content usage — session origins",
+						"Artefact content usage — session origins",
+						"Editable drafts: 0",
+						"Checked logical draft payload bytes: 0",
 						"Manifest-listed versions: 0",
-						"Declared logical payload bytes: 0",
+						"Declared logical published payload bytes: 0",
 						"Checked logical bytes of distinct referenced library bundles: 0",
-						"Creation provenance, not binding or feedback ownership.",
+						"Creation provenance, not attachment, selection or feedback ownership.",
+						"Draft sizes are metadata observations; outside editors can write during or after the scan.",
 						"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
-						"Not measured: drafts, reviews, caches, exports, metadata, temporary or trash.",
-						"Not disk usage, verified authored payload size or a deletion estimate. Full accounting and cleanup remain unimplemented.",
+						"Not measured: reviews, caches, exports, metadata, temporary files or trash.",
+						"Not disk usage, a published payload verification or a deletion estimate.",
 					].join("\n"),
 				},
 			],

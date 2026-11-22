@@ -33,16 +33,20 @@ class PublishedContentUsagePresentationError extends Error {
 function selection(args: string): Scope {
 	return validateInput(() => {
 		if (Buffer.byteLength(requireWellFormedText(args)) > 8192) {
-			throw new InputValidationError("Invalid published content usage command");
+			throw new InputValidationError("Invalid artefact content usage command");
 		}
 		const value: unknown = args.trim() === "" ? {} : JSON.parse(args);
 		const fields = publicationFields(value, [], ["scope"]);
 		const scope = fields.has("scope") ? fields.get("scope") : "session";
 		if (scope !== "session" && scope !== "workspace" && scope !== "global") {
-			throw new InputValidationError("Invalid published content usage scope");
+			throw new InputValidationError("Invalid artefact content usage scope");
 		}
 		return scope;
 	});
+}
+
+function isUsageTotal(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
@@ -51,6 +55,8 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			"label",
 			"scope",
 			"origin",
+			"draftCount",
+			"checkedDraftPayloadBytes",
 			"versionCount",
 			"declaredPayloadBytes",
 			"checkedLibraryBundleBytes",
@@ -60,35 +66,36 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			sessionId: origin.get("sessionId"),
 			consumerId: origin.get("workspaceId"),
 		});
+		const draftCount = fields.get("draftCount");
+		const checkedDraftPayloadBytes = fields.get("checkedDraftPayloadBytes");
 		const versionCount = fields.get("versionCount");
 		const declaredPayloadBytes = fields.get("declaredPayloadBytes");
 		const checkedLibraryBundleBytes = fields.get("checkedLibraryBundleBytes");
 		if (
-			fields.get("label") !== "Published content usage" ||
+			fields.get("label") !== "Artefact content usage" ||
 			fields.get("scope") !== scope ||
-			typeof versionCount !== "number" ||
-			!Number.isSafeInteger(versionCount) ||
-			versionCount < 0 ||
-			typeof declaredPayloadBytes !== "number" ||
-			!Number.isSafeInteger(declaredPayloadBytes) ||
-			declaredPayloadBytes < 0 ||
-			typeof checkedLibraryBundleBytes !== "number" ||
-			!Number.isSafeInteger(checkedLibraryBundleBytes) ||
-			checkedLibraryBundleBytes < 0 ||
+			!isUsageTotal(draftCount) ||
+			!isUsageTotal(checkedDraftPayloadBytes) ||
+			(draftCount === 0 && checkedDraftPayloadBytes !== 0) ||
+			!isUsageTotal(versionCount) ||
+			!isUsageTotal(declaredPayloadBytes) ||
+			!isUsageTotal(checkedLibraryBundleBytes) ||
 			(versionCount === 0 && (declaredPayloadBytes !== 0 || checkedLibraryBundleBytes !== 0))
 		) {
-			throw new InputValidationError("Invalid published content usage result");
+			throw new InputValidationError("Invalid artefact content usage result");
 		}
 		return {
-			label: "Published content usage",
+			label: "Artefact content usage",
 			scope,
 			origin: { sessionId: checkedOrigin.sessionId, workspaceId: checkedOrigin.consumerId },
+			draftCount,
+			checkedDraftPayloadBytes,
 			versionCount,
 			declaredPayloadBytes,
 			checkedLibraryBundleBytes,
 		};
 	} catch (error) {
-		throw new PublishedContentUsagePresentationError("Invalid published content usage result", {
+		throw new PublishedContentUsagePresentationError("Invalid artefact content usage result", {
 			cause: errorCause(error),
 		});
 	}
@@ -121,7 +128,7 @@ function failure(error: unknown): PublishedContentUsageResult {
 		ok: false,
 		error: {
 			code: "unavailable",
-			message: "Published content usage could not be read. No zero total has been substituted.",
+			message: "Artefact content usage could not be read. No zero total has been substituted.",
 		},
 	};
 }
@@ -152,13 +159,16 @@ export async function publishedContentUsageCommand(
 			ui.notify(
 				[
 					`${value.label} — ${value.scope} origins`,
+					`Editable drafts: ${value.draftCount}`,
+					`Checked logical draft payload bytes: ${value.checkedDraftPayloadBytes}`,
 					`Manifest-listed versions: ${value.versionCount}`,
-					`Declared logical payload bytes: ${value.declaredPayloadBytes}`,
+					`Declared logical published payload bytes: ${value.declaredPayloadBytes}`,
 					`Checked logical bytes of distinct referenced library bundles: ${value.checkedLibraryBundleBytes}`,
-					"Creation provenance, not binding or feedback ownership.",
+					"Creation provenance, not attachment, selection or feedback ownership.",
+					"Draft sizes are metadata observations; outside editors can write during or after the scan.",
 					"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
-					"Not measured: drafts, reviews, caches, exports, metadata, temporary or trash.",
-					"Not disk usage, verified authored payload size or a deletion estimate. Full accounting and cleanup remain unimplemented.",
+					"Not measured: reviews, caches, exports, metadata, temporary files or trash.",
+					"Not disk usage, a published payload verification or a deletion estimate.",
 				].join("\n"),
 				"info",
 			);

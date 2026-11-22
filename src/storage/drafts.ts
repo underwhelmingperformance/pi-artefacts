@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import { parseIdentifier } from "../api/identifiers.ts";
 import type { DraftId, DraftSnapshot, Format } from "../api/types.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import {
@@ -12,6 +13,7 @@ import {
 	draftEntry,
 	draftFormat,
 	draftIdentifier,
+	DraftSourceChangedError,
 	parseDraftAccess,
 	parseDraftOwner,
 } from "../domain/draft.ts";
@@ -27,6 +29,7 @@ import { CheckedJsonRecordReader } from "./checked-json-record.ts";
 import {
 	collectDraftDirectory,
 	DEFAULT_DRAFT_DIRECTORY_LIMITS,
+	measureDraftDirectory,
 	nodeDraftSourceIo,
 	parseDraftDirectoryLimits,
 } from "./draft-source.ts";
@@ -42,8 +45,11 @@ import { referenceFailure } from "./reference-fence.ts";
 import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
 import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
-import { checkTreeCancellation, verifySealedTree } from "./sealed-tree.ts";
+import { checkTreeCancellation, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
+
+const MAX_USAGE_DRAFT_GENERATIONS = 128;
+const MAX_USAGE_DRAFT_ENTRIES = 8192;
 
 export interface DraftInspection {
 	readonly draft: DraftSnapshot;
@@ -425,6 +431,103 @@ export class Drafts {
 		});
 	}
 
+	payloadUsage(
+		includesOwner: (owner: DraftOwner) => boolean,
+		admission: LockScope,
+	): Promise<{ readonly draftCount: number; readonly checkedDraftPayloadBytes: number }> {
+		return this.#root.track(admission, async () => {
+			checkTreeCancellation(this.#root.paths.drafts, admission.signal);
+			const ancestor = await ManagedDirectory.admit(this.#root.path);
+			const drafts = await ancestor.child("drafts");
+			const ids = async (): Promise<readonly DraftId[]> => {
+				checkTreeCancellation(drafts.path, admission.signal);
+				const seen = new Set<DraftId>();
+				await drafts.inspectEntries(MAX_USAGE_DRAFT_GENERATIONS, (name) => {
+					checkTreeCancellation(drafts.path, admission.signal);
+					const id = parseIdentifier("draft", name);
+					if (!id.ok || seen.has(id.value)) {
+						throw new UnsafeStoreEntryError(drafts.path);
+					}
+					seen.add(id.value);
+				});
+				return [...seen].toSorted();
+			};
+			const readNamespaceStat = async () => {
+				try {
+					return await this.#sourceIo.lstat(drafts.path);
+				} catch (error) {
+					throw new StorageIoError(drafts.path, errorCause(error));
+				}
+			};
+			const before = await readNamespaceStat();
+			const inventory = await ids();
+			let remaining = MAX_USAGE_DRAFT_ENTRIES;
+			let draftCount = 0;
+			let checkedDraftPayloadBytes = 0;
+			await mapDrained(
+				inventory,
+				async (id) => {
+					checkTreeCancellation(drafts.path, admission.signal);
+					const generation = await drafts.child(id);
+					const measured = await this.#measurePayload(id, generation, includesOwner, remaining, admission);
+					if (!measured) {
+						return;
+					}
+					remaining -= measured.entries;
+					draftCount += 1;
+					checkedDraftPayloadBytes += measured.bytes;
+					if (!Number.isSafeInteger(checkedDraftPayloadBytes)) {
+						throw new StorageRecordError("draft payload", new InputValidationError("Usage exceeds safe integer range"));
+					}
+				},
+				1,
+			);
+			const current = await ids();
+			if (inventory.length !== current.length || inventory.some((id, index) => current[index] !== id)) {
+				throw new DraftSourceChangedError(drafts.path);
+			}
+			requireSameFile(drafts.path, before, await readNamespaceStat());
+			await drafts.verify();
+			checkTreeCancellation(drafts.path, admission.signal);
+			return { draftCount, checkedDraftPayloadBytes };
+		});
+	}
+
+	#measurePayload(
+		id: DraftId,
+		generation: ManagedDirectory,
+		includesOwner: (owner: DraftOwner) => boolean,
+		remaining: number,
+		admission: LockScope,
+	) {
+		return this.#locked(
+			id,
+			admission,
+			async (scope) => {
+				const checked = await this.#read(id, scope, generation);
+				try {
+					const payload = includesOwner(checked.record.owner)
+						? await measureDraftDirectory(
+								checked.files,
+								checked.record.format,
+								{ entries: Math.min(this.#limits.entries, remaining), depth: this.#limits.depth },
+								this.#sourceIo,
+								scope.signal,
+							)
+						: undefined;
+					await checked.verify();
+					return payload;
+				} catch (error) {
+					if (error instanceof InputValidationError) {
+						throw new StorageRecordError("draft payload", error);
+					}
+					throw errorCause(error);
+				}
+			},
+			true,
+		);
+	}
+
 	/** Query prechecks avoid creating missing-ID lock inodes; #read repeats this admission under the lock. */
 	async #existingGeneration(id: DraftId): Promise<ManagedDirectory> {
 		const ancestor = await ManagedDirectory.admit(this.#root.path);
@@ -626,15 +729,23 @@ export class Drafts {
 		return snapshot(record, payload);
 	}
 
-	async #locked<Value>(id: DraftId, admission: LockScope, use: (scope: LockScope) => Promise<Value>): Promise<Value> {
+	async #locked<Value>(
+		id: DraftId,
+		admission: LockScope,
+		use: (scope: LockScope) => Promise<Value>,
+		existingOnly = false,
+	): Promise<Value> {
 		const ancestor = await ManagedDirectory.admit(this.#root.path);
 		const locks = await ancestor.child("locks");
 		const name = `draft-${id}.lock`;
 		const prior = await locks.file(name);
-		const lock = await this.#root.locks.acquire(
-			join(locks.path, name),
-			admission.signal ? { signal: admission.signal } : {},
-		);
+		if (existingOnly && !prior) {
+			throw new StorageRecordError("draft lock", new InputValidationError("Missing draft lock"));
+		}
+		const lock = await this.#root.locks.acquire(join(locks.path, name), {
+			...(admission.signal ? { signal: admission.signal } : {}),
+			...(existingOnly ? { existingOnly } : {}),
+		});
 		const [result] = await Promise.allSettled([
 			Promise.try(async () => {
 				await prior?.();

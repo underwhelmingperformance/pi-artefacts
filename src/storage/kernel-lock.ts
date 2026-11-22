@@ -27,6 +27,7 @@ import { nativeLocks } from "./kernel-lock-native.ts";
 export interface LockOptions {
 	readonly signal?: Readonly<AbortSignal>;
 	readonly waitMs?: number;
+	readonly existingOnly?: boolean;
 }
 
 export interface LockScope {
@@ -395,7 +396,8 @@ export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 			await this.#waitForTurn(ready, canonical, wait);
 			checkCancelled(canonical, wait.signal);
 			await verifyParent(admitted, this.#io);
-			handle = await this.#io.open(canonical, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+			const flags = constants.O_RDWR | constants.O_NOFOLLOW | (options.existingOnly === true ? 0 : constants.O_CREAT);
+			handle = await this.#io.open(canonical, flags, 0o600);
 			await this.#acquireDescriptor(admitted, handle, wait);
 			const descriptor = await handle.stat({ bigint: true });
 			const identity = parseRuntimeLeaseFileIdentity({ device: String(descriptor.dev), inode: String(descriptor.ino) });
