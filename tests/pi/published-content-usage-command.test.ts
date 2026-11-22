@@ -16,6 +16,8 @@ const value: PublishedContentUsage = {
 	versionCount: 2,
 	declaredPayloadBytes: 25,
 	checkedLibraryBundleBytes: 13,
+	checkedOperationJournalBytes: 17,
+	unassignedOperationJournalBytes: 0,
 };
 function fixture(read: PublishedContentUsageClient["publishedContentUsage"] = () => Promise.resolve(value)) {
 	const state = { active: true, disposed: false };
@@ -71,6 +73,9 @@ describe("published content usage native presentation boundary", () => {
 		{ ...value, checkedLibraryBundleBytes: -1 },
 		{ ...value, checkedLibraryBundleBytes: 0.5 },
 		{ ...value, checkedLibraryBundleBytes: Number.MAX_SAFE_INTEGER + 1 },
+		{ ...value, checkedOperationJournalBytes: -1 },
+		{ ...value, checkedOperationJournalBytes: Number.MAX_SAFE_INTEGER + 1 },
+		{ ...value, unassignedOperationJournalBytes: 1 },
 		{ ...value, scope: "workspace" },
 	] as const)("rejects malformed service output rather than presenting a plausible total %#", async (invalid) => {
 		const host = fixture(() => Promise.resolve(invalid));
@@ -88,6 +93,23 @@ describe("published content usage native presentation boundary", () => {
 			],
 			disposed: true,
 		});
+	});
+
+	it.each([18, 0.5])("rejects an invalid global unassigned journal total of %s", async (unassigned) => {
+		const host = fixture(() =>
+			Promise.resolve({ ...value, scope: "global", unassignedOperationJournalBytes: unassigned }),
+		);
+		await host.run('{"scope":"global"}');
+		expect(host.results).toStrictEqual([
+			{
+				schemaVersion: 1,
+				ok: false,
+				error: {
+					code: "unavailable",
+					message: "Artefact content usage could not be read. No zero total has been substituted.",
+				},
+			},
+		]);
 	});
 
 	it.each([false, true])(

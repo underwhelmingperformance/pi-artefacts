@@ -104,8 +104,8 @@ reviews, report full storage usage or delete content.
 
 ## Artefact content usage
 
-Use `/artefacts usage` to report three separate measurements: editable draft payload, published declared payload and
-checked shared library bytes. The optional JSON object accepts `scope` and defaults to `session`:
+Use `/artefacts usage` to report editable draft payload, published declared payload, checked shared library bytes and
+canonical operation journal bytes separately. The optional JSON object accepts `scope` and defaults to `session`:
 
 ```text
 /artefacts usage {"scope":"workspace"}
@@ -125,25 +125,41 @@ contribute no published versions or published payload bytes.
 bundle counts once per report, regardless of the number of versions or artefacts that reference it. Unreferenced bundles
 are not measured. Shared bundles can contribute to multiple scope totals; do not add those totals together.
 
+`checkedOperationJournalBytes` sums the logical on-disk bytes of checked canonical operation JSON records, including
+reservations. It does not count captures, temporary siblings or other metadata. Session scope uses each record's
+original operation session. Workspace scope uses the linked artefact's checked birth workspace, from its published
+manifest or committed creation record. For example, a later publication made from workspace B on an artefact born in
+workspace A counts for A, not B. This does not infer the operation's original workspace. Global scope counts every
+checked canonical record and reports `unassignedOperationJournalBytes` as the subset with no checked artefact provenance
+(for example, a creation reservation without a committed artefact). The unassigned field is zero outside global scope.
+Unreadable or corrupt evidence fails the report; it is not treated as unassigned.
+
 TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
 message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
 `action: "published-content-usage"` and `value`. The value includes `label: "Artefact content usage"`, `scope`,
-`origin: { sessionId, workspaceId }` and the three measurements above. `origin` identifies the caller's context. Global
-scope includes all origins in the active store. Plain print mode is unsupported.
+`origin: { sessionId, workspaceId }` and the measurements above. `origin` identifies the caller's context. Global scope
+includes all origins in the active store. Plain print mode is unsupported.
 
 The draft scan checks up to 128 draft records across the store, even for a narrower scope, because unreadable identity
 cannot be attributed. It checks matching file trees with up to 4,096 entries and 32 directory levels per draft and up to
 8,192 entries across matching drafts. It checks membership, identity and file sizes under one draft lock at a time
-without reading draft file contents. Outside editors do not take these locks. Detected changes fail the report, but
-these observations are not an atomic snapshot and do not exclude concurrent or later edits.
+without reading draft file contents. The scan compares PUBLISH and captured draft COPY source owners with committed
+CREATE, COPY, CHECKOUT or reference ATTACH evidence and with installed draft metadata for the exact draft ID. An absent
+draft alone is not a contradiction. Draft evidence does not assign journal bytes. Outside editors do not take draft
+locks, and detected changes fail the report.
 
-The command reads the published inventory separately and checks immutable bundle file trees against their seals. Each
-request is limited to 32 distinct bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their bounded
-descriptors. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result. The
-command does not write usage data or start a model turn.
+The command reads the published inventory and canonical journal bytes together under the operations fence. It uses the
+existing namespace limits of 4,096 entries and 1 MiB per operation record by default. For artefacts with PUBLISH
+journals, it checks permanent allocations once per artefact, using the allocation reader's limits of 4,096 entries and 8
+KiB per claim. The report also caps allocation inspection at 4,096 entries across artefacts (or the operation entry
+limit when lower), including claims without journals and temporary staging files, even for narrower scopes. The draft
+and bundle scans run after releasing the fence, so the report is not an atomic snapshot across phases. Each request
+checks up to 32 distinct sealed library bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their
+bounded descriptors. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result.
+The command does not write usage data or start a model turn.
 
-This is not disk usage, published payload verification or a deletion estimate. Reviews, caches, exports, metadata,
-temporary files and trash are not measured.
+This is not disk usage, published payload verification or a deletion estimate. Reviews, caches, exports, metadata
+outside the canonical operation journals, temporary files and trash are not measured.
 
 ## Development
 

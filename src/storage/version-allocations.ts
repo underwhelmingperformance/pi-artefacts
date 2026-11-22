@@ -134,38 +134,51 @@ async function admitNamespace(root: StoreRoot, id: ArtefactId, scope: LockScope,
 	return { directory, versions, allocations, manifest };
 }
 
-async function claimsIn(
-	namespace: Namespace,
+interface AllocationClaimReadOptions {
+	readonly publications?: ArtefactManifest["publications"];
+	readonly io?: AtomicFileIo;
+	readonly chargeEntry?: () => void;
+}
+
+/** Caller excludes new allocations: allocation holds the artefact lock; canonical inventory holds the operations fence. */
+export async function readAllocationClaims(
 	root: StoreRoot,
 	id: ArtefactId,
+	allocations: ManagedDirectory,
 	scope: LockScope,
-	io: AtomicFileIo,
-): Promise<readonly AllocationClaim[]> {
-	const claims: AllocationClaim[] = [];
-	await namespace.allocations.inspectEntries(VERSION_ALLOCATION_LIMITS.entries, async (name) => {
+	{ publications = [], io = nodeAtomicFileIo, chargeEntry }: AllocationClaimReadOptions = {},
+): Promise<ReadonlyMap<number, AllocationClaim>> {
+	const claims = new Map<number, AllocationClaim>();
+	await allocations.inspectEntries(VERSION_ALLOCATION_LIMITS.entries, async (name) => {
+		chargeEntry?.();
 		if (atomicStaging(name)) {
-			await requireFile(namespace.allocations, name);
+			await requireFile(allocations, name);
 			return;
 		}
 		if (!name.endsWith(".json")) {
 			invalid("allocation entry");
 		}
 		const ref = { artefactId: id, version: versionNumber(name.slice(0, -5)) };
-		claims.push(
+		claims.set(
+			ref.version,
 			decodeAllocationClaim(
-				await readRecord(namespace.allocations, name, VERSION_ALLOCATION_LIMITS.claimBytes, scope, io),
+				await readRecord(allocations, name, VERSION_ALLOCATION_LIMITS.claimBytes, scope, io),
 				root.identity.storageId,
 				ref,
 			),
 		);
 	});
+	checkEvidence(claims, publications);
 	return claims;
 }
 
-function checkEvidence(claims: readonly AllocationClaim[], manifest: ArtefactManifest | undefined): void {
+function checkEvidence(
+	claims: ReadonlyMap<number, AllocationClaim>,
+	publications: ArtefactManifest["publications"],
+): void {
 	const operations = new Map<string, number>();
 	const versions = new Map<number, string>();
-	for (const entry of [...claims, ...(manifest?.publications ?? [])]) {
+	for (const entry of [...claims.values(), ...publications]) {
 		const digest = operationKeyDigest(entry.operation);
 		if (
 			(operations.has(digest) && operations.get(digest) !== entry.ref.version) ||
@@ -186,9 +199,14 @@ async function allocateClaim(
 	scope: LockScope,
 	io: AtomicFileIo,
 ): Promise<AllocationClaim> {
-	const claims = await claimsIn(namespace, root, id, scope, io);
-	checkEvidence(claims, namespace.manifest);
-	const numbers = new Set([...claims, ...(namespace.manifest?.versions ?? [])].map((entry) => entry.ref.version));
+	const claims = await readAllocationClaims(root, id, namespace.allocations, scope, {
+		publications: namespace.manifest?.publications ?? [],
+		io,
+	});
+	const numbers = new Set([
+		...claims.keys(),
+		...(namespace.manifest?.versions ?? []).map((entry) => entry.ref.version),
+	]);
 	const versionNames = await namespace.versions.names(VERSION_ALLOCATION_LIMITS.entries);
 	await drainAll(
 		versionNames.map(async (name) => {
@@ -199,7 +217,7 @@ async function allocateClaim(
 		}),
 	);
 	const digest = operationKeyDigest(operation);
-	const existing = claims.find((claim) => operationKeyDigest(claim.operation) === digest);
+	const existing = claims.values().find((claim) => operationKeyDigest(claim.operation) === digest);
 	if (existing) {
 		return existing;
 	}

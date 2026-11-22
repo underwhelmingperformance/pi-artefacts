@@ -41,7 +41,7 @@ async function artefactDirectory(root: StoreRoot, ref: VersionRef): Promise<Mana
 	return artefacts.child(ref.artefactId);
 }
 
-async function readCheckedManifest(
+export async function readArtefactManifestInDirectory(
 	root: StoreRoot,
 	artefactId: ArtefactId,
 	directory: ManagedDirectory,
@@ -62,7 +62,7 @@ export async function readReferenceManifest(
 	ref: VersionRef,
 	options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
 ): Promise<ArtefactManifest | undefined> {
-	return readCheckedManifest(root, ref.artefactId, await artefactDirectory(root, ref), options);
+	return readArtefactManifestInDirectory(root, ref.artefactId, await artefactDirectory(root, ref), options);
 }
 
 /** No manifest means no published inventory; unpublished creation facts live in canonical operations. */
@@ -84,7 +84,7 @@ export async function readArtefactManifest(
 		}
 		throw errorCause(error);
 	});
-	return directory ? readCheckedManifest(root, artefactId, directory, options) : undefined;
+	return directory ? readArtefactManifestInDirectory(root, artefactId, directory, options) : undefined;
 }
 
 export async function readPermanentReferenceClaim(
@@ -196,7 +196,7 @@ async function readManifestCheckingAbsentEvidence(
 	directory: ManagedDirectory,
 	scope: LockScope,
 ): Promise<ArtefactManifest | undefined> {
-	const manifest = await readCheckedManifest(root, ref.artefactId, directory, scope);
+	const manifest = await readArtefactManifestInDirectory(root, ref.artefactId, directory, scope);
 	if (manifest) {
 		return manifest;
 	}
@@ -215,7 +215,7 @@ async function readManifestCheckingAbsentEvidence(
 				throw new UnsafeStoreEntryError(locks.path);
 			}
 			const value = await lock.run(async (inspectionScope) => {
-				const current = await readCheckedManifest(root, ref.artefactId, directory, inspectionScope);
+				const current = await readArtefactManifestInDirectory(root, ref.artefactId, directory, inspectionScope);
 				if (current === undefined) {
 					await verifyNoInstalledVersion(root, ref, directory, inspectionScope);
 				}

@@ -194,7 +194,7 @@ export type ExportReceipt = ExportBase &
 		| { readonly format: "png"; readonly viewport: Viewport; readonly scheme: Scheme }
 		| { readonly format: "pdf"; readonly page: "A4" | "Letter"; readonly landscape: boolean }
 	);
-/** Logical payload measurements for editable drafts, published versions and referenced library bundles. */
+/** Logical byte measurements for artefact content and canonical operation journals, not all metadata. */
 export interface PublishedContentUsage {
 	readonly label: "Artefact content usage";
 	readonly scope: Scope;
@@ -204,6 +204,9 @@ export interface PublishedContentUsage {
 	readonly versionCount: number;
 	readonly declaredPayloadBytes: number;
 	readonly checkedLibraryBundleBytes: number;
+	readonly checkedOperationJournalBytes: number;
+	/** Global subset with no checked artefact provenance; zero in other scopes. */
+	readonly unassignedOperationJournalBytes: number;
 }
 
 export interface UsageReport {

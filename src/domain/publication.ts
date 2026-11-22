@@ -83,6 +83,16 @@ export type DraftPublicationReservation = Omit<PublicationRecordCore, "result" |
 
 export type StoredPublicationRecord = PublicationRecord | DraftPublicationReservation;
 
+export function publicationFollowsHead(
+	record: Readonly<Pick<StoredPublicationRecord, "base_version" | "result">>,
+	previousHead: number | undefined,
+): boolean {
+	return (
+		record.base_version === previousHead &&
+		(previousHead === undefined || record.result.version.ref.version > previousHead)
+	);
+}
+
 /** Capture inventories, state and registry outcomes are later facts, not reservation identity. */
 export function publicationReservationProjection(
 	record: StoredPublicationRecord,

@@ -432,7 +432,7 @@ export class Drafts {
 	}
 
 	payloadUsage(
-		includesOwner: (owner: DraftOwner) => boolean,
+		includesDraft: (draft: Pick<DraftRecord, "id" | "owner">) => boolean,
 		admission: LockScope,
 	): Promise<{ readonly draftCount: number; readonly checkedDraftPayloadBytes: number }> {
 		return this.#root.track(admission, async () => {
@@ -469,7 +469,7 @@ export class Drafts {
 				async (id) => {
 					checkTreeCancellation(drafts.path, admission.signal);
 					const generation = await drafts.child(id);
-					const measured = await this.#measurePayload(id, generation, includesOwner, remaining, admission);
+					const measured = await this.#measurePayload(id, generation, includesDraft, remaining, admission);
 					if (!measured) {
 						return;
 					}
@@ -496,7 +496,7 @@ export class Drafts {
 	#measurePayload(
 		id: DraftId,
 		generation: ManagedDirectory,
-		includesOwner: (owner: DraftOwner) => boolean,
+		includesDraft: (draft: Pick<DraftRecord, "id" | "owner">) => boolean,
 		remaining: number,
 		admission: LockScope,
 	) {
@@ -506,7 +506,7 @@ export class Drafts {
 			async (scope) => {
 				const checked = await this.#read(id, scope, generation);
 				try {
-					const payload = includesOwner(checked.record.owner)
+					const payload = includesDraft(checked.record)
 						? await measureDraftDirectory(
 								checked.files,
 								checked.record.format,

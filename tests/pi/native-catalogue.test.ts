@@ -1,7 +1,7 @@
 /// <reference lib="es2023" />
 
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { AgentSessionEvent, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
@@ -313,64 +313,78 @@ describe("native catalogue command in released Pi", () => {
 		},
 	);
 
-	it.each(["json", "rpc"] as const)("reports separate draft, published and library byte totals in %s", async (mode) => {
-		const value = await fixture(mode);
-		const { files } = await loadOfflineLibraries();
-		const libraryBytes = OwnedFiles.inventoryOf(files).reduce((sum, file) => sum + file.bytes, 0);
-		const created = await create(value.host, "Published");
-		assert.ok(created.binding.draft);
-		await writeFile(join(created.binding.draft.directory, "index.html"), "£");
-		await value.host
-			.active()
-			.connect("usage-fixture")
-			.publish(
-				{
-					bindingId: created.binding.id,
-					expectedBindingGeneration: created.binding.generation,
-					title: "Published",
-					versionDescription: "Usage inventory",
-					source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>£</h1>" } }] },
-				},
-				{ operationId: newOperationId() },
+	it.each(["json", "rpc"] as const)(
+		"reports separate draft, published, library and journal byte totals in %s",
+		async (mode) => {
+			const value = await fixture(mode);
+			const { files } = await loadOfflineLibraries();
+			const libraryBytes = OwnedFiles.inventoryOf(files).reduce((sum, file) => sum + file.bytes, 0);
+			const created = await create(value.host, "Published");
+			assert.ok(created.binding.draft);
+			await writeFile(join(created.binding.draft.directory, "index.html"), "£");
+			await value.host
+				.active()
+				.connect("usage-fixture")
+				.publish(
+					{
+						bindingId: created.binding.id,
+						expectedBindingGeneration: created.binding.generation,
+						title: "Published",
+						versionDescription: "Usage inventory",
+						source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>£</h1>" } }] },
+					},
+					{ operationId: newOperationId() },
+				);
+			assert.ok(value.state.storageRoot !== undefined);
+			const operations = join(value.state.storageRoot, "operations");
+			const names = await readdir(operations);
+			const records = await Promise.all(
+				names.filter((name) => name.endsWith(".json")).map((name) => stat(join(operations, name))),
 			);
-		const appends = [...value.host.appendCalls];
-		value.events.length = 0;
-		await value.host.runtime.session.prompt('/artefacts usage {"scope":"workspace"}');
-		const details = {
-			schemaVersion: 1,
-			ok: true,
-			action: "published-content-usage",
-			value: {
-				label: "Artefact content usage",
-				scope: "workspace",
-				origin: { sessionId: value.host.runtime.session.sessionManager.getSessionId(), workspaceId: "workspace" },
-				draftCount: 1,
-				checkedDraftPayloadBytes: 2,
-				versionCount: 1,
-				declaredPayloadBytes: 11,
-				checkedLibraryBundleBytes: libraryBytes,
-			},
-		};
-		expect({
-			messages: value.messages,
-			appends: value.host.appendCalls,
-			events: value.events.map((event) => event.type),
-			errors: value.host.errors,
-		}).toStrictEqual({
-			messages: [
-				{
-					customType: "pi-artefacts:published-content-usage",
-					content: JSON.stringify(details, undefined, 2),
-					display: true,
-					details,
+			assert.equal(records.length, 2);
+			const journalBytes = records.reduce((sum, record) => sum + record.size, 0);
+			const sessionId = value.host.runtime.session.sessionManager.getSessionId();
+			const appends = [...value.host.appendCalls];
+			value.events.length = 0;
+			await value.host.runtime.session.prompt('/artefacts usage {"scope":"workspace"}');
+			const details = {
+				schemaVersion: 1,
+				ok: true,
+				action: "published-content-usage",
+				value: {
+					label: "Artefact content usage",
+					scope: "workspace",
+					origin: { sessionId, workspaceId: "workspace" },
+					draftCount: 1,
+					checkedDraftPayloadBytes: 2,
+					versionCount: 1,
+					declaredPayloadBytes: 11,
+					checkedLibraryBundleBytes: libraryBytes,
+					checkedOperationJournalBytes: journalBytes,
+					unassignedOperationJournalBytes: 0,
 				},
-			],
-			appends,
-			events: ["message_start", "message_end"],
-			errors: [],
-		});
-		value.unsubscribe();
-	});
+			};
+			expect({
+				messages: value.messages,
+				appends: value.host.appendCalls,
+				events: value.events.map((event) => event.type),
+				errors: value.host.errors,
+			}).toStrictEqual({
+				messages: [
+					{
+						customType: "pi-artefacts:published-content-usage",
+						content: JSON.stringify(details, undefined, 2),
+						display: true,
+						details,
+					},
+				],
+				appends,
+				events: ["message_start", "message_end"],
+				errors: [],
+			});
+			value.unsubscribe();
+		},
+	);
 
 	it.each(["tree", "reload"] as const)(
 		"discards pending usage after native %s origin replacement",
@@ -412,49 +426,64 @@ describe("native catalogue command in released Pi", () => {
 		},
 	);
 
-	it("explains the separate measurements and overlapping scopes in TUI without a transcript message", async () => {
-		const value = await fixture();
-		assert.ok(value.state.ui);
-		const notifications: unknown[] = [];
-		await value.host.runtime.session.bindExtensions({
-			mode: "tui",
-			uiContext: {
-				...value.state.ui,
-				notify: (message, type) => {
-					notifications.push({ message, type });
+	it.each([
+		{ args: "", scope: "session", unassigned: [] },
+		{
+			args: ' {"scope":"global"}',
+			scope: "global",
+			unassigned: ["Of those, unassigned bytes without checked artefact provenance: 0"],
+		},
+	])(
+		"explains $scope measurements and overlapping scopes in TUI without a transcript message",
+		async ({ args, scope, unassigned }) => {
+			const value = await fixture();
+			assert.ok(value.state.ui);
+			const notifications: unknown[] = [];
+			await value.host.runtime.session.bindExtensions({
+				mode: "tui",
+				uiContext: {
+					...value.state.ui,
+					notify: (message, type) => {
+						notifications.push({ message, type });
+					},
 				},
-			},
-		});
-		const before = value.host.runtime.session.sessionManager.getBranch();
-		await value.host.runtime.session.prompt("/artefacts usage");
-		expect({
-			notifications,
-			results: value.results,
-			branch: value.host.runtime.session.sessionManager.getBranch(),
-		}).toStrictEqual({
-			notifications: [
-				{
-					type: "info",
-					message: [
-						"Artefact content usage — session origins",
-						"Editable drafts: 0",
-						"Checked logical draft payload bytes: 0",
-						"Manifest-listed versions: 0",
-						"Declared logical published payload bytes: 0",
-						"Checked logical bytes of distinct referenced library bundles: 0",
-						"Creation provenance, not attachment, selection or feedback ownership.",
-						"Draft sizes are metadata observations; outside editors can write during or after the scan.",
-						"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
-						"Not measured: reviews, caches, exports, metadata, temporary files or trash.",
-						"Not disk usage, a published payload verification or a deletion estimate.",
-					].join("\n"),
-				},
-			],
-			results: [],
-			branch: before,
-		});
-		value.unsubscribe();
-	});
+			});
+			const before = value.host.runtime.session.sessionManager.getBranch();
+			await value.host.runtime.session.prompt(`/artefacts usage${args}`);
+			expect({
+				notifications,
+				results: value.results,
+				branch: value.host.runtime.session.sessionManager.getBranch(),
+			}).toStrictEqual({
+				notifications: [
+					{
+						type: "info",
+						message: [
+							`Artefact content usage — ${scope} origins`,
+							"Editable drafts: 0",
+							"Checked logical draft payload bytes: 0",
+							"Manifest-listed versions: 0",
+							"Declared logical published payload bytes: 0",
+							"Checked logical bytes of distinct referenced library bundles: 0",
+							"Checked canonical operation journal bytes: 0",
+							...unassigned,
+							"Drafts and versions use creation provenance, not selection or feedback ownership.",
+							"Session journal bytes use the original operation session.",
+							"Workspace journal bytes use the linked artefact's checked birth workspace.",
+							"Global journal totals include records without an assigned workspace.",
+							"Draft sizes are metadata observations; outside editors can write during or after the scan.",
+							"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
+							"Not measured: other metadata, reviews, caches, exports, temporary files or trash.",
+							"Not disk usage, a published payload verification or a deletion estimate.",
+						].join("\n"),
+					},
+				],
+				results: [],
+				branch: before,
+			});
+			value.unsubscribe();
+		},
+	);
 
 	it.each(["global", '{"scope":"active"}', '{"scope":"global","query":""}', '{"scope":"global","cursor":"x"}'])(
 		"rejects unsupported usage syntax %s rather than falling through to configuration",

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+
+import type { VersionInfo } from "../api/types.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import type {
 	CommittedPublication,
@@ -36,6 +39,15 @@ export function requirePublicationContinuation(
 	}
 }
 
+export interface PublicationCommitEvidence {
+	readonly requestDigest: string;
+	readonly versionDigest: string | undefined;
+}
+
+export function publicationCommitVersionDigest(version: VersionInfo): string {
+	return createHash("sha256").update(JSON.stringify(version)).digest("hex");
+}
+
 /** Verifies manifest commitment without completing a journal or acquiring another native fence. */
 export class PublicationCommitReads {
 	readonly #root: StoreRoot;
@@ -46,15 +58,11 @@ export class PublicationCommitReads {
 		this.#record = record;
 	}
 
-	async read(
+	/** Prove commitment from an already matched manifest member and the current canonical journal. */
+	static prove(
 		record: StoredPublicationRecord,
-		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
-		validateRecord?: (record: StoredPublicationRecord) => void,
-	): Promise<CommittedPublication | undefined> {
-		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, options);
-		const member = manifest?.publications.find(
-			(entry) => operationKeyDigest(entry.operation) === operationKeyDigest(record.operation),
-		);
+		member: PublicationCommitEvidence | undefined,
+	): CommittedPublication | undefined {
 		if (!member) {
 			if (record.state === "committed") {
 				throw new StorageRecordError(
@@ -65,6 +73,32 @@ export class PublicationCommitReads {
 			return undefined;
 		}
 		if (isDraftReservation(record)) {
+			throw new StorageRecordError(
+				"publication commit",
+				new InputValidationError("Manifest member lacks captured operation evidence"),
+			);
+		}
+		if (
+			member.requestDigest !== record.requestDigest ||
+			member.versionDigest !== publicationCommitVersionDigest(record.result.version)
+		) {
+			throw new StorageRecordError(
+				"publication commit",
+				new InputValidationError("Manifest and reserved operation disagree"),
+			);
+		}
+		return record.result;
+	}
+
+	async read(
+		record: StoredPublicationRecord,
+		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
+		validateRecord?: (record: StoredPublicationRecord) => void,
+	): Promise<CommittedPublication | undefined> {
+		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, options);
+		const operationDigest = operationKeyDigest(record.operation);
+		const member = manifest?.publications.find((entry) => operationKeyDigest(entry.operation) === operationDigest);
+		if (member && isDraftReservation(record)) {
 			const captured = await this.#record(record.operation);
 			if (isDraftReservation(captured)) {
 				throw new StorageRecordError(
@@ -76,16 +110,15 @@ export class PublicationCommitReads {
 			validateRecord?.(captured);
 			return this.read(captured, options, validateRecord);
 		}
-		const version = manifest?.versions.find((entry) => entry.ref.version === member.ref.version);
-		if (
-			member.requestDigest !== record.requestDigest ||
-			JSON.stringify(version) !== JSON.stringify(record.result.version)
-		) {
-			throw new StorageRecordError(
-				"publication commit",
-				new InputValidationError("Manifest and reserved operation disagree"),
-			);
-		}
-		return structuredClone(record.result);
+		const version = member && manifest?.versions.find((entry) => entry.ref.version === member.ref.version);
+		return structuredClone(
+			PublicationCommitReads.prove(
+				record,
+				member && {
+					requestDigest: member.requestDigest,
+					versionDigest: version && publicationCommitVersionDigest(version),
+				},
+			),
+		);
 	}
 }

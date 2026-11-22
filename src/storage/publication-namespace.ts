@@ -159,6 +159,14 @@ export class PublicationNamespace {
 	}
 
 	async readName(name: string, expected?: OperationKey): Promise<StoredOperation | undefined> {
+		const stored = await this.readNamedRecord(name, expected);
+		return stored?.record;
+	}
+
+	async readNamedRecord(
+		name: string,
+		expected?: OperationKey,
+	): Promise<{ readonly record: StoredOperation; readonly bytes: number } | undefined> {
 		const directory = await this.directory();
 		const verify = await directory.file(name);
 		const stored = await readAtomicText(directory.path, name, this.#limits.recordBytes, {}, this.#io);
@@ -195,7 +203,7 @@ export class PublicationNamespace {
 			) {
 				throw new InputValidationError("Reserved draft path disagrees with its store");
 			}
-			return record;
+			return { record, bytes: stored.bytes };
 		} catch (error) {
 			if (isStorageRecordError(error)) {
 				throw error;

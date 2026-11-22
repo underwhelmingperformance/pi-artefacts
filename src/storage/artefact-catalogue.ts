@@ -1,11 +1,17 @@
 import { Buffer } from "node:buffer";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { ArtefactSummary, Page, Scope, VersionInfo } from "../api/types.ts";
+import type { ArtefactId, ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
+import { checkoutOwner } from "../domain/binding-checkout.ts";
+import { bindingCreateOwner } from "../domain/binding-create.ts";
+import { copyAttachmentOwner } from "../domain/copy-attachment.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
-import { parsePublicationScope, publicationFields } from "../domain/publication.ts";
+import { parsePublicationScope, publicationFields, publicationFollowsHead } from "../domain/publication.ts";
+import type { StoredPublicationRecord } from "../domain/publication.ts";
+import { attachmentOwner } from "../domain/reference-attachment.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import type { ArtefactManifest } from "../domain/storage-model.ts";
+import { operationKeyDigest } from "../domain/storage-model.ts";
+import type { AllocationClaim, ArtefactManifest } from "../domain/storage-model.ts";
 import {
 	HEAD_TEXT_POLICY,
 	HEAD_TEXT_SOURCE_BYTES,
@@ -13,16 +19,23 @@ import {
 	HeadTextLimitError,
 	normaliseCatalogueText,
 } from "./catalogue-head-text.ts";
+import { DraftOwnerCorroboration } from "./draft-owner-corroboration.ts";
 import { LockCancelledError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { DEFAULT_LIBRARY_BUNDLE_LIMITS } from "./library-bundles.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
-import { PublicationCommitReads } from "./publication-commit.ts";
-import { isCopyAttachment, PublicationOperationMissingError } from "./publication-namespace.ts";
-import type { PublicationNamespace, PublicationOperationLimits } from "./publication-namespace.ts";
+import { PublicationCommitReads, publicationCommitVersionDigest } from "./publication-commit.ts";
+import type { PublicationCommitEvidence } from "./publication-commit.ts";
+import { isCopyAttachment, isReferenceAttachment, PublicationOperationMissingError } from "./publication-namespace.ts";
+import type { PublicationNamespace, PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
 import { publicationListingDigest } from "./publication-pages.ts";
-import { readArtefactManifest } from "./retained-reference-metadata.ts";
+import { readArtefactManifest, readArtefactManifestInDirectory } from "./retained-reference-metadata.ts";
+import { mapDrained } from "./sealed-tree-io.ts";
 import type { StoreRoot } from "./store-root.ts";
+import { readAllocationClaims } from "./version-allocations.ts";
+import { VersionEnvelopeError } from "./version-envelope-evidence.ts";
+
+const MAX_USAGE_ALLOCATION_ENTRIES = 4096;
 
 export interface CatalogueOrigin {
 	readonly sessionId: string;
@@ -301,23 +314,67 @@ export async function readCatalogueTextSnapshot(
 	return snapshot;
 }
 
-/** Caller retains the common operations fence, which serialises CREATE/COPY and manifest commitment. */
-export async function readCatalogueInventory(
+interface CatalogueInventoryConsumer {
+	readonly unpublished: (summary: ArtefactSummary, generation: string) => void;
+	readonly published: (manifest: ArtefactManifest) => void;
+}
+
+interface CatalogueUsageInventoryConsumer {
+	readonly published: (manifest: ArtefactManifest) => void;
+	readonly operationUsage: (sessionId: string, bytes: number, workspaceId: string | undefined) => void;
+}
+
+interface CataloguePublicationEvidence extends PublicationCommitEvidence {
+	readonly operationDigest: string;
+	readonly previousPublishedVersion: number | undefined;
+	checked: boolean;
+}
+
+interface CatalogueArtefactEvidence {
+	readonly directory?: ManagedDirectory;
+	readonly published?: CatalogueOrigin & { readonly versions: ReadonlyMap<number, CataloguePublicationEvidence> };
+	publicationClaims?: AllocationClaim[];
+	creationWorkspaceId?: string;
+	pendingOperations?: { readonly sessionId: string; readonly bytes: number }[];
+}
+
+function requireInventoryActive(root: StoreRoot, scope: LockScope): void {
+	if (scope.signal?.aborted === true) {
+		throw new LockCancelledError(root.path);
+	}
+}
+
+function isCanonicalOperationName(name: string): boolean {
+	return /^[a-f\d]{64}\.json$/u.test(name);
+}
+
+async function inspectCatalogueArtefacts(
+	root: StoreRoot,
+	limits: PublicationOperationLimits,
+	scope: LockScope,
+	inspect: (id: ArtefactId, directory: ManagedDirectory) => Promise<void>,
+): Promise<void> {
+	const ancestor = await ManagedDirectory.admit(root.path);
+	const artefacts = await ancestor.child("artefacts");
+	await artefacts.inspectEntries(limits.entries, async (name) => {
+		requireInventoryActive(root, scope);
+		const id = parseIdentifier("artefact", name);
+		if (!id.ok) {
+			throw new UnsafeStoreEntryError(artefacts.path);
+		}
+		await inspect(id.value, await artefacts.child(name));
+	});
+}
+
+/** Caller retains the operations fence. Passive readers check surviving canonical operations, not usage provenance. */
+async function readCatalogueInventory(
 	root: StoreRoot,
 	namespace: PublicationNamespace,
 	limits: PublicationOperationLimits,
-	consumer: {
-		readonly unpublished: (summary: ArtefactSummary, generation: string) => void;
-		readonly published: (manifest: ArtefactManifest) => void;
-	},
+	consumer: CatalogueInventoryConsumer,
 	scope: LockScope,
 ): Promise<void> {
-	const requireActive = (): void => {
-		if (scope.signal?.aborted === true) {
-			throw new LockCancelledError(root.path);
-		}
-	};
-	const creations = new Set<string>();
+	const creations = new Set<ArtefactId>();
 	const publications = new PublicationCommitReads(root, async (operation) => {
 		const record = await namespace.read(operation);
 		if (record?.kind !== "publish") {
@@ -327,8 +384,8 @@ export async function readCatalogueInventory(
 	});
 	const operations = await namespace.directory();
 	await operations.inspectEntries(limits.entries, async (name) => {
-		requireActive();
-		if (!/^[a-f\d]{64}\.json$/u.test(name)) {
+		requireInventoryActive(root, scope);
+		if (!isCanonicalOperationName(name)) {
 			return;
 		}
 		const record = await namespace.readName(name);
@@ -342,35 +399,294 @@ export async function readCatalogueInventory(
 		if (record.state !== "committed" || (record.kind !== "create" && !isCopyAttachment(record))) {
 			return;
 		}
-		const { artefactId } = record.result.binding;
+		const { binding, initialArtefact } = record.result;
+		const { artefactId } = binding;
 		if (creations.has(artefactId)) {
 			throw new StorageRecordError("catalogue creation", new InputValidationError("Duplicate artefact lineage"));
 		}
 		creations.add(artefactId);
 		const manifest = await readArtefactManifest(root, artefactId, scope);
-		if (manifest?.head) {
-			return;
+		if (!manifest?.head) {
+			consumer.unpublished(
+				{ id: artefactId, ...initialArtefact, versionCount: 0 },
+				publicationListingDigest(initialArtefact),
+			);
 		}
-		consumer.unpublished(
-			{ id: artefactId, ...record.result.initialArtefact, versionCount: 0 },
-			publicationListingDigest(record.result.initialArtefact),
-		);
 	});
-	const ancestor = await ManagedDirectory.admit(root.path);
-	const artefacts = await ancestor.child("artefacts");
-	// Each canonical operation can allocate at most one lineage. Unknown entries also consume the scan budget.
-	// Retain only IDs and hashes plus limit+1 summaries; decode at most one bounded operation/manifest at a time.
-	await artefacts.inspectEntries(limits.entries, async (name) => {
-		requireActive();
-		const id = parseIdentifier("artefact", name);
-		if (!id.ok) {
-			throw new UnsafeStoreEntryError(artefacts.path);
-		}
-		await artefacts.child(name);
-		const manifest = await readArtefactManifest(root, id.value, scope);
+	await inspectCatalogueArtefacts(root, limits, scope, async (id, directory) => {
+		const manifest = await readArtefactManifestInDirectory(root, id, directory, scope);
 		if (manifest?.head) {
 			consumer.published(manifest);
 		}
 	});
-	requireActive();
+	requireInventoryActive(root, scope);
+}
+
+/** Before finding the fence, check only for evidence of writers, not relationships between their records. */
+export async function catalogueInventoryExists(
+	root: StoreRoot,
+	namespace: PublicationNamespace,
+	limits: PublicationOperationLimits,
+	scope: LockScope,
+): Promise<boolean> {
+	let exists = false;
+	const operations = await namespace.directory();
+	await operations.inspectEntries(limits.entries, (name) => {
+		requireInventoryActive(root, scope);
+		exists ||= isCanonicalOperationName(name);
+	});
+	await inspectCatalogueArtefacts(root, limits, scope, async (_id, directory) => {
+		exists ||= (await directory.file("manifest.json")) !== undefined;
+	});
+	requireInventoryActive(root, scope);
+	return exists;
+}
+
+function requireCatalogueBirthOrigin(known: CatalogueOrigin | undefined, birth: CatalogueOrigin): void {
+	if (!known) {
+		return;
+	}
+	if (known.workspaceId !== birth.workspaceId) {
+		throw new StorageRecordError("catalogue creation", new InputValidationError("Artefact birth workspaces disagree"));
+	}
+	if (known.sessionId !== birth.sessionId) {
+		throw new StorageRecordError("catalogue creation", new InputValidationError("Artefact birth sessions disagree"));
+	}
+}
+
+function requireInitialCatalogueBirth(record: StoredPublicationRecord, published?: CatalogueOrigin): void {
+	const { initialArtefact, draftSource } = record;
+	if (!initialArtefact) {
+		throw new StorageRecordError("catalogue creation", new InputValidationError("Missing initial artefact metadata"));
+	}
+	requireCatalogueBirthOrigin(published, initialArtefact);
+	requireCatalogueBirthOrigin(draftSource?.birthOwner, initialArtefact);
+}
+
+function requiredPublishedRefs(record: StoredOperation): readonly (VersionRef | undefined)[] {
+	if (record.kind === "checkout") {
+		return [record.request.ref, record.expectedBinding.selectedVersion];
+	}
+	if (record.kind === "attach" && "ref" in record.request) {
+		return [record.request.ref];
+	}
+	return record.kind === "publish" ? [record.binding.selectedVersion] : [];
+}
+
+/** Caller retains the common operations fence, which serialises canonical journal and manifest writes. */
+export async function readCatalogueUsageInventory(
+	root: StoreRoot,
+	namespace: PublicationNamespace,
+	limits: PublicationOperationLimits,
+	consumer: CatalogueUsageInventoryConsumer,
+	scope: LockScope,
+): Promise<DraftOwnerCorroboration> {
+	const artefacts = new Map<ArtefactId, CatalogueArtefactEvidence>();
+	const draftOwners = new DraftOwnerCorroboration();
+	const { operationUsage } = consumer;
+	let uncheckedPublications = 0;
+	// Keep only compact evidence; load each checked manifest and canonical record once.
+	await inspectCatalogueArtefacts(root, limits, scope, async (id, directory) => {
+		const manifest = await readArtefactManifestInDirectory(root, id, directory, scope);
+		if (!manifest?.head) {
+			artefacts.set(id, { directory });
+			return;
+		}
+		uncheckedPublications += manifest.publications.length;
+		if (uncheckedPublications > limits.entries) {
+			throw new StorageRecordError(
+				"publication commit",
+				new InputValidationError("Manifest publications exceed the canonical operation entry limit"),
+			);
+		}
+		const versionDigests = new Map(
+			manifest.versions.map((version) => [version.ref.version, publicationCommitVersionDigest(version)]),
+		);
+		const versions = new Map<number, CataloguePublicationEvidence>();
+		// Commitment only advances the head; allocation gaps and manifest array order do not define predecessors.
+		const ordered = manifest.publications.toSorted((first, second) => first.ref.version - second.ref.version);
+		for (const [index, { operation, requestDigest, ref }] of ordered.entries()) {
+			const versionDigest = versionDigests.get(ref.version);
+			if (versionDigest === undefined) {
+				throw new StorageRecordError("publication commit", new InputValidationError("Missing manifest version"));
+			}
+			versions.set(ref.version, {
+				operationDigest: operationKeyDigest(operation),
+				requestDigest,
+				versionDigest,
+				previousPublishedVersion: ordered[index - 1]?.ref.version,
+				checked: false,
+			});
+		}
+		artefacts.set(id, {
+			directory,
+			published: { workspaceId: manifest.workspaceId, sessionId: manifest.sessionId, versions },
+		});
+		consumer.published(manifest);
+	});
+
+	const operations = await namespace.directory();
+	await operations.inspectEntries(limits.entries, async (name) => {
+		requireInventoryActive(root, scope);
+		if (!isCanonicalOperationName(name)) {
+			return;
+		}
+		const stored = await namespace.readNamedRecord(name);
+		if (!stored) {
+			throw new StorageRecordError("catalogue operation", new InputValidationError("Operation disappeared"));
+		}
+		const { record, bytes } = stored;
+		const { artefactId } = record.kind === "publish" ? record.binding : record.result.binding;
+		const artefact = artefacts.get(artefactId) ?? {};
+		artefacts.set(artefactId, artefact);
+		const hasPublishedProvenance = requiredPublishedRefs(record).every(
+			(ref) => !ref || artefacts.get(ref.artefactId)?.published?.versions.has(ref.version) === true,
+		);
+		if (record.kind === "publish") {
+			const { published } = artefact;
+			const { ref } = record.result.version;
+			const claim = { schemaVersion: 1, ref, operation: record.operation } satisfies AllocationClaim;
+			const publication = published?.versions.get(ref.version);
+			const member = publication?.operationDigest === name.slice(0, -".json".length) ? publication : undefined;
+			if (publication && !member) {
+				throw new StorageRecordError(
+					"publication commit",
+					new InputValidationError("Publication version belongs to a different manifest operation"),
+				);
+			}
+			PublicationCommitReads.prove(record, member);
+			if (member) {
+				if (member.checked) {
+					throw new StorageRecordError("publication commit", new InputValidationError("Duplicate canonical journal"));
+				}
+				if (!publicationFollowsHead(record, member.previousPublishedVersion)) {
+					throw new StorageRecordError(
+						"publication commit",
+						new InputValidationError("Publication base does not match the previous published head"),
+					);
+				}
+				const selectedVersion = record.binding.selectedVersion?.version;
+				if (
+					selectedVersion !== undefined &&
+					(member.previousPublishedVersion === undefined || selectedVersion > member.previousPublishedVersion)
+				) {
+					throw new StorageRecordError(
+						"publication commit",
+						new InputValidationError("Selected version did not exist at the previous published head"),
+					);
+				}
+				// Only the first manifest member used its proposed initial metadata to establish birth.
+				if (member.previousPublishedVersion === undefined) {
+					requireInitialCatalogueBirth(record, published);
+				}
+				member.checked = true;
+				uncheckedPublications -= 1;
+			}
+			(artefact.publicationClaims ??= []).push(claim);
+			if (record.draftSource) {
+				if (!published) {
+					requireInitialCatalogueBirth(record);
+				}
+				const { request, birthOwner } = record.draftSource;
+				draftOwners.addSourceWitness(request.source.draftId, "PUBLISH", birthOwner);
+			}
+		}
+		if (isCopyAttachment(record) && record.capture && "source" in record.request) {
+			const { id, birthOwner } = record.request.source;
+			draftOwners.addSourceWitness(id, "COPY", birthOwner);
+		}
+		if (record.state === "committed") {
+			if (record.kind === "create" || isCopyAttachment(record)) {
+				if (artefact.creationWorkspaceId !== undefined) {
+					throw new StorageRecordError("catalogue creation", new InputValidationError("Duplicate artefact lineage"));
+				}
+				const { binding, initialArtefact } = record.result;
+				requireCatalogueBirthOrigin(artefact.published, initialArtefact);
+				artefact.creationWorkspaceId = initialArtefact.workspaceId;
+				if (hasPublishedProvenance) {
+					draftOwners.addCommittedOwner(
+						binding.draft.id,
+						record.kind === "create" ? bindingCreateOwner(record) : copyAttachmentOwner(record),
+					);
+				}
+			} else if (hasPublishedProvenance && record.kind === "checkout") {
+				draftOwners.addCommittedOwner(record.result.binding.draft.id, checkoutOwner(record));
+			} else if (hasPublishedProvenance && isReferenceAttachment(record)) {
+				draftOwners.addCommittedOwner(record.result.binding.draft.id, attachmentOwner(record));
+			}
+		}
+		// PUBLISH needs a manifest to reserve if no initial metadata was recorded.
+		if (!hasPublishedProvenance || (record.kind === "publish" && !record.initialArtefact && !artefact.published)) {
+			throw new StorageRecordError("catalogue operation", new InputValidationError("Missing published provenance"));
+		}
+		const workspaceId = artefact.published?.workspaceId ?? artefact.creationWorkspaceId;
+		const { sessionId } = record.operation;
+		if (workspaceId === undefined) {
+			(artefact.pendingOperations ??= []).push({ sessionId, bytes });
+		} else {
+			operationUsage(sessionId, bytes, workspaceId);
+		}
+	});
+	requireInventoryActive(root, scope);
+	if (uncheckedPublications !== 0) {
+		throw new StorageRecordError(
+			"publication commit",
+			new InputValidationError("Manifest publication lacks a canonical journal"),
+		);
+	}
+	let remainingAllocationEntries = Math.min(limits.entries, MAX_USAGE_ALLOCATION_ENTRIES);
+	const chargeEntry = (): void => {
+		if (remainingAllocationEntries === 0) {
+			throw new StorageRecordError(
+				"allocation claims",
+				new InputValidationError("Allocation entries exceed the usage inspection limit"),
+			);
+		}
+		remainingAllocationEntries -= 1;
+	};
+	// Group expected claims by artefact so one bounded scan serves all of its journals.
+	await mapDrained(
+		[...artefacts],
+		([id, { directory, publicationClaims }]) =>
+			checkUsageAllocationClaims(root, id, directory, publicationClaims, scope, chargeEntry),
+		1,
+	);
+	for (const { creationWorkspaceId, pendingOperations } of artefacts.values()) {
+		for (const { sessionId, bytes } of pendingOperations ?? []) {
+			operationUsage(sessionId, bytes, creationWorkspaceId);
+		}
+	}
+	// Canonical filenames are unrelated to lineage order, so compare witnesses after collecting all owners.
+	draftOwners.checkJournalWitnesses();
+	return draftOwners;
+}
+
+async function checkUsageAllocationClaims(
+	root: StoreRoot,
+	id: ArtefactId,
+	directory: ManagedDirectory | undefined,
+	publicationClaims: readonly AllocationClaim[] | undefined,
+	scope: LockScope,
+	chargeEntry: () => void,
+): Promise<void> {
+	requireInventoryActive(root, scope);
+	if (!publicationClaims) {
+		return;
+	}
+	if (!directory) {
+		throw new StorageRecordError(
+			"catalogue operation",
+			new InputValidationError("Missing allocated artefact directory"),
+		);
+	}
+	const claims = await readAllocationClaims(root, id, await directory.child("allocations"), scope, { chargeEntry });
+	for (const { ref, operation } of publicationClaims) {
+		const stored = claims.get(ref.version);
+		if (!stored) {
+			throw new VersionEnvelopeError("ambiguous", root.allocationPath(ref));
+		}
+		if (operationKeyDigest(stored.operation) !== operationKeyDigest(operation)) {
+			throw new VersionEnvelopeError("mismatch", root.allocationPath(ref));
+		}
+	}
 }

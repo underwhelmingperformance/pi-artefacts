@@ -37,14 +37,15 @@ import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import type { ArtefactManifest, OperationKey } from "../domain/storage-model.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
 import {
 	CatalogueCursorError,
+	catalogueInventoryExists,
 	CataloguePage,
 	readCatalogue,
-	readCatalogueInventory,
 	readCatalogueTextSnapshot,
+	readCatalogueUsageInventory,
 } from "../storage/artefact-catalogue.ts";
 import type { CatalogueOrigin } from "../storage/artefact-catalogue.ts";
 import { nodeAtomicMetadataIo } from "../storage/atomic-file-io.ts";
@@ -55,6 +56,7 @@ import type { BindingCreateOptions } from "../storage/binding-creates.ts";
 import { CatalogueHeadText, HEAD_TEXT_SOURCE_BYTES, HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { CopyAttachments } from "../storage/copy-attachments.ts";
 import type { CopyAttachmentNamespace } from "../storage/copy-attachments.ts";
+import type { DraftOwnerCorroboration } from "../storage/draft-owner-corroboration.ts";
 import { Drafts } from "../storage/drafts.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
@@ -702,9 +704,12 @@ export class AuthoringService {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		return this.#root.run(async (scope) => {
-			await this.#usageInventory(scope, usage);
+			const draftOwners = await this.#usageInventory(scope, usage);
 			// Use one draft lock at a time and never nest it with the operations or library locks.
-			const drafts = await new Drafts(this.#root).payloadUsage((owner) => usage.includesOrigin(owner), scope);
+			const drafts = await new Drafts(this.#root).payloadUsage((draft) => {
+				draftOwners?.checkDraft(draft);
+				return usage.includesDraft(draft);
+			}, scope);
 			const bundles = new LibraryBundles(this.#root);
 			const published = await usage.finish(
 				async (id) => libraryBundleInfo(await bundles.open(id, scope, { existingOnly: true })).totalBytes,
@@ -714,7 +719,10 @@ export class AuthoringService {
 		}, signal);
 	}
 
-	async #usageInventory(scope: LockScope, usage: PublishedContentUsageScan): Promise<void> {
+	async #usageInventory(
+		scope: LockScope,
+		usage: PublishedContentUsageScan,
+	): Promise<DraftOwnerCorroboration | undefined> {
 		if (scope.signal?.aborted === true) {
 			throw new LockCancelledError(this.#root.path);
 		}
@@ -722,37 +730,39 @@ export class AuthoringService {
 		const locks = await root.child("locks");
 		const name = "operations.lock";
 		let prior = await locks.file(name);
-		const scan = (published: (manifest: ArtefactManifest) => void) =>
-			readCatalogueInventory(
-				this.#root,
-				this.#namespace,
-				this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-				{ unpublished: () => {}, published },
-				scope,
-			);
+		const limits = this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS;
 		if (!prior) {
-			// Writers create the fence before mutating and never unlink it. Never use unlocked published evidence.
-			let hasPublished = false;
-			await scan(() => {
-				hasPublished = true;
-			});
+			// Writers create the fence before mutating and never unlink it. Never use unlocked inventory evidence.
+			const hasEvidence = await catalogueInventoryExists(this.#root, this.#namespace, limits, scope);
 			prior = await locks.file(name);
 			if (!prior) {
-				if (hasPublished) {
+				if (hasEvidence) {
 					throw new UnsafeStoreEntryError(join(locks.path, name));
 				}
-				return;
+				return undefined;
 			}
 		}
 		const verify = prior;
-		await this.#locked(
+		return this.#locked(
 			scope,
 			async () => {
 				await verify();
-				await scan((manifest) => {
-					usage.add(manifest);
-				});
+				const draftOwners = await readCatalogueUsageInventory(
+					this.#root,
+					this.#namespace,
+					limits,
+					{
+						published: (manifest) => {
+							usage.add(manifest);
+						},
+						operationUsage: (sessionId, bytes, workspaceId) => {
+							usage.addOperation(sessionId, bytes, workspaceId);
+						},
+					},
+					scope,
+				);
 				await verify();
+				return draftOwners;
 			},
 			join(locks.path, name),
 			true,

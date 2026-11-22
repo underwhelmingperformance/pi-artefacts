@@ -16,8 +16,9 @@ import {
 	decodePublicationRegistry,
 	ownPublication,
 	parsePublicationScope,
-	publicationRecordId,
 	publicationFailureOutcome,
+	publicationFollowsHead,
+	publicationRecordId,
 	PublicationConflictError,
 	PublicationFailedError,
 	PublicationLimitError,
@@ -1270,10 +1271,7 @@ export class Publications {
 		manifest: ArtefactManifest | undefined,
 		onConflict?: (failure: Readonly<PublicationConflictError>) => void,
 	): void {
-		if (
-			manifest?.head?.version !== record.base_version ||
-			(manifest?.head !== undefined && record.result.version.ref.version <= manifest.head.version)
-		) {
+		if (!publicationFollowsHead(record, manifest?.head?.version)) {
 			const failure = new PublicationConflictError("head");
 			onConflict?.(failure);
 			throw failure;

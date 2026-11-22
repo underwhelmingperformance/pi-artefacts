@@ -60,6 +60,8 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			"versionCount",
 			"declaredPayloadBytes",
 			"checkedLibraryBundleBytes",
+			"checkedOperationJournalBytes",
+			"unassignedOperationJournalBytes",
 		]);
 		const origin = publicationFields(fields.get("origin"), ["sessionId", "workspaceId"]);
 		const checkedOrigin = parsePublicationScope({
@@ -71,6 +73,8 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 		const versionCount = fields.get("versionCount");
 		const declaredPayloadBytes = fields.get("declaredPayloadBytes");
 		const checkedLibraryBundleBytes = fields.get("checkedLibraryBundleBytes");
+		const checkedOperationJournalBytes = fields.get("checkedOperationJournalBytes");
+		const unassignedOperationJournalBytes = fields.get("unassignedOperationJournalBytes");
 		if (
 			fields.get("label") !== "Artefact content usage" ||
 			fields.get("scope") !== scope ||
@@ -80,7 +84,11 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			!isUsageTotal(versionCount) ||
 			!isUsageTotal(declaredPayloadBytes) ||
 			!isUsageTotal(checkedLibraryBundleBytes) ||
-			(versionCount === 0 && (declaredPayloadBytes !== 0 || checkedLibraryBundleBytes !== 0))
+			(versionCount === 0 && (declaredPayloadBytes !== 0 || checkedLibraryBundleBytes !== 0)) ||
+			!isUsageTotal(checkedOperationJournalBytes) ||
+			!isUsageTotal(unassignedOperationJournalBytes) ||
+			unassignedOperationJournalBytes > checkedOperationJournalBytes ||
+			(scope !== "global" && unassignedOperationJournalBytes !== 0)
 		) {
 			throw new InputValidationError("Invalid artefact content usage result");
 		}
@@ -93,6 +101,8 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			versionCount,
 			declaredPayloadBytes,
 			checkedLibraryBundleBytes,
+			checkedOperationJournalBytes,
+			unassignedOperationJournalBytes,
 		};
 	} catch (error) {
 		throw new PublishedContentUsagePresentationError("Invalid artefact content usage result", {
@@ -164,10 +174,19 @@ export async function publishedContentUsageCommand(
 					`Manifest-listed versions: ${value.versionCount}`,
 					`Declared logical published payload bytes: ${value.declaredPayloadBytes}`,
 					`Checked logical bytes of distinct referenced library bundles: ${value.checkedLibraryBundleBytes}`,
-					"Creation provenance, not attachment, selection or feedback ownership.",
+					`Checked canonical operation journal bytes: ${value.checkedOperationJournalBytes}`,
+					...(value.scope === "global"
+						? [
+								`Of those, unassigned bytes without checked artefact provenance: ${value.unassignedOperationJournalBytes}`,
+							]
+						: []),
+					"Drafts and versions use creation provenance, not selection or feedback ownership.",
+					"Session journal bytes use the original operation session.",
+					"Workspace journal bytes use the linked artefact's checked birth workspace.",
+					"Global journal totals include records without an assigned workspace.",
 					"Draft sizes are metadata observations; outside editors can write during or after the scan.",
 					"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
-					"Not measured: reviews, caches, exports, metadata, temporary files or trash.",
+					"Not measured: other metadata, reviews, caches, exports, temporary files or trash.",
 					"Not disk usage, a published payload verification or a deletion estimate.",
 				].join("\n"),
 				"info",

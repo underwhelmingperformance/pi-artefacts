@@ -83,6 +83,8 @@ describe("published content usage inventory accumulator", () => {
 			versionCount: 1,
 			declaredPayloadBytes: 11,
 			checkedLibraryBundleBytes: 13,
+			checkedOperationJournalBytes: 0,
+			unassignedOperationJournalBytes: 0,
 		});
 	});
 });

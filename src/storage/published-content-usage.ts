@@ -1,4 +1,5 @@
 import type { PublishedContentUsage, Scope } from "../api/types.ts";
+import type { DraftRecord } from "../domain/draft.ts";
 import { InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationFields } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -20,6 +21,8 @@ export class PublishedContentUsageScan {
 	readonly #scope: Scope;
 	readonly #origin: CatalogueOrigin;
 	readonly #bundleIds = new Set<string>();
+	#checkedOperationJournalBytes = 0;
+	#unassignedOperationJournalBytes = 0;
 	#versionCount = 0;
 	#declaredPayloadBytes = 0;
 
@@ -37,7 +40,11 @@ export class PublishedContentUsageScan {
 		this.#origin = input.origin;
 	}
 
-	includesOrigin(origin: CatalogueOrigin): boolean {
+	includesDraft(draft: Pick<DraftRecord, "owner">): boolean {
+		return this.#includesOrigin(draft.owner);
+	}
+
+	#includesOrigin(origin: CatalogueOrigin): boolean {
 		return (
 			this.#scope === "global" ||
 			(this.#scope === "session" && origin.sessionId === this.#origin.sessionId) ||
@@ -45,8 +52,21 @@ export class PublishedContentUsageScan {
 		);
 	}
 
+	addOperation(sessionId: string, bytes: number, workspaceId: string | undefined): void {
+		if (
+			this.#scope === "global" ||
+			(this.#scope === "session" && sessionId === this.#origin.sessionId) ||
+			(this.#scope === "workspace" && workspaceId === this.#origin.workspaceId)
+		) {
+			this.#checkedOperationJournalBytes = checkedSum(this.#checkedOperationJournalBytes, bytes);
+			if (this.#scope === "global" && workspaceId === undefined) {
+				this.#unassignedOperationJournalBytes = checkedSum(this.#unassignedOperationJournalBytes, bytes);
+			}
+		}
+	}
+
 	add(manifest: ArtefactManifest): void {
-		if (!this.includesOrigin(manifest)) {
+		if (!this.#includesOrigin(manifest)) {
 			return;
 		}
 		this.#versionCount = checkedSum(this.#versionCount, manifest.versions.length);
@@ -81,6 +101,8 @@ export class PublishedContentUsageScan {
 			versionCount: this.#versionCount,
 			declaredPayloadBytes: this.#declaredPayloadBytes,
 			checkedLibraryBundleBytes: sizes.reduce((total, bytes) => checkedSum(total, bytes), 0),
+			checkedOperationJournalBytes: this.#checkedOperationJournalBytes,
+			unassignedOperationJournalBytes: this.#unassignedOperationJournalBytes,
 		};
 	}
 }
