@@ -12,6 +12,8 @@ import type {
 } from "../config/artefact-settings.ts";
 import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
+import { galleryCommand } from "./artefact-gallery-command.ts";
+import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
 import { publishedContentUsageCommand } from "./published-content-usage-command.ts";
 import type { PublishedContentUsageClient, PublishedContentUsageResult } from "./published-content-usage-command.ts";
 
@@ -118,14 +120,21 @@ export function registerArtefactConfigurationCommand(
 	pi: Readonly<Pick<ExtensionAPI, "registerCommand" | "sendMessage">>,
 	settings: ArtefactSettings,
 	activeStorageRoot: () => string | undefined,
-	resolveCatalogue: (ctx: ReadonlyDeep<ExtensionCommandContext>) => CatalogueClient & PublishedContentUsageClient,
+	resolveCommandClient: (
+		ctx: ReadonlyDeep<ExtensionCommandContext>,
+		consumer: "artefact-catalogue-command" | "artefact-gallery-command",
+	) => CatalogueClient & PublishedContentUsageClient & GalleryCommandClient,
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
+			if (text === "gallery" || text.startsWith("gallery ")) {
+				await galleryCommand(text.slice(7).trim(), ctx, () => resolveCommandClient(ctx, "artefact-gallery-command"));
+				return;
+			}
 			const list = text === "list" || text.startsWith("list ");
 			const usage = text === "usage" || text.startsWith("usage ");
 			if (ctx.mode === "print" && usage) {
@@ -173,7 +182,7 @@ export function registerArtefactConfigurationCommand(
 					const command = usage ? publishedContentUsageCommand : catalogueCommand;
 					await command(
 						text.slice(usage ? 5 : 4).trim(),
-						() => resolveCatalogue(ctx),
+						() => resolveCommandClient(ctx, "artefact-catalogue-command"),
 						present,
 						ctx.mode === "tui" ? ctx.ui : undefined,
 					);

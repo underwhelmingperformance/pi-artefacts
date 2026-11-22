@@ -6,7 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
-import type { CallOptions, Failure, OperationId, ReadSnapshot } from "../api/types.ts";
+import type { CallOptions, Failure, OperationId, ReadSnapshot, Scope } from "../api/types.ts";
 import { decodeWireFiles } from "../api/wire-files.ts";
 import { encodeWireReadSnapshot } from "../api/wire-read.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
@@ -30,13 +30,14 @@ import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from
 import { PublicationOperationLimitError, PublicationOperationMissingError } from "../storage/publication-namespace.ts";
 import { PublishedReferenceMissingError } from "../storage/retained-reference-metadata.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
+import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
 	validateArtefactToolInput,
 	validateArtefactToolOutput,
 } from "./artefact-tool-schema.ts";
-import type { AuthoringClient } from "./authoring-runtime.ts";
+import type { AdmittedGalleryLaunch, AuthoringClient, GalleryLaunchResult } from "./authoring-runtime.ts";
 import { resolveToolOperationKey } from "./tool-operation-identity.ts";
 import type { ToolOperationScope } from "./tool-operation-identity.ts";
 
@@ -49,6 +50,7 @@ export type ArtefactToolClient = Pick<
 	| "publish"
 	| "read"
 	| "open"
+	| "admitGalleryLaunch"
 	| "bindingsPage"
 	| "operationsPage"
 	| "operation"
@@ -197,6 +199,35 @@ function resultOf(value: unknown, toolCallId: string, scope?: ToolOperationScope
 		},
 		...(dataFields(value).get("ok") === false ? { isError: true } : {}),
 	};
+}
+
+function successResult(action: unknown, value: unknown, toolCallId: string, scope: ToolOperationScope): ToolResult {
+	try {
+		return resultOf({ schemaVersion: 1, ok: true, action, value }, toolCallId, scope);
+	} catch (error) {
+		throw new ArtefactToolOutputError(errorCause(error));
+	}
+}
+
+function galleryOpenValue(scope: Scope, launch: GalleryLaunchResult | "not-requested") {
+	return launch === "opened"
+		? { kind: "gallery", launch }
+		: { kind: "gallery", launch, instruction: galleryLaunchInstruction(scope) };
+}
+
+function requestedGalleryScope(fields: ReadonlyMap<string, unknown>): Scope | undefined {
+	if (fields.get("action") !== "open") {
+		return undefined;
+	}
+	const target = dataFields(fields.get("target"));
+	if (target.get("kind") !== "gallery") {
+		return undefined;
+	}
+	const scope = target.get("scope");
+	if (scope !== "session" && scope !== "workspace" && scope !== "global") {
+		throw new InputValidationError("Invalid gallery scope");
+	}
+	return scope;
 }
 
 function encodeBoundedRead(snapshot: ReadonlyDeep<ReadSnapshot>) {
@@ -355,16 +386,25 @@ export function registerArtefactTool(
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
 		description:
-			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, read published content, or open an exact publication in an inert escaped-source viewer (static only). Optional launch requests use the host opener when available. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
+			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, read published content, or open a static viewer: exact publication source, or a read-only gallery with target {kind:'gallery', scope:'session'|'workspace'|'global'}. Optional launch requests use the host opener when available. Gallery results never include the URL; if not launched, follow the instructions for the local /artefacts gallery command. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",
 		async execute(toolCallId, params: unknown, signal, _onUpdate, ctx) {
-			const recovery: { operationId?: OperationId; scope?: ToolOperationScope } = {};
+			const recovery: {
+				operationId?: OperationId;
+				scope?: ToolOperationScope;
+				galleryScope?: Scope;
+				gallery?: AdmittedGalleryLaunch;
+			} = {};
 			try {
 				// Pi's tool_call hooks may replace arguments after its initial schema validation.
 				validateArtefactToolInput(params);
 				const fields = new Map(dataFields(params));
+				const galleryScope = requestedGalleryScope(fields);
+				if (galleryScope !== undefined) {
+					recovery.galleryScope = galleryScope;
+				}
 				if (fields.get("action") === "publish") {
 					const source = dataFields(fields.get("source"));
 					if (source.get("kind") === "files") {
@@ -377,6 +417,17 @@ export function registerArtefactTool(
 				const { scope, client } = options.resolve(ctx);
 				recovery.scope = scope;
 				const action = fields.get("action");
+				if (galleryScope !== undefined) {
+					if (fields.get("launch") !== true) {
+						return successResult(action, galleryOpenValue(galleryScope, "not-requested"), toolCallId, scope);
+					}
+					const gallery = client.admitGalleryLaunch(galleryScope, signal === undefined ? {} : { signal });
+					recovery.gallery = gallery;
+					const launch = await gallery.launch();
+					const result = successResult(action, galleryOpenValue(galleryScope, launch), toolCallId, scope);
+					gallery.accept(launch);
+					return result;
+				}
 				if (action === "create" || action === "attach" || action === "checkout" || action === "publish") {
 					({ operationId: recovery.operationId } = resolveToolOperationKey(scope, {
 						toolCallId,
@@ -392,20 +443,31 @@ export function registerArtefactTool(
 					...(recovery.operationId === undefined ? {} : { operationId: recovery.operationId }),
 					...(signal === undefined ? {} : { signal }),
 				});
-				try {
-					return resultOf({ schemaVersion: 1, ok: true, action, value }, toolCallId, scope);
-				} catch (error) {
-					throw new ArtefactToolOutputError(errorCause(error));
-				}
+				return successResult(action, value, toolCallId, scope);
 			} catch (error) {
+				if (recovery.gallery !== undefined) {
+					await recovery.gallery.revoke();
+				}
 				const cause = errorCause(error);
 				try {
 					options.onDiagnostic?.(cause);
 				} catch {
 					// Diagnostic observers cannot replace a committed receipt or its recoverable failure.
 				}
+				const failure = failureOf(cause, recovery.operationId);
 				return resultOf(
-					{ schemaVersion: 1, ok: false, error: failureOf(cause, recovery.operationId) },
+					{
+						schemaVersion: 1,
+						ok: false,
+						error:
+							recovery.galleryScope === undefined
+								? failure
+								: {
+										code: failure.code,
+										retryable: failure.retryable,
+										message: `Artefact gallery could not be opened. ${galleryLaunchInstruction(recovery.galleryScope)}`,
+									},
+					},
 					toolCallId,
 					recovery.scope,
 				);

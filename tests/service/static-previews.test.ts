@@ -13,7 +13,8 @@ describe("static preview entry validation", () => {
 		{ target },
 		{ target, viewer: "locked" },
 		{ target, viewer: "browser" },
-		{ target: { kind: "gallery", scope: "global" }, viewer: "static" },
+		{ target: { kind: "gallery", scope: "invalid" }, viewer: "static" },
+		{ target: { kind: "gallery", scope: "session", ref }, viewer: "static" },
 		{ target: { kind: "version", ref: { ...ref, version: 0 } }, viewer: "static" },
 		{ target: { ...target, path: "/tmp/source.html" }, viewer: "static" },
 		{ target, viewer: "static", operationId: "unused" },
@@ -30,6 +31,11 @@ describe("static preview entry validation", () => {
 		{ input: { target, viewer: "static", launch: true }, launch: true },
 	])("checks binding targets and launch %#", ({ input, launch }) => {
 		expect(staticOpenInput(input)).toStrictEqual({ target, launch });
+	});
+
+	it.each(["session", "workspace", "global"])("checks a static gallery target with %s provenance", (scope) => {
+		const gallery = { kind: "gallery", scope };
+		expect(staticOpenInput({ target: gallery, viewer: "static" })).toStrictEqual({ target: gallery, launch: false });
 	});
 
 	it("detaches an exact version before any asynchronous work", () => {

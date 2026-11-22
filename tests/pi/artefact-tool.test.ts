@@ -30,9 +30,10 @@ import { DEFAULT_STORAGE_MODEL_LIMITS } from "../../src/domain/storage-model.ts"
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { registerArtefactTool, ArtefactToolOutputError } from "../../src/pi/artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
-import type { AuthoringClient, PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
+import type { AuthoringClient, GalleryLaunchResult, PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/registry-reference.ts";
 import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
+import { startNodeGallery, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
 import {
 	AuthoringAdmissionError,
 	AuthoringCallCancelledError,
@@ -96,6 +97,13 @@ function hasStreamFactory(value: unknown): value is { readonly createAssistantMe
 		typeof value.createAssistantMessageEventStream === "function"
 	);
 }
+function fetchGallery(value: string): Promise<Response> {
+	const url = new URL(value);
+	assert.equal(url.protocol, "http:");
+	assert.equal(url.hostname, "127.0.0.1");
+	return fetch(url, { redirect: "error" });
+}
+
 async function sdkStreamFactory() {
 	const sdkAi = await loadSdkPublicExport("@earendil-works/pi-ai");
 	assert.ok(hasStreamFactory(sdkAi));
@@ -168,6 +176,7 @@ async function fixture(
 		readonly store?: StoreRootOptions;
 		readonly nestedSignal?: Readonly<AbortSignal>;
 		readonly projector?: PiAuthoringComposition["createProjector"];
+		readonly staticPreview?: PiAuthoringComposition["staticPreview"];
 	} = {},
 ) {
 	const createStream = await sdkStreamFactory();
@@ -179,6 +188,10 @@ async function fixture(
 		const state: { root?: StoreRoot } = {};
 		const lifecycle = registerPiAuthoringLifecycle(pi, {
 			...lifecycleOptions,
+			composition: {
+				...lifecycleOptions.composition,
+				...(options.staticPreview === undefined ? {} : { staticPreview: options.staticPreview }),
+			},
 			openStore: async (ctx) => {
 				state.root = await lifecycleOptions.openStore(ctx);
 				return state.root;
@@ -1063,6 +1076,178 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		} finally {
 			vi.restoreAllMocks();
 			vi.useRealTimers();
+		}
+	});
+
+	it("gives native gallery instructions without allocating a viewer when launch is false", async () => {
+		const unexpectedOpen = vi.fn<() => never>().mockImplementation(() => {
+			throw new Error("A gallery viewer must not be opened");
+		});
+		const value = await fixture({
+			client: (client) => ({ ...client, open: unexpectedOpen, admitGalleryLaunch: unexpectedOpen }),
+		});
+		const output = await value.dispatch({
+			id: "gallery-no-launch",
+			name: "artefact",
+			arguments: { action: "open", viewer: "static", target: { kind: "gallery", scope: "session" }, launch: false },
+		});
+		expect(unexpectedOpen).not.toHaveBeenCalled();
+		expect({ isError: output.isError, structured: output.result.structuredContent }).toStrictEqual({
+			isError: false,
+			structured: success("open", {
+				kind: "gallery",
+				launch: "not-requested",
+				instruction: "In the Pi TUI, type /artefacts gallery session. A browser opener must be available.",
+			}),
+		});
+	});
+
+	it.each<{
+		readonly transition: string;
+		readonly change: (cancel: () => void, append: () => void) => void;
+		readonly code: "cancelled" | "stale_runtime";
+	}>([
+		{
+			transition: "caller cancellation",
+			change: (cancel) => {
+				cancel();
+			},
+			code: "cancelled",
+		},
+		{
+			transition: "a same-run leaf append",
+			change: (_cancel, append) => {
+				append();
+			},
+			code: "stale_runtime",
+		},
+	])("drains the staged gallery before model output on $transition after its receipt", async ({ change, code }) => {
+		const caller = new AbortController();
+		const opened = Promise.withResolvers<GalleryLaunchResult>();
+		const resumeTool = Promise.withResolvers<void>();
+		const closing = Promise.withResolvers<void>();
+		const finishClose = Promise.withResolvers<void>();
+		const launches: string[] = [];
+		const closed: string[] = [];
+		const holdReceipt = async (receipt: Promise<GalleryLaunchResult>): Promise<GalleryLaunchResult> => {
+			const launch = await receipt;
+			opened.resolve(launch);
+			await resumeTool.promise;
+			return launch;
+		};
+		const state: { client?: AuthoringClient } = {};
+		const value = await fixture({
+			nestedSignal: caller.signal,
+			client: () => {
+				const { client } = state;
+				assert.ok(client);
+				return {
+					...client,
+					admitGalleryLaunch: (...args) => {
+						const admission = client.admitGalleryLaunch(...args);
+						return { ...admission, launch: () => holdReceipt(admission.launch()) };
+					},
+				};
+			},
+			staticPreview: {
+				start: startNodeInertPreview,
+				startGallery: async (scope, read, isRequestActive) => {
+					const gallery = await startNodeGallery(scope, read, isRequestActive);
+					return {
+						...gallery,
+						close: async () => {
+							await gallery.close();
+							closing.resolve();
+							await finishClose.promise;
+							closed.push(gallery.url);
+						},
+					};
+				},
+				launch: (url, _signal, requireCurrent) => {
+					requireCurrent();
+					launches.push(url);
+					return Promise.resolve();
+				},
+				viewerId: () => "staged-gallery",
+			},
+		});
+		const sharedClient = value.host.active().connect("artefact-tool");
+		state.client = sharedClient;
+		const { session } = value.host.runtime;
+		const independent = await sharedClient.open({ viewer: "static", target: { kind: "gallery", scope: "global" } });
+		const target = { kind: "gallery", scope: "session" };
+		const pending = value.dispatch({
+			id: "staged-gallery",
+			name: "nested_authoring",
+			arguments: { input: { action: "open", viewer: "static", target, launch: true } },
+		});
+		try {
+			assert.equal(await Promise.race([opened.promise, pending]), "opened");
+			const [url] = launches;
+			assert.ok(url !== undefined);
+			const response = await fetchGallery(url);
+			assert.equal(response.status, 200);
+			await response.text();
+			change(
+				() => {
+					caller.abort(new Error(`Cancelled ${url}`));
+				},
+				() => {
+					session.sessionManager.appendMessage({ role: "user", content: "Advance without a turn", timestamp: 2 });
+				},
+			);
+			resumeTool.resolve();
+			await expect(Promise.race([closing.promise.then(() => "closing"), pending])).resolves.toBe("closing");
+			await assert.rejects(fetchGallery(url), TypeError);
+			const other = await fetchGallery(independent.url);
+			assert.equal(other.status, 200);
+			await other.text();
+			expect({ results: value.outputs, closed, aborted: sharedClient.signal.aborted }).toStrictEqual({
+				results: [],
+				closed: [],
+				aborted: false,
+			});
+			finishClose.resolve();
+			const output = await pending;
+			const expected = {
+				schemaVersion: 1,
+				ok: false,
+				error: {
+					code,
+					retryable: true,
+					message:
+						"Artefact gallery could not be opened. In the Pi TUI, type /artefacts gallery session. A browser opener must be available.",
+				},
+			};
+			const tool = value.outputs.find(({ toolName }) => toolName === "artefact");
+			expect({
+				isError: output.isError,
+				result: output.result.structuredContent,
+				parentAborted: value.parentAborted,
+				closed,
+			}).toStrictEqual({
+				isError: true,
+				result: expected,
+				parentAborted: [false],
+				closed: [url],
+			});
+			assert.ok(tool);
+			expect(tool.result).toStrictEqual({
+				content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+				structuredContent: expected,
+				details: {
+					schemaVersion: 1,
+					tool: "artefact",
+					toolCallId: tool.toolCallId,
+					scope: value.scope(),
+					result: expected,
+				},
+			});
+			expect(JSON.stringify({ output, entries: session.sessionManager.getEntries() })).not.toContain(url);
+		} finally {
+			resumeTool.resolve();
+			finishClose.resolve();
+			await pending;
 		}
 	});
 

@@ -3,10 +3,20 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
 
-import { startInertPreview } from "./inert-preview.ts";
-import type { CheckedPublishedReader, InertPreview, LoopbackListener } from "./inert-preview.ts";
+import type { Scope } from "../api/types.ts";
+import { startGallery } from "./gallery.ts";
+import type { GalleryRead } from "./gallery.ts";
+import { previewResponse, startInertPreview } from "./inert-preview.ts";
+import type {
+	CheckedPublishedReader,
+	InertPreview,
+	LoopbackListener,
+	LoopbackResponse,
+	PreviewResponse,
+	StaticViewer,
+} from "./inert-preview.ts";
 
-export const listenNodeLoopback: LoopbackListener = async (handler) => {
+export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<LoopbackResponse>> = async (handler) => {
 	const sockets = new Set<Socket>();
 	const server = createServer((request, response) => {
 		const hosts: string[] = [];
@@ -15,9 +25,20 @@ export const listenNodeLoopback: LoopbackListener = async (handler) => {
 				hosts.push(request.rawHeaders[index + 1] ?? "");
 			}
 		}
-		const result = handler({ method: request.method ?? "", target: request.url ?? "", hosts });
-		response.writeHead(result.status, result.headers);
-		response.end(result.body);
+		const dispatch = async (): Promise<void> => {
+			let result: PreviewResponse | undefined = undefined;
+			try {
+				const routed = await handler({ method: request.method ?? "", target: request.url ?? "", hosts });
+				result = typeof routed === "function" ? routed() : routed;
+			} catch {
+				result = previewResponse(500, "Listener request failed");
+			}
+			if (!response.destroyed) {
+				response.writeHead(result.status, result.headers);
+				response.end(result.body);
+			}
+		};
+		void dispatch();
 	});
 	server.on("connection", (socket) => {
 		sockets.add(socket);
@@ -53,6 +74,18 @@ export function startNodeInertPreview(ref: unknown, reader: CheckedPublishedRead
 	return startInertPreview(ref, {
 		readPublished: reader.readPublished,
 		listen: listenNodeLoopback,
-		capability: () => randomBytes(32).toString("hex"),
+		capability: nodePreviewCapability,
 	});
+}
+
+export function startNodeGallery(
+	scope: Scope,
+	read: GalleryRead,
+	isRequestActive?: () => boolean,
+): Promise<StaticViewer> {
+	return startGallery(scope, { read, isRequestActive, listen: listenNodeLoopback, capability: nodePreviewCapability });
+}
+
+function nodePreviewCapability(): string {
+	return randomBytes(32).toString("hex");
 }

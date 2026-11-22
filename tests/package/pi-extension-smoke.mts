@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
+import { mkdir, mkdtempDisposable, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { findPackageJSON } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { createServer } from "node:net";
+import { basename, dirname, join, resolve } from "node:path";
+import { text } from "node:stream/consumers";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { debuglog } from "node:util";
 
 import type {
 	AgentSession,
@@ -14,7 +20,9 @@ import type {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import type { JsonObject, ReadonlyDeep } from "type-fest";
 
+import type { startNodeGallery } from "../../src/server/node-inert-preview.ts";
 import type { KernelLocks } from "../../src/storage/kernel-lock.ts";
 
 type Stream = Awaited<ReturnType<AgentSession["agent"]["streamFunction"]>>;
@@ -48,6 +56,14 @@ function isLockModule(value: unknown): value is { readonly KernelLocks: typeof K
 		typeof value === "object" && value !== null && "KernelLocks" in value && typeof value.KernelLocks === "function"
 	);
 }
+function isGalleryModule(value: unknown): value is { readonly startNodeGallery: typeof startNodeGallery } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"startNodeGallery" in value &&
+		typeof value.startNodeGallery === "function"
+	);
+}
 function isStreamModule(value: unknown): value is { readonly createAssistantMessageEventStream: () => Stream } {
 	return (
 		typeof value === "object" &&
@@ -57,9 +73,46 @@ function isStreamModule(value: unknown): value is { readonly createAssistantMess
 	);
 }
 
+function fetchGalleryLoopback(value: string): Promise<Response> {
+	const url = new URL(value);
+	assert.equal(url.protocol, "http:");
+	assert.equal(url.hostname, "127.0.0.1");
+	return fetch(url, { redirect: "error" });
+}
+
+async function exercisePackedGalleryStylesheet(): Promise<void> {
+	const source = new URL("dist/node/server/node-inert-preview.js", import.meta.resolve("pi-artefacts/package.json"));
+	const server: unknown = await import(source.href);
+	assert.ok(isGalleryModule(server));
+	const gallery = await server.startNodeGallery("workspace", () =>
+		Promise.resolve({ kind: "listing", catalogue: { items: [] } }),
+	);
+	try {
+		const response = await fetchGalleryLoopback(gallery.url);
+		const html = await response.text();
+		assert.equal(response.status, 200);
+		assert.equal(html.includes("No matching artefacts."), true);
+		const styles = [...html.matchAll(/<style>(?<css>[\s\S]*?)<\/style>/gu)];
+		assert.equal(styles.length, 1);
+		const css = styles[0]?.groups?.["css"];
+		assert.ok(css !== undefined && css.includes(":focus-visible"));
+		const hash = createHash("sha256").update(css).digest("base64");
+		assert.equal(
+			response.headers.get("content-security-policy"),
+			`default-src 'none'; style-src 'sha256-${hash}'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';`,
+		);
+	} finally {
+		await gallery.close();
+	}
+}
+
 // The consumer supplies the released host through its public export, not a package dependency.
-const [sdkUrl, directory] = process.argv.slice(2);
+const [sdkUrl, directory, mode, spacedNodeExecutable] = process.argv.slice(2);
 assert.ok(sdkUrl !== undefined && directory !== undefined);
+if (spacedNodeExecutable !== undefined) {
+	assert.match(process.execPath, / /u);
+	assert.equal(process.execPath, spacedNodeExecutable);
+}
 const sdk: unknown = await import(sdkUrl);
 assert.ok(isHostSdk(sdk));
 assert.equal(sdk.VERSION, "1.5.0");
@@ -79,6 +132,172 @@ const agentDir = join(directory, "agent");
 assert.equal(sdk.getAgentDir(), agentDir);
 assert.notEqual(process.cwd(), cwd);
 await Promise.all([mkdir(cwd, { recursive: true }), mkdir(agentDir, { recursive: true })]);
+type Invoke = (id: string, args: ReadonlyDeep<JsonObject>) => Promise<void>;
+const sessionTitle = "Packed artefact";
+const otherSessionTitle = "Packed artefact from another session";
+const galleryCapability = /\/p\/(?<token>[0-9a-f]{64})\/gallery/u;
+
+function assertGalleryOutcome(
+	outcome: unknown,
+	launch: "not-requested" | "failed" | "opened",
+	scope: "session" | "workspace",
+): void {
+	assert.ok(typeof outcome === "object" && outcome !== null);
+	const expected = {
+		schemaVersion: 1,
+		ok: true,
+		action: "open",
+		value: {
+			kind: "gallery",
+			launch,
+			...(launch === "opened"
+				? {}
+				: { instruction: `In the Pi TUI, type /artefacts gallery ${scope}. A browser opener must be available.` }),
+		},
+	};
+	assert.equal(galleryCapability.test(JSON.stringify(outcome)), false);
+	assert.deepEqual(Reflect.get(outcome, "structuredContent"), expected);
+	assert.deepEqual(Reflect.get(outcome, "content"), [{ type: "text", text: JSON.stringify(expected, undefined, 2) }]);
+	const details: unknown = Reflect.get(outcome, "details");
+	assert.ok(typeof details === "object" && details !== null && "result" in details);
+	assert.deepEqual(details.result, expected);
+}
+
+type DesktopHandoff =
+	| { readonly status: "dispatched"; readonly urls: readonly string[] }
+	| { readonly status: "debug-refused" | "linux-only" };
+
+async function exerciseDesktopHandoff(
+	invoke: Invoke,
+	outcomes: readonly unknown[],
+	session: ReadonlyDeep<Pick<AgentSession, "prompt" | "sessionManager">>,
+	notices: readonly string[],
+	checkOmittedLaunch: () => Promise<void>,
+): Promise<DesktopHandoff> {
+	if (process.platform !== "linux") {
+		await checkOmittedLaunch();
+		return { status: "linux-only" };
+	}
+	const debug = mode === "debug";
+	assert.equal(debuglog("child_process").enabled, debug);
+	const runtimeDir = dirname(cwd);
+	const socketPath = join(runtimeDir, "gio.sock");
+	const trustedBin = join(runtimeDir, "host-bin");
+	const helperBins = [process.cwd(), join(process.cwd(), "relative-bin"), join(cwd, "bin"), trustedBin];
+	const fixture = await readFile(new URL("desktop-gio-fixture.mjs", import.meta.url), "utf8");
+	// Linux splits a shebang at whitespace; the pinned Node installation path need not be space-free.
+	await using interpreterDirectory = await mkdtempDisposable("/tmp/artefacts-gio-");
+	const interpreter = join(interpreterDirectory.path, "node");
+	await symlink(process.execPath, interpreter);
+	const helper = `#!${interpreter}\n${fixture}`;
+	await Promise.all(
+		helperBins.map(async (bin) => {
+			await mkdir(bin, { recursive: true });
+			await writeFile(join(bin, "gio"), helper, { mode: 0o700 });
+		}),
+	);
+
+	const exercise = async (
+		scope: "session" | "workspace",
+		request: () => Promise<void>,
+	): Promise<string | undefined> => {
+		const message = Promise.withResolvers<PromiseSettledResult<string>>();
+		await using listener = debug
+			? undefined
+			: createServer((socket) => {
+					const receive = async (): Promise<void> => {
+						try {
+							message.resolve({ status: "fulfilled", value: await text(socket) });
+						} catch (error) {
+							message.resolve({ status: "rejected", reason: error });
+						}
+					};
+					void receive();
+				});
+		if (listener !== undefined) {
+			const ready = once(listener, "listening");
+			listener.listen(socketPath);
+			await ready;
+		}
+		// Assert the host reports a successful handoff before waiting for helper evidence.
+		await request();
+		if (debug) {
+			return void 0;
+		}
+		const received = await message.promise;
+		assert.ok(received.status === "fulfilled", "Could not read the helper's socket evidence");
+		const evidence: unknown = JSON.parse(received.value);
+		assert.ok(typeof evidence === "object" && evidence !== null && "argv" in evidence);
+		const args = evidence.argv;
+		assert.ok(Array.isArray(args));
+		const url: unknown = args[2];
+		assert.ok(typeof url === "string");
+		assert.deepEqual(evidence, {
+			argv: [join(trustedBin, "gio"), "open", url],
+			cwd: "/",
+			path: trustedBin,
+			runtimeDir,
+		});
+		assert.equal(/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/p\/[0-9a-f]{64}\/gallery$/u.test(url), true);
+		const response = await fetchGalleryLoopback(url);
+		const html = await response.text();
+		assert.equal(response.status, 200);
+		assert.equal(html.includes(`<option value="${scope}" selected>`), true);
+		const titles = [...html.matchAll(/<h3><a href="[^"]+">(?<title>[^<]+)<\/a><\/h3>/gu)]
+			.map((match) => match.groups?.["title"] ?? "")
+			.toSorted((left, right) => left.localeCompare(right));
+		assert.deepEqual(titles, scope === "session" ? [sessionTitle] : [sessionTitle, otherSessionTitle]);
+		return url;
+	};
+	const toolUrl = await exercise("session", async () => {
+		await checkOmittedLaunch();
+		await invoke("packed-handoff", {
+			action: "open",
+			viewer: "static",
+			target: { kind: "gallery", scope: "session" },
+			launch: true,
+		});
+		assertGalleryOutcome(outcomes.at(-1), debug ? "failed" : "opened", "session");
+		assert.deepEqual(notices, []);
+	});
+	const sessionFile = session.sessionManager.getSessionFile();
+	assert.ok(sessionFile !== undefined);
+	const before = JSON.stringify(session.sessionManager.getEntries());
+	const persistedBefore = await readFile(sessionFile, "utf8");
+	const commandUrl = await exercise("workspace", async () => {
+		await session.prompt("/artefacts gallery workspace");
+		assert.equal(galleryCapability.test(JSON.stringify(notices)), false);
+		assert.deepEqual(notices, [
+			debug ? "error: Artefact gallery handoff failed." : "info: Artefact gallery handoff succeeded.",
+		]);
+	});
+	if (!debug) {
+		// Executable text without a shebang must never run through an implicit shell.
+		await writeFile(join(trustedBin, "gio"), 'printf "unexpected\\n" > "$XDG_RUNTIME_DIR/gio.sock.shell-fallback"\n');
+		await session.prompt("/artefacts gallery workspace");
+		const siblings = await readdir(dirname(socketPath));
+		assert.equal(siblings.includes(`${basename(socketPath)}.shell-fallback`), false);
+		assert.equal(galleryCapability.test(JSON.stringify(notices)), false);
+		assert.deepEqual(notices, ["info: Artefact gallery handoff succeeded.", "error: Artefact gallery handoff failed."]);
+	}
+	assert.equal(
+		JSON.stringify(session.sessionManager.getEntries()) === before,
+		true,
+		"Gallery command changed the session",
+	);
+	assert.equal(
+		(await readFile(sessionFile, "utf8")) === persistedBefore,
+		true,
+		"Gallery command changed the transcript",
+	);
+	if (debug) {
+		return { status: "debug-refused" };
+	}
+	assert.ok(toolUrl !== undefined && commandUrl !== undefined);
+	assert.equal(toolUrl !== commandUrl, true);
+	return { status: "dispatched", urls: [toolUrl, commandUrl] };
+}
+
 const errors: unknown[] = [];
 const configuration: unknown[] = [];
 const factory: CreateAgentSessionRuntimeFactory = async (input) => {
@@ -182,7 +401,7 @@ const factory: CreateAgentSessionRuntimeFactory = async (input) => {
 const runtime = await sdk.createAgentSessionRuntime(factory, {
 	cwd: join(cwd, "child", ".."),
 	agentDir,
-	sessionManager: sdk.SessionManager.inMemory(cwd),
+	sessionManager: sdk.SessionManager.create(cwd, join(directory, "sessions")),
 });
 const { session } = runtime;
 const storageRoot = join(agentDir, "artefacts");
@@ -191,6 +410,7 @@ const lockSource = new URL("dist/node/storage/kernel-lock.js", import.meta.resol
 const locks: unknown = await import(lockSource.href);
 assert.ok(isLockModule(locks));
 let leaseFile: string | undefined = void 0;
+let desktopHandoff: DesktopHandoff | undefined = void 0;
 try {
 	session.subscribe((event) => {
 		if (event.type === "message_end" && event.message.role === "custom") {
@@ -211,9 +431,9 @@ try {
 			outcomes.push(event.result);
 		}
 	});
-	const invoke = async (id: string, args: Readonly<Record<string, string>>): Promise<void> => {
+	const toolStream = (id: string, args: ReadonlyDeep<JsonObject>): AgentSession["agent"]["streamFunction"] => {
 		let called = false;
-		session.agent.streamFunction = (model) => {
+		return (model) => {
 			const stream = ai.createAssistantMessageEventStream();
 			const reason = called ? "stop" : "toolUse";
 			stream.push({
@@ -242,12 +462,15 @@ try {
 			called = true;
 			return stream;
 		};
+	};
+	const invoke: Invoke = async (id, args) => {
+		session.agent.streamFunction = toolStream(id, args);
 		await session.prompt("Exercise the packed artefact tool");
 	};
 	await invoke("packed-create", {
 		action: "create",
 		format: "html",
-		title: "Packed artefact",
+		title: sessionTitle,
 		description: "Benign HTML fixture",
 	});
 	await invoke("packed-list", { action: "list", scope: "workspace" });
@@ -265,7 +488,7 @@ try {
 		{ workspaceId: item.workspaceId, title: item.title },
 		{
 			workspaceId: resolve(cwd),
-			title: "Packed artefact",
+			title: sessionTitle,
 		},
 	);
 	await session.prompt("/artefacts config");
@@ -283,24 +506,125 @@ try {
 			},
 		},
 	]);
-	const leases = await readdir(runtimeLeases);
-	assert.equal(leases.length, 1);
-	[leaseFile] = leases;
+	const initialLeases = await readdir(runtimeLeases);
+	assert.equal(initialLeases.length, 1);
+	[leaseFile] = initialLeases;
 	assert.ok(leaseFile !== undefined);
 	assert.equal(await new locks.KernelLocks().probe(join(runtimeLeases, leaseFile)), "held");
+	const otherRuntime = await sdk.createAgentSessionRuntime(factory, {
+		cwd,
+		agentDir,
+		sessionManager: sdk.SessionManager.create(cwd, join(directory, "sessions")),
+	});
+	try {
+		const { session: otherSession } = otherRuntime;
+		assert.notEqual(otherSession.sessionManager.getSessionId(), session.sessionManager.getSessionId());
+		await otherSession.bindExtensions({
+			mode: "json",
+			onError: (error) => {
+				errors.push(error);
+			},
+		});
+		const created: unknown[] = [];
+		otherSession.subscribe((event) => {
+			if (event.type === "tool_execution_end") {
+				assert.equal(event.isError, false, JSON.stringify(event.result));
+				created.push(Reflect.get(event.result, "structuredContent"));
+			}
+		});
+		otherSession.agent.streamFunction = toolStream("packed-create-other-session", {
+			action: "create",
+			format: "html",
+			title: otherSessionTitle,
+			description: "Another benign HTML fixture in the same workspace",
+		});
+		await otherSession.prompt("Create an artefact in another packed session");
+		assert.equal(created.length, 1);
+		const [receipt] = created;
+		assert.ok(typeof receipt === "object" && receipt !== null && "ok" in receipt && receipt.ok === true);
+	} finally {
+		await otherRuntime.dispose();
+	}
+	const notices: string[] = [];
+	await session.bindExtensions({
+		mode: "tui",
+		uiContext: {
+			...session.extensionRunner.getUIContext(),
+			notify: (message, type) => {
+				notices.push(`${type}: ${message}`);
+			},
+		},
+	});
+	const spawnStart = channel("tracing:child_process.spawn:start");
+	const spawnOptions: string[] = [];
+	const recordSpawnOptions = (message: unknown): void => {
+		assert.ok(typeof message === "object" && message !== null && "options" in message);
+		spawnOptions.push(JSON.stringify(message.options));
+	};
+	spawnStart.subscribe(recordSpawnOptions);
+	try {
+		desktopHandoff = await exerciseDesktopHandoff(invoke, outcomes, session, notices, async () => {
+			await invoke("packed-gallery", {
+				action: "open",
+				viewer: "static",
+				target: { kind: "gallery", scope: "workspace" },
+			});
+			assert.equal(spawnOptions.length, 0, "Omitted launch spawned a child process");
+			assertGalleryOutcome(outcomes.at(2), "not-requested", "workspace");
+			assert.deepEqual(notices, []);
+		});
+	} finally {
+		spawnStart.unsubscribe(recordSpawnOptions);
+	}
+	assert.equal(spawnOptions.length, desktopHandoff.status === "dispatched" ? 3 : 0);
+	assert.equal(configuration.length, 1);
+	const memoryEntries = session.sessionManager.getEntries();
+	const visible = JSON.stringify({ memoryEntries, notices, outcomes, errors, spawnOptions });
+	assert.equal(galleryCapability.test(visible), false);
+	const sessionFile = session.sessionManager.getSessionFile();
+	assert.ok(sessionFile !== undefined);
+	const entries = await readFile(sessionFile, "utf8");
+	assert.equal(entries.includes('"toolCallId":"packed-gallery"'), true);
+	assert.equal(entries.includes('"toolCallId":"packed-handoff"'), process.platform === "linux");
+	assert.equal(galleryCapability.test(entries), false);
+	if (desktopHandoff.status === "dispatched") {
+		for (const url of desktopHandoff.urls) {
+			const capability = galleryCapability.exec(url)?.groups?.["token"];
+			assert.ok(capability !== undefined);
+			assert.equal(visible.includes(capability), false);
+			assert.equal(entries.includes(capability), false);
+		}
+	}
+	await exercisePackedGalleryStylesheet();
+	const leases = await readdir(runtimeLeases);
+	assert.equal(leases.length, 2);
+	assert.equal(leases.includes(leaseFile), true);
+	const otherLease = leases.find((lease) => lease !== leaseFile);
+	assert.ok(otherLease !== undefined);
+	const kernelLocks = new locks.KernelLocks();
+	assert.deepEqual(
+		await Promise.all([leaseFile, otherLease].map((lease) => kernelLocks.probe(join(runtimeLeases, lease)))),
+		["held", "free"],
+	);
 } finally {
 	await runtime.dispose();
 }
 assert.ok(leaseFile !== undefined);
 assert.equal(await new locks.KernelLocks().probe(join(runtimeLeases, leaseFile)), "free");
 assert.deepEqual(errors, []);
+assert.ok(desktopHandoff !== undefined);
+if (desktopHandoff.status === "dispatched") {
+	await Promise.all(desktopHandoff.urls.map((url) => assert.rejects(fetchGalleryLoopback(url), TypeError)));
+}
 console.log(
 	JSON.stringify({
 		packageEntry: true,
 		skill: true,
 		authoring: true,
+		gallery: true,
 		configuration: true,
 		workspace: true,
 		leaseReleased: true,
+		desktopHandoff: desktopHandoff.status,
 	}),
 );

@@ -10,9 +10,16 @@ import type { PublicationReceipt, ReadSnapshot } from "../../src/api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../../src/domain/owned-files.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
-import { InertPreviewError, startInertPreview } from "../../src/server/inert-preview.ts";
-import type { CheckedPublishedReader, InertPreview, PreviewListener } from "../../src/server/inert-preview.ts";
-import { listenNodeLoopback, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
+import { startGallery } from "../../src/server/gallery.ts";
+import { InertPreviewError, previewResponse, startInertPreview } from "../../src/server/inert-preview.ts";
+import type {
+	CheckedPublishedReader,
+	InertPreview,
+	LoopbackHandler,
+	LoopbackResponse,
+	PreviewListener,
+} from "../../src/server/inert-preview.ts";
+import { listenNodeLoopback, startNodeGallery, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
 import { StaticPreviewLaunchTimeoutError } from "../../src/service/static-previews.ts";
 import type { StaticPreviewDependencies } from "../../src/service/static-previews.ts";
@@ -582,6 +589,301 @@ describe("native static open", () => {
 		).rejects.toBeInstanceOf(AuthoringAdmissionError);
 		release.resolve();
 		await navigation;
+	});
+
+	it.each([
+		{ phase: "transfer", steps: ["append", "transfer"], transferCount: 0 },
+		{ phase: "acceptance", steps: ["transfer", "append"], transferCount: 1 },
+	] as const)(
+		"rejects trusted gallery launch when the leaf advances before $phase",
+		async ({ steps, transferCount }) => {
+			const url = `http://127.0.0.1:32123/p/${"ab".repeat(32)}/gallery`;
+			const transfers: string[] = [];
+			const closes: string[] = [];
+			const { host, client } = await fixture({
+				startGallery: () =>
+					Promise.resolve({
+						url,
+						execution: { status: "inert", reason: "Fixture gallery" },
+						close: () => {
+							closes.push(url);
+							return Promise.resolve();
+						},
+					}),
+				launch: (location, _signal, requireCurrent) => {
+					const actions = {
+						append: () => {
+							manager.appendCustomEntry("Ordinary gallery branch append", {});
+						},
+						transfer: () => {
+							requireCurrent();
+							transfers.push(location);
+						},
+					};
+					for (const step of steps) {
+						actions[step]();
+					}
+					return Promise.resolve();
+				},
+			});
+			const manager = host.runtime.session.sessionManager;
+			const leaf = manager.getLeafId();
+			const pending = client.open({ target: { kind: "gallery", scope: "session" }, viewer: "static", launch: true });
+			await expect(pending).rejects.toStrictEqual(new AuthoringAdmissionError("stale_runtime"));
+			expect({
+				transfers,
+				closes,
+				leafChanged: leaf !== manager.getLeafId(),
+				clientAborted: client.signal.aborted,
+			}).toStrictEqual({
+				transfers: [url].slice(0, transferCount),
+				closes: [url],
+				leafChanged: true,
+				clientAborted: false,
+			});
+		},
+	);
+
+	it("returns the usable trusted gallery URL after a current handoff fails", async () => {
+		const failure = new Error("Fixture opener failed");
+		const transfers: string[] = [];
+		const { host, client } = await fixture({
+			startGallery: startNodeGallery,
+			launch: (url, _signal, requireCurrent) => {
+				requireCurrent();
+				transfers.push(url);
+				return Promise.reject(failure);
+			},
+		});
+		const receipt = await client.open({
+			target: { kind: "gallery", scope: "session" },
+			viewer: "static",
+			launch: true,
+		});
+		const response = await fetchLoopback(receipt.url);
+		expect({ receipt, transfers, status: response.status, diagnostics: host.diagnostics }).toStrictEqual({
+			receipt: {
+				viewerId: "static-viewer",
+				url: transfers[0],
+				launch: "failed",
+				execution: { status: "inert", reason: "Read-only trusted gallery; no authored execution." },
+			},
+			transfers: [receipt.url],
+			status: 200,
+			diagnostics: [failure],
+		});
+	});
+
+	it("permits a leaf advance during trusted gallery startup without launch", async () => {
+		const { host, client } = await fixture({
+			startGallery: async (scope, read, isRequestActive) => {
+				const gallery = await startNodeGallery(scope, read, isRequestActive);
+				manager.appendCustomEntry("Ordinary gallery branch append", {});
+				return gallery;
+			},
+			launch: () => assert.fail("No-launch open called the opener"),
+		});
+		const manager = host.runtime.session.sessionManager;
+		const leaf = manager.getLeafId();
+		const receipt = await client.open({
+			target: { kind: "gallery", scope: "session" },
+			viewer: "static",
+			launch: false,
+		});
+		const response = await fetchLoopback(receipt.url);
+		expect({
+			launch: receipt.launch,
+			leafChanged: leaf !== manager.getLeafId(),
+			status: response.status,
+		}).toStrictEqual({
+			launch: "not-requested",
+			leafChanged: true,
+			status: 200,
+		});
+	});
+
+	it.each([
+		{
+			opening: "accepted handoff",
+			openGallery: async (client: AuthoringClient) => {
+				const handoff = client.admitGalleryLaunch("session");
+				const result = await handoff.launch();
+				handoff.accept(result);
+				return result;
+			},
+			expected: "opened",
+			expectedLaunches: 1,
+		},
+		{
+			opening: "accepted trusted explicit launch",
+			openGallery: async (client: AuthoringClient) => {
+				const receipt = await client.open({
+					target: { kind: "gallery", scope: "session" },
+					viewer: "static",
+					launch: true,
+				});
+				return receipt.launch;
+			},
+			expected: "opened",
+			expectedLaunches: 1,
+		},
+		{
+			opening: "explicit no-launch open",
+			openGallery: async (client: AuthoringClient) => {
+				const receipt = await client.open({
+					target: { kind: "gallery", scope: "session" },
+					viewer: "static",
+					launch: false,
+				});
+				return receipt.launch;
+			},
+			expected: "not-requested",
+			expectedLaunches: 0,
+		},
+	])(
+		"checks the navigation branch again at response dispatch after $opening",
+		async ({ openGallery, expected, expectedLaunches }) => {
+			const origin = "http://127.0.0.1:32123";
+			const capability = "ab".repeat(32);
+			const path = `/p/${capability}/gallery`;
+			const handlers: LoopbackHandler<Promise<LoopbackResponse>>[] = [];
+			const launched: string[] = [];
+			const { host, client } = await fixture({
+				startGallery: (scope, read, isRequestActive) =>
+					startGallery(scope, {
+						read,
+						isRequestActive,
+						capability: () => capability,
+						listen: (handler) => {
+							handlers.push(handler);
+							return Promise.resolve({ origin, close: () => Promise.resolve() });
+						},
+					}),
+				launch: (url, _signal, requireCurrent) => {
+					requireCurrent();
+					launched.push(url);
+					return Promise.resolve();
+				},
+			});
+			const launch = await openGallery(client);
+			expect({ launch, launched }).toStrictEqual({
+				launch: expected,
+				launched: [`${origin}${path}`].slice(0, expectedLaunches),
+			});
+			const [route] = handlers;
+			assert.ok(route !== undefined);
+			const prepare = async () => {
+				const response = await route({ method: "GET", target: path, hosts: ["127.0.0.1:32123"] });
+				assert.ok(typeof response === "function");
+				return response;
+			};
+			const manager = host.runtime.session.sessionManager;
+			const beforeAppend = await prepare();
+			manager.appendCustomEntry("Ordinary gallery branch append", {});
+			const afterAppend = beforeAppend();
+			const beforeCompaction = await prepare();
+			const leaf = manager.getLeafId();
+			assert.ok(leaf !== null);
+			const compaction = manager.appendCompaction("Gallery branch compaction", leaf, 100);
+			expect(
+				[afterAppend, beforeCompaction()].map(({ status, body }) => ({
+					status,
+					showsSource: body.includes("Source"),
+				})),
+			).toStrictEqual([
+				{ status: 200, showsSource: true },
+				{ status: 200, showsSource: true },
+			]);
+
+			const beforeBranchChange = await prepare();
+			manager.branch(leaf);
+			manager.appendCustomEntry("Different gallery branch suffix", {});
+			expect({ clientActive: !client.signal.aborted, response: beforeBranchChange() }).toStrictEqual({
+				clientActive: true,
+				response: previewResponse(404, "Not found"),
+			});
+
+			manager.branch(compaction);
+			const beforeDispose = await prepare();
+			client.dispose();
+			expect(beforeDispose()).toStrictEqual(previewResponse(404, "Not found"));
+		},
+	);
+
+	it("denies gallery reads before tree revocation and closes the listener when the lifecycle catches up", async () => {
+		const entered = barrier();
+		const release = barrier();
+		const closed = barrier();
+		const { host, client, anchor } = await fixture({
+			startGallery: async (scope, read) => {
+				const gallery = await startNodeGallery(scope, read);
+				return {
+					...gallery,
+					close: async () => {
+						await gallery.close();
+						closed.resolve();
+					},
+				};
+			},
+		});
+		const { url } = await client.open({ target: { kind: "gallery", scope: "session" }, viewer: "static" });
+		const first = await fetchLoopback(url);
+		await first.text();
+		host.controls.tree = async () => {
+			entered.resolve();
+			await release.promise;
+		};
+		const navigation = host.runtime.session.navigateTree(anchor);
+		await entered.promise;
+		const transitioning = await fetchLoopback(url);
+		const explanation = await transitioning.text();
+		expect({
+			before: first.status,
+			during: transitioning.status,
+			active: !client.signal.aborted,
+			explanation,
+		}).toStrictEqual({
+			before: 200,
+			during: 409,
+			active: true,
+			explanation: "The gallery is not available during a session transition. Reopen it if the session has changed.",
+		});
+		release.resolve();
+		await navigation;
+		await closed.promise;
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
+	});
+
+	it("revokes only the owning gallery on client disposal", async () => {
+		const closed = barrier();
+		const { host, client } = await fixture({
+			startGallery: async (scope, read) => {
+				const gallery = await startNodeGallery(scope, read);
+				return {
+					...gallery,
+					close: async () => {
+						await gallery.close();
+						closed.resolve();
+					},
+				};
+			},
+		});
+		const caller = new AbortController();
+		const { url } = await client.open(
+			{ target: { kind: "gallery", scope: "global" }, viewer: "static" },
+			{ signal: caller.signal },
+		);
+		caller.abort();
+		const live = await fetchLoopback(url);
+		expect(live.status).toBe(200);
+		await live.text();
+		client.dispose();
+		await closed.promise;
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
+		const other = host.active().connect("other-gallery-client");
+		await expect(other.list({ scope: "global" })).resolves.toMatchObject({
+			items: [expect.objectContaining({ title: "Source" })],
+		});
 	});
 
 	it.each(["dispose", "branch"] as const)(

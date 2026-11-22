@@ -2,15 +2,17 @@
 
 A Pi extension for local HTML artefacts.
 
-The project includes typed contracts, local storage, native Pi authoring, bounded HTML rendering and private inert
-source preview. The Pi package resource `src/extension.ts` registers the `artefact` authoring tool and `/artefacts`
-command through Pi 1.5.0. The package does not provide active browser preview or a complete discoverable runtime offer.
+The project includes typed contracts, local storage, native Pi authoring, bounded HTML rendering, a read-only browser
+gallery and private inert source preview. The Pi package resource `src/extension.ts` registers the `artefact` authoring
+tool and `/artefacts` command through Pi 1.5.0. The package does not provide active browser preview.
 
 ## Pi package authoring
 
-Load the package directory through Pi's package resource loading, rather than importing its source entry with ordinary
-Node. The extension uses the host's public SDK and the package's production dependencies. `/artefacts config` displays
-storage settings in TUI, JSON or RPC mode; plain print mode is not supported by that command.
+Load the package directory through Pi's package resource loader. When loading from a source checkout, install the locked
+dependencies and run `pnpm build` first. That build generates the gallery stylesheet and offline assets. The packed
+package already includes those files. The extension uses the host's public SDK and the package's production
+dependencies. `/artefacts config` displays storage settings in TUI, JSON or RPC mode; plain print mode is not supported
+by that command.
 
 The explicit package skill [`artefacts-authoring`](resources/skills/artefacts-authoring/SKILL.md) covers HTML draft
 creation, local file editing, publication, inspection and recovery with the `artefact` tool. Load it with
@@ -648,14 +650,55 @@ controls or host capabilities. The separate browser suite checks renderer output
 active production serving and execution authorisation remain later integration work. The inert preview below does not
 serve renderer output.
 
+## Browser gallery
+
+In the Pi terminal UI, type `/artefacts gallery` and press Enter to request a browser handoff for the read-only gallery.
+Use `/artefacts gallery workspace` or `/artefacts gallery global` to change the initial scope from `session`. The
+gallery's search form can also change it. These are the same creation-provenance filters as
+[`/artefacts list`](#native-catalogue-command), not current branch bindings or access controls. The command reports
+whether the handoff succeeded, failed or had no configured opener. It does not check whether a browser loaded the page.
+The standalone package uses the same [desktop handoff](#inert-exact-version-preview) as an exact-version preview.
+
+The Pi `artefact` tool also accepts a gallery target:
+
+```json
+{ "action": "open", "viewer": "static", "target": { "kind": "gallery", "scope": "workspace" } }
+```
+
+The target requires a scope. Only an explicit `launch: true` requests a handoff. If the tool does not launch the
+gallery, it reports the outcome and gives the matching TUI command. A pending handoff must still belong to the same
+runtime, session, leaf and run when Pi accepts it. A failed or revoked handoff closes its own listener. The TUI command
+starts its own gallery; it does not reuse a tool-created URL. Pi does not show the private loopback URL in
+notifications, return it in model tool results or write it to the session.
+
+Embedded hosts can supply the same [launcher](#inert-exact-version-preview) for the native gallery. Trusted callers of
+the authoring runtime's `open` still receive the private URL directly, including when the requested launch fails. Treat
+that URL as private: possession grants access to the live gallery.
+
+The gallery reads the current checked catalogue on every navigation. Search uses the same title, description and checked
+static text matching against current published heads as `/artefacts list`, with the same work limits. It does not
+execute authored scripts or display authored HTML. Ordinary links page through results and open the matching artefact's
+metadata and published version history. Blank catalogue titles appear as **Untitled artefact** in results and details.
+Details show the artefact ID, origin session and workspace, published head and version count. Each version shows its
+number, title, description, UTC timestamp, file count, version digest and library bundle digest. The summary and version
+page come from the same checked inventory. This metadata does not verify the version payload. Back to results uses the
+same scope, query and catalogue page; if a continuation becomes stale, start again from the first page.
+
+Opening and browsing do not create registry entries or change a binding. An open gallery retains no version pin between
+requests. Checked text search can temporarily pin a published head and its library bundle while verifying the payload.
+Once accepted, the URL belongs to the opening client and branch. Ordinary leaf appends and compaction do not revoke it;
+client disposal, branch replacement and runtime shutdown do. Pending reads are discarded on revocation. Reopen the
+gallery from the current session context after a transition that revoked the URL.
+
 ## Inert exact-version preview
 
 The Pi package and embedded hosts using `registerNativePiAuthoring` expose the `artefact` tool action `open` with
 `viewer: "static"` and a `binding` or exact `version` target. A binding selects its checked published version, not the
 global head or a dirty draft. Admission captures the current session, branch and runtime generation synchronously and
 rechecks after startup; a changed binding generation cannot receive the earlier selection's URL. Opening creates no
-operation ID or registry entry. Gallery targets, locked/browser viewers, arbitrary paths and last-good selection are not
-implemented.
+operation ID or registry entry. The tool does not expose locked Chromium viewers, arbitrary paths or last-good
+selection. Unlike gallery opens, exact-version opens still return the preview URL in tool results, which Pi can pass to
+the model and persist in the session.
 
 The native runtime retains the exact version and its library bundle with an `ActiveUses` pin from before the checked
 read until listener closure drains. Client disposal, branch replacement and runtime shutdown revoke owned viewers;
@@ -663,12 +706,28 @@ shutdown drains startup and listener work before releasing the runtime lease. Ca
 startup only, not a successfully returned viewer. If a listener starts after cancellation or revocation, the runtime
 closes it without returning a URL.
 
-Omitted or false `launch` does not invoke an opener. `launch: true` reports `failed` unless the host supplies a
-successful URL opener through `composition.staticPreview.launch(url, signal)`. This callback only hands off the URL; the
-runtime does not own a browser process. Startup cancellation or a five-second handoff deadline aborts the opener's
-signal and stops waiting for it, even if the callback ignores the signal. Opener failure or timeout leaves the original
-inert URL usable; cancellation still drains owned viewer work without returning a receipt. The package does not launch a
-platform opener by default.
+Omitting `launch` or setting it to `false` does not invoke an opener. With `launch: true`, the standalone Pi package
+uses `/usr/bin/open -u` on macOS or `gio open` on Linux with GIO and a working desktop URL handler. On Linux, absolute
+`PATH` directories supplied by the Pi host outside the workspace are trusted. Lookup ignores empty and relative entries,
+workspace paths and symlink aliases into the workspace. It invokes the first eligible `gio` by absolute path and passes
+only the verified `PATH` directories up to that match. On macOS, the helper gets a fixed system `PATH`. Both helpers
+start in `/` and receive only `PATH` and selected desktop session variables. There is no shell, `xdg-open` fallback or
+opener setting. `opened` means the helper exited successfully, not that a browser is ready or has loaded the page. The
+package does not own the desktop browser. Embedded hosts using `registerNativePiAuthoring` still have no default opener
+and may supply `composition.staticPreview.launch(url, signal, requireCurrent)` without replacing the native viewers. A
+launcher that defers transfer must check the abort signal and call `requireCurrent()` synchronously immediately before
+transferring the URL. Admission can become stale without aborting the signal. If the check throws, reject the launch
+with that error without sending the URL.
+
+The package sends the private URL to its launch bootstrap through a pipe, not through Node's spawn arguments or
+environment. The bootstrap directly executes the selected helper with the URL as a command-line argument, which may be
+visible to local process inspection or system auditing. Omit `launch` to avoid passing the URL to the helper.
+
+Startup cancellation or a five-second handoff deadline stops the runtime waiting for the opener, even if an embedded
+callback ignores the abort signal. The standalone package stops observing its helper without signalling it or the
+browser. When Node's `child_process` debug logging is enabled, the standalone package does not pass the private URL to a
+helper. This refusal, unsupported systems, unavailable helpers, failed handoffs and timeouts report `failed` and leave
+the original inert URL usable. Startup cancellation still drains owned viewer work without returning a receipt.
 
 `startNodeInertPreview` in `src/server/node-inert-preview.ts` remains the lower-level starter. It takes an exact
 `VersionRef` and a narrow checked published reader. The following adapter checks each read but does not itself retain

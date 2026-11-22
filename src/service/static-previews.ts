@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
-import type { BindingSnapshot, ContentTarget, OpenReceipt, VersionRef } from "../api/types.ts";
+import type { BindingSnapshot, OpenInput, OpenReceipt, Scope, VersionRef } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
-import type { CheckedPublishedReader, InertPreview } from "../server/inert-preview.ts";
+import type { GalleryRead, SetGalleryResponseGuard } from "../server/gallery.ts";
+import { InertPreviewError } from "../server/inert-preview.ts";
+import type { CheckedPublishedReader, InertPreview, StaticViewer } from "../server/inert-preview.ts";
 import { ActiveUses } from "../storage/active-uses.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
@@ -16,16 +18,27 @@ import {
 	AuthoringReadMissingError,
 } from "./authoring-service.ts";
 import type { AuthoringReadContext } from "./authoring-service.ts";
+import type { GalleryPage, GalleryQuery } from "./gallery-reads.ts";
 
 const STATIC_PREVIEW_LAUNCH_TIMEOUT_MS = 5000;
-type StaticPreviewLauncher = (url: string, signal: Readonly<AbortSignal>) => Promise<void>;
+type StaticPreviewLauncher = (url: string, signal: Readonly<AbortSignal>, requireCurrent: () => void) => Promise<void>;
 type StaticPreviewLaunchScheduler = (expire: () => void, milliseconds: number) => () => void;
 type StaticPreviewLaunchResult = "opened" | "cancelled" | Readonly<Error>;
 
+export type StaticViewerOpenMode = "open" | "handoff";
+
+interface StaticViewerOpen {
+	readonly receipt: Promise<OpenReceipt>;
+	readonly accept: () => void;
+	readonly revoke: () => Promise<void>;
+}
+
 export interface StaticPreviewDependencies {
 	readonly start: (ref: VersionRef, reader: CheckedPublishedReader) => Promise<InertPreview>;
+	readonly startGallery?: (scope: Scope, read: GalleryRead, isRequestActive?: () => boolean) => Promise<StaticViewer>;
 	readonly viewerId: () => string;
 	readonly reader?: (root: StoreRoot, scope: LockScope) => CheckedPublishedReader;
+	/** A deferred launcher must recheck admission synchronously immediately before transferring the URL. */
 	readonly launch?: StaticPreviewLauncher;
 	readonly scheduleLaunchTimeout?: StaticPreviewLaunchScheduler;
 }
@@ -41,6 +54,7 @@ async function launchStaticPreview(
 	launch: StaticPreviewLauncher,
 	url: string,
 	startup: Readonly<AbortSignal>,
+	requireCurrent: () => void,
 	schedule: StaticPreviewLaunchScheduler,
 ): Promise<StaticPreviewLaunchResult> {
 	if (startup.aborted) {
@@ -62,7 +76,7 @@ async function launchStaticPreview(
 	try {
 		const handoff = (() => {
 			try {
-				return launch(url, opener.signal);
+				return launch(url, opener.signal, requireCurrent);
 			} catch (error) {
 				return Promise.reject(errorCause(error));
 			}
@@ -92,19 +106,24 @@ async function launchStaticPreview(
 	}
 }
 
-export function staticOpenInput(value: unknown): { readonly target: ContentTarget; readonly launch: boolean } {
+export function staticOpenInput(value: unknown): { readonly target: OpenInput["target"]; readonly launch: boolean } {
 	return validateInput(() => {
 		const fields = fixedDataFields(value, [
 			["target", "viewer"],
 			["target", "viewer", "launch"],
 		]);
 		if (fields.get("viewer") !== "static" || (fields.has("launch") && typeof fields.get("launch") !== "boolean")) {
-			throw new InputValidationError("Only static content viewing is supported");
+			throw new InputValidationError("Only static viewing is supported");
 		}
 		const target = fixedDataFields(fields.get("target"), [
 			["kind", "bindingId"],
 			["kind", "ref"],
+			["kind", "scope"],
 		]);
+		const scope = target.get("scope");
+		if (target.get("kind") === "gallery" && (scope === "session" || scope === "workspace" || scope === "global")) {
+			return { target: { kind: "gallery", scope }, launch: fields.get("launch") === true };
+		}
 		if (target.get("kind") === "binding" && target.has("bindingId")) {
 			const id = parseIdentifier("binding", target.get("bindingId"));
 			if (id.ok) {
@@ -117,8 +136,18 @@ export function staticOpenInput(value: unknown): { readonly target: ContentTarge
 				return { target: { kind: "version", ref: ref.value }, launch: fields.get("launch") === true };
 			}
 		}
-		throw new InputValidationError("Invalid static content target");
+		throw new InputValidationError("Invalid static viewing target");
 	});
+}
+
+function requireCanonicalGalleryUrl(url: unknown): void {
+	if (
+		typeof url !== "string" ||
+		!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/p\/[0-9a-f]{64}\/gallery$/u.test(url) ||
+		URL.parse(url)?.href !== url
+	) {
+		throw new InertPreviewError("The gallery starter returned an invalid IPv4 loopback URL.");
+	}
 }
 
 /** Tracks owned listener drainage only; ActiveUses remains the sole retention authority. */
@@ -138,15 +167,22 @@ export class StaticPreviews {
 			readonly admissionSignal: Readonly<AbortSignal>;
 			readonly requireAdmission: () => void;
 			readonly requireSelection: (binding: BindingSnapshot) => void;
+			readonly readGallery: (
+				query: GalleryQuery,
+				setResponseGuard: SetGalleryResponseGuard,
+				startupSignal?: Readonly<AbortSignal>,
+			) => Promise<GalleryPage>;
 		},
 		dependencies: StaticPreviewDependencies,
-	): Promise<OpenReceipt> {
+		mode: StaticViewerOpenMode = "open",
+	): StaticViewerOpen {
 		const ready = Promise.withResolvers<OpenReceipt>();
+		let unlaunched: OpenReceipt | undefined = undefined;
 		const stopped = Promise.withResolvers<void>();
-		// The admitted reader can outlive startup; forward run and caller abort only until the receipt is ready.
+		// An accepted reader can outlive the originating run and caller.
 		const startupCancellation = new AbortController();
 		const startupSignal = AbortSignal.any([context.signal, startupCancellation.signal]);
-		let preview: InertPreview | undefined = undefined;
+		let preview: StaticViewer | undefined = undefined;
 		let closing: Promise<void> | undefined = undefined;
 		let closeFailed = false;
 		let cleanupFailure = Promise.withResolvers<Error>();
@@ -163,6 +199,16 @@ export class StaticPreviews {
 			if (pending) {
 				startupCancellation.abort();
 				close();
+			}
+		};
+		const completeStartup = (): void => {
+			pending = false;
+			context.admissionSignal.removeEventListener("abort", cancelStartup);
+		};
+		const requireStartupAdmission = (): void => {
+			context.requireAdmission();
+			if (startupSignal.aborted) {
+				throw new AuthoringAdmissionError("stale_runtime");
 			}
 		};
 		const startupFailure = (failure: unknown): Error => {
@@ -189,41 +235,27 @@ export class StaticPreviews {
 			const store = await root;
 			await store.run(async (admission) => {
 				context.requireAdmission();
-				const { target } = input;
-				const bindings = target.kind === "binding" ? await context.bindings(admission) : [];
-				const selected =
-					target.kind === "binding" ? bindings.find((binding) => binding.id === target.bindingId) : undefined;
-				if (target.kind === "binding" && selected?.selectedVersion === undefined) {
-					throw new AuthoringReadMissingError(selected === undefined ? "binding" : "selected-version");
-				}
-				const ref = target.kind === "version" ? target.ref : selected?.selectedVersion;
-				if (ref === undefined) {
-					throw new AuthoringReadMissingError("selected-version");
-				}
-				await new ActiveUses(store).use(admission, ref, async (_pin, scope) => {
+				const usePreview = async (
+					start: () => Promise<StaticViewer>,
+					selection?: { readonly refresh: () => Promise<void>; readonly binding: BindingSnapshot },
+				): Promise<void> => {
 					const failures: Error[] = [];
 					try {
 						context.requireAdmission();
-						const reader = dependencies.reader?.(store, scope) ?? {
-							readPublished: (read) => new PublishedReads(store).read(read, scope),
-						};
-						preview = await dependencies.start(ref, reader);
-						const requireSelection = async (): Promise<void> => {
-							if (target.kind === "binding") {
-								const currentBindings = await context.bindings(scope);
-								const current = currentBindings.find((binding) => binding.id === target.bindingId);
-								if (current?.generation !== selected?.generation || !isDeepStrictEqual(current?.selectedVersion, ref)) {
-									throw new AuthoringAdmissionError("stale_runtime");
-								}
-							}
-						};
+						preview = await start();
+						const { url } = preview;
+						if (input.target.kind === "gallery") {
+							requireCanonicalGalleryUrl(url);
+						}
 						const requireCurrent = (): void => {
-							context.requireAdmission();
-							if (selected !== undefined) {
-								context.requireSelection(selected);
+							requireStartupAdmission();
+							if (selection !== undefined) {
+								context.requireSelection(selection.binding);
 							}
 						};
-						await requireSelection();
+						if (selection !== undefined) {
+							await selection.refresh();
+						}
 						const viewerId = dependencies.viewerId();
 						requireCurrent();
 						let launch: OpenReceipt["launch"] = "not-requested";
@@ -232,31 +264,49 @@ export class StaticPreviews {
 							if (dependencies.launch !== undefined) {
 								const handoff = await launchStaticPreview(
 									dependencies.launch,
-									preview.url,
+									url,
 									startupSignal,
+									requireCurrent,
 									this.#scheduleLaunchTimeout,
 								);
 								if (handoff === "opened") {
 									launch = "opened";
+								} else if (
+									handoff instanceof AuthoringAdmissionError ||
+									handoff instanceof AuthoringCallCancelledError
+								) {
+									throw handoff;
 								} else if (handoff !== "cancelled") {
 									this.#diagnose(handoff);
 								}
 							}
 						}
-						await requireSelection();
+						if (selection !== undefined) {
+							await selection.refresh();
+						}
 						const receipt: OpenReceipt = {
 							viewerId,
-							url: preview.url,
+							url,
 							launch,
 							execution: preview.execution,
 						};
 						requireCurrent();
-						pending = false;
-						context.admissionSignal.removeEventListener("abort", cancelStartup);
-						ready.resolve(receipt);
-						await stopped.promise;
+						if (mode !== "open" && launch !== "opened") {
+							unlaunched = receipt;
+						} else {
+							// Handoffs stay pending until the consumer accepts the result under its original authority.
+							if (mode === "open") {
+								completeStartup();
+							}
+							ready.resolve(receipt);
+							await stopped.promise;
+						}
 					} catch (error) {
 						failures.push(errorCause(error));
+					}
+					if (pending && input.target.kind === "gallery" && input.launch) {
+						// The listener drains catalogue work admitted during the handoff.
+						startupCancellation.abort();
 					}
 					close();
 					let reported = false;
@@ -274,7 +324,7 @@ export class StaticPreviews {
 							reported = true;
 							closeFailed = true;
 							cleanupFailure.resolve(failure);
-							// Keep the admitted callback and its pin alive until a later drain retries closure successfully.
+							// Keep ownership and any version pin until a later drain closes the listener.
 							await retry.promise;
 							retry = Promise.withResolvers<void>();
 							closing = undefined;
@@ -290,12 +340,89 @@ export class StaticPreviews {
 					if (failure !== undefined) {
 						throw failure;
 					}
+				};
+				const { target } = input;
+				if (target.kind === "gallery") {
+					const { startGallery } = dependencies;
+					if (startGallery === undefined) {
+						throw new InputValidationError("Static gallery viewing is unavailable in this host");
+					}
+					if (!input.launch) {
+						await usePreview(() => startGallery(target.scope, context.readGallery));
+						return;
+					}
+					const requireRequestAdmission = (): void => {
+						if (!pending) {
+							return;
+						}
+						try {
+							requireStartupAdmission();
+						} catch (error) {
+							// The detecting request is itself owned by the listener being drained.
+							cancelStartup();
+							throw error;
+						}
+					};
+					const isRequestActive = (): boolean => {
+						try {
+							requireRequestAdmission();
+							return true;
+						} catch (error) {
+							if (error instanceof AuthoringAdmissionError || error instanceof AuthoringCallCancelledError) {
+								return false;
+							}
+							throw error;
+						}
+					};
+					const read: GalleryRead = async (query, setResponseGuard) => {
+						requireRequestAdmission();
+						const result = await context.readGallery(query, setResponseGuard, pending ? startupSignal : undefined);
+						requireRequestAdmission();
+						return result;
+					};
+					await usePreview(() => startGallery(target.scope, read, isRequestActive));
+					return;
+				}
+				const bindings = target.kind === "binding" ? await context.bindings(admission) : [];
+				const selected =
+					target.kind === "binding" ? bindings.find((binding) => binding.id === target.bindingId) : undefined;
+				if (target.kind === "binding" && selected?.selectedVersion === undefined) {
+					throw new AuthoringReadMissingError(selected === undefined ? "binding" : "selected-version");
+				}
+				const ref = target.kind === "version" ? target.ref : selected?.selectedVersion;
+				if (ref === undefined) {
+					throw new AuthoringReadMissingError("selected-version");
+				}
+				await new ActiveUses(store).use(admission, ref, (_pin, scope) => {
+					const start = () => {
+						const reader = dependencies.reader?.(store, scope) ?? {
+							readPublished: (read) => new PublishedReads(store).read(read, scope),
+						};
+						return dependencies.start(ref, reader);
+					};
+					if (selected === undefined) {
+						return usePreview(start);
+					}
+					return usePreview(start, {
+						binding: selected,
+						refresh: async () => {
+							const currentBindings = await context.bindings(scope);
+							const current = currentBindings.find((binding) => binding.id === selected.id);
+							if (current?.generation !== selected.generation || !isDeepStrictEqual(current.selectedVersion, ref)) {
+								throw new AuthoringAdmissionError("stale_runtime");
+							}
+						},
+					});
 				});
 			}, startupSignal);
 		});
 		const completion = Promise.try(async () => {
 			try {
 				await task;
+				if (unlaunched !== undefined) {
+					context.requireAdmission();
+					ready.resolve(unlaunched);
+				}
 			} catch (error) {
 				// Normalise after scope drainage so joined storage failures retain their identity during unwinding.
 				const cause = startupFailure(error);
@@ -316,21 +443,31 @@ export class StaticPreviews {
 				this.#tasks.delete(completion);
 			}
 		});
-		this.#tasks.set(completion, async () => {
+		const waitForCleanupFailure = async (): Promise<never> => {
+			throw await cleanupFailure.promise;
+		};
+		const waitForDrain = (): Promise<void> => Promise.race([completion, waitForCleanupFailure()]);
+		this.#tasks.set(completion, () => {
 			if (closeFailed) {
 				closeFailed = false;
 				cleanupFailure = Promise.withResolvers<Error>();
 				retry.resolve();
 			}
-			await Promise.race([
-				completion,
-				cleanupFailure.promise.then((error) => {
-					throw error;
-				}),
-			]);
+			return waitForDrain();
 		});
 		void Promise.allSettled([completion]);
-		return ready.promise;
+		return {
+			receipt: ready.promise,
+			accept: () => {
+				requireStartupAdmission();
+				completeStartup();
+			},
+			revoke: () => {
+				startupCancellation.abort();
+				close();
+				return waitForDrain();
+			},
+		};
 	}
 
 	async drain(): Promise<void> {

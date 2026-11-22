@@ -80,6 +80,8 @@ import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { TreeReadIo } from "../storage/sealed-tree.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { VersionPage } from "../storage/version-pages.ts";
+import { readGalleryPage } from "./gallery-reads.ts";
+import type { GalleryPage, GalleryQuery } from "./gallery-reads.ts";
 import { recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
 
 export interface AuthoringOptions extends BindingCreateOptions {
@@ -583,13 +585,44 @@ export class AuthoringService {
 			}
 			return AbortSignal.any([context.signal, caller]);
 		});
-		if (context.signal.aborted) {
+		return this.#readCataloguePage(page, context.signal, signal, (catalogue) => catalogue);
+	}
+
+	readGallery(
+		context: Pick<AuthoringReadContext, "signal"> & CatalogueOrigin,
+		input: GalleryQuery,
+	): Promise<GalleryPage> {
+		const { scope, query, cursor, ...selection } = input;
+		const { storageId } = this.#root.identity;
+		const page = new CataloguePage(storageId, context, {
+			scope,
+			query,
+			...(cursor === undefined ? {} : { cursor }),
+			limit: 20,
+		});
+		// The operations fence serialises manifest commitment, so the selected history shares the catalogue snapshot.
+		return this.#readCataloguePage(page, context.signal, context.signal, (catalogue, fencedScope) =>
+			readGalleryPage(selection, catalogue, (request) =>
+				this.#readVersionPage(new VersionPage(storageId, request), fencedScope),
+			),
+		);
+	}
+
+	#readCataloguePage<Value>(
+		page: CataloguePage,
+		admission: Readonly<AbortSignal>,
+		signal: Readonly<AbortSignal>,
+		use: (catalogue: Page<ArtefactSummary>, scope: LockScope) => Value | Promise<Value>,
+	): Promise<Value> {
+		if (admission.aborted) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		return this.#root.run(async (scope) => {
 			const limits = this.#options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS;
 			if (!page.searchesText) {
-				return this.#locked(scope, () => readCatalogue(this.#root, this.#namespace, limits, page, scope));
+				return this.#locked(scope, async () =>
+					use(await readCatalogue(this.#root, this.#namespace, limits, page, scope), scope),
+				);
 			}
 			const snapshot = await this.#locked(scope, () =>
 				readCatalogueTextSnapshot(this.#root, this.#namespace, limits, page, scope),
@@ -640,7 +673,7 @@ export class AuthoringService {
 				if (Buffer.byteLength(JSON.stringify(result)) > 4_194_304) {
 					throw new HeadTextLimitError();
 				}
-				return result;
+				return use(result, scope);
 			});
 		}, signal);
 	}
@@ -751,23 +784,21 @@ export class AuthoringService {
 		}
 		return this.#root.run(
 			(scope) =>
-				this.#locked(
-					scope,
-					async () => {
-						const requireActive = (): void => {
-							if (scope.signal?.aborted === true) {
-								throw new LockCancelledError(this.#root.path);
-							}
-						};
-						requireActive();
-						const manifest = await readArtefactManifest(this.#root, page.artefactId, scope);
-						requireActive();
-						return page.finish(manifest);
-					},
-					this.#root.artefactPaths(page.artefactId).lock,
-				),
+				this.#locked(scope, () => this.#readVersionPage(page, scope), this.#root.artefactPaths(page.artefactId).lock),
 			signal,
 		);
+	}
+
+	async #readVersionPage(page: VersionPage, scope: LockScope): Promise<Page<VersionInfo>> {
+		const requireActive = (): void => {
+			if (scope.signal?.aborted === true) {
+				throw new LockCancelledError(this.#root.path);
+			}
+		};
+		requireActive();
+		const manifest = await readArtefactManifest(this.#root, page.artefactId, scope);
+		requireActive();
+		return page.finish(manifest);
 	}
 
 	bindings(context: AuthoringContext): Promise<readonly BindingSnapshot[]> {

@@ -40,12 +40,16 @@ export interface PreviewResponse {
 	readonly body: string;
 }
 
-export type LoopbackHandler = (request: PreviewRequest) => PreviewResponse;
+/** Resolve a deferred response synchronously at dispatch, before writing headers or body. */
+export type LoopbackResponse = PreviewResponse | (() => PreviewResponse);
+export type LoopbackHandler<Response = PreviewResponse> = (request: PreviewRequest) => Response;
 export interface PreviewListener {
 	readonly origin: string;
 	readonly close: () => Promise<void>;
 }
-export type LoopbackListener = (handler: LoopbackHandler) => Promise<PreviewListener>;
+export type LoopbackListener<Response = PreviewResponse> = (
+	handler: LoopbackHandler<Response>,
+) => Promise<PreviewListener>;
 
 interface InertPreviewDependencies extends CheckedPublishedReader {
 	readonly listen: LoopbackListener;
@@ -53,11 +57,14 @@ interface InertPreviewDependencies extends CheckedPublishedReader {
 	readonly capability: () => string;
 }
 
-export interface InertPreview {
-	readonly ref: VersionRef;
+export interface StaticViewer {
 	readonly url: string;
 	readonly execution: Extract<ExecutionState, { readonly status: "inert" }>;
 	readonly close: () => Promise<void>;
+}
+
+export interface InertPreview extends StaticViewer {
+	readonly ref: VersionRef;
 }
 
 export class InertPreviewError extends Error {
@@ -69,14 +76,19 @@ export class InertPreviewError extends Error {
 
 const deniedPolicy = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox;";
 
-function response(status: number, body: string, policy = deniedPolicy): PreviewResponse {
+export function previewResponse(
+	status: number,
+	body: string,
+	policy = deniedPolicy,
+	contentType = status === 200 ? "text/html; charset=utf-8" : "text/plain; charset=utf-8",
+): PreviewResponse {
 	return {
 		status,
 		headers: {
 			"Cache-Control": "no-store",
 			"Referrer-Policy": "no-referrer",
 			"X-Content-Type-Options": "nosniff",
-			"Content-Type": status === 200 ? "text/html; charset=utf-8" : "text/plain; charset=utf-8",
+			"Content-Type": contentType,
 			"Content-Security-Policy": policy,
 		},
 		body,
@@ -209,7 +221,7 @@ function sourceMarkup(source: FileSource): string {
 		: `<p role="status">${escapeSource(source.reason)}</p>`;
 }
 
-function checkedOrigin(listener: PreviewListener): string {
+export function checkedLoopbackHost(listener: PreviewListener): string {
 	if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u.test(listener.origin)) {
 		throw new InertPreviewError("The preview listener must bind an IPv4 loopback port.");
 	}
@@ -275,17 +287,17 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			request.hosts[0] !== host ||
 			document === undefined
 		) {
-			return response(404, "Not found");
+			return previewResponse(404, "Not found");
 		}
 		return document();
 	}
 	try {
 		const shell = await dependencies.listen((request) => route(shellHost, request));
 		listeners.push(shell);
-		shellHost = checkedOrigin(shell);
+		shellHost = checkedLoopbackHost(shell);
 		if (rendition.kind === "available") {
 			documents.set(renditionPath, () =>
-				response(
+				previewResponse(
 					200,
 					rendition.html,
 					`default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
@@ -298,7 +310,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: `<p role="status">${escapeSource(rendition.reason)}</p>`;
 		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button></div>`;
 		for (const [index, selected] of sources.entries()) {
-			documents.set(selectionPath(sourcePath, index), () => response(200, sourceMarkup(selected.content)));
+			documents.set(selectionPath(sourcePath, index), () => previewResponse(200, sourceMarkup(selected.content)));
 			documents.set(selectionPath(shellPath, index), () => {
 				const navigation = sources
 					.map(
@@ -306,7 +318,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 							`<li><a data-source="${selectionPath(sourcePath, candidate)}" href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
 					)
 					.join("");
-				return response(
+				return previewResponse(
 					200,
 					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${sourceViewStylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files"><ul>${navigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${renditionMarkup}${modeControls}<p id="selection-status" role="status" aria-live="polite"></p></main><script>${sourceViewScript}</script></body></html>`,
 					`default-src 'none'; script-src 'sha256-${sourceScriptHash}'; style-src 'sha256-${sourceStyleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,

@@ -5,6 +5,7 @@ import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
 import { arrayValues, dataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import { RECOVERY_CURSOR_LIMIT, RECOVERY_PAGE_LIMIT } from "../service/recovery-page.ts";
+import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 
 // This closed JSON Schema subset is also accepted by Pi 1.5's TypeBox-shaped tool contract.
 type Schema =
@@ -38,7 +39,8 @@ const id = (kind: string): Schema => ({
 });
 const operationId = id("operation");
 const catalogueText: Schema = { type: "string", maxLength: 1024 };
-const catalogueScope = literal("session", "workspace", "global");
+const catalogueScopes = ["session", "workspace", "global"] as const;
+const catalogueScope = literal(...catalogueScopes);
 const catalogueLimit: Schema = { type: "integer", minimum: 1, maximum: 100 };
 const ref = object({
 	artefactId: id("artefact"),
@@ -97,10 +99,10 @@ const source = union(
 	object({ kind: literal("draft"), draftId: id("draft") }),
 	object({ kind: literal("files"), files: fileArray(wireFile) }),
 );
-const target = union(
-	object({ kind: literal("binding"), bindingId: id("binding") }),
-	object({ kind: literal("version"), ref }),
-);
+const bindingTarget = object({ kind: literal("binding"), bindingId: id("binding") });
+const versionTarget = object({ kind: literal("version"), ref });
+const contentTarget = union(bindingTarget, versionTarget);
+const openTarget = union(bindingTarget, versionTarget, object({ kind: literal("gallery"), scope: catalogueScope }));
 const versionNumber: Schema = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const limitBytes: Schema = { type: "integer", minimum: 0, maximum: DEFAULT_FILE_INPUT_LIMITS.versionBytes };
 const paths = fileArray(filePath);
@@ -216,7 +218,7 @@ export const artefactToolParameters = {
 			base_version: versionNumber,
 			versionDescription: text,
 			source,
-			target,
+			target: openTarget,
 			viewer: literal("static"),
 			launch: literal(true, false),
 			paths,
@@ -291,8 +293,10 @@ export const artefactToolParameters = {
 			},
 			["base_version", "title", "operation_id"],
 		),
-		object({ action: literal("open"), target, viewer: literal("static"), launch: literal(true, false) }, ["launch"]),
-		object({ action: literal("read"), target, paths, limitBytes }, ["paths", "limitBytes"]),
+		object({ action: literal("open"), target: openTarget, viewer: literal("static"), launch: literal(true, false) }, [
+			"launch",
+		]),
+		object({ action: literal("read"), target: contentTarget, paths, limitBytes }, ["paths", "limitBytes"]),
 		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
 	),
 };
@@ -324,12 +328,26 @@ const catalogueItems = object(
 	{ items: { type: "array", items: artefactSummary, maxItems: 100 }, nextCursor: catalogueText },
 	["nextCursor"],
 );
-const openReceipt = object({
+const openLaunch = literal("not-requested", "opened", "failed");
+const exactVersionOpenReceipt = object({
 	viewerId: label,
-	url: { type: "string", maxLength: 4096, pattern: "^http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}/p/[0-9a-f]{64}/viewer$" },
-	launch: literal("not-requested", "opened", "failed"),
+	url: {
+		type: "string",
+		maxLength: 4096,
+		pattern: "^http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}/p/[0-9a-f]{64}/viewer$",
+	},
+	launch: openLaunch,
 	execution: object({ status: literal("inert"), reason: text }),
 });
+const galleryInstructions = catalogueScopes.map((scope) => galleryLaunchInstruction(scope));
+const galleryOpenReceipt = union(
+	object({ kind: literal("gallery"), launch: literal("opened") }),
+	object({
+		kind: literal("gallery"),
+		launch: literal("not-requested", "failed", "unavailable"),
+		instruction: literal(...galleryInstructions),
+	}),
+);
 export const artefactToolOutputSchema = {
 	$id: "urn:pi-artefacts:tool:authoring-output:v1",
 	...union(
@@ -342,7 +360,12 @@ export const artefactToolOutputSchema = {
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("versions"), value: versionItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("publish"), value: publicationReceipt }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("read"), value: readSnapshot }),
-		object({ schemaVersion: literal(1), ok: literal(true), action: literal("open"), value: openReceipt }),
+		object({
+			schemaVersion: literal(1),
+			ok: literal(true),
+			action: literal("open"),
+			value: union(exactVersionOpenReceipt, galleryOpenReceipt),
+		}),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("list"), value: catalogueItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("bindings"), value: bindingItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("operations"), value: operationItems }),

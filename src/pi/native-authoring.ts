@@ -7,22 +7,27 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ArtefactSettings } from "../config/artefact-settings.ts";
 import type { ArtefactSettingsContext, ArtefactSettingsIo } from "../config/artefact-settings.ts";
 import { nativeArtefactSettingsIo } from "../config/native-settings-io.ts";
-import { startNodeInertPreview } from "../server/node-inert-preview.ts";
+import { startNodeGallery, startNodeInertPreview } from "../server/node-inert-preview.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
+import type { StaticPreviewDependencies } from "../service/static-previews.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
 import { registerArtefactConfigurationCommand } from "./artefact-configuration-command.ts";
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
+import type { PiAuthoringComposition } from "./authoring-runtime.ts";
 import { standaloneWorkspaceId } from "./standalone-workspace.ts";
 
 const TOOL_CONSUMER = "artefact-tool";
 
 export interface NativePiAuthoringOptions extends Omit<
 	Parameters<typeof registerPiAuthoringLifecycle>[1],
-	"openStore" | "workspaceId"
+	"composition" | "openStore" | "workspaceId"
 > {
+	readonly composition?: Omit<PiAuthoringComposition, "staticPreview"> & {
+		readonly staticPreview?: Partial<StaticPreviewDependencies>;
+	};
 	readonly workspaceId?: string;
 	readonly storageRoot?: string;
 	readonly getAgentDir?: () => string;
@@ -53,7 +58,7 @@ export function registerNativePiAuthoring(
 		pi,
 		settings,
 		() => activeStore?.configuredPath,
-		(ctx) => {
+		(ctx, consumer) => {
 			const runtime = lifecycle.current();
 			if (
 				runtime === undefined ||
@@ -62,13 +67,14 @@ export function registerNativePiAuthoring(
 			) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
-			const client = runtime.connect("artefact-catalogue-command");
+			const client = runtime.connect(consumer);
 			const sessionId = ctx.sessionManager.getSessionId();
 			const ancestry = ctx.sessionManager.getBranch().map((entry) => entry.id);
 			const { signal } = ctx;
 			return {
 				signal: signal === undefined ? client.signal : AbortSignal.any([client.signal, signal]),
 				list: client.list,
+				admitGalleryLaunch: client.admitGalleryLaunch,
 				versions: client.versions,
 				publishedContentUsage: client.publishedContentUsage,
 				dispose: client.dispose,
@@ -88,12 +94,18 @@ export function registerNativePiAuthoring(
 			};
 		},
 	);
+	const staticPreview = options.composition?.staticPreview;
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
 		composition: {
 			...options.composition,
-			staticPreview: options.composition?.staticPreview ?? { start: startNodeInertPreview, viewerId: randomUUID },
+			staticPreview: {
+				...staticPreview,
+				start: staticPreview?.start ?? startNodeInertPreview,
+				startGallery: staticPreview?.startGallery ?? startNodeGallery,
+				viewerId: staticPreview?.viewerId ?? randomUUID,
+			},
 		},
 		...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
 		openStore: async (registry) => {

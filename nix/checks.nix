@@ -18,13 +18,14 @@ let
 			(cd tests/package/consumer && pnpm install --prod --frozen-lockfile --ignore-scripts --force)
 		'';
 		fetcherVersion = 5;
-		hash = "sha256-GzKP3PHiqNDpeGg+TShz8DOyXnyYQurCW0iJnr78sdc=";
+		hash = "sha256-TStIp+vIFCPQkqXrFBnruyI+wtm/m9yQ6EOoz5L3SRc=";
 	};
 in
 stdenvNoCC.mkDerivation {
 	pname = "${manifest.name}-check";
 	inherit (manifest) version;
 	src = source;
+	__darwinAllowLocalNetworking = stdenvNoCC.hostPlatform.isDarwin;
 	nativeBuildInputs = [ toolchain.nodejs toolchain.pnpm pnpmConfigHook ];
 	pnpmDeps = dependencies;
 	buildPhase = ''

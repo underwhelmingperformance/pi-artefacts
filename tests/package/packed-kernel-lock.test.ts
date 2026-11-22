@@ -1,9 +1,22 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
+import {
+	copyFile,
+	mkdir,
+	mkdtemp,
+	mkdtempDisposable,
+	readdir,
+	readFile,
+	realpath,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -13,11 +26,15 @@ import { createTestProcess } from "../harness/process.ts";
 async function execute(
 	command: string,
 	args: readonly string[],
-	options: { readonly cwd?: string; readonly env?: Readonly<Record<string, string | undefined>> } = {},
+	{
+		input,
+		...options
+	}: { readonly cwd?: string; readonly env?: Readonly<NodeJS.ProcessEnv>; readonly input?: string } = {},
 ): Promise<{ stdout: string; stderr: string }> {
 	const child = createTestProcess(() => spawn(command, args, options));
 	const exited: Promise<readonly unknown[]> = once(child, "close");
-	const [status, stdout, stderr] = await Promise.all([exited, text(child.stdout), text(child.stderr)]);
+	const sent = input === undefined ? undefined : pipeline(Readable.from([input]), child.stdin);
+	const [status, stdout, stderr] = await Promise.all([exited, text(child.stdout), text(child.stderr), sent]);
 	const [code] = status;
 	if (code !== 0) {
 		throw new Error(`${command} exited with ${String(code)}\n${stdout}\n${stderr}`);
@@ -35,6 +52,105 @@ function runningPnpm(): string {
 }
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
+const extensionFile = "pi-extension-smoke.mts";
+const gioFixture = "desktop-gio-fixture.mjs";
+const linux = process.platform === "linux";
+const darwin = process.platform === "darwin";
+const bootstrapSmokeUrl = "http://127.0.0.1:49152/bootstrap-smoke";
+
+async function executePackedDarwinBootstrap(consumer: string): ReturnType<typeof execute> {
+	const bootstrap = join(consumer, "node_modules/pi-artefacts/dist/node/pi/desktop-url-exec.js");
+	const fixture = "desktop-bootstrap-fixture.mjs";
+	const helper = join(consumer, fixture);
+	// Use the packed check's Node; Darwin's stock sandbox does not admit /bin/echo.
+	await using interpreterDirectory = /\s/u.test(process.execPath)
+		? await mkdtempDisposable("/tmp/artefacts-bootstrap-")
+		: undefined;
+	const interpreter = interpreterDirectory === undefined ? process.execPath : join(interpreterDirectory.path, "node");
+	if (interpreterDirectory !== undefined) {
+		await symlink(process.execPath, interpreter);
+	}
+	const source = await readFile(join(repository, "tests/package", fixture), "utf8");
+	await writeFile(helper, `#!${interpreter}\n${source}`, { mode: 0o700 });
+	return await execute(process.execPath, [bootstrap], {
+		cwd: "/",
+		env: {},
+		input: JSON.stringify([helper, "-u", bootstrapSmokeUrl, ["PATH=/synthetic/desktop-bootstrap"]]),
+	});
+}
+
+function executePackedExtension(
+	consumer: string,
+	directory: string,
+	environment: Readonly<NodeJS.ProcessEnv>,
+	mode: "normal" | "debug",
+	spacedNodeExecutable?: string,
+): ReturnType<typeof execute> {
+	return execute(
+		spacedNodeExecutable ?? process.execPath,
+		[
+			extensionFile,
+			import.meta.resolve("@earendil-works/pi-coding-agent"),
+			directory,
+			mode,
+			...(spacedNodeExecutable === undefined ? [] : [spacedNodeExecutable]),
+		],
+		{
+			cwd: consumer,
+			env: {
+				...environment,
+				PI_CODING_AGENT_DIR: join(directory, "agent"),
+				JITI_FS_CACHE: "false",
+				NODE_DEBUG: mode === "debug" ? "cHiLd_PrOcEs*" : "",
+				...(linux
+					? {
+							PATH: `:relative-bin:${join(directory, "workspace", "bin")}:${join(directory, "host-bin")}`,
+							XDG_RUNTIME_DIR: directory,
+							GIO_EXTRA_MODULES: join(directory, "workspace", "gio-modules"),
+							NODE_PATH: join(directory, "workspace", "node_modules"),
+						}
+					: {}),
+			},
+		},
+	);
+}
+
+async function executePackedExtensions(consumer: string, storage: string, environment: Readonly<NodeJS.ProcessEnv>) {
+	// A symlink to Node would still report its original path through /proc/self/exe.
+	await using nodeDirectory =
+		linux && !process.execPath.includes(" ") ? await mkdtempDisposable(join(storage, "packed node-")) : undefined;
+	const node = nodeDirectory === undefined ? process.execPath : join(nodeDirectory.path, "node");
+	if (nodeDirectory !== undefined) {
+		await copyFile(process.execPath, node);
+	}
+	const normal = await executePackedExtension(
+		consumer,
+		join(storage, "pi-extension"),
+		environment,
+		"normal",
+		linux ? node : undefined,
+	);
+	const debug = linux
+		? await executePackedExtension(consumer, join(storage, "pi-debug"), environment, "debug")
+		: undefined;
+	const darwinBootstrap = darwin ? await executePackedDarwinBootstrap(consumer) : undefined;
+	return {
+		normal,
+		darwinBootstrap,
+		// On a regression Node's stderr can contain both the viewer URL and the process environment.
+		debug: debug === undefined ? undefined : { stdout: debug.stdout, stderrEmpty: debug.stderr === "" },
+	};
+}
+
+function packedExtensionOutput(desktopHandoff: string): string {
+	return `${JSON.stringify({ packageEntry: true, skill: true, authoring: true, gallery: true, configuration: true, workspace: true, leaseReleased: true, desktopHandoff })}\n`;
+}
+
+const expectedExtensions = {
+	normal: { stdout: packedExtensionOutput(linux ? "dispatched" : "linux-only"), stderr: "" },
+	darwinBootstrap: darwin ? { stdout: `-u ${bootstrapSmokeUrl}\n`, stderr: "stderr retained\n" } : undefined,
+	debug: linux ? { stdout: packedExtensionOutput("debug-refused"), stderrEmpty: true } : undefined,
+};
 
 describe("packed kernel locks", () => {
 	it("loads production-installed storage primitives offline with an empty Corepack cache", async () => {
@@ -168,21 +284,12 @@ describe("packed kernel locks", () => {
 				cwd: consumer,
 				env: environment,
 			});
-			const extensionFile = "pi-extension-smoke.mts";
-			await copyFile(join(repository, "tests/package", extensionFile), join(consumer, extensionFile));
-			const extensionDirectory = join(storage, "pi-extension");
-			const extension = await execute(
-				process.execPath,
-				[extensionFile, import.meta.resolve("@earendil-works/pi-coding-agent"), extensionDirectory],
-				{
-					cwd: consumer,
-					env: {
-						...environment,
-						PI_CODING_AGENT_DIR: join(extensionDirectory, "agent"),
-						JITI_FS_CACHE: "false",
-					},
-				},
+			await Promise.all(
+				[extensionFile, gioFixture].map((file) =>
+					copyFile(join(repository, "tests/package", file), join(consumer, file)),
+				),
 			);
+			const extensions = await executePackedExtensions(consumer, storage, environment);
 			const contractFile = "contract-import-smoke.mts";
 			await copyFile(join(repository, "tests/package", contractFile), join(consumer, contractFile));
 			await execute(
@@ -238,7 +345,7 @@ describe("packed kernel locks", () => {
 				publication,
 				authoring,
 				imported,
-				extension,
+				extensions,
 				contract,
 				render,
 				corepackCache: await readdir(corepackHome),
@@ -249,10 +356,7 @@ describe("packed kernel locks", () => {
 					stdout: `${JSON.stringify({ files: 69, entrypoints: 8, stored: true, reopened: true })}\n`,
 					stderr: "",
 				},
-				extension: {
-					stdout: `${JSON.stringify({ packageEntry: true, skill: true, authoring: true, configuration: true, workspace: true, leaseReleased: true })}\n`,
-					stderr: "",
-				},
+				extensions: expectedExtensions,
 				contract: {
 					stdout: `${JSON.stringify({ operationRoundTrip: true, discovery: { ok: false, error: { code: "unavailable", message: "No artefact runtime is available.", retryable: true } }, channels: ["pi-artefacts:discover:v1", "pi-artefacts:runtime:v1"], registry: "The branch has no matching registry record." })}\n`,
 					stderr: "",

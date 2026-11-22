@@ -17,6 +17,7 @@ import type {
 	PublishedContentUsage,
 	ReadSnapshot,
 	RegistryStatus,
+	Scope,
 	VersionInfo,
 } from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
@@ -42,7 +43,7 @@ import type {
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
-import type { StaticPreviewDependencies } from "../service/static-previews.ts";
+import type { StaticPreviewDependencies, StaticViewerOpenMode } from "../service/static-previews.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { isDraftReservation } from "../storage/publication-commit.ts";
@@ -67,6 +68,15 @@ import {
 	readRegistryReference,
 } from "./registry-reference.ts";
 
+export type GalleryLaunchResult = "opened" | "failed" | "unavailable";
+
+export interface AdmittedGalleryLaunch {
+	readonly launch: () => Promise<GalleryLaunchResult>;
+	readonly accept: (result: GalleryLaunchResult) => void;
+	/** Awaits the owned drain attempt; cleanup failures are reported by the listener owner. */
+	readonly revoke: () => Promise<void>;
+}
+
 /** Internal native client, deliberately not an OfferV1 or a partial public ClientV1. */
 export interface AuthoringClient {
 	readonly signal: Readonly<AbortSignal>;
@@ -76,6 +86,11 @@ export interface AuthoringClient {
 	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
 	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
 	readonly open: (input: unknown, options?: unknown) => Promise<OpenReceipt>;
+	readonly admitGalleryLaunch: (
+		scope: Scope,
+		options?: CallOptions,
+		isOriginActive?: () => boolean,
+	) => AdmittedGalleryLaunch;
 	readonly list: (input: unknown, options?: unknown) => Promise<Page<ArtefactSummary>>;
 	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
 	readonly publishedContentUsage: (input: unknown, options?: unknown) => Promise<PublishedContentUsage>;
@@ -96,6 +111,7 @@ export type PiAuthoringService = Pick<
 	| "checkout"
 	| "publish"
 	| "read"
+	| "readGallery"
 	| "list"
 	| "publishedContentUsage"
 	| "versions"
@@ -295,6 +311,112 @@ export class PiAuthoringRuntime {
 		const recoveryClientId = randomUUID();
 		const context = (callerSignal?: Readonly<AbortSignal>) =>
 			this.#context(consumerId, signal, connected, callerSignal);
+		const dependencies = this.#composition.staticPreview;
+		const openPreview = (
+			input: ReturnType<typeof staticOpenInput>,
+			admitted: ReturnType<typeof context>,
+			previewDependencies: StaticPreviewDependencies,
+			mode?: StaticViewerOpenMode,
+		) =>
+			this.#previews.open(
+				this.#root,
+				input,
+				{
+					signal,
+					admissionSignal: admitted.signal,
+					bindings: admitted.bindings,
+					requireAdmission: admitted.requireAdmission,
+					readGallery: async (query, setResponseGuard, startupSignal) => {
+						// Each navigation has its own run admission, bounded by the original client and branch.
+						const current = context(startupSignal);
+						current.requireAdmission();
+						// Dispatch can follow run completion, but the client and navigation branch must still be active.
+						setResponseGuard(current.isBranchActive);
+						const result = await service.readGallery(current, query);
+						current.requireAdmission();
+						return result;
+					},
+					requireSelection: (selected) => {
+						const branch = branchOf(this.#ctx);
+						const current = this.#bindings(branch).find((binding) => binding.id === selected.id);
+						if (
+							this.#checkedBranch === undefined ||
+							!registryCurrent(this.#checkedBranch, branch) ||
+							current?.generation !== selected.generation ||
+							!isDeepStrictEqual(current.selectedVersion, selected.selectedVersion)
+						) {
+							throw new AuthoringAdmissionError("stale_runtime");
+						}
+					},
+				},
+				previewDependencies,
+				mode,
+			);
+		const pendingGalleryLaunchContext = (
+			callerSignal: Readonly<AbortSignal> | undefined,
+			isOriginActive?: () => boolean,
+		): ReturnType<typeof context> => {
+			const admitted = context(callerSignal);
+			const { sessionManager, signal: runSignal } = this.#ctx;
+			const sessionId = sessionManager.getSessionId();
+			const leafId = sessionManager.getLeafId();
+			let originRevoked = false;
+			const requireAdmission = (): void => {
+				if (signal.aborted) {
+					throw new AuthoringAdmissionError("stale_runtime");
+				}
+				if (callerSignal?.aborted === true) {
+					throw new AuthoringCallCancelledError(errorCause(callerSignal.reason));
+				}
+				const current = this.#ctx.sessionManager;
+				originRevoked ||=
+					current.getSessionId() !== sessionId ||
+					current.getLeafId() !== leafId ||
+					this.#ctx.signal !== runSignal ||
+					isOriginActive?.() === false;
+				if (originRevoked) {
+					throw new AuthoringAdmissionError("stale_runtime");
+				}
+				admitted.requireAdmission();
+			};
+			return { ...admitted, requireAdmission };
+		};
+		const admitGalleryLaunch: AuthoringClient["admitGalleryLaunch"] = (scope, options, isOriginActive) => {
+			const input = staticOpenInput({ target: { kind: "gallery", scope }, viewer: "static", launch: true });
+			const admitted = pendingGalleryLaunchContext(callOptionsSignal(options), isOriginActive);
+			const { requireAdmission } = admitted;
+			let owned: ReturnType<StaticPreviews["open"]> | false = false;
+			return {
+				launch: async () => {
+					requireAdmission();
+					if (dependencies?.launch === undefined || dependencies.startGallery === undefined) {
+						return "unavailable";
+					}
+					owned ||= openPreview(input, admitted, dependencies, "handoff");
+					try {
+						const { launch } = await owned.receipt;
+						return launch === "opened" ? "opened" : "failed";
+					} catch (error) {
+						// A diagnostic cleanup failure must not mask stale or cancelled admission.
+						requireAdmission();
+						throw errorCause(error);
+					}
+				},
+				accept: (result) => {
+					if (result === "opened" && owned !== false) {
+						owned.accept();
+						return;
+					}
+					requireAdmission();
+				},
+				revoke: async () => {
+					// StaticPreviews reports drain failures and keeps failed listeners owned for retried drainage.
+					if (owned !== false) {
+						await Promise.allSettled([owned.revoke()]);
+					}
+				},
+			};
+		};
 		return {
 			signal,
 			create: (input, options) => service.create(context(), input, options),
@@ -312,37 +434,18 @@ export class PiAuthoringRuntime {
 				),
 			open: (openInput, options) => {
 				const input = staticOpenInput(openInput);
-				const caller = callOptionsSignal(options);
 				// Capture branch admission before any asynchronous binding lookup or listener startup.
-				const admitted = context(caller);
-				const dependencies = this.#composition.staticPreview;
+				const callerSignal = callOptionsSignal(options);
+				const admitted =
+					input.target.kind === "gallery" && input.launch
+						? pendingGalleryLaunchContext(callerSignal)
+						: context(callerSignal);
 				if (dependencies === undefined) {
 					throw new InputValidationError("Static viewing is unavailable in this host");
 				}
-				return this.#previews.open(
-					this.#root,
-					input,
-					{
-						signal,
-						admissionSignal: admitted.signal,
-						bindings: admitted.bindings,
-						requireAdmission: admitted.requireAdmission,
-						requireSelection: (selected) => {
-							const branch = branchOf(this.#ctx);
-							const current = this.#bindings(branch).find((binding) => binding.id === selected.id);
-							if (
-								this.#checkedBranch === undefined ||
-								!registryCurrent(this.#checkedBranch, branch) ||
-								current?.generation !== selected.generation ||
-								!isDeepStrictEqual(current.selectedVersion, selected.selectedVersion)
-							) {
-								throw new AuthoringAdmissionError("stale_runtime");
-							}
-						},
-					},
-					dependencies,
-				);
+				return openPreview(input, admitted, dependencies).receipt;
 			},
+			admitGalleryLaunch,
 			list: (input, options) =>
 				service.list({ signal, sessionId: connected.sessionId, workspaceId: this.#workspaceId }, input, options),
 			publishedContentUsage: (input, options) =>
@@ -400,7 +503,7 @@ export class PiAuthoringRuntime {
 		signal: Readonly<AbortSignal>,
 		connected?: PiRegistryBranch,
 		callerSignal?: Readonly<AbortSignal>,
-	): AuthoringContext & { readonly requireAdmission: () => void } {
+	): AuthoringContext & { readonly requireAdmission: () => void; readonly isBranchActive: () => boolean } {
 		if (signal.aborted || !this.#ready) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
@@ -434,14 +537,13 @@ export class PiAuthoringRuntime {
 			consumerId,
 			...(branch.leafId === null ? {} : { anchorEntryId: branch.leafId }),
 		};
+		const isBranchActive = (): boolean => !signal.aborted && branchExtends(selectedBranch, branchOf(this.#ctx));
 		const requireAdmission = (): void => {
-			const current = branchOf(this.#ctx);
 			if (
-				signal.aborted ||
+				!isBranchActive() ||
 				admittedSignal?.aborted === true ||
 				revision !== this.#revision ||
 				!this.#ready ||
-				!branchExtends(selectedBranch, current) ||
 				this.#ctx.signal?.aborted === true ||
 				(!this.#ctx.isIdle() && this.#ctx.signal === undefined)
 			) {
@@ -495,6 +597,7 @@ export class PiAuthoringRuntime {
 			workspaceId: this.#workspaceId,
 			signal: callSignal,
 			requireAdmission,
+			isBranchActive,
 			origin,
 			validate,
 			checkout: {

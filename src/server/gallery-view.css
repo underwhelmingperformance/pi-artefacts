@@ -1,0 +1,74 @@
+@theme {
+	--spacing: 0.25rem;
+	--font-sans: system-ui, sans-serif;
+	--leading-normal: 1.5;
+}
+
+@theme inline {
+	--color-view-surface: var(--source-bg);
+	--color-view-accent: var(--source-tag);
+	--color-view-border: var(--source-comment);
+}
+
+body {
+	@apply m-4 font-sans leading-normal;
+}
+
+main {
+	@apply mx-auto max-w-[64rem] wrap-anywhere;
+}
+
+form {
+	@apply flex flex-wrap items-end gap-3;
+}
+
+label {
+	@apply grid gap-1;
+}
+
+input,
+select,
+button {
+	@apply box-border max-w-full rounded-[0.25rem] border border-solid border-view-border;
+	@apply bg-view-surface p-[0.4rem] text-inherit;
+	font: inherit;
+}
+
+a {
+	@apply text-view-accent;
+}
+
+:focus-visible {
+	@apply outline-2 outline-offset-3 outline-solid outline-view-accent;
+}
+
+ol {
+	@apply ps-6;
+}
+
+li {
+	@apply py-2;
+}
+
+dl {
+	@apply my-2 grid grid-cols-[minmax(7rem,auto)_minmax(0,1fr)] gap-x-3 gap-y-1;
+}
+
+dd {
+	@apply m-0;
+}
+
+h2,
+h3 {
+	@apply my-[0.75em_0.25em];
+}
+
+nav {
+	@apply flex flex-wrap gap-4;
+}
+
+@media (max-width: 30rem) {
+	form > label {
+		@apply w-full;
+	}
+}

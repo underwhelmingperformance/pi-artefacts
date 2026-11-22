@@ -65,6 +65,8 @@ const opened = {
 	launch: "not-requested",
 	execution: { status: "inert", reason: "Escaped source only." },
 };
+const galleryOpened = { kind: "gallery", launch: "opened" };
+const galleryInstruction = "In the Pi TUI, type /artefacts gallery workspace. A browser opener must be available.";
 const versionCursor = JSON.stringify({ context: "a".repeat(64), generation: "b".repeat(64), after: 1 });
 const failure = {
 	schemaVersion: 1,
@@ -112,6 +114,7 @@ describe("artefact tool portable schemas", () => {
 			operation_id: operationId,
 		},
 		{ action: "open", target: { kind: "binding", bindingId }, viewer: "static" },
+		{ action: "open", target: { kind: "gallery", scope: "global" }, viewer: "static" },
 		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: true },
 		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: false },
 		{ action: "read", target: { kind: "binding", bindingId } },
@@ -162,7 +165,9 @@ describe("artefact tool portable schemas", () => {
 			source: { kind: "files", files: [{ path: "index.html", content: { kind: "bytes", data: [] } }] },
 		},
 		{ action: "open" },
-		{ action: "open", target: { kind: "gallery", scope: "global" }, viewer: "static" },
+		{ action: "open", target: { kind: "gallery", scope: "invalid" }, viewer: "static" },
+		{ action: "open", target: { kind: "gallery", scope: "global", bindingId }, viewer: "static" },
+		{ action: "read", target: { kind: "gallery", scope: "global" } },
 		{ action: "open", target: { kind: "binding", bindingId }, viewer: "locked" },
 		{ action: "open", target: { kind: "binding", bindingId }, viewer: "browser" },
 		{ action: "open", target: { kind: "binding", bindingId }, viewer: "static", launch: "true" },
@@ -218,6 +223,13 @@ describe("artefact tool portable schemas", () => {
 			action: "open",
 			value: { ...opened, launch },
 		})),
+		{ schemaVersion: 1, ok: true, action: "open", value: galleryOpened },
+		...["not-requested", "failed", "unavailable"].map((launch) => ({
+			schemaVersion: 1,
+			ok: true,
+			action: "open",
+			value: { kind: "gallery", launch, instruction: galleryInstruction },
+		})),
 		{ schemaVersion: 1, ok: true, action: "read", value: { version, files: [], truncated: true } },
 		{ schemaVersion: 1, ok: true, action: "list", value: { items: [] } },
 		{ schemaVersion: 1, ok: true, action: "list", value: { items: [summary], nextCursor: "opaque" } },
@@ -264,6 +276,11 @@ describe("artefact tool portable schemas", () => {
 		...[
 			{ ...opened, url: "http://localhost:12345/viewer" },
 			{ ...opened, url: "https://example.com/viewer" },
+			{ ...opened, url: new URL("gallery", opened.url).href },
+			{ ...galleryOpened, url: new URL("gallery", opened.url).href },
+			{ kind: "gallery", launch: "failed" },
+			{ kind: "gallery", launch: "not-requested", instruction: new URL("gallery", opened.url).href },
+			{ ...galleryOpened, instruction: galleryInstruction },
 			{ ...opened, launch: true },
 			{ ...opened, execution: { status: "locked" } },
 			{ ...opened, execution: { status: "inert" } },
