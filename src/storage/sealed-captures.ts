@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
@@ -109,6 +110,7 @@ async function captureParent(root: StoreRoot): Promise<ManagedDirectory> {
 async function readDescriptor(
 	directory: ManagedDirectory,
 	io?: TreeReadIo,
+	verifyOpened?: (handle: FileHandle) => Promise<void>,
 ): Promise<{ readonly value: unknown; readonly verify: () => Promise<void> }> {
 	const path = join(directory.path, "sealed.json");
 	const verify = await directory.file("sealed.json");
@@ -123,11 +125,13 @@ async function readDescriptor(
 		open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
 	const value = await withClosedHandle(handle, async () => {
 		requireSameFile(path, before, await handle.stat());
+		await verifyOpened?.(handle);
 		const data = await readBounded(handle, before.size);
 		if (data.byteLength !== before.size) {
 			throw new CaptureEvidenceError("corrupt", path);
 		}
 		requireSameFile(path, before, await handle.stat());
+		await verifyOpened?.(handle);
 		try {
 			const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data));
 			return parsed;
@@ -142,6 +146,22 @@ async function readDescriptor(
 			requireSameFile(path, before, await lstat(path));
 		},
 	};
+}
+
+export async function checkCaptureDescriptor(
+	directory: ManagedDirectory,
+	key: OperationKey,
+	inventory: CaptureInventory,
+	limits: FileInputLimits,
+	io: TreeReadIo,
+	verifyOpened: (handle: FileHandle) => Promise<void>,
+): Promise<void> {
+	const evidence = await readDescriptor(directory, io, verifyOpened);
+	const stored = descriptor(evidence.value, key, directory.path, limits);
+	if (stored.digest !== inventory.digest) {
+		throw new CaptureEvidenceError("mismatch", directory.path);
+	}
+	await evidence.verify();
 }
 
 async function openCapture(

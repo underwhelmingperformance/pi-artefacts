@@ -55,6 +55,7 @@ import { isDraftReservation, PublicationCommitReads, requirePublicationContinuat
 import type { PublicationInventory } from "./publication-commit.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
+	isCaptureCleanupStagingName,
 	parsePublicationOperationLimits,
 	PublicationNamespace,
 	PublicationOperationMissingError,
@@ -721,15 +722,21 @@ export class Publications {
 				const directory = await this.#namespace.directory();
 				await directory.inspectEntries(this.#operationLimits.entries, async (name) => {
 					if (!/^[a-f\d]{64}\.json$/u.test(name)) {
-						page.add(name);
+						if (!isCaptureCleanupStagingName(name)) {
+							page.add(name);
+						}
 						return;
 					}
 					const record = await this.#namespace.readName(name);
 					if (!record) {
 						throw new PublicationOperationMissingError();
 					}
+					if (record.kind === "capture-cleanup") {
+						return;
+					}
 					const matches =
-						record.origin.sessionId === originScope.sessionId && record.origin.consumerId === originScope.consumerId;
+						record.operation.sessionId === originScope.sessionId &&
+						record.operation.consumerId === originScope.consumerId;
 					const inspection = matches && record.kind === "publish" ? await this.#inspect(record) : undefined;
 					page.add(name, publicationListingDigest([record, inspection]), inspection);
 				});

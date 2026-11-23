@@ -4,6 +4,8 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import type { ArtefactId, ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
 import { checkoutOwner } from "../domain/binding-checkout.ts";
 import { bindingCreateOwner } from "../domain/binding-create.ts";
+import { captureCleanupPayloadLayout, captureCleanupProofSlots, retiredDraftCopy } from "../domain/capture-cleanup.ts";
+import type { CaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import { copyAttachmentOwner } from "../domain/copy-attachment.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationFields, publicationFollowsHead } from "../domain/publication.ts";
@@ -338,6 +340,16 @@ interface CatalogueArtefactEvidence {
 	pendingOperations?: { readonly sessionId: string; readonly bytes: number }[];
 }
 
+interface CleanupCopyEvidence extends Pick<CaptureCleanupRecord, "copyDigest" | "captureDigest" | "bytes"> {
+	// One marker per path component or proof identity keeps layout evidence within the journal entry and byte limits.
+	readonly payloadSlots: string;
+}
+
+interface CatalogueCleanupEvidence extends CleanupCopyEvidence {
+	readonly sessionId: string;
+	readonly journalBytes: number;
+}
+
 function requireInventoryActive(root: StoreRoot, scope: LockScope): void {
 	if (scope.signal?.aborted === true) {
 		throw new LockCancelledError(root.path);
@@ -525,6 +537,8 @@ export async function readCatalogueUsageInventory(
 		consumer.published(manifest);
 	});
 
+	const cleanups = new Map<string, CatalogueCleanupEvidence>();
+	const cleanupTargets = new Map<string, (CleanupCopyEvidence & { readonly workspaceId: string }) | undefined>();
 	const operations = await namespace.directory();
 	await operations.inspectEntries(limits.entries, async (name) => {
 		requireInventoryActive(root, scope);
@@ -536,6 +550,32 @@ export async function readCatalogueUsageInventory(
 			throw new StorageRecordError("catalogue operation", new InputValidationError("Operation disappeared"));
 		}
 		const { record, bytes } = stored;
+		const digest = name.slice(0, -".json".length);
+		cleanupTargets.set(digest, undefined);
+		if (record.kind === "capture-cleanup") {
+			if (record.root !== root.path) {
+				throw new StorageRecordError(
+					"catalogue operation",
+					new InputValidationError("Capture cleanup root disagrees with its store"),
+				);
+			}
+			const targetDigest = operationKeyDigest(record.target);
+			if (cleanups.has(targetDigest)) {
+				throw new StorageRecordError(
+					"catalogue operation",
+					new InputValidationError("Duplicate capture cleanup target"),
+				);
+			}
+			cleanups.set(targetDigest, {
+				sessionId: record.operation.sessionId,
+				journalBytes: bytes,
+				copyDigest: record.copyDigest,
+				captureDigest: record.captureDigest,
+				bytes: record.bytes,
+				payloadSlots: captureCleanupProofSlots(record.proof),
+			});
+			return;
+		}
 		const { artefactId } = record.kind === "publish" ? record.binding : record.result.binding;
 		const artefact = artefacts.get(artefactId) ?? {};
 		artefacts.set(artefactId, artefact);
@@ -547,7 +587,7 @@ export async function readCatalogueUsageInventory(
 			const { ref } = record.result.version;
 			const claim = { schemaVersion: 1, ref, operation: record.operation } satisfies AllocationClaim;
 			const publication = published?.versions.get(ref.version);
-			const member = publication?.operationDigest === name.slice(0, -".json".length) ? publication : undefined;
+			const member = publication?.operationDigest === digest ? publication : undefined;
 			if (publication && !member) {
 				throw new StorageRecordError(
 					"publication commit",
@@ -594,6 +634,16 @@ export async function readCatalogueUsageInventory(
 		if (isCopyAttachment(record) && record.capture && "source" in record.request) {
 			const { id, birthOwner } = record.request.source;
 			draftOwners.addSourceWitness(id, "COPY", birthOwner);
+			const retired = retiredDraftCopy(record);
+			if (retired) {
+				cleanupTargets.set(digest, {
+					copyDigest: retired.digest,
+					captureDigest: retired.inventory.digest,
+					bytes: retired.inventory.totalBytes,
+					payloadSlots: captureCleanupPayloadLayout(retired.inventory).slots,
+					workspaceId: record.result.initialArtefact.workspaceId,
+				});
+			}
 		}
 		if (record.state === "committed") {
 			if (record.kind === "create" || isCopyAttachment(record)) {
@@ -658,6 +708,22 @@ export async function readCatalogueUsageInventory(
 	}
 	// Canonical filenames are unrelated to lineage order, so compare witnesses after collecting all owners.
 	draftOwners.checkJournalWitnesses();
+	for (const [targetDigest, cleanup] of cleanups) {
+		const target = cleanupTargets.get(targetDigest);
+		if (
+			cleanupTargets.has(targetDigest) &&
+			(target?.copyDigest !== cleanup.copyDigest ||
+				target.captureDigest !== cleanup.captureDigest ||
+				target.bytes !== cleanup.bytes ||
+				target.payloadSlots !== cleanup.payloadSlots)
+		) {
+			throw new StorageRecordError(
+				"catalogue operation",
+				new InputValidationError("Capture cleanup target disagrees with its COPY journal"),
+			);
+		}
+		operationUsage(cleanup.sessionId, cleanup.journalBytes, target?.workspaceId);
+	}
 	return draftOwners;
 }
 

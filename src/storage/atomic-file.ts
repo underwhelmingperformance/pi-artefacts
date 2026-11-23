@@ -16,6 +16,14 @@ export interface AtomicFileOptions {
 	readonly signal?: Readonly<Pick<AbortSignal, "aborted" | "reason">>;
 }
 
+interface AtomicTextWriteOptions extends AtomicFileOptions {
+	// A caller-supplied slot must be absent under the caller's mutation fence.
+	readonly stagingName?: string;
+	readonly checkStaged?: (handle: AtomicFileHandle) => Promise<() => Promise<boolean>>;
+	// The caller owns stage retirement when it must prove the rename outcome first.
+	readonly retainStageOnFailure?: boolean;
+}
+
 export type AtomicTextRead =
 	| { readonly status: "missing" }
 	| (AtomicFileData & { readonly status: "found"; readonly text: string });
@@ -64,6 +72,7 @@ async function failWithCleanup(
 	handle: AtomicFileHandle | undefined,
 	temporary: string | undefined,
 	io: AtomicFileIo,
+	ownsTemporary?: () => Promise<boolean>,
 ): Promise<never> {
 	const primary = fileError(path, error);
 	const failures: unknown[] = [primary];
@@ -76,7 +85,9 @@ async function failWithCleanup(
 	}
 	if (temporary !== undefined) {
 		try {
-			await io.unlink(temporary);
+			if (!ownsTemporary || (await ownsTemporary())) {
+				await io.unlink(temporary);
+			}
 		} catch (unlinkError) {
 			if (!hasFileErrorCode(unlinkError, "ENOENT")) {
 				failures.push(unlinkError);
@@ -99,7 +110,7 @@ export function replaceAtomicText(
 	root: string,
 	name: string,
 	text: string,
-	options: AtomicFileOptions = {},
+	options: AtomicTextWriteOptions = {},
 	io: AtomicFileIo = nodeAtomicFileIo,
 ): Promise<AtomicFileData> {
 	return stageAndReplace(root, name, text, options, io, (temporary, path) => io.rename(temporary, path));
@@ -111,17 +122,56 @@ export function finaliseAtomicText(
 	name: string,
 	text: string,
 	finalise: (temporary: string, path: string) => void,
-	options: AtomicFileOptions = {},
+	options: AtomicTextWriteOptions = {},
 	io: AtomicFileIo = nodeAtomicFileIo,
 ): Promise<AtomicFileData> {
 	return stageAndReplace(root, name, text, options, io, finalise);
+}
+
+/** Writes a caller-authenticated reserved stage without unlinking it on failure. */
+export async function finaliseReservedAtomicText(
+	root: string,
+	name: string,
+	stageName: string,
+	text: string,
+	finalise: (temporary: string, path: string) => void,
+	options: AtomicFileOptions & {
+		readonly checkOpened: (handle: AtomicFileHandle) => Promise<() => Promise<void>>;
+	},
+	io: AtomicFileIo = nodeAtomicFileIo,
+): Promise<void> {
+	const path = filePath(root, name);
+	const stage = filePath(root, stageName);
+	if (stage === path) {
+		throw new AtomicFileError("invalid-name", stage);
+	}
+	const data = new TextEncoder().encode(text);
+	let handle: AtomicFileHandle | undefined = undefined;
+	try {
+		checkCancellation(path, options);
+		handle = await io.open(stage, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		const verifyStage = await options.checkOpened(handle);
+		const stat = await handle.stat();
+		checkRegular(stage, stat);
+		if (stat.size > data.byteLength) {
+			throw new AtomicFileError("limit", stage);
+		}
+		await writeAll(path, handle, data, 0, options);
+		await handle.close();
+		handle = undefined;
+		await verifyStage();
+		checkCancellation(path, options);
+		finalise(stage, path);
+	} catch (error) {
+		await failWithCleanup(path, error, handle, undefined, io);
+	}
 }
 
 async function stageAndReplace(
 	root: string,
 	name: string,
 	text: string,
-	options: AtomicFileOptions,
+	options: AtomicTextWriteOptions,
 	io: AtomicFileIo,
 	commit: (temporary: string, path: string) => void | Promise<void>,
 ): Promise<AtomicFileData> {
@@ -131,6 +181,7 @@ async function stageAndReplace(
 	const receipt = fileData(path, data);
 	let handle: AtomicFileHandle | undefined = undefined;
 	let temporary: string | undefined = undefined;
+	let ownsTemporary: (() => Promise<boolean>) | undefined = undefined;
 	try {
 		try {
 			checkRegular(path, await io.lstat(path));
@@ -140,22 +191,33 @@ async function stageAndReplace(
 			}
 		}
 		checkCancellation(path, options);
-		const candidate = join(root, `.atomic-${randomUUID()}.tmp`);
+		const candidate = filePath(root, options.stagingName ?? `.atomic-${randomUUID()}.tmp`);
+		if (candidate === path) {
+			throw new AtomicFileError("invalid-name", candidate);
+		}
 		handle = await io.open(
 			candidate,
 			constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
 			0o600,
 		);
 		temporary = candidate;
+		if (options.checkStaged) {
+			ownsTemporary = await options.checkStaged(handle);
+		}
 		await writeAll(path, handle, data, 0, options);
 		await handle.close();
 		handle = undefined;
+		if (ownsTemporary && !(await ownsTemporary())) {
+			throw new AtomicFileError("unsafe-source", candidate);
+		}
 		checkCancellation(path, options);
 		await commit(temporary, path);
 		// Rename is the commit point. No cancellation check or notification follows.
 		return receipt;
 	} catch (error) {
-		return failWithCleanup(path, error, handle, temporary, io);
+		const rollback =
+			options.retainStageOnFailure === true || (options.checkStaged && !ownsTemporary) ? undefined : temporary;
+		return failWithCleanup(path, error, handle, rollback, io, ownsTemporary);
 	}
 }
 
@@ -176,7 +238,7 @@ export async function readAtomicText(
 	root: string,
 	name: string,
 	maxBytes: number,
-	options: AtomicFileOptions = {},
+	options: AtomicFileOptions & { readonly checkOpened?: (handle: AtomicFileHandle) => Promise<void> } = {},
 	io: AtomicFileIo = nodeAtomicFileIo,
 ): Promise<AtomicTextRead> {
 	const path = filePath(root, name);
@@ -195,6 +257,9 @@ export async function readAtomicText(
 		checkRegular(path, stat);
 		if (stat.size > maxBytes) {
 			throw new AtomicFileError("limit", path);
+		}
+		if (options.checkOpened) {
+			await options.checkOpened(handle);
 		}
 		const chunks = await readChunks(path, handle, maxBytes, options, {
 			chunk: new Uint8Array(0),

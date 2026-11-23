@@ -5,20 +5,20 @@ export interface RuntimeLeaseFileIdentity {
 	readonly inode: string;
 }
 
+export function isUnsignedFileIdentityComponent(value: unknown): value is string {
+	return (
+		typeof value === "string" && /^(?:0|[1-9]\d{0,19})$/u.test(value) && BigInt(value) <= 18_446_744_073_709_551_615n
+	);
+}
+
 export function parseRuntimeLeaseFileIdentity(value: unknown): RuntimeLeaseFileIdentity {
 	const fields = fixedDataFields(value, [["device", "inode"]]);
-	const unsigned = (name: string): string => {
-		const field = fields.get(name);
-		if (
-			typeof field !== "string" ||
-			!/^(?:0|[1-9]\d{0,19})$/u.test(field) ||
-			BigInt(field) > 18_446_744_073_709_551_615n
-		) {
-			throw new InputValidationError("Invalid runtime lease file identity");
-		}
-		return field;
-	};
-	return { device: unsigned("device"), inode: unsigned("inode") };
+	const device = fields.get("device");
+	const inode = fields.get("inode");
+	if (!isUnsignedFileIdentityComponent(device) || !isUnsignedFileIdentityComponent(inode)) {
+		throw new InputValidationError("Invalid runtime lease file identity");
+	}
+	return { device, inode };
 }
 
 export function sameRuntimeLeaseFile(left: RuntimeLeaseFileIdentity, right: RuntimeLeaseFileIdentity): boolean {

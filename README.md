@@ -129,10 +129,13 @@ are not measured. Shared bundles can contribute to multiple scope totals; do not
 reservations. It does not count captures, temporary siblings or other metadata. Session scope uses each record's
 original operation session. Workspace scope uses the linked artefact's checked birth workspace, from its published
 manifest or committed creation record. For example, a later publication made from workspace B on an artefact born in
-workspace A counts for A, not B. This does not infer the operation's original workspace. Global scope counts every
-checked canonical record and reports `unassignedOperationJournalBytes` as the subset with no checked artefact provenance
-(for example, a creation reservation without a committed artefact). The unassigned field is zero outside global scope.
-Unreadable or corrupt evidence fails the report; it is not treated as unassigned.
+workspace A counts for A, not B. A capture cleanup intent uses the birth workspace of its checked committed draft-source
+COPY destination, not that of the source draft. This does not infer the operation's original workspace. Usage requires
+cleanup journals to specify the exact active store root and allows only one cleanup journal per target, even if the COPY
+journal is absent. Global scope counts every checked canonical record and reports `unassignedOperationJournalBytes` as
+the subset with no checked artefact provenance (for example, a creation reservation without a committed artefact or a
+cleanup intent whose target journal is absent). The unassigned field is zero outside global scope. Unreadable, corrupt
+or contradictory evidence fails the report; it is not treated as unassigned.
 
 TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
 message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
@@ -501,6 +504,36 @@ Interrupted uncaptured draft retries fail closed without recollection. The publi
 branch mutation orchestration remain pending. Draft creation syncs its new files/directories, but the retained-reference
 ledger's existing process-crash consistency does not provide a whole-store power-loss guarantee. Drafts do not invoke
 document rendering or select a pinned library catalogue.
+
+## Retired draft-copy capture cleanup
+
+`CaptureCleanup` in `src/storage/capture-cleanup.ts` retires the retained payload of a committed draft-source COPY.
+Cleanup requires filesystem-reported birth times for the store root and every checked entry. On Linux, the current
+backend requires glibc's `libc.so.6` with the `statx` symbol, and `statx` must report `STATX_BTIME`. On macOS, the
+filesystem must return the creation-time attribute. A supported store profile does not guarantee these prerequisites. If
+the backend is unavailable or cannot prove a required birth time, cleanup fails with
+`CaptureCleanupBirthTimeUnavailableError`. This error can be reported directly or preserved in the cause chain of a
+storage failure such as `AtomicFileError`. When the native backend itself fails, its error is the birth-time error's
+cause. If intent has already committed, the failure accompanies the receipt. Store admission does not establish that
+cleanup is available.
+
+The pending cleanup record, including its physical identities, must fit the configured operation record byte limit. With
+larger custom file or path budgets, a COPY can succeed but cleanup planning can reject its proof as too large.
+
+Every pending cleanup record binds an empty private completion reserve named `<operation digest>.cleanup` before any
+payload removal. The reserve occupies the operation's second namespace slot even before intent is written, but is not a
+journal and does not affect publication cursors. Replay verifies the binding on the opened file and reconstructs the
+completion record after verifying payload removal. An interrupted write to the bound file can be retried without
+confirmation. These checks coordinate cooperating store writers; they do not isolate the store from privileged or
+non-cooperating writers.
+
+Before the pending record is committed, an exact initial stage still needs fresh approval. A reserve without an intent
+stage, or an incomplete or unrelated stage, is preserved and blocks that operation without removing any payload or
+returning a committed receipt.
+
+If cancellation arrives during apply's locked target read, apply still checks its own record for an exact replay before
+stopping. A matching pending or complete receipt is returned with the cancellation error; cancellation does not start an
+unrelated journal scan or further mutation.
 
 ## Node contract
 

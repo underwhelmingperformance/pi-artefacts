@@ -72,7 +72,7 @@ export class BindingOperationReads {
 		return this.#root.track(admission, () =>
 			runIoScope(async (scope) => {
 				const record = await this.#readRecord(input.operation, scope);
-				if (record.kind !== input.kind) {
+				if (record.kind === "capture-cleanup" || record.kind !== input.kind) {
 					throw new PublicationConflictError("operation");
 				}
 				if (record.kind === "publish") {

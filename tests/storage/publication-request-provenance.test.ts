@@ -273,14 +273,12 @@ async function retainedHeadEvidence(
 			replacement = undefined;
 			substitutions += 1;
 			return {
-				stat: () => handle.stat(),
+				...handle,
 				read: (buffer, offset, length, position) => {
 					const bytesRead = Math.max(0, Math.min(length, buffer.byteLength - offset, data.byteLength - position));
 					buffer.set(data.subarray(position, position + bytesRead), offset);
 					return Promise.resolve({ bytesRead });
 				},
-				write: (buffer, offset, length, position) => handle.write(buffer, offset, length, position),
-				close: () => handle.close(),
 			};
 		},
 	};

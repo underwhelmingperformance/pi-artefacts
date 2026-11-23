@@ -1,10 +1,11 @@
+import { strict as assert } from "node:assert";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { errorCause, StorageIoError } from "../../src/storage/errors.ts";
 import type { ManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
 import {
@@ -151,7 +152,7 @@ async function expectMetadataIsolation(operation: (typeof metadataOperations)[nu
 		const fault: { path: string | undefined } = { path: undefined };
 		const io: ManagedDirectoryIo = {
 			...nodeIo,
-			lstat: (entryPath) => (entryPath === fault.path ? Promise.reject(sentinel) : lstat(entryPath)),
+			lstat: (entryPath) => (entryPath === fault.path ? Promise.reject(sentinel) : nodeIo.lstat(entryPath)),
 		};
 		const directory = await ManagedDirectory.admit(path, io);
 		const child = await directory.child("child");
@@ -233,7 +234,34 @@ async function withControlledHandle(
 	});
 }
 
+function withWideInode(file: string, inode: bigint): ManagedDirectoryIo {
+	return {
+		...nodeIo,
+		lstat: async (entry) => {
+			const stat = await nodeIo.lstat(entry);
+			return entry === file ? Object.assign(stat, { ino: inode }) : stat;
+		},
+	};
+}
+
 describe("managed directory instance IO", () => {
+	it("compares descriptor and pathname identities without rounding wide inodes", async () => {
+		await withManagedPath(async (path) => {
+			const file = join(path, "record");
+			await writeFile(file, "", { mode: 0o600 });
+			const inode = 9_007_199_254_740_993n;
+			const directory = await ManagedDirectory.admit(path, withWideInode(file, inode));
+			const verify = await directory.file("record");
+			const stat = await nodeIo.lstat(file);
+			assert.ok(verify);
+			const device = String(stat.dev);
+			await expect(verify({ device, inode: String(inode) })).resolves.toBeUndefined();
+			await expect(verify({ device, inode: "9007199254740992" })).rejects.toStrictEqual(
+				new UnsafeStoreEntryError(file),
+			);
+		});
+	});
+
 	it.each(metadataOperations)("retains isolated metadata IO for %s", expectMetadataIsolation);
 
 	it.each(["mkdir", "opendir"] as const)("isolates a supplied %s failure", expectOperationIsolation);

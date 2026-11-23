@@ -283,6 +283,7 @@ describe("live Pi reference authoring", () => {
 		const [writeCall] = write.mock.calls;
 		assert.ok(writeCall);
 		const [reservation] = writeCall;
+		assert.ok(reservation.kind === "attach");
 		expect({
 			outcomes,
 			serviceCalls: createService.mock.calls,

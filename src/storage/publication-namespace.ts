@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { constants } from "node:fs";
 import { basename, join } from "node:path";
 
 import type { BindingSnapshot, OperationOrigin } from "../api/types.ts";
@@ -6,6 +7,8 @@ import { decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import type { BindingCreateRecord } from "../domain/binding-create.ts";
+import { bindCaptureCleanupProposal, decodeCaptureCleanupRecord } from "../domain/capture-cleanup.ts";
+import type { CaptureCleanupProposal, CaptureCleanupRecord, PendingCaptureCleanup } from "../domain/capture-cleanup.ts";
 import { decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { dataFields, fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
@@ -13,16 +16,20 @@ import { decodeStoredPublicationRecord, PublicationConflictError } from "../doma
 import type { StoredPublicationRecord } from "../domain/publication.ts";
 import { decodeReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
-import { StorageRecordError } from "../domain/storage-errors.ts";
+import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
-import type { AtomicFileIo } from "./atomic-file-io.ts";
-import { finaliseAtomicText, readAtomicText, replaceAtomicText } from "./atomic-file.ts";
+import { hasFileErrorCode } from "./atomic-errors.ts";
+import { nodeAtomicFileIo } from "./atomic-file-io.ts";
+import type { AtomicFileHandle, AtomicFileIo } from "./atomic-file-io.ts";
+import { finaliseAtomicText, finaliseReservedAtomicText, readAtomicText, replaceAtomicText } from "./atomic-file.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { PublicationCommitReads } from "./publication-commit.ts";
-import { mapDrained } from "./sealed-tree-io.ts";
+import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
+import { checkTreeCancellation } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface CommittedPredecessor {
@@ -35,7 +42,8 @@ export type StoredOperation =
 	| BindingCreateRecord
 	| ReferenceAttachmentRecord
 	| CopyAttachmentRecord
-	| BindingCheckoutRecord;
+	| BindingCheckoutRecord
+	| CaptureCleanupRecord;
 
 export function isReferenceAttachment(record: StoredOperation): record is ReferenceAttachmentRecord {
 	return record.kind === "attach" && record.request.mode === "reference";
@@ -43,6 +51,47 @@ export function isReferenceAttachment(record: StoredOperation): record is Refere
 
 export function isCopyAttachment(record: StoredOperation): record is CopyAttachmentRecord {
 	return record.kind === "attach" && record.request.mode === "copy";
+}
+
+const captureCleanupStagePrefix = ".capture-cleanup-";
+const captureCleanupStageSuffix = ".tmp";
+// Keep the completion reserve within the original .capture path budget.
+const captureCleanupCompletionSuffix = ".cleanup";
+
+function captureCleanupCompletionName(digest: string): string {
+	return `${digest}${captureCleanupCompletionSuffix}`;
+}
+
+function captureCleanupCompletionDigest(name: string): string | undefined {
+	if (!name.endsWith(captureCleanupCompletionSuffix)) {
+		return undefined;
+	}
+	const digest = name.slice(0, -captureCleanupCompletionSuffix.length);
+	return /^[a-f\d]{64}$/u.test(digest) ? digest : undefined;
+}
+
+export function isCaptureCleanupStagingName(name: string): boolean {
+	return (
+		captureCleanupCompletionDigest(name) !== undefined ||
+		(name.startsWith(captureCleanupStagePrefix) &&
+			name.endsWith(captureCleanupStageSuffix) &&
+			/^[a-f\d]{64}$/u.test(name.slice(captureCleanupStagePrefix.length, -captureCleanupStageSuffix.length)))
+	);
+}
+
+interface CleanupStageIdentity {
+	readonly digest: string;
+	readonly file: RuntimeLeaseFileIdentity;
+	readonly verifyBirthTime: () => Promise<void>;
+}
+
+type IdentifyCleanupStage = (path: string, handle: AtomicFileHandle, empty: boolean) => Promise<CleanupStageIdentity>;
+
+type RenameCaptureCleanup = (temporary: string, path: string) => void;
+
+interface CaptureCleanupCommit {
+	readonly rename: RenameCaptureCleanup;
+	readonly remember: (record: CaptureCleanupRecord) => void;
 }
 
 export interface PublicationOperationLimits {
@@ -98,6 +147,56 @@ export class PublicationOperationLimitError extends Error {
 	}
 }
 
+async function verifyCleanupStage(
+	verify: (opened: RuntimeLeaseFileIdentity) => Promise<void>,
+	opened: CleanupStageIdentity,
+): Promise<void> {
+	await verify(opened.file);
+	// The descriptor is closed; the pathname can now have the same device and inode but a different birth time.
+	await opened.verifyBirthTime();
+}
+
+function completedCaptureCleanup({ completionStage: _stage, ...record }: PendingCaptureCleanup): CaptureCleanupRecord {
+	return { ...record, deletion: "complete" };
+}
+
+async function requireCompletionPrefix(
+	handle: AtomicFileHandle,
+	expected: Readonly<Buffer>,
+	offset = 0,
+): Promise<void> {
+	const remaining = expected.byteLength - offset;
+	// Read one extra byte to distinguish a complete stage from one with trailing data.
+	const chunk = Buffer.alloc(Math.min(65_536, remaining + 1));
+	const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, offset);
+	if (bytesRead === 0) {
+		return;
+	}
+	if (
+		!Number.isInteger(bytesRead) ||
+		bytesRead < 0 ||
+		bytesRead > chunk.byteLength ||
+		bytesRead > remaining ||
+		!chunk.subarray(0, bytesRead).equals(expected.subarray(offset, offset + bytesRead))
+	) {
+		throw new PublicationPartialOperationError();
+	}
+	return requireCompletionPrefix(handle, expected, offset + bytesRead);
+}
+
+function cleanupStageReleaseError(
+	primary: Readonly<Error>,
+	releaseFailures: readonly Readonly<Error>[],
+): AggregateError {
+	return new AggregateError([primary, ...releaseFailures], "Cleanup stage release failed", { cause: primary });
+}
+
+function cleanupRenameRecoveryError(primary: Readonly<Error>, recovery: unknown): AggregateError {
+	return new AggregateError([primary, errorCause(recovery)], "Capture cleanup rename and head recovery failed", {
+		cause: primary,
+	});
+}
+
 function isStorageRecordError(value: unknown): value is StorageRecordError {
 	if (!Error.isError(value)) {
 		return false;
@@ -130,26 +229,36 @@ export class PublicationNamespace {
 		const directory = await this.directory();
 		const names = await directory.names(this.#limits.entries);
 		const digest = operationKeyDigest(operation);
-		if (names.includes(`${digest}.capture`)) {
+		if (names.includes(`${digest}.capture`) || names.includes(captureCleanupCompletionName(digest))) {
 			throw new PublicationPartialOperationError();
 		}
 		this.#checkCapacity(names, digest);
 	}
 
-	#checkCapacity(names: readonly string[], digest: string): void {
+	#checkCapacity(names: readonly string[], digest: string, ownStagingName?: string): void {
 		const roots = new Set<string>([digest]);
-		let unknown = 0;
+		const companionRoots = new Set<string>();
+		let additionalEntries = 0;
 		for (const name of names) {
-			const match = /^(?<digest>[a-f\d]{64})\.(?:json|capture)$/u.exec(name);
-			const root = match?.groups?.["digest"];
+			if (name === ownStagingName) {
+				continue;
+			}
+			const match = /^(?<digest>[a-f\d]{64})\.(?<type>json|capture)$/u.exec(name);
+			const completion = captureCleanupCompletionDigest(name);
+			const root = match?.groups?.["digest"] ?? completion;
 			if (root === undefined) {
-				unknown += 1;
-			} else {
-				roots.add(root);
+				additionalEntries += 1;
+				continue;
+			}
+			roots.add(root);
+			if (completion !== undefined || match?.groups?.["type"] === "capture") {
+				// A reserve and a capture at the same digest cannot share the operation's companion slot.
+				additionalEntries += Number(companionRoots.has(root));
+				companionRoots.add(root);
 			}
 		}
 		// One shared sibling-temp slot is sufficient because record replacements use the common fence.
-		if (roots.size * 2 + unknown + 1 > this.#limits.entries) {
+		if (roots.size * 2 + additionalEntries + 1 > this.#limits.entries) {
 			throw new PublicationOperationLimitError("entries", this.#limits.entries);
 		}
 	}
@@ -159,7 +268,7 @@ export class PublicationNamespace {
 	}
 
 	async readName(name: string, expected?: OperationKey): Promise<StoredOperation | undefined> {
-		const stored = await this.readNamedRecord(name, expected);
+		const stored = await this.#readNamedRecord(await this.directory(), name, expected);
 		return stored?.record;
 	}
 
@@ -167,7 +276,14 @@ export class PublicationNamespace {
 		name: string,
 		expected?: OperationKey,
 	): Promise<{ readonly record: StoredOperation; readonly bytes: number } | undefined> {
-		const directory = await this.directory();
+		return this.#readNamedRecord(await this.directory(), name, expected);
+	}
+
+	async #readNamedRecord(
+		directory: ManagedDirectory,
+		name: string,
+		expected?: OperationKey,
+	): Promise<{ readonly record: StoredOperation; readonly bytes: number } | undefined> {
 		const verify = await directory.file(name);
 		const stored = await readAtomicText(directory.path, name, this.#limits.recordBytes, {}, this.#io);
 		await verify?.();
@@ -191,6 +307,8 @@ export class PublicationNamespace {
 					dataFields(dataFields(value).get("request")).get("mode") === "copy"
 						? decodeCopyAttachmentRecord(value, expected, this.#root.fileLimits)
 						: decodeReferenceAttachmentRecord(value, expected);
+			} else if (kind === "capture-cleanup") {
+				record = decodeCaptureCleanupRecord(value, expected, this.#root.fileLimits);
 			} else {
 				record = decodeStoredPublicationRecord(value, expected, this.#root.modelLimits);
 			}
@@ -257,8 +375,278 @@ export class PublicationNamespace {
 		return record;
 	}
 
+	async installCaptureCleanup(
+		proposal: CaptureCleanupProposal,
+		scope: LockScope,
+		identify: IdentifyCleanupStage,
+		commit: CaptureCleanupCommit,
+	): Promise<PendingCaptureCleanup> {
+		const directory = await this.directory();
+		const { capture, record: path } = this.#root.operationPaths(proposal.operation);
+		const name = basename(path);
+		const digest = operationKeyDigest(proposal.operation);
+		const reserveName = captureCleanupCompletionName(digest);
+		const reserve = join(directory.path, reserveName);
+		const stagingName = `${captureCleanupStagePrefix}${digest}${captureCleanupStageSuffix}`;
+		const staging = join(directory.path, stagingName);
+		const names = await directory.names(this.#limits.entries);
+		if (names.includes(basename(capture))) {
+			throw new PublicationPartialOperationError();
+		}
+		const options = scope.signal ? { signal: scope.signal } : {};
+		const verifyStaging = await directory.file(stagingName);
+		if (verifyStaging) {
+			const verifyCompletion = await directory.file(reserveName);
+			if (!verifyCompletion) {
+				throw new PublicationPartialOperationError();
+			}
+			const intent: { opened?: CleanupStageIdentity } = {};
+			const staged = await readAtomicText(
+				directory.path,
+				stagingName,
+				this.#limits.recordBytes,
+				{
+					...options,
+					checkOpened: async (handle) => {
+						intent.opened = await identify(staging, handle, false);
+					},
+				},
+				this.#io,
+			);
+			const opened = await this.#readCompletionStage(reserve, constants.O_RDONLY, (handle) =>
+				identify(reserve, handle, true),
+			);
+			const bound = bindCaptureCleanupProposal(proposal, opened.digest);
+			if (!intent.opened || staged.status !== "found" || staged.text !== JSON.stringify(bound)) {
+				throw new PublicationPartialOperationError();
+			}
+			this.#checkCapacity(names, digest, stagingName);
+			await directory.file(name);
+			await verifyCleanupStage(verifyCompletion, opened);
+			await verifyCleanupStage(verifyStaging, intent.opened);
+			await this.#commitCaptureCleanup(directory, bound, scope, commit, (rename) => {
+				rename(staging, path);
+			});
+			await directory.verify();
+			return bound;
+		}
+		if (names.includes(reserveName)) {
+			throw new PublicationPartialOperationError();
+		}
+		this.#checkCapacity(names, digest);
+		await directory.file(name);
+		const io = this.#io ?? nodeAtomicFileIo;
+		const handle = await io.open(
+			reserve,
+			constants.O_RDWR | constants.O_NOFOLLOW | constants.O_CREAT | constants.O_EXCL,
+			0o600,
+		);
+		const owned: { reserve?: CleanupStageIdentity; intent?: CleanupStageIdentity } = {};
+		let mayHaveCommitted = false;
+		try {
+			const opened = await withClosedHandle(handle, async () => {
+				const identified = await identify(reserve, handle, true);
+				owned.reserve = identified;
+				return identified;
+			});
+			const bound = bindCaptureCleanupProposal(proposal, opened.digest);
+			if (!(await this.#ownsCleanupStage(directory, reserveName, opened))) {
+				throw new UnsafeStoreEntryError(reserve);
+			}
+			await this.#commitCaptureCleanup(
+				directory,
+				bound,
+				scope,
+				commit,
+				(rename) =>
+					finaliseAtomicText(
+						directory.path,
+						name,
+						JSON.stringify(bound),
+						rename,
+						{
+							...options,
+							stagingName,
+							// The intent and reserve must outlive an ambiguous rename until its head is checked.
+							retainStageOnFailure: true,
+							checkStaged: async (staged) => {
+								const identity = await identify(staging, staged, true);
+								owned.intent = identity;
+								return () => this.#ownsCleanupStage(directory, stagingName, identity);
+							},
+						},
+						io,
+					),
+				(possible) => {
+					mayHaveCommitted = possible;
+				},
+			);
+			await directory.verify();
+			return bound;
+		} catch (error) {
+			const primary = errorCause(error);
+			if (mayHaveCommitted) {
+				throw primary;
+			}
+			const releaseFailures: Error[] = [];
+			try {
+				let retireReserve = true;
+				if (owned.intent && (await this.#ownsCleanupStage(directory, stagingName, owned.intent))) {
+					try {
+						await io.unlink(staging);
+					} catch (unlinkError) {
+						if (!hasFileErrorCode(unlinkError, "ENOENT")) {
+							releaseFailures.push(errorCause(unlinkError));
+							// An unlink error can follow removal. Check the same admitted slot before retiring its witness.
+							const present = await directory.file(stagingName);
+							await directory.verify();
+							retireReserve = present === undefined;
+						}
+					}
+				}
+				if (retireReserve && owned.reserve && (await this.#ownsCleanupStage(directory, reserveName, owned.reserve))) {
+					await io.unlink(reserve);
+				}
+			} catch (releaseError) {
+				releaseFailures.push(errorCause(releaseError));
+			}
+			if (releaseFailures.length > 0) {
+				throw cleanupStageReleaseError(primary, releaseFailures);
+			}
+			throw primary;
+		}
+	}
+
+	async #ownsCleanupStage(directory: ManagedDirectory, name: string, opened: CleanupStageIdentity): Promise<boolean> {
+		try {
+			const verify = await directory.file(name);
+			if (!verify) {
+				return false;
+			}
+			await verifyCleanupStage(verify, opened);
+			return true;
+		} catch (error) {
+			if (error instanceof UnsafeStoreEntryError) {
+				return false;
+			}
+			throw errorCause(error);
+		}
+	}
+
+	async #commitCaptureCleanup(
+		directory: ManagedDirectory,
+		record: CaptureCleanupRecord,
+		scope: LockScope,
+		commit: CaptureCleanupCommit,
+		write: (rename: RenameCaptureCleanup) => Promise<unknown> | void,
+		markPossibleCommit?: (possible: boolean) => void,
+	): Promise<void> {
+		let renameFailed = false;
+		try {
+			await write((temporary, path) => {
+				checkTreeCancellation(path, scope.signal);
+				markPossibleCommit?.(true);
+				try {
+					commit.rename(temporary, path);
+				} catch (error) {
+					renameFailed = true;
+					throw errorCause(error);
+				}
+				commit.remember(record);
+			});
+		} catch (error) {
+			const primary = errorCause(error);
+			if (!renameFailed) {
+				throw primary;
+			}
+			// Inspect the original admitted namespace even if cancellation accompanied the rename error.
+			const { record: path } = this.#root.operationPaths(record.operation);
+			const [head] = await Promise.allSettled([this.#readNamedRecord(directory, basename(path), record.operation)]);
+			if (head.status === "rejected") {
+				throw cleanupRenameRecoveryError(primary, head.reason);
+			}
+			const stored = head.value?.record;
+			if (stored === undefined) {
+				markPossibleCommit?.(false);
+			} else if (stored.kind === "capture-cleanup" && JSON.stringify(stored) === JSON.stringify(record)) {
+				commit.remember(stored);
+			}
+			throw primary;
+		}
+	}
+
+	async #readCompletionStage(
+		path: string,
+		access: number,
+		inspect: (handle: AtomicFileHandle) => Promise<CleanupStageIdentity>,
+	): Promise<CleanupStageIdentity> {
+		const io = this.#io ?? nodeAtomicFileIo;
+		const handle = await io.open(path, access | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		return withClosedHandle(handle, () => inspect(handle));
+	}
+
+	async verifyCaptureCleanupCompletion(record: PendingCaptureCleanup, identify: IdentifyCleanupStage): Promise<void> {
+		const directory = await this.directory();
+		const reserveName = captureCleanupCompletionName(operationKeyDigest(record.operation));
+		const reserve = join(directory.path, reserveName);
+		const verify = await directory.file(reserveName);
+		if (!verify) {
+			throw new PublicationPartialOperationError();
+		}
+		// Prove write access and that any interrupted write can be resumed without truncation.
+		const opened = await this.#readCompletionStage(reserve, constants.O_RDWR, async (handle) => {
+			const identity = await identify(reserve, handle, false);
+			if (record.completionStage !== identity.digest) {
+				throw new PublicationPartialOperationError();
+			}
+			const text = JSON.stringify(completedCaptureCleanup(record));
+			await requireCompletionPrefix(handle, Buffer.from(text));
+			return identity;
+		});
+		await verifyCleanupStage(verify, opened);
+	}
+
+	async completeCaptureCleanup(
+		record: PendingCaptureCleanup,
+		scope: LockScope,
+		identify: IdentifyCleanupStage,
+		commit: CaptureCleanupCommit,
+	): Promise<void> {
+		const complete = completedCaptureCleanup(record);
+		const directory = await this.directory();
+		const { record: path } = this.#root.operationPaths(record.operation);
+		const reserveName = captureCleanupCompletionName(operationKeyDigest(record.operation));
+		const reserve = join(directory.path, reserveName);
+		await directory.file(basename(path));
+		const verify = await directory.file(reserveName);
+		if (!verify) {
+			throw new PublicationPartialOperationError();
+		}
+		await this.#commitCaptureCleanup(directory, complete, scope, commit, (rename) =>
+			finaliseReservedAtomicText(
+				directory.path,
+				basename(path),
+				reserveName,
+				JSON.stringify(complete),
+				rename,
+				{
+					...(scope.signal ? { signal: scope.signal } : {}),
+					checkOpened: async (handle) => {
+						const opened = await identify(reserve, handle, false);
+						if (opened.digest !== record.completionStage) {
+							throw new PublicationPartialOperationError();
+						}
+						return () => verifyCleanupStage(verify, opened);
+					},
+				},
+				this.#io,
+			),
+		);
+		await directory.verify();
+	}
+
 	async write(
-		record: StoredOperation,
+		record: Exclude<StoredOperation, CaptureCleanupRecord>,
 		scope: LockScope,
 		finalise?: (temporary: string, path: string) => void,
 	): Promise<void> {
@@ -268,9 +656,11 @@ export class PublicationNamespace {
 		}
 		const directory = await this.directory();
 		const name = basename(this.#root.operationPaths(record.operation).record);
-		this.#checkCapacity(await directory.names(this.#limits.entries), operationKeyDigest(record.operation));
-		await directory.file(name);
+		const digest = operationKeyDigest(record.operation);
+		const names = await directory.names(this.#limits.entries);
 		const options = scope.signal ? { signal: scope.signal } : {};
+		this.#checkCapacity(names, digest);
+		await directory.file(name);
 		await (finalise
 			? finaliseAtomicText(directory.path, name, text, finalise, options, this.#io)
 			: replaceAtomicText(directory.path, name, text, options, this.#io));

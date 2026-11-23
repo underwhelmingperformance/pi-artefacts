@@ -1,7 +1,7 @@
 /// <reference lib="esnext.error" />
 
 import { randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 import type { CommittedBinding } from "../domain/binding-create.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
@@ -25,8 +25,9 @@ import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { BindingCreateGate, BindingCreateOptions } from "./binding-creates.ts";
 import { Drafts } from "./drafts.ts";
 import { errorCause, LockCancelledError } from "./errors.ts";
-import type { KernelLock, LockScope } from "./kernel-lock.ts";
-import { ManagedDirectory } from "./managed-descendants.ts";
+import type { LockScope } from "./kernel-lock.ts";
+import { acquireManagedLock } from "./managed-lock.ts";
+import type { AcquiredManagedLock } from "./managed-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	isCopyAttachment,
@@ -68,11 +69,6 @@ function isDeferredOriginFailure(value: unknown, local: Readonly<Error>): boolea
 	} catch {
 		return false;
 	}
-}
-
-interface AcquiredCopyLock {
-	readonly native: KernelLock;
-	readonly verify: () => Promise<void>;
 }
 
 function missingCapture(value: unknown): boolean {
@@ -160,7 +156,7 @@ export class CopyAttachments {
 					throw retry.failure;
 				}
 			};
-			const ownership: { lock?: AcquiredCopyLock } = {};
+			const ownership: { lock?: AcquiredManagedLock } = {};
 			let fresh = false;
 			const acceptCommitted = (record: CopyAttachmentRecord): CopyAttachmentRecord => {
 				if (record.state !== "committed") {
@@ -544,35 +540,12 @@ export class CopyAttachments {
 		return stored;
 	}
 
-	async #acquireLock(path: string, admission: LockScope): Promise<AcquiredCopyLock> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		const locks = await ancestor.child("locks");
-		const before = await locks.file(basename(path));
-		const native = await this.#root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
-		try {
-			await before?.();
-			const verifyFile = await locks.file(basename(path));
-			if (!verifyFile) {
-				throw new InputValidationError("Missing copy attachment lock");
-			}
-			return {
-				native,
-				verify: async () => {
-					await verifyFile();
-					await locks.verify();
-				},
-			};
-		} catch (error) {
-			const [released] = await Promise.allSettled([Promise.try(() => native.close())]);
-			if (released.status === "rejected") {
-				throw referenceFailure(error, released.reason, "COPY lock admission and release failed");
-			}
-			throw errorCause(error);
-		}
+	#acquireLock(path: string, admission: LockScope): Promise<AcquiredManagedLock> {
+		return acquireManagedLock(this.#root, path, admission.signal ? { signal: admission.signal } : {});
 	}
 
 	async #locked<Output>(
-		lock: string | AcquiredCopyLock,
+		lock: string | AcquiredManagedLock,
 		admission: LockScope,
 		use: (scope: LockScope) => Promise<Output>,
 		recover: (failure: unknown, allowRefresh?: boolean) => Promise<Output>,

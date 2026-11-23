@@ -1,10 +1,11 @@
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, opendir } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
-import { errorCause, StorageIoError } from "./errors.ts";
+import { errorCause, LockCancelledError, StorageIoError } from "./errors.ts";
 
 export interface ManagedDirectoryHandle {
 	readonly read: () => Promise<{ readonly name: string } | undefined>;
@@ -14,13 +15,13 @@ export interface ManagedDirectoryHandle {
 export interface ManagedDirectoryIo {
 	readonly lstat: (
 		path: string,
-	) => Promise<Pick<Stats, "dev" | "ino" | "mode" | "nlink" | "isDirectory" | "isFile" | "isSymbolicLink">>;
+	) => Promise<Pick<BigIntStats, "dev" | "ino" | "mode" | "nlink" | "isDirectory" | "isFile" | "isSymbolicLink">>;
 	readonly mkdir: (path: string, options: { readonly mode: number }) => Promise<void>;
 	readonly opendir: (path: string, options: { readonly bufferSize: number }) => Promise<ManagedDirectoryHandle>;
 }
 
 export const nodeManagedDirectoryIo: ManagedDirectoryIo = {
-	lstat,
+	lstat: (path) => lstat(path, { bigint: true }),
 	mkdir,
 	opendir: async (path, options) => {
 		const directory = await opendir(path, options);
@@ -42,14 +43,14 @@ export class ManagedEntryLimitError extends Error {
 
 interface EntryIdentity {
 	readonly path: string;
-	readonly device: number;
-	readonly inode: number;
+	readonly device: bigint;
+	readonly inode: bigint;
 	readonly directory: boolean;
 }
 
 async function inspect(
 	path: string,
-	device: number,
+	device: bigint,
 	directory: boolean,
 	io: ManagedDirectoryIo,
 ): Promise<EntryIdentity> {
@@ -58,8 +59,8 @@ async function inspect(
 		if (
 			info.isSymbolicLink() ||
 			info.dev !== device ||
-			(info.mode & 0o077) !== 0 ||
-			(directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)
+			(info.mode & 0o077n) !== 0n ||
+			(directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1n)
 		) {
 			throw new UnsafeStoreEntryError(path);
 		}
@@ -133,7 +134,7 @@ export class ManagedDirectory {
 		return new ManagedDirectory([...this.#entries, entry], path, this.#io);
 	}
 
-	async file(name: string): Promise<(() => Promise<void>) | undefined> {
+	async file(name: string): Promise<((opened?: RuntimeLeaseFileIdentity) => Promise<void>) | undefined> {
 		const path = this.#childPath(name);
 		const [parent] = this.#entries;
 		if (!parent) {
@@ -142,9 +143,12 @@ export class ManagedDirectory {
 		await this.verify();
 		try {
 			const entry = await inspect(path, parent.device, false, this.#io);
-			return async () => {
+			return async (opened) => {
 				await this.verify();
 				await verify(entry, this.#io);
+				if (opened && (opened.device !== String(entry.device) || opened.inode !== String(entry.inode))) {
+					throw new UnsafeStoreEntryError(path);
+				}
 			};
 		} catch (error) {
 			if (error instanceof StorageIoError && hasFileErrorCode(error.cause, "ENOENT")) {
@@ -162,11 +166,22 @@ export class ManagedDirectory {
 		return names;
 	}
 
-	async inspectEntries(maximum: number, inspectEntry: (name: string) => void | Promise<void>): Promise<void> {
+	async inspectEntries(
+		maximum: number,
+		inspectEntry: (name: string) => void | Promise<void>,
+		signal?: Readonly<AbortSignal>,
+	): Promise<void> {
 		if (!Number.isSafeInteger(maximum) || maximum < 1) {
 			throw new RangeError("Managed directory inspection requires a positive safe entry limit");
 		}
+		const checkCancellation = () => {
+			if (signal?.aborted === true) {
+				throw new LockCancelledError(this.path);
+			}
+		};
+		checkCancellation();
 		await this.verify();
+		checkCancellation();
 		const directory = await Promise.try(() => this.#io.opendir(this.path, { bufferSize: 32 })).catch(
 			(error: unknown) => {
 				throw new StorageIoError(this.path, errorCause(error));
@@ -176,9 +191,11 @@ export class ManagedDirectory {
 		let count = 0;
 		try {
 			while (true) {
+				checkCancellation();
 				const entry = await Promise.try(() => directory.read()).catch((error: unknown) => {
 					throw new StorageIoError(this.path, errorCause(error));
 				});
+				checkCancellation();
 				if (!entry) {
 					break;
 				}
@@ -202,7 +219,9 @@ export class ManagedDirectory {
 		if (failures[0]) {
 			throw failures[0];
 		}
+		checkCancellation();
 		await this.verify();
+		checkCancellation();
 	}
 
 	#childPath(name: string): string {

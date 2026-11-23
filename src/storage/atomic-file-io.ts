@@ -1,4 +1,5 @@
 import { lstatSync, renameSync } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { lstat, open, rename, unlink } from "node:fs/promises";
 
 export interface AtomicFileStat {
@@ -8,7 +9,9 @@ export interface AtomicFileStat {
 }
 
 export interface AtomicFileHandle {
+	readonly fd: number;
 	readonly stat: () => Promise<AtomicFileStat>;
+	readonly statBigInt: () => Promise<BigIntStats>;
 	readonly read: (
 		buffer: Readonly<Uint8Array>,
 		offset: number,
@@ -39,7 +42,9 @@ export const nodeAtomicFileIo: AtomicFileIo = {
 	open: async (path, flags, mode) => {
 		const handle = await open(path, flags, mode);
 		return {
+			fd: handle.fd,
 			stat: () => handle.stat(),
+			statBigInt: () => handle.stat({ bigint: true }),
 			read: (buffer, offset, length, position) => handle.read(buffer, offset, length, position),
 			write: (buffer, offset, length, position) => handle.write(buffer, offset, length, position),
 			close: () => handle.close(),
