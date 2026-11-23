@@ -115,6 +115,13 @@ export function registerNativePiAuthoring(
 			}
 			return runtime.backupAppData(ctx, input, present);
 		},
+		(ctx) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.admitCaptureCleanup(ctx);
+		},
 	);
 	const appDataBackup = options.composition?.appDataBackup;
 	const staticPreview = options.composition?.staticPreview;

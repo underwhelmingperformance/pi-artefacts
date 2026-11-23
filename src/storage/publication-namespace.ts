@@ -93,6 +93,7 @@ type RenameCaptureCleanup = (temporary: string, path: string) => void;
 interface CaptureCleanupCommit {
 	readonly rename: RenameCaptureCleanup;
 	readonly remember: (record: CaptureCleanupRecord) => void;
+	readonly requireCommitAuthority?: () => void;
 }
 
 export interface PublicationOperationLimits {
@@ -141,8 +142,8 @@ export class PublicationOperationLimitError extends Error {
 	override readonly name = "PublicationOperationLimitError";
 	readonly kind: "entries" | "recordBytes";
 	readonly maximum: number;
-	constructor(kind: PublicationOperationLimitError["kind"], maximum: number) {
-		super("Publication operation capacity is full");
+	constructor(kind: PublicationOperationLimitError["kind"], maximum: number, options?: Readonly<ErrorOptions>) {
+		super("Publication operation capacity is full", options);
 		this.kind = kind;
 		this.maximum = maximum;
 	}
@@ -650,6 +651,7 @@ export class PublicationNamespace {
 		let renameFailed = false;
 		try {
 			await write((temporary, path) => {
+				commit.requireCommitAuthority?.();
 				checkTreeCancellation(path, scope.signal);
 				markPossibleCommit?.(true);
 				try {

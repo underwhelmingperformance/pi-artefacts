@@ -22,7 +22,7 @@ import type {
 } from "../domain/capture-cleanup.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import { operationKeyDigest } from "../domain/storage-model.ts";
+import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileHandle, AtomicFileIo } from "./atomic-file-io.ts";
@@ -31,6 +31,7 @@ import { nodeCaptureCleanupTreeIo, planCaptureTree, removeCapturePayload } from 
 import type { CaptureCleanupTreeIo } from "./capture-cleanup-tree.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope, PostDrainRecovery } from "./kernel-lock.ts";
+import { ManagedEntryLimitError } from "./managed-descendants.ts";
 import { acquireManagedLock } from "./managed-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
@@ -47,7 +48,7 @@ import type { StoreRoot } from "./store-root.ts";
 
 export class CaptureCleanupConflictError extends Error {
 	override readonly name = "CaptureCleanupConflictError";
-	readonly reason: "ineligible" | "operation" | "target" | "plan";
+	readonly reason: "ineligible" | "operation" | "target" | "plan" | "competing-target";
 	constructor(reason: CaptureCleanupConflictError["reason"]) {
 		super("Cannot use capture cleanup evidence for this operation");
 		this.reason = reason;
@@ -76,6 +77,10 @@ function planOf(record: CaptureCleanupPlan): CaptureCleanupPlan {
 	return structuredClone({ operation, target, root, bytes, captureDigest, digest });
 }
 
+function receiptOf(record: CaptureCleanupRecord): CaptureCleanupReceipt {
+	return { ...planOf(record), deletion: record.deletion };
+}
+
 function requirePlan(plan: CaptureCleanupPlan, record: CaptureCleanupPlan): void {
 	if (JSON.stringify(plan) !== JSON.stringify(planOf(record))) {
 		throw new CaptureCleanupConflictError("plan");
@@ -100,7 +105,7 @@ export class CaptureCleanup {
 
 	plan(value: unknown, signal?: Readonly<AbortSignal>): Promise<CaptureCleanupPlan> {
 		const request = parseCaptureCleanupRequest(value);
-		return this.#withTarget(request, signal, async (scope) => {
+		return this.#withTarget(request.target, signal, async (scope) => {
 			const { copy, committed } = await this.#operations(scope, (namespaceScope) =>
 				this.#candidate(request, namespaceScope),
 			);
@@ -111,11 +116,57 @@ export class CaptureCleanup {
 		});
 	}
 
+	/** Recover only an existing canonical intent for this target; neither a receipt nor a new ID grants authority. */
+	recover(
+		value: unknown,
+		requireRecoveryAuthority: () => void,
+		signal?: Readonly<AbortSignal>,
+	): Promise<CaptureCleanupOutcome | undefined> {
+		const target = parseOperationKey(value);
+		let outcome: CaptureCleanupOutcome | undefined = undefined;
+		const remember = (record: CaptureCleanupRecord) => {
+			outcome = { receipt: receiptOf(record) };
+		};
+		return this.#withTarget<CaptureCleanupOutcome | undefined>(
+			target,
+			signal,
+			async (scope) => {
+				const { copy: retired, committed } = await this.#operations(scope, async (namespaceScope) => {
+					const copy = await this.#copy(target);
+					const found: { committed?: CaptureCleanupRecord } = {};
+					await this.#eachCleanupForTarget(operationKeyDigest(target), namespaceScope, (record) => {
+						if (found.committed) {
+							throw new CaptureCleanupConflictError("target");
+						}
+						this.#requireCommittedTarget(record, copy);
+						found.committed = record;
+					});
+					requireRecoveryAuthority();
+					if (found.committed) {
+						remember(found.committed);
+					}
+					return { copy, ...found };
+				});
+				if (committed) {
+					await this.#finish(committed, retired, scope, remember, requireRecoveryAuthority);
+				}
+				return outcome;
+			},
+			(failure) => {
+				if (!outcome) {
+					throw errorCause(failure);
+				}
+				return { ...outcome, failure };
+			},
+		);
+	}
+
 	/** A fresh mutation needs approval of the displayed digest. An exact committed replay needs no new approval. */
 	async apply(
 		value: unknown,
 		confirm: (plan: CaptureCleanupPlan) => string | false | Promise<string | false>,
 		signal?: Readonly<AbortSignal>,
+		requireCommitAuthority?: () => void,
 	): Promise<CaptureCleanupOutcome | undefined> {
 		const plan = parseCaptureCleanupPlan(value);
 		if (plan.root !== this.#root.path || typeof confirm !== "function") {
@@ -123,11 +174,11 @@ export class CaptureCleanup {
 		}
 		const outcome: { receipt?: CaptureCleanupReceipt } = {};
 		const remember = (record: CaptureCleanupRecord) => {
-			outcome.receipt = { ...planOf(record), deletion: record.deletion };
+			outcome.receipt = receiptOf(record);
 		};
 		const attempt = (approved: boolean) =>
 			this.#withTarget<CaptureCleanupAttempt>(
-				plan,
+				plan.target,
 				signal,
 				async (scope) => {
 					const { copy, committed } = await this.#operations(scope, (namespaceScope) =>
@@ -137,7 +188,8 @@ export class CaptureCleanup {
 						}),
 					);
 					if (committed) {
-						await this.#finish(committed, copy, scope, remember);
+						requireCommitAuthority?.();
+						await this.#finish(committed, copy, scope, remember, requireCommitAuthority);
 						return {};
 					}
 					const proposed = await this.#propose(plan, copy, scope);
@@ -153,9 +205,10 @@ export class CaptureCleanup {
 						return this.#namespace.installCaptureCleanup(proposed, namespaceScope, this.#identifyStage, {
 							rename: this.#rename,
 							remember,
+							...(requireCommitAuthority === undefined ? {} : { requireCommitAuthority }),
 						});
 					});
-					await this.#finish(installed, copy, scope, remember);
+					await this.#finish(installed, copy, scope, remember, requireCommitAuthority);
 					return {};
 				},
 				(failure) => {
@@ -241,36 +294,66 @@ export class CaptureCleanup {
 			throw new CaptureCleanupConflictError("operation");
 		}
 		if (named) {
-			if (
-				named.copyDigest !== copy.digest ||
-				named.captureDigest !== copy.inventory.digest ||
-				named.bytes !== copy.inventory.totalBytes ||
-				captureCleanupProofSlots(named.proof) !== captureCleanupPayloadLayout(copy.inventory).slots
-			) {
-				throw new CaptureCleanupConflictError("target");
-			}
+			this.#requireCommittedTarget(named, copy);
 			rememberCommitted?.(named);
 		}
-		const own = operationKeyDigest(request.operation);
-		checkTreeCancellation(path, scope.signal);
+		await this.#eachCleanupForTarget(
+			target,
+			scope,
+			(record) => {
+				if (rememberCommitted && !named) {
+					this.#requireCommittedTarget(record, copy);
+					throw new CaptureCleanupConflictError("competing-target");
+				}
+				throw new CaptureCleanupConflictError("target");
+			},
+			`${operationKeyDigest(request.operation)}.json`,
+		);
+		return named ? { copy, committed: named } : { copy };
+	}
+
+	#requireCommittedTarget(record: CaptureCleanupRecord, copy: RetiredDraftCopy): void {
+		if (
+			record.root !== this.#root.path ||
+			record.copyDigest !== copy.digest ||
+			record.captureDigest !== copy.inventory.digest ||
+			record.bytes !== copy.inventory.totalBytes ||
+			captureCleanupProofSlots(record.proof) !== captureCleanupPayloadLayout(copy.inventory).slots
+		) {
+			throw new CaptureCleanupConflictError("target");
+		}
+	}
+
+	async #eachCleanupForTarget(
+		targetDigest: string,
+		scope: LockScope,
+		visit: (record: CaptureCleanupRecord) => void,
+		exclude?: string,
+	): Promise<void> {
+		checkTreeCancellation(this.#root.paths.operations, scope.signal);
 		const directory = await this.#namespace.directory();
-		await directory.inspectEntries(
+		const scan = directory.inspectEntries(
 			this.#limits.entries,
 			async (name) => {
-				if (!/^[\da-f]{64}\.json$/u.test(name) || name === `${own}.json`) {
+				if (!/^[\da-f]{64}\.json$/u.test(name) || name === exclude) {
 					return;
 				}
 				const record = await this.#namespace.readName(name);
 				if (!record) {
 					throw new PublicationOperationMissingError();
 				}
-				if (record.kind === "capture-cleanup" && operationKeyDigest(record.target) === target) {
-					throw new CaptureCleanupConflictError("target");
+				if (record.kind === "capture-cleanup" && operationKeyDigest(record.target) === targetDigest) {
+					visit(record);
 				}
 			},
 			scope.signal,
 		);
-		return named ? { copy, committed: named } : { copy };
+		await scan.catch((error: unknown) => {
+			if (error instanceof ManagedEntryLimitError && error.path === directory.path) {
+				throw new PublicationOperationLimitError("entries", this.#limits.entries, { cause: error });
+			}
+			throw error;
+		});
 	}
 
 	async #finish(
@@ -278,6 +361,7 @@ export class CaptureCleanup {
 		copy: RetiredDraftCopy,
 		scope: LockScope,
 		remember: (record: CaptureCleanupRecord) => void,
+		requireRecoveryAuthority?: () => void,
 	): Promise<void> {
 		if (record.deletion === "complete") {
 			return;
@@ -288,15 +372,25 @@ export class CaptureCleanup {
 			}
 			await this.#namespace.verifyCaptureCleanupCompletion(record, this.#identifyStage);
 		});
-		await removeCapturePayload(this.#root, record, copy.inventory, this.#treeIo, scope.signal);
+		requireRecoveryAuthority?.();
+		await removeCapturePayload(
+			this.#root,
+			record,
+			copy.inventory,
+			this.#treeIo,
+			scope.signal,
+			requireRecoveryAuthority,
+		);
 		await this.#operations(scope, async (namespaceScope) => {
 			const checked = await this.#candidate(record, namespaceScope);
 			if (JSON.stringify(checked.committed) !== JSON.stringify(record)) {
 				throw new CaptureCleanupConflictError("operation");
 			}
+			requireRecoveryAuthority?.();
 			await this.#namespace.completeCaptureCleanup(record, namespaceScope, this.#identifyStage, {
 				rename: this.#rename,
 				remember,
+				...(requireRecoveryAuthority === undefined ? {} : { requireCommitAuthority: requireRecoveryAuthority }),
 			});
 		});
 	}
@@ -322,20 +416,19 @@ export class CaptureCleanup {
 	};
 
 	#withTarget<Value>(
-		request: CaptureCleanupRequest,
+		target: OperationKey,
 		signal: Readonly<AbortSignal> | undefined,
 		use: (scope: LockScope) => Promise<Value>,
 		recover?: PostDrainRecovery<NoInfer<Value>>,
 	): Promise<Value> {
-		this.#root.operationPaths(request.operation);
-		const { lock } = this.#root.operationPaths(request.target);
+		const { lock } = this.#root.operationPaths(target);
 		return this.#root.run(
 			(admission) =>
 				this.#root.track(
 					admission,
 					async () => {
 						// Never acquire a lock for a fresh/reserved target; a fresh COPY can acquire its own lock under operations.lock.
-						await this.#copy(request.target);
+						await this.#copy(target);
 						return this.#locked(lock, admission, use);
 					},
 					recover,

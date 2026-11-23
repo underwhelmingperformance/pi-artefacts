@@ -79,6 +79,7 @@ async function inspectTree(
 	signal: Readonly<AbortSignal> | undefined,
 	expected?: CaptureCleanupProof,
 	phase?: "after-move",
+	requireRecoveryAuthority?: () => void,
 ): Promise<CleanupTreeInspection> {
 	const capturePath = root.operationPaths(operation).capture;
 	const { tree, slots } = captureCleanupPayloadLayout(inventory);
@@ -162,6 +163,7 @@ async function inspectTree(
 				}
 				await recheck(path, true, identity);
 				checkTreeCancellation(path, signal);
+				requireRecoveryAuthority?.();
 				await io.rmdir(path);
 			});
 			return;
@@ -190,6 +192,7 @@ async function inspectTree(
 			await verify();
 			await recheck(path, false, identity);
 			checkTreeCancellation(path, signal);
+			requireRecoveryAuthority?.();
 			await io.unlink(path);
 		});
 	};
@@ -234,10 +237,11 @@ export async function removeCapturePayload(
 	inventory: CaptureInventory,
 	io: CaptureCleanupTreeIo,
 	signal: Readonly<AbortSignal> | undefined,
+	requireRecoveryAuthority?: () => void,
 ): Promise<void> {
 	const { capture } = root.operationPaths(record.target);
 	const inspect = (phase?: "after-move") =>
-		inspectTree(root, record.target, inventory, io, signal, record.proof, phase);
+		inspectTree(root, record.target, inventory, io, signal, record.proof, phase, requireRecoveryAuthority);
 	let checked = await inspect();
 	if (checked.payload === "absent") {
 		return;
@@ -245,6 +249,7 @@ export async function removeCapturePayload(
 	if (checked.payload === "live") {
 		checkTreeCancellation(capture, signal);
 		// Under the target lock the sibling slot is absent. Moving the directory preserves each file's full identity.
+		requireRecoveryAuthority?.();
 		await io.rename(join(capture, "files"), join(capture, quarantineName));
 		checked = await inspect("after-move");
 	}

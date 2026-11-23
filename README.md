@@ -518,6 +518,28 @@ document rendering or select a pinned library catalogue.
 
 ## Retired draft-copy capture cleanup
 
+Run the cleanup command in the native Pi TUI while Pi is idle:
+
+```text
+/artefacts cleanup capture {"copyOperationId":"operation_00000000-0000-4000-8000-000000000001"}
+```
+
+Replace the example ID with `operation.operationId` from the COPY's `pi-artefacts.binding-mutation-reference` custom
+entry in the originating Pi session file. The command accepts only a retired draft COPY from unpublished inheritance in
+the active store and originating session. **Keep capture** is selected by default. Review the store, COPY operation ID,
+payload bytes and plan digest before selecting **Delete capture**. On a small terminal, use the arrow keys to page
+through the evidence. If the terminal input does not identify a fresh Select press, Pi shows **Confirm deletion**. Once
+that prompt is visible, enter both keys shown there in order (for example, Enter then `d`). Repeating either key alone
+cannot confirm deletion. Use the displayed Keep key to cancel. If deletion is interrupted, run the same command with the
+same COPY operation ID from the originating session to resume the committed cleanup without confirming again, even if no
+receipt was shown. A pending receipt includes the retry command. Cleanup does not remove the copied draft or append to
+the conversation.
+
+A fresh cleanup needs two operation slots (the record and its completion reserve) in addition to the shared staging
+slot. If the configured slot limit leaves no room, ask the host operator to increase it. An uncommitted attempt,
+including one with a staged intent, still requires fresh approval. A committed cleanup reuses its reserved slots and can
+resume when the namespace is at capacity.
+
 `CaptureCleanup` in `src/storage/capture-cleanup.ts` retires the retained payload of a committed draft-source COPY.
 Cleanup requires filesystem-reported birth times for the store root and every checked entry. On Linux, the current
 backend requires glibc's `libc.so.6` with the `statx` symbol, and `statx` must report `STATX_BTIME`. On macOS, the

@@ -21,7 +21,12 @@ import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
 import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
-import type { AppDataBackupPresentation, AppDataInspectionPresentation } from "./authoring-runtime.ts";
+import type {
+	AdmittedCaptureCleanup,
+	AppDataBackupPresentation,
+	AppDataInspectionPresentation,
+} from "./authoring-runtime.ts";
+import { captureCleanupCommand } from "./capture-cleanup-command.ts";
 import { publishedContentUsageCommand } from "./published-content-usage-command.ts";
 import type { PublishedContentUsageClient, PublishedContentUsageResult } from "./published-content-usage-command.ts";
 
@@ -274,11 +279,12 @@ export function registerArtefactConfigurationCommand(
 		input: unknown,
 		present: AppDataBackupPresentation,
 	) => Promise<void>,
+	admitCaptureCleanup: (ctx: ReadonlyDeep<ExtensionCommandContext>) => AdmittedCaptureCleanup,
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (text === "gallery" || text.startsWith("gallery ")) {
@@ -293,6 +299,11 @@ export function registerArtefactConfigurationCommand(
 				await appDataBackupCommand(text.slice("data-backup".length).trim(), ctx, (input, present) =>
 					backupAppData(ctx, input, present),
 				);
+				return;
+			}
+			const captureCleanup = "cleanup capture";
+			if (text === captureCleanup || text.startsWith(`${captureCleanup} `)) {
+				await captureCleanupCommand(text.slice(captureCleanup.length).trim(), ctx, () => admitCaptureCleanup(ctx));
 				return;
 			}
 			const list = text === "list" || text.startsWith("list ");

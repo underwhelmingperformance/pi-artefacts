@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { clearTimeout, setTimeout } from "node:timers";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
+import type { ReadonlyDeep } from "type-fest";
 
 import type {
 	ArtefactSummary,
@@ -25,11 +26,12 @@ import { appDataBackupRequest, appDataBackupSnapshot } from "../domain/app-data-
 import { appDataInspectionSelection } from "../domain/app-data-selection.ts";
 import type { AppDataSelection } from "../domain/app-data-selection.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
+import type { CaptureCleanupPlan } from "../domain/capture-cleanup.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationRecordId } from "../domain/publication.ts";
 import type { PublicationRecord } from "../domain/publication.ts";
 import { sameReference } from "../domain/retained-reference.ts";
-import { operationKeyDigest } from "../domain/storage-model.ts";
+import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { loadOfflineLibraries } from "../offline-libraries/catalogue.ts";
 import { AppDataAuthorityError, AppDataService } from "../service/app-data-service.ts";
@@ -55,6 +57,8 @@ import { AppDataBackups } from "../storage/app-data-backup.ts";
 import type { AppDataBackupIo, AppDataBackupReceipt } from "../storage/app-data-backup.ts";
 import { AppDataStore } from "../storage/app-data-store.ts";
 import type { AtomicFileIo } from "../storage/atomic-file-io.ts";
+import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
+import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import type { ManagedDirectoryIo } from "../storage/managed-descendants.ts";
@@ -75,6 +79,7 @@ import {
 	inheritanceConsumer,
 	inheritanceOperation,
 	sourceAdopted,
+	UNPUBLISHED_INHERITANCE_CONSUMER,
 } from "./binding-inheritance.ts";
 import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
 import { PiPublicationRegistryAppend } from "./publication-registry.ts";
@@ -143,6 +148,15 @@ export type PiAuthoringService = Pick<
 >;
 
 export type PiAuthoringProjector = Pick<PiActiveBranchBindingProjection, "project">;
+
+export interface AdmittedCaptureCleanup {
+	readonly signal: AbortSignal;
+	readonly requireOrigin: () => void;
+	readonly run: (
+		copyOperationId: OperationId,
+		confirm: (plan: CaptureCleanupPlan) => Promise<string | false>,
+	) => Promise<CaptureCleanupOutcome | undefined>;
+}
 
 export interface AppDataInspectionPresentation {
 	readonly success: (inspection: AppDataInspection) => void;
@@ -230,6 +244,19 @@ function registryCurrent(checked: PiRegistryBranch, current: PiRegistryBranch): 
 		);
 }
 
+// Pre-commit retries address the same staged intent and completion reserve by this key.
+function captureCleanupOperationKey(target: OperationKey): OperationKey {
+	const hash = createHash("sha256")
+		.update("pi-artefacts:native-capture-cleanup-operation:v1\0")
+		.update(operationKeyDigest(target))
+		.digest();
+	hash.writeUInt8((hash.readUInt8(6) & 0x0f) | 0x80, 6);
+	hash.writeUInt8((hash.readUInt8(8) & 0x3f) | 0x80, 8);
+	const hex = hash.toString("hex", 0, 16);
+	const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+	return parseOperationKey({ ...target, operationId: `operation_${uuid}` });
+}
+
 /** Owns one SDK runtime lifetime; branch replacements revoke clients, not canonical operations. */
 export class PiAuthoringRuntime {
 	readonly #pi: AuthoringPi;
@@ -252,7 +279,7 @@ export class PiAuthoringRuntime {
 	>();
 	readonly #onDiagnostic: ((error: Readonly<Error>) => void | Promise<void>) | undefined;
 	#clients = new AbortController();
-	#appDataCommands = new AbortController();
+	#uiCommands = new AbortController();
 	#revision = 0;
 	#admissionOrder = 0;
 	#ready = false;
@@ -305,8 +332,8 @@ export class PiAuthoringRuntime {
 		this.#ready = false;
 		this.#revision += 1;
 		const revision = this.#revision;
-		const commands = this.#appDataCommands;
-		this.#appDataCommands = new AbortController();
+		const commands = this.#uiCommands;
+		this.#uiCommands = new AbortController();
 		commands.abort();
 		const branch = branchOf(this.#ctx);
 		if (replace || this.#admittedBranch === undefined) {
@@ -536,9 +563,137 @@ export class PiAuthoringRuntime {
 		};
 	}
 
+	admitCaptureCleanup(
+		ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>,
+	): AdmittedCaptureCleanup {
+		if (this.#lifetime.signal.aborted || !this.#ready) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const { sessionManager, signal: callerSignal, ui } = ctx;
+		const hostSignal = this.#ctx.signal;
+		const signal = AbortSignal.any([
+			this.#lifetime.signal,
+			this.#clients.signal,
+			this.#uiCommands.signal,
+			...(callerSignal ? [callerSignal] : []),
+			...(hostSignal ? [hostSignal] : []),
+		]);
+		const origin = branchOf(ctx);
+		const revision = this.#revision;
+		const requireOrigin = (): void => {
+			if (
+				signal.aborted ||
+				!this.#ready ||
+				revision !== this.#revision ||
+				ctx.mode !== "tui" ||
+				!ctx.hasUI ||
+				ctx.ui !== ui ||
+				!ctx.isIdle() ||
+				!this.#ctx.isIdle() ||
+				ctx.signal !== callerSignal ||
+				this.#ctx.signal !== hostSignal ||
+				ctx.sessionManager !== sessionManager ||
+				this.#ctx.sessionManager !== sessionManager ||
+				this.#admittedBranch?.sessionId !== origin.sessionId
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const current = branchOf(ctx);
+			if (
+				current.leafId !== origin.leafId ||
+				current.entries.length !== origin.entries.length ||
+				!branchExtends(origin, current)
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+		};
+		requireOrigin();
+		return {
+			signal,
+			requireOrigin,
+			run: async (copyOperationId, confirm) => {
+				requireOrigin();
+				const root = await this.#root;
+				requireOrigin();
+				const target = {
+					storageId: root.identity.storageId,
+					sessionId: origin.sessionId,
+					consumerId: UNPUBLISHED_INHERITANCE_CONSUMER,
+					operationId: copyOperationId,
+				};
+				const { operationLimits, recordIo } = this.#createOptions;
+				const cleanup = new CaptureCleanup(root, {
+					...(operationLimits === undefined ? {} : { operationLimits }),
+					...(recordIo === undefined ? {} : { recordIo }),
+				});
+				const recovered = await cleanup.recover(target, requireOrigin, signal);
+				if (recovered !== undefined) {
+					return recovered;
+				}
+				const recoverConflict = async (
+					conflict: Readonly<CaptureCleanupConflictError>,
+				): Promise<CaptureCleanupOutcome | undefined> => {
+					try {
+						requireOrigin();
+						return await cleanup.recover(target, requireOrigin, signal);
+					} catch (recoveryError) {
+						const cause = errorCause(recoveryError);
+						const combined = new AggregateError(
+							[conflict, cause],
+							"Competing capture cleanup and receipt recovery failed",
+							{
+								cause,
+							},
+						);
+						throw combined;
+					}
+				};
+				requireOrigin();
+				const planned = await cleanup
+					.plan({ operation: captureCleanupOperationKey(target), target }, signal)
+					.catch(async (error: unknown) => {
+						if (!(error instanceof CaptureCleanupConflictError) || error.reason !== "target") {
+							throw error;
+						}
+						const replay = await recoverConflict(error);
+						if (replay === undefined) {
+							throw error;
+						}
+						return replay;
+					});
+				if ("receipt" in planned) {
+					return planned;
+				}
+				requireOrigin();
+				try {
+					return await cleanup.apply(
+						planned,
+						async (proposal) => {
+							requireOrigin();
+							const approval = await confirm(proposal);
+							requireOrigin();
+							return approval;
+						},
+						signal,
+						requireOrigin,
+					);
+				} catch (error) {
+					if (!(error instanceof CaptureCleanupConflictError) || error.reason !== "competing-target") {
+						throw error;
+					}
+					const replay = await recoverConflict(error);
+					if (replay === undefined) {
+						throw error;
+					}
+					return replay;
+				}
+			},
+		};
+	}
+
 	#appDataOrigin(ctx: PiRegistryContext, isCurrentUi?: () => boolean): AppDataCommandOrigin {
 		const projector = this.#projector;
-		const commandSignal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, this.#appDataCommands.signal]);
+		const commandSignal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, this.#uiCommands.signal]);
 		if (commandSignal.aborted || !this.#ready || projector === undefined) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}

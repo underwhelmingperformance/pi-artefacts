@@ -1663,7 +1663,7 @@ describe("retired COPY capture cleanup", () => {
 				}
 				await expect(outcomes).resolves.toStrictEqual([
 					{ status: "fulfilled", value: { receipt: { ...plan, deletion: "complete" } } },
-					{ status: "rejected", reason: new CaptureCleanupConflictError("target") },
+					{ status: "rejected", reason: new CaptureCleanupConflictError("competing-target") },
 				]);
 			} finally {
 				await reopened.close();

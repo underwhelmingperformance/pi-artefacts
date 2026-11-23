@@ -76,13 +76,15 @@ describe("the package contract", () => {
 		});
 	});
 
-	it("declares the adapter host as a wildcard peer with exact released development types", () => {
+	it("declares Pi's host packages as wildcard peers with exact released development versions", () => {
 		expect({
 			peers: manifest.peerDependencies,
-			developmentHost: manifest.devDependencies["@earendil-works/pi-coding-agent"],
+			developmentAgent: manifest.devDependencies["@earendil-works/pi-coding-agent"],
+			developmentTui: manifest.devDependencies["@earendil-works/pi-tui"],
 		}).toStrictEqual({
-			peers: { "@earendil-works/pi-coding-agent": "*" },
-			developmentHost: "1.5.0",
+			peers: { "@earendil-works/pi-coding-agent": "*", "@earendil-works/pi-tui": "*" },
+			developmentAgent: "1.5.0",
+			developmentTui: "1.5.0",
 		});
 	});
 
