@@ -47,12 +47,12 @@ class ControlledStoreRootDirectoryIo implements StoreRootDirectoryIo {
 
 	readonly lstat: StoreRootDirectoryIo["lstat"] = async (path) => {
 		this.#checkFailure("lstat", path);
-		const info = await lstat(path);
+		const info = await lstat(path, { bigint: true });
 		if (path !== this.#deviceMismatchPath) {
 			return info;
 		}
 		return {
-			dev: info.dev + 1,
+			dev: info.dev + 1n,
 			ino: info.ino,
 			mode: info.mode,
 			nlink: info.nlink,
@@ -231,6 +231,19 @@ describe("admitted store roots", () => {
 				expect(callback).not.toHaveBeenCalled();
 			} finally {
 				await Promise.all([controlled.close(), independent.close()]);
+			}
+		});
+	});
+
+	it("does not probe app-data metadata on shared store admission", async () => {
+		await temporaryDirectory(async (directory) => {
+			const directoryIo = new ControlledStoreRootDirectoryIo();
+			const root = await StoreRoot.open(directory, { directoryIo });
+			try {
+				directoryIo.fail("lstat", root.paths.appData, new Error("App-data stat during shared work"));
+				await expect(root.run(() => Promise.resolve("ordinary work"))).resolves.toBe("ordinary work");
+			} finally {
+				await root.close();
 			}
 		});
 	});
@@ -624,16 +637,18 @@ describe("admitted store roots", () => {
 		});
 	});
 
-	it("does not re-identify a store whose identity is missing", async () => {
+	it.each(["artefacts", "app-data"])("does not re-identify a store whose identity is missing with %s", async (name) => {
 		await temporaryDirectory(async (directory) => {
-			await mkdir(join(directory, "artefacts"), { mode: 0o700 });
-			await writeFile(join(directory, "artefacts", "evidence"), "keep");
-			await expect(StoreRoot.open(directory)).rejects.toBeInstanceOf(UnsafeStoreEntryError);
-			await expect(readFile(join(directory, "artefacts", "evidence"), "utf8")).resolves.toBe("keep");
+			const managed = join(await realpath(directory), name);
+			const evidence = join(managed, "evidence");
+			await mkdir(managed, { mode: 0o700 });
+			await writeFile(evidence, "keep");
+			await expect(StoreRoot.open(directory)).rejects.toStrictEqual(new UnsafeStoreEntryError(managed));
+			await expect(readFile(evidence, "utf8")).resolves.toBe("keep");
 		});
 	});
 
-	it.each(Array.from({ length: 15 }, (_value, index) => index))(
+	it.each(Array.from({ length: 16 }, (_value, index) => index))(
 		"recovers partial directory initialisation after %i managed directories with its installed identity",
 		async (count) => {
 			await temporaryDirectory(async (directory) => {
@@ -641,6 +656,7 @@ describe("admitted store roots", () => {
 				await writeFile(join(directory, "identity.json"), JSON.stringify(identity));
 				const names = [
 					"artefacts",
+					"app-data",
 					"drafts",
 					"reviews",
 					"libraries",

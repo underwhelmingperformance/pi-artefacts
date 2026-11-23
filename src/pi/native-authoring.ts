@@ -32,6 +32,11 @@ export interface NativePiAuthoringOptions extends Omit<
 	readonly storageRoot?: string;
 	readonly getAgentDir?: () => string;
 	readonly settingsIo?: ArtefactSettingsIo;
+	/**
+	 * For application data inspection, custom lock providers, including those on stores supplied by `openStore`,
+	 * must expose `KernelLock.ownedFileIdentity` on both `locks/app-data-<artefactId>.lock` and `locks/operations.lock`.
+	 * It must identify the held descriptor, not the current pathname; without it, inspection fails.
+	 */
 	readonly storeOptions?: StoreRootOptions;
 	readonly openStore?: (storageRoot: string) => Promise<StoreRoot>;
 }
@@ -92,6 +97,13 @@ export function registerNativePiAuthoring(
 					);
 				},
 			};
+		},
+		(ctx, input, present) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.inspectAppData(ctx, input, present);
 		},
 	);
 	const staticPreview = options.composition?.staticPreview;

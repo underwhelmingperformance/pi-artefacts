@@ -341,7 +341,101 @@ describe("managed directory instance IO", () => {
 	});
 });
 
+function pauseDirectoryEnumeration(phase: string) {
+	const paused = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const actions: string[] = [];
+	let admitted = false;
+	let closed = false;
+	const observe = async (at: string) => {
+		if (admitted) {
+			actions.push(at);
+			if (phase === at) {
+				paused.resolve();
+				await resume.promise;
+			}
+		}
+	};
+	const io: ManagedDirectoryIo = {
+		...nodeIo,
+		lstat: async (entry) => {
+			const info = await nodeIo.lstat(entry);
+			await observe(closed ? "final verification" : "verification");
+			return info;
+		},
+		opendir: async (entry, options) => {
+			const handle = await nodeIo.opendir(entry, options);
+			await observe("opendir");
+			return {
+				read: async () => {
+					const result = await handle.read();
+					await observe(result ? "read" : "eof");
+					return result;
+				},
+				close: async () => {
+					await observe("close");
+					await handle.close();
+					closed = true;
+					actions.push("closed");
+				},
+			};
+		},
+	};
+	return {
+		admit: async (path: string) => {
+			const directory = await ManagedDirectory.admit(path, io);
+			admitted = true;
+			return directory;
+		},
+		actions,
+		paused: paused.promise,
+		resume: resume.resolve,
+	};
+}
+
 describe("managed directory release", () => {
+	it.each([
+		{ phase: "verification", actions: ["verification"] },
+		{ phase: "opendir", actions: ["verification", "opendir", "close", "closed"] },
+		{ phase: "read", actions: ["verification", "opendir", "read", "close", "closed"] },
+		{ phase: "eof", actions: ["verification", "opendir", "read", "inspect:entry", "eof", "close", "closed"] },
+		{ phase: "close", actions: ["verification", "opendir", "read", "inspect:entry", "eof", "close", "closed"] },
+		{
+			phase: "final verification",
+			actions: ["verification", "opendir", "read", "inspect:entry", "eof", "close", "closed", "final verification"],
+		},
+	])("rejects after draining $phase without starting further I/O except close", async ({ phase, actions }) => {
+		await withManagedPath(async (path) => {
+			await writeFile(join(path, "entry"), "");
+			const controller = new AbortController();
+			const cancellation = new Error(`Cancelled during directory ${phase}`);
+			const fixture = pauseDirectoryEnumeration(phase);
+			const directory = await fixture.admit(path);
+			const outcome = Promise.allSettled([
+				directory.inspectEntries(
+					1,
+					(name) => {
+						fixture.actions.push(`inspect:${name}`);
+					},
+					() => {
+						controller.signal.throwIfAborted();
+					},
+				),
+			]);
+			try {
+				await expect(Promise.race([fixture.paused.then(() => "paused"), outcome])).resolves.toBe("paused");
+				controller.abort(cancellation);
+			} finally {
+				fixture.resume();
+				await outcome;
+			}
+			expect({ result: await outcome, actions: fixture.actions }).toStrictEqual({
+				result: [{ status: "rejected", reason: cancellation }],
+				actions,
+			});
+		});
+	});
+
 	it("rejects instead of returning collected names when only close fails", async () => {
 		await withFailingClose(async (directory, closed, closeError) => {
 			await expect(directory.names(2)).rejects.toStrictEqual(new StorageIoError(directory.path, closeError));

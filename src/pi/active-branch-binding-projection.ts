@@ -5,7 +5,11 @@ import pMap from "p-map";
 import type { BindingSnapshot } from "../api/types.ts";
 import type { InitialArtefact } from "../domain/publication.ts";
 import { decodeBindingSnapshot, operationKeyDigest } from "../domain/storage-model.ts";
-import type { BindingOperationReads, CommittedBindingOperation } from "../service/binding-operation-reads.ts";
+import type {
+	BindingOperationReads,
+	BindingProjectionSelection,
+	CommittedBindingOperation,
+} from "../service/binding-operation-reads.ts";
 import { runIoScope } from "../storage/kernel-lock.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
@@ -30,6 +34,13 @@ export interface PiBranchBindingProjection {
 	readonly bindings: readonly PiProjectedBinding[];
 	/** Original source identities and destinations only; these are not current-session authority. */
 	readonly inheritedSources: readonly PiProjectedBinding[];
+}
+
+const originatingBindings = new WeakSet<PiProjectedBinding>();
+
+/** Only current-session binding facts from canonical projection can prove an artefact origin. */
+export function isOriginatingBinding(projected: PiProjectedBinding): boolean {
+	return originatingBindings.has(projected);
 }
 
 export class PiBindingProjectionError extends Error {
@@ -89,7 +100,15 @@ export class PiActiveBranchBindingProjection {
 		this.#reads = reads;
 	}
 
-	project(branch: PiRegistryBranch, admission: LockScope): Promise<PiBranchBindingProjection> {
+	project(
+		branch: PiRegistryBranch,
+		admission: LockScope,
+		selection?: BindingProjectionSelection,
+	): Promise<PiBranchBindingProjection> {
+		const read = (reference: PiRegistryReference, scope: LockScope) => {
+			const input = { kind: reference.kind, operation: reference.operation };
+			return selection === undefined ? this.#reads.read(input, scope) : this.#reads.read(input, scope, selection);
+		};
 		const { sessionId, leafId } = branch;
 		const entries = branch.entries.map((entry) => ({
 			id: entry.id,
@@ -105,6 +124,7 @@ export class PiActiveBranchBindingProjection {
 				scope.signal?.throwIfAborted();
 				const earlier = new Set<string>();
 				const bindings = new Map<string, PiProjectedBinding>();
+				const origins = new Set<BindingSnapshot["id"]>();
 				const generations = new Set<string>();
 				const drafts = new Set<string>();
 				const artefacts = new Set<string>();
@@ -121,9 +141,9 @@ export class PiActiveBranchBindingProjection {
 							throw new PiBindingProjectionError("ancestry");
 						}
 						const { reference } = entry;
-						if (reference !== undefined) {
-							const fact = await this.#reads.read({ kind: reference.kind, operation: reference.operation }, scope);
-							scope.signal?.throwIfAborted();
+						const fact = reference && (await read(reference, scope));
+						scope.signal?.throwIfAborted();
+						if (reference !== undefined && fact !== undefined) {
 							checkedFact(reference, fact, earlier, sessionId);
 							const key = operationKeyDigest(reference.operation);
 							const duplicate = applied.get(key);
@@ -156,6 +176,9 @@ export class PiActiveBranchBindingProjection {
 									}
 									drafts.add(binding.draft.id);
 								}
+								if (previous === undefined && fact.initialArtefact !== undefined) {
+									origins.add(binding.id);
+								}
 								generations.add(binding.generation);
 								artefacts.add(binding.artefactId);
 								bindings.set(binding.id, {
@@ -180,12 +203,18 @@ export class PiActiveBranchBindingProjection {
 				if (parentId !== (leafId ?? undefined)) {
 					throw new PiBindingProjectionError("ancestry");
 				}
-				return structuredClone({
+				const projection = structuredClone({
 					sessionId,
 					leafId,
 					bindings: [...bindings.values()].filter((fact) => fact.reference.operation.sessionId === sessionId),
 					inheritedSources: [...bindings.values()].filter((fact) => fact.reference.operation.sessionId !== sessionId),
 				});
+				for (const projected of projection.bindings) {
+					if (origins.has(projected.binding.id)) {
+						originatingBindings.add(projected);
+					}
+				}
+				return projection;
 			}, admission.signal),
 		);
 	}

@@ -24,9 +24,12 @@ import type { CreateOrigin } from "../domain/binding-create.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationRecordId } from "../domain/publication.ts";
 import type { PublicationRecord } from "../domain/publication.ts";
+import { sameReference } from "../domain/retained-reference.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { loadOfflineLibraries } from "../offline-libraries/catalogue.ts";
+import { AppDataAuthorityError, appDataInspectionSelection, AppDataService } from "../service/app-data-service.ts";
+import type { AppDataInspection } from "../service/app-data-service.ts";
 import {
 	authoringBinding,
 	authoringPredecessor,
@@ -44,13 +47,22 @@ import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
 import type { StaticPreviewDependencies, StaticViewerOpenMode } from "../service/static-previews.ts";
+import { AppDataStore } from "../storage/app-data-store.ts";
+import type { AtomicFileIo } from "../storage/atomic-file-io.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
+import type { ManagedDirectoryIo } from "../storage/managed-descendants.ts";
 import { isDraftReservation } from "../storage/publication-commit.ts";
-import { PublicationOperationMissingError } from "../storage/publication-namespace.ts";
+import {
+	DEFAULT_PUBLICATION_OPERATION_LIMITS,
+	PublicationNamespace,
+	PublicationOperationMissingError,
+} from "../storage/publication-namespace.ts";
+import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
+import { checkedSelectedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
-import { PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
+import { isOriginatingBinding, PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import type { PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import {
 	draftInheritanceRequest,
@@ -126,10 +138,19 @@ export type PiAuthoringService = Pick<
 
 export type PiAuthoringProjector = Pick<PiActiveBranchBindingProjection, "project">;
 
+export interface AppDataInspectionPresentation {
+	readonly success: (inspection: AppDataInspection) => void;
+	readonly failure: (error: unknown) => void;
+}
+
 export interface PiAuthoringComposition {
 	readonly staticPreview?: StaticPreviewDependencies;
 	readonly createService?: (root: StoreRoot, options: AuthoringOptions) => PiAuthoringService;
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
+	readonly appDataInspection?: {
+		readonly recordIo?: AtomicFileIo;
+		readonly directoryIo?: ManagedDirectoryIo;
+	};
 }
 
 type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on">>;
@@ -201,6 +222,7 @@ export class PiAuthoringRuntime {
 	>();
 	readonly #onDiagnostic: ((error: Readonly<Error>) => void | Promise<void>) | undefined;
 	#clients = new AbortController();
+	#appDataInspections = new AbortController();
 	#revision = 0;
 	#admissionOrder = 0;
 	#ready = false;
@@ -253,6 +275,9 @@ export class PiAuthoringRuntime {
 		this.#ready = false;
 		this.#revision += 1;
 		const revision = this.#revision;
+		const inspections = this.#appDataInspections;
+		this.#appDataInspections = new AbortController();
+		inspections.abort();
 		const branch = branchOf(this.#ctx);
 		if (replace || this.#admittedBranch === undefined) {
 			this.#admittedBranch = branch;
@@ -469,6 +494,177 @@ export class PiAuthoringRuntime {
 		};
 	}
 
+	async inspectAppData(ctx: PiRegistryContext, input: unknown, present: AppDataInspectionPresentation): Promise<void> {
+		const projector = this.#projector;
+		const inspectionSignal = AbortSignal.any([
+			this.#lifetime.signal,
+			this.#clients.signal,
+			this.#appDataInspections.signal,
+		]);
+		if (inspectionSignal.aborted || !this.#ready || projector === undefined) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const callerSignal = ctx.signal;
+		const hostSignal = this.#ctx.signal;
+		const signal = AbortSignal.any([
+			inspectionSignal,
+			...(callerSignal ? [callerSignal] : []),
+			...(hostSignal ? [hostSignal] : []),
+		]);
+		if (signal.aborted) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const origin = branchOf(ctx);
+		const requireOrigin = (): void => {
+			// Pi invalidates SDK getters after shutdown, including on a rejected storage read.
+			if (signal.aborted || !this.#ready) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const current = branchOf(ctx);
+			const branch = branchOf(this.#ctx);
+			if (
+				!ctx.isIdle() ||
+				this.#ctx.signal?.aborted === true ||
+				(!this.#ctx.isIdle() && this.#ctx.signal === undefined) ||
+				current.leafId !== origin.leafId ||
+				branch.leafId !== origin.leafId ||
+				!branchExtends(origin, current) ||
+				!branchExtends(origin, branch) ||
+				!registryCurrent(origin, current) ||
+				!registryCurrent(origin, branch) ||
+				this.#admittedBranch === undefined ||
+				!branchExtends(this.#admittedBranch, branch) ||
+				this.#checkedBranch === undefined ||
+				!branchExtends(this.#checkedBranch, branch)
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+		};
+		let presented = false;
+		let readFailureDuringFinalScan: Error | undefined = undefined;
+		try {
+			requireOrigin();
+			const selection = appDataInspectionSelection(input);
+			const { bindingId, expectedBindingGeneration, ref } = selection;
+			const root = await this.#root;
+			requireOrigin();
+			const inspectionIo = this.#composition.appDataInspection;
+			const namespace = new PublicationNamespace(
+				root,
+				this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+				inspectionIo?.recordIo,
+				inspectionIo?.directoryIo,
+			);
+			const projection = await root.run((scope) => {
+				requireOrigin();
+				return projector.project(origin, scope, { bindingId, signal });
+			}, signal);
+			requireOrigin();
+			const projected = projection.bindings.find((fact) => fact.binding.id === bindingId);
+			if (
+				projected === undefined ||
+				!isOriginatingBinding(projected) ||
+				projected.binding.generation !== expectedBindingGeneration ||
+				projected.binding.selectedVersion === undefined ||
+				!sameReference(projected.binding.selectedVersion, ref)
+			) {
+				throw new AppDataAuthorityError();
+			}
+			const { binding } = projected;
+			const requireSelection = (): void => {
+				requireOrigin();
+				for (const fact of this.#consumedBindings.values()) {
+					if (isDeepStrictEqual(fact.expected, binding) && this.#available(fact, origin, origin)) {
+						throw new AppDataAuthorityError();
+					}
+				}
+			};
+			const requireUnadvanced = (advances: readonly CommittedPredecessor[]): void => {
+				requireSelection();
+				if (advances.some((candidate) => this.#available(candidate, origin, origin))) {
+					throw new AppDataAuthorityError();
+				}
+			};
+			// Another binding can replace the manifest without advancing this selection. Check both under the writer fence.
+			await root.run(
+				(scope) =>
+					namespace.withCommittedBindingAdvances(
+						binding,
+						scope,
+						async (advances, fenceScope) => {
+							requireUnadvanced(advances);
+							await checkedSelectedPublishedReference(root, ref, fenceScope, inspectionIo?.directoryIo);
+						},
+						requireOrigin,
+					),
+				signal,
+			);
+			requireSelection();
+			const service = new AppDataService(new AppDataStore(root), {
+				admit: (access) =>
+					Promise.resolve(
+						access === "read"
+							? {
+									ref,
+									bindingId,
+									bindingGeneration: expectedBindingGeneration,
+									authority: "trusted-pi-data-inspection",
+									recheck: () => {
+										requireSelection();
+										return true;
+									},
+								}
+							: undefined,
+					),
+			});
+			const [inspection] = await Promise.allSettled([service.inspect(selection, signal)]);
+			requireSelection();
+			// The app-data fence is released before taking the operations fence. Metadata is a snapshot;
+			// an eligible advance from its exact generation cannot disappear before this final check.
+			readFailureDuringFinalScan = inspection.status === "rejected" ? errorCause(inspection.reason) : undefined;
+			await root.run(
+				(scope) =>
+					namespace.withCommittedBindingAdvances(
+						binding,
+						scope,
+						(advances) => {
+							// Authority denial and release after the scan are not scan failures.
+							readFailureDuringFinalScan = undefined;
+							requireUnadvanced(advances);
+							// Keep authority current through the synchronous notification for either outcome.
+							presented = true;
+							if (inspection.status === "rejected") {
+								present.failure(inspection.reason);
+							} else {
+								present.success(inspection.value);
+							}
+						},
+						requireOrigin,
+					),
+				signal,
+			);
+		} catch (error) {
+			if (presented) {
+				void this.#diagnose(errorCause(error));
+				return;
+			}
+			requireOrigin();
+			try {
+				present.failure(error);
+			} finally {
+				if (readFailureDuringFinalScan !== undefined) {
+					void this.#diagnose(
+						new AggregateError(
+							[readFailureDuringFinalScan, errorCause(error)],
+							"Application data read and final authority scan failed",
+							{ cause: readFailureDuringFinalScan },
+						),
+					);
+				}
+			}
+		}
+	}
+
 	requestReconciliation(): void {
 		this.#scheduler?.request();
 	}
@@ -539,11 +735,11 @@ export class PiAuthoringRuntime {
 		};
 		const isBranchActive = (): boolean => !signal.aborted && branchExtends(selectedBranch, branchOf(this.#ctx));
 		const requireAdmission = (): void => {
+			if (signal.aborted || admittedSignal?.aborted === true || revision !== this.#revision || !this.#ready) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
 			if (
 				!isBranchActive() ||
-				admittedSignal?.aborted === true ||
-				revision !== this.#revision ||
-				!this.#ready ||
 				this.#ctx.signal?.aborted === true ||
 				(!this.#ctx.isIdle() && this.#ctx.signal === undefined)
 			) {
@@ -554,8 +750,8 @@ export class PiAuthoringRuntime {
 			}
 		};
 		const bindings = async (scope: LockScope): Promise<readonly BindingSnapshot[]> => {
-			const current = branchOf(this.#ctx);
 			requireAdmission();
+			const current = branchOf(this.#ctx);
 			const selected = await this.#project(current, revision, scope);
 			if (selected === undefined) {
 				throw new AuthoringAdmissionError("stale_runtime");
@@ -688,10 +884,11 @@ export class PiAuthoringRuntime {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const projection = await projector.project(branch, scope);
+		if (this.#lifetime.signal.aborted || revision !== this.#revision) {
+			return undefined;
+		}
 		const current = branchOf(this.#ctx);
 		if (
-			this.#lifetime.signal.aborted ||
-			revision !== this.#revision ||
 			!branchExtends(branch, current) ||
 			this.#admittedBranch === undefined ||
 			!branchExtends(this.#admittedBranch, current) ||

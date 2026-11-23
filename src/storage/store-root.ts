@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
-import { isAbsolute, join, parse, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
+import { sameRuntimeLeaseFile } from "../domain/runtime-lease.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import {
@@ -17,26 +18,34 @@ import {
 } from "../domain/storage-model.ts";
 import type { StorageIdentity, StorageModelLimits } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
+import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { readAtomicText, replaceAtomicText } from "./atomic-file.ts";
-import { errorCause, StorageIoError, UnsupportedFilesystemError } from "./errors.ts";
+import {
+	errorCause,
+	ManagedLockEvidenceUnavailableError,
+	StorageIoError,
+	UnsupportedFilesystemError,
+} from "./errors.ts";
 import { admitLocalFilesystem, probeFilesystem } from "./filesystem.ts";
 import type { FilesystemProbe } from "./filesystem.ts";
 import { KernelLocks } from "./kernel-lock.ts";
-import type { KernelLockProvider, LockOptions, LockScope, PostDrainRecovery } from "./kernel-lock.ts";
+import type { KernelLock, KernelLockProvider, LockOptions, LockScope, PostDrainRecovery } from "./kernel-lock.ts";
+import { ManagedDirectory } from "./managed-descendants.ts";
+import type { ManagedDirectoryIo } from "./managed-descendants.ts";
 import { RuntimeLease } from "./runtime-lease.ts";
 
 export interface StoreRootDirectoryIo {
 	readonly lstat: (
 		path: string,
-	) => Promise<Pick<Stats, "dev" | "ino" | "mode" | "nlink" | "isDirectory" | "isFile" | "isSymbolicLink">>;
+	) => Promise<Pick<BigIntStats, "dev" | "ino" | "mode" | "nlink" | "isDirectory" | "isFile" | "isSymbolicLink">>;
 	readonly mkdir: (path: string, options: { readonly mode: number; readonly recursive?: boolean }) => Promise<void>;
 	readonly realpath: (path: string) => Promise<string>;
 	readonly readdir: (path: string) => Promise<readonly string[]>;
 }
 
 const nodeStoreRootDirectoryIo: StoreRootDirectoryIo = {
-	lstat: (path) => lstat(path),
+	lstat: (path) => lstat(path, { bigint: true }),
 	mkdir: async (path, options) => {
 		await mkdir(path, options);
 	},
@@ -54,6 +63,7 @@ export interface StoreRootOptions extends LockOptions {
 
 export interface StorePaths {
 	readonly artefacts: string;
+	readonly appData: string;
 	readonly drafts: string;
 	readonly reviews: string;
 	readonly libraries: string;
@@ -85,14 +95,17 @@ export interface OperationPaths {
 
 interface DirectoryIdentity {
 	readonly path: string;
-	readonly device: number;
-	readonly inode: number;
+	readonly device: bigint;
+	readonly inode: bigint;
 	readonly private: boolean;
 }
+
+type AppDataDirectoryAdmission = { readonly directory: DirectoryIdentity } | { readonly failure: Readonly<Error> };
 
 function storePaths(root: string): StorePaths {
 	return {
 		artefacts: join(root, "artefacts"),
+		appData: join(root, "app-data"),
 		drafts: join(root, "drafts"),
 		reviews: join(root, "reviews"),
 		libraries: join(root, "libraries"),
@@ -116,23 +129,50 @@ function absolutePath(value: unknown): string {
 	return resolve(value);
 }
 
+function checkedDirectoryIdentity(
+	path: string,
+	info: Pick<BigIntStats, "dev" | "ino" | "mode" | "isDirectory" | "isSymbolicLink">,
+	expectedDevice: bigint | undefined,
+	requirePrivate: boolean,
+): DirectoryIdentity {
+	if (
+		!info.isDirectory() ||
+		info.isSymbolicLink() ||
+		(expectedDevice !== undefined && info.dev !== expectedDevice) ||
+		(requirePrivate && (info.mode & 0o077n) !== 0n)
+	) {
+		throw new UnsafeStoreEntryError(path);
+	}
+	return { path, device: info.dev, inode: info.ino, private: requirePrivate };
+}
+
+function readManagedMetadata<Info>(path: string, stat: (path: string) => Info): Info {
+	try {
+		return stat(path);
+	} catch (error) {
+		throw new StorageIoError(path, errorCause(error));
+	}
+}
+
+function verifyDirectoryIdentityAtUse(
+	admitted: Readonly<DirectoryIdentity>,
+	stat: (path: string) => Readonly<Pick<BigIntStats, "dev" | "ino" | "mode" | "isDirectory" | "isSymbolicLink">>,
+): void {
+	const info = readManagedMetadata(admitted.path, stat);
+	const current = checkedDirectoryIdentity(admitted.path, info, admitted.device, admitted.private);
+	if (current.inode !== admitted.inode) {
+		throw new UnsafeStoreEntryError(admitted.path);
+	}
+}
+
 async function directoryIdentity(
 	path: string,
 	io: StoreRootDirectoryIo,
-	expectedDevice?: number,
+	expectedDevice?: bigint,
 	requirePrivate = false,
 ): Promise<DirectoryIdentity> {
 	try {
-		const info = await io.lstat(path);
-		if (
-			!info.isDirectory() ||
-			info.isSymbolicLink() ||
-			(expectedDevice !== undefined && info.dev !== expectedDevice) ||
-			(requirePrivate && (info.mode & 0o077) !== 0)
-		) {
-			throw new UnsafeStoreEntryError(path);
-		}
-		return { path, device: info.dev, inode: info.ino, private: requirePrivate };
+		return checkedDirectoryIdentity(path, await io.lstat(path), expectedDevice, requirePrivate);
 	} catch (error) {
 		if (error instanceof UnsafeStoreEntryError) {
 			throw error;
@@ -157,7 +197,7 @@ async function verifyDirectories(directories: readonly DirectoryIdentity[], io: 
 	}
 }
 
-async function privateDirectory(path: string, device: number, io: StoreRootDirectoryIo): Promise<DirectoryIdentity> {
+async function privateDirectory(path: string, device: bigint, io: StoreRootDirectoryIo): Promise<DirectoryIdentity> {
 	try {
 		await io.mkdir(path, { mode: 0o700 });
 	} catch (error) {
@@ -168,10 +208,10 @@ async function privateDirectory(path: string, device: number, io: StoreRootDirec
 	return directoryIdentity(path, io, device, true);
 }
 
-async function regularEntry(path: string, device: number, io: StoreRootDirectoryIo): Promise<void> {
+async function regularEntry(path: string, device: bigint, io: StoreRootDirectoryIo): Promise<void> {
 	try {
 		const info = await io.lstat(path);
-		if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.dev !== device) {
+		if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.dev !== device) {
 			throw new UnsafeStoreEntryError(path);
 		}
 	} catch (error) {
@@ -270,10 +310,14 @@ async function validateNamespace(
 	io: StoreRootDirectoryIo,
 ): Promise<void> {
 	const names = await directoryNames(root.path, io);
-	const directories = new Set(Object.values({ ...paths }));
+	const { appData, ...sharedPaths } = paths;
+	const directories = new Set(Object.values(sharedPaths));
 	await Promise.all(
 		names.map(async (name) => {
 			const path = join(root.path, name);
+			if (path === appData && hasIdentity) {
+				return;
+			}
 			if (directories.has(path)) {
 				await directoryIdentity(path, io, root.device, true);
 				if (!hasIdentity) {
@@ -296,8 +340,8 @@ async function validateNamespace(
 }
 
 async function initialiseDirectories(
-	paths: StorePaths,
-	device: number,
+	paths: Omit<StorePaths, "appData">,
+	device: bigint,
 	io: StoreRootDirectoryIo,
 ): Promise<readonly DirectoryIdentity[]> {
 	const results = await Promise.allSettled(
@@ -333,7 +377,11 @@ async function initialise(
 	locks: KernelLockProvider,
 	options: StoreRootOptions,
 	io: StoreRootDirectoryIo,
-): Promise<{ readonly identity: StorageIdentity; readonly directories: readonly DirectoryIdentity[] }> {
+): Promise<{
+	readonly identity: StorageIdentity;
+	readonly directories: readonly DirectoryIdentity[];
+	readonly appData: AppDataDirectoryAdmission;
+}> {
 	const bootstrapPath = join(root.path, "bootstrap.lock");
 	await regularEntry(bootstrapPath, root.device, io);
 	const bootstrap = await locks.acquire(bootstrapPath, options);
@@ -347,9 +395,15 @@ async function initialise(
 				if (stored === undefined) {
 					await replaceAtomicText(root.path, "identity.json", JSON.stringify(identity), options, options.identityIo);
 				}
-				const directories = await initialiseDirectories(paths, root.device, io);
+				const { appData: appDataPath, ...sharedPaths } = paths;
+				const directories = await initialiseDirectories(sharedPaths, root.device, io);
+				// Pin admission (including a failure) for this lifetime without making it shared store validity.
+				const appData = await privateDirectory(appDataPath, root.device, io).then(
+					(directory) => ({ directory }),
+					(error: unknown) => ({ failure: errorCause(error) }),
+				);
 				await verifyDirectory(root, io);
-				return { identity, directories };
+				return { identity, directories, appData };
 			}, options.signal),
 		),
 	]);
@@ -380,6 +434,7 @@ export class StoreRoot {
 	readonly #identity: StorageIdentity;
 	readonly #lease: RuntimeLease;
 	readonly #directories: readonly DirectoryIdentity[];
+	readonly #appData: AppDataDirectoryAdmission;
 	readonly #directoryIo: StoreRootDirectoryIo;
 
 	private constructor(
@@ -389,6 +444,7 @@ export class StoreRoot {
 		locks: KernelLockProvider,
 		lease: RuntimeLease,
 		directories: readonly DirectoryIdentity[],
+		appData: AppDataDirectoryAdmission,
 		modelLimits: StorageModelLimits,
 		directoryIo: StoreRootDirectoryIo,
 	) {
@@ -399,6 +455,7 @@ export class StoreRoot {
 		this.#identity = identity;
 		this.#lease = lease;
 		this.#directories = [root, ...directories];
+		this.#appData = appData;
 		this.#directoryIo = directoryIo;
 	}
 
@@ -411,12 +468,12 @@ export class StoreRoot {
 		const root = await admitRoot(absolute, probe, directoryIo);
 		const paths = storePaths(root.path);
 		await validateNamespace(root, paths, true, directoryIo);
-		const { identity, directories } = await initialise(root, paths, locks, options, directoryIo);
+		const { identity, directories, appData } = await initialise(root, paths, locks, options, directoryIo);
 		await verifyDirectories([root, ...directories], directoryIo);
 		const lease = await RuntimeLease.open(paths.leases, locks, options);
 		try {
 			await verifyDirectories([root, ...directories], directoryIo);
-			return new StoreRoot(root, identity, paths, locks, lease, directories, modelLimits, directoryIo);
+			return new StoreRoot(root, identity, paths, locks, lease, directories, appData, modelLimits, directoryIo);
 		} catch (error) {
 			try {
 				await lease.close();
@@ -441,6 +498,49 @@ export class StoreRoot {
 
 	get leaseFileIdentity(): RuntimeLeaseFileIdentity {
 		return this.#lease.ownedFileIdentity();
+	}
+
+	/** At a synchronous use boundary, verify against the held descriptor and the original fixed directories. */
+	verifyHeldManagedLock(path: string, lock: KernelLock, stat = nodeAtomicMetadataIo.lstat): void {
+		const [root] = this.#directories;
+		const locks = this.#directories.find((entry) => entry.path === this.paths.locks);
+		if (!root || !locks || dirname(path) !== locks.path) {
+			throw new UnsafeStoreEntryError(path);
+		}
+		const owned = lock.ownedFileIdentity?.();
+		if (!owned) {
+			throw new ManagedLockEvidenceUnavailableError(path);
+		}
+		const statIdentity = (entry: string) => stat(entry, { bigint: true });
+		verifyDirectoryIdentityAtUse(root, statIdentity);
+		verifyDirectoryIdentityAtUse(locks, statIdentity);
+		const info = readManagedMetadata(path, statIdentity);
+		if (
+			!info.isFile() ||
+			info.isSymbolicLink() ||
+			info.nlink !== 1n ||
+			(info.mode & 0o077n) !== 0n ||
+			info.dev !== locks.device ||
+			!sameRuntimeLeaseFile(owned, { device: String(info.dev), inode: String(info.ino) })
+		) {
+			throw new UnsafeStoreEntryError(path);
+		}
+	}
+
+	managedDirectory(name: keyof StorePaths, io?: ManagedDirectoryIo): ManagedDirectory {
+		const [root] = this.#directories;
+		const path = this.paths[name];
+		if (name === "appData" && "failure" in this.#appData) {
+			throw errorCause(this.#appData.failure);
+		}
+		const admitted =
+			name === "appData" && "directory" in this.#appData
+				? this.#appData.directory
+				: this.#directories.find((entry) => entry.path === path);
+		if (!root || !admitted) {
+			throw new UnsafeStoreEntryError(path);
+		}
+		return ManagedDirectory.fromStoreAdmission(root, admitted, io);
 	}
 
 	track<Value>(

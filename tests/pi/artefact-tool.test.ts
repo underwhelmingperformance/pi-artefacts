@@ -2958,11 +2958,27 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 	);
 
 	it.each([
-		{ action: "bindings", input: { action: "bindings" }, operationId: undefined },
-		{ action: "reconcile", input: { action: "reconcile", operation_id: explicitId }, operationId: explicitId },
+		{
+			action: "bindings",
+			input: { action: "bindings" },
+			operationId: undefined,
+			reason: new Error("This nested bindings projection was cancelled"),
+		},
+		{
+			action: "reconcile",
+			input: { action: "reconcile", operation_id: explicitId },
+			operationId: explicitId,
+			reason: new Error("This nested reconcile projection was cancelled"),
+		},
+		{
+			action: "reconcile",
+			input: { action: "reconcile", operation_id: explicitId },
+			operationId: explicitId,
+			reason: "Plain caller reason",
+		},
 	])(
-		"reports nested $action cancellation observed at projection without revoking its client",
-		async ({ action, input, operationId }) => {
+		"reports nested $action cancellation at projection without revoking its client ($reason)",
+		async ({ action, input, operationId, reason }) => {
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 			const projection = projectionBarrier();
 			const nested = new AbortController();
@@ -2979,7 +2995,6 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 			projection.arm();
 			const pending = value.dispatch({ id: "projection/opaque|118", name: "nested_authoring", arguments: { input } });
 			await projection.entered;
-			const reason = new Error("This nested projection call was cancelled");
 			nested.abort(reason);
 			projection.release();
 			const output = await pending;
@@ -2997,57 +3012,88 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 				bindings: await state.client.bindings(),
 			}).toStrictEqual({ parentAborted: [false], revoked: false, bindings });
 			expect(value.diagnostics).toHaveLength(1);
-			expect(value.diagnostics[0]).toBeInstanceOf(AuthoringCallCancelledError);
-			expect(value.diagnostics[0]?.cause).toBe(reason);
+			const [diagnostic] = value.diagnostics;
+			assert.ok(diagnostic instanceof AuthoringCallCancelledError);
+			expect({ cause: diagnostic.cause, retainsIdentity: diagnostic.cause === reason }).toStrictEqual({
+				cause: errorCause(reason),
+				retainsIdentity: Error.isError(reason),
+			});
 		},
 	);
 
-	it("reports caller cancellation before refreshing projection after native namespace drainage", async () => {
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const projection = projectionBarrier();
-		const namespace = namespaceCloseBarrier();
-		cleanups.push(() => {
-			namespace.release.resolve();
-			return Promise.resolve();
-		});
-		const nested = new AbortController();
-		const state: { client?: Readonly<AuthoringClient> } = {};
-		const value = await fixture({
-			projector: projection.create,
-			store: { locks: namespace.locks },
-			nestedSignal: nested.signal,
-			client: (client) => {
-				state.client = client;
-				return client;
+	it.each([
+		{
+			branch: "current",
+			change: () => {},
+			outcome: failure("cancelled", "Artefact operation was cancelled.", true),
+			diagnostic: (reason: Readonly<Error>) => new AuthoringCallCancelledError(reason),
+			nextBindings: { status: "fulfilled", value: [] },
+		},
+		{
+			branch: "replaced",
+			change: (manager: Readonly<Pick<SessionManager, "branch">>, anchor: string) => {
+				manager.branch(anchor);
 			},
-		});
-		projection.arm();
-		namespace.arm();
-		const pending = value.dispatch({
-			id: "refresh-projection",
-			name: "nested_authoring",
-			arguments: { input: { action: "bindings" } },
-		});
-		await projection.entered;
-		projection.release();
-		await namespace.entered.promise;
-		const reason = new Error("This projection refresh was cancelled");
-		nested.abort(reason);
-		namespace.release.resolve();
-		const output = await pending;
-		assert.ok(state.client);
-		expect(output).toStrictEqual(
-			nestedFailureOutput(value, "refresh-projection", failure("cancelled", "Artefact operation was cancelled.", true)),
-		);
-		expect({
-			parentAborted: value.parentAborted,
-			revoked: state.client.signal.aborted,
-			bindings: await state.client.bindings(),
-		}).toStrictEqual({ parentAborted: [false], revoked: false, bindings: [] });
-		expect(value.diagnostics).toHaveLength(1);
-		expect(value.diagnostics[0]).toBeInstanceOf(AuthoringCallCancelledError);
-		expect(value.diagnostics[0]?.cause).toBe(reason);
-	});
+			outcome: failure("stale_runtime", "Authoring admission is unavailable.", true),
+			diagnostic: () => new AuthoringAdmissionError("stale_runtime"),
+			nextBindings: { status: "rejected", reason: new AuthoringAdmissionError("stale_runtime") },
+		},
+	])(
+		"checks the $branch branch before caller cancellation after native namespace drainage",
+		async ({ change, outcome, diagnostic, nextBindings }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const projection = projectionBarrier();
+			const namespace = namespaceCloseBarrier();
+			cleanups.push(() => {
+				namespace.release.resolve();
+				return Promise.resolve();
+			});
+			const nested = new AbortController();
+			const state: { client?: Readonly<AuthoringClient> } = {};
+			const value = await fixture({
+				projector: projection.create,
+				store: { locks: namespace.locks },
+				nestedSignal: nested.signal,
+				client: (client) => {
+					state.client = client;
+					return client;
+				},
+			});
+			const manager = value.host.runtime.session.sessionManager;
+			const anchor = manager.appendCustomEntry("Before projection", {});
+			manager.appendCustomEntry("Selected branch", {});
+			projection.arm();
+			namespace.arm();
+			const pending = value.dispatch({
+				id: "refresh-projection",
+				name: "nested_authoring",
+				arguments: { input: { action: "bindings" } },
+			});
+			await projection.entered;
+			projection.release();
+			await namespace.entered.promise;
+			const reason = new Error("This projection refresh was cancelled");
+			change(manager, anchor);
+			nested.abort(reason);
+			namespace.release.resolve();
+			const output = await pending;
+			const { client } = state;
+			assert.ok(client);
+			const expected = diagnostic(reason);
+			expect(output).toStrictEqual(nestedFailureOutput(value, "refresh-projection", outcome));
+			expect({
+				parentAborted: value.parentAborted,
+				revoked: client.signal.aborted,
+				diagnostics: value.diagnostics,
+			}).toStrictEqual({
+				parentAborted: [false],
+				revoked: false,
+				diagnostics: [expected],
+			});
+			expect(value.diagnostics[0]?.cause).toBe(expected.cause);
+			await expect(Promise.allSettled([Promise.try(() => client.bindings())])).resolves.toStrictEqual([nextBindings]);
+		},
+	);
 
 	it.each(["client", "runtime"])(
 		"preserves actual stale %s admission when the nested projection caller also aborts",
@@ -3089,29 +3135,36 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 		},
 	);
 
-	it("preserves a projector's actual I/O error even when the nested caller aborts before rejection", async () => {
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const projection = projectionBarrier();
-		const nested = new AbortController();
-		const value = await fixture({ projector: projection.create, nestedSignal: nested.signal });
-		const error = new StorageIoError("/projection", new Error("Native projection unavailable"));
-		projection.arm(error);
-		const pending = value.dispatch({
-			id: "failed-projection",
-			name: "nested_authoring",
-			arguments: { input: { action: "bindings" } },
-		});
-		await projection.entered;
-		nested.abort();
-		projection.release();
-		const output = await pending;
-		expect(output).toStrictEqual(
-			nestedFailureOutput(value, "failed-projection", failure("io", "Artefact storage is unavailable.", true)),
-		);
-		expect(value.parentAborted).toStrictEqual([false]);
-		expect(value.diagnostics).toHaveLength(1);
-		expect(value.diagnostics[0]).toBe(error);
-	});
+	it.each([
+		{ action: "bindings", input: { action: "bindings" }, operationId: undefined },
+		{ action: "reconcile", input: { action: "reconcile", operation_id: explicitId }, operationId: explicitId },
+	])(
+		"preserves a projector's actual I/O error for nested $action when the caller aborts before rejection",
+		async ({ action, input, operationId }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const projection = projectionBarrier();
+			const nested = new AbortController();
+			const value = await fixture({ projector: projection.create, nestedSignal: nested.signal });
+			await seedProjectionCall(value, action);
+			const error = new StorageIoError("/projection", new Error("Native projection unavailable"));
+			projection.arm(error);
+			const pending = value.dispatch({ id: "failed-projection", name: "nested_authoring", arguments: { input } });
+			await projection.entered;
+			nested.abort();
+			projection.release();
+			const output = await pending;
+			expect(output).toStrictEqual(
+				nestedFailureOutput(
+					value,
+					"failed-projection",
+					failure("io", "Artefact storage is unavailable.", true, operationId),
+				),
+			);
+			expect(value.parentAborted).toStrictEqual([false]);
+			expect(value.diagnostics).toHaveLength(1);
+			expect(value.diagnostics[0]).toBe(error);
+		},
+	);
 
 	it.each(["write", "close"])(
 		"maps actual journal %s cancellation without losing its error or scoped identity",

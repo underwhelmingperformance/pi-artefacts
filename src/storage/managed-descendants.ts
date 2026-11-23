@@ -41,10 +41,13 @@ export class ManagedEntryLimitError extends Error {
 	}
 }
 
-interface EntryIdentity {
+interface DirectoryEvidence {
 	readonly path: string;
 	readonly device: bigint;
 	readonly inode: bigint;
+}
+
+interface EntryIdentity extends DirectoryEvidence {
 	readonly directory: boolean;
 }
 
@@ -92,16 +95,35 @@ export class ManagedDirectory {
 		this.#io = io;
 	}
 
-	static async admit(path: string, io: ManagedDirectoryIo = nodeManagedDirectoryIo): Promise<ManagedDirectory> {
-		try {
-			const info = await io.lstat(path);
-			return new ManagedDirectory([await inspect(path, info.dev, true, io)], path, io);
-		} catch (error) {
+	static async admit(
+		path: string,
+		io: ManagedDirectoryIo = nodeManagedDirectoryIo,
+		beforeIo?: () => void,
+	): Promise<ManagedDirectory> {
+		beforeIo?.();
+		const info = await Promise.try(() => io.lstat(path)).catch((error: unknown) => {
 			if (error instanceof StorageIoError || error instanceof UnsafeStoreEntryError) {
 				throw error;
 			}
 			throw new StorageIoError(path, errorCause(error));
-		}
+		});
+		beforeIo?.();
+		return new ManagedDirectory([await inspect(path, info.dev, true, io)], path, io);
+	}
+
+	static fromStoreAdmission(
+		root: Readonly<DirectoryEvidence>,
+		directory: Readonly<DirectoryEvidence>,
+		io: ManagedDirectoryIo = nodeManagedDirectoryIo,
+	): ManagedDirectory {
+		return new ManagedDirectory(
+			[
+				{ ...root, directory: true },
+				{ ...directory, directory: true },
+			],
+			directory.path,
+			io,
+		);
 	}
 
 	async verify(): Promise<void> {
@@ -113,10 +135,12 @@ export class ManagedDirectory {
 		}
 	}
 
-	async child(name: string, create = false): Promise<ManagedDirectory> {
+	async child(name: string, create = false, beforeIo?: () => void): Promise<ManagedDirectory> {
 		const path = this.#childPath(name);
+		beforeIo?.();
 		await this.verify();
 		if (create) {
+			beforeIo?.();
 			try {
 				await this.#io.mkdir(path, { mode: 0o700 });
 			} catch (error) {
@@ -129,22 +153,31 @@ export class ManagedDirectory {
 		if (!parent) {
 			throw new UnsafeStoreEntryError(this.path);
 		}
+		beforeIo?.();
 		const entry = await inspect(path, parent.device, true, this.#io);
+		beforeIo?.();
 		await this.verify();
 		return new ManagedDirectory([...this.#entries, entry], path, this.#io);
 	}
 
-	async file(name: string): Promise<((opened?: RuntimeLeaseFileIdentity) => Promise<void>) | undefined> {
+	async file(
+		name: string,
+		beforeIo?: () => void,
+	): Promise<((opened?: RuntimeLeaseFileIdentity) => Promise<void>) | undefined> {
 		const path = this.#childPath(name);
 		const [parent] = this.#entries;
 		if (!parent) {
 			throw new UnsafeStoreEntryError(this.path);
 		}
+		beforeIo?.();
 		await this.verify();
+		beforeIo?.();
 		try {
 			const entry = await inspect(path, parent.device, false, this.#io);
 			return async (opened) => {
+				beforeIo?.();
 				await this.verify();
+				beforeIo?.();
 				await verify(entry, this.#io);
 				if (opened && (opened.device !== String(entry.device) || opened.inode !== String(entry.inode))) {
 					throw new UnsafeStoreEntryError(path);
@@ -158,27 +191,34 @@ export class ManagedDirectory {
 		}
 	}
 
-	async names(maximum: number): Promise<readonly string[]> {
+	async names(maximum: number, checkCancellation?: () => void): Promise<readonly string[]> {
 		const names: string[] = [];
-		await this.inspectEntries(maximum, (name) => {
-			names.push(name);
-		});
+		await this.inspectEntries(
+			maximum,
+			(name) => {
+				names.push(name);
+			},
+			checkCancellation,
+		);
 		return names;
 	}
 
 	async inspectEntries(
 		maximum: number,
 		inspectEntry: (name: string) => void | Promise<void>,
-		signal?: Readonly<AbortSignal>,
+		cancellation?: Readonly<AbortSignal> | (() => void),
 	): Promise<void> {
 		if (!Number.isSafeInteger(maximum) || maximum < 1) {
 			throw new RangeError("Managed directory inspection requires a positive safe entry limit");
 		}
-		const checkCancellation = () => {
-			if (signal?.aborted === true) {
-				throw new LockCancelledError(this.path);
-			}
-		};
+		const checkCancellation =
+			typeof cancellation === "function"
+				? cancellation
+				: () => {
+						if (cancellation?.aborted === true) {
+							throw new LockCancelledError(this.path);
+						}
+					};
 		checkCancellation();
 		await this.verify();
 		checkCancellation();

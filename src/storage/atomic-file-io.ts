@@ -8,6 +8,8 @@ export interface AtomicFileStat {
 	readonly isSymbolicLink: () => boolean;
 }
 
+export type AtomicFileIdentityStat = Pick<BigIntStats, "dev" | "ino" | "mode" | "nlink" | "isFile" | "isSymbolicLink">;
+
 export interface AtomicFileHandle {
 	readonly fd: number;
 	readonly stat: () => Promise<AtomicFileStat>;

@@ -453,7 +453,7 @@ async function verifyDrainage({
 						entered.resolve();
 						await release.promise;
 					}
-					return lstat(path);
+					return lstat(path, { bigint: true });
 				},
 				mkdir: async (path, options) => {
 					await mkdir(path, options);

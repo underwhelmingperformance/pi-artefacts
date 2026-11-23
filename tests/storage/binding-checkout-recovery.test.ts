@@ -9,7 +9,8 @@ import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRoot as Root } from "../../src/storage/store-root.ts";
@@ -67,6 +68,48 @@ async function aggregateFailure(pending: Promise<unknown>): Promise<AggregateErr
 	throw new Error("Expected primary-first recovery failure");
 }
 
+function pausePredecessorReads(paths: readonly string[]) {
+	const entered = new Map(paths.map((path) => [path, Promise.withResolvers<void>()]));
+	const release = Promise.withResolvers<void>();
+	const finished = new Set<string>();
+	const closed = new Set<string>();
+	const io: AtomicFileIo = {
+		...nodeAtomicFileIo,
+		open: async (path, flags, mode) => {
+			const handle = await nodeAtomicFileIo.open(path, flags, mode);
+			const reading = entered.get(path);
+			if (!reading) {
+				return handle;
+			}
+			return {
+				...handle,
+				read: async (buffer, offset, length, position) => {
+					const result = await handle.read(buffer, offset, length, position);
+					if (position === 0) {
+						reading.resolve();
+						await release.promise;
+					}
+					if (result.bytesRead === 0) {
+						finished.add(path);
+					}
+					return result;
+				},
+				close: async () => {
+					await handle.close();
+					closed.add(path);
+				},
+			};
+		},
+	};
+	return {
+		io,
+		entered: Promise.all(Array.from(entered.values(), ({ promise }) => promise)),
+		release: release.resolve,
+		finished,
+		closed,
+	};
+}
+
 class UnavailableCheckoutProtocol extends CheckoutProtocol {
 	committed = false;
 	readonly fault: "consume" | "unavailable" | "revoked";
@@ -110,6 +153,57 @@ describe("binding checkout recovery", () => {
 			} finally {
 				await reopened.close();
 			}
+		});
+	});
+
+	it("drains in-flight predecessor record reads before cancelling at the checkout record", async () => {
+		await withReferenceStore(async (root) => {
+			const source = await checkoutSource(root);
+			const gate = new CheckoutProtocol(source.binding);
+			const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
+			const names = await readdir(root.paths.operations);
+			const predecessors = names
+				.filter((name) => name.endsWith(".json"))
+				.map((name) => join(root.paths.operations, name));
+			expect(predecessors.length).toBeGreaterThan(1);
+			const { io: recordIo, entered, release, finished, closed } = pausePredecessorReads(predecessors);
+			const abort = new AbortController();
+			const reason = new Error("Cancelled during checkout predecessor reads");
+			const pending = Promise.allSettled([
+				root.run((scope) => new BindingCheckouts(root, gate, { recordIo }).checkout(source.input, scope), abort.signal),
+			]);
+			const fence = join(root.paths.locks, "operations.lock");
+			try {
+				await expect(Promise.race([entered.then(() => "reading"), pending])).resolves.toBe("reading");
+				abort.abort(reason);
+				await expect(root.locks.probe(fence)).resolves.toBe("held");
+			} finally {
+				release();
+				await pending;
+			}
+			const reserved = await checkoutRecord(root, source.input);
+			expect({
+				outcome: await pending,
+				finished,
+				closed,
+				reserved: reserved.state,
+				consumed: gate.consumed,
+			}).toStrictEqual({
+				outcome: [
+					{
+						status: "rejected",
+						reason: new AtomicFileError("cancelled", root.operationPaths(operation).record, { cause: reason }),
+					},
+				],
+				finished: new Set(predecessors),
+				closed: new Set(predecessors),
+				reserved: "reserved",
+				consumed: [],
+			});
+			await expect(root.locks.probe(fence)).resolves.toBe("free");
+			await expect(
+				root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope)),
+			).resolves.toStrictEqual({ ...reserved, state: "committed" });
 		});
 	});
 

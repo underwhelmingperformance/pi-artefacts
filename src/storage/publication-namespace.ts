@@ -27,6 +27,7 @@ import { finaliseAtomicText, finaliseReservedAtomicText, readAtomicText, replace
 import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
+import type { ManagedDirectoryIo } from "./managed-descendants.ts";
 import { PublicationCommitReads } from "./publication-commit.ts";
 import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
 import { checkTreeCancellation } from "./sealed-tree.ts";
@@ -214,15 +215,22 @@ export class PublicationNamespace {
 	readonly #root: StoreRoot;
 	readonly #limits: PublicationOperationLimits;
 	readonly #io: AtomicFileIo | undefined;
-	constructor(root: StoreRoot, limits: PublicationOperationLimits, io?: AtomicFileIo) {
+	readonly #directoryIo: ManagedDirectoryIo | undefined;
+	constructor(
+		root: StoreRoot,
+		limits: PublicationOperationLimits,
+		io?: AtomicFileIo,
+		directoryIo?: ManagedDirectoryIo,
+	) {
 		this.#root = root;
 		this.#limits = limits;
 		this.#io = io;
+		this.#directoryIo = directoryIo;
 	}
 
-	async directory(): Promise<ManagedDirectory> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		return ancestor.child("operations");
+	async directory(beforeIo?: () => void): Promise<ManagedDirectory> {
+		const ancestor = await ManagedDirectory.admit(this.#root.path, this.#directoryIo, beforeIo);
+		return ancestor.child("operations", false, beforeIo);
 	}
 
 	async admit(operation: OperationKey): Promise<void> {
@@ -263,12 +271,21 @@ export class PublicationNamespace {
 		}
 	}
 
-	read(operation: OperationKey): Promise<StoredOperation | undefined> {
-		return this.readName(basename(this.#root.operationPaths(operation).record), operation);
+	read(operation: OperationKey, signal?: Readonly<AbortSignal>): Promise<StoredOperation | undefined> {
+		return this.readName(basename(this.#root.operationPaths(operation).record), operation, signal);
 	}
 
-	async readName(name: string, expected?: OperationKey): Promise<StoredOperation | undefined> {
-		const stored = await this.#readNamedRecord(await this.directory(), name, expected);
+	async readName(
+		name: string,
+		expected?: OperationKey,
+		signal?: Readonly<AbortSignal>,
+	): Promise<StoredOperation | undefined> {
+		const beforeIo =
+			signal &&
+			(() => {
+				signal.throwIfAborted();
+			});
+		const stored = await this.#readNamedRecord(await this.directory(beforeIo), name, expected, signal);
 		return stored?.record;
 	}
 
@@ -283,11 +300,21 @@ export class PublicationNamespace {
 		directory: ManagedDirectory,
 		name: string,
 		expected?: OperationKey,
+		signal?: Readonly<AbortSignal>,
+		requireAdmission?: () => void,
 	): Promise<{ readonly record: StoredOperation; readonly bytes: number } | undefined> {
-		const verify = await directory.file(name);
-		const stored = await readAtomicText(directory.path, name, this.#limits.recordBytes, {}, this.#io);
+		const beforeIo = () => {
+			signal?.throwIfAborted();
+			requireAdmission?.();
+		};
+		const verify = await directory.file(name, beforeIo);
+		requireAdmission?.();
+		const options = signal ? { signal } : {};
+		const stored = await readAtomicText(directory.path, name, this.#limits.recordBytes, options, this.#io);
 		await verify?.();
+		beforeIo();
 		await directory.verify();
+		beforeIo();
 		if (stored.status === "missing") {
 			if (verify) {
 				throw new StorageRecordError("publication operation", new InputValidationError("Operation disappeared"));
@@ -336,24 +363,99 @@ export class PublicationNamespace {
 		operation: OperationKey,
 		scope: LockScope,
 	): Promise<readonly CommittedPredecessor[]> {
-		const directory = await this.directory();
-		const names = await directory.names(this.#limits.entries);
-		const own = operationKeyDigest(operation);
-		const publications = new PublicationCommitReads(this.#root, (key) => this.#publication(key));
+		return this.#committedAdvances(await this.directory(), binding, scope, { exclude: operationKeyDigest(operation) });
+	}
+
+	/** Use exact-generation evidence under the canonical writer fence; any further I/O must be lock-free. */
+	async withCommittedBindingAdvances(
+		binding: BindingSnapshot,
+		admission: LockScope,
+		use: (advances: readonly CommittedPredecessor[], scope: LockScope) => void | Promise<void>,
+		requireAdmission?: () => void,
+	): Promise<void> {
+		const directory = this.#root.managedDirectory("operations", this.#directoryIo);
+		const locks = this.#root.managedDirectory("locks");
+		const path = join(locks.path, "operations.lock");
+		const verify = await locks.file("operations.lock", requireAdmission);
+		requireAdmission?.();
+		const lock = await this.#root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
+		const [work] = await Promise.allSettled([
+			Promise.try(() =>
+				lock.run(async (scope) => {
+					requireAdmission?.();
+					await verify?.();
+					requireAdmission?.();
+					this.#root.verifyHeldManagedLock(path, lock);
+					const advances = await this.#committedAdvances(directory, binding, scope, {
+						consumer: scope,
+						...(requireAdmission === undefined ? {} : { requireAdmission }),
+					});
+					scope.signal?.throwIfAborted();
+					return use(advances, scope);
+				}, admission.signal),
+			),
+		]);
+		const [release] = await Promise.allSettled([Promise.try(() => lock.close())]);
+		if (work.status === "rejected") {
+			const primary = errorCause(work.reason);
+			throw release.status === "rejected"
+				? new AggregateError([primary, errorCause(release.reason)], "Binding advance read and fence release failed", {
+						cause: primary,
+					})
+				: primary;
+		}
+		if (release.status === "rejected") {
+			throw errorCause(release.reason);
+		}
+	}
+
+	async #committedAdvances(
+		directory: ManagedDirectory,
+		binding: BindingSnapshot,
+		scope: LockScope,
+		{
+			exclude,
+			consumer,
+			requireAdmission,
+		}: {
+			readonly exclude?: string;
+			readonly consumer?: Pick<LockScope, "signal">;
+			readonly requireAdmission?: () => void;
+		},
+	): Promise<readonly CommittedPredecessor[]> {
+		const signal = consumer?.signal;
+		const beforeIo = () => {
+			signal?.throwIfAborted();
+			requireAdmission?.();
+		};
+		beforeIo();
+		const names = await directory.names(this.#limits.entries, consumer === undefined ? undefined : beforeIo);
+		const readName = async (name: string, expected?: OperationKey) => {
+			if (consumer === undefined) {
+				return this.readName(name, expected);
+			}
+			const stored = await this.#readNamedRecord(directory, name, expected, signal, requireAdmission);
+			return stored?.record;
+		};
+		const publications = new PublicationCommitReads(this.#root, (key) => this.#publication(key, readName));
 		const predecessors = await mapDrained(
 			names.filter((entry) => /^[a-f\d]{64}\.json$/u.test(entry)).toSorted(),
 			async (name): Promise<CommittedPredecessor | undefined> => {
-				const record = await this.readName(name);
+				const record = await readName(name);
 				if (!record) {
 					throw new PublicationOperationMissingError();
 				}
-				if ((record.kind !== "checkout" && record.kind !== "publish") || operationKeyDigest(record.operation) === own) {
+				if (
+					(record.kind !== "checkout" && record.kind !== "publish") ||
+					(exclude !== undefined && operationKeyDigest(record.operation) === exclude)
+				) {
 					return undefined;
 				}
 				const expected = record.kind === "checkout" ? record.expectedBinding : record.binding;
 				if (expected.id !== binding.id || expected.generation !== binding.generation) {
 					return undefined;
 				}
+				beforeIo();
 				const committed =
 					record.kind === "checkout"
 						? record.state === "committed"
@@ -364,8 +466,12 @@ export class PublicationNamespace {
 		return predecessors.filter((record) => record !== undefined);
 	}
 
-	async #publication(operation: OperationKey): Promise<StoredPublicationRecord> {
-		const record = await this.read(operation);
+	async #publication(
+		operation: OperationKey,
+		readName: (name: string, expected: OperationKey) => Promise<StoredOperation | undefined>,
+	): Promise<StoredPublicationRecord> {
+		const name = basename(this.#root.operationPaths(operation).record);
+		const record = await readName(name, operation);
 		if (!record) {
 			throw new PublicationOperationMissingError();
 		}

@@ -3,32 +3,46 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, open, readFile, realpath, writeFile } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { access, chmod, open, readFile, realpath, writeFile } from "node:fs/promises";
+import { basename, join, relative, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, AgentSessionEvent, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
 import { parse } from "parse5";
 import type { DefaultTreeAdapterTypes } from "parse5";
 import type { JsonObject, ReadonlyDeep } from "type-fest";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, VersionRef } from "../../src/api/types.ts";
+import { parseAppDataMutation } from "../../src/domain/app-data.ts";
 import { dataFields } from "../../src/domain/input-errors.ts";
+import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { createStandaloneArtefacts } from "../../src/extension.ts";
+import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { galleryCommand } from "../../src/pi/artefact-gallery-command.ts";
 import type { AuthoringClient, GalleryLaunchResult } from "../../src/pi/authoring-runtime.ts";
 import { handoffDesktopUrl } from "../../src/pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
+import { PUBLICATION_REFERENCE_TYPE } from "../../src/pi/registry-reference.ts";
 import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
 import { InertPreviewError } from "../../src/server/inert-preview.ts";
 import { startNodeGallery, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
+import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
+import { AppDataStore } from "../../src/storage/app-data-store.ts";
+import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { LockCancelledError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider, LockState } from "../../src/storage/kernel-lock.ts";
+import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
+import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
@@ -39,25 +53,35 @@ type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
 
 async function fixture(
-	mode: "json" | "rpc" | "print" = "json",
-	agentDirectory: (directory: string) => string = (directory) => directory,
-	standalone = false,
-	options: Pick<NativePiAuthoringOptions, "composition" | "createOptions" | "storeOptions"> & {
-		readonly beforeCompact?: () => Promise<void>;
-		readonly persistent?: boolean;
-	} = {},
+	options: Pick<
+		NonNullable<Parameters<typeof authoringRuntimeFixture>[0]>,
+		"create" | "mode" | "persistent" | "initialManager" | "storageRoot"
+	> &
+		Pick<NativePiAuthoringOptions, "composition" | "storeOptions"> & {
+			readonly agentDirectory?: (directory: string) => string;
+			readonly standalone?: boolean;
+			readonly beforeCompact?: () => Promise<void>;
+		} = {},
 ) {
+	const {
+		agentDirectory = (directory: string) => directory,
+		standalone = false,
+		beforeCompact,
+		composition: { appDataInspection, staticPreview, ...composition } = {},
+		storeOptions,
+		...runtime
+	} = options;
 	const roots: StoreRoot[] = [];
 	const state: { ui?: ExtensionUIContext } = {};
 	const host = await authoringRuntimeFixture({
-		mode,
+		mode: "json",
+		...runtime,
+		composition,
 		extensionTools: true,
-		...(options.persistent === true ? { persistent: true } : {}),
 		register: (pi, lifecycle, paths) => {
 			pi.on("session_start", (_event, ctx) => {
 				state.ui = ctx.ui;
 			});
-			const { beforeCompact } = options;
 			if (beforeCompact !== undefined) {
 				pi.on("session_before_compact", async ({ preparation }) => {
 					await beforeCompact();
@@ -70,12 +94,16 @@ async function fixture(
 			assert.equal(typeof workspaceId, "string");
 			return registerNativePiAuthoring(pi, {
 				...lifecycleOptions,
-				...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
-				composition: { ...lifecycleOptions.composition, ...options.composition },
+				composition: {
+					...lifecycleOptions.composition,
+					...(appDataInspection === undefined ? {} : { appDataInspection }),
+					...(staticPreview === undefined ? {} : { staticPreview }),
+				},
 				...(standalone ? {} : { workspaceId: "embedded:workspace/../unchanged" }),
+				...(runtime.storageRoot === undefined ? {} : { storageRoot: runtime.storageRoot }),
 				getAgentDir: () => agentDirectory(paths.agentDir),
 				openStore: async (path) => {
-					const root = await StoreRoot.open(path, options.storeOptions);
+					const root = await StoreRoot.open(path, storeOptions);
 					roots.push(root);
 					return root;
 				},
@@ -98,7 +126,7 @@ async function galleryLaunchRefusalFixture(withOpener: boolean) {
 	const started: { readonly scope: string; readonly url: string }[] = [];
 	const launches: string[] = [];
 	const closed: string[] = [];
-	const value = await fixture("json", undefined, false, {
+	const value = await fixture({
 		composition: {
 			staticPreview: {
 				startGallery: async (scope, read) => {
@@ -252,8 +280,8 @@ async function pendingGalleryStartupFixture() {
 	const catalogue = Promise.withResolvers<readonly PromiseSettledResult<unknown>[]>();
 	const closing = Promise.withResolvers<void>();
 	let closed = false;
-	const { host, ui, unsubscribe } = await fixture("json", undefined, false, {
-		createOptions: { catalogueTextReadIo: { openRead: payload.openRead } },
+	const { host, ui, unsubscribe } = await fixture({
+		create: { catalogueTextReadIo: { openRead: payload.openRead } },
 		composition: {
 			staticPreview: {
 				launch: (url, signal) => {
@@ -483,16 +511,338 @@ function assertGalleryToolResult(
 	expect(url === undefined || !JSON.stringify({ result, entries }).includes(url)).toBe(true);
 }
 
+function inspectionCommand(binding: BindingSnapshot) {
+	const ref = binding.selectedVersion;
+	assert.ok(ref);
+	return `/artefacts data ${JSON.stringify({ bindingId: binding.id, expectedBindingGeneration: binding.generation, ref })}`;
+}
+
+async function publishForInspection(host: Readonly<Pick<Fixture, "active">>) {
+	const client = host.active().connect("artefact-tool");
+	const { binding: draft } = await client.create(
+		{ format: "html", title: "Local tracker", description: "Native application data inspection", feedback: "pi" },
+		{ operationId: newOperationId() },
+	);
+	const publication = await client.publish(
+		{
+			bindingId: draft.id,
+			expectedBindingGeneration: draft.generation,
+			versionDescription: "First",
+			source: {
+				kind: "files",
+				files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Local tracker</h1>" } }],
+			},
+		},
+		{ operationId: newOperationId() },
+	);
+	return { client, draft, ...publication };
+}
+
+function seedInspectionData(root: StoreRoot, binding: BindingSnapshot) {
+	return new AppDataStore(root).mutate(
+		binding.artefactId,
+		"offline-fixture",
+		parseAppDataMutation("create", { key: "private-key", value: "private-value", operationId: newOperationId() }),
+		() => {},
+	);
+}
+
+const inspectionDataStates = [
+	{ data: "present", prepare: seedInspectionData },
+	{
+		data: "corrupt",
+		prepare: (root: StoreRoot, binding: BindingSnapshot) =>
+			writeFile(join(root.paths.appData, `${binding.artefactId}.json`), "{ corrupted private state"),
+	},
+];
+
+async function observeTui(session: Readonly<Pick<AgentSession, "bindExtensions">>, ui: () => ExtensionUIContext) {
+	const notifications: { readonly message: string; readonly type: string | undefined }[] = [];
+	await session.bindExtensions({
+		mode: "tui",
+		uiContext: {
+			...ui(),
+			notify: (message, type) => {
+				notifications.push({ message, type });
+			},
+		},
+	});
+	return notifications;
+}
+
+function pauseAppDataFence(phase: "read" | "release") {
+	const paused = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const native = new KernelLocks();
+	let holdPath = "";
+	const wait = async (path: string) => {
+		if (path === holdPath) {
+			paused.resolve();
+			await resume.promise;
+		}
+	};
+	const locks: KernelLockProvider = {
+		probe: (path) => native.probe(path),
+		acquire: async (path, options) => {
+			const lock = await native.acquire(path, options);
+			return {
+				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						try {
+							return await use(scope);
+						} finally {
+							if (phase === "read") {
+								await wait(path);
+							}
+						}
+					}, signal),
+				close: async () => {
+					await lock.close();
+					if (phase === "release") {
+						await wait(path);
+					}
+				},
+			};
+		},
+	};
+	return {
+		locks,
+		pause: (path: string) => {
+			holdPath = path;
+		},
+		paused: paused.promise,
+		resume: resume.resolve,
+	};
+}
+
+function pauseSelectedManifestVerification() {
+	const checking = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	let manifestPath = "";
+	let probes = 0;
+	return {
+		directoryIo: {
+			...nodeManagedDirectoryIo,
+			lstat: async (path: string) => {
+				// After the manifest and snapshot admissions, pause the first post-read identity check.
+				if (path === manifestPath && ++probes === 3) {
+					checking.resolve();
+					await resume.promise;
+				}
+				return nodeManagedDirectoryIo.lstat(path);
+			},
+		},
+		pause: (path: string) => {
+			manifestPath = path;
+		},
+		checking: checking.promise,
+		probes: () => probes,
+		resume: resume.resolve,
+	};
+}
+
+function pauseBindingDirectoryAdmission() {
+	const inspection = new AsyncLocalStorage<boolean>();
+	const paused = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const reads: string[] = [];
+	let drained = false;
+	const operationDirectoryIo = {
+		...nodeManagedDirectoryIo,
+		lstat: async (path: string) => {
+			if (inspection.getStore() !== true) {
+				return nodeManagedDirectoryIo.lstat(path);
+			}
+			reads.push(path);
+			const first = reads.length === 1;
+			const result = await nodeManagedDirectoryIo.lstat(path);
+			if (first) {
+				paused.resolve();
+				await resume.promise;
+				drained = true;
+			}
+			return result;
+		},
+	};
+	return { inspection, paused, resume, reads, drained: () => drained, operationDirectoryIo };
+}
+
+function pauseBindingRecordReads(concurrentReads: number, skip = 0) {
+	const inspection = new AsyncLocalStorage<boolean>();
+	const reading = Promise.withResolvers<void>();
+	const resumeRead = Promise.withResolvers<void>();
+	const closing = Promise.withResolvers<void>();
+	const resumeClose = Promise.withResolvers<void>();
+	const readPositions: number[] = [];
+	const opened: string[] = [];
+	const closed: string[] = [];
+	let awaitingRead = 0;
+	let awaitingClose = 0;
+	let opens = 0;
+	const recordIo: AtomicFileIo = {
+		...nodeAtomicFileIo,
+		open: async (path: string, flags: number, mode?: number) => {
+			const handle = await nodeAtomicFileIo.open(path, flags, mode);
+			if (inspection.getStore() !== true || ++opens <= skip) {
+				return handle;
+			}
+			opened.push(path);
+			return {
+				...handle,
+				read: async (buffer, offset, length, position) => {
+					readPositions.push(position);
+					const result = await handle.read(buffer, offset, length, position);
+					if (position === 0) {
+						if (++awaitingRead === concurrentReads) {
+							reading.resolve();
+						}
+						await resumeRead.promise;
+					}
+					return result;
+				},
+				close: async () => {
+					if (++awaitingClose === concurrentReads) {
+						closing.resolve();
+					}
+					await resumeClose.promise;
+					await handle.close();
+					closed.push(path);
+				},
+			};
+		},
+	};
+	return { inspection, reading, resumeRead, closing, resumeClose, readPositions, opened, closed, recordIo };
+}
+
+function rejectMutationIoInQueries() {
+	const query = new AsyncLocalStorage<boolean>();
+	const unexpected = new Error("Mutation record I/O cannot service an authoring query");
+	const reads: string[] = [];
+	const recordIo: AtomicFileIo = {
+		...nodeAtomicFileIo,
+		open: (path, flags, mode) => {
+			if (query.getStore() === true) {
+				reads.push(path);
+				return Promise.reject(unexpected);
+			}
+			return nodeAtomicFileIo.open(path, flags, mode);
+		},
+	};
+	return { query, reads, recordIo };
+}
+
+function pauseFailingAuthorityScan() {
+	const reading = Promise.withResolvers<string>();
+	const resume = Promise.withResolvers<Error>();
+	let phase: "idle" | "app-data" | "final-scan" = "idle";
+	const native = new KernelLocks();
+	const locks: KernelLockProvider = {
+		probe: (path) => native.probe(path),
+		acquire: async (path, options) => {
+			const lock = await native.acquire(path, options);
+			if (phase !== "app-data" || !basename(path).startsWith("app-data-")) {
+				return lock;
+			}
+			return {
+				run: lock.run.bind(lock),
+				...(lock.ownedFileIdentity === undefined ? {} : { ownedFileIdentity: lock.ownedFileIdentity.bind(lock) }),
+				close: async () => {
+					await lock.close();
+					phase = "final-scan";
+				},
+			};
+		},
+	};
+	const recordIo: AtomicFileIo = {
+		...nodeAtomicFileIo,
+		open: async (path, flags, mode) => {
+			if (phase === "final-scan") {
+				phase = "idle";
+				reading.resolve(path);
+				throw await resume.promise;
+			}
+			return nodeAtomicFileIo.open(path, flags, mode);
+		},
+	};
+	return {
+		recordIo,
+		locks,
+		watchInspection: () => {
+			phase = "app-data";
+		},
+		reading: reading.promise,
+		fail: resume.resolve,
+	};
+}
+
+function bindingProjector(root: StoreRoot, recordIo?: AtomicFileIo): PiActiveBranchBindingProjection {
+	const publications = new Publications(
+		root,
+		{ eligible: () => false, validate: (): undefined => {}, consume: () => {} },
+		recordIo === undefined ? undefined : { recordIo },
+	);
+	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, recordIo);
+	return new PiActiveBranchBindingProjection(root, new BindingOperationReads(root, publications, undefined, namespace));
+}
+
+function projectionManifestIo(
+	manifestDirectoryIo: Readonly<ReturnType<typeof pauseSelectedManifestVerification>["directoryIo"]>,
+): NonNullable<NativePiAuthoringOptions["composition"]> {
+	return {
+		createProjector: (root) => {
+			const projector = bindingProjector(root);
+			return {
+				project: (branch, scope, selection) =>
+					projector.project(branch, scope, selection && { ...selection, manifestDirectoryIo }),
+			};
+		},
+	};
+}
+
+function pauseInspectionProjection() {
+	const entered = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<Error | undefined>();
+	const revoked = Promise.withResolvers<void>();
+	const createProjector = (root: StoreRoot) => {
+		const projector = bindingProjector(root);
+		const pause: typeof projector.project = async (branch, scope, selection) => {
+			const projection = await projector.project(branch, scope, selection);
+			if (selection !== undefined) {
+				selection.signal.addEventListener(
+					"abort",
+					() => {
+						revoked.resolve();
+					},
+					{ once: true },
+				);
+				entered.resolve();
+				const failure = await resume.promise;
+				if (failure !== undefined) {
+					throw failure;
+				}
+			}
+			return projection;
+		};
+		return { project: pause };
+	};
+	return { createProjector, entered: entered.promise, revoked: revoked.promise, resume: resume.resolve };
+}
+
 describe("native Pi authoring", () => {
 	afterEach(async () => {
-		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+		try {
+			await Promise.all(fixtures.splice(0).map((host) => host.close()));
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each([
 		{ standalone: false, expected: (_directory: string) => "embedded:workspace/../unchanged" },
 		{ standalone: true, expected: (directory: string) => join(directory, "work") },
 	])("records workspace provenance for standalone=$standalone", async ({ standalone, expected }) => {
-		const { host, unsubscribe } = await fixture("json", (directory) => directory, standalone);
+		const { host, unsubscribe } = await fixture({ standalone });
 		const client = host.active().connect("artefact-tool");
 		await client.create(
 			{ format: "html", title: "Workspace", description: "Session provenance", feedback: "pi" },
@@ -653,7 +1003,7 @@ describe("native Pi authoring", () => {
 	it("hands off a gallery through the released Pi slash command without persisting a bearer", async () => {
 		const started: string[] = [];
 		const launched: string[] = [];
-		const { host, ui, events, messages, unsubscribe } = await fixture("json", undefined, false, {
+		const { host, ui, events, messages, unsubscribe } = await fixture({
 			persistent: true,
 			beforeCompact: () => Promise.resolve(),
 			composition: {
@@ -824,7 +1174,7 @@ describe("native Pi authoring", () => {
 		const started: string[] = [];
 		const closed: string[] = [];
 		const launched: string[] = [];
-		const { host, ui, unsubscribe } = await fixture("json", undefined, false, {
+		const { host, ui, unsubscribe } = await fixture({
 			beforeCompact: async () => {
 				compacting.resolve();
 				await finishCompacting.promise;
@@ -1357,8 +1707,8 @@ describe("native Pi authoring", () => {
 			const catalogue = Promise.withResolvers<readonly PromiseSettledResult<unknown>[]>();
 			const launches: string[] = [];
 			const closed: string[] = [];
-			const { host, unsubscribe } = await fixture("json", undefined, false, {
-				createOptions: { catalogueTextReadIo: { openRead: payload.openRead } },
+			const { host, unsubscribe } = await fixture({
+				create: { catalogueTextReadIo: { openRead: payload.openRead } },
 				composition: {
 					staticPreview: {
 						startGallery: async (scope, read, isRequestActive) => {
@@ -1788,7 +2138,7 @@ describe("native Pi authoring", () => {
 	it("drains a pending gallery command when the runtime closes without notifying the stale origin", async () => {
 		const entered = Promise.withResolvers<{ readonly url: string; readonly signal: Readonly<AbortSignal> }>();
 		const finish = Promise.withResolvers<void>();
-		const { host, ui, events, unsubscribe } = await fixture("json", undefined, false, {
+		const { host, ui, events, unsubscribe } = await fixture({
 			composition: {
 				staticPreview: {
 					launch: (url, signal) => {
@@ -1906,7 +2256,7 @@ describe("native Pi authoring", () => {
 		"refuses the gallery command without a local UI (%s)",
 		async (mode) => {
 			const scopes: string[] = [];
-			const { host, events, unsubscribe } = await fixture("json", undefined, false, {
+			const { host, events, unsubscribe } = await fixture({
 				composition: {
 					staticPreview: {
 						startGallery: (scope, read) => {
@@ -2051,7 +2401,7 @@ describe("native Pi authoring", () => {
 		const draining = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
 		const calls: string[] = [];
-		const { host, ui, events, unsubscribe } = await fixture("json", undefined, false, {
+		const { host, ui, events, unsubscribe } = await fixture({
 			composition: {
 				staticPreview: {
 					startGallery: () =>
@@ -2125,7 +2475,7 @@ describe("native Pi authoring", () => {
 
 	it("hands the native gallery to an embedded host opener without returning the URL in a tool result", async () => {
 		const launches: { readonly url: string; readonly aborted: boolean }[] = [];
-		const { host, events, unsubscribe } = await fixture("json", undefined, false, {
+		const { host, events, unsubscribe } = await fixture({
 			composition: {
 				staticPreview: {
 					launch: (url, signal) => {
@@ -2296,7 +2646,7 @@ describe("native Pi authoring", () => {
 		{ query: "Quokka field report", fences: 2 },
 	])("keeps a gallery detail coherent across publication with query '$query'", async ({ query, fences }) => {
 		const { options, released, resume } = galleryCatalogueBarrier(fences);
-		const { host, unsubscribe } = await fixture("json", undefined, false, options);
+		const { host, unsubscribe } = await fixture(options);
 		const client = host.active().connect("gallery-publication-race");
 		const created = await client.create(
 			{ format: "html", title: "Dispatch", description: "Gallery publication race", feedback: "consumer" },
@@ -2403,10 +2753,781 @@ describe("native Pi authoring", () => {
 		unsubscribe();
 	});
 
+	it("keeps mutation record I/O out of released binding and operation queries", async () => {
+		const { query, reads, recordIo } = rejectMutationIoInQueries();
+		const { host, unsubscribe } = await fixture({ create: { recordIo } });
+		const client = host.active().connect("record-query");
+		const operationId = newOperationId();
+		const receipt = await client.create(
+			{ format: "html", title: "Record query", description: "Canonical query reads", feedback: "pi" },
+			{ operationId },
+		);
+		const operation = await client.operation(operationId);
+		const operationsPage = await client.operationsPage();
+		const bindingsPage = await client.bindingsPage();
+		const queries = () =>
+			Promise.allSettled([
+				client.bindings(),
+				client.operations(),
+				client.operationsPage(),
+				client.bindingsPage(),
+				client.operation(operationId),
+			]);
+		await expect(query.run(true, queries)).resolves.toStrictEqual(
+			[[receipt.binding], [operation], operationsPage, bindingsPage, operation].map((value) => ({
+				status: "fulfilled",
+				value,
+			})),
+		);
+		expect(reads).toStrictEqual([]);
+		unsubscribe();
+	});
+
+	it("shows only app data metadata for the explicit checked binding in native UI", async () => {
+		const value = await fixture();
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { client, binding, draft, version } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		const dataFile = join(root.paths.appData, `${binding.artefactId}.json`);
+		await session.prompt(inspectionCommand(binding));
+		await expect(access(dataFile)).rejects.toMatchObject({ code: "ENOENT" });
+		const { incarnation } = await seedInspectionData(root, binding);
+		const { binding: reference } = await client.attach(
+			{ mode: "reference", ref: version.ref, feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const before = {
+			branch: structuredClone(session.sessionManager.getBranch()),
+			appends: structuredClone(host.appendCalls),
+			state: await readFile(dataFile),
+		};
+		await session.prompt(inspectionCommand(binding));
+		await session.prompt(inspectionCommand({ ...binding, generation: draft.generation }));
+		await session.prompt(inspectionCommand({ ...binding, selectedVersion: { ...version.ref, version: 2 } }));
+		await session.prompt(inspectionCommand(reference));
+		const denied = { message: "Application data is not authorised for the exact version and binding", type: "error" };
+		expect(notifications).toStrictEqual([
+			{ message: "Application data: missing", type: "info" },
+			{
+				message: `Application data: present\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: 1`,
+				type: "info",
+			},
+			denied,
+			denied,
+			denied,
+		]);
+		expect({
+			branch: session.sessionManager.getBranch(),
+			appends: host.appendCalls,
+			state: await readFile(dataFile),
+			messages: value.messages,
+			errors: host.errors,
+		}).toStrictEqual({ ...before, messages: [], errors: [] });
+		await writeFile(dataFile, "{ corrupted private state");
+		await session.prompt(inspectionCommand(binding));
+		expect({ notification: notifications.at(-1), messages: value.messages }).toStrictEqual({
+			notification: { message: "Application data could not be inspected.", type: "error" },
+			messages: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("does not call the shared bindings query for authorised or denied app data inspection", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const value = await fixture();
+		const { host } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, draft } = await publishForInspection(host);
+		const bindings = vi.spyOn(host.service(), "bindings");
+		try {
+			await session.prompt(inspectionCommand(binding));
+			await session.prompt(inspectionCommand({ ...binding, generation: draft.generation }));
+			expect({ bindingsCalls: bindings.mock.calls.length, notifications }).toStrictEqual({
+				bindingsCalls: 0,
+				notifications: [
+					{ message: "Application data: missing", type: "info" },
+					{ message: "Application data is not authorised for the exact version and binding", type: "error" },
+				],
+			});
+		} finally {
+			bindings.mockRestore();
+			value.unsubscribe();
+		}
+	});
+
+	it.each([
+		{ registry: "recorded", appendFailure: undefined },
+		{ registry: "pending", appendFailure: new Error("Leave the unrelated publication unrecorded") },
+	])(
+		"inspects the selected binding without proving an unrelated $registry publication",
+		async ({ registry, appendFailure }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const value = await fixture();
+			const { host, roots } = value;
+			const { session } = host.runtime;
+			const notifications = await observeTui(session, value.ui);
+			const { client, binding } = await publishForInspection(host);
+			const { binding: unrelated } = await client.create(
+				{ format: "html", title: "Unrelated draft", description: "Independent publication", feedback: "pi" },
+				{ operationId: newOperationId() },
+			);
+			Object.assign(host.controls, { appendFailure });
+			const publication = await publishGalleryDispatch(client, unrelated, "Unrelated version");
+			expect(publication.registry.status).toBe(registry);
+			const { manifest } = lastRoot(roots).artefactPaths(unrelated.artefactId);
+			await chmod(manifest, 0o644);
+			try {
+				await session.prompt(inspectionCommand(binding));
+				expect(notifications).toStrictEqual([{ message: "Application data: missing", type: "info" }]);
+			} finally {
+				await chmod(manifest, 0o600);
+				value.unsubscribe();
+			}
+		},
+	);
+
+	it.each([
+		{
+			origin: "current",
+			change: () => {},
+			diagnosticCount: 1,
+			notices: [{ message: "Application data could not be inspected.", type: "error" }],
+		},
+		{
+			origin: "revoked",
+			change: (manager: Readonly<Pick<SessionManager, "branch">>, anchor: string) => {
+				manager.branch(anchor);
+			},
+			diagnosticCount: 0,
+			notices: [],
+		},
+	])(
+		"keeps paired app data and final scan failures private ($origin origin)",
+		async ({ change, diagnosticCount, notices }) => {
+			const scanIoFailure = new Error("Private final scan failure");
+			const { recordIo, locks, watchInspection, reading, fail } = pauseFailingAuthorityScan();
+			const value = await fixture({
+				storeOptions: { locks },
+				composition: { appDataInspection: { recordIo } },
+			});
+			const { host, roots } = value;
+			const { session } = host.runtime;
+			const notifications = await observeTui(session, value.ui);
+			const anchor = session.sessionManager.appendCustomEntry("Before application data authoring", {});
+			const { binding } = await publishForInspection(host);
+			const root = lastRoot(roots);
+			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
+			await seedInspectionData(root, binding);
+			await chmod(dataPath, 0o644);
+			watchInspection();
+			const running = session.prompt(inspectionCommand(binding));
+			let recordPath = "";
+			try {
+				recordPath = await Promise.race([reading, running.then(() => "finished")]);
+				expect(recordPath).not.toBe("finished");
+				await expect(root.locks.probe(join(root.paths.locks, "operations.lock"))).resolves.toBe("held");
+				change(session.sessionManager, anchor);
+			} finally {
+				fail(scanIoFailure);
+				await running;
+			}
+			const readFailure = new UnsafeStoreEntryError(dataPath);
+			const scanFailure = new AtomicFileError("io", recordPath, { cause: scanIoFailure });
+			expect({
+				notifications,
+				messages: value.messages,
+				errors: host.errors,
+				diagnostics: host.diagnostics.map((error) => ({
+					type: error.constructor,
+					cause: error.cause,
+					failures: Object.getOwnPropertyDescriptor(error, "errors")?.value as unknown,
+				})),
+			}).toStrictEqual({
+				notifications: notices,
+				messages: [],
+				errors: [],
+				diagnostics: Array.from({ length: diagnosticCount }, () => ({
+					type: AggregateError,
+					cause: readFailure,
+					failures: [readFailure, scanFailure],
+				})),
+			});
+			value.unsubscribe();
+		},
+	);
+
+	it("rejects app data inspection of both generations while a committed checkout is unrecorded after reload", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const value = await fixture();
+		const { host, roots } = value;
+		const { client, binding, version } = await publishForInspection(host);
+		const { incarnation } = await seedInspectionData(lastRoot(roots), binding);
+		host.controls.appendFailure = new Error("Leave the committed checkout unrecorded");
+		const checkout = await client.checkout(
+			{ bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
+			{ operationId: newOperationId() },
+		);
+		expect(checkout.registry).toStrictEqual({
+			status: "pending",
+			recordId: checkout.registry.recordId,
+			reason: "append-failed",
+		});
+		await host.runtime.session.reload();
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const before = {
+			branch: structuredClone(session.sessionManager.getBranch()),
+			appends: structuredClone(host.appendCalls),
+		};
+		await session.prompt(inspectionCommand(binding));
+		await session.prompt(inspectionCommand(checkout.binding));
+		const denied = { message: "Application data is not authorised for the exact version and binding", type: "error" };
+		expect({ notifications, branch: session.sessionManager.getBranch(), appends: host.appendCalls }).toStrictEqual({
+			notifications: [denied, denied],
+			...before,
+		});
+		await host.active().connect("artefact-tool").reconcile(checkout.operationId);
+		await session.prompt(inspectionCommand(checkout.binding));
+		expect(notifications).toStrictEqual([
+			denied,
+			denied,
+			{
+				message: `Application data: present\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: 1`,
+				type: "info",
+			},
+		]);
+		value.unsubscribe();
+	});
+
+	it.each([
+		{ proof: "projection", composition: projectionManifestIo },
+		{ proof: "pre-read scan", composition: (directoryIo) => ({ appDataInspection: { directoryIo } }) },
+	])(
+		"inspects the still-selected version during publication through a second binding ($proof proof)",
+		async ({ composition }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const fence = pauseAppDataFence("read");
+			const manifest = pauseSelectedManifestVerification();
+			const value = await fixture({
+				storeOptions: { locks: fence.locks },
+				composition: composition(manifest.directoryIo),
+			});
+			const { host, roots } = value;
+			const { session } = host.runtime;
+			const notifications = await observeTui(session, value.ui);
+			const { binding, version } = await publishForInspection(host);
+			const root = lastRoot(roots);
+			const { incarnation } = await seedInspectionData(root, binding);
+			const other = await fixture({ storageRoot: root.path });
+			const client = other.host.active().connect("artefact-tool");
+			const { binding: attached } = await client.attach(
+				{ mode: "reference", ref: version.ref, feedback: "pi" },
+				{ operationId: newOperationId() },
+			);
+			const branch = structuredClone(session.sessionManager.getBranch());
+			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
+			const before = await readFile(dataPath);
+			manifest.pause(root.artefactPaths(binding.artefactId).manifest);
+			fence.pause(join(root.paths.locks, `app-data-${binding.artefactId}.lock`));
+			const running = session.prompt(inspectionCommand(binding));
+			const work: { publishing?: ReturnType<typeof publishGalleryDispatch> } = {};
+			const observed: { manifestFence?: LockState; appDataRead?: string } = {};
+			try {
+				await expect(
+					Promise.race([
+						manifest.checking.then(() => "checking"),
+						fence.paused.then(() => "app data reached before manifest proof"),
+						running.then(() => "finished"),
+					]),
+				).resolves.toBe("checking");
+				const manifestFence = await root.locks.probe(join(root.paths.locks, "operations.lock"));
+				observed.manifestFence = manifestFence;
+				const publishing = publishGalleryDispatch(client, attached, "Cooperative successor");
+				work.publishing = publishing;
+				void Promise.allSettled([publishing]);
+				// Without the fence, let the writer replace the manifest before the reader verifies its snapshot.
+				const beforeManifestResume = { free: publishing, held: Promise.resolve() };
+				await beforeManifestResume[manifestFence];
+				manifest.resume();
+				observed.appDataRead = await Promise.race([fence.paused.then(() => "paused"), running.then(() => "finished")]);
+				const latest = await publishing;
+				expect({ ref: latest.version.ref, registry: latest.registry.status }).toStrictEqual({
+					ref: { ...version.ref, version: 2 },
+					registry: "recorded",
+				});
+			} finally {
+				manifest.resume();
+				fence.resume();
+				await Promise.all([running, work.publishing]);
+			}
+			expect({
+				...observed,
+				notifications,
+				branch: session.sessionManager.getBranch(),
+				state: await readFile(dataPath),
+				messages: value.messages,
+				errors: host.errors,
+			}).toStrictEqual({
+				manifestFence: "held",
+				appDataRead: "paused",
+				notifications: [
+					{
+						message: `Application data: present\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: 1`,
+						type: "info",
+					},
+				],
+				branch,
+				state: before,
+				messages: [],
+				errors: [],
+			});
+			other.unsubscribe();
+			value.unsubscribe();
+		},
+	);
+
+	it.each(inspectionDataStates)("denies app data after second-runtime checkout ($data)", async ({ prepare }) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const fence = pauseAppDataFence("read");
+		const value = await fixture({ storeOptions: { locks: fence.locks }, persistent: true });
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, version } = await publishForInspection(host);
+		// Pi flushes the file at the first conversation message.
+		session.sessionManager.appendMessage({ role: "user", content: "Persist the inspection branch", timestamp: 0 });
+		const path = session.sessionManager.getSessionFile();
+		assert.ok(path !== undefined);
+		const root = lastRoot(roots);
+		await prepare(root, binding);
+		const other = await fixture({
+			storageRoot: root.path,
+			initialManager: (cwd, sessionDir) => SessionManager.open(path, sessionDir, cwd),
+		});
+		other.host.controls.persistentAppendFailure = new Error("Leave the second runtime's checkout unrecorded");
+		const otherClient = other.host.active().connect("artefact-tool");
+		const branch = structuredClone(session.sessionManager.getBranch());
+		fence.pause(join(root.paths.locks, `app-data-${binding.artefactId}.lock`));
+		const running = session.prompt(inspectionCommand(binding));
+		try {
+			await expect(Promise.race([fence.paused.then(() => "paused"), running.then(() => "finished")])).resolves.toBe(
+				"paused",
+			);
+			const checkout = await otherClient.checkout(
+				{ bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
+				{ operationId: newOperationId() },
+			);
+			expect(checkout.binding.generation).not.toBe(binding.generation);
+			expect(checkout.registry).toStrictEqual({
+				status: "pending",
+				recordId: checkout.registry.recordId,
+				reason: "append-failed",
+			});
+		} finally {
+			fence.resume();
+			await running;
+		}
+		expect({
+			notifications,
+			branch: session.sessionManager.getBranch(),
+			messages: value.messages,
+			errors: host.errors,
+		}).toStrictEqual({
+			notifications: [
+				{ message: "Application data is not authorised for the exact version and binding", type: "error" },
+			],
+			branch,
+			messages: [],
+			errors: [],
+		});
+		other.unsubscribe();
+		value.unsubscribe();
+	});
+
+	it.each([
+		{ outcome: "resolved", failure: undefined },
+		{ outcome: "rejected", failure: new Error("Late storage failure") },
+	])("silently settles a $outcome app data projection after Pi reload", async ({ failure }) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { createProjector, entered, revoked, resume } = pauseInspectionProjection();
+		const value = await fixture({ composition: { createProjector } });
+		const { host } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding } = await publishForInspection(host);
+		const running = session.prompt(inspectionCommand(binding));
+		let reload: Promise<unknown> = Promise.resolve();
+		try {
+			await expect(Promise.race([entered.then(() => "paused"), running.then(() => "finished")])).resolves.toBe(
+				"paused",
+			);
+			reload = session.reload();
+			await expect(Promise.race([revoked.then(() => "revoked"), reload.then(() => "reloaded")])).resolves.toBe(
+				"revoked",
+			);
+		} finally {
+			resume(failure);
+			await Promise.all([running, reload]);
+		}
+		expect({ notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			notifications: [],
+			messages: [],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("drains the first initial binding scan metadata read without further I/O when app data inspection is revoked", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { inspection, operationDirectoryIo, paused, resume, reads, drained } = pauseBindingDirectoryAdmission();
+		const value = await fixture({ composition: { appDataInspection: { directoryIo: operationDirectoryIo } } });
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, client } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		const fence = join(root.paths.locks, "operations.lock");
+		const running = inspection.run(true, () => session.prompt(inspectionCommand(binding)));
+		let rebuilt = Promise.resolve();
+		try {
+			await expect(Promise.race([paused.promise.then(() => "paused"), running.then(() => "finished")])).resolves.toBe(
+				"paused",
+			);
+			rebuilt = host.active().rebuild();
+			expect(client.signal.aborted).toBe(false);
+			expect(drained()).toBe(false);
+			await expect(root.locks.probe(fence)).resolves.toBe("held");
+		} finally {
+			resume.resolve();
+			await Promise.all([running, rebuilt]);
+		}
+		await expect(root.locks.probe(fence)).resolves.toBe("free");
+		expect({ reads, drained: drained(), notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			reads: [root.path, root.paths.operations],
+			drained: true,
+			notifications: [],
+			messages: [],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("drains the initial bindings reads without starting more records after app data inspection is revoked", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const concurrentReads = 8;
+		const { inspection, reading, resumeRead, closing, resumeClose, readPositions, opened, closed, recordIo } =
+			pauseBindingRecordReads(concurrentReads);
+		const value = await fixture({ composition: { appDataInspection: { recordIo } } });
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, client } = await publishForInspection(host);
+		await pMap(
+			Array.from({ length: concurrentReads - 1 }, (_, index) => index),
+			(index) =>
+				client.create(
+					{ format: "html", title: `Draft ${index}`, description: "Additional scan record", feedback: "pi" },
+					{ operationId: newOperationId() },
+				),
+			{ concurrency: 1 },
+		);
+		const root = lastRoot(roots);
+		const fence = join(root.paths.locks, "operations.lock");
+		const running = inspection.run(true, () => session.prompt(inspectionCommand(binding)));
+		let rebuilt = Promise.resolve();
+		try {
+			await expect(Promise.race([reading.promise.then(() => "reading"), running.then(() => "finished")])).resolves.toBe(
+				"reading",
+			);
+			rebuilt = host.active().rebuild(true);
+			expect(client.signal.aborted).toBe(true);
+			await expect(root.locks.probe(fence)).resolves.toBe("held");
+			resumeRead.resolve();
+			await expect(Promise.race([closing.promise.then(() => "closing"), running.then(() => "finished")])).resolves.toBe(
+				"closing",
+			);
+			await expect(root.locks.probe(fence)).resolves.toBe("held");
+		} finally {
+			resumeRead.resolve();
+			resumeClose.resolve();
+			await Promise.all([running, rebuilt]);
+		}
+		expect(readPositions).toStrictEqual(Array.from({ length: concurrentReads }, () => 0));
+		expect(opened).toHaveLength(concurrentReads);
+		expect(closed.toSorted()).toStrictEqual(opened.toSorted());
+		await expect(root.locks.probe(fence)).resolves.toBe("free");
+		expect({ notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			notifications: [],
+			messages: [],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("drains the initial projection manifest check under its fence on app data inspection revocation", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const manifest = pauseSelectedManifestVerification();
+		const value = await fixture({ composition: projectionManifestIo(manifest.directoryIo) });
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, client } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		const fence = join(root.paths.locks, "operations.lock");
+		manifest.pause(root.artefactPaths(binding.artefactId).manifest);
+		const running = session.prompt(inspectionCommand(binding));
+		let rebuilt = Promise.resolve();
+		try {
+			await expect(
+				Promise.race([manifest.checking.then(() => "checking"), running.then(() => "finished")]),
+			).resolves.toBe("checking");
+			rebuilt = host.active().rebuild();
+			expect(client.signal.aborted).toBe(false);
+			await expect(root.locks.probe(fence)).resolves.toBe("held");
+		} finally {
+			manifest.resume();
+			await Promise.all([running, rebuilt]);
+		}
+		await expect(root.locks.probe(fence)).resolves.toBe("free");
+		expect({ probes: manifest.probes(), notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			probes: 3,
+			notifications: [],
+			messages: [],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it.each([
+		{ record: "create", skip: 0 },
+		{ record: "publish", skip: 1 },
+	])("drains the initial projection $record chunk on app data inspection revocation", async ({ skip }) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { inspection, reading, resumeRead, closing, resumeClose, readPositions, opened, closed, recordIo } =
+			pauseBindingRecordReads(1, skip);
+		const value = await fixture({
+			composition: { createProjector: (root) => bindingProjector(root, recordIo) },
+		});
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, client } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		const running = inspection.run(true, () => session.prompt(inspectionCommand(binding)));
+		let rebuilt = Promise.resolve();
+		try {
+			await expect(Promise.race([reading.promise.then(() => "reading"), running.then(() => "finished")])).resolves.toBe(
+				"reading",
+			);
+			const fence = join(root.paths.locks, "operations.lock");
+			rebuilt = host.active().rebuild();
+			expect(client.signal.aborted).toBe(false);
+			await expect(root.locks.probe(fence)).resolves.toBe("held");
+			resumeRead.resolve();
+			await expect(Promise.race([closing.promise.then(() => "closing"), running.then(() => "finished")])).resolves.toBe(
+				"closing",
+			);
+			await expect(root.locks.probe(fence)).resolves.toBe("held");
+		} finally {
+			resumeRead.resolve();
+			resumeClose.resolve();
+			await Promise.all([running, rebuilt]);
+		}
+		expect(opened).toHaveLength(1);
+		expect({ readPositions, closed, notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			readPositions: [0],
+			closed: opened,
+			notifications: [],
+			messages: [],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("cancels a queued app data inspection on same-branch rebuild without aborting an in-flight client read", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const native = new KernelLocks();
+		const beforeAcquire = new Map<string, (signal?: Readonly<AbortSignal>) => void | Promise<void>>();
+		const locks: KernelLockProvider = {
+			probe: (path) => native.probe(path),
+			acquire: async (path, options) => {
+				const pause = beforeAcquire.get(path);
+				beforeAcquire.delete(path);
+				await pause?.(options?.signal);
+				return native.acquire(path, options);
+			},
+		};
+		const value = await fixture({ storeOptions: { locks } });
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, version, client } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		const { artefactId } = binding;
+		const dataPath = join(root.paths.locks, `app-data-${artefactId}.lock`);
+		const held = await native.acquire(dataPath);
+		const inspectionWait = Promise.withResolvers<Readonly<AbortSignal> | undefined>();
+		const clientWait = Promise.withResolvers<void>();
+		const resumeClient = Promise.withResolvers<void>();
+		beforeAcquire.set(dataPath, inspectionWait.resolve);
+		beforeAcquire.set(root.artefactPaths(artefactId).lock, () => {
+			clientWait.resolve();
+			return resumeClient.promise;
+		});
+		const clientRead = client.versions({ artefactId });
+		const clientOutcome = Promise.allSettled([clientRead]);
+		const running = session.prompt(inspectionCommand(binding));
+		try {
+			await expect(Promise.race([clientWait.promise.then(() => "waiting"), clientOutcome])).resolves.toBe("waiting");
+			await expect(
+				Promise.race([inspectionWait.promise.then(() => "waiting"), running.then(() => "finished")]),
+			).resolves.toBe("waiting");
+			const signal = await inspectionWait.promise;
+			expect(signal?.aborted).toBe(false);
+			await host.active().rebuild();
+			expect({ inspection: signal?.aborted, client: client.signal.aborted }).toStrictEqual({
+				inspection: true,
+				client: false,
+			});
+			await running;
+			await expect(native.probe(dataPath)).resolves.toBe("held");
+		} finally {
+			resumeClient.resolve();
+			await held.close();
+			await Promise.all([running, clientOutcome]);
+		}
+		await expect(clientOutcome).resolves.toStrictEqual([{ status: "fulfilled", value: { items: [version] } }]);
+		expect({ notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			notifications: [],
+			messages: [],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("silently settles rejected app data pre-read work after a same-branch rebuild", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { createProjector, entered, resume } = pauseInspectionProjection();
+		const value = await fixture({ composition: { createProjector } });
+		const { host } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding, client } = await publishForInspection(host);
+		const branch = structuredClone(session.sessionManager.getBranch());
+		const running = session.prompt(inspectionCommand(binding));
+		try {
+			await expect(Promise.race([entered.then(() => "paused"), running.then(() => "finished")])).resolves.toBe(
+				"paused",
+			);
+			await host.active().rebuild();
+		} finally {
+			resume(new Error("Late binding read failure"));
+			await running;
+		}
+		expect({
+			notifications,
+			branch: session.sessionManager.getBranch(),
+			aborted: client.signal.aborted,
+			messages: value.messages,
+			errors: host.errors,
+		}).toStrictEqual({ notifications: [], branch, aborted: false, messages: [], errors: [] });
+		value.unsubscribe();
+	});
+
+	it("reports a same-branch app data projection error as storage failure, not command usage", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const value = await fixture();
+		const { host } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const { binding } = await publishForInspection(host);
+		session.sessionManager.appendCustomEntry(PUBLICATION_REFERENCE_TYPE, {});
+		await session.prompt(inspectionCommand(binding));
+		expect({ notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			notifications: [{ message: "Application data could not be inspected.", type: "error" }],
+			messages: [],
+			errors: [],
+		});
+		value.unsubscribe();
+	});
+
+	it("shows local app data usage for a malformed selection immediately after a publication append", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const value = await fixture();
+		const { host } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		await publishForInspection(host);
+		const before = {
+			branch: structuredClone(session.sessionManager.getBranch()),
+			appends: structuredClone(host.appendCalls),
+		};
+		await session.prompt("/artefacts data {}");
+		expect({ notifications, branch: session.sessionManager.getBranch(), appends: host.appendCalls }).toStrictEqual({
+			notifications: [
+				{
+					message:
+						"Use /artefacts data <JSON object with bindingId, expectedBindingGeneration and ref {artefactId, version}>.",
+					type: "error",
+				},
+			],
+			...before,
+		});
+		value.unsubscribe();
+	});
+
+	it.each(["json", "rpc", "print"] as const)("keeps app data inspection out of %s output", async (mode) => {
+		const value = await fixture({ mode });
+		const { host } = value;
+		const { session } = host.runtime;
+		await session.prompt("/artefacts data {}");
+		expect({ messages: value.messages, events: value.events, errors: host.errors }).toStrictEqual({
+			messages: [],
+			events: [],
+			errors: [
+				{ extensionPath: "command:artefacts", event: "command", error: "/artefacts data requires the native TUI." },
+			],
+		});
+		value.unsubscribe();
+	});
+
+	it.each(inspectionDataStates)("hides app data after a branch change during release ($data)", async ({ prepare }) => {
+		const fence = pauseAppDataFence("release");
+		const value = await fixture({ storeOptions: { locks: fence.locks } });
+		const { host, roots } = value;
+		const { session } = host.runtime;
+		const notifications = await observeTui(session, value.ui);
+		const anchor = session.sessionManager.appendCustomEntry("Before application data authoring", {});
+		const { binding } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		await prepare(root, binding);
+		fence.pause(join(root.paths.locks, `app-data-${binding.artefactId}.lock`));
+		const eventsBeforeInspection = value.events.length;
+		const running = session.prompt(inspectionCommand(binding));
+		try {
+			const state = await Promise.race([fence.paused.then(() => "released"), running.then(() => "finished")]);
+			expect(state).toBe("released");
+			session.sessionManager.branch(anchor);
+		} finally {
+			fence.resume();
+			await running;
+		}
+		expect({
+			notifications,
+			messages: value.messages,
+			events: value.events.slice(eventsBeforeInspection),
+			errors: host.errors,
+		}).toStrictEqual({ notifications: [], messages: [], events: [], errors: [] });
+		value.unsubscribe();
+	});
+
 	it.each(["json", "rpc"] as const)(
 		"returns structured configuration results in %s without a model turn",
 		async (mode) => {
-			const value = await fixture(mode);
+			const value = await fixture({ mode });
 			const { host, results, events } = value;
 			const before = host.runtime.session.sessionManager.getBranch().map((entry) => entry.type);
 			await host.runtime.session.prompt("/artefacts config");
@@ -2435,7 +3556,7 @@ describe("native Pi authoring", () => {
 	);
 
 	it("resolves relative host agent directories before opening storage or reading configuration", async () => {
-		const value = await fixture("json", (directory) => relative(resolve("."), directory));
+		const value = await fixture({ agentDirectory: (directory) => relative(resolve("."), directory) });
 		const { host } = value;
 		await host.runtime.session.prompt("/artefacts config");
 		expect(value.results).toStrictEqual([
@@ -2578,7 +3699,7 @@ describe("native Pi authoring", () => {
 	});
 
 	it("rejects plain print mode before saving or sending configuration messages", async () => {
-		const value = await fixture("print");
+		const value = await fixture({ mode: "print" });
 		await value.host.runtime.session.prompt(`/artefacts config storageRoot ${join(value.host.directory, "unused")}`);
 		expect(value.results).toStrictEqual([]);
 		await expect(access(join(value.host.directory, "agent/artefacts.json"))).rejects.toMatchObject({ code: "ENOENT" });

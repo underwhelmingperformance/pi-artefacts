@@ -535,6 +535,16 @@ If cancellation arrives during apply's locked target read, apply still checks it
 stopping. A matching pending or complete receipt is returned with the cancellation error; cancellation does not start an
 unrelated journal scan or further mutation.
 
+## Private application data
+
+Use `/artefacts data` in the native TUI to inspect metadata for an originating binding. Pass a JSON object with
+`bindingId`, `expectedBindingGeneration` and an exact `ref` containing `artefactId` and `version`. The command displays
+metadata only. It does not append to the conversation or grant access to the page or agent.
+
+The store creates an `app-data/` directory when it opens, even if no artefact uses the database. Earlier builds reject
+this directory as an unknown entry and cannot reopen the same root. Use a separate root if you need to run an earlier
+build. The extension does not migrate existing data between roots.
+
 ## Node contract
 
 Import types and discovery helpers from `pi-artefacts/contract` in Node or TypeScript. This import does not require Pi,

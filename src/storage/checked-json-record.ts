@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { errorCause } from "./errors.ts";
 import type { ManagedDirectory } from "./managed-descendants.ts";
-import { byteDigest, readBounded, withClosedHandle } from "./sealed-tree-io.ts";
+import { byteDigest, withClosedHandle } from "./sealed-tree-io.ts";
 import { checkTreeCancellation, requireSameFile, TreeVerificationError } from "./sealed-tree.ts";
 import type { TreeReadIo } from "./sealed-tree.ts";
 
@@ -53,26 +53,33 @@ export class CheckedJsonRecordReader {
 	async read(
 		directory: ManagedDirectory,
 		name: string,
-		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
+		options: { readonly signal?: Readonly<AbortSignal> | undefined; readonly requireAdmission?: () => void } = {},
 	): Promise<CheckedJsonRecord> {
 		const { maximumBytes, failure } = this.#policy;
+		const { signal, requireAdmission } = options;
 		const path = join(directory.path, name);
-		const verify = await directory.file(name);
+		const beforeIo = () => {
+			checkTreeCancellation(path, signal);
+			requireAdmission?.();
+		};
+		const verify = await directory.file(name, beforeIo);
 		if (!verify) {
+			requireAdmission?.();
 			throw failure("missing", path);
 		}
+		beforeIo();
 		const before = await this.#metadata.lstat(path);
 		if (before.size > maximumBytes) {
 			throw failure("corrupt", path);
 		}
-		checkTreeCancellation(path, options.signal);
+		beforeIo();
 		const handle = await this.#io.openRead(path);
 		const original = await withClosedHandle(handle, async () => {
-			requireSameFile(path, before, await this.#metadata.stat(handle));
-			const bytes = await readBounded(handle, before.size);
+			const bytes = await this.#readSnapshot(path, handle, before, beforeIo);
 			if (bytes.byteLength !== before.size) {
 				throw failure("corrupt", path);
 			}
+			requireAdmission?.();
 			requireSameFile(path, before, await this.#metadata.stat(handle));
 			try {
 				const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -83,23 +90,49 @@ export class CheckedJsonRecordReader {
 		});
 		const checkIdentity = async () => {
 			await verify();
+			beforeIo();
 			requireSameFile(path, before, await this.#metadata.lstat(path));
-			checkTreeCancellation(path, options.signal);
+			beforeIo();
 		};
 		await checkIdentity();
 		const check = async () => {
 			await checkIdentity();
+			beforeIo();
 			const reader = await this.#io.openRead(path);
 			await withClosedHandle(reader, async () => {
-				requireSameFile(path, before, await this.#metadata.stat(reader));
-				const bytes = await readBounded(reader, before.size);
+				const bytes = await this.#readSnapshot(path, reader, before, beforeIo);
 				if (bytes.byteLength !== before.size || byteDigest(bytes) !== original.digest) {
 					throw new TreeVerificationError(path);
 				}
+				requireAdmission?.();
 				requireSameFile(path, before, await this.#metadata.stat(reader));
 			});
 			await checkIdentity();
 		};
 		return { value: original.value, verify: check };
+	}
+
+	async #readSnapshot(
+		path: string,
+		handle: Readonly<Pick<FileHandle, "read" | "stat">>,
+		before: Readonly<Stats>,
+		beforeIo: () => void,
+	): Promise<Uint8Array> {
+		beforeIo();
+		const stat = await this.#metadata.stat(handle);
+		beforeIo();
+		requireSameFile(path, before, stat);
+		// Read one byte beyond the admitted size to detect growth.
+		const bytes = new Uint8Array(before.size + 1);
+		const read = async (position: number): Promise<Uint8Array> => {
+			const { bytesRead } = await handle.read(bytes, position, Math.min(65_536, bytes.length - position), position);
+			beforeIo();
+			if (bytesRead === 0) {
+				return bytes.subarray(0, position);
+			}
+			const next = position + bytesRead;
+			return next === bytes.length ? bytes : read(next);
+		};
+		return read(0);
 	}
 }

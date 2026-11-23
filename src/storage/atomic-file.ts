@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 
 import { AtomicFileError, hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicFileIo } from "./atomic-file-io.ts";
@@ -19,7 +19,10 @@ export interface AtomicFileOptions {
 interface AtomicTextWriteOptions extends AtomicFileOptions {
 	// A caller-supplied slot must be absent under the caller's mutation fence.
 	readonly stagingName?: string;
-	readonly checkStaged?: (handle: AtomicFileHandle) => Promise<() => Promise<boolean>>;
+	readonly checkStaged?: (handle: AtomicFileHandle) => Promise<(() => Promise<boolean>) | void>;
+	readonly verifyStagedText?: boolean;
+	// A caller-owned cleanup must check identity even if stage admission failed before writing.
+	readonly cleanupStaged?: AtomicFileIo["unlink"];
 	// The caller owns stage retirement when it must prove the rename outcome first.
 	readonly retainStageOnFailure?: boolean;
 }
@@ -73,6 +76,7 @@ async function failWithCleanup(
 	temporary: string | undefined,
 	io: AtomicFileIo,
 	ownsTemporary?: () => Promise<boolean>,
+	unlink: AtomicFileIo["unlink"] = (entry) => io.unlink(entry),
 ): Promise<never> {
 	const primary = fileError(path, error);
 	const failures: unknown[] = [primary];
@@ -86,7 +90,7 @@ async function failWithCleanup(
 	if (temporary !== undefined) {
 		try {
 			if (!ownsTemporary || (await ownsTemporary())) {
-				await io.unlink(temporary);
+				await unlink(temporary);
 			}
 		} catch (unlinkError) {
 			if (!hasFileErrorCode(unlinkError, "ENOENT")) {
@@ -175,6 +179,7 @@ async function stageAndReplace(
 	io: AtomicFileIo,
 	commit: (temporary: string, path: string) => void | Promise<void>,
 ): Promise<AtomicFileData> {
+	const { cleanupStaged, verifyStagedText } = options;
 	const path = filePath(root, name);
 	checkCancellation(path, options);
 	const data = new TextEncoder().encode(text);
@@ -202,7 +207,7 @@ async function stageAndReplace(
 		);
 		temporary = candidate;
 		if (options.checkStaged) {
-			ownsTemporary = await options.checkStaged(handle);
+			ownsTemporary = (await options.checkStaged(handle)) ?? undefined;
 		}
 		await writeAll(path, handle, data, 0, options);
 		await handle.close();
@@ -211,19 +216,34 @@ async function stageAndReplace(
 			throw new AtomicFileError("unsafe-source", candidate);
 		}
 		checkCancellation(path, options);
+		if (verifyStagedText === true) {
+			const staged = await readAtomicText(root, basename(temporary), receipt.bytes, options, io);
+			// Strict UTF-8 decoding preserves BOMs, so equal text proves equal encoded bytes.
+			if (staged.status !== "found" || staged.text !== text.toWellFormed()) {
+				throw new AtomicFileError("io", path);
+			}
+			checkCancellation(path, options);
+		}
 		await commit(temporary, path);
 		// Rename is the commit point. No cancellation check or notification follows.
 		return receipt;
 	} catch (error) {
 		const rollback =
-			options.retainStageOnFailure === true || (options.checkStaged && !ownsTemporary) ? undefined : temporary;
-		return failWithCleanup(path, error, handle, rollback, io, ownsTemporary);
+			options.retainStageOnFailure === true || (options.checkStaged && !ownsTemporary && !cleanupStaged)
+				? undefined
+				: temporary;
+		return failWithCleanup(path, error, handle, rollback, io, ownsTemporary, cleanupStaged);
 	}
 }
 
-async function openRecord(path: string, io: AtomicFileIo): Promise<AtomicFileHandle | undefined> {
+async function openRecord(
+	path: string,
+	options: AtomicFileOptions,
+	io: AtomicFileIo,
+): Promise<AtomicFileHandle | undefined> {
 	try {
 		checkRegular(path, await io.lstat(path));
+		checkCancellation(path, options);
 		return await io.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	} catch (error) {
 		if (hasFileErrorCode(error, "ENOENT")) {
@@ -248,9 +268,9 @@ export async function readAtomicText(
 	checkCancellation(path, options);
 	let handle: AtomicFileHandle | undefined = undefined;
 	try {
-		handle = await openRecord(path, io);
+		handle = await openRecord(path, options, io);
+		checkCancellation(path, options);
 		if (!handle) {
-			checkCancellation(path, options);
 			return { status: "missing" };
 		}
 		const stat = await handle.stat();

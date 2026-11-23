@@ -11,6 +11,7 @@ import { publicationRecordContinues } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
+import type { ManagedDirectoryIo } from "./managed-descendants.ts";
 import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -52,10 +53,16 @@ export function publicationCommitVersionDigest(version: VersionInfo): string {
 export class PublicationCommitReads {
 	readonly #root: StoreRoot;
 	readonly #record: (operation: OperationKey) => Promise<StoredPublicationRecord>;
+	readonly #directoryIo: ManagedDirectoryIo | undefined;
 
-	constructor(root: StoreRoot, record: (operation: OperationKey) => Promise<StoredPublicationRecord>) {
+	constructor(
+		root: StoreRoot,
+		record: (operation: OperationKey) => Promise<StoredPublicationRecord>,
+		directoryIo?: ManagedDirectoryIo,
+	) {
 		this.#root = root;
 		this.#record = record;
+		this.#directoryIo = directoryIo;
 	}
 
 	/** Prove commitment from an already matched manifest member and the current canonical journal. */
@@ -95,7 +102,7 @@ export class PublicationCommitReads {
 		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
 		validateRecord?: (record: StoredPublicationRecord) => void,
 	): Promise<CommittedPublication | undefined> {
-		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, options);
+		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, options, this.#directoryIo);
 		const operationDigest = operationKeyDigest(record.operation);
 		const member = manifest?.publications.find((entry) => operationKeyDigest(entry.operation) === operationDigest);
 		if (member && isDraftReservation(record)) {

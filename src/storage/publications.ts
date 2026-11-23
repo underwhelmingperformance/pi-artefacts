@@ -656,7 +656,12 @@ export class Publications {
 		);
 	}
 
-	operation(scopeValue: unknown, id: unknown, admission: LockScope): Promise<PublicationOperation> {
+	operation(
+		scopeValue: unknown,
+		id: unknown,
+		admission: LockScope,
+		consumer?: Pick<LockScope, "signal">,
+	): Promise<PublicationOperation> {
 		const key = this.#operationKey(scopeValue, id);
 		const recovery: {
 			record?: StoredPublicationRecord;
@@ -673,27 +678,29 @@ export class Publications {
 			if (recovery.committed) {
 				return structuredClone(recovery.committed);
 			}
-			if (!recovery.record || recovery.attempted) {
+			if (!recovery.record || recovery.attempted || consumer?.signal?.aborted === true) {
 				throw errorCause(failure);
 			}
 			recovery.attempted = true;
-			const result = await this.#recoverCommit(recovery.record, failure, adopt);
+			const result = await this.#recoverCommit(recovery.record, failure, adopt, consumer);
 			recovery.committed = this.#committedOperation(recovery.record, result);
 			return structuredClone(recovery.committed);
 		};
 		return this.#root.track(
 			admission,
 			async () => {
+				consumer?.signal?.throwIfAborted();
 				await this.#namespaceLock(admission, async () => {
-					adopt(await this.#requireRecord(key));
+					adopt(await this.#requireRecord(key, consumer?.signal));
 				});
+				consumer?.signal?.throwIfAborted();
 				return this.#locked(
 					this.#root.operationPaths(key).lock,
 					admission,
 					async () => {
-						const record = await this.#requireRecord(key);
+						const record = await this.#requireRecord(key, consumer?.signal);
 						adopt(record);
-						const inspection = await this.#inspect(record, adopt).catch((error: unknown) => {
+						const inspection = await this.#inspect(record, adopt, consumer).catch((error: unknown) => {
 							recovery.attempted = true;
 							throw error;
 						});
@@ -938,8 +945,8 @@ export class Publications {
 		});
 	}
 
-	async #requireRecord(key: OperationKey): Promise<StoredPublicationRecord> {
-		const record = await this.#namespace.read(key);
+	async #requireRecord(key: OperationKey, signal?: Readonly<AbortSignal>): Promise<StoredPublicationRecord> {
+		const record = await this.#namespace.read(key, signal);
 		if (!record) {
 			throw new PublicationOperationMissingError();
 		}
@@ -960,8 +967,9 @@ export class Publications {
 	async #inspect(
 		record: StoredPublicationRecord,
 		validateRecord?: (record: StoredPublicationRecord) => void,
+		consumer?: Pick<LockScope, "signal">,
 	): Promise<PublicationOperation> {
-		const result = await this.#committed(record, {}, validateRecord);
+		const result = await this.#committed(record, {}, validateRecord, consumer);
 		return result ? this.#committedOperation(record, result) : this.#uncommittedOperation(record);
 	}
 
@@ -1438,16 +1446,16 @@ export class Publications {
 		record: StoredPublicationRecord,
 		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
 		validateRecord?: (record: StoredPublicationRecord) => void,
+		consumer?: Pick<LockScope, "signal">,
 	): Promise<CommittedPublication | undefined> {
 		let canonical = record;
-		const result = await new PublicationCommitReads(this.#root, (operation) => this.#requireRecord(operation)).read(
-			record,
-			options,
-			(current) => {
-				validateRecord?.(current);
-				canonical = current;
-			},
+		const reads = new PublicationCommitReads(this.#root, (operation) =>
+			this.#requireRecord(operation, consumer?.signal),
 		);
+		const result = await reads.read(record, consumer ?? options, (current) => {
+			validateRecord?.(current);
+			canonical = current;
+		});
 		if (result && !isDraftReservation(canonical)) {
 			this.#rememberCommitted(canonical);
 		}
@@ -1710,10 +1718,11 @@ export class Publications {
 		record: StoredPublicationRecord,
 		primaryFailure: unknown,
 		validateRecord?: (record: StoredPublicationRecord) => void,
+		consumer?: Pick<LockScope, "signal">,
 	): Promise<CommittedPublication> {
 		let committed: CommittedPublication | undefined = undefined;
 		try {
-			committed = await this.#committed(record, {}, validateRecord);
+			committed = await this.#committed(record, {}, validateRecord, consumer);
 		} catch (error) {
 			throw new PublicationRecoveryError(primaryFailure, error);
 		}

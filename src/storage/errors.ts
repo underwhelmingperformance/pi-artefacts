@@ -29,6 +29,15 @@ export class RuntimeLeaseEvidenceUnavailableError extends Error {
 	}
 }
 
+export class ManagedLockEvidenceUnavailableError extends Error {
+	override readonly name = "ManagedLockEvidenceUnavailableError";
+	readonly path: string;
+	constructor(path: string) {
+		super("Managed lock provider supplies no owned descriptor identity (KernelLock.ownedFileIdentity)");
+		this.path = path;
+	}
+}
+
 export class StorageIoError extends Error {
 	override readonly name = "StorageIoError";
 	override readonly cause: Error;
