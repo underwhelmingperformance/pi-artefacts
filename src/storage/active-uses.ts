@@ -21,7 +21,7 @@ import { KernelLocks, runIoScope } from "./kernel-lock.ts";
 import type { ExistingLockProbe, LockOptions, LockScope } from "./kernel-lock.ts";
 import { referenceFailure, referenceOptions, runReferenceFence, withReferenceMethods } from "./reference-fence.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
-import { checkedPublishedReference } from "./retained-reference-metadata.ts";
+import { checkedPublishedReferenceEvidence } from "./retained-reference-metadata.ts";
 import {
 	probeExistingRuntimeLease,
 	readExistingRuntimeLeaseIdentity,
@@ -49,6 +49,11 @@ const pins = new WeakMap<ActiveUsePin, PinState>();
 export interface ActiveUseReceipt {
 	readonly revision: number;
 	readonly record: ActiveUseRecord;
+}
+
+interface ActiveUseAdmission {
+	readonly receipt: ActiveUseReceipt;
+	readonly previousRef: VersionRef | undefined;
 }
 
 export interface ActiveUseFence {
@@ -97,16 +102,21 @@ export class ActiveUses {
 	use<Value>(
 		admission: LockScope,
 		ref: unknown,
-		use: (record: ActiveUseRecord, scope: LockScope) => Promise<Value>,
-		options: LockOptions = {},
+		use: (record: ActiveUseRecord, scope: LockScope, previousRef: VersionRef | undefined) => Promise<Value>,
+		options: LockOptions & { readonly includePreviousRef?: boolean } = {},
 	): Promise<Value> {
 		return this.#root.track(admission, async () => {
 			const pin = this.prepare(ref);
-			const phaseOptions = referenceOptions(admission, options);
+			const { includePreviousRef, ...lockOptions } = options;
+			const phaseOptions = referenceOptions(admission, lockOptions);
 			const [result] = await Promise.allSettled([
 				Promise.try(async () => {
-					const receipt = await this.#phase((fence) => fence.acquire(pin), phaseOptions);
-					return runIoScope((scope) => use(receipt.record, scope), phaseOptions.signal);
+					const { receipt, previousRef } = await runReferenceFence(
+						this.#root,
+						(scope) => scope.track(() => this.#acquire(pin, scope, includePreviousRef)),
+						phaseOptions,
+					);
+					return runIoScope((scope) => use(receipt.record, scope, previousRef), phaseOptions.signal);
 				}),
 			]);
 			try {
@@ -146,7 +156,11 @@ export class ActiveUses {
 					scope,
 					(invoke): ActiveUseFence =>
 						Object.freeze({
-							acquire: (pin: ActiveUsePin) => invoke(() => this.#acquire(pin, scope)),
+							acquire: (pin: ActiveUsePin) =>
+								invoke(async () => {
+									const { receipt } = await this.#acquire(pin, scope);
+									return receipt;
+								}),
 							release: (pin: ActiveUsePin) => invoke(() => this.#release(pin, scope)),
 							inspect: () => invoke(() => this.#records.read(scope)),
 							assertUnpinned: (ref: unknown) => invoke(() => this.#assertUnpinned(ref, scope)),
@@ -173,13 +187,21 @@ export class ActiveUses {
 		return revision + 1;
 	}
 
-	async #acquire(pin: ActiveUsePin, scope: LockScope): Promise<ActiveUseReceipt> {
+	async #acquire(pin: ActiveUsePin, scope: LockScope, includePreviousRef = false): Promise<ActiveUseAdmission> {
 		const own = this.#pin(pin);
 		const ownerFile = this.#root.leaseFileIdentity;
 		await verifyRuntimeLeaseIdentity(this.#root.paths.leases, this.#root.leaseId, ownerFile);
 		const snapshot = await this.#records.read(scope);
 		await assertNotTombstoned(this.#root, own.ref, scope, this.#tombstoneLimits);
-		const version = await checkedPublishedReference(this.#root, own.ref, scope);
+		const { version, manifest } = await checkedPublishedReferenceEvidence(this.#root, own.ref, scope);
+		let previousRef: VersionRef | undefined = undefined;
+		if (includePreviousRef) {
+			for (const { ref } of manifest.versions) {
+				if (ref.version < version.ref.version && (previousRef === undefined || ref.version > previousRef.version)) {
+					previousRef = ref;
+				}
+			}
+		}
 		const record: ActiveUseRecord = {
 			id: pin.id,
 			storageId: this.#root.identity.storageId,
@@ -197,7 +219,7 @@ export class ActiveUses {
 				throw new ReferenceConflictError(pin.id);
 			}
 			own.record = record;
-			return { revision: snapshot.revision, record: existing };
+			return { receipt: { revision: snapshot.revision, record: existing }, previousRef };
 		}
 		if (snapshot.records.length >= this.#limits.records) {
 			throw new ReferenceLimitError("records", this.#limits.records);
@@ -205,7 +227,7 @@ export class ActiveUses {
 		const revision = this.#next(snapshot.revision);
 		own.record = record;
 		await this.#records.write({ ...snapshot, revision, records: [...snapshot.records, record] }, scope);
-		return { revision, record: structuredClone(record) };
+		return { receipt: { revision, record: structuredClone(record) }, previousRef };
 	}
 
 	async #release(pin: ActiveUsePin, scope: LockScope): Promise<{ readonly revision: number }> {

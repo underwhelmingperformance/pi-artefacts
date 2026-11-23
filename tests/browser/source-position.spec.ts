@@ -167,6 +167,51 @@ test("a failed fragment request falls back to the same canonical ordinary page",
 	}
 });
 
+test("failed ordinary Back reloads the full history URL with its fragment", async ({ page }) => {
+	const snapshot = publishedPreviewFixture("Entry", [{ path: "notes.txt", mediaType: "text/plain", data: "Notes" }]);
+	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
+	const entryUrl = `${preview.url}#source`;
+	const release = Promise.withResolvers<void>();
+	try {
+		await page.goto(entryUrl);
+		const source = page.getByRole("region", { name: "Published source" });
+		const code = source.locator("code");
+		const entry = page.getByRole("link", { name: "index.html", exact: true });
+		await page.getByRole("link", { name: "notes.txt", exact: true }).click();
+		await expect(page).toHaveURL(`${preview.url}?file=1`);
+		await expect(code).toHaveText("Notes");
+		const historyLength = await page.evaluate(() => history.length);
+		await page.route(sourceFragmentUrl(preview.url), async (route) => {
+			await release.promise;
+			await route.fulfill({ status: 503 });
+		});
+
+		await page.goBack();
+		await expect(page).toHaveURL(entryUrl);
+		await expect(source).toHaveAttribute("aria-busy", "true");
+		await expect(code).toHaveText("Notes");
+		release.resolve();
+		await expect(code).toHaveText("Entry");
+		await expect(entry).toHaveAttribute("aria-current", "page");
+		await expect(page).toHaveURL(entryUrl);
+		expect(await page.evaluate(() => history.length)).toBe(historyLength);
+		const navigationTypes = await page.evaluate(() =>
+			performance
+				.getEntriesByType("navigation")
+				.filter((timing) => timing instanceof PerformanceNavigationTiming)
+				.map((timing) => timing.type),
+		);
+		expect(navigationTypes).toStrictEqual(["reload"]);
+	} finally {
+		release.resolve();
+		try {
+			await page.unrouteAll({ behavior: "wait" });
+		} finally {
+			await preview.close();
+		}
+	}
+});
+
 test("file-relative row anchors survive viewport changes with clamped edges and preview-local memory", async ({
 	page,
 	context,

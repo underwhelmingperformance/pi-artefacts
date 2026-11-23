@@ -8,12 +8,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { PublicationReceipt, ReadSnapshot } from "../../src/api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../../src/domain/owned-files.ts";
+import { PublicationConflictError } from "../../src/domain/publication.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import { startGallery } from "../../src/server/gallery.ts";
 import { InertPreviewError, previewResponse, startInertPreview } from "../../src/server/inert-preview.ts";
 import type {
 	CheckedPublishedReader,
+	CheckedPublishedSnapshot,
 	InertPreview,
 	LoopbackHandler,
 	LoopbackResponse,
@@ -191,6 +193,143 @@ describe("native static open", () => {
 		await host.active().close();
 		await expect(fetchLoopback(receipt.url)).rejects.toBeInstanceOf(TypeError);
 		expect(host.errors).toStrictEqual([]);
+	});
+
+	it("reads the greatest lower published entry across an allocation gap without changing the opening pin", async () => {
+		const { client, host, published, roots } = await fixture();
+		const earlier = await publishVersion(client, published, "Second version");
+		await expect(publishVersion(client, earlier, "Abandoned version", 99)).rejects.toBeInstanceOf(
+			PublicationConflictError,
+		);
+		const opening = await publishVersion(client, earlier, "Fourth version");
+		const newer = await publishVersion(client, opening, "Fifth version");
+		expect([earlier, opening, newer].map(({ version }) => version.ref.version)).toStrictEqual([2, 4, 5]);
+
+		const appends = structuredClone(host.appendCalls);
+		const { url } = await client.open({ target: { kind: "version", ref: opening.version.ref }, viewer: "static" });
+		const shell = await fetchLoopback(url);
+		const source = await fetchLoopback(new URL("versions/2/entry-source", url).href);
+		const rendition = await fetchLoopback(new URL("rendition", url).href);
+		const [shellText, sourceText, renditionText] = await Promise.all([shell.text(), source.text(), rendition.text()]);
+		const excluded = await Promise.all(
+			[1, 3, 5].map((version) => fetchLoopback(new URL(`versions/${version}/entry-source`, url).href)),
+		);
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			statuses: [shell.status, source.status, rendition.status, ...excluded.map(({ status }) => status)],
+			control: shellText.includes("Read version 2 entry source"),
+			earlier: sourceText.includes("Second version"),
+			rendered: renditionText.includes("Fourth version"),
+			pins: pins.records.map((pin) => pin.ref),
+			appends: host.appendCalls,
+		}).toStrictEqual({
+			statuses: [200, 200, 200, 404, 404, 404],
+			control: true,
+			earlier: true,
+			rendered: true,
+			pins: [opening.version.ref],
+			appends,
+		});
+
+		const binding = await client.open({ target: { kind: "binding", bindingId: newer.binding.id }, viewer: "static" });
+		const bindingShell = await fetchLoopback(binding.url);
+		const bindingEarlier = await fetchLoopback(new URL("versions/4/entry-source", binding.url).href);
+		const bindingText = await bindingShell.text();
+		expect({
+			status: bindingShell.status,
+			opening: bindingText.includes("Fifth version"),
+			earlier: bindingEarlier.status,
+		}).toStrictEqual({ status: 200, opening: true, earlier: 404 });
+	});
+
+	it.each(["idle", "run"] as const)(
+		"checks earlier source branch admission before a new read and at dispatch after opening in %s mode",
+		verifyPreviousSourceAdmission,
+	);
+
+	it("drains a cancelled native earlier-source read without revoking the opening preview", async () => {
+		const fenceOpened = Promise.withResolvers<void>();
+		const release = barrier();
+		const gatedFence = gatedReferenceFenceOpen(fenceOpened.resolve, release.promise);
+		const first = Promise.withResolvers<{
+			signal: Readonly<AbortSignal>;
+			result: Promise<CheckedPublishedSnapshot>;
+		}>();
+		const { client, host, published, roots } = await fixture(
+			{
+				start: (ref, reader, previousSource) => {
+					assert.ok(previousSource);
+					return startNodeInertPreview(ref, reader, {
+						ref: previousSource.ref,
+						read: (earlier, guard, signal) => {
+							const result = previousSource.read(earlier, guard, signal);
+							first.resolve({ signal, result });
+							return result;
+						},
+					});
+				},
+			},
+			undefined,
+			gatedFence.locks,
+		);
+		const opening = await publishVersion(client, published, "Opening version");
+		const { url } = await client.open({ target: { kind: "version", ref: opening.version.ref }, viewer: "static" });
+		const root = roots.at(-1);
+		assert.ok(root);
+		const fencePath = join(root.paths.locks, "references.lock");
+		gatedFence.holdNext(fencePath);
+		const earlierUrl = new URL("versions/1/entry-source", url).href;
+		const connection = new AbortController();
+		const response = fetch(earlierUrl, { redirect: "error", signal: connection.signal });
+		void Promise.allSettled([response]);
+		const disconnected = Promise.withResolvers<void>();
+		try {
+			const { signal, result } = await first.promise;
+			const cancelledRead = Promise.allSettled([result]);
+			signal.addEventListener(
+				"abort",
+				() => {
+					disconnected.resolve();
+				},
+				{ once: true },
+			);
+			await fenceOpened.promise;
+			connection.abort();
+			await expect(response).rejects.toHaveProperty("name", "AbortError");
+			await disconnected.promise;
+			const busy = await fetchLoopback(earlierUrl);
+			const shell = await fetchLoopback(url);
+			expect({
+				status: busy.status,
+				body: await busy.text(),
+				shell: shell.status,
+				clientAborted: client.signal.aborted,
+			}).toStrictEqual({
+				status: 429,
+				body: "An earlier source read is in progress.",
+				shell: 200,
+				clientAborted: false,
+			});
+			await shell.text();
+			release.resolve();
+			await expect(cancelledRead).resolves.toStrictEqual([
+				{ status: "rejected", reason: new LockCancelledError(fencePath) },
+			]);
+			const retry = await fetchLoopback(earlierUrl);
+			const source = await retry.text();
+			const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+			expect({
+				status: retry.status,
+				earlier: source.includes("Benign published source"),
+				pins: pins.records.map((pin) => pin.ref),
+				diagnostics: host.diagnostics,
+			}).toStrictEqual({ status: 200, earlier: true, pins: [opening.version.ref], diagnostics: [] });
+		} finally {
+			connection.abort();
+			release.resolve();
+		}
 	});
 
 	it.each([
@@ -998,6 +1137,126 @@ describe("native static open", () => {
 	});
 });
 
+function publishVersion(
+	client: AuthoringClient,
+	from: PublicationReceipt,
+	text: string,
+	base = from.version.ref.version,
+) {
+	return client.publish(
+		{
+			bindingId: from.binding.id,
+			expectedBindingGeneration: from.binding.generation,
+			base_version: base,
+			versionDescription: text,
+			source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text } }] },
+		},
+		{ operationId: newOperationId() },
+	);
+}
+
+async function verifyPreviousSourceAdmission(mode: "idle" | "run") {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const native = new KernelLocks();
+	const referenceFence: { path?: string } = {};
+	let fenceAttempts = 0;
+	const capability = "ab".repeat(32);
+	const hostName = "127.0.0.1:32123";
+	const handlers: LoopbackHandler<LoopbackResponse | Promise<LoopbackResponse>>[] = [];
+	const { host, client, published, roots, startRun } = await fixture(
+		{
+			start: (ref, reader, previousSource) => {
+				assert.ok(previousSource);
+				return startInertPreview(ref, {
+					readPublished: reader.readPublished,
+					previousSource,
+					capability: () => capability,
+					listen: (route) => {
+						handlers.push(route);
+						return Promise.resolve({ origin: `http://${hostName}`, close: () => Promise.resolve() });
+					},
+				});
+			},
+			launch: (_url, _signal, requireCurrent) => {
+				requireCurrent();
+				return Promise.resolve();
+			},
+		},
+		undefined,
+		{
+			acquire: (path, options) => {
+				if (path === referenceFence.path) {
+					fenceAttempts += 1;
+				}
+				return native.acquire(path, options);
+			},
+			probe: (path) => native.probe(path),
+		},
+	);
+	const opening = await publishVersion(client, published, "Opening version");
+	const manager = host.runtime.session.sessionManager;
+	const beforeOpening = manager.getLeafId();
+	assert.ok(beforeOpening !== null);
+	manager.appendCustomEntry("Earlier source viewer opening branch", {});
+	const run = mode === "run" ? await startRun() : undefined;
+	try {
+		const caller = new AbortController();
+		const receipt = await client.open(
+			{ target: { kind: "version", ref: opening.version.ref }, viewer: "static", launch: mode === "run" },
+			{ signal: caller.signal },
+		);
+		expect(receipt.launch).toBe(mode === "run" ? "opened" : "not-requested");
+		const [route] = handlers;
+		const root = roots.at(-1);
+		assert.ok(route && root);
+		referenceFence.path = join(root.paths.locks, "references.lock");
+		const request = () =>
+			route({
+				method: "GET",
+				target: new URL("versions/1/entry-source", receipt.url).pathname,
+				hosts: [hostName],
+			});
+		const prepare = async () => {
+			const before = fenceAttempts;
+			const response = await request();
+			expect(fenceAttempts).toBeGreaterThan(before);
+			assert.ok(typeof response === "function");
+			return response;
+		};
+		caller.abort();
+		const beforeRunEnd = await prepare();
+		await run?.abort();
+		const afterRunEnd = beforeRunEnd();
+		expect({ status: afterRunEnd.status, source: afterRunEnd.body.includes("Benign published source") }).toStrictEqual({
+			status: 200,
+			source: true,
+		});
+
+		const beforeNavigation = manager.getLeafId();
+		assert.ok(beforeNavigation !== null);
+		manager.appendCustomEntry("Earlier source navigation branch", {});
+		const prepared = await prepare();
+		manager.branch(beforeNavigation);
+		manager.appendCustomEntry("Earlier source navigation sibling", {});
+		const refusedDispatch = prepared();
+
+		manager.branch(beforeOpening);
+		manager.appendCustomEntry("Earlier source viewer sibling", {});
+		const attempts = fenceAttempts;
+		const response = await request();
+		const refusedRead = typeof response === "function" ? response() : response;
+		const denied = previewResponse(404, "Not found");
+		expect({ activeClient: !client.signal.aborted, refusedDispatch, refusedRead, fenceAttempts }).toStrictEqual({
+			activeClient: true,
+			refusedDispatch: denied,
+			refusedRead: denied,
+			fenceAttempts: attempts,
+		});
+	} finally {
+		await run?.abort();
+	}
+}
+
 async function verifyReadyPreviewAfterAbort(mode: "caller" | "run") {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	const captured: { readPublished?: CheckedPublishedReader["readPublished"] } = {};
@@ -1245,6 +1504,28 @@ async function verifyFencedCancellation(revocation: "caller" | "dispose" | "run"
 		pins: [],
 		diagnostics: [],
 	});
+}
+
+function gatedReferenceFenceOpen(entered: () => void, release: Promise<void>) {
+	const target: { path?: string } = {};
+	const locks = new KernelLocks(probeFilesystem, nativeLocks, {
+		...nodeKernelLockIo,
+		open: async (path, flags, mode) => {
+			const handle = await nodeKernelLockIo.open(path, flags, mode);
+			if (path === target.path) {
+				delete target.path;
+				entered();
+				await release;
+			}
+			return handle;
+		},
+	});
+	return {
+		locks,
+		holdNext: (path: string) => {
+			target.path = path;
+		},
+	};
 }
 
 async function gatedFileOpen(path: string, target: string, entered: () => void, release: Promise<void>) {

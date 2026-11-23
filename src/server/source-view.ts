@@ -7,10 +7,22 @@ export const sourceViewScript = String.raw`(() => {
 	const source = document.querySelector("#source");
 	const title = document.querySelector("#selected-file");
 	const notice = document.querySelector("#selection-status");
-	const links = [...document.querySelectorAll("nav a[data-source]")];
-	if (!source || !title || !notice || links.length === 0) return;
+	const navigation = document.querySelector("nav[data-source-path]");
+	const sourcePath = navigation?.dataset.sourcePath;
+	if (!source || !title || !notice || !sourcePath) return;
+	const links = [...navigation.querySelectorAll("a")];
+	if (links.length === 0) return;
 	const inventory = new Map(links.map((link) => [link.href, link]));
 	let current = links.find((link) => link.hasAttribute("aria-current"));
+	let canonical = current;
+	const versionLabel = document.querySelector("#source-version");
+	const openingVersion = versionLabel?.dataset.version;
+	const previousLink = document.querySelector("#previous-source-link");
+	const previous = canonical && previousLink ? document.querySelector("#previous-source") : null;
+	const recoveryList = previous ? document.querySelector("#source-recoveries") : null;
+	const recoveries = new Map();
+	let latestFailedTraversal;
+	const readPreviousLabel = previous?.textContent;
 	let pending;
 	let sequence = 0;
 	const positions = new Map();
@@ -20,6 +32,9 @@ export const sourceViewScript = String.raw`(() => {
 	const sourceButton = document.querySelector("#show-source");
 	const renditionButton = document.querySelector("#show-rendition");
 	let mode = "source";
+	function sourceUrl(link) {
+		return link === previous ? previousLink.dataset.sourceUrl : sourcePath + new URL(link.href).search;
+	}
 	function showMode(next) {
 		if (!sourcePanel || !renditionPanel || !sourceButton || !renditionButton || next === mode) return;
 		if (next === "rendition") {
@@ -38,7 +53,7 @@ export const sourceViewScript = String.raw`(() => {
 		sourceButton.setAttribute("aria-pressed", String(next === "source"));
 		renditionButton.setAttribute("aria-pressed", String(next === "rendition"));
 		mode = next;
-		if (next === "source" && current) restore(current.href);
+		if (next === "source" && current) restore(sourceUrl(current));
 	}
 	if (modeControls && sourceButton && renditionButton) {
 		modeControls.hidden = false;
@@ -93,7 +108,7 @@ export const sourceViewScript = String.raw`(() => {
 	function remember() {
 		if (!current || mode !== "source") return;
 		const maximum = source.scrollHeight - source.clientHeight;
-		positions.set(current.href, {
+		positions.set(sourceUrl(current), {
 			anchor: readAnchor(),
 			ratio: maximum > 0 ? clamp(source.scrollTop / maximum, 1) : 0,
 			left: source.scrollLeft,
@@ -108,33 +123,97 @@ export const sourceViewScript = String.raw`(() => {
 			: (position?.ratio ?? 0) * maximum;
 		source.scrollTo(clamp(position?.left ?? 0, source.scrollWidth - source.clientWidth), clamp(top, maximum));
 	}
-	async function select(url, push) {
-		const link = inventory.get(url);
-		if (!link) {
-			location.reload();
-			return;
-		}
-		showMode("source");
+	function linkAtLocation() {
+		return inventory.get(location.href.split("#", 1)[0]);
+	}
+	function matchesCanonicalLocation() {
+		// Back and Forward can change the URL before the corresponding source is displayed.
+		return canonical !== undefined && canonical === linkAtLocation();
+	}
+	function pushLocation(link) {
+		if (linkAtLocation() === link) return;
+		history.pushState(undefined, "", link.href);
+	}
+	function isUnmodifiedPrimaryClick(event) {
+		return event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+	}
+	function finishSelection() {
+		pending = undefined;
+		source.removeAttribute("aria-busy");
+		if (previous) previous.disabled = !matchesCanonicalLocation();
+	}
+	function cancelSelection() {
 		const request = ++sequence;
 		pending?.abort();
-		pending = undefined;
 		notice.textContent = "";
-		source.removeAttribute("aria-busy");
-		if (link === current) {
-			if (push && location.href !== link.href) history.pushState(undefined, "", link.href);
+		finishSelection();
+		return request;
+	}
+	function recordRecovery(link, traversal) {
+		if (!recoveryList || inventory.get(link.href) !== link) return;
+		if (traversal) latestFailedTraversal = link;
+		const recovery = recoveries.get(link);
+		if (recovery) {
+			if (!traversal) recovery.provenance = "explicit";
 			return;
 		}
+		const item = document.createElement("li");
+		const action = document.createElement("a");
+		action.href = link.href;
+		action.textContent = "Open " + link.textContent + " as a page";
+		action.addEventListener("click", (event) => {
+			if (!pending || event.defaultPrevented || !isUnmodifiedPrimaryClick(event)) return;
+			if (action.target && action.target.toLowerCase() !== "_self") return;
+			cancelSelection();
+		});
+		item.append(action);
+		recoveries.set(link, { item, provenance: traversal ? "traversal-only" : "explicit" });
+		recoveryList.append(item);
+		recoveryList.hidden = false;
+	}
+	function clearRecovery(link) {
+		const recovery = recoveries.get(link);
+		if (!recoveryList || !recovery) return;
+		recovery.item.remove();
+		recoveries.delete(link);
+		if (latestFailedTraversal === link) latestFailedTraversal = undefined;
+		recoveryList.hidden = recoveries.size === 0;
+	}
+	function abandonTraversal() {
+		const link = latestFailedTraversal;
+		latestFailedTraversal = undefined;
+		if (link !== canonical && recoveries.get(link)?.provenance === "traversal-only") clearRecovery(link);
+	}
+	async function select(link, push, inspect = false) {
+		if (inspect && (pending || !matchesCanonicalLocation())) return;
+		const traversal = !push && !inspect;
+		if (!inspect) showMode("source");
+		const request = cancelSelection();
+		if (link === current) {
+			if (!inspect) abandonTraversal();
+			if (push) pushLocation(link);
+			if (previous) previous.disabled = !matchesCanonicalLocation();
+			return;
+		}
+		if (traversal && latestFailedTraversal !== link) latestFailedTraversal = undefined;
+		if (previous && !inspect) previous.disabled = true;
+		const earlier = link === previous;
+		const file = earlier ? "index.html" : link.textContent;
+		const version = earlier ? previous.dataset.version : openingVersion;
 		const controller = new AbortController();
 		pending = controller;
 		source.setAttribute("aria-busy", "true");
-		notice.textContent = "Loading " + (link.textContent ?? "source") + "…";
+		const label = inspect ? "version " + version + " source" : file;
+		let failureNotice = "Could not read " + (earlier ? label : file) + ". Source and preview unchanged.";
+		notice.textContent = "Loading " + label + "…";
 		try {
-			const response = await fetch(link.dataset.source, {
+			const response = await fetch(sourceUrl(link), {
 				signal: controller.signal,
 				credentials: "omit",
 				redirect: "error",
 				referrerPolicy: "no-referrer",
 			});
+			if (earlier && response.status === 429) failureNotice = "An earlier source read is still in progress. Try again.";
 			if (!response.ok) throw new Error("Source selection failed");
 			const html = await response.text();
 			if (request !== sequence) return;
@@ -151,34 +230,54 @@ export const sourceViewScript = String.raw`(() => {
 						tokens.some((token) => node.className === "syntax-" + token) && node.children.length === 0))));
 			if (!valid) throw new Error("Invalid source fragment");
 			remember();
-			if (push) history.pushState(undefined, "", link.href);
+			if (push) pushLocation(link);
 			source.replaceChildren(document.importNode(root, true));
-			current?.removeAttribute("aria-current");
 			current = link;
-			link.setAttribute("aria-current", "page");
-			title.textContent = link.textContent;
-			document.title = "Inert artefact preview: " + (link.textContent ?? "");
-			restore(link.href);
-			notice.textContent = "Showing " + (link.textContent ?? "source") + ".";
+			if (!earlier) clearRecovery(link);
+			if (!inspect) {
+				latestFailedTraversal = undefined;
+				canonical?.removeAttribute("aria-current");
+				canonical = link;
+				link.setAttribute("aria-current", "page");
+			}
+			title.textContent = file;
+			document.title = "Inert artefact preview: " + file;
+			if (versionLabel) versionLabel.textContent = "Exact source — version " + version;
+			if (previous) previous.textContent = earlier ? "Return to version " + openingVersion + " source" : readPreviousLabel;
+			if (mode === "source") restore(sourceUrl(link));
+			notice.textContent = inspect ? "Loaded " + label + ". Preview unchanged." : "Showing " + label + ".";
 		} catch {
-			if (request === sequence) {
-				// Ordinary navigation keeps the canonical no-script page as the failure path too.
+			if (request !== sequence) return;
+			notice.textContent = failureNotice;
+			if (earlier) return;
+			if (recoveryList) {
+				recordRecovery(link, traversal);
+			} else if (!inspect) {
 				if (push) location.assign(link.href);
-				else location.replace(link.href);
+				else location.reload();
 			}
 		} finally {
-			if (request === sequence) {
-				pending = undefined;
-				source.removeAttribute("aria-busy");
-			}
+			if (request === sequence) finishSelection();
 		}
 	}
 	for (const link of links) {
 		link.addEventListener("click", (event) => {
-			if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+			if (!isUnmodifiedPrimaryClick(event)) return;
 			event.preventDefault();
-			void select(link.href, true);
+			void select(link, true);
 		});
 	}
-	addEventListener("popstate", () => { void select(location.href, false); });
+	if (previous) {
+		previous.addEventListener("click", () => {
+			void select(current === previous ? canonical : previous, false, true);
+		});
+		previousLink.hidden = true;
+		previous.hidden = false;
+		document.querySelector("#previous-source-help")?.removeAttribute("hidden");
+	}
+	addEventListener("popstate", () => {
+		const link = linkAtLocation();
+		if (link) void select(link, false);
+		else location.reload();
+	});
 })();`;

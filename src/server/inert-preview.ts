@@ -32,6 +32,7 @@ export interface PreviewRequest {
 	readonly method: string;
 	readonly target: string;
 	readonly hosts: readonly string[];
+	readonly disconnectSignal?: Readonly<AbortSignal>;
 }
 
 export interface PreviewResponse {
@@ -51,11 +52,28 @@ export type LoopbackListener<Response = PreviewResponse> = (
 	handler: LoopbackHandler<Response>,
 ) => Promise<PreviewListener>;
 
-interface InertPreviewDependencies extends CheckedPublishedReader {
-	readonly listen: LoopbackListener;
+/** Read only the exact earlier entry; the native caller supplies its dispatch-time branch guard. */
+export type ReadPreviousSource = (
+	ref: VersionRef,
+	setResponseGuard: (isBranchActive: () => boolean) => void,
+	signal: Readonly<AbortSignal>,
+) => Promise<CheckedPublishedSnapshot>;
+
+export interface PreviousSource {
+	/** The greatest lower published version, resolved from the checked manifest by the caller. */
+	readonly ref: VersionRef;
+	readonly read: ReadPreviousSource;
+}
+
+type PreviewRouteResult = LoopbackResponse | Promise<LoopbackResponse>;
+
+type InertPreviewDependencies = CheckedPublishedReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
-}
+} & (
+		| { readonly listen: LoopbackListener; readonly previousSource?: undefined }
+		| { readonly listen: LoopbackListener<PreviewRouteResult>; readonly previousSource: PreviousSource }
+	);
 
 export interface StaticViewer {
 	readonly url: string;
@@ -93,6 +111,10 @@ export function previewResponse(
 		},
 		body,
 	};
+}
+
+function notFound(): PreviewResponse {
+	return previewResponse(404, "Not found");
 }
 
 const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
@@ -141,6 +163,17 @@ function detachedSourceBytes(data: Readonly<Uint8Array>, expectedBytes: number):
 	}
 }
 
+function checkedFile(info: FileInfo, file: CheckedPublishedSnapshot["files"][number] | undefined): Buffer {
+	if (file === undefined || !isDeepStrictEqual(file.info, info)) {
+		throw new InertPreviewError("An exact, complete published file snapshot is required.");
+	}
+	const data = detachedSourceBytes(file.data, info.bytes);
+	if (createHash("sha256").update(data).digest("hex") !== info.sha256) {
+		throw new InertPreviewError("Published source digest differs from its metadata.");
+	}
+	return data;
+}
+
 function checkedSource(bytes: Readonly<Buffer>, info: FileInfo, highlighter: SourceHighlighter): FileSource {
 	if (!sourceMediaTypes.has(info.mediaType)) {
 		return {
@@ -179,17 +212,7 @@ async function readPublication(
 		throw new InertPreviewError("Duplicate published snapshot members.");
 	}
 	// Validate and detach every member before the asynchronous transform; refusal must not mask corruption.
-	const checkedFiles = version.files.map((info) => {
-		const file = files.get(info.path);
-		if (file === undefined || !isDeepStrictEqual(file.info, info)) {
-			throw new InertPreviewError("An exact, complete published file snapshot is required.");
-		}
-		const data = detachedSourceBytes(file.data, info.bytes);
-		if (createHash("sha256").update(data).digest("hex") !== info.sha256) {
-			throw new InertPreviewError("Published source digest differs from its metadata.");
-		}
-		return { info, data };
-	});
+	const checkedFiles = version.files.map((info) => ({ info, data: checkedFile(info, files.get(info.path)) }));
 	const highlighter = createSourceHighlighter();
 	const sources = checkedFiles
 		.toSorted((left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"))
@@ -211,6 +234,7 @@ async function readPublication(
 	}
 }
 
+// The viewer controller reuses this file query on the corresponding source route.
 function selectionPath(path: string, index: number): string {
 	return index === 0 ? path : `${path}?file=${index}`;
 }
@@ -219,6 +243,29 @@ function sourceMarkup(source: FileSource): string {
 	return source.kind === "text"
 		? `<pre><code>${source.html}</code></pre>`
 		: `<p role="status">${escapeSource(source.reason)}</p>`;
+}
+
+function previousEntryResponse(snapshot: CheckedPublishedSnapshot, ref: VersionRef, asPage: boolean): PreviewResponse {
+	const version = checkedVersion(snapshot, ref);
+	const entry = version.files.find((info) => info.path === "index.html");
+	if (entry?.mediaType !== "text/html" || snapshot.truncated || snapshot.files.length !== 1) {
+		throw new InertPreviewError("An exact published entry file is required.");
+	}
+	const source = checkedSource(checkedFile(entry, snapshot.files[0]), entry, createSourceHighlighter());
+	if (source.kind !== "text") {
+		throw new InertPreviewError("The published entry source is unavailable as text.");
+	}
+	const fragment = sourceMarkup(source);
+	if (!asPage) {
+		return previewResponse(200, fragment);
+	}
+	const label = `Exact source — version ${ref.version}`;
+	const file = escapeSource(entry.path);
+	return previewResponse(
+		200,
+		`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${label}: ${file}</title><style>${sourceViewStylesheet}</style><body><main><h1>${label}</h1><h2>${file}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${fragment}</div></main></body></html>`,
+		`${deniedPolicy} style-src 'sha256-${sourceStyleHash}';`,
+	);
 }
 
 export function checkedLoopbackHost(listener: PreviewListener): string {
@@ -261,6 +308,15 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		throw new InertPreviewError(parsed.error.message);
 	}
 	const ref = parsed.value;
+	const { previousSource } = dependencies;
+	let previous: VersionRef | undefined = undefined;
+	if (previousSource !== undefined) {
+		const candidate = parseVersionRef(previousSource.ref);
+		if (!candidate.ok || candidate.value.artefactId !== ref.artefactId || candidate.value.version >= ref.version) {
+			throw new InertPreviewError("An earlier version of the same artefact is required.");
+		}
+		previous = candidate.value;
+	}
 	const { sources, rendition } = await readPublication(ref, dependencies);
 	const capability = dependencies.capability();
 	if (!/^[0-9a-f]{64}$/u.test(capability)) {
@@ -269,6 +325,11 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	const shellPath = `/p/${capability}/viewer`;
 	const sourcePath = `/p/${capability}/source`;
 	const renditionPath = `/p/${capability}/rendition`;
+	const previousPath =
+		previous === undefined ? undefined : `/p/${capability}/versions/${previous.version}/entry-source`;
+	const previousPagePath = previousPath === undefined ? undefined : `${previousPath}?page=1`;
+	const sourceReadCancellation = new AbortController();
+	let activeSourceRead: Promise<void> | undefined = undefined;
 	const listeners: PreviewListener[] = [];
 	const drainListeners = () =>
 		closeListeners(listeners, (listener) => {
@@ -278,21 +339,62 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	let shellHost = "";
 	// Retain each checked escaped file once, not the entire corpus in every selectable page.
 	const documents = new Map<string, () => PreviewResponse>();
-	function route(host: string, request: PreviewRequest): PreviewResponse {
-		const document = documents.get(request.target);
-		if (
-			!ready ||
-			request.method !== "GET" ||
-			request.hosts.length !== 1 ||
-			request.hosts[0] !== host ||
-			document === undefined
-		) {
-			return previewResponse(404, "Not found");
+	const accepts = (request: PreviewRequest): boolean =>
+		ready && request.method === "GET" && request.hosts.length === 1 && request.hosts[0] === shellHost;
+	const route = (request: PreviewRequest): PreviewResponse =>
+		(accepts(request) ? documents.get(request.target)?.() : undefined) ?? notFound();
+	async function readPreviousEntry(
+		candidate: VersionRef,
+		read: ReadPreviousSource,
+		asPage: boolean,
+		disconnectSignal?: Readonly<AbortSignal>,
+	): Promise<LoopbackResponse> {
+		const signal =
+			disconnectSignal === undefined
+				? sourceReadCancellation.signal
+				: AbortSignal.any([sourceReadCancellation.signal, disconnectSignal]);
+		const admission: { isBranchActive?: () => boolean } = {};
+		const isRequestActive = () => ready && !signal.aborted && admission.isBranchActive?.() !== false;
+		const admitted = (response: PreviewResponse) => () => (isRequestActive() ? response : notFound());
+		const completion = Promise.withResolvers<void>();
+		activeSourceRead = completion.promise;
+		try {
+			const snapshot = await read(
+				{ ...candidate },
+				(guard) => {
+					admission.isBranchActive = guard;
+				},
+				signal,
+			);
+			return isRequestActive() ? admitted(previousEntryResponse(snapshot, candidate, asPage)) : notFound();
+		} catch {
+			return admitted(previewResponse(503, "Exact source for the earlier version is unavailable."));
+		} finally {
+			activeSourceRead = undefined;
+			completion.resolve();
 		}
-		return document();
 	}
 	try {
-		const shell = await dependencies.listen((request) => route(shellHost, request));
+		const shell =
+			previous === undefined || previousSource === undefined
+				? await dependencies.listen(route)
+				: await dependencies.listen((request) => {
+						const asPage = request.target === previousPagePath;
+						if (!asPage && request.target !== previousPath) {
+							return route(request);
+						}
+						if (!accepts(request)) {
+							return notFound();
+						}
+						if (activeSourceRead !== undefined) {
+							return previewResponse(429, "An earlier source read is in progress.");
+						}
+						const { disconnectSignal } = request;
+						if (disconnectSignal?.aborted === true) {
+							return notFound();
+						}
+						return readPreviousEntry(previous, previousSource.read, asPage, disconnectSignal);
+					});
 		listeners.push(shell);
 		shellHost = checkedLoopbackHost(shell);
 		if (rendition.kind === "available") {
@@ -306,8 +408,13 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		}
 		const renditionMarkup =
 			rendition.kind === "available"
-				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}" hidden><h2>Limited source-derived preview</h2><p>Source-derived from index.html. Authored scripts, controls and navigation are omitted; visuals and layout may be absent.</p></section>`
+				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}" hidden><h2>Limited source-derived preview — version ${ref.version}</h2><p>Source-derived from index.html. Authored scripts, controls and navigation are omitted; visuals and layout may be absent.</p></section>`
 				: `<p role="status">${escapeSource(rendition.reason)}</p>`;
+		const previousSourceControl =
+			previous === undefined
+				? ""
+				: `<p><a id="previous-source-link" href="${previousPagePath}" data-source-url="${previousPath}">Open version ${previous.version} entry source</a><button type="button" id="previous-source" data-version="${previous.version}" aria-describedby="previous-source-help" hidden>Read version ${previous.version} entry source</button></p><p id="previous-source-help" hidden>${rendition.kind === "available" ? `Source only; the limited preview stays on version ${ref.version}.` : "Source only; the opening version has no limited preview."}</p>`;
+		const sourceRecoveryList = previous === undefined ? "" : `<ul id="source-recoveries" hidden></ul>`;
 		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button></div>`;
 		for (const [index, selected] of sources.entries()) {
 			documents.set(selectionPath(sourcePath, index), () => previewResponse(200, sourceMarkup(selected.content)));
@@ -315,12 +422,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				const navigation = sources
 					.map(
 						(file, candidate) =>
-							`<li><a data-source="${selectionPath(sourcePath, candidate)}" href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
+							`<li><a href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
 					)
 					.join("");
 				return previewResponse(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${sourceViewStylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files"><ul>${navigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${renditionMarkup}${modeControls}<p id="selection-status" role="status" aria-live="polite"></p></main><script>${sourceViewScript}</script></body></html>`,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${sourceViewStylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${navigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${renditionMarkup}${modeControls}${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRecoveryList}</main><script>${sourceViewScript}</script></body></html>`,
 					`default-src 'none'; script-src 'sha256-${sourceScriptHash}'; style-src 'sha256-${sourceStyleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});
@@ -329,7 +436,10 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {
 			try {
-				await drainListeners();
+				const [closed] = await Promise.allSettled([drainListeners(), activeSourceRead]);
+				if (closed.status === "rejected") {
+					throw closed.reason;
+				}
 			} catch (error) {
 				closing = undefined;
 				throw error;
@@ -341,6 +451,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			execution: { status: "inert", reason: "Exact source and limited source-derived preview; no authored execution." },
 			close: () => {
 				ready = false;
+				sourceReadCancellation.abort();
 				closing ??= drain();
 				return closing;
 			},

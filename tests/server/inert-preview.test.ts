@@ -1,14 +1,17 @@
+import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 
 import { describe, expect, it } from "vitest";
 
 import { transformStaticHtml } from "../../src/export/static-html.ts";
-import { InertPreviewError, startInertPreview } from "../../src/server/inert-preview.ts";
+import { InertPreviewError, previewResponse, startInertPreview } from "../../src/server/inert-preview.ts";
 import type {
 	CheckedPublishedSnapshot,
 	LoopbackHandler,
 	LoopbackListener,
+	LoopbackResponse,
 	PreviewRequest,
 } from "../../src/server/inert-preview.ts";
 import { elements } from "../render/fixtures.ts";
@@ -16,30 +19,301 @@ import { publishedPreviewFixture, sourceFragmentUrl } from "./published-preview-
 
 const capability = "ab".repeat(32);
 
-function listeners() {
-	const handlers: LoopbackHandler[] = [];
+function listeners(onClose?: () => void) {
+	const handlers: LoopbackHandler<LoopbackResponse | Promise<LoopbackResponse>>[] = [];
 	const closed: number[] = [];
-	const listen: LoopbackListener = (handler) => {
+	const listen: LoopbackListener<LoopbackResponse | Promise<LoopbackResponse>> = (handler) => {
 		const index = handlers.push(handler) - 1;
 		return Promise.resolve({
 			origin: `http://127.0.0.1:${41_000 + index}`,
 			close: () => {
 				closed.push(index);
+				onClose?.();
 				return Promise.resolve();
 			},
 		});
 	};
-	function request(index: number, url: string, change: Partial<PreviewRequest> = {}) {
+	function dispatch(index: number, url: string, change: Partial<PreviewRequest> = {}) {
 		const handler = handlers[index];
 		if (handler === undefined) {
 			throw new Error("Missing listener");
 		}
 		return handler({ method: "GET", target: new URL(url).pathname, hosts: [`127.0.0.1:${41_000 + index}`], ...change });
 	}
-	return { listen, closed, request };
+	function request(index: number, url: string, change: Partial<PreviewRequest> = {}) {
+		const response = dispatch(index, url, change);
+		if (typeof response === "function" || response instanceof Promise) {
+			throw new TypeError("Expected an immediate preview response");
+		}
+		return response;
+	}
+	return { listen, closed, dispatch, request };
 }
 
 describe(startInertPreview, () => {
+	it("serves an explicitly requested earlier entry source without changing the checked opening rendition", async () => {
+		const earlierSource =
+			'<h1>Earlier &amp; exact</h1>\r\n<script>document.title = "Authored";</script><iframe></iframe>';
+		const earlier = publishedPreviewFixture(earlierSource);
+		const opening = publishedPreviewFixture("<h1>Opening entry</h1>");
+		const openingVersion = { ...opening.version, ref: { ...opening.version.ref, version: 4 } };
+		const sockets = listeners();
+		const started = Promise.withResolvers<void>();
+		const read = Promise.withResolvers<CheckedPublishedSnapshot>();
+		const calls: unknown[] = [];
+		let branchActive = true;
+		const preview = await startInertPreview(openingVersion.ref, {
+			readPublished: () => Promise.resolve({ ...opening, version: openingVersion }),
+			previousSource: {
+				ref: earlier.version.ref,
+				read: (ref, setResponseGuard) => {
+					calls.push(ref);
+					setResponseGuard(() => branchActive);
+					started.resolve();
+					return read.promise;
+				},
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const earlierPath = `/p/${capability}/versions/1/entry-source`;
+		const earlierPagePath = `${earlierPath}?page=1`;
+		const renditionPath = `/p/${capability}/rendition`;
+		try {
+			const shell = sockets.request(0, preview.url);
+			expect({
+				buttons: elements(shell.body, ["button"]).map(({ text }) => text),
+				links: elements(shell.body, ["a"]).map(({ attributes, text }) => ({
+					href: attributes["href"],
+					hidden: "hidden" in attributes,
+					text,
+				})),
+				sourceLabel: shell.body.includes("Exact source — version 4"),
+				previewLabel: shell.body.includes("Limited source-derived preview — version 4"),
+				gap: sockets.request(0, preview.url, { target: `/p/${capability}/versions/3/entry-source` }).status,
+				reads: [...calls],
+			}).toStrictEqual({
+				buttons: ["Exact source", "Limited source-derived preview", "Read version 1 entry source"],
+				links: [
+					{ href: new URL(preview.url).pathname, hidden: false, text: "index.html" },
+					{ href: earlierPagePath, hidden: false, text: "Open version 1 entry source" },
+				],
+				sourceLabel: true,
+				previewLabel: true,
+				gap: 404,
+				reads: [],
+			});
+			for (const change of [
+				{ target: `${earlierPath}?page=01` },
+				{ target: `${earlierPagePath}&extra=true` },
+				{ target: earlierPagePath, method: "POST" },
+				{ target: earlierPagePath, hosts: ["localhost:41000"] },
+			]) {
+				expect(sockets.request(0, preview.url, change).status).toBe(404);
+			}
+			const rendition = sockets.request(0, preview.url, { target: renditionPath });
+			const pending = sockets.dispatch(0, preview.url, { target: earlierPath });
+			await started.promise;
+			expect({
+				reads: [...calls],
+				concurrent: sockets.request(0, preview.url, { target: earlierPagePath }).status,
+				shell: sockets.request(0, preview.url),
+				rendition: sockets.request(0, preview.url, { target: renditionPath }),
+			}).toStrictEqual({ reads: [earlier.version.ref], concurrent: 429, shell, rendition });
+			read.resolve(earlier);
+			const fragment = await pending;
+			const page = await sockets.dispatch(0, preview.url, { target: earlierPagePath });
+			assert.ok(typeof fragment === "function");
+			assert.ok(typeof page === "function");
+			const inline = fragment();
+			const standalone = page();
+			const [style] = elements(standalone.body, ["style"]);
+			assert.ok(style);
+			const styleHash = createHash("sha256").update(style.text).digest("base64");
+			const sourceElements = ["title", "h1", "h2", "code", "script", "iframe"];
+			const labelsAndSource = (body: string) => elements(body, sourceElements).map(({ tag, text }) => [tag, text]);
+			expect({
+				reads: calls,
+				fragmentStatus: inline.status,
+				fragment: labelsAndSource(inline.body),
+				pageStatus: standalone.status,
+				page: labelsAndSource(standalone.body),
+				pagePolicy: standalone.headers["Content-Security-Policy"],
+			}).toStrictEqual({
+				reads: [earlier.version.ref, earlier.version.ref],
+				fragmentStatus: 200,
+				fragment: [["code", earlierSource]],
+				pageStatus: 200,
+				page: [
+					["title", "Exact source — version 1: index.html"],
+					["h1", "Exact source — version 1"],
+					["h2", "index.html"],
+					["code", earlierSource],
+				],
+				pagePolicy: `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox; style-src 'sha256-${styleHash}';`,
+			});
+			branchActive = false;
+			expect({
+				stale: [fragment().status, page().status],
+				rendition: sockets.request(0, preview.url, { target: renditionPath }),
+			}).toStrictEqual({ stale: [404, 404], rendition });
+		} finally {
+			read.resolve(earlier);
+			await preview.close();
+		}
+	});
+
+	it("revokes a disconnected earlier-source page without admitting a fragment until its read drains", async () => {
+		const earlier = publishedPreviewFixture("Earlier source");
+		const version = { ...earlier.version, ref: { ...earlier.version.ref, version: 2 } };
+		const sockets = listeners();
+		const first = Promise.withResolvers<CheckedPublishedSnapshot>();
+		const reads = [first.promise, Promise.resolve(earlier)];
+		const signals: Readonly<AbortSignal>[] = [];
+		const preview = await startInertPreview(version.ref, {
+			readPublished: () => Promise.resolve({ ...earlier, version }),
+			previousSource: {
+				ref: earlier.version.ref,
+				read: (_ref, _setResponseGuard, signal) => {
+					signals.push(signal);
+					const read = reads.shift();
+					assert.ok(read);
+					return read;
+				},
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const target = `/p/${capability}/versions/1/entry-source`;
+		const disconnected = new AbortController();
+		try {
+			const pending = sockets.dispatch(0, preview.url, {
+				target: `${target}?page=1`,
+				disconnectSignal: disconnected.signal,
+			});
+			disconnected.abort();
+			const shell = sockets.request(0, preview.url, { disconnectSignal: disconnected.signal });
+			expect({
+				aborted: signals.map(({ aborted }) => aborted),
+				retry: sockets.request(0, preview.url, { target }),
+				shell,
+			}).toStrictEqual({
+				aborted: [true],
+				retry: previewResponse(429, "An earlier source read is in progress."),
+				shell: sockets.request(0, preview.url),
+			});
+			first.resolve(earlier);
+			await expect(pending).resolves.toStrictEqual(previewResponse(404, "Not found"));
+			expect(sockets.request(0, preview.url, { target, disconnectSignal: disconnected.signal })).toStrictEqual(
+				previewResponse(404, "Not found"),
+			);
+
+			const retry = new AbortController();
+			const prepared = await sockets.dispatch(0, preview.url, { target, disconnectSignal: retry.signal });
+			assert.ok(typeof prepared === "function");
+			expect({ status: prepared().status, aborted: signals.map(({ aborted }) => aborted) }).toStrictEqual({
+				status: 200,
+				aborted: [true, false],
+			});
+			retry.abort();
+			expect(prepared()).toStrictEqual(previewResponse(404, "Not found"));
+		} finally {
+			first.resolve(earlier);
+			await preview.close();
+		}
+	});
+
+	it("omits earlier entry source when no earlier publication is supplied", async () => {
+		const opening = publishedPreviewFixture("Opening source");
+		const version = { ...opening.version, ref: { ...opening.version.ref, version: 4 } };
+		const sockets = listeners();
+		const preview = await startInertPreview(version.ref, {
+			readPublished: () => Promise.resolve({ ...opening, version }),
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		try {
+			expect({
+				buttons: elements(sockets.request(0, preview.url).body, ["button"]).map(({ text }) => text),
+				links: elements(sockets.request(0, preview.url).body, ["a"]).map(({ text }) => text),
+				earlier: sockets.request(0, preview.url, { target: `/p/${capability}/versions/3/entry-source` }).status,
+			}).toStrictEqual({
+				buttons: ["Exact source", "Limited source-derived preview"],
+				links: ["index.html"],
+				earlier: 404,
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it.each([
+		{ failure: "unreadable", read: () => Promise.reject(new Error("Private read diagnostic")) },
+		{ failure: "wrong version", read: (candidate: CheckedPublishedSnapshot) => Promise.resolve(candidate) },
+		{ failure: "non-text entry", read: () => Promise.resolve(publishedPreviewFixture(new Uint8Array([0xff]))) },
+	])("reports unavailable earlier source without falling back: $failure", async ({ read }) => {
+		const opening = publishedPreviewFixture("<p>Opening source</p>");
+		const version = { ...opening.version, ref: { ...opening.version.ref, version: 2 } };
+		const sockets = listeners();
+		const preview = await startInertPreview(version.ref, {
+			readPublished: () => Promise.resolve({ ...opening, version }),
+			previousSource: { ref: opening.version.ref, read: () => read({ ...opening, version }) },
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		try {
+			const openingShell = sockets.request(0, preview.url);
+			const response = await sockets.dispatch(0, preview.url, { target: `/p/${capability}/versions/1/entry-source` });
+			assert.ok(typeof response === "function");
+			const { status, body } = response();
+			expect({ status, body, shell: sockets.request(0, preview.url) }).toStrictEqual({
+				status: 503,
+				body: "Exact source for the earlier version is unavailable.",
+				shell: openingShell,
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it("revokes earlier source requests and joins an outstanding read before closing", async () => {
+		const earlier = publishedPreviewFixture("<p>Earlier</p>");
+		const version = { ...earlier.version, ref: { ...earlier.version.ref, version: 2 } };
+		const started = Promise.withResolvers<Readonly<AbortSignal>>();
+		const read = Promise.withResolvers<CheckedPublishedSnapshot>();
+		const listenerClosed = Promise.withResolvers<void>();
+		const sockets = listeners(listenerClosed.resolve);
+		const preview = await startInertPreview(version.ref, {
+			readPublished: () => Promise.resolve({ ...earlier, version }),
+			previousSource: {
+				ref: earlier.version.ref,
+				read: (_ref, _setResponseGuard, signal) => {
+					started.resolve(signal);
+					return read.promise;
+				},
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const target = `/p/${capability}/versions/1/entry-source`;
+		const response = sockets.dispatch(0, preview.url, { target });
+		const signal = await started.promise;
+		const closing = preview.close();
+		try {
+			await listenerClosed.promise;
+			const drained = await Promise.race([closing.then(() => true), setImmediate(false)]);
+			expect({
+				aborted: signal.aborted,
+				admissions: sockets.request(0, preview.url, { target }).status,
+				drained,
+			}).toStrictEqual({ aborted: true, admissions: 404, drained: false });
+		} finally {
+			read.resolve(earlier);
+			await closing;
+		}
+		await expect(response).resolves.toStrictEqual(previewResponse(404, "Not found"));
+	});
+
 	it("serves only the bounded source-derived rendition under opaque viewer-only policy", async () => {
 		const snapshot = publishedPreviewFixture(
 			'<h1>Report</h1><script>parent.document.title = "changed"</script><a href="https://example.invalid">Link</a>',

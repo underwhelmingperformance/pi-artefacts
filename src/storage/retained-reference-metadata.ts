@@ -283,24 +283,39 @@ async function readManifestCheckingAbsentEvidence(
 	return result.value;
 }
 
+interface PublishedReferenceEvidence {
+	readonly version: VersionInfo;
+	readonly manifest: ArtefactManifest;
+}
+
 /** Bounded metadata consistency only: neither authored payload nor bundle content is rehashed here. */
-export function checkedPublishedReference(
+export async function checkedPublishedReference(
 	root: StoreRoot,
 	ref: VersionRef,
 	scope: LockScope,
 	io?: ManagedDirectoryIo,
 ): Promise<VersionInfo> {
-	return readPublishedReferenceMetadata(root, ref, scope, "verify-absence", io);
+	const { version } = await readPublishedReferenceMetadata(root, ref, scope, "verify-absence", io);
+	return version;
+}
+
+export function checkedPublishedReferenceEvidence(
+	root: StoreRoot,
+	ref: VersionRef,
+	scope: LockScope,
+): Promise<PublishedReferenceEvidence> {
+	return readPublishedReferenceMetadata(root, ref, scope, "verify-absence");
 }
 
 /** A selected published version requires a manifest; never take an absence-inspection lock under the writer fence. */
-export function checkedSelectedPublishedReference(
+export async function checkedSelectedPublishedReference(
 	root: StoreRoot,
 	ref: VersionRef,
 	scope: LockScope,
 	io?: ManagedDirectoryIo,
 ): Promise<VersionInfo> {
-	return readPublishedReferenceMetadata(root, ref, scope, "require-manifest", io);
+	const { version } = await readPublishedReferenceMetadata(root, ref, scope, "require-manifest", io);
+	return version;
 }
 
 async function readPublishedReferenceMetadata(
@@ -309,7 +324,7 @@ async function readPublishedReferenceMetadata(
 	scope: LockScope,
 	manifestRead: "verify-absence" | "require-manifest",
 	io?: ManagedDirectoryIo,
-): Promise<VersionInfo> {
+): Promise<PublishedReferenceEvidence> {
 	const beforeIo = () => {
 		checkTreeCancellation(root.path, scope.signal);
 	};
@@ -336,7 +351,7 @@ async function readPublishedReferenceMetadata(
 	if (!version && !publication) {
 		throw new PublishedReferenceMissingError(ref);
 	}
-	if (!version || !publication) {
+	if (!manifest || !version || !publication) {
 		throw new StorageRecordError("published reference", new InputValidationError("Version is not a manifest member"));
 	}
 	const claim = { schemaVersion: 1, ref, operation: publication.operation } satisfies AllocationClaim;
@@ -361,7 +376,7 @@ async function readPublishedReferenceMetadata(
 		scope.signal,
 	);
 	await checkBundleMetadata(root, version, scope, io, beforeIo);
-	return version;
+	return { version, manifest };
 }
 
 /** Unknown or incomplete target envelopes are not deletion evidence; preserve them and fail closed. */

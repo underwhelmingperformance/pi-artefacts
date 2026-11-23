@@ -5,7 +5,13 @@ import type { BindingSnapshot, OpenInput, OpenReceipt, Scope, VersionRef } from 
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import type { GalleryRead, SetGalleryResponseGuard } from "../server/gallery.ts";
 import { InertPreviewError } from "../server/inert-preview.ts";
-import type { CheckedPublishedReader, InertPreview, StaticViewer } from "../server/inert-preview.ts";
+import type {
+	CheckedPublishedReader,
+	InertPreview,
+	PreviousSource,
+	ReadPreviousSource,
+	StaticViewer,
+} from "../server/inert-preview.ts";
 import { ActiveUses } from "../storage/active-uses.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
@@ -34,7 +40,11 @@ interface StaticViewerOpen {
 }
 
 export interface StaticPreviewDependencies {
-	readonly start: (ref: VersionRef, reader: CheckedPublishedReader) => Promise<InertPreview>;
+	readonly start: (
+		ref: VersionRef,
+		reader: CheckedPublishedReader,
+		previousSource?: PreviousSource,
+	) => Promise<InertPreview>;
 	readonly startGallery?: (scope: Scope, read: GalleryRead, isRequestActive?: () => boolean) => Promise<StaticViewer>;
 	readonly viewerId: () => string;
 	readonly reader?: (root: StoreRoot, scope: LockScope) => CheckedPublishedReader;
@@ -167,6 +177,7 @@ export class StaticPreviews {
 			readonly admissionSignal: Readonly<AbortSignal>;
 			readonly requireAdmission: () => void;
 			readonly requireSelection: (binding: BindingSnapshot) => void;
+			readonly readPreviousSource?: ReadPreviousSource;
 			readonly readGallery: (
 				query: GalleryQuery,
 				setResponseGuard: SetGalleryResponseGuard,
@@ -393,27 +404,37 @@ export class StaticPreviews {
 				if (ref === undefined) {
 					throw new AuthoringReadMissingError("selected-version");
 				}
-				await new ActiveUses(store).use(admission, ref, (_pin, scope) => {
-					const start = () => {
-						const reader = dependencies.reader?.(store, scope) ?? {
-							readPublished: (read) => new PublishedReads(store).read(read, scope),
+				const readPreviousSource = target.kind === "version" ? context.readPreviousSource : undefined;
+				await new ActiveUses(store).use(
+					admission,
+					ref,
+					(_pin, scope, previousRef) => {
+						const start = () => {
+							const reader = dependencies.reader?.(store, scope) ?? {
+								readPublished: (read) => new PublishedReads(store).read(read, scope),
+							};
+							const previousSource =
+								previousRef === undefined || readPreviousSource === undefined
+									? undefined
+									: { ref: previousRef, read: readPreviousSource };
+							return dependencies.start(ref, reader, previousSource);
 						};
-						return dependencies.start(ref, reader);
-					};
-					if (selected === undefined) {
-						return usePreview(start);
-					}
-					return usePreview(start, {
-						binding: selected,
-						refresh: async () => {
-							const currentBindings = await context.bindings(scope);
-							const current = currentBindings.find((binding) => binding.id === selected.id);
-							if (current?.generation !== selected.generation || !isDeepStrictEqual(current.selectedVersion, ref)) {
-								throw new AuthoringAdmissionError("stale_runtime");
-							}
-						},
-					});
-				});
+						if (selected === undefined) {
+							return usePreview(start);
+						}
+						return usePreview(start, {
+							binding: selected,
+							refresh: async () => {
+								const currentBindings = await context.bindings(scope);
+								const current = currentBindings.find((binding) => binding.id === selected.id);
+								if (current?.generation !== selected.generation || !isDeepStrictEqual(current.selectedVersion, ref)) {
+									throw new AuthoringAdmissionError("stale_runtime");
+								}
+							},
+						});
+					},
+					{ includePreviousRef: readPreviousSource !== undefined },
+				);
 			}, startupSignal);
 		});
 		const completion = Promise.try(async () => {

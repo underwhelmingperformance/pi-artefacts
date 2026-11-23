@@ -381,6 +381,18 @@ export class PiAuthoringRuntime {
 					admissionSignal: admitted.signal,
 					bindings: admitted.bindings,
 					requireAdmission: admitted.requireAdmission,
+					readPreviousSource: async (ref, setResponseGuard, viewerSignal) => {
+						setResponseGuard(admitted.isBranchActive);
+						if (!admitted.isBranchActive()) {
+							throw new AuthoringAdmissionError("stale_runtime");
+						}
+						const current = context(viewerSignal);
+						setResponseGuard(() => admitted.isBranchActive() && current.isBranchActive());
+						current.requireAdmission();
+						const result = await service.read(current, { target: { kind: "version", ref }, paths: ["index.html"] });
+						current.requireAdmission();
+						return result;
+					},
 					readGallery: async (query, setResponseGuard, startupSignal) => {
 						// Each navigation has its own run admission, bounded by the original client and branch.
 						const current = context(startupSignal);

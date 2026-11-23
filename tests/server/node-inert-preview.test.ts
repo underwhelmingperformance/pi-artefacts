@@ -1,11 +1,11 @@
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
-import { request } from "node:http";
-import { connect } from "node:net";
+import { IncomingMessage, request, ServerResponse } from "node:http";
+import { connect, Socket } from "node:net";
 
 import { describe, expect, it } from "vitest";
 
-import { startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
+import { responseDisconnectSignal, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
 import { publishedPreviewFixture, sourceFragmentUrl } from "./published-preview-fixture.ts";
 
 interface HttpObservation {
@@ -70,6 +70,60 @@ function rejectedRequests(url: string, otherUrl: string): readonly Promise<HttpO
 		observe(url, undefined, undefined, "POST"),
 	];
 }
+
+describe(responseDisconnectSignal, () => {
+	it.each([
+		{ event: "socket close", emit: (socket) => socket.emit("close", false), aborted: true },
+		{ event: "response close", emit: (_socket, response) => response.emit("close"), aborted: true },
+		{ event: "response finish", emit: (_socket, response) => response.emit("finish"), aborted: false },
+	] satisfies readonly {
+		event: string;
+		emit: (socket: Readonly<Pick<Socket, "emit">>, response: Readonly<Pick<ServerResponse, "emit">>) => boolean;
+		aborted: boolean;
+	}[])("observes $event and releases the response lifetime", ({ emit, aborted }) => {
+		const socket = new Socket();
+		const incoming = new IncomingMessage(socket);
+		const response = new ServerResponse(incoming);
+		const observers = () => ({
+			socketClose: socket.listenerCount("close"),
+			responseClose: response.listenerCount("close"),
+			responseFinish: response.listenerCount("finish"),
+		});
+		const initialObservers = observers();
+		const signal = responseDisconnectSignal(socket, response);
+		incoming.emit("close");
+		const beforeEvent = signal.aborted;
+		emit(socket, response);
+		const afterEvent = signal.aborted;
+		const remainingObservers = observers();
+		socket.emit("close", false);
+		response.emit("close");
+		expect({
+			queued: response.socket === null,
+			beforeEvent,
+			afterEvent,
+			afterLateClose: signal.aborted,
+			remainingObservers,
+		}).toStrictEqual({
+			queued: true,
+			beforeEvent: false,
+			afterEvent: aborted,
+			afterLateClose: aborted,
+			remainingObservers: initialObservers,
+		});
+	});
+
+	it("starts revoked if a queued response's request socket is already destroyed", () => {
+		const socket = new Socket();
+		const response = new ServerResponse(new IncomingMessage(socket));
+		socket.destroy();
+		const signal = responseDisconnectSignal(socket, response);
+		expect({ aborted: signal.aborted, responseDestroyed: response.destroyed }).toStrictEqual({
+			aborted: true,
+			responseDestroyed: false,
+		});
+	});
+});
 
 describe("node inert preview", () => {
 	it("serves selected files only at exact capability and Host targets", async () => {

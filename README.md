@@ -819,8 +819,10 @@ helper. This refusal, unsupported systems, unavailable helpers, failed handoffs 
 the original inert URL usable. Startup cancellation still drains owned viewer work without returning a receipt.
 
 `startNodeInertPreview` in `src/server/node-inert-preview.ts` remains the lower-level starter. It takes an exact
-`VersionRef` and a narrow checked published reader. The following adapter checks each read but does not itself retain
-the version after startup; direct callers must own the pin and listener lifetime as the native runtime does:
+`VersionRef` and a narrow checked published reader. Earlier source is not exposed unless the caller also supplies a
+predecessor from the checked manifest and an admitted reader for its entry file. The following adapter checks each read
+but does not itself retain the version after startup; direct callers must own the pin and listener lifetime as the
+native runtime does:
 
 ```ts
 import { startNodeInertPreview } from "./src/server/node-inert-preview.ts";
@@ -839,9 +841,10 @@ arbitrary file reads are not valid adapters. The consumer requests one complete 
 limit, checking the complete immutable version metadata under the existing 200-file/16 MiB limits. Each member must
 match its exact metadata, byte length and digest. A different version, invalid metadata, truncation, missing or
 duplicate members and shared byte buffers fail closed before listening. The concrete `PublishedReads` adapter verifies
-the entire version and library bundle once per preview, including unsupported members. The consumer detaches and checks
-all bytes before transforming the same snapshot. Only detached metadata, bounded escaped supported text and the static
-rendition are retained; navigation requires no further storage reads.
+the entire opening version and library bundle during startup, including unsupported members. The consumer detaches and
+checks all bytes before transforming the same snapshot. Only detached metadata, bounded escaped supported text and the
+static rendition are retained for the opening version. File selection within that version requires no further storage
+reads.
 
 The default URL still shows `index.html`. A labelled file navigation list uses ordinary keyboard-accessible links and
 marks the current file. Text HTML, CSS, JavaScript, Markdown, plain text, JSON and SVG members display only escaped
@@ -856,6 +859,24 @@ resources are omitted. Its source-derived warnings remain visible. A transform r
 source and file selection available; corrupt checked reads still fail before listening. No last-good substitute is
 shown.
 
+For native opens by exact `version`, the runtime selects the greatest published version number below the opening version
+from the same checked manifest evidence used to acquire the opening pin. An allocation gap is not a publication. The
+earlier-source control is absent if no predecessor exists or the viewer was opened by `binding`. With JavaScript, a
+button reads earlier source inline. Without JavaScript, an ordinary link opens the earlier entry as escaped source on a
+separate page with no rendition. Both controls request only the earlier `index.html` on demand. The read checks current
+branch admission, pins the earlier publication during the read and verifies its snapshot before returning escaped
+source. A failed read reports that the source is unavailable without substituting another version.
+
+Inline comparison uses the same source region and does not change the URL, history, selected file link or rendition.
+Returning to the opening version restores its selected file and reading position. File navigation, including Back and
+Forward, supersedes earlier-source reads. If an opening-version file cannot be loaded inline, including when returning
+from earlier source, the comparison viewer keeps the displayed source and offers an ordinary link for each unresolved
+file. A successful inline retry clears only its own recovery link. After a failed Back or Forward, comparison is
+unavailable while the URL selects a different file from the viewer's retained selection. Returning to the displayed file
+dismisses only the failed selection. Viewers with JavaScript but without an earlier-source control instead open the
+requested page automatically when an inline file load fails. Loading earlier source does not switch modes or create or
+replace the inert frame.
+
 The source view colours basic tokens in HTML, SVG, CSS, JavaScript and JSON. It uses the file's media type, does not
 highlight embedded languages and treats template strings as single tokens. Markdown and plain text remain uncoloured.
 
@@ -865,26 +886,27 @@ BOM, CRLF, lone CR and literal entity spellings. A native clipboard may convert 
 
 The single source region remembers each file's vertical and horizontal reading position while this viewer document is
 open. A fixed trusted controller progressively enhances the same file links, retaining keyboard focus and using the
-canonical URLs for Back/Forward. Re-selecting the displayed file does not add history. Back/Forward restores the latest
-remembered position for that file, not a separate position per history entry. Without JavaScript the same links load a
-complete selected-file page. Modified clicks retain ordinary browser behaviour. Failed fragment loads fall back to that
-ordinary page navigation; superseded loads cannot replace the latest selection.
+canonical URLs for Back/Forward. Re-selecting or retrying the file at the current URL does not add history, even if the
+URL has a fragment. Back/Forward restores the latest remembered position for that file, not a separate position per
+history entry. Without JavaScript the same links load a complete selected-file page. Modified clicks retain ordinary
+browser behaviour. Superseded loads cannot replace the latest selection.
 
 Source is unwrapped by default, with typography sized relative to the browser's root font size. The viewer anchors the
 reading position to a character in the immutable source with a vertical pixel offset and remembers the horizontal
 scroll. If the anchor cannot be measured or restored at that offset, the viewer restores the saved proportion of
-vertical scroll. Both axes are clamped to the available scroll range. Memory is bounded by the admitted file inventory
-and belongs only to this open document: reloads, other viewers and other versions do not share it. Switching to the
-limited preview preserves the source position; returning to that preview retains the same isolated frame and its
-browser-owned reading position. File selection returns to source. Cross-version semantic relocation, active preview,
-delayed authored layout and persisted last-good rendering remain separate work.
+vertical scroll. Both axes are clamped to the available scroll range. Memory is bounded by the opening file inventory
+and the optional earlier entry and belongs only to this open document. Switching to the limited preview preserves the
+source position; returning to that preview retains the same isolated frame and its browser-owned reading position. File
+selection returns to source. Cross-version semantic relocation, active preview, delayed authored layout and persisted
+last-good rendering remain separate work.
 
-Each preview binds one ephemeral IPv4 loopback listener. A fresh random 256-bit capability scopes exactly one version
-and that listener's lifetime. Only the exact GET target and one exact numeric Host are accepted. File selection admits
-only precomputed `?file=N` viewer and escaped-source fragment targets for the displayed members; filenames never become
-request paths. Other queries, encoded aliases, absolute request targets and other methods fail closed. A page contains
-only its selected file, not templates for the entire publication. Escaped fragments are retained once per file; pages
-are assembled on demand and selecting files requires no storage reads or browser-side corpus cache. The URL is a bearer
+Each preview binds one ephemeral IPv4 loopback listener. A fresh random 256-bit capability covers the opening version
+and at most one earlier entry source for the listener's lifetime. Only exact GET targets and one exact numeric Host are
+accepted. File selection admits only precomputed `?file=N` viewer and escaped-source fragment targets for the opening
+version. The optional earlier-source route serves only the admitted predecessor's entry. Filenames never become request
+paths. Other queries, encoded aliases, absolute request targets and other methods fail closed. A page contains only its
+selected file, not templates for the entire publication. Escaped fragments are retained once per file; pages are
+assembled on demand and selecting files requires no storage reads or browser-side corpus cache. The URL is a bearer
 capability for **inert source and its limited rendition**, not a grant of execution. Keep it private; there is no
 ordinary-browser attestation, cookie, CORS API or execution activation parameter.
 
@@ -906,8 +928,8 @@ opaque origin, no authored scripts, network, forms, popups, navigation or parent
 same script-free response policy. This is not new execution admission or an ordinary-browser enforcement profile.
 
 Closing revokes all routes immediately and drains the listener, destroying incomplete/keep-alive sockets. Startup
-failure closes any listener already created. The caller owns teardown; the returned version and rendered text do not
-retain mutable reader objects or require continued storage access.
+failure closes any listener already created. The caller owns teardown, which cancels and drains any outstanding earlier
+source read. The opening version's source and rendition do not require continued storage access.
 
 Unit tests use injected readers/listeners, real loopback tests independently exercise route rejection and incomplete
 socket teardown, and Playwright checks canonical history, remembered positions, asynchronous selection, keyboard focus,
