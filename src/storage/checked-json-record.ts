@@ -12,6 +12,8 @@ import type { TreeReadIo } from "./sealed-tree.ts";
 
 export interface CheckedJsonRecord {
 	readonly value: unknown;
+	readonly bytes: number;
+	readonly fileIdentity?: { readonly device: bigint; readonly inode: bigint };
 	readonly verify: () => Promise<void>;
 }
 
@@ -53,10 +55,14 @@ export class CheckedJsonRecordReader {
 	async read(
 		directory: ManagedDirectory,
 		name: string,
-		options: { readonly signal?: Readonly<AbortSignal> | undefined; readonly requireAdmission?: () => void } = {},
+		options: {
+			readonly signal?: Readonly<AbortSignal> | undefined;
+			readonly requireAdmission?: () => void;
+			readonly includeFileIdentity?: true;
+		} = {},
 	): Promise<CheckedJsonRecord> {
 		const { maximumBytes, failure } = this.#policy;
-		const { signal, requireAdmission } = options;
+		const { signal, requireAdmission, includeFileIdentity } = options;
 		const path = join(directory.path, name);
 		const beforeIo = () => {
 			checkTreeCancellation(path, signal);
@@ -75,6 +81,12 @@ export class CheckedJsonRecordReader {
 		beforeIo();
 		const handle = await this.#io.openRead(path);
 		const original = await withClosedHandle(handle, async () => {
+			let evidence: Pick<CheckedJsonRecord, "fileIdentity"> = {};
+			if (includeFileIdentity === true) {
+				beforeIo();
+				const { dev, ino } = await handle.stat({ bigint: true });
+				evidence = { fileIdentity: { device: dev, inode: ino } };
+			}
 			const bytes = await this.#readSnapshot(path, handle, before, beforeIo);
 			if (bytes.byteLength !== before.size) {
 				throw failure("corrupt", path);
@@ -83,7 +95,7 @@ export class CheckedJsonRecordReader {
 			requireSameFile(path, before, await this.#metadata.stat(handle));
 			try {
 				const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-				return { value: parsed, digest: byteDigest(bytes) };
+				return { record: { value: parsed, bytes: bytes.byteLength, ...evidence }, digest: byteDigest(bytes) };
 			} catch (error) {
 				throw failure("corrupt", path, errorCause(error));
 			}
@@ -109,7 +121,7 @@ export class CheckedJsonRecordReader {
 			});
 			await checkIdentity();
 		};
-		return { value: original.value, verify: check };
+		return { ...original.record, verify: check };
 	}
 
 	async #readSnapshot(

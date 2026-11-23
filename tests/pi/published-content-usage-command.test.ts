@@ -18,7 +18,14 @@ const value: PublishedContentUsage = {
 	checkedLibraryBundleBytes: 13,
 	checkedOperationJournalBytes: 17,
 	unassignedOperationJournalBytes: 0,
+	checkedAppDataStateBytes: 23,
 };
+function withoutAppDataTotal(): PublishedContentUsage {
+	const report = { ...value };
+	Reflect.deleteProperty(report, "checkedAppDataStateBytes");
+	return report;
+}
+
 function fixture(read: PublishedContentUsageClient["publishedContentUsage"] = () => Promise.resolve(value)) {
 	const state = { active: true, disposed: false };
 	const calls: Parameters<PublishedContentUsageClient["publishedContentUsage"]>[] = [];
@@ -35,13 +42,14 @@ function fixture(read: PublishedContentUsageClient["publishedContentUsage"] = ()
 			state.disposed = true;
 		},
 	};
-	const run = (args = "") =>
+	const run = (args = "", ui?: Parameters<typeof publishedContentUsageCommand>[3]) =>
 		publishedContentUsageCommand(
 			args,
 			() => client,
 			(result) => {
 				results.push(result);
 			},
+			ui,
 		);
 	return { state, calls, results, run, signal };
 }
@@ -61,6 +69,24 @@ describe("published content usage native presentation boundary", () => {
 		},
 	);
 
+	it("labels the application data total and its provenance in TUI mode", async () => {
+		const host = fixture();
+		const messages: string[] = [];
+		await host.run("", {
+			notify: (message) => {
+				messages.push(message);
+			},
+		});
+		const [message] = messages;
+		expect(message?.split("\n")).toStrictEqual(
+			expect.arrayContaining([
+				"Checked canonical application data bytes (including receipts): 23",
+				"Application data bytes use the artefact's checked birth origin, not its current binding or latest publication.",
+			]),
+		);
+		expect(host.results).toStrictEqual([]);
+	});
+
 	it.each([
 		{ ...value, draftCount: 0 },
 		{ ...value, draftCount: 0.5 },
@@ -70,12 +96,16 @@ describe("published content usage native presentation boundary", () => {
 		{ ...value, declaredPayloadBytes: Number.POSITIVE_INFINITY },
 		{ ...value, versionCount: 0 },
 		{ ...value, versionCount: 0, declaredPayloadBytes: 0 },
+		{ ...value, versionCount: 0, declaredPayloadBytes: 0, checkedLibraryBundleBytes: 0 },
 		{ ...value, checkedLibraryBundleBytes: -1 },
 		{ ...value, checkedLibraryBundleBytes: 0.5 },
 		{ ...value, checkedLibraryBundleBytes: Number.MAX_SAFE_INTEGER + 1 },
 		{ ...value, checkedOperationJournalBytes: -1 },
 		{ ...value, checkedOperationJournalBytes: Number.MAX_SAFE_INTEGER + 1 },
 		{ ...value, unassignedOperationJournalBytes: 1 },
+		withoutAppDataTotal(),
+		{ ...value, checkedAppDataStateBytes: -1 },
+		{ ...value, checkedAppDataStateBytes: Number.MAX_SAFE_INTEGER + 1 },
 		{ ...value, scope: "workspace" },
 	] as const)("rejects malformed service output rather than presenting a plausible total %#", async (invalid) => {
 		const host = fixture(() => Promise.resolve(invalid));

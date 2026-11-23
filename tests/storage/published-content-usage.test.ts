@@ -85,6 +85,7 @@ describe("published content usage inventory accumulator", () => {
 			checkedLibraryBundleBytes: 13,
 			checkedOperationJournalBytes: 0,
 			unassignedOperationJournalBytes: 0,
+			checkedAppDataStateBytes: 0,
 		});
 	});
 });

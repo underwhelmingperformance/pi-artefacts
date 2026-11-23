@@ -23,6 +23,7 @@ export class PublishedContentUsageScan {
 	readonly #bundleIds = new Set<string>();
 	#checkedOperationJournalBytes = 0;
 	#unassignedOperationJournalBytes = 0;
+	#checkedAppDataStateBytes = 0;
 	#versionCount = 0;
 	#declaredPayloadBytes = 0;
 
@@ -65,6 +66,12 @@ export class PublishedContentUsageScan {
 		}
 	}
 
+	addAppData(origin: CatalogueOrigin, bytes: number): void {
+		if (this.#includesOrigin(origin)) {
+			this.#checkedAppDataStateBytes = checkedSum(this.#checkedAppDataStateBytes, bytes);
+		}
+	}
+
 	add(manifest: ArtefactManifest): void {
 		if (!this.#includesOrigin(manifest)) {
 			return;
@@ -103,6 +110,7 @@ export class PublishedContentUsageScan {
 			checkedLibraryBundleBytes: sizes.reduce((total, bytes) => checkedSum(total, bytes), 0),
 			checkedOperationJournalBytes: this.#checkedOperationJournalBytes,
 			unassignedOperationJournalBytes: this.#unassignedOperationJournalBytes,
+			checkedAppDataStateBytes: this.#checkedAppDataStateBytes,
 		};
 	}
 }

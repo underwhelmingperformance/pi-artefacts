@@ -3,10 +3,18 @@ import { Buffer } from "node:buffer";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import pMap from "p-map";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { BindingReceipt, PublicationReceipt, PublishedContentUsage, Scope } from "../../src/api/types.ts";
+import type {
+	ArtefactId,
+	BindingReceipt,
+	PublicationReceipt,
+	PublishedContentUsage,
+	Scope,
+} from "../../src/api/types.ts";
+import { APP_DATA_LIMITS, parseAppDataMutation } from "../../src/domain/app-data.ts";
 import { ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { fingerprintOperation } from "../../src/domain/fingerprint.ts";
@@ -26,10 +34,11 @@ import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { OFFLINE_LIBRARY_ENTRYPOINTS } from "../../src/offline-libraries/assets.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
+import { AppDataStore } from "../../src/storage/app-data-store.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
-import { LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
+import { LeaseClosedError, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_LIBRARY_BUNDLE_LIMITS, LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
@@ -106,6 +115,7 @@ async function fixture(storageRoot?: string, locks?: KernelLockProvider, workspa
 		checkedDraftPayloadBytes = 0,
 		checkedOperationJournalBytes = 0,
 		unassignedOperationJournalBytes = 0,
+		checkedAppDataStateBytes = 0,
 	): PublishedContentUsage => ({
 		label: "Artefact content usage",
 		draftCount,
@@ -117,6 +127,7 @@ async function fixture(storageRoot?: string, locks?: KernelLockProvider, workspa
 		checkedLibraryBundleBytes,
 		checkedOperationJournalBytes,
 		unassignedOperationJournalBytes,
+		checkedAppDataStateBytes,
 	});
 	const operationPath = (operationId: BindingReceipt["operationId"]) =>
 		root.operationPaths({
@@ -168,6 +179,30 @@ async function jsonObject(path: string): Promise<object> {
 	return value;
 }
 
+async function seedAppData(root: StoreRoot, artefactId: ArtefactId, deleteDocument = false): Promise<string> {
+	const store = new AppDataStore(root);
+	const created = await store.mutate(
+		artefactId,
+		"fixture",
+		parseAppDataMutation("create", { key: "task", operationId: newOperationId(), value: "£ privé" }),
+		() => {},
+	);
+	if (deleteDocument) {
+		await store.mutate(
+			artefactId,
+			"fixture",
+			parseAppDataMutation("delete", {
+				key: "task",
+				operationId: newOperationId(),
+				incarnation: created.incarnation,
+				revision: created.revision,
+			}),
+			() => {},
+		);
+	}
+	return join(root.paths.appData, `${artefactId}.json`);
+}
+
 function pauseUsageLock(entered: () => void, release: Promise<void>) {
 	const native = new KernelLocks();
 	let pausedPath = "";
@@ -178,7 +213,9 @@ function pauseUsageLock(entered: () => void, release: Promise<void>) {
 			if (path !== pausedPath) {
 				return lock;
 			}
+			const { ownedFileIdentity } = lock;
 			return {
+				...(ownedFileIdentity ? { ownedFileIdentity: () => ownedFileIdentity.call(lock) } : {}),
 				close: () => lock.close(),
 				run: (use, signal) =>
 					lock.run(async (scope) => {
@@ -195,6 +232,22 @@ function pauseUsageLock(entered: () => void, release: Promise<void>) {
 			pausedPath = path;
 		},
 	};
+}
+
+function removeOnUsageAcquire() {
+	const native = new KernelLocks();
+	const removals = new Map<string, string>();
+	const locks: KernelLockProvider = {
+		probe: (path) => native.probe(path),
+		acquire: async (path, options) => {
+			const target = removals.get(path);
+			if (target !== undefined) {
+				await rm(target);
+			}
+			return native.acquire(path, options);
+		},
+	};
+	return { locks, removals };
 }
 
 describe("released Pi published content usage", () => {
@@ -233,6 +286,24 @@ describe("released Pi published content usage", () => {
 		);
 		const publishedCopy = await target.publish(copy, "<h1>£</h1>");
 		const targetBytes = await target.journalBytes(reference, copy, publishedCopy);
+		const sourceState = await seedAppData(source.root, first.binding.artefactId, true);
+		const whitespace = `\n${await readFile(sourceState, "utf8")}  \n`;
+		await writeFile(sourceState, whitespace);
+		const targetState = await seedAppData(target.root, copy.binding.artefactId);
+		const [{ byteLength: sourceDataBytes }, { byteLength: targetDataBytes }] = await Promise.all([
+			readFile(sourceState),
+			readFile(targetState),
+		]);
+		const stage = join(source.root.paths.appData, `.${first.binding.artefactId}.json.stage`);
+		await writeFile(stage, "not canonical state", { mode: 0o600 });
+		const entries = () =>
+			Promise.all(
+				[source.root.paths.appData, source.root.paths.locks].map(async (path) => {
+					const names = await readdir(path);
+					return names.toSorted();
+				}),
+			);
+		const before = await entries();
 		await writeFile(join(source.root.versionPath(second.version.ref), "files", "index.html"), "changed payload");
 		assert.ok(second.binding.draft);
 		await writeFile(join(second.binding.draft.directory, "index.html"), "dirty draft");
@@ -245,13 +316,39 @@ describe("released Pi published content usage", () => {
 			global: await target.client.publishedContentUsage({ scope: "global" }),
 			appends: target.host.appendCalls,
 			operations: await target.client.operations(),
+			state: await readFile(sourceState, "utf8"),
+			stage: await readFile(stage, "utf8"),
+			entries: await entries(),
 		}).toStrictEqual({
-			source: source.expected("session", 2, 25, 7, 2, 11, sourceBytes),
-			target: target.expected("session", 1, 11, 2, 2, 22, targetBytes),
-			workspace: target.expected("workspace", 3, 36, 7, 4, 33, sourceBytes + targetBytes),
-			global: target.expected("global", 3, 36, 7, 4, 33, sourceBytes + targetBytes),
+			source: source.expected("session", 2, 25, 7, 2, 11, sourceBytes, 0, sourceDataBytes),
+			target: target.expected("session", 1, 11, 2, 2, 22, targetBytes, 0, targetDataBytes),
+			workspace: target.expected(
+				"workspace",
+				3,
+				36,
+				7,
+				4,
+				33,
+				sourceBytes + targetBytes,
+				0,
+				sourceDataBytes + targetDataBytes,
+			),
+			global: target.expected(
+				"global",
+				3,
+				36,
+				7,
+				4,
+				33,
+				sourceBytes + targetBytes,
+				0,
+				sourceDataBytes + targetDataBytes,
+			),
 			appends,
 			operations,
+			state: whitespace,
+			stage: "not canonical state",
+			entries: before,
 		});
 		const service = new AuthoringService(source.root);
 		const context = { signal: new AbortController().signal, sessionId: "other", workspaceId: "other" };
@@ -288,13 +385,15 @@ describe("released Pi published content usage", () => {
 		const laterBytes = await target.journalBytes(reference, later, laterDraft);
 		const copyBytes = await target.journalBytes(copy);
 		const unassignedBytes = await target.journalBytes(notCreated);
+		const path = await seedAppData(target.root, laterDraft.binding.artefactId);
+		const { byteLength: dataBytes } = await readFile(path);
 		expect({
 			workspaceA: await source.client.publishedContentUsage({ scope: "workspace" }),
 			workspaceB: await target.client.publishedContentUsage({ scope: "workspace" }),
 			sessionB: await target.client.publishedContentUsage({ scope: "session" }),
 			global: await target.client.publishedContentUsage({ scope: "global" }),
 		}).toStrictEqual({
-			workspaceA: source.expected("workspace", 3, 15, 2, 1, 0, originalBytes + laterBytes),
+			workspaceA: source.expected("workspace", 3, 15, 2, 1, 0, originalBytes + laterBytes, 0, dataBytes),
 			workspaceB: target.expected("workspace", 0, 0, 0, 2, 10, copyBytes),
 			sessionB: target.expected("session", 0, 0, 0, 2, 10, laterBytes + copyBytes + unassignedBytes),
 			global: target.expected(
@@ -306,6 +405,7 @@ describe("released Pi published content usage", () => {
 				10,
 				originalBytes + laterBytes + copyBytes + unassignedBytes,
 				unassignedBytes,
+				dataBytes,
 			),
 		});
 		await writeFile(reservation, "invalid JSON");
@@ -411,6 +511,7 @@ describe("released Pi published content usage", () => {
 						checkedDraftPayloadBytes: 0,
 						checkedOperationJournalBytes: 0,
 						unassignedOperationJournalBytes: 0,
+						checkedAppDataStateBytes: 0,
 					};
 					expect([usageA, usageB]).toStrictEqual([
 						{ ...empty, origin: { sessionId: loser.origin.sessionId, workspaceId: loser.initialArtefact.workspaceId } },
@@ -1485,17 +1586,24 @@ describe("released Pi published content usage", () => {
 		},
 	);
 
-	it.each(["operations", "draft", "library"] as const)(
-		"drains the cancelled %s stage before releasing its lock and store lease, outside the other fences",
-		async (kind) => {
+	it.each([
+		{ kind: "operations", failure: LockCancelledError },
+		{ kind: "draft", failure: LockCancelledError },
+		{ kind: "library", failure: LockCancelledError },
+		{ kind: "appData", failure: AtomicFileError },
+	] as const)(
+		"drains the cancelled $kind stage before releasing its lock and store lease, outside the other fences",
+		async ({ kind, failure }) => {
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const { locks, pause } = pauseUsageLock(entered.resolve, release.promise);
 			const { host, client, root, create, publish } = await fixture(undefined, locks);
 			const published = await publish(await create(), "first");
 			assert.ok(published.binding.draft);
+			await seedAppData(root, published.binding.artefactId);
 			const paths = {
 				operations: join(root.paths.locks, "operations.lock"),
+				appData: join(root.paths.locks, `app-data-${published.binding.artefactId}.lock`),
 				draft: join(root.paths.locks, `draft-${published.binding.draft.id}.lock`),
 				library: join(root.paths.locks, `library-${published.version.libraryBundleId}.lock`),
 			};
@@ -1516,19 +1624,47 @@ describe("released Pi published content usage", () => {
 						locks.probe(active),
 						probeRuntimeLease(root.paths.leases, root.leaseId),
 					]),
-				).resolves.toStrictEqual(["free", "free", "held", "held"]);
+				).resolves.toStrictEqual(["free", "free", "free", "held", "held"]);
 			} finally {
 				release.resolve();
 				await close;
 			}
-			await expect(pending).rejects.toBeInstanceOf(LockCancelledError);
+			await expect(pending).rejects.toBeInstanceOf(failure);
 			await expect(
 				Promise.all([locks.probe(active), probeRuntimeLease(root.paths.leases, root.leaseId)]),
 			).resolves.toStrictEqual(["free", "free"]);
 		},
 	);
 
-	it("does not create an operations lock for an empty store", async () => {
+	it("finishes an admitted usage report during store shutdown before releasing the runtime lease", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { locks, pause } = pauseUsageLock(entered.resolve, release.promise);
+		const { root, create, publish, expected, journalBytes } = await fixture(undefined, locks);
+		const created = await create();
+		const published = await publish(created, "first");
+		const state = await seedAppData(root, published.binding.artefactId);
+		const { byteLength } = await readFile(state);
+		const report = expected("global", 1, 5, 2, 1, 0, await journalBytes(created, published), 0, byteLength);
+		const { signal } = new AbortController();
+		pause(join(root.paths.locks, "operations.lock"));
+		const pending = new AuthoringService(root).publishedContentUsage({ ...report.origin, signal }, { scope: "global" });
+		const outcome = Promise.allSettled([pending]);
+		let closing = Promise.resolve();
+		try {
+			await expect(Promise.race([entered.promise.then(() => "locked"), outcome])).resolves.toBe("locked");
+			closing = root.close();
+			await expect(root.run(() => Promise.resolve())).rejects.toStrictEqual(new LeaseClosedError());
+			await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
+		} finally {
+			release.resolve();
+			await Promise.all([closing, outcome]);
+		}
+		await expect(pending).resolves.toStrictEqual(report);
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+	});
+
+	it("creates neither application data nor locks on an admitted empty store", async () => {
 		await withReferenceStore(async (root) => {
 			const service = new AuthoringService(root);
 			const context = { sessionId: "session", workspaceId: "workspace", signal: new AbortController().signal };
@@ -1544,8 +1680,10 @@ describe("released Pi published content usage", () => {
 				checkedLibraryBundleBytes: 0,
 				checkedOperationJournalBytes: 0,
 				unassignedOperationJournalBytes: 0,
+				checkedAppDataStateBytes: 0,
 			});
 			await expect(readdir(root.paths.locks)).resolves.toStrictEqual([]);
+			await expect(readdir(root.paths.appData)).resolves.toStrictEqual([]);
 		});
 	});
 
@@ -1571,6 +1709,98 @@ describe("released Pi published content usage", () => {
 		} finally {
 			await opened.close();
 		}
+	});
+
+	it.each([
+		{ kind: "corrupt", state: "{}" },
+		{ kind: "oversized", state: " ".repeat(APP_DATA_LIMITS.stateBytes + 1) },
+	])("fails on $kind application data even outside the requested origin", async ({ state }) => {
+		const { root, create, publish } = await fixture();
+		const published = await publish(await create(), "first");
+		const path = await seedAppData(root, published.binding.artefactId);
+		await writeFile(path, state);
+		const other = await fixture(root.path, undefined, "other-workspace");
+		await expect(other.client.publishedContentUsage({ scope: "workspace" })).rejects.toBeInstanceOf(StorageRecordError);
+		await expect(readFile(path, "utf8")).resolves.toBe(state);
+	});
+
+	it("does not attribute draft-only application data, even globally", async () => {
+		const { root, client, create } = await fixture();
+		const draft = await create();
+		const path = await seedAppData(root, draft.binding.artefactId);
+		const state = await readFile(path);
+		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
+		await expect(readFile(path)).resolves.toStrictEqual(state);
+	});
+
+	it("does not repair a missing application-data fence or retire its scratch file", async () => {
+		const { root, client, create, publish } = await fixture();
+		const {
+			binding: { artefactId },
+		} = await publish(await create(), "first");
+		const path = await seedAppData(root, artefactId);
+		const state = await readFile(path);
+		const stage = join(root.paths.appData, `.${artefactId}.json.stage`);
+		const lock = `app-data-${artefactId}.lock`;
+		await writeFile(stage, "scratch", { mode: 0o600 });
+		await rm(join(root.paths.locks, lock));
+		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+		await expect(readdir(root.paths.locks)).resolves.not.toContain(lock);
+		await expect(readFile(path)).resolves.toStrictEqual(state);
+		await expect(readFile(stage, "utf8")).resolves.toBe("scratch");
+	});
+
+	it.each([
+		{ kind: "fence", failure: StorageIoError, select: (fence: string, _state: string) => fence },
+		{ kind: "state", failure: StorageRecordError, select: (_fence: string, state: string) => state },
+	])(
+		"fails if the discovered application data $kind disappears before the fenced read",
+		async ({ failure, select }) => {
+			const { locks, removals } = removeOnUsageAcquire();
+			const { root, client, create, publish } = await fixture(undefined, locks);
+			const {
+				binding: { artefactId },
+			} = await publish(await create(), "first");
+			const state = await seedAppData(root, artefactId);
+			const fence = join(root.paths.locks, `app-data-${artefactId}.lock`);
+			const path = select(fence, state);
+			removals.set(fence, path);
+			await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(failure);
+			await expect(readFile(path)).rejects.toHaveProperty("code", "ENOENT");
+		},
+	);
+
+	it.each([
+		{
+			limit: 128,
+			candidatesAtLimit: 128,
+			kind: "canonical states",
+			name: (index: number) => `artefact_00000000-0000-4000-8000-${String(index).padStart(12, "0")}.json`,
+		},
+		{
+			limit: 4096,
+			candidatesAtLimit: 0,
+			kind: "entries including ignored scratch names",
+			name: (index: number) => `.${index}.stage`,
+		},
+	])("bounds application-data discovery across the store by $kind", async ({ limit, candidatesAtLimit, name }) => {
+		await withReferenceStore(async (root) => {
+			const service = new AuthoringService(root);
+			const context = { sessionId: "session", workspaceId: "workspace", signal: new AbortController().signal };
+			await pMap(
+				Array.from({ length: limit }, (_, index) => name(index)),
+				(entry) => writeFile(join(root.paths.appData, entry), "", { mode: 0o600 }),
+				{ concurrency: 8 },
+			);
+			await expect(root.run((scope) => new AppDataStore(root).usageCandidates(scope))).resolves.toHaveLength(
+				candidatesAtLimit,
+			);
+			await writeFile(join(root.paths.appData, name(limit)), "", { mode: 0o600 });
+			await expect(service.publishedContentUsage(context, { scope: "session" })).rejects.toBeInstanceOf(
+				ManagedEntryLimitError,
+			);
+			await expect(readdir(root.paths.locks)).resolves.toStrictEqual([]);
+		});
 	});
 
 	it("does not count a canonical journal without its operations fence even when nothing is published", async () => {

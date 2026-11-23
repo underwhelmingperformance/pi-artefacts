@@ -160,6 +160,43 @@ function pauseAppDataMetadata(path: string, turn: number) {
 	return { directoryIo, actions, probing: probing.promise, resume: resume.resolve };
 }
 
+const MAX_UINT64 = "18446744073709551615";
+
+function usageIdentityFixture(path: string, deviceOffset: number, inodeOffset: number): AppDataStoreOptions {
+	const inode = BigInt(MAX_UINT64);
+	return {
+		reader: new CheckedJsonRecordReader(
+			{ maximumBytes: APP_DATA_LIMITS.stateBytes, failure: () => new TreeVerificationError(path) },
+			{
+				openRead: async (entry) => {
+					const handle = await open(entry, "r");
+					const stat = handle.stat.bind(handle);
+					return Object.assign(handle, {
+						stat: async (options?: { readonly bigint?: boolean }) => {
+							if (options?.bigint !== true) {
+								return stat();
+							}
+							const info = await stat({ bigint: true });
+							return Object.assign(info, { dev: info.dev + BigInt(deviceOffset), ino: inode + BigInt(inodeOffset) });
+						},
+					});
+				},
+			},
+		),
+		directoryIo: {
+			...nodeManagedDirectoryIo,
+			lstat: async (entry) => {
+				const info = await nodeManagedDirectoryIo.lstat(entry);
+				return entry === path ? Object.assign(info, { ino: inode }) : info;
+			},
+		},
+		lstat: (entry) => {
+			const info = nodeAtomicMetadataIo.lstat(entry, { bigint: true });
+			return entry === path ? Object.assign(info, { ino: inode }) : info;
+		},
+	};
+}
+
 function pauseCheckedStateRead(path: string, handoff: string) {
 	const paused = Promise.withResolvers<void>();
 	const resume = Promise.withResolvers<void>();
@@ -637,6 +674,36 @@ describe("local tracker app data service", () => {
 
 	const cancellation = new Error("Fixture cancellation");
 
+	it.each([
+		{
+			method: "get",
+			invoke: (service: AppDataService, signal: Readonly<AbortSignal>) => service.get({ key: "task" }, signal),
+		},
+		{
+			method: "create",
+			invoke: (service: AppDataService, signal: Readonly<AbortSignal>) => service.create(create("task", true), signal),
+		},
+	])("preserves kernel lock cancellation for $method before acquiring the data fence", async ({ invoke }) => {
+		await withReferenceStore(async (root) => {
+			const { directoryIo, probing, resume } = pauseAppDataMetadata(root.paths.locks, 1);
+			const controller = new AbortController();
+			const service = tracker(root, trackerAdmission(), { directoryIo });
+			const outcome = Promise.allSettled([invoke(service, controller.signal)]);
+			try {
+				await expect(Promise.race([probing.then(() => "probing"), outcome])).resolves.toBe("probing");
+				controller.abort(cancellation);
+			} finally {
+				resume();
+				await outcome;
+			}
+			await expect(outcome).resolves.toStrictEqual([
+				{ status: "rejected", reason: new LockCancelledError(appDataLockPath(root)) },
+			]);
+			await expect(readdir(root.paths.locks)).resolves.not.toContain(basename(appDataLockPath(root)));
+			await expect(readdir(root.paths.appData)).resolves.toStrictEqual([]);
+		});
+	});
+
 	describe.each([
 		{ phase: "initial directory verification", target: (root: StoreRoot) => root.paths.appData, turn: 1, reads: 0 },
 		{ phase: "initial file probe", target: (_root: StoreRoot, path: string) => path, turn: 1, reads: 0 },
@@ -670,8 +737,9 @@ describe("local tracker app data service", () => {
 					reader: {
 						read: async () => {
 							checkedReads += 1;
-							const value: unknown = JSON.parse(await readFile(path, "utf8"));
-							return { value, verify: () => Promise.resolve() };
+							const buffer = await readFile(path);
+							const value: unknown = JSON.parse(buffer.toString("utf8"));
+							return { value, bytes: buffer.byteLength, verify: () => Promise.resolve() };
 						},
 					},
 				});
@@ -1562,6 +1630,32 @@ describe("local tracker app data service", () => {
 				resume.resolve();
 				await settled;
 			}
+		});
+	});
+
+	it.each([
+		{ identity: "different device", deviceOffset: 1, inodeOffset: 0 },
+		{ identity: "adjacent uint64 inode", deviceOffset: 0, inodeOffset: -1 },
+	])("rejects usage bytes when descriptor identity differs: $identity", async ({ deviceOffset, inodeOffset }) => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			await tracker(root).create(create("task", "valid state"));
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const store = new AppDataStore(root, usageIdentityFixture(path, deviceOffset, inodeOffset));
+			await expect(root.run((scope) => store.readUsageBytes(artefactId, scope))).rejects.toStrictEqual(
+				new UnsafeStoreEntryError(path),
+			);
+		});
+	});
+
+	it("counts usage bytes when the full uint64 inode matches", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			await tracker(root).create(create("task", "valid state"));
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const state = await readFile(path);
+			const store = new AppDataStore(root, usageIdentityFixture(path, 0, 0));
+			await expect(root.run((scope) => store.readUsageBytes(artefactId, scope))).resolves.toBe(state.byteLength);
 		});
 	});
 

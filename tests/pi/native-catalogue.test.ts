@@ -362,6 +362,7 @@ describe("native catalogue command in released Pi", () => {
 					checkedLibraryBundleBytes: libraryBytes,
 					checkedOperationJournalBytes: journalBytes,
 					unassignedOperationJournalBytes: 0,
+					checkedAppDataStateBytes: 0,
 				},
 			};
 			expect({
@@ -467,7 +468,9 @@ describe("native catalogue command in released Pi", () => {
 							"Checked logical bytes of distinct referenced library bundles: 0",
 							"Checked canonical operation journal bytes: 0",
 							...unassigned,
+							"Checked canonical application data bytes (including receipts): 0",
 							"Drafts and versions use creation provenance, not selection or feedback ownership.",
+							"Application data bytes use the artefact's checked birth origin, not its current binding or latest publication.",
 							"Session journal bytes use the original operation session.",
 							"Workspace journal bytes use the linked artefact's checked birth workspace.",
 							"Global journal totals include records without an assigned workspace.",

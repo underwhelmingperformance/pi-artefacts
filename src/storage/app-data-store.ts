@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
+import { parseIdentifier } from "../api/identifiers.ts";
 import type { ArtefactId } from "../api/types.ts";
 import {
 	APP_DATA_LIMITS,
@@ -20,9 +21,13 @@ import { finaliseAtomicText, readAtomicText } from "./atomic-file.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
 import { errorCause, LockCancelledError, StorageIoError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
+import { ManagedEntryLimitError } from "./managed-descendants.ts";
 import type { ManagedDirectory, ManagedDirectoryIo } from "./managed-descendants.ts";
 import { TreeVerificationError } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
+
+const MAX_USAGE_APP_DATA_ENTRIES = 4096;
+const MAX_USAGE_APP_DATA_STATES = 128;
 
 export interface AppDataStoreOptions {
 	readonly stateBytes?: number;
@@ -42,6 +47,7 @@ interface AppDataFileIdentity {
 interface AppDataSnapshot {
 	readonly state: AppDataState;
 	readonly identity: AppDataFileIdentity;
+	readonly bytes: number;
 }
 
 function sameIdentity(left: AppDataFileIdentity | undefined, right: AppDataFileIdentity | undefined): boolean {
@@ -114,6 +120,49 @@ export class AppDataStore {
 				return select(snapshot?.state);
 			},
 			signal,
+		);
+	}
+
+	async usageCandidates(scope: LockScope): Promise<readonly ArtefactId[]> {
+		const directory = this.#root.managedDirectory("appData", this.#options.directoryIo);
+		const ids: ArtefactId[] = [];
+		await directory.inspectEntries(
+			MAX_USAGE_APP_DATA_ENTRIES,
+			(name) => {
+				if (!name.endsWith(".json")) {
+					return;
+				}
+				const id = parseIdentifier("artefact", name.slice(0, -".json".length));
+				if (!id.ok) {
+					return;
+				}
+				if (ids.length === MAX_USAGE_APP_DATA_STATES) {
+					throw new ManagedEntryLimitError(directory.path);
+				}
+				ids.push(id.value);
+			},
+			scope.signal,
+		);
+		return ids;
+	}
+
+	readUsageBytes(artefactId: ArtefactId, admission: LockScope): Promise<number> {
+		return this.#root.track(admission, () =>
+			this.#locked(
+				artefactId,
+				admission,
+				async (namespace, scope) => {
+					const { directory, name } = namespace;
+					const path = join(directory.path, name);
+					const snapshot = await this.#read(namespace, artefactId, () => {}, scope, "usage");
+					checkCancellation(path, scope.signal);
+					if (!snapshot) {
+						throw new StorageRecordError(path, new InputValidationError("Application data state disappeared"));
+					}
+					return snapshot.bytes;
+				},
+				true,
+			),
 		);
 	}
 
@@ -309,6 +358,7 @@ export class AppDataStore {
 		artefactId: ArtefactId,
 		recheck: () => void,
 		scope: LockScope,
+		purpose?: "usage",
 	): Promise<AppDataSnapshot | undefined> {
 		const { directory, name } = namespace;
 		const path = join(directory.path, name);
@@ -339,7 +389,11 @@ export class AppDataStore {
 			}
 		};
 		const record = await Promise.try(() =>
-			this.#reader.read(directory, name, { signal: scope.signal, requireAdmission }),
+			this.#reader.read(directory, name, {
+				signal: scope.signal,
+				requireAdmission,
+				...(purpose === "usage" ? { includeFileIdentity: true } : {}),
+			}),
 		).catch((error: unknown) => {
 			if (
 				(error !== undefined && error === admissionFailure) ||
@@ -355,10 +409,16 @@ export class AppDataStore {
 			}
 			throw new StorageIoError(path, errorCause(error));
 		});
-		// Tie the reader's checked snapshot to the file admitted above.
-		await verify();
+		await verify({ device: String(identity.device), inode: String(identity.inode) });
+		if (purpose === "usage" && !sameIdentity(identity, record.fileIdentity)) {
+			throw new UnsafeStoreEntryError(path);
+		}
 		try {
-			return { state: decodeAppDataState(record.value, this.#root.identity.storageId, artefactId), identity };
+			return {
+				state: decodeAppDataState(record.value, this.#root.identity.storageId, artefactId),
+				identity,
+				bytes: record.bytes,
+			};
 		} catch (error) {
 			throw new StorageRecordError(path, errorCause(error));
 		}
@@ -369,40 +429,60 @@ export class AppDataStore {
 		use: (namespace: AppDataNamespace, scope: LockScope) => Promise<Value>,
 		signal?: Readonly<AbortSignal>,
 	): Promise<Value> {
-		return this.#root.run(async (admission) => {
-			const { directoryIo } = this.#options;
-			const directory = this.#root.managedDirectory("appData", directoryIo);
-			const locks = this.#root.managedDirectory("locks", directoryIo);
-			const name = `app-data-${artefactId}.lock`;
-			const path = join(locks.path, name);
-			const verify = await locks.file(name);
-			const lock = await this.#root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
-			const [work] = await Promise.allSettled([
-				Promise.try(() =>
-					lock.run(async (scope) => {
-						await verify?.();
-						checkCancellation(path, scope.signal);
-						this.#root.verifyHeldManagedLock(path, lock);
-						return use({ directory, name: `${artefactId}.json` }, scope);
-					}, admission.signal),
-				),
-			]);
-			const [release] = await Promise.allSettled([Promise.try(() => lock.close())]);
-			if (work.status === "rejected") {
-				const primary = errorCause(work.reason);
-				if (release.status === "rejected") {
-					throw new AggregateError(
-						[primary, errorCause(release.reason)],
-						"Application data work and fence release failed",
-						{ cause: primary },
-					);
+		return this.#root.run((admission) => this.#locked(artefactId, admission, use), signal);
+	}
+
+	async #locked<Value>(
+		artefactId: ArtefactId,
+		admission: LockScope,
+		use: (namespace: AppDataNamespace, scope: LockScope) => Promise<Value>,
+		existingOnly = false,
+	): Promise<Value> {
+		const { directoryIo } = this.#options;
+		const directory = this.#root.managedDirectory("appData", directoryIo);
+		const locks = this.#root.managedDirectory("locks", directoryIo);
+		const name = `app-data-${artefactId}.lock`;
+		const path = join(locks.path, name);
+		// Ordinary calls leave pre-acquisition cancellation to the kernel lock.
+		const beforeIo = existingOnly
+			? () => {
+					checkCancellation(path, admission.signal);
 				}
-				throw primary;
-			}
+			: undefined;
+		const verify = await locks.file(name, beforeIo);
+		beforeIo?.();
+		if (existingOnly && !verify) {
+			throw new UnsafeStoreEntryError(path);
+		}
+		const lock = await this.#root.locks.acquire(path, {
+			...(admission.signal ? { signal: admission.signal } : {}),
+			...(existingOnly ? { existingOnly } : {}),
+		});
+		const [work] = await Promise.allSettled([
+			Promise.try(() =>
+				lock.run(async (scope) => {
+					await verify?.(lock.ownedFileIdentity?.());
+					checkCancellation(path, scope.signal);
+					this.#root.verifyHeldManagedLock(path, lock);
+					return use({ directory, name: `${artefactId}.json` }, scope);
+				}, admission.signal),
+			),
+		]);
+		const [release] = await Promise.allSettled([Promise.try(() => lock.close())]);
+		if (work.status === "rejected") {
+			const primary = errorCause(work.reason);
 			if (release.status === "rejected") {
-				throw errorCause(release.reason);
+				throw new AggregateError(
+					[primary, errorCause(release.reason)],
+					"Application data work and fence release failed",
+					{ cause: primary },
+				);
 			}
-			return work.value;
-		}, signal);
+			throw primary;
+		}
+		if (release.status === "rejected") {
+			throw errorCause(release.reason);
+		}
+		return work.value;
 	}
 }

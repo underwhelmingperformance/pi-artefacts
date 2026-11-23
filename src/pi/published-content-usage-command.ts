@@ -62,6 +62,7 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			"checkedLibraryBundleBytes",
 			"checkedOperationJournalBytes",
 			"unassignedOperationJournalBytes",
+			"checkedAppDataStateBytes",
 		]);
 		const origin = publicationFields(fields.get("origin"), ["sessionId", "workspaceId"]);
 		const checkedOrigin = parsePublicationScope({
@@ -75,6 +76,7 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 		const checkedLibraryBundleBytes = fields.get("checkedLibraryBundleBytes");
 		const checkedOperationJournalBytes = fields.get("checkedOperationJournalBytes");
 		const unassignedOperationJournalBytes = fields.get("unassignedOperationJournalBytes");
+		const checkedAppDataStateBytes = fields.get("checkedAppDataStateBytes");
 		if (
 			fields.get("label") !== "Artefact content usage" ||
 			fields.get("scope") !== scope ||
@@ -84,7 +86,9 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			!isUsageTotal(versionCount) ||
 			!isUsageTotal(declaredPayloadBytes) ||
 			!isUsageTotal(checkedLibraryBundleBytes) ||
-			(versionCount === 0 && (declaredPayloadBytes !== 0 || checkedLibraryBundleBytes !== 0)) ||
+			!isUsageTotal(checkedAppDataStateBytes) ||
+			(versionCount === 0 &&
+				(declaredPayloadBytes !== 0 || checkedLibraryBundleBytes !== 0 || checkedAppDataStateBytes !== 0)) ||
 			!isUsageTotal(checkedOperationJournalBytes) ||
 			!isUsageTotal(unassignedOperationJournalBytes) ||
 			unassignedOperationJournalBytes > checkedOperationJournalBytes ||
@@ -103,6 +107,7 @@ function checkedResult(value: unknown, scope: Scope): PublishedContentUsage {
 			checkedLibraryBundleBytes,
 			checkedOperationJournalBytes,
 			unassignedOperationJournalBytes,
+			checkedAppDataStateBytes,
 		};
 	} catch (error) {
 		throw new PublishedContentUsagePresentationError("Invalid artefact content usage result", {
@@ -180,7 +185,9 @@ export async function publishedContentUsageCommand(
 								`Of those, unassigned bytes without checked artefact provenance: ${value.unassignedOperationJournalBytes}`,
 							]
 						: []),
+					`Checked canonical application data bytes (including receipts): ${value.checkedAppDataStateBytes}`,
 					"Drafts and versions use creation provenance, not selection or feedback ownership.",
+					"Application data bytes use the artefact's checked birth origin, not its current binding or latest publication.",
 					"Session journal bytes use the original operation session.",
 					"Workspace journal bytes use the linked artefact's checked birth workspace.",
 					"Global journal totals include records without an assigned workspace.",

@@ -8,6 +8,7 @@ import pMap from "p-map";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
+	ArtefactId,
 	ArtefactSummary,
 	BindingReceipt,
 	BindingSnapshot,
@@ -36,9 +37,10 @@ import type { StoredPublicationRecord, PublicationRecord, PublicationOperation }
 import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
-import { UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
+import { AppDataStore } from "../storage/app-data-store.ts";
 import {
 	CatalogueCursorError,
 	catalogueInventoryExists,
@@ -704,7 +706,24 @@ export class AuthoringService {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		return this.#root.run(async (scope) => {
-			const draftOwners = await this.#usageInventory(scope, usage);
+			const appData = new AppDataStore(this.#root);
+			const candidates = await appData.usageCandidates(scope);
+			const dataOrigins = new Map<ArtefactId, CatalogueOrigin | undefined>(candidates.map((id) => [id, undefined]));
+			const draftOwners = await this.#usageInventory(scope, usage, dataOrigins);
+			// The inventory must finish and release the operations fence before any data fence is acquired.
+			await mapDrained(
+				[...dataOrigins],
+				async ([id, origin]) => {
+					if (!origin) {
+						throw new StorageRecordError(
+							"application data usage",
+							new InputValidationError("Application data state lacks a checked headed manifest"),
+						);
+					}
+					usage.addAppData(origin, await appData.readUsageBytes(id, scope));
+				},
+				1,
+			);
 			// Use one draft lock at a time and never nest it with the operations or library locks.
 			const drafts = await new Drafts(this.#root).payloadUsage((draft) => {
 				draftOwners?.checkDraft(draft);
@@ -722,6 +741,7 @@ export class AuthoringService {
 	async #usageInventory(
 		scope: LockScope,
 		usage: PublishedContentUsageScan,
+		dataOrigins: Map<ArtefactId, CatalogueOrigin | undefined>,
 	): Promise<DraftOwnerCorroboration | undefined> {
 		if (scope.signal?.aborted === true) {
 			throw new LockCancelledError(this.#root.path);
@@ -754,6 +774,10 @@ export class AuthoringService {
 					{
 						published: (manifest) => {
 							usage.add(manifest);
+							const { id, sessionId, workspaceId } = manifest;
+							if (dataOrigins.has(id)) {
+								dataOrigins.set(id, { sessionId, workspaceId });
+							}
 						},
 						operationUsage: (sessionId, bytes, workspaceId) => {
 							usage.addOperation(sessionId, bytes, workspaceId);

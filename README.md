@@ -104,8 +104,9 @@ reviews, report full storage usage or delete content.
 
 ## Artefact content usage
 
-Use `/artefacts usage` to report editable draft payload, published declared payload, checked shared library bytes and
-canonical operation journal bytes separately. The optional JSON object accepts `scope` and defaults to `session`:
+Use `/artefacts usage` to report editable draft payload, published declared payload, checked shared library bytes,
+canonical operation journal bytes and canonical application data bytes separately. The optional JSON object accepts
+`scope` and defaults to `session`:
 
 ```text
 /artefacts usage {"scope":"workspace"}
@@ -137,6 +138,11 @@ the subset with no checked artefact provenance (for example, a creation reservat
 cleanup intent whose target journal is absent). The unassigned field is zero outside global scope. Unreadable, corrupt
 or contradictory evidence fails the report; it is not treated as unassigned.
 
+`checkedAppDataStateBytes` sums the exact logical bytes of checked canonical application data JSON, including operation
+receipts even after the last document is deleted. It counts each artefact's state once using the session and workspace
+of its checked headed manifest, not a current binding or later publisher. The command reports only the aggregate; it
+neither exposes application data nor grants access to it.
+
 TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
 message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
 `action: "published-content-usage"` and `value`. The value includes `label: "Artefact content usage"`, `scope`,
@@ -155,14 +161,19 @@ The command reads the published inventory and canonical journal bytes together u
 existing namespace limits of 4,096 entries and 1 MiB per operation record by default. For artefacts with PUBLISH
 journals, it checks permanent allocations once per artefact, using the allocation reader's limits of 4,096 entries and 8
 KiB per claim. The report also caps allocation inspection at 4,096 entries across artefacts (or the operation entry
-limit when lower), including claims without journals and temporary staging files, even for narrower scopes. The draft
-and bundle scans run after releasing the fence, so the report is not an atomic snapshot across phases. Each request
-checks up to 32 distinct sealed library bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their
-bounded descriptors. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result.
-The command does not write usage data or start a model turn.
+limit when lower), including claims without journals and temporary staging files, even for narrower scopes. Application
+data discovery admits up to 4,096 directory entries, including scratch and unrelated names, and up to 128 canonical
+states of at most 256 KiB each across all origins. Each discovered state needs a checked headed manifest and an existing
+application data lock, including outside a narrower scope. Only canonical state contributes bytes. The scan creates no
+state or locks and leaves scratch untouched. Discovery checks the directory pathname before and after enumeration.
+Supported writers do not replace the app-data directory, and the scan does not authenticate the enumeration handle.
+State reads, draft scans and bundle scans run after releasing the operations fence, so the report is not an atomic
+snapshot across phases. Each request checks up to 32 distinct sealed library bundles with up to 200 files and 16 MiB of
+file bytes per bundle, plus their bounded descriptors. Missing, corrupt or over-budget evidence fails the whole report.
+Cancellation discards the result. The command does not write usage data or start a model turn.
 
 This is not disk usage, published payload verification or a deletion estimate. Reviews, caches, exports, metadata
-outside the canonical operation journals, temporary files and trash are not measured.
+outside the canonical operation journals and application data states, temporary files and trash are not measured.
 
 ## Development
 
