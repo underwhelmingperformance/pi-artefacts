@@ -2,6 +2,8 @@ import { Buffer } from "node:buffer";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { ArtefactId, BindingId, Generation, VersionRef } from "../api/types.ts";
+import { appDataInspectionSelection } from "../domain/app-data-selection.ts";
+import type { AppDataSelection } from "../domain/app-data-selection.ts";
 import {
 	appDataDigest,
 	appDataPage,
@@ -10,18 +12,12 @@ import {
 	parseAppDataMutation,
 } from "../domain/app-data.ts";
 import type { AppDataAction, AppDataGet, AppDataPage, AppDataReceipt } from "../domain/app-data.ts";
-import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { validateInput } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import type { AppDataStore } from "../storage/app-data-store.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 
 export type AppDataAccess = "read" | "write";
-
-interface AppDataInspectionSelection {
-	readonly bindingId: BindingId;
-	readonly expectedBindingGeneration: Generation;
-	readonly ref: VersionRef;
-}
 
 export type AppDataInspection =
 	| { readonly status: "missing" }
@@ -31,20 +27,6 @@ export type AppDataInspection =
 			readonly revision: number;
 			readonly documentCount: number;
 	  };
-
-export function appDataInspectionSelection(input: unknown): AppDataInspectionSelection {
-	return validateInput(() => {
-		const fields = fixedDataFields(input, [["bindingId", "expectedBindingGeneration", "ref"]]);
-		const binding = parseIdentifier("binding", fields.get("bindingId"));
-		const generation = parseIdentifier("generation", fields.get("expectedBindingGeneration"));
-		const ref = fixedDataFields(fields.get("ref"), [["artefactId", "version"]]);
-		const parsed = parseVersionRef(Object.fromEntries(ref));
-		if (!binding.ok || !generation.ok || !parsed.ok) {
-			throw new InputValidationError("Invalid application data inspection selection");
-		}
-		return { bindingId: binding.value, expectedBindingGeneration: generation.value, ref: parsed.value };
-	});
-}
 
 interface AppDataAdmission {
 	readonly ref: VersionRef;
@@ -163,7 +145,7 @@ export class AppDataService {
 	async #admit(
 		access: AppDataAccess,
 		signal?: Readonly<AbortSignal>,
-		selection?: AppDataInspectionSelection,
+		selection?: AppDataSelection,
 	): Promise<CheckedAdmission> {
 		const admission = await this.#admission.admit(access, signal);
 		if (!admission) {

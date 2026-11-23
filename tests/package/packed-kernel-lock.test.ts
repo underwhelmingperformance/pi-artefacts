@@ -53,6 +53,7 @@ function runningPnpm(): string {
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const extensionFile = "pi-extension-smoke.mts";
+const backupRenameFile = "app-data-backup-rename-smoke.mts";
 const gioFixture = "desktop-gio-fixture.mjs";
 const linux = process.platform === "linux";
 const darwin = process.platform === "darwin";
@@ -285,10 +286,14 @@ describe("packed kernel locks", () => {
 				env: environment,
 			});
 			await Promise.all(
-				[extensionFile, gioFixture].map((file) =>
+				[extensionFile, backupRenameFile, gioFixture].map((file) =>
 					copyFile(join(repository, "tests/package", file), join(consumer, file)),
 				),
 			);
+			const backupRename = await execute(process.execPath, [backupRenameFile, storage], {
+				cwd: consumer,
+				env: environment,
+			});
 			const extensions = await executePackedExtensions(consumer, storage, environment);
 			const contractFile = "contract-import-smoke.mts";
 			await copyFile(join(repository, "tests/package", contractFile), join(consumer, contractFile));
@@ -345,6 +350,7 @@ describe("packed kernel locks", () => {
 				publication,
 				authoring,
 				imported,
+				backupRename,
 				extensions,
 				contract,
 				render,
@@ -354,6 +360,10 @@ describe("packed kernel locks", () => {
 				corepackCache: [],
 				imported: {
 					stdout: `${JSON.stringify({ files: 69, entrypoints: 8, stored: true, reopened: true })}\n`,
+					stderr: "",
+				},
+				backupRename: {
+					stdout: `${JSON.stringify({ synchronous: true, installed: true, collisionPreserved: true })}\n`,
 					stderr: "",
 				},
 				extensions: expectedExtensions,

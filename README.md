@@ -140,8 +140,8 @@ or contradictory evidence fails the report; it is not treated as unassigned.
 
 `checkedAppDataStateBytes` sums the exact logical bytes of checked canonical application data JSON, including operation
 receipts even after the last document is deleted. It counts each artefact's state once using the session and workspace
-of its checked headed manifest, not a current binding or later publisher. The command reports only the aggregate; it
-neither exposes application data nor grants access to it.
+of its checked headed manifest, not a current binding or later publisher. Backups and their stages do not contribute to
+this total. The command reports only the aggregate; it neither exposes application data nor grants access to it.
 
 TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
 message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
@@ -551,6 +551,25 @@ unrelated journal scan or further mutation.
 Use `/artefacts data` in the native TUI to inspect metadata for an originating binding. Pass a JSON object with
 `bindingId`, `expectedBindingGeneration` and an exact `ref` containing `artefactId` and `version`. The command displays
 metadata only. It does not append to the conversation or grant access to the page or agent.
+
+Use `/artefacts data-backup` with the same JSON selection to save a consistent point-in-time copy when the originating
+binding is active and idle. The command does not change or publish the artefact or write to its live database. It saves
+an empty database if one exists; a missing database produces no file. A concurrent database write does not change the
+captured revision.
+
+Backups are private JSON files (mode `0600`) in the store's `app-data/backups/` directory (mode `0700`). Each file
+contains the storage and selection identity, the database incarnation and revision, and the document keys, revisions and
+values. It excludes live operation receipts and conversation contents. Treat the files as sensitive. The native TUI
+shows only the local path and receipt metadata; it does not send a conversation message. Backups are not exports and do
+not grant access to live data.
+
+By default each invocation has a new operation ID. To retry, include the same `operationId` in the JSON object, using
+the `operation_` identifier shown in the receipt or one you supplied before the first attempt. The exact checked
+selection must still be authorised. An installed backup reserves its ID for its exact selection: retrying that selection
+returns the original receipt without rereading the database, while using that ID for a different selection fails. An
+attempt that does not install a backup does not reserve the ID. There are at most 32 entries, including any stranded
+stages, with no eviction. Installation requires a native atomic no-replace rename on the admitted local filesystem. It
+does not promise power-loss durability. There is no restore or removal command.
 
 The store creates an `app-data/` directory when it opens, even if no artefact uses the database. Earlier builds reject
 this directory as an unknown entry and cannot reopen the same root. Use a separate root if you need to run an earlier

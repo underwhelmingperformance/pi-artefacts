@@ -10,14 +10,18 @@ import type {
 	ArtefactSettingsContext,
 	ResolvedArtefactSettings,
 } from "../config/artefact-settings.ts";
+import { appDataBackupRequest } from "../domain/app-data-backup.ts";
+import { appDataInspectionSelection } from "../domain/app-data-selection.ts";
+import { AppDataConflictError } from "../domain/app-data.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
-import { AppDataAuthorityError, appDataInspectionSelection } from "../service/app-data-service.ts";
+import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
+import { ManagedEntryLimitError } from "../storage/managed-descendants.ts";
 import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
 import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
-import type { AppDataInspectionPresentation } from "./authoring-runtime.ts";
+import type { AppDataBackupPresentation, AppDataInspectionPresentation } from "./authoring-runtime.ts";
 import { publishedContentUsageCommand } from "./published-content-usage-command.ts";
 import type { PublishedContentUsageClient, PublishedContentUsageResult } from "./published-content-usage-command.ts";
 
@@ -120,6 +124,13 @@ async function configurationResult(
 	}
 }
 
+function parseAppDataCommandInput<Value>(args: string, parse: (input: unknown) => Value): Value {
+	if (Buffer.byteLength(requireWellFormedText(args), "utf8") > 512) {
+		throw new InputValidationError("Application data command input exceeds its limit.");
+	}
+	return parse(JSON.parse(args) as unknown);
+}
+
 async function appDataCommand(
 	args: string,
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
@@ -142,12 +153,7 @@ async function appDataCommand(
 	};
 	let selection: ReturnType<typeof appDataInspectionSelection> | undefined = undefined;
 	try {
-		selection = validateInput(() => {
-			if (Buffer.byteLength(requireWellFormedText(args), "utf8") > 512) {
-				throw new InputValidationError("Application data command input exceeds its limit.");
-			}
-			return appDataInspectionSelection(JSON.parse(args) as unknown);
-		});
+		selection = validateInput(() => parseAppDataCommandInput(args, appDataInspectionSelection));
 	} catch {
 		ui.notify(
 			"Use /artefacts data <JSON object with bindingId, expectedBindingGeneration and ref {artefactId, version}>.",
@@ -182,6 +188,74 @@ async function appDataCommand(
 	}
 }
 
+async function appDataBackupCommand(
+	args: string,
+	ctx: ReadonlyDeep<ExtensionCommandContext>,
+	backup: (input: unknown, present: AppDataBackupPresentation) => Promise<void>,
+): Promise<void> {
+	if (ctx.mode !== "tui" || !ctx.hasUI) {
+		throw new ArtefactConfigurationCommandError("/artefacts data-backup requires the native TUI.");
+	}
+	const { ui } = ctx;
+	const isCurrentUi = () => ctx.mode === "tui" && ctx.hasUI && ctx.ui === ui;
+	let request: ReturnType<typeof appDataBackupRequest> | undefined = undefined;
+	try {
+		request = validateInput(() => parseAppDataCommandInput(args, appDataBackupRequest));
+	} catch {
+		ui.notify(
+			"Use /artefacts data-backup <JSON object with bindingId, expectedBindingGeneration, ref {artefactId, version}, and optional operationId>.",
+			"error",
+		);
+		return;
+	}
+	try {
+		const { selection, operationId } = request;
+		await backup(
+			{ ...selection, ...(operationId === undefined ? {} : { operationId }) },
+			{
+				isCurrentUi,
+				failure: (error) => {
+					if (error instanceof AuthoringAdmissionError || !isCurrentUi()) {
+						return;
+					}
+					let message = "Application data could not be backed up.";
+					if (error instanceof AppDataAuthorityError) {
+						({ message } = error);
+					} else if (error instanceof AppDataConflictError) {
+						message = "An installed application data backup already uses this operation ID for a different selection.";
+					} else if (error instanceof ManagedEntryLimitError) {
+						message = "Application data backup capacity is full.";
+					}
+					ui.notify(message, "error");
+				},
+				success: (receipt) => {
+					if (!isCurrentUi()) {
+						return;
+					}
+					ui.notify(
+						receipt === undefined
+							? "Application data: missing; no backup created"
+							: [
+									`Application data backup: ${receipt.path}`,
+									`Operation: ${receipt.operationId}`,
+									`Documents: ${receipt.documentCount}`,
+									`Incarnation: ${receipt.incarnation}`,
+									`Revision: ${receipt.revision}`,
+									`Bytes: ${receipt.bytes}`,
+									`SHA-256: ${receipt.sha256}`,
+								].join("\n"),
+						"info",
+					);
+				},
+			},
+		);
+	} catch (error) {
+		if (!(error instanceof AuthoringAdmissionError)) {
+			throw error;
+		}
+	}
+}
+
 export function registerArtefactConfigurationCommand(
 	pi: Readonly<Pick<ExtensionAPI, "registerCommand" | "sendMessage">>,
 	settings: ArtefactSettings,
@@ -195,11 +269,16 @@ export function registerArtefactConfigurationCommand(
 		input: unknown,
 		present: AppDataInspectionPresentation,
 	) => Promise<void>,
+	backupAppData: (
+		ctx: ReadonlyDeep<ExtensionCommandContext>,
+		input: unknown,
+		present: AppDataBackupPresentation,
+	) => Promise<void>,
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (text === "gallery" || text.startsWith("gallery ")) {
@@ -208,6 +287,12 @@ export function registerArtefactConfigurationCommand(
 			}
 			if (text === "data" || text.startsWith("data ")) {
 				await appDataCommand(text.slice(4).trim(), ctx, (input, present) => inspectAppData(ctx, input, present));
+				return;
+			}
+			if (text === "data-backup" || text.startsWith("data-backup ")) {
+				await appDataBackupCommand(text.slice("data-backup".length).trim(), ctx, (input, present) =>
+					backupAppData(ctx, input, present),
+				);
 				return;
 			}
 			const list = text === "list" || text.startsWith("list ");

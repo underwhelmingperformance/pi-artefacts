@@ -302,6 +302,15 @@ function parseReceipt(value: unknown): ReceiptEntry {
 	};
 }
 
+export function parseAppDataDocument(value: unknown): AppDataDocument {
+	const fields = fixedDataFields(value, [["key", "revision", "value"]]);
+	return {
+		key: documentKey(fields.get("key")),
+		revision: positiveRevision(fields.get("revision")),
+		value: detachedJson(fields.get("value")),
+	};
+}
+
 export function decodeAppDataState(value: unknown, storageId: string, artefactId: ArtefactId): AppDataState {
 	const fields = fixedDataFields(value, [
 		["schemaVersion", "storageId", "artefactId", "incarnation", "documents", "receipts"],
@@ -331,15 +340,13 @@ export function decodeAppDataState(value: unknown, storageId: string, artefactId
 			throw new InputValidationError("Application data receipt history exceeds record capacity");
 		}
 	}
-	const documents = arrayValues(fields.get("documents"), APP_DATA_LIMITS.records).map((document): AppDataDocument => {
-		const parts = fixedDataFields(document, [["key", "revision", "value"]]);
-		const key = documentKey(parts.get("key"));
-		const revision = positiveRevision(parts.get("revision"));
-		if (revisions.get(key) !== revision) {
+	const documents = arrayValues(fields.get("documents"), APP_DATA_LIMITS.records).map((entry) => {
+		const document = parseAppDataDocument(entry);
+		if (revisions.get(document.key) !== document.revision) {
 			throw new InputValidationError("Application data document does not match its receipt");
 		}
-		revisions.delete(key);
-		return { key, revision, value: detachedJson(parts.get("value")) };
+		revisions.delete(document.key);
+		return document;
 	});
 	if (receipts.length === 0 || revisions.size > 0) {
 		throw new InputValidationError("Application data state is missing commit evidence");

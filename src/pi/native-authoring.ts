@@ -4,12 +4,14 @@ import { resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { newOperationId } from "../api/identifiers.ts";
 import { ArtefactSettings } from "../config/artefact-settings.ts";
 import type { ArtefactSettingsContext, ArtefactSettingsIo } from "../config/artefact-settings.ts";
 import { nativeArtefactSettingsIo } from "../config/native-settings-io.ts";
 import { startNodeGallery, startNodeInertPreview } from "../server/node-inert-preview.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
+import { nodeAppDataBackupRename } from "../storage/app-data-backup-rename.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
 import { registerArtefactConfigurationCommand } from "./artefact-configuration-command.ts";
@@ -25,7 +27,8 @@ export interface NativePiAuthoringOptions extends Omit<
 	Parameters<typeof registerPiAuthoringLifecycle>[1],
 	"composition" | "openStore" | "workspaceId"
 > {
-	readonly composition?: Omit<PiAuthoringComposition, "staticPreview"> & {
+	readonly composition?: Omit<PiAuthoringComposition, "appDataBackup" | "staticPreview"> & {
+		readonly appDataBackup?: Partial<NonNullable<PiAuthoringComposition["appDataBackup"]>>;
 		readonly staticPreview?: Partial<StaticPreviewDependencies>;
 	};
 	readonly workspaceId?: string;
@@ -33,9 +36,9 @@ export interface NativePiAuthoringOptions extends Omit<
 	readonly getAgentDir?: () => string;
 	readonly settingsIo?: ArtefactSettingsIo;
 	/**
-	 * For application data inspection, custom lock providers, including those on stores supplied by `openStore`,
+	 * For application data commands, custom lock providers, including those on stores supplied by `openStore`,
 	 * must expose `KernelLock.ownedFileIdentity` on both `locks/app-data-<artefactId>.lock` and `locks/operations.lock`.
-	 * It must identify the held descriptor, not the current pathname; without it, inspection fails.
+	 * It must identify the held descriptor, not the current pathname; without it, these commands fail.
 	 */
 	readonly storeOptions?: StoreRootOptions;
 	readonly openStore?: (storageRoot: string) => Promise<StoreRoot>;
@@ -105,13 +108,26 @@ export function registerNativePiAuthoring(
 			}
 			return runtime.inspectAppData(ctx, input, present);
 		},
+		(ctx, input, present) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.backupAppData(ctx, input, present);
+		},
 	);
+	const appDataBackup = options.composition?.appDataBackup;
 	const staticPreview = options.composition?.staticPreview;
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
 		composition: {
 			...options.composition,
+			appDataBackup: {
+				...appDataBackup,
+				rename: appDataBackup?.rename ?? nodeAppDataBackupRename,
+				newOperationId: appDataBackup?.newOperationId ?? newOperationId,
+			},
 			staticPreview: {
 				...staticPreview,
 				start: staticPreview?.start ?? startNodeInertPreview,

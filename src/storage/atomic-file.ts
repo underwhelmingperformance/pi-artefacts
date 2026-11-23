@@ -20,7 +20,8 @@ interface AtomicTextWriteOptions extends AtomicFileOptions {
 	// A caller-supplied slot must be absent under the caller's mutation fence.
 	readonly stagingName?: string;
 	readonly checkStaged?: (handle: AtomicFileHandle) => Promise<(() => Promise<boolean>) | void>;
-	readonly verifyStagedText?: boolean;
+	// A callback authenticates the descriptor before it supplies the staged text evidence.
+	readonly verifyStagedText?: boolean | ((handle: AtomicFileHandle) => Promise<void>);
 	// A caller-owned cleanup must check identity even if stage admission failed before writing.
 	readonly cleanupStaged?: AtomicFileIo["unlink"];
 	// The caller owns stage retirement when it must prove the rename outcome first.
@@ -216,8 +217,15 @@ async function stageAndReplace(
 			throw new AtomicFileError("unsafe-source", candidate);
 		}
 		checkCancellation(path, options);
-		if (verifyStagedText === true) {
-			const staged = await readAtomicText(root, basename(temporary), receipt.bytes, options, io);
+		const checkOpened = typeof verifyStagedText === "function" ? verifyStagedText : undefined;
+		if (verifyStagedText === true || checkOpened) {
+			const staged = await readAtomicText(
+				root,
+				basename(temporary),
+				receipt.bytes,
+				checkOpened === undefined ? options : { ...options, checkOpened },
+				io,
+			);
 			// Strict UTF-8 decoding preserves BOMs, so equal text proves equal encoded bytes.
 			if (staged.status !== "found" || staged.text !== text.toWellFormed()) {
 				throw new AtomicFileError("io", path);

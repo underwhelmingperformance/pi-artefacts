@@ -11,6 +11,7 @@ import type {
 	BindingSnapshot,
 	CallOptions,
 	OpenReceipt,
+	OperationId,
 	OperationReceipt,
 	Page,
 	PublicationReceipt,
@@ -20,6 +21,9 @@ import type {
 	Scope,
 	VersionInfo,
 } from "../api/types.ts";
+import { appDataBackupRequest, appDataBackupSnapshot } from "../domain/app-data-backup.ts";
+import { appDataInspectionSelection } from "../domain/app-data-selection.ts";
+import type { AppDataSelection } from "../domain/app-data-selection.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationRecordId } from "../domain/publication.ts";
@@ -28,7 +32,7 @@ import { sameReference } from "../domain/retained-reference.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { loadOfflineLibraries } from "../offline-libraries/catalogue.ts";
-import { AppDataAuthorityError, appDataInspectionSelection, AppDataService } from "../service/app-data-service.ts";
+import { AppDataAuthorityError, AppDataService } from "../service/app-data-service.ts";
 import type { AppDataInspection } from "../service/app-data-service.ts";
 import {
 	authoringBinding,
@@ -47,6 +51,8 @@ import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
 import type { StaticPreviewDependencies, StaticViewerOpenMode } from "../service/static-previews.ts";
+import { AppDataBackups } from "../storage/app-data-backup.ts";
+import type { AppDataBackupIo, AppDataBackupReceipt } from "../storage/app-data-backup.ts";
 import { AppDataStore } from "../storage/app-data-store.ts";
 import type { AtomicFileIo } from "../storage/atomic-file-io.ts";
 import { errorCause } from "../storage/errors.ts";
@@ -143,10 +149,34 @@ export interface AppDataInspectionPresentation {
 	readonly failure: (error: unknown) => void;
 }
 
+export interface AppDataBackupPresentation {
+	readonly isCurrentUi: () => boolean;
+	readonly success: (receipt: AppDataBackupReceipt | undefined) => void;
+	readonly failure: (error: unknown) => void;
+}
+
+interface AppDataCommandOrigin {
+	readonly origin: PiRegistryBranch;
+	readonly projector: PiAuthoringProjector;
+	readonly signal: Readonly<AbortSignal>;
+	readonly requireOrigin: () => void;
+}
+
+interface AppDataCommandSelection {
+	readonly selection: AppDataSelection;
+	readonly root: StoreRoot;
+	readonly namespace: PublicationNamespace;
+	readonly binding: BindingSnapshot;
+	readonly admission: AppDataCommandOrigin;
+	readonly requireSelection: () => void;
+	readonly requireUnadvanced: (advances: readonly CommittedPredecessor[]) => void;
+}
+
 export interface PiAuthoringComposition {
 	readonly staticPreview?: StaticPreviewDependencies;
 	readonly createService?: (root: StoreRoot, options: AuthoringOptions) => PiAuthoringService;
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
+	readonly appDataBackup?: AppDataBackupIo & { readonly newOperationId: () => OperationId };
 	readonly appDataInspection?: {
 		readonly recordIo?: AtomicFileIo;
 		readonly directoryIo?: ManagedDirectoryIo;
@@ -222,7 +252,7 @@ export class PiAuthoringRuntime {
 	>();
 	readonly #onDiagnostic: ((error: Readonly<Error>) => void | Promise<void>) | undefined;
 	#clients = new AbortController();
-	#appDataInspections = new AbortController();
+	#appDataCommands = new AbortController();
 	#revision = 0;
 	#admissionOrder = 0;
 	#ready = false;
@@ -275,9 +305,9 @@ export class PiAuthoringRuntime {
 		this.#ready = false;
 		this.#revision += 1;
 		const revision = this.#revision;
-		const inspections = this.#appDataInspections;
-		this.#appDataInspections = new AbortController();
-		inspections.abort();
+		const commands = this.#appDataCommands;
+		this.#appDataCommands = new AbortController();
+		commands.abort();
 		const branch = branchOf(this.#ctx);
 		if (replace || this.#admittedBranch === undefined) {
 			this.#admittedBranch = branch;
@@ -494,20 +524,16 @@ export class PiAuthoringRuntime {
 		};
 	}
 
-	async inspectAppData(ctx: PiRegistryContext, input: unknown, present: AppDataInspectionPresentation): Promise<void> {
+	#appDataOrigin(ctx: PiRegistryContext, isCurrentUi?: () => boolean): AppDataCommandOrigin {
 		const projector = this.#projector;
-		const inspectionSignal = AbortSignal.any([
-			this.#lifetime.signal,
-			this.#clients.signal,
-			this.#appDataInspections.signal,
-		]);
-		if (inspectionSignal.aborted || !this.#ready || projector === undefined) {
+		const commandSignal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, this.#appDataCommands.signal]);
+		if (commandSignal.aborted || !this.#ready || projector === undefined) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const callerSignal = ctx.signal;
 		const hostSignal = this.#ctx.signal;
 		const signal = AbortSignal.any([
-			inspectionSignal,
+			commandSignal,
 			...(callerSignal ? [callerSignal] : []),
 			...(hostSignal ? [hostSignal] : []),
 		]);
@@ -526,6 +552,7 @@ export class PiAuthoringRuntime {
 				!ctx.isIdle() ||
 				this.#ctx.signal?.aborted === true ||
 				(!this.#ctx.isIdle() && this.#ctx.signal === undefined) ||
+				(isCurrentUi !== undefined && (!this.#ctx.isIdle() || !isCurrentUi())) ||
 				current.leafId !== origin.leafId ||
 				branch.leafId !== origin.leafId ||
 				!branchExtends(origin, current) ||
@@ -540,65 +567,94 @@ export class PiAuthoringRuntime {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 		};
+		return { origin, projector, signal, requireOrigin };
+	}
+
+	async #selectAppData(admission: AppDataCommandOrigin, selection: AppDataSelection): Promise<AppDataCommandSelection> {
+		const { origin, projector, requireOrigin, signal } = admission;
+		const { bindingId, expectedBindingGeneration, ref } = selection;
+		const root = await this.#root;
+		requireOrigin();
+		const inspectionIo = this.#composition.appDataInspection;
+		const namespace = new PublicationNamespace(
+			root,
+			this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+			inspectionIo?.recordIo,
+			inspectionIo?.directoryIo,
+		);
+		const projection = await root.run((scope) => {
+			requireOrigin();
+			return projector.project(origin, scope, { bindingId, signal });
+		}, signal);
+		requireOrigin();
+		const projected = projection.bindings.find((fact) => fact.binding.id === bindingId);
+		if (
+			projected === undefined ||
+			!isOriginatingBinding(projected) ||
+			projected.binding.generation !== expectedBindingGeneration ||
+			projected.binding.selectedVersion === undefined ||
+			!sameReference(projected.binding.selectedVersion, ref)
+		) {
+			throw new AppDataAuthorityError();
+		}
+		const { binding } = projected;
+		const requireSelection = (): void => {
+			requireOrigin();
+			for (const fact of this.#consumedBindings.values()) {
+				if (isDeepStrictEqual(fact.expected, binding) && this.#available(fact, origin, origin)) {
+					throw new AppDataAuthorityError();
+				}
+			}
+		};
+		const requireUnadvanced = (advances: readonly CommittedPredecessor[]): void => {
+			requireSelection();
+			if (advances.some((candidate) => this.#available(candidate, origin, origin))) {
+				throw new AppDataAuthorityError();
+			}
+		};
+		return { selection, root, namespace, binding, admission, requireSelection, requireUnadvanced };
+	}
+
+	#withAppDataSelectedReference(
+		checked: AppDataCommandSelection,
+		use?: (scope: LockScope) => Promise<void>,
+	): Promise<void> {
+		const { selection, root, namespace, binding, admission, requireUnadvanced } = checked;
+		// Another binding can replace the manifest without advancing this selection. Check both under the writer fence.
+		return root.run(
+			(scope) =>
+				namespace.withCommittedBindingAdvances(
+					binding,
+					scope,
+					async (advances, fenceScope) => {
+						requireUnadvanced(advances);
+						await checkedSelectedPublishedReference(
+							root,
+							selection.ref,
+							fenceScope,
+							this.#composition.appDataInspection?.directoryIo,
+						);
+						requireUnadvanced(advances);
+						await use?.(fenceScope);
+					},
+					admission.requireOrigin,
+				),
+			admission.signal,
+		);
+	}
+
+	async inspectAppData(ctx: PiRegistryContext, input: unknown, present: AppDataInspectionPresentation): Promise<void> {
+		const admission = this.#appDataOrigin(ctx);
+		const { requireOrigin, signal } = admission;
 		let presented = false;
 		let readFailureDuringFinalScan: Error | undefined = undefined;
 		try {
 			requireOrigin();
 			const selection = appDataInspectionSelection(input);
 			const { bindingId, expectedBindingGeneration, ref } = selection;
-			const root = await this.#root;
-			requireOrigin();
-			const inspectionIo = this.#composition.appDataInspection;
-			const namespace = new PublicationNamespace(
-				root,
-				this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-				inspectionIo?.recordIo,
-				inspectionIo?.directoryIo,
-			);
-			const projection = await root.run((scope) => {
-				requireOrigin();
-				return projector.project(origin, scope, { bindingId, signal });
-			}, signal);
-			requireOrigin();
-			const projected = projection.bindings.find((fact) => fact.binding.id === bindingId);
-			if (
-				projected === undefined ||
-				!isOriginatingBinding(projected) ||
-				projected.binding.generation !== expectedBindingGeneration ||
-				projected.binding.selectedVersion === undefined ||
-				!sameReference(projected.binding.selectedVersion, ref)
-			) {
-				throw new AppDataAuthorityError();
-			}
-			const { binding } = projected;
-			const requireSelection = (): void => {
-				requireOrigin();
-				for (const fact of this.#consumedBindings.values()) {
-					if (isDeepStrictEqual(fact.expected, binding) && this.#available(fact, origin, origin)) {
-						throw new AppDataAuthorityError();
-					}
-				}
-			};
-			const requireUnadvanced = (advances: readonly CommittedPredecessor[]): void => {
-				requireSelection();
-				if (advances.some((candidate) => this.#available(candidate, origin, origin))) {
-					throw new AppDataAuthorityError();
-				}
-			};
-			// Another binding can replace the manifest without advancing this selection. Check both under the writer fence.
-			await root.run(
-				(scope) =>
-					namespace.withCommittedBindingAdvances(
-						binding,
-						scope,
-						async (advances, fenceScope) => {
-							requireUnadvanced(advances);
-							await checkedSelectedPublishedReference(root, ref, fenceScope, inspectionIo?.directoryIo);
-						},
-						requireOrigin,
-					),
-				signal,
-			);
+			const checked = await this.#selectAppData(admission, selection);
+			const { root, namespace, binding, requireSelection, requireUnadvanced } = checked;
+			await this.#withAppDataSelectedReference(checked);
 			requireSelection();
 			const service = new AppDataService(new AppDataStore(root), {
 				admit: (access) =>
@@ -663,6 +719,51 @@ export class PiAuthoringRuntime {
 				}
 			}
 		}
+	}
+
+	async backupAppData(ctx: PiRegistryContext, input: unknown, present: AppDataBackupPresentation): Promise<void> {
+		const admission = this.#appDataOrigin(ctx, present.isCurrentUi);
+		const { requireOrigin, signal } = admission;
+		let committed: AppDataBackupReceipt | undefined = undefined;
+		try {
+			requireOrigin();
+			const dependencies = this.#composition.appDataBackup;
+			if (dependencies === undefined) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const { selection, operationId = dependencies.newOperationId() } = appDataBackupRequest(input);
+			const checked = await this.#selectAppData(admission, selection);
+			const { root, requireSelection } = checked;
+			const backups = new AppDataBackups(root, dependencies);
+			await this.#withAppDataSelectedReference(checked, async (scope) => {
+				committed = await backups.replay(selection, operationId, scope, requireSelection);
+			});
+			if (committed === undefined) {
+				const snapshot = await new AppDataStore(root).read(
+					selection.ref.artefactId,
+					requireSelection,
+					(state) => (state === undefined ? undefined : appDataBackupSnapshot(state, selection, operationId)),
+					signal,
+				);
+				// The point-in-time snapshot owns no data lock when entering the publication fence.
+				await this.#withAppDataSelectedReference(checked, async (scope) => {
+					committed = await backups.replay(selection, operationId, scope, requireSelection);
+					if (committed === undefined && snapshot !== undefined) {
+						committed = await backups.publish(snapshot, scope, requireSelection);
+					}
+				});
+			}
+		} catch (error) {
+			if (committed === undefined) {
+				requireOrigin();
+				present.failure(error);
+				return;
+			}
+			void this.#diagnose(errorCause(error));
+		}
+		// A release failure or cancellation after visibility does not undo the receipt.
+		requireOrigin();
+		present.success(committed);
 	}
 
 	requestReconciliation(): void {
