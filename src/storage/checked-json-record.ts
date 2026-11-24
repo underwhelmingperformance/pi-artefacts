@@ -13,6 +13,7 @@ import type { TreeReadIo } from "./sealed-tree.ts";
 export interface CheckedJsonRecord {
 	readonly value: unknown;
 	readonly bytes: number;
+	readonly digest: string;
 	readonly fileIdentity?: { readonly device: bigint; readonly inode: bigint };
 	readonly verify: () => Promise<void>;
 }
@@ -95,7 +96,7 @@ export class CheckedJsonRecordReader {
 			requireSameFile(path, before, await this.#metadata.stat(handle));
 			try {
 				const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-				return { record: { value: parsed, bytes: bytes.byteLength, ...evidence }, digest: byteDigest(bytes) };
+				return { value: parsed, bytes: bytes.byteLength, digest: byteDigest(bytes), ...evidence };
 			} catch (error) {
 				throw failure("corrupt", path, errorCause(error));
 			}
@@ -121,7 +122,7 @@ export class CheckedJsonRecordReader {
 			});
 			await checkIdentity();
 		};
-		return { ...original.record, verify: check };
+		return { ...original, verify: check };
 	}
 
 	async #readSnapshot(

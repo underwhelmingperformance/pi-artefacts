@@ -3,7 +3,7 @@ import type { OperationId } from "../api/types.ts";
 import { appDataInspectionSelection } from "./app-data-selection.ts";
 import type { AppDataSelection } from "./app-data-selection.ts";
 import { APP_DATA_LIMITS, appDataDigest, appDataIncarnation, parseAppDataDocument } from "./app-data.ts";
-import type { AppDataDocument, AppDataState } from "./app-data.ts";
+import type { ActiveAppData, AppDataDocument } from "./app-data.ts";
 import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 
 export interface AppDataBackupRequest {
@@ -46,7 +46,7 @@ export function appDataBackupName(storageId: string, operationId: OperationId): 
 }
 
 export function appDataBackupSnapshot(
-	state: AppDataState,
+	state: ActiveAppData,
 	selection: AppDataSelection,
 	operationId: OperationId,
 ): AppDataBackupRecord {

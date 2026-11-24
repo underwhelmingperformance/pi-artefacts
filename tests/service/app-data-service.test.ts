@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -7,12 +8,17 @@ import { describe, expect, it } from "vitest";
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { IdentifierTypes, VersionRef } from "../../src/api/types.ts";
 import { APP_DATA_LIMITS, AppDataConflictError, AppDataQuotaError } from "../../src/domain/app-data.ts";
+import type { AppDataRemovalOperation } from "../../src/domain/app-data.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { AppDataAuthorityError, AppDataService } from "../../src/service/app-data-service.ts";
 import type { AppDataAccess, AppDataAdmissionPort } from "../../src/service/app-data-service.ts";
-import { AppDataStore } from "../../src/storage/app-data-store.ts";
-import type { AppDataStoreOptions } from "../../src/storage/app-data-store.ts";
+import {
+	AppDataRemovalBusyError,
+	AppDataRemovalUncertainError,
+	AppDataStore,
+} from "../../src/storage/app-data-store.ts";
+import type { AppDataRemovalResult, AppDataStoreOptions } from "../../src/storage/app-data-store.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
@@ -21,12 +27,15 @@ import {
 	errorCause,
 	LeaseClosedError,
 	LockCancelledError,
+	LockTimeoutError,
 	ManagedLockEvidenceUnavailableError,
 	StorageIoError,
 } from "../../src/storage/errors.ts";
+import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLock, KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
+import { byteDigest } from "../../src/storage/sealed-tree-io.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation } from "../domain/storage-model-fixtures.ts";
@@ -83,6 +92,102 @@ function requireCursor(value?: string): string {
 	}
 	return value;
 }
+
+function applyConfirmedRemoval(
+	root: StoreRoot,
+	store: AppDataStore,
+	operation: AppDataRemovalOperation,
+	digest: string,
+) {
+	const { artefactId } = allocation.ref;
+	return root.run(async (admission) => {
+		const lock = await root.locks.acquire(join(root.paths.locks, "operations.lock"));
+		try {
+			const committed: { result?: AppDataRemovalResult } = {};
+			const releaseFailures: Readonly<Error>[] = [];
+			await lock.run(
+				(scope) =>
+					store.removeUnderOperationsFence(artefactId, operation, digest, scope, () => {}, {
+						committed: (result) => {
+							committed.result = result;
+						},
+						releaseFailed: (error) => {
+							releaseFailures.push(error);
+						},
+					}),
+				admission.signal,
+			);
+			expect(releaseFailures).toStrictEqual([]);
+			return committed.result;
+		} finally {
+			await lock.close();
+		}
+	});
+}
+
+async function requireRemovalPreview(store: AppDataStore, operation: AppDataRemovalOperation) {
+	const preview = await store.previewRemoval(allocation.ref.artefactId, operation, () => {});
+	if (preview.status !== "unconfirmed") {
+		throw new Error("Expected a new removal preview");
+	}
+	return preview;
+}
+
+const retiredEpoch = {
+	incarnation: "00000000-0000-4000-8000-000000000001",
+	receipts: [{ operation: "a".repeat(64), digest: "b".repeat(64), action: "create", key: "task" }],
+	removal: { operationId: fixtureId("operation", 1), authority: "c".repeat(64), stateDigest: "d".repeat(64) },
+};
+const activeEpoch = {
+	incarnation: "00000000-0000-4000-8000-000000000002",
+	documents: [{ key: "task", revision: 1, value: "live" }],
+	receipts: [{ operation: "e".repeat(64), digest: "f".repeat(64), action: "create", key: "task" }],
+};
+const otherRetiredEpoch = {
+	incarnation: activeEpoch.incarnation,
+	receipts: activeEpoch.receipts,
+	removal: { ...retiredEpoch.removal, operationId: fixtureId("operation", 2) },
+};
+const invalidRetirementHistories = [
+	{ kind: "no retired epoch", retired: [] },
+	{ kind: "duplicate removal ID", retired: [retiredEpoch, { ...otherRetiredEpoch, removal: retiredEpoch.removal }] },
+	{
+		kind: "duplicate retired incarnation",
+		retired: [retiredEpoch, { ...otherRetiredEpoch, incarnation: retiredEpoch.incarnation }],
+	},
+	{
+		kind: "duplicate active incarnation",
+		retired: [retiredEpoch],
+		active: { ...activeEpoch, incarnation: retiredEpoch.incarnation },
+	},
+	{
+		kind: "duplicate mutation in two retirements",
+		retired: [retiredEpoch, { ...otherRetiredEpoch, receipts: retiredEpoch.receipts }],
+	},
+	{
+		kind: "duplicate mutation in active and retired epochs",
+		retired: [retiredEpoch],
+		active: { ...activeEpoch, receipts: retiredEpoch.receipts },
+	},
+	{ kind: "empty receipt history", retired: [{ ...retiredEpoch, receipts: [] }] },
+	{
+		kind: "update without create",
+		retired: [{ ...retiredEpoch, receipts: [{ ...retiredEpoch.receipts[0], action: "update" }] }],
+	},
+	{
+		kind: "malformed removal ID",
+		retired: [{ ...retiredEpoch, removal: { ...retiredEpoch.removal, operationId: "bad" } }],
+	},
+	{
+		kind: "malformed removal authority",
+		retired: [{ ...retiredEpoch, removal: { ...retiredEpoch.removal, authority: "bad" } }],
+	},
+	{
+		kind: "malformed approved digest",
+		retired: [{ ...retiredEpoch, removal: { ...retiredEpoch.removal, stateDigest: "bad" } }],
+	},
+	{ kind: "live values in retirement", retired: [{ ...retiredEpoch, documents: activeEpoch.documents }] },
+];
 
 function pauseStaging() {
 	const staged = Promise.withResolvers<void>();
@@ -291,6 +396,37 @@ function pauseFenceRelease(released: () => void, resume: Promise<void>): (lock: 
 				await resume;
 			},
 		});
+}
+
+function failContendedAppDataClose(root: StoreRoot, closeFailure: Readonly<Error>) {
+	const path = appDataLockPath(root);
+	const closeAttempts: string[] = [];
+	const contender = new KernelLocks(undefined, undefined, {
+		...nodeKernelLockIo,
+		open: async (lockPath, flags, mode) => {
+			const handle = await nodeKernelLockIo.open(lockPath, flags, mode);
+			return {
+				fd: handle.fd,
+				stat: handle.stat.bind(handle),
+				close: async () => {
+					closeAttempts.push(lockPath);
+					await handle.close();
+					throw errorCause(closeFailure);
+				},
+			};
+		},
+	});
+	const locks: KernelLockProvider = {
+		probe: (lockPath) => root.locks.probe(lockPath),
+		acquire: (lockPath, options) => {
+			if (lockPath === path) {
+				assert.equal(options?.waitMs, 0);
+				return contender.acquire(lockPath, options);
+			}
+			return root.locks.acquire(lockPath, options);
+		},
+	};
+	return { locks, closeAttempts };
 }
 
 function beforeAppDataLockOpen(root: StoreRoot, beforeOpen: () => Promise<void>): KernelLockProvider {
@@ -739,7 +875,7 @@ describe("local tracker app data service", () => {
 							checkedReads += 1;
 							const buffer = await readFile(path);
 							const value: unknown = JSON.parse(buffer.toString("utf8"));
-							return { value, bytes: buffer.byteLength, verify: () => Promise.resolve() };
+							return { value, bytes: buffer.byteLength, digest: byteDigest(buffer), verify: () => Promise.resolve() };
 						},
 					},
 				});
@@ -1658,6 +1794,401 @@ describe("local tracker app data service", () => {
 			await expect(root.run((scope) => store.readUsageBytes(artefactId, scope))).resolves.toBe(state.byteLength);
 		});
 	});
+
+	it("replays retired writes without touching a new incarnation or making old CAS tokens current", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			const service = tracker(root);
+			const store = new AppDataStore(root);
+			const removal = { operationId: newOperationId(), authority: "c".repeat(64) };
+			await expect(store.previewRemoval(artefactId, removal, () => {})).resolves.toStrictEqual({ status: "missing" });
+			const initial = create("task", "retired values");
+			const first = await service.create(initial);
+			const second = await service.create(create("task2", false, first.incarnation));
+			const page = await service.list({ limit: 1 });
+			const cursor = requireCursor(page.nextCursor);
+			const { digest } = await requireRemovalPreview(store, removal);
+			const receipt = {
+				operationId: removal.operationId,
+				incarnation: first.incarnation,
+				revision: second.revision,
+				documentCount: 2,
+			};
+			await expect(applyConfirmedRemoval(root, store, removal, digest)).resolves.toStrictEqual({
+				status: "removed",
+				receipt,
+			});
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const retired = await readFile(path, "utf8");
+			const collided = tracker(root, trackerAdmission(), { newIncarnation: () => first.incarnation });
+			const collision = create("collision", false);
+			await expect(
+				Promise.allSettled([
+					service.get({ key: "task" }),
+					service.list({ limit: 1 }),
+					collided.create(collision),
+					root.run((scope) => store.readUsageBytes(artefactId, scope)),
+				]),
+			).resolves.toStrictEqual([
+				{ status: "fulfilled", value: {} },
+				{ status: "fulfilled", value: { revision: 0, items: [] } },
+				{ status: "rejected", reason: new AppDataConflictError("incarnation") },
+				{ status: "fulfilled", value: Buffer.byteLength(retired) },
+			]);
+			const newIncarnation = "12345678-1234-4012-8212-123456789012";
+			const reopened = await StoreRoot.open(root.path);
+			try {
+				const recreated = tracker(reopened, trackerAdmission(), { newIncarnation: () => newIncarnation });
+				const next = create("task", "new values");
+				await expect(recreated.create(next)).resolves.toStrictEqual({
+					action: "create",
+					key: "task",
+					incarnation: newIncarnation,
+					revision: 1,
+				});
+				const bytes = await readFile(path);
+				const denied = trackerAdmission();
+				denied.revoke();
+				const obsolete = { ...create("task", "obsolete", first.incarnation), revision: 1 };
+				const wrongAuthority = { ...removal, authority: "d".repeat(64) };
+				const wrongDigest = "e".repeat(64);
+				await expect(
+					Promise.allSettled([
+						recreated.create(initial),
+						recreated.create({ ...initial, value: "different original payload" }),
+						recreated.update(obsolete),
+						recreated.list({ limit: 1, cursor }),
+						tracker(reopened, denied).create(initial),
+						store.previewRemoval(artefactId, removal, () => {}),
+						store.previewRemoval(artefactId, wrongAuthority, () => {}),
+					]),
+				).resolves.toStrictEqual([
+					{ status: "fulfilled", value: first },
+					{ status: "rejected", reason: new AppDataConflictError("operation") },
+					{ status: "rejected", reason: new AppDataConflictError("incarnation") },
+					{ status: "rejected", reason: new AppDataConflictError("cursor") },
+					{ status: "rejected", reason: new AppDataAuthorityError() },
+					{ status: "fulfilled", value: { status: "replayed", receipt } },
+					{ status: "rejected", reason: new AppDataConflictError("operation") },
+				]);
+				expect([
+					...(await Promise.allSettled([applyConfirmedRemoval(root, store, removal, digest)])),
+					...(await Promise.allSettled([applyConfirmedRemoval(root, store, removal, wrongDigest)])),
+					...(await Promise.allSettled([applyConfirmedRemoval(root, store, wrongAuthority, wrongDigest)])),
+				]).toStrictEqual([
+					{ status: "fulfilled", value: { status: "replayed", receipt } },
+					{ status: "rejected", reason: new AppDataConflictError("state") },
+					{ status: "rejected", reason: new AppDataConflictError("operation") },
+				]);
+				await expect(readFile(path)).resolves.toStrictEqual(bytes);
+			} finally {
+				await reopened.close();
+			}
+		});
+	});
+
+	it("replays removal metadata independently of the recreated live documents", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			const service = tracker(root);
+			const store = new AppDataStore(root);
+			await service.create(create("task", "retired value"));
+			const removal = { operationId: newOperationId(), authority: "c".repeat(64) };
+			const { digest, receipt } = await requireRemovalPreview(store, removal);
+			await applyConfirmedRemoval(root, store, removal, digest);
+			await service.create(create("task", "recreated value"));
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const recreated = await readFile(path, "utf8");
+			const damaged = recreated.replace("recreated value", "x".repeat(APP_DATA_LIMITS.stringBytes + 1));
+			await writeFile(path, damaged);
+			const newOperation = { ...removal, operationId: newOperationId() };
+			await expect(
+				store.previewRemoval(artefactId, removal, () => {}, undefined, "receipt-only"),
+			).resolves.toStrictEqual({
+				status: "replayed",
+				receipt,
+			});
+			await expect(
+				store.previewRemoval(artefactId, newOperation, () => {}, undefined, "receipt-only"),
+			).resolves.toStrictEqual({
+				status: "missing",
+			});
+			await expect(store.previewRemoval(artefactId, newOperation, () => {})).rejects.toBeInstanceOf(StorageRecordError);
+			await expect(readFile(path, "utf8")).resolves.toBe(damaged);
+		});
+	});
+
+	it("rejects an approved removal when checked state bytes change without a revision change", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			const service = tracker(root);
+			const { incarnation, revision } = await service.create(create("task", "first-value"));
+			const store = new AppDataStore(root);
+			const removal = { operationId: newOperationId(), authority: "c".repeat(64) };
+			const { digest } = await requireRemovalPreview(store, removal);
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const before = await readFile(path, "utf8");
+			const changed = before.replace('"first-value"', '"other-value"');
+			await writeFile(path, changed);
+			await expect(service.get({ key: "task" })).resolves.toStrictEqual({
+				incarnation,
+				document: { key: "task", revision, value: "other-value" },
+			});
+			await expect(applyConfirmedRemoval(root, store, removal, digest)).rejects.toStrictEqual(
+				new AppDataConflictError("state"),
+			);
+			await expect(readFile(path, "utf8")).resolves.toBe(changed);
+		});
+	});
+
+	it("retires quota-full v1 data without changing historical operation receipts or enlarging the mutation budget", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			const service = tracker(root);
+			const input = create("task", "deleted first");
+			const created = await service.create(input);
+			const { incarnation, revision, key } = created;
+			const deletion = { key, incarnation, revision, operationId: newOperationId() };
+			const deleted = await service.delete(deletion);
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const before = await readFile(path);
+			const stateBytes = before.byteLength;
+			const store = new AppDataStore(root, { stateBytes });
+			const removal = { operationId: newOperationId(), authority: "c".repeat(64) };
+			const { digest, receipt } = await requireRemovalPreview(store, removal);
+			expect(receipt).toStrictEqual({ operationId: removal.operationId, incarnation, revision: 2, documentCount: 0 });
+			await expect(applyConfirmedRemoval(root, store, removal, digest)).resolves.toStrictEqual({
+				status: "removed",
+				receipt,
+			});
+			const retired = await readFile(path);
+			const reopened = await StoreRoot.open(root.path);
+			try {
+				const constrained = tracker(reopened, trackerAdmission(), { stateBytes });
+				const retry = new AppDataStore(reopened, { stateBytes });
+				const replacement = create(key, false);
+				await expect(
+					Promise.allSettled([
+						constrained.create(input),
+						constrained.delete(deletion),
+						constrained.create({ ...input, value: "different" }),
+						constrained.create(replacement),
+						retry.previewRemoval(artefactId, removal, () => {}),
+					]),
+				).resolves.toStrictEqual([
+					{ status: "fulfilled", value: created },
+					{ status: "fulfilled", value: deleted },
+					{ status: "rejected", reason: new AppDataConflictError("operation") },
+					{ status: "rejected", reason: new AppDataQuotaError("state-bytes", stateBytes) },
+					{ status: "fulfilled", value: { status: "replayed", receipt } },
+				]);
+				await expect(readFile(path)).resolves.toStrictEqual(retired);
+			} finally {
+				await reopened.close();
+			}
+		});
+	});
+
+	it("reserves the next removal of recreated data without discarding earlier receipts", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			const stateBytes = 1310;
+			const store = new AppDataStore(root, { stateBytes });
+			const service = tracker(root, trackerAdmission(), { stateBytes });
+			const initial = create("old", false);
+			const original = await service.create(initial);
+			const firstRemoval = { operationId: newOperationId(), authority: "c".repeat(64) };
+			const first = await requireRemovalPreview(store, firstRemoval);
+			await expect(applyConfirmedRemoval(root, store, firstRemoval, first.digest)).resolves.toStrictEqual({
+				status: "removed",
+				receipt: first.receipt,
+			});
+
+			const current = create("new", false);
+			const recreated = await service.create(current);
+			const { key, incarnation, revision } = recreated;
+			const update = { ...create(key, true, incarnation), revision };
+			const updated = await service.update(update);
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const before = await readFile(path);
+			await expect(
+				service.delete({ key, incarnation, revision: updated.revision, operationId: newOperationId() }),
+			).rejects.toStrictEqual(new AppDataQuotaError("state-bytes", stateBytes));
+			await expect(readFile(path)).resolves.toStrictEqual(before);
+
+			const secondRemoval = { ...firstRemoval, operationId: newOperationId() };
+			const second = await requireRemovalPreview(store, secondRemoval);
+			await expect(applyConfirmedRemoval(root, store, secondRemoval, second.digest)).resolves.toStrictEqual({
+				status: "removed",
+				receipt: { operationId: secondRemoval.operationId, incarnation, revision: updated.revision, documentCount: 1 },
+			});
+			const retired = await readFile(path);
+			const receipts = [first.receipt, second.receipt];
+			const removals = await Promise.all(
+				receipts.map(({ operationId }) => store.previewRemoval(artefactId, { ...firstRemoval, operationId }, () => {})),
+			);
+			expect({
+				bytes: retired.byteLength,
+				document: await service.get({ key }),
+				writes: [await service.create(initial), await service.create(current), await service.update(update)],
+				removals,
+				state: await readFile(path),
+			}).toStrictEqual({
+				bytes: stateBytes,
+				document: {},
+				writes: [original, recreated, updated],
+				removals: receipts.map((receipt) => ({ status: "replayed", receipt })),
+				state: retired,
+			});
+		});
+	});
+
+	it("keeps removal busy when closing the contended descriptor also fails", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			const path = appDataLockPath(root);
+			const statePath = join(root.paths.appData, `${artefactId}.json`);
+			const closeFailure = new Error("Contended descriptor close failed after closing");
+			const { locks, closeAttempts } = failContendedAppDataClose(root, closeFailure);
+			await tracker(root).create(create("task", "private value"));
+			const state = await readFile(statePath);
+			const operation = { operationId: newOperationId(), authority: "c".repeat(64) };
+			const { digest } = await requireRemovalPreview(new AppDataStore(root), operation);
+			const writer = await root.locks.acquire(path);
+			try {
+				const observer = await StoreRoot.open(root.path, { locks });
+				try {
+					const store = new AppDataStore(observer);
+					const committed: AppDataRemovalResult[] = [];
+					const releaseFailures: Readonly<Error>[] = [];
+					const operations = await observer.locks.acquire(join(root.paths.locks, "operations.lock"));
+					try {
+						const [outcome] = await Promise.allSettled([
+							operations.run((scope) =>
+								store.removeUnderOperationsFence(artefactId, operation, digest, scope, () => {}, {
+									committed: (result) => {
+										committed.push(result);
+									},
+									releaseFailed: (failure) => {
+										releaseFailures.push(failure);
+									},
+								}),
+							),
+						]);
+						expect({
+							outcome,
+							committed,
+							releaseFailures,
+							closeAttempts,
+							current: await readFile(statePath),
+						}).toStrictEqual({
+							outcome: { status: "rejected", reason: new AppDataRemovalBusyError(new LockTimeoutError(path, 0)) },
+							committed: [],
+							releaseFailures: [new StorageIoError(path, closeFailure)],
+							closeAttempts: [path],
+							current: state,
+						});
+						expect(rejection(outcome)).toBeInstanceOf(AppDataRemovalBusyError);
+					} finally {
+						await operations.close();
+					}
+				} finally {
+					await observer.close();
+				}
+			} finally {
+				await writer.close();
+			}
+		});
+	});
+
+	it("preserves the rename and failed proof causes for an uncertain removal and recovers only its exact receipt", async () => {
+		await withReferenceStore(async (root) => {
+			const { artefactId } = allocation.ref;
+			const path = join(root.paths.appData, `${artefactId}.json`);
+			const service = tracker(root);
+			const { incarnation } = await service.create(create("task", "private value"));
+			const renameFailure = new Error("Rename reported failure after installation");
+			const proofFailure = new Error("Installation proof close failed");
+			const cleanupFailure = new Error("Stage cleanup failed");
+			const store = new AppDataStore(root, {
+				io: { ...failProofClose(path, proofFailure), unlink: () => Promise.reject(cleanupFailure) },
+				rename: (temporary, destination) => {
+					nodeAtomicMetadataIo.rename(temporary, destination);
+					throw renameFailure;
+				},
+			});
+			const removal = { operationId: newOperationId(), authority: "c".repeat(64) };
+			const { digest } = await requireRemovalPreview(store, removal);
+			const [outcome] = await Promise.allSettled([applyConfirmedRemoval(root, store, removal, digest)]);
+			const renameError = new AtomicFileError("io", path, { cause: renameFailure });
+			const commitError = new AtomicFileError("io", path, {
+				cause: new AggregateError([renameError, cleanupFailure], "Atomic file cleanup failed"),
+			});
+			const proofError = new AtomicFileError("io", path, { cause: proofFailure });
+			expect(outcome).toStrictEqual({
+				status: "rejected",
+				reason: new AppDataRemovalUncertainError(removal.operationId, commitError, proofError),
+			});
+			const uncertain = rejection(outcome);
+			const [actualCommit, actualProof] = aggregateFailures(uncertain);
+			const [actualRename, actualCleanup] = aggregateFailures(errorCause(actualCommit).cause);
+			expect({
+				typed: uncertain instanceof AppDataRemovalUncertainError,
+				rename: errorCause(actualRename).cause === renameFailure,
+				cleanup: actualCleanup === cleanupFailure,
+				proof: errorCause(actualProof).cause === proofFailure,
+			}).toStrictEqual({ typed: true, rename: true, cleanup: true, proof: true });
+			const installed = await readFile(path);
+			const normal = new AppDataStore(root);
+			await expect(applyConfirmedRemoval(root, normal, removal, "e".repeat(64))).rejects.toStrictEqual(
+				new AppDataConflictError("state"),
+			);
+			await expect(applyConfirmedRemoval(root, normal, removal, digest)).resolves.toStrictEqual({
+				status: "replayed",
+				receipt: { operationId: removal.operationId, incarnation, revision: 1, documentCount: 1 },
+			});
+			expect({ active: await service.get({ key: "task" }), bytes: await readFile(path) }).toStrictEqual({
+				active: {},
+				bytes: installed,
+			});
+		});
+	});
+
+	it.each(invalidRetirementHistories)(
+		"rejects and preserves v2 state with $kind",
+		async ({ kind: _kind, ...history }) => {
+			await withReferenceStore(async (root) => {
+				const { artefactId } = allocation.ref;
+				const service = tracker(root);
+				const store = new AppDataStore(root);
+				const path = join(root.paths.appData, `${artefactId}.json`);
+				const owner = { schemaVersion: 2, artefactId, storageId: root.identity.storageId };
+				const { operationId, authority, stateDigest } = retiredEpoch.removal;
+				const removal = { operationId, authority };
+				await writeFile(path, JSON.stringify({ ...owner, retired: [retiredEpoch], active: activeEpoch }), {
+					mode: 0o600,
+				});
+				await expect(store.previewRemoval(artefactId, removal, () => {})).resolves.toStrictEqual({
+					status: "replayed",
+					receipt: { operationId, incarnation: retiredEpoch.incarnation, revision: 1, documentCount: 1 },
+				});
+				const original = Buffer.from(`${JSON.stringify({ ...owner, ...history }, undefined, 2)}\n`);
+				await writeFile(path, original);
+				const [confirmed] = await Promise.allSettled([applyConfirmedRemoval(root, store, removal, stateDigest)]);
+				const others = await Promise.allSettled([
+					store.previewRemoval(artefactId, removal, () => {}),
+					service.create(create("other-task", true, activeEpoch.incarnation)),
+				]);
+				for (const outcome of [confirmed, ...others]) {
+					const failure = rejection(outcome);
+					expect(failure).toBeInstanceOf(StorageRecordError);
+					expect(errorCause(failure).cause).toBeInstanceOf(InputValidationError);
+				}
+				await expect(readFile(path)).resolves.toStrictEqual(original);
+				await expect(readdir(root.paths.appData)).resolves.toStrictEqual([basename(path)]);
+			});
+		},
+	);
 
 	it("preserves corrupted authoritative state and rejects reads and writes", async () => {
 		await withReferenceStore(async (root) => {

@@ -367,12 +367,13 @@ export class PublicationNamespace {
 		return this.#committedAdvances(await this.directory(), binding, scope, { exclude: operationKeyDigest(operation) });
 	}
 
-	/** Use exact-generation evidence under the canonical writer fence; any further I/O must be lock-free. */
+	/** Use exact-generation evidence under the canonical writer fence. Only removal may try a data fence without waiting. */
 	async withCommittedBindingAdvances(
 		binding: BindingSnapshot,
 		admission: LockScope,
 		use: (advances: readonly CommittedPredecessor[], scope: LockScope) => void | Promise<void>,
 		requireAdmission?: () => void,
+		onReleaseFailure?: (error: Readonly<Error>) => void,
 	): Promise<void> {
 		const directory = this.#root.managedDirectory("operations", this.#directoryIo);
 		const locks = this.#root.managedDirectory("locks");
@@ -397,16 +398,21 @@ export class PublicationNamespace {
 			),
 		]);
 		const [release] = await Promise.allSettled([Promise.try(() => lock.close())]);
-		if (work.status === "rejected") {
-			const primary = errorCause(work.reason);
-			throw release.status === "rejected"
-				? new AggregateError([primary, errorCause(release.reason)], "Binding advance read and fence release failed", {
-						cause: primary,
-					})
-				: primary;
-		}
 		if (release.status === "rejected") {
-			throw errorCause(release.reason);
+			const failure = errorCause(release.reason);
+			if (onReleaseFailure !== undefined) {
+				onReleaseFailure(failure);
+			} else if (work.status === "rejected") {
+				const primary = errorCause(work.reason);
+				throw new AggregateError([primary, failure], "Binding advance read and fence release failed", {
+					cause: primary,
+				});
+			} else {
+				throw failure;
+			}
+		}
+		if (work.status === "rejected") {
+			throw errorCause(work.reason);
 		}
 	}
 

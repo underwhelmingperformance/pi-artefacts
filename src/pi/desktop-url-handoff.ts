@@ -128,9 +128,10 @@ export async function handoffDesktopUrl(
 	host: DesktopHandoffDependencies,
 	workspace: string | undefined,
 	requireCurrent: () => void,
+	cancellationError: () => Error = () => new DesktopHandoffError("cancelled"),
 ): Promise<void> {
 	if (signal.aborted) {
-		throw new DesktopHandoffError("cancelled");
+		throw cancellationError();
 	}
 	const target = URL.parse(url);
 	if (
@@ -156,7 +157,7 @@ export async function handoffDesktopUrl(
 	}
 	const physicalWorkspace = await canonicalPath(host, workspace);
 	if (signal.aborted) {
-		throw new DesktopHandoffError("cancelled");
+		throw cancellationError();
 	}
 	if (physicalWorkspace === undefined) {
 		throw new DesktopHandoffError("helper-unavailable");
@@ -168,7 +169,7 @@ export async function handoffDesktopUrl(
 	const environment = host.environment();
 	const gio = platform === "linux" ? await linuxGio(host, environment["PATH"], inWorkspace, signal) : undefined;
 	if (signal.aborted) {
-		throw new DesktopHandoffError("cancelled");
+		throw cancellationError();
 	}
 	if (platform === "linux" && gio === undefined) {
 		throw new DesktopHandoffError("helper-unavailable");
@@ -205,7 +206,7 @@ export async function handoffDesktopUrl(
 		}
 	};
 	requireCurrent();
-	return observeDesktopHandoff(start(), signal, request, requireCurrent);
+	return observeDesktopHandoff(start(), signal, request, requireCurrent, cancellationError);
 }
 
 function observeDesktopHandoff(
@@ -213,6 +214,7 @@ function observeDesktopHandoff(
 	signal: Readonly<AbortSignal>,
 	request: string,
 	requireCurrent: () => void,
+	cancellationError: () => Error,
 ): Promise<void> {
 	const handoff = Promise.withResolvers<void>();
 	let settled = false;
@@ -245,7 +247,7 @@ function observeDesktopHandoff(
 		}
 	}
 	function cancel(): void {
-		abandon(new DesktopHandoffError("cancelled"));
+		abandon(cancellationError());
 	}
 	helper.on("error", failed);
 	helper.once("exit", exit);

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { ArtefactId, OperationId } from "../api/types.ts";
+import { appDataOperationId } from "./app-data-selection.ts";
 import {
 	arrayValues,
 	dataFields,
@@ -29,7 +30,7 @@ export const APP_DATA_LIMITS = Object.freeze({
 
 export class AppDataConflictError extends Error {
 	override readonly name = "AppDataConflictError";
-	readonly kind: "operation" | "record" | "incarnation" | "cursor";
+	readonly kind: "operation" | "record" | "incarnation" | "cursor" | "state";
 	constructor(kind: AppDataConflictError["kind"]) {
 		super("Application data precondition no longer matches");
 		this.kind = kind;
@@ -96,14 +97,59 @@ interface ReceiptEntry {
 	readonly key: string;
 }
 
-export interface AppDataState {
-	readonly schemaVersion: 1;
+interface AppDataOwner {
 	readonly storageId: string;
 	readonly artefactId: ArtefactId;
+}
+
+interface AppDataEpoch {
 	readonly incarnation: string;
 	readonly documents: readonly AppDataDocument[];
 	// Each retained receipt occupies its original revision (one-based) in this incarnation.
 	readonly receipts: readonly ReceiptEntry[];
+}
+
+export type ActiveAppData = AppDataOwner & AppDataEpoch;
+
+export interface AppDataRemovalOperation {
+	readonly operationId: OperationId;
+	readonly authority: string;
+}
+
+export interface AppDataRemovalReceipt {
+	readonly operationId: OperationId;
+	readonly incarnation: string;
+	readonly revision: number;
+	readonly documentCount: number;
+}
+
+interface RetiredAppDataEpoch extends Pick<AppDataEpoch, "incarnation" | "receipts"> {
+	readonly removal: AppDataRemovalOperation & { readonly stateDigest: string };
+}
+
+interface AppDataStateWithRemovals extends AppDataOwner {
+	readonly schemaVersion: 2;
+	readonly retired: readonly RetiredAppDataEpoch[];
+	readonly active?: AppDataEpoch;
+}
+
+export type AppDataState = (ActiveAppData & { readonly schemaVersion: 1 }) | AppDataStateWithRemovals;
+
+type AppDataStateEvidence =
+	| { readonly schemaVersion: 1 }
+	| (Pick<AppDataStateWithRemovals, "schemaVersion" | "retired"> & { readonly active?: unknown });
+
+export interface AppDataStateDecoder {
+	readonly evidence: AppDataStateEvidence;
+	readonly decode: () => AppDataState;
+}
+
+export function activeAppData(state: AppDataState | undefined): ActiveAppData | undefined {
+	if (state?.schemaVersion !== 2) {
+		return state;
+	}
+	const { storageId, artefactId, active } = state;
+	return active === undefined ? undefined : { storageId, artefactId, ...active };
 }
 
 function bounded(actual: number, maximum: number, kind: ConstructorParameters<typeof InputLimitError>[0]): void {
@@ -164,6 +210,25 @@ function detachedJson(value: unknown): AppDataJson {
 
 function encodedBytes(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+// Valid removal IDs and digests have fixed JSON widths; these values are used only for sizing.
+const removalSizingFields = {
+	operationId: appDataOperationId("operation_00000000-0000-4000-8000-000000000000"),
+	authority: "0".repeat(64),
+	stateDigest: "0".repeat(64),
+};
+
+// Common owner, incarnation and receipt bytes cancel out. Even an empty v1 documents array fits this replacement.
+export const APP_DATA_FIRST_RETIREMENT_OVERHEAD_BYTES =
+	encodedBytes({ retired: [{ incarnation: "", receipts: [], removal: removalSizingFields }] }) -
+	encodedBytes({ incarnation: "", documents: [], receipts: [] });
+
+export function appDataStateByteLimit(state: AppDataStateEvidence, stateBytes: number): number {
+	// Reserve only the first removal's representation; live data and later retirements keep the original quota.
+	return state.schemaVersion === 2 && state.active === undefined && state.retired.length === 1
+		? stateBytes + APP_DATA_FIRST_RETIREMENT_OVERHEAD_BYTES
+		: stateBytes;
 }
 
 export function appDataDigest(value: unknown): string {
@@ -255,15 +320,7 @@ export function parseAppDataMutation(action: AppDataAction, value: unknown): App
 	}
 	const fields = fixedDataFields(value, action === "create" ? [names, [...names, "incarnation"]] : [names]);
 	const key = documentKey(fields.get("key"));
-	const operation = fields.get("operationId");
-	const parsed = parseIdentifier(
-		"operation",
-		typeof operation === "string" && operation.length === 46 ? operation : undefined,
-	);
-	if (!parsed.ok) {
-		throw new InputValidationError("Invalid application data operation identifier");
-	}
-	const operationId = parsed.value;
+	const operationId = appDataOperationId(fields.get("operationId"));
 	const expected = fields.get("incarnation");
 	if (action === "create") {
 		return {
@@ -311,20 +368,10 @@ export function parseAppDataDocument(value: unknown): AppDataDocument {
 	};
 }
 
-export function decodeAppDataState(value: unknown, storageId: string, artefactId: ArtefactId): AppDataState {
-	const fields = fixedDataFields(value, [
-		["schemaVersion", "storageId", "artefactId", "incarnation", "documents", "receipts"],
-	]);
-	if (
-		fields.get("schemaVersion") !== 1 ||
-		fields.get("storageId") !== storageId ||
-		fields.get("artefactId") !== artefactId
-	) {
-		throw new InputValidationError("Application data state belongs to another schema or owner");
+function receiptRevisions(receipts: readonly ReceiptEntry[], operations: Set<string>): Map<string, number> {
+	if (receipts.length === 0) {
+		throw new InputValidationError("Application data state is missing commit evidence");
 	}
-	const incarnation = appDataIncarnation(fields.get("incarnation"));
-	const receipts = arrayValues(fields.get("receipts")).map((entry) => parseReceipt(entry));
-	const operations = new Set<string>();
 	const revisions = new Map<string, number>();
 	for (const [index, receipt] of receipts.entries()) {
 		if (operations.has(receipt.operation) || revisions.has(receipt.key) === (receipt.action === "create")) {
@@ -340,21 +387,152 @@ export function decodeAppDataState(value: unknown, storageId: string, artefactId
 			throw new InputValidationError("Application data receipt history exceeds record capacity");
 		}
 	}
-	const documents = arrayValues(fields.get("documents"), APP_DATA_LIMITS.records).map((entry) => {
-		const document = parseAppDataDocument(entry);
-		if (revisions.get(document.key) !== document.revision) {
-			throw new InputValidationError("Application data document does not match its receipt");
-		}
-		revisions.delete(document.key);
-		return document;
-	});
-	if (receipts.length === 0 || revisions.size > 0) {
-		throw new InputValidationError("Application data state is missing commit evidence");
-	}
-	return { schemaVersion: 1, storageId, artefactId, incarnation, documents, receipts };
+	return revisions;
 }
 
-export function appDataPage(state: AppDataState | undefined, request: AppDataList): AppDataPage {
+export function appDataStateDecoder(value: unknown, storageId: string, artefactId: ArtefactId): AppDataStateDecoder {
+	const fields = fixedDataFields(value, [
+		["schemaVersion", "storageId", "artefactId", "incarnation", "documents", "receipts"],
+		["schemaVersion", "storageId", "artefactId", "retired"],
+		["schemaVersion", "storageId", "artefactId", "retired", "active"],
+	]);
+	if (fields.get("storageId") !== storageId || fields.get("artefactId") !== artefactId) {
+		throw new InputValidationError("Application data state belongs to another owner");
+	}
+	const incarnations = new Set<string>();
+	const operations = new Set<string>();
+	const decodeEpoch = (parts: ReadonlyMap<string, unknown>) => {
+		const incarnation = appDataIncarnation(parts.get("incarnation"));
+		if (incarnations.has(incarnation)) {
+			throw new InputValidationError("Duplicate application data incarnation");
+		}
+		incarnations.add(incarnation);
+		const receipts = arrayValues(parts.get("receipts")).map((entry) => parseReceipt(entry));
+		return { incarnation, receipts, revisions: receiptRevisions(receipts, operations) };
+	};
+	const activeDecoder = (parts: ReadonlyMap<string, unknown>): (() => AppDataEpoch) => {
+		const { incarnation, receipts, revisions } = decodeEpoch(parts);
+		// Validate the shared epoch history eagerly but leave live documents untouched for receipt-only reads.
+		return () => {
+			const remaining = new Map(revisions);
+			const documents = arrayValues(parts.get("documents"), APP_DATA_LIMITS.records).map((entry) => {
+				const document = parseAppDataDocument(entry);
+				if (remaining.get(document.key) !== document.revision) {
+					throw new InputValidationError("Application data document does not match its receipt");
+				}
+				remaining.delete(document.key);
+				return document;
+			});
+			if (remaining.size > 0) {
+				throw new InputValidationError("Application data state is missing documents");
+			}
+			return { incarnation, documents, receipts };
+		};
+	};
+	const schemaVersion = fields.get("schemaVersion");
+	if (schemaVersion === 1 && fields.has("documents")) {
+		const decodeActive = activeDecoder(fields);
+		return {
+			evidence: { schemaVersion },
+			decode: () => ({ schemaVersion, storageId, artefactId, ...decodeActive() }),
+		};
+	}
+	if (schemaVersion !== 2 || !fields.has("retired")) {
+		throw new InputValidationError("Invalid application data state schema");
+	}
+	const removals = new Set<OperationId>();
+	const retired = arrayValues(fields.get("retired")).map((entry): RetiredAppDataEpoch => {
+		const parts = fixedDataFields(entry, [["incarnation", "receipts", "removal"]]);
+		const removal = fixedDataFields(parts.get("removal"), [["operationId", "authority", "stateDigest"]]);
+		const operationId = appDataOperationId(removal.get("operationId"));
+		if (removals.has(operationId)) {
+			throw new InputValidationError("Duplicate application data removal operation");
+		}
+		removals.add(operationId);
+		const { incarnation, receipts } = decodeEpoch(parts);
+		return {
+			incarnation,
+			receipts,
+			removal: {
+				operationId,
+				authority: digestField(removal.get("authority")),
+				stateDigest: digestField(removal.get("stateDigest")),
+			},
+		};
+	});
+	if (retired.length === 0) {
+		throw new InputValidationError("Application data state is missing removal evidence");
+	}
+	const decodeActive = fields.has("active")
+		? activeDecoder(fixedDataFields(fields.get("active"), [["incarnation", "documents", "receipts"]]))
+		: undefined;
+	return {
+		evidence: { schemaVersion, retired, ...(decodeActive === undefined ? {} : { active: true }) },
+		decode: () => ({
+			schemaVersion,
+			storageId,
+			artefactId,
+			retired,
+			...(decodeActive === undefined ? {} : { active: decodeActive() }),
+		}),
+	};
+}
+
+export function replayAppDataRemoval(
+	state: AppDataStateEvidence | undefined,
+	operation: AppDataRemovalOperation,
+	approvedDigest?: string,
+): AppDataRemovalReceipt | undefined {
+	const epoch =
+		state?.schemaVersion === 2
+			? state.retired.find(({ removal }) => removal.operationId === operation.operationId)
+			: undefined;
+	if (epoch === undefined) {
+		return undefined;
+	}
+	if (epoch.removal.authority !== operation.authority) {
+		throw new AppDataConflictError("operation");
+	}
+	if (approvedDigest !== undefined && epoch.removal.stateDigest !== approvedDigest) {
+		throw new AppDataConflictError("state");
+	}
+	const { incarnation, receipts } = epoch;
+	// The chronological receipts retain exactly which keys were live, not their values.
+	const documentCount = receipts.reduce(
+		(count, { action }) => count + Number(action === "create") - Number(action === "delete"),
+		0,
+	);
+	return { operationId: operation.operationId, incarnation, revision: receipts.length, documentCount };
+}
+
+export function prepareAppDataRemoval(
+	state: AppDataState,
+	active: Pick<AppDataEpoch, "incarnation" | "receipts">,
+	operation: AppDataRemovalOperation,
+	stateDigest: string,
+): AppDataState {
+	const { storageId, artefactId } = state;
+	const { incarnation, receipts } = active;
+	const retired = state.schemaVersion === 2 ? state.retired : [];
+	const { operationId, authority } = operation;
+	return {
+		schemaVersion: 2,
+		storageId,
+		artefactId,
+		retired: [...retired, { incarnation, receipts, removal: { operationId, authority, stateDigest } }],
+	};
+}
+
+export function appDataNextRetirementFits(state: AppDataState, stateBytes: number): boolean {
+	// The first-retirement allowance already covers v1 even when it has no documents to drop.
+	if (state.schemaVersion !== 2 || state.active === undefined) {
+		return true;
+	}
+	const retired = prepareAppDataRemoval(state, state.active, removalSizingFields, removalSizingFields.stateDigest);
+	return encodedBytes(retired) <= stateBytes;
+}
+
+export function appDataPage(state: ActiveAppData | undefined, request: AppDataList): AppDataPage {
 	const { cursor, limit } = request;
 	const revision = state?.receipts.length ?? 0;
 	if (
@@ -396,41 +574,50 @@ export function appDataPage(state: AppDataState | undefined, request: AppDataLis
 }
 
 export function prepareAppDataMutation(
-	state: AppDataState,
-	expected: string | undefined,
+	state: AppDataState | undefined,
+	owner: AppDataOwner,
+	newIncarnation: () => string,
 	authorityScope: string,
 	mutation: AppDataMutation,
 ): { readonly receipt: AppDataReceipt; readonly next?: AppDataState } {
 	const { action, key, operationId } = mutation;
 	const operation = appDataDigest(["app-data-operation-v1", authorityScope, operationId]);
 	const digest = appDataDigest(mutation);
-	const original = state.receipts.findIndex((entry) => entry.operation === operation);
-	const entry = state.receipts[original];
-	if (entry) {
-		if (entry.digest !== digest || entry.action !== action || entry.key !== key) {
-			throw new AppDataConflictError("operation");
+	const active = activeAppData(state);
+	const retired = state?.schemaVersion === 2 ? state.retired : [];
+	for (const epoch of active === undefined ? retired : [...retired, active]) {
+		const original = epoch.receipts.findIndex((entry) => entry.operation === operation);
+		const entry = epoch.receipts[original];
+		if (entry !== undefined) {
+			if (entry.digest !== digest || entry.action !== action || entry.key !== key) {
+				throw new AppDataConflictError("operation");
+			}
+			return { receipt: { action, key, incarnation: epoch.incarnation, revision: original + 1 } };
 		}
-		return {
-			receipt: { action: entry.action, key: entry.key, incarnation: state.incarnation, revision: original + 1 },
-		};
 	}
-	if (mutation.incarnation !== expected) {
+	if (mutation.incarnation !== active?.incarnation) {
 		throw new AppDataConflictError("incarnation");
 	}
-	const current = state.documents.find((document) => document.key === key);
+	const current = active?.documents.find((document) => document.key === key);
 	if (action === "create" ? current !== undefined : current?.revision !== mutation.revision) {
 		throw new AppDataConflictError("record");
 	}
-	if (action === "create" && state.documents.length >= APP_DATA_LIMITS.records) {
+	const documents = active?.documents.filter((document) => document.key !== key) ?? [];
+	if (action === "create" && documents.length >= APP_DATA_LIMITS.records) {
 		throw new AppDataQuotaError("records", APP_DATA_LIMITS.records);
 	}
-	const revision = state.receipts.length + 1;
-	const documents = state.documents.filter((document) => document.key !== key);
+	const incarnation = active?.incarnation ?? appDataIncarnation(newIncarnation());
+	if (active === undefined && retired.some((epoch) => epoch.incarnation === incarnation)) {
+		throw new AppDataConflictError("incarnation");
+	}
+	const receipts = [...(active?.receipts ?? []), { operation, digest, action, key }];
+	const revision = receipts.length;
 	if (action !== "delete") {
 		documents.push({ key, revision, value: mutation.value });
 	}
+	const epoch = { incarnation, documents, receipts };
 	return {
-		receipt: { action, key, incarnation: state.incarnation, revision },
-		next: { ...state, documents, receipts: [...state.receipts, { operation, digest, action, key }] },
+		receipt: { action, key, incarnation, revision },
+		next: state?.schemaVersion === 2 ? { ...state, active: epoch } : { schemaVersion: 1, ...owner, ...epoch },
 	};
 }

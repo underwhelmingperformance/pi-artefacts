@@ -18,7 +18,7 @@ import { registerArtefactConfigurationCommand } from "./artefact-configuration-c
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
-import type { PiAuthoringComposition } from "./authoring-runtime.ts";
+import type { AppDataRemovalPresentation, PiAuthoringComposition } from "./authoring-runtime.ts";
 import { standaloneWorkspaceId } from "./standalone-workspace.ts";
 
 const TOOL_CONSUMER = "artefact-tool";
@@ -27,10 +27,12 @@ export interface NativePiAuthoringOptions extends Omit<
 	Parameters<typeof registerPiAuthoringLifecycle>[1],
 	"composition" | "openStore" | "workspaceId"
 > {
-	readonly composition?: Omit<PiAuthoringComposition, "appDataBackup" | "staticPreview"> & {
+	readonly composition?: Omit<PiAuthoringComposition, "appDataBackup" | "appDataRemoval" | "staticPreview"> & {
 		readonly appDataBackup?: Partial<NonNullable<PiAuthoringComposition["appDataBackup"]>>;
+		readonly appDataRemoval?: Partial<NonNullable<PiAuthoringComposition["appDataRemoval"]>>;
 		readonly staticPreview?: Partial<StaticPreviewDependencies>;
 	};
+	readonly presentAppDataRemoval?: AppDataRemovalPresentation["confirm"];
 	readonly workspaceId?: string;
 	readonly storageRoot?: string;
 	readonly getAgentDir?: () => string;
@@ -62,6 +64,7 @@ export function registerNativePiAuthoring(
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
 	});
+	const { appDataBackup, appDataRemoval } = options.composition ?? {};
 	registerArtefactConfigurationCommand(
 		pi,
 		settings,
@@ -115,6 +118,14 @@ export function registerNativePiAuthoring(
 			}
 			return runtime.backupAppData(ctx, input, present);
 		},
+		(ctx, input, present) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.removeAppData(ctx, input, present);
+		},
+		options.presentAppDataRemoval,
 		(ctx) => {
 			const runtime = lifecycle.current();
 			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
@@ -123,7 +134,6 @@ export function registerNativePiAuthoring(
 			return runtime.admitCaptureCleanup(ctx);
 		},
 	);
-	const appDataBackup = options.composition?.appDataBackup;
 	const staticPreview = options.composition?.staticPreview;
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
@@ -134,6 +144,10 @@ export function registerNativePiAuthoring(
 				...appDataBackup,
 				rename: appDataBackup?.rename ?? nodeAppDataBackupRename,
 				newOperationId: appDataBackup?.newOperationId ?? newOperationId,
+			},
+			appDataRemoval: {
+				...appDataRemoval,
+				newOperationId: appDataRemoval?.newOperationId ?? newOperationId,
 			},
 			staticPreview: {
 				...staticPreview,

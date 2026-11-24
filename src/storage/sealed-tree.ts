@@ -40,7 +40,7 @@ interface CheckedEntry extends TreeEntry {
 
 export function checkTreeCancellation(path: string, signal?: Readonly<AbortSignal>): void {
 	if (signal?.aborted === true) {
-		throw new LockCancelledError(path);
+		throw new LockCancelledError(path, signal);
 	}
 }
 

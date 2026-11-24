@@ -3,15 +3,29 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { ArtefactId } from "../api/types.ts";
+import type { ArtefactId, OperationId } from "../api/types.ts";
 import {
+	activeAppData,
+	APP_DATA_FIRST_RETIREMENT_OVERHEAD_BYTES,
 	APP_DATA_LIMITS,
-	appDataIncarnation,
+	AppDataConflictError,
+	appDataNextRetirementFits,
 	AppDataQuotaError,
-	decodeAppDataState,
+	appDataStateByteLimit,
+	appDataStateDecoder,
 	prepareAppDataMutation,
+	prepareAppDataRemoval,
+	replayAppDataRemoval,
 } from "../domain/app-data.ts";
-import type { AppDataMutation, AppDataReceipt, AppDataState } from "../domain/app-data.ts";
+import type {
+	ActiveAppData,
+	AppDataMutation,
+	AppDataReceipt,
+	AppDataRemovalOperation,
+	AppDataRemovalReceipt,
+	AppDataState,
+	AppDataStateDecoder,
+} from "../domain/app-data.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { AtomicFileError, hasFileErrorCode, isAtomicFileFailure } from "./atomic-errors.ts";
@@ -19,7 +33,7 @@ import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIdentityStat, AtomicFileIo } from "./atomic-file-io.ts";
 import { finaliseAtomicText, readAtomicText } from "./atomic-file.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
-import { errorCause, LockCancelledError, StorageIoError } from "./errors.ts";
+import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedEntryLimitError } from "./managed-descendants.ts";
 import type { ManagedDirectory, ManagedDirectoryIo } from "./managed-descendants.ts";
@@ -44,10 +58,43 @@ interface AppDataFileIdentity {
 	readonly inode: bigint;
 }
 
-interface AppDataSnapshot {
-	readonly state: AppDataState;
+interface AppDataSnapshot extends AppDataStateDecoder {
 	readonly identity: AppDataFileIdentity;
 	readonly bytes: number;
+	readonly digest: string;
+}
+
+export type AppDataRemovalPreview =
+	| { readonly status: "missing" }
+	| { readonly status: "replayed"; readonly receipt: AppDataRemovalReceipt; readonly releaseFailure?: Readonly<Error> }
+	| { readonly status: "unconfirmed"; readonly receipt: AppDataRemovalReceipt; readonly digest: string };
+
+export interface AppDataRemovalResult {
+	readonly status: "removed" | "replayed";
+	readonly receipt: AppDataRemovalReceipt;
+}
+
+interface AppDataRemovalObserver {
+	readonly committed: (result: AppDataRemovalResult) => void;
+	readonly releaseFailed: (error: Readonly<Error>) => void;
+}
+
+export class AppDataRemovalBusyError extends Error {
+	override readonly name = "AppDataRemovalBusyError";
+
+	constructor(cause: Readonly<LockTimeoutError>) {
+		super("Application data removal fence is busy", { cause });
+	}
+}
+
+export class AppDataRemovalUncertainError extends AggregateError {
+	override readonly name = "AppDataRemovalUncertainError";
+	readonly operationId: OperationId;
+
+	constructor(operationId: OperationId, rename: Readonly<Error>, proof: Readonly<Error>) {
+		super([rename, proof], "Application data removal could not be verified", { cause: rename });
+		this.operationId = operationId;
+	}
 }
 
 function sameIdentity(left: AppDataFileIdentity | undefined, right: AppDataFileIdentity | undefined): boolean {
@@ -72,7 +119,7 @@ function checkCancellation(path: string, signal?: Readonly<AbortSignal>): void {
 	}
 }
 
-/** Take the root lifetime admission before the artefact data fence. Do not nest a publication or reference fence. */
+/** Take root admission before the data fence. Only removal enters with the canonical operations writer fence held. */
 export class AppDataStore {
 	readonly #root: StoreRoot;
 	readonly #options: AppDataStoreOptions;
@@ -95,7 +142,7 @@ export class AppDataStore {
 		this.#reader =
 			options.reader ??
 			new CheckedJsonRecordReader({
-				maximumBytes: this.#stateBytes,
+				maximumBytes: this.#stateBytes + APP_DATA_FIRST_RETIREMENT_OVERHEAD_BYTES,
 				failure: (_kind, path, cause) =>
 					new StorageRecordError(
 						path,
@@ -107,7 +154,7 @@ export class AppDataStore {
 	read<Value>(
 		artefactId: ArtefactId,
 		recheck: () => void,
-		select: (state: AppDataState | undefined) => Value,
+		select: (state: ActiveAppData | undefined) => Value,
 		signal?: Readonly<AbortSignal>,
 	): Promise<Value> {
 		return this.#run(
@@ -117,10 +164,95 @@ export class AppDataStore {
 				const snapshot = await this.#read(namespace, artefactId, recheck, scope);
 				checkCancellation(namespace.directory.path, scope.signal);
 				recheck();
-				return select(snapshot?.state);
+				return select(activeAppData(snapshot?.decode()));
 			},
 			signal,
 		);
+	}
+
+	previewRemoval(
+		artefactId: ArtefactId,
+		operation: AppDataRemovalOperation,
+		recheck: () => void,
+		signal?: Readonly<AbortSignal>,
+		mode: "preview" | "receipt-only" = "preview",
+	): Promise<AppDataRemovalPreview> {
+		return this.#run(
+			artefactId,
+			async (namespace, scope): Promise<AppDataRemovalPreview> => {
+				const snapshot = await this.#read(namespace, artefactId, recheck, scope, "removal");
+				checkCancellation(namespace.directory.path, scope.signal);
+				recheck();
+				const replay = replayAppDataRemoval(snapshot?.evidence, operation);
+				if (replay !== undefined) {
+					return { status: "replayed", receipt: replay };
+				}
+				if (mode === "receipt-only" || snapshot === undefined) {
+					return { status: "missing" };
+				}
+				const state = snapshot.decode();
+				const active = activeAppData(state);
+				if (active === undefined) {
+					return { status: "missing" };
+				}
+				this.#stateText(prepareAppDataRemoval(state, active, operation, snapshot.digest));
+				return {
+					status: "unconfirmed",
+					digest: snapshot.digest,
+					receipt: {
+						operationId: operation.operationId,
+						incarnation: active.incarnation,
+						revision: active.receipts.length,
+						documentCount: active.documents.length,
+					},
+				};
+			},
+			signal,
+			(preview, releaseFailure) => (preview.status === "replayed" ? { ...preview, releaseFailure } : undefined),
+		);
+	}
+
+	/** The caller keeps root admission and owns the operations writer fence through this invocation. */
+	removeUnderOperationsFence(
+		artefactId: ArtefactId,
+		operation: AppDataRemovalOperation,
+		approvedDigest: string,
+		operationsFence: LockScope,
+		recheck: () => void,
+		observer: AppDataRemovalObserver,
+	): Promise<void> {
+		return this.#locked(artefactId, operationsFence, observer, async (namespace, scope) => {
+			const snapshot = await this.#read(namespace, artefactId, recheck, scope, "removal");
+			checkCancellation(namespace.directory.path, scope.signal);
+			recheck();
+			const replay = replayAppDataRemoval(snapshot?.evidence, operation, approvedDigest);
+			if (replay !== undefined) {
+				observer.committed({ status: "replayed", receipt: replay });
+				return;
+			}
+			if (snapshot === undefined) {
+				throw new AppDataConflictError("state");
+			}
+			const state = snapshot.decode();
+			const active = activeAppData(state);
+			if (active === undefined || snapshot.digest !== approvedDigest) {
+				throw new AppDataConflictError("state");
+			}
+			const next = prepareAppDataRemoval(state, active, operation, approvedDigest);
+			const { operationId } = operation;
+			const receipt: AppDataRemovalReceipt = {
+				operationId,
+				incarnation: active.incarnation,
+				revision: active.receipts.length,
+				documentCount: active.documents.length,
+			};
+			await this.#commit(namespace, snapshot.identity, this.#stateText(next), recheck, scope, {
+				operationId,
+				onInstalled: () => {
+					observer.committed({ status: "removed", receipt });
+				},
+			});
+		});
 	}
 
 	async usageCandidates(scope: LockScope): Promise<readonly ArtefactId[]> {
@@ -148,21 +280,17 @@ export class AppDataStore {
 
 	readUsageBytes(artefactId: ArtefactId, admission: LockScope): Promise<number> {
 		return this.#root.track(admission, () =>
-			this.#locked(
-				artefactId,
-				admission,
-				async (namespace, scope) => {
-					const { directory, name } = namespace;
-					const path = join(directory.path, name);
-					const snapshot = await this.#read(namespace, artefactId, () => {}, scope, "usage");
-					checkCancellation(path, scope.signal);
-					if (!snapshot) {
-						throw new StorageRecordError(path, new InputValidationError("Application data state disappeared"));
-					}
-					return snapshot.bytes;
-				},
-				true,
-			),
+			this.#locked(artefactId, admission, "usage", async (namespace, scope) => {
+				const { directory, name } = namespace;
+				const path = join(directory.path, name);
+				const snapshot = await this.#read(namespace, artefactId, () => {}, scope, "usage");
+				checkCancellation(path, scope.signal);
+				if (!snapshot) {
+					throw new StorageRecordError(path, new InputValidationError("Application data state disappeared"));
+				}
+				snapshot.decode();
+				return snapshot.bytes;
+			}),
 		);
 	}
 
@@ -179,30 +307,35 @@ export class AppDataStore {
 				const { directory } = namespace;
 				recheck();
 				const snapshot = await this.#read(namespace, artefactId, recheck, scope);
-				const stored = snapshot?.state;
 				checkCancellation(directory.path, scope.signal);
 				recheck();
-				const state = stored ?? {
-					schemaVersion: 1,
-					storageId: this.#root.identity.storageId,
-					artefactId,
-					incarnation: appDataIncarnation((this.#options.newIncarnation ?? randomUUID)()),
-					documents: [],
-					receipts: [],
-				};
-				const { receipt, next } = prepareAppDataMutation(state, stored?.incarnation, authorityScope, mutation);
-				if (!next) {
-					return receipt;
+				const { receipt, next } = prepareAppDataMutation(
+					snapshot?.decode(),
+					{ storageId: this.#root.identity.storageId, artefactId },
+					this.#options.newIncarnation ?? randomUUID,
+					authorityScope,
+					mutation,
+				);
+				if (next !== undefined) {
+					const text = this.#stateText(next);
+					if (!appDataNextRetirementFits(next, this.#stateBytes)) {
+						throw new AppDataQuotaError("state-bytes", this.#stateBytes);
+					}
+					await this.#commit(namespace, snapshot?.identity, text, recheck, scope);
 				}
-				const text = JSON.stringify(next);
-				if (Buffer.byteLength(text, "utf8") > this.#stateBytes) {
-					throw new AppDataQuotaError("state-bytes", this.#stateBytes);
-				}
-				await this.#commit(namespace, snapshot?.identity, text, recheck, scope);
 				return receipt;
 			},
 			signal,
 		);
+	}
+
+	#stateText(state: AppDataState): string {
+		const text = JSON.stringify(state);
+		const maximum = appDataStateByteLimit(state, this.#stateBytes);
+		if (Buffer.byteLength(text, "utf8") > maximum) {
+			throw new AppDataQuotaError("state-bytes", maximum);
+		}
+		return text;
 	}
 
 	async #commit(
@@ -211,6 +344,7 @@ export class AppDataStore {
 		text: string,
 		recheck: () => void,
 		scope: LockScope,
+		removal?: { readonly operationId: OperationId; readonly onInstalled: () => void },
 	): Promise<void> {
 		const { directory, name } = namespace;
 		const { io = nodeAtomicFileIo, rename = nodeAtomicMetadataIo.rename } = this.#options;
@@ -238,7 +372,6 @@ export class AppDataStore {
 			beforeIo();
 		}
 		const commit: { staged?: AppDataFileIdentity; renameFailure?: Error } = {};
-		let recovery: { readonly staged: AppDataFileIdentity; readonly primary: Error } | undefined = undefined;
 		try {
 			await finaliseAtomicText(
 				directory.path,
@@ -284,15 +417,85 @@ export class AppDataStore {
 				},
 				io,
 			);
-			return;
 		} catch (error) {
 			const { renameFailure, staged } = commit;
-			if (!renameFailure || !staged || !isAtomicFileFailure(error, renameFailure)) {
+			if (!renameFailure || !staged) {
 				throw error;
 			}
-			recovery = { staged, primary: errorCause(error) };
+			const primary = errorCause(error);
+			const renameOnly = isAtomicFileFailure(primary, renameFailure);
+			if (removal !== undefined) {
+				const [proof] = await Promise.allSettled([
+					this.#checkRemovalRenameOutcome(namespace, previous, text, staged, io),
+				]);
+				if (proof.status === "rejected") {
+					throw new AppDataRemovalUncertainError(removal.operationId, primary, errorCause(proof.reason));
+				}
+				if (proof.value === "not-installed") {
+					throw primary;
+				}
+				removal.onInstalled();
+				if (!renameOnly) {
+					throw primary;
+				}
+				return;
+			}
+			if (!renameOnly) {
+				throw primary;
+			}
+			return this.#recoverMutationRename(namespace, text, staged, io, primary);
 		}
-		const { primary, staged } = recovery;
+		removal?.onInstalled();
+	}
+
+	async #checkRemovalRenameOutcome(
+		{ directory, name }: AppDataNamespace,
+		previous: AppDataFileIdentity | undefined,
+		text: string,
+		staged: AppDataFileIdentity,
+		io: AtomicFileIo,
+	): Promise<"installed" | "not-installed"> {
+		const path = join(directory.path, name);
+		await directory.verify();
+		const current = this.#fileIdentity(path);
+		if (sameIdentity(current, previous)) {
+			// Cooperating writers cannot replace the checked source while the data fence is held.
+			return "not-installed";
+		}
+		if (!sameIdentity(current, staged)) {
+			throw new UnsafeStoreEntryError(path);
+		}
+		const installed = await readAtomicText(
+			directory.path,
+			name,
+			Buffer.byteLength(text, "utf8"),
+			{
+				checkOpened: async (handle) => {
+					if (!sameIdentity(privateFileIdentity(path, await handle.statBigInt()), staged)) {
+						throw new UnsafeStoreEntryError(path);
+					}
+				},
+			},
+			io,
+		);
+		await directory.verify();
+		this.#requireIdentity(path, staged);
+		if (installed.status !== "found" || installed.text !== text) {
+			throw new StorageRecordError(
+				path,
+				new InputValidationError("Installed application data differs from the staged removal"),
+			);
+		}
+		return "installed";
+	}
+
+	async #recoverMutationRename(
+		namespace: AppDataNamespace,
+		text: string,
+		staged: AppDataFileIdentity,
+		io: AtomicFileIo,
+		primary: Readonly<Error>,
+	): Promise<void> {
 		const [proof] = await Promise.allSettled([this.#provesInstallation(namespace, text, staged, io)]);
 		if (proof.status === "rejected") {
 			throw new AggregateError(
@@ -302,7 +505,7 @@ export class AppDataStore {
 			);
 		}
 		if (!proof.value) {
-			throw primary;
+			throw errorCause(primary);
 		}
 	}
 
@@ -358,7 +561,7 @@ export class AppDataStore {
 		artefactId: ArtefactId,
 		recheck: () => void,
 		scope: LockScope,
-		purpose?: "usage",
+		purpose?: "usage" | "removal",
 	): Promise<AppDataSnapshot | undefined> {
 		const { directory, name } = namespace;
 		const path = join(directory.path, name);
@@ -392,7 +595,7 @@ export class AppDataStore {
 			this.#reader.read(directory, name, {
 				signal: scope.signal,
 				requireAdmission,
-				...(purpose === "usage" ? { includeFileIdentity: true } : {}),
+				...(purpose === undefined ? {} : { includeFileIdentity: true }),
 			}),
 		).catch((error: unknown) => {
 			if (
@@ -410,14 +613,26 @@ export class AppDataStore {
 			throw new StorageIoError(path, errorCause(error));
 		});
 		await verify({ device: String(identity.device), inode: String(identity.inode) });
-		if (purpose === "usage" && !sameIdentity(identity, record.fileIdentity)) {
+		if (purpose !== undefined && !sameIdentity(identity, record.fileIdentity)) {
 			throw new UnsafeStoreEntryError(path);
 		}
 		try {
+			const { evidence, decode } = appDataStateDecoder(record.value, this.#root.identity.storageId, artefactId);
+			if (record.bytes > appDataStateByteLimit(evidence, this.#stateBytes)) {
+				throw new InputValidationError("Oversized application data state");
+			}
 			return {
-				state: decodeAppDataState(record.value, this.#root.identity.storageId, artefactId),
+				evidence,
 				identity,
 				bytes: record.bytes,
+				digest: record.digest,
+				decode: () => {
+					try {
+						return decode();
+					} catch (error) {
+						throw new StorageRecordError(path, errorCause(error));
+					}
+				},
 			};
 		} catch (error) {
 			throw new StorageRecordError(path, errorCause(error));
@@ -428,16 +643,23 @@ export class AppDataStore {
 		artefactId: ArtefactId,
 		use: (namespace: AppDataNamespace, scope: LockScope) => Promise<Value>,
 		signal?: Readonly<AbortSignal>,
+		recoverReleaseFailure?: (value: Value, failure: Readonly<Error>) => Value | undefined,
 	): Promise<Value> {
-		return this.#root.run((admission) => this.#locked(artefactId, admission, use), signal);
+		return this.#root.run(
+			(admission) => this.#locked(artefactId, admission, "standard", use, recoverReleaseFailure),
+			signal,
+		);
 	}
 
 	async #locked<Value>(
 		artefactId: ArtefactId,
 		admission: LockScope,
+		mode: "standard" | "usage" | Pick<AppDataRemovalObserver, "releaseFailed">,
 		use: (namespace: AppDataNamespace, scope: LockScope) => Promise<Value>,
-		existingOnly = false,
+		recoverReleaseFailure?: (value: Value, failure: Readonly<Error>) => Value | undefined,
 	): Promise<Value> {
+		const existingOnly = mode === "usage";
+		const removal = typeof mode === "object" ? mode : undefined;
 		const { directoryIo } = this.#options;
 		const directory = this.#root.managedDirectory("appData", directoryIo);
 		const locks = this.#root.managedDirectory("locks", directoryIo);
@@ -454,10 +676,38 @@ export class AppDataStore {
 		if (existingOnly && !verify) {
 			throw new UnsafeStoreEntryError(path);
 		}
-		const lock = await this.#root.locks.acquire(path, {
-			...(admission.signal ? { signal: admission.signal } : {}),
-			...(existingOnly ? { existingOnly } : {}),
-		});
+		// Removal already holds the publication writer fence; never wait for a data writer under it.
+		const lock = await this.#root.locks
+			.acquire(path, {
+				...(admission.signal ? { signal: admission.signal } : {}),
+				...(existingOnly ? { existingOnly } : {}),
+				...(removal === undefined ? {} : { waitMs: 0 }),
+			})
+			.catch((error: unknown) => {
+				if (removal === undefined) {
+					throw error;
+				}
+				if (error instanceof LockTimeoutError && error.waitMs === 0) {
+					throw new AppDataRemovalBusyError(error);
+				}
+				// Kernel acquisition pairs its primary error with a failed close of the same descriptor.
+				if (error instanceof AggregateError && error.errors.length === 2) {
+					const failures: readonly unknown[] = error.errors;
+					const [primary, cleanup] = failures;
+					if (
+						primary instanceof LockTimeoutError &&
+						primary.waitMs === 0 &&
+						primary.path === path &&
+						error.cause === primary &&
+						cleanup instanceof StorageIoError &&
+						cleanup.path === path
+					) {
+						removal.releaseFailed(cleanup);
+						throw new AppDataRemovalBusyError(primary);
+					}
+				}
+				throw error;
+			});
 		const [work] = await Promise.allSettled([
 			Promise.try(() =>
 				lock.run(async (scope) => {
@@ -469,19 +719,25 @@ export class AppDataStore {
 			),
 		]);
 		const [release] = await Promise.allSettled([Promise.try(() => lock.close())]);
-		if (work.status === "rejected") {
-			const primary = errorCause(work.reason);
-			if (release.status === "rejected") {
-				throw new AggregateError(
-					[primary, errorCause(release.reason)],
-					"Application data work and fence release failed",
-					{ cause: primary },
-				);
-			}
-			throw primary;
-		}
 		if (release.status === "rejected") {
-			throw errorCause(release.reason);
+			const failure = errorCause(release.reason);
+			if (removal !== undefined) {
+				removal.releaseFailed(failure);
+			} else if (work.status === "rejected") {
+				const primary = errorCause(work.reason);
+				throw new AggregateError([primary, failure], "Application data work and fence release failed", {
+					cause: primary,
+				});
+			} else {
+				const recovered = recoverReleaseFailure?.(work.value, failure);
+				if (recovered !== undefined) {
+					return recovered;
+				}
+				throw failure;
+			}
+		}
+		if (work.status === "rejected") {
+			throw errorCause(work.reason);
 		}
 		return work.value;
 	}

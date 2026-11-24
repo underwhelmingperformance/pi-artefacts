@@ -386,14 +386,20 @@ export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 		if (!Number.isFinite(waitMs) || waitMs < 0 || waitMs > 2_147_483_647) {
 			throw new RangeError("Lock waitMs must be between 0 and 2147483647");
 		}
-		const wait: LockWait = { waitMs, deadline: this.#io.now() + waitMs, signal: options.signal };
+		const wait: LockWait = { waitMs, deadline: waitMs === 0 ? 0 : this.#io.now() + waitMs, signal: options.signal };
 		checkCancelled(path, wait.signal);
 		const admitted = await this.#path(path);
 		const { path: canonical } = admitted;
+		checkCancelled(canonical, wait.signal);
+		if (waitMs === 0 && this.#turns.has(canonical)) {
+			throw new LockTimeoutError(canonical, waitMs);
+		}
 		const { ready, release } = this.#enqueue(canonical);
 		let handle: KernelLockHandle | undefined = undefined;
 		try {
-			await this.#waitForTurn(ready, canonical, wait);
+			if (waitMs > 0) {
+				await this.#waitForTurn(ready, canonical, wait);
+			}
 			checkCancelled(canonical, wait.signal);
 			await verifyParent(admitted, this.#io);
 			const flags = constants.O_RDWR | constants.O_NOFOLLOW | (options.existingOnly === true ? 0 : constants.O_CREAT);
@@ -448,6 +454,9 @@ export class KernelLocks implements KernelLockProvider, ExistingLockProbe {
 			}
 			if (this.#nativeLocks.tryLock(handle.fd)) {
 				return;
+			}
+			if (waitMs === 0) {
+				throw new LockTimeoutError(path, waitMs);
 			}
 			const remaining = deadline - this.#io.now();
 			if (remaining <= 0) {
@@ -584,6 +593,6 @@ async function verifyInode(path: string, handle: Readonly<KernelLockHandle>, io:
 
 function checkCancelled(path: string, signal: Readonly<AbortSignal> | undefined): void {
 	if (signal?.aborted === true) {
-		throw new LockCancelledError(path);
+		throw new LockCancelledError(path, signal);
 	}
 }

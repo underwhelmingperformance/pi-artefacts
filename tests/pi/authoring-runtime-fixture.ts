@@ -168,6 +168,9 @@ export async function authoringRuntimeFixture(
 						const lifecycleOptions: Parameters<typeof registerPiAuthoringLifecycle>[1] = {
 							workspaceId: "workspace",
 							composition: {
+								...(options.composition?.appDataRemoval === undefined
+									? {}
+									: { appDataRemoval: options.composition.appDataRemoval }),
 								createService: (root, createOptions) => {
 									const supplied = options.composition?.createService;
 									if (supplied) {

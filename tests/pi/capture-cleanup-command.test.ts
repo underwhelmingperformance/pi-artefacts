@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
-import type { ExtensionUIContext, InteractiveModeOptions } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isKittyProtocolActive, setKittyProtocolActive } from "@earendil-works/pi-tui";
 import type { KeybindingsConfig } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
@@ -45,6 +45,7 @@ import { StoreRoot } from "../../src/storage/store-root.ts";
 import { draftCopyGate, draftCopySource } from "../storage/draft-copy-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+import { captureTerminal } from "./interactive-terminal-fixture.ts";
 
 const altKeyLabel = process.platform === "darwin" ? "option" : "alt";
 const fixtures: Awaited<ReturnType<typeof authoringRuntimeFixture>>[] = [];
@@ -147,50 +148,6 @@ async function fixture(
 }
 
 function noEffect() {}
-
-function captureTerminal(columns: number, rows: number, kittyProtocolActive = false) {
-	const handlers: { input?: (data: string) => void; write?: (frame: string) => void } = {};
-	const terminal: NonNullable<InteractiveModeOptions["terminal"]> = {
-		columns,
-		rows,
-		kittyProtocolActive,
-		start: (input) => {
-			handlers.input = input;
-		},
-		stop: noEffect,
-		drainInput: () => Promise.resolve(),
-		write: (data) => {
-			handlers.write?.(data);
-		},
-		moveBy: noEffect,
-		hideCursor: noEffect,
-		showCursor: noEffect,
-		clearLine: noEffect,
-		clearFromCursor: noEffect,
-		clearScreen: noEffect,
-		setTitle: noEffect,
-		setProgress: noEffect,
-		setProgramStatus: noEffect,
-	};
-	return {
-		terminal,
-		input: (data: string) => {
-			assert.ok(handlers.input);
-			handlers.input(data);
-		},
-		frame: (match: (frame: string) => boolean, options?: { readonly raw?: boolean }) => {
-			const seen = Promise.withResolvers<string>();
-			handlers.write = (data) => {
-				const frame = options?.raw === true ? data : stripVTControlCharacters(data.replaceAll(/\[\d+;\d+H/gu, "$&\n"));
-				if (match(frame)) {
-					delete handlers.write;
-					seen.resolve(frame);
-				}
-			};
-			return seen.promise;
-		},
-	};
-}
 
 async function sortedEntries(path: string) {
 	const entries = await readdir(path);

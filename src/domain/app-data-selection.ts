@@ -1,5 +1,5 @@
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
-import type { BindingId, Generation, VersionRef } from "../api/types.ts";
+import type { BindingId, Generation, OperationId, VersionRef } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 
 export interface AppDataSelection {
@@ -19,5 +19,28 @@ export function appDataInspectionSelection(input: unknown): AppDataSelection {
 			throw new InputValidationError("Invalid application data inspection selection");
 		}
 		return { bindingId: binding.value, expectedBindingGeneration: generation.value, ref: parsed.value };
+	});
+}
+
+export function appDataOperationId(value: unknown): OperationId {
+	const id = parseIdentifier("operation", typeof value === "string" && value.length === 46 ? value : undefined);
+	if (!id.ok) {
+		throw new InputValidationError("Invalid application data operation identifier");
+	}
+	return id.value;
+}
+
+export function appDataOperationRequest(input: unknown): {
+	readonly selection: AppDataSelection;
+	readonly operationId?: OperationId;
+} {
+	return validateInput(() => {
+		const selectionFields = ["bindingId", "expectedBindingGeneration", "ref"];
+		const fields = fixedDataFields(input, [selectionFields, [...selectionFields, "operationId"]]);
+		const operationId = fields.has("operationId") ? appDataOperationId(fields.get("operationId")) : undefined;
+		const selection = appDataInspectionSelection(
+			Object.fromEntries(selectionFields.map((field) => [field, fields.get(field)])),
+		);
+		return { selection, ...(operationId === undefined ? {} : { operationId }) };
 	});
 }

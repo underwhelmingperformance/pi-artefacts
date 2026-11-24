@@ -1119,6 +1119,33 @@ describe("kernel locks", () => {
 		});
 	});
 
+	it("acquires a free lock and rejects an occupied canonical turn without a zero-wait timer", async () => {
+		await temporaryDirectory(async (directory, dependencies) => {
+			const io = vi.mocked(dependencies);
+			const timer = io.delay.mockResolvedValue();
+			try {
+				const parent = await realpath(directory);
+				const alias = join(parent, "alias");
+				await symlink(parent, alias);
+				const path = join(parent, "no-wait.lock");
+				const locks = new KernelLocks(probeFilesystem, native, io);
+				await locks.withLock(path, { waitMs: 0 }, async () => {
+					await expect(locks.acquire(join(alias, "no-wait.lock"), { waitMs: 0 })).rejects.toStrictEqual(
+						new LockTimeoutError(path, 0),
+					);
+					expect(timer.mock.calls).toStrictEqual([]);
+					await expect(new KernelLocks().probe(path)).resolves.toBe("held");
+				});
+				await expect(
+					locks.withLock(join(alias, "no-wait.lock"), { waitMs: 0 }, () => Promise.resolve("reacquired")),
+				).resolves.toBe("reacquired");
+				expect(timer.mock.calls).toStrictEqual([]);
+			} finally {
+				timer.mockReset();
+			}
+		});
+	});
+
 	it("bounds a contended native wait by its deadline", async () => {
 		await temporaryDirectory(async (directory, dependencies) => {
 			const io = vi.mocked(dependencies);

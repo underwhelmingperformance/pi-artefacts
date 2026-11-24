@@ -163,14 +163,15 @@ journals, it checks permanent allocations once per artefact, using the allocatio
 KiB per claim. The report also caps allocation inspection at 4,096 entries across artefacts (or the operation entry
 limit when lower), including claims without journals and temporary staging files, even for narrower scopes. Application
 data discovery admits up to 4,096 directory entries, including scratch and unrelated names, and up to 128 canonical
-states of at most 256 KiB each across all origins. Each discovered state needs a checked headed manifest and an existing
-application data lock, including outside a narrower scope. Only canonical state contributes bytes. The scan creates no
-state or locks and leaves scratch untouched. Discovery checks the directory pathname before and after enumeration.
-Supported writers do not replace the app-data directory, and the scan does not authenticate the enumeration handle.
-State reads, draft scans and bundle scans run after releasing the operations fence, so the report is not an atomic
-snapshot across phases. Each request checks up to 32 distinct sealed library bundles with up to 200 files and 16 MiB of
-file bytes per bundle, plus their bounded descriptors. Missing, corrupt or over-budget evidence fails the whole report.
-Cancellation discards the result. The command does not write usage data or start a model turn.
+states across all origins. Each state is at most 256 KiB, plus up to 234 bytes for a first retirement with no live
+incarnation. Each discovered state needs a checked headed manifest and an existing application data lock, including
+outside a narrower scope. Only canonical state contributes bytes. The scan creates no state or locks and leaves scratch
+untouched. Discovery checks the directory pathname before and after enumeration. Supported writers do not replace the
+app-data directory, and the scan does not authenticate the enumeration handle. State reads, draft scans and bundle scans
+run after releasing the operations fence, so the report is not an atomic snapshot across phases. Each request checks up
+to 32 distinct sealed library bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their bounded
+descriptors. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result. The
+command does not write usage data or start a model turn.
 
 This is not disk usage, published payload verification or a deletion estimate. Reviews, caches, exports, metadata
 outside the canonical operation journals and application data states, temporary files and trash are not measured.
@@ -591,7 +592,33 @@ selection must still be authorised. An installed backup reserves its ID for its 
 returns the original receipt without rereading the database, while using that ID for a different selection fails. An
 attempt that does not install a backup does not reserve the ID. There are at most 32 entries, including any stranded
 stages, with no eviction. Installation requires a native atomic no-replace rename on the admitted local filesystem. It
-does not promise power-loss durability. There is no restore or removal command.
+does not promise power-loss durability. There is no restore command.
+
+Use `/artefacts data-remove` with the same JSON selection to remove the entire live application database for an
+artefact. A fresh removal works only in the local native TUI while Pi is idle, from the originating binding for the
+exact current published version. It does not delete the publication, its assets or any backups. Removal retains
+operation metadata for safe retries; it is not a secure erase.
+
+Pi needs a desktop browser opener to launch the short-lived review. Check the artefact, version and binding before
+choosing **Remove application data** there. There is no terminal approval. Choose **Cancel** in the browser or **Cancel
+removal** in Pi to keep the data. After browser approval, you can still cancel in Pi until the final rename that
+replaces the database file. Cancellation cannot undo a committed removal. Closing the browser tab without a decision
+does not cancel the request immediately; the review expires after two minutes. If the review expires, Pi reports that
+nothing was removed in the originating TUI if it is still current. If the data or the checked selection changes while
+you review, the old approval cannot remove the new state. Read the outcome in the same Pi TUI, not in the browser
+acknowledgement. The review does not expose document keys or values, and the extension does not write the approval URL
+to the terminal or conversation.
+
+The review shows the retry operation ID. To check an uncertain result, rerun the exact selection with that
+`operationId`, or with the ID you supplied on the first attempt. A committed removal shows the same operation ID,
+incarnation, revision and document count in Pi. The same session and originating binding can receive or retry that
+receipt while the original selection is still current in the binding, even if another publication has advanced the head.
+The receipt does not show keys or values, grant live access, or affect recreated data. If no receipt matches, removal
+still requires the exact current published version and fresh browser approval for any live data.
+
+The live state and its retained receipts must fit within 256 KiB. After recreation, a write must also leave the next
+retirement within that bound. That size includes the new removal receipt and excludes the discarded documents. Only the
+first retirement may exceed 256 KiB, by up to 234 bytes. The store does not evict receipts to make room.
 
 The store creates an `app-data/` directory when it opens, even if no artefact uses the database. Earlier builds reject
 this directory as an unknown entry and cannot reopen the same root. Use a separate root if you need to run an earlier

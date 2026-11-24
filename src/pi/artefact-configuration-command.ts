@@ -11,20 +11,24 @@ import type {
 	ResolvedArtefactSettings,
 } from "../config/artefact-settings.ts";
 import { appDataBackupRequest } from "../domain/app-data-backup.ts";
-import { appDataInspectionSelection } from "../domain/app-data-selection.ts";
-import { AppDataConflictError } from "../domain/app-data.ts";
+import { appDataInspectionSelection, appDataOperationRequest } from "../domain/app-data-selection.ts";
+import { AppDataConflictError, AppDataQuotaError } from "../domain/app-data.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
+import { AppDataRemovalBusyError, AppDataRemovalUncertainError } from "../storage/app-data-store.ts";
+import { errorCause } from "../storage/errors.ts";
 import { ManagedEntryLimitError } from "../storage/managed-descendants.ts";
 import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
 import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
+import { AppDataRemovalAuthorityUnavailableError, AppDataRemovalCancelledError } from "./authoring-runtime.ts";
 import type {
 	AdmittedCaptureCleanup,
 	AppDataBackupPresentation,
 	AppDataInspectionPresentation,
+	AppDataRemovalPresentation,
 } from "./authoring-runtime.ts";
 import { captureCleanupCommand } from "./capture-cleanup-command.ts";
 import { publishedContentUsageCommand } from "./published-content-usage-command.ts";
@@ -261,6 +265,144 @@ async function appDataBackupCommand(
 	}
 }
 
+function appDataRemovalFailure(error: unknown): string {
+	if (error instanceof AppDataAuthorityError || error instanceof AppDataRemovalAuthorityUnavailableError) {
+		return error.message;
+	}
+	if (error instanceof AppDataRemovalBusyError) {
+		return "Application data is busy. Retry removal when it is idle.";
+	}
+	if (error instanceof AppDataQuotaError) {
+		return "Application data cannot be removed because there is not enough capacity to retain its operation history.";
+	}
+	if (error instanceof AppDataRemovalUncertainError) {
+		return `Application data removal could not be verified. Retry the exact selection with operation ID ${error.operationId}.`;
+	}
+	if (error instanceof AppDataConflictError) {
+		return error.kind === "operation"
+			? "An application data removal already uses this operation ID for a different selection."
+			: "Application data changed. Request a new review before removing it.";
+	}
+	return "Application data could not be removed.";
+}
+
+async function appDataRemovalCommand(
+	args: string,
+	ctx: ReadonlyDeep<ExtensionCommandContext>,
+	remove: (input: unknown, present: AppDataRemovalPresentation) => Promise<void>,
+	present: AppDataRemovalPresentation["confirm"] | undefined,
+): Promise<void> {
+	if (ctx.mode !== "tui" || !ctx.hasUI) {
+		throw new ArtefactConfigurationCommandError("/artefacts data-remove requires the native TUI.");
+	}
+	const { ui, signal } = ctx;
+	if (signal?.aborted === true) {
+		return;
+	}
+	if (!ctx.isIdle()) {
+		ui.notify("Pi is busy. Retry /artefacts data-remove when Pi is idle.", "error");
+		return;
+	}
+	const isCurrentUi = (): boolean => {
+		try {
+			return ctx.mode === "tui" && ctx.hasUI && ctx.ui === ui && ctx.signal === signal && ctx.isIdle();
+		} catch {
+			// Released Pi invalidates context getters when it disposes the extension runner.
+			return false;
+		}
+	};
+	let request: ReturnType<typeof appDataOperationRequest> | undefined = undefined;
+	try {
+		request = validateInput(() => parseAppDataCommandInput(args, appDataOperationRequest));
+	} catch {
+		ui.notify(
+			"Use /artefacts data-remove <JSON object with bindingId, expectedBindingGeneration, ref {artefactId, version}, and optional operationId>.",
+			"error",
+		);
+		return;
+	}
+	const presentFailure = (error: unknown) => {
+		if (!(error instanceof AuthoringAdmissionError) && isCurrentUi()) {
+			ui.notify(appDataRemovalFailure(error), "error");
+		}
+	};
+	const { selection, operationId } = request;
+	const cancellation = new AbortController();
+	const dismissal = new AbortController();
+	const dialogSignal = signal === undefined ? dismissal.signal : AbortSignal.any([signal, dismissal.signal]);
+	let terminal: Promise<Readonly<Error> | undefined> = Promise.resolve(void 0);
+	try {
+		await remove(
+			{ ...selection, ...(operationId === undefined ? {} : { operationId }) },
+			{
+				isCurrentUi,
+				cancellation: cancellation.signal,
+				confirm: (approval) => {
+					if (present === undefined) {
+						throw new ArtefactConfigurationCommandError(
+							"No browser opener is configured for application data removal.",
+						);
+					}
+					// The terminal control outlives the browser form and its listener.
+					terminal = (async () => {
+						try {
+							await ui.select("Review application data removal in your browser", ["Cancel removal"], {
+								signal: dialogSignal,
+							});
+						} catch (error) {
+							if (dialogSignal.aborted && error === dialogSignal.reason) {
+								return void 0;
+							}
+							const selectorFailure = errorCause(error);
+							if (!dismissal.signal.aborted) {
+								cancellation.abort(selectorFailure);
+							}
+							return selectorFailure;
+						}
+						if (!dialogSignal.aborted) {
+							cancellation.abort(new AppDataRemovalCancelledError());
+						}
+						return void 0;
+					})();
+					return present(approval);
+				},
+				drainTerminal: () => {
+					dismissal.abort();
+					return terminal;
+				},
+				failure: presentFailure,
+				success: (outcome) => {
+					if (!isCurrentUi()) {
+						return;
+					}
+					const status = typeof outcome === "string" ? outcome : outcome.status;
+					const receipt = typeof outcome === "string" ? undefined : outcome.receipt;
+					const message = {
+						expired: "Application data removal review expired; nothing removed.",
+						missing: "Application data: missing; nothing removed",
+						removed: "Application data removed.",
+						replayed: "Application data removal already committed for this operation.",
+					}[status];
+					ui.notify(
+						receipt === undefined
+							? message
+							: [
+									message,
+									`Operation: ${receipt.operationId}`,
+									`Documents: ${receipt.documentCount}`,
+									`Incarnation: ${receipt.incarnation}`,
+									`Revision: ${receipt.revision}`,
+								].join("\n"),
+						"info",
+					);
+				},
+			},
+		);
+	} catch (error) {
+		presentFailure(error);
+	}
+}
+
 export function registerArtefactConfigurationCommand(
 	pi: Readonly<Pick<ExtensionAPI, "registerCommand" | "sendMessage">>,
 	settings: ArtefactSettings,
@@ -279,12 +421,18 @@ export function registerArtefactConfigurationCommand(
 		input: unknown,
 		present: AppDataBackupPresentation,
 	) => Promise<void>,
+	removeAppData: (
+		ctx: ReadonlyDeep<ExtensionCommandContext>,
+		input: unknown,
+		present: AppDataRemovalPresentation,
+	) => Promise<void>,
+	presentAppDataRemoval: AppDataRemovalPresentation["confirm"] | undefined,
 	admitCaptureCleanup: (ctx: ReadonlyDeep<ExtensionCommandContext>) => AdmittedCaptureCleanup,
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (text === "gallery" || text.startsWith("gallery ")) {
@@ -298,6 +446,16 @@ export function registerArtefactConfigurationCommand(
 			if (text === "data-backup" || text.startsWith("data-backup ")) {
 				await appDataBackupCommand(text.slice("data-backup".length).trim(), ctx, (input, present) =>
 					backupAppData(ctx, input, present),
+				);
+				return;
+			}
+			const dataRemove = "data-remove";
+			if (text === dataRemove || text.startsWith(`${dataRemove} `)) {
+				await appDataRemovalCommand(
+					text.slice(dataRemove.length).trim(),
+					ctx,
+					(input, present) => removeAppData(ctx, input, present),
+					presentAppDataRemoval,
 				);
 				return;
 			}

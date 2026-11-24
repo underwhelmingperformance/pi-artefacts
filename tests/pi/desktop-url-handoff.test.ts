@@ -70,7 +70,7 @@ function setup(
 		return child;
 	});
 	const controller = new AbortController();
-	const launch = (target = url, requireCurrent: () => void = () => {}) =>
+	const launch = (target = url, requireCurrent: () => void = () => {}, cancellationError?: () => Error) =>
 		handoffDesktopUrl(
 			target,
 			controller.signal,
@@ -88,6 +88,7 @@ function setup(
 			},
 			workspaceDirectory,
 			requireCurrent,
+			cancellationError,
 		);
 	return { child, spawn, spawned: spawned.promise, controller, launch, requests };
 }
@@ -343,6 +344,16 @@ describe("desktop URL handoff", () => {
 			unref: child.unref.mock.calls,
 			kill: child.kill.mock.calls,
 		}).toStrictEqual({ exitObservers: 0, unref: [[]], kill: [] });
+	});
+
+	it("preserves the caller's exact cancellation when abandoning a detached helper", async () => {
+		const { child, controller, launch, spawned } = setup();
+		const reason = new Error("Approval lifetime ended");
+		const pending = launch(url, undefined, () => reason);
+		await spawned;
+		controller.abort(reason);
+		await expect(pending).rejects.toBe(reason);
+		expect({ unref: child.unref.mock.calls, kill: child.kill.mock.calls }).toStrictEqual({ unref: [[]], kill: [] });
 	});
 
 	it("preserves a failed live admission check after spawn and closes the unused request pipe", async () => {

@@ -88,9 +88,16 @@ export class LockTimeoutError extends Error {
 export class LockCancelledError extends Error {
 	override readonly name = "LockCancelledError";
 	readonly path: string;
-	constructor(path: string) {
+	readonly #cancellationReason: unknown;
+
+	constructor(path: string, signal?: Readonly<AbortSignal>) {
 		super("Kernel lock acquisition cancelled");
 		this.path = path;
+		this.#cancellationReason = signal?.reason;
+	}
+
+	wasCancelledBy(reason: Readonly<Error>): boolean {
+		return this.#cancellationReason === reason;
 	}
 }
 

@@ -1,29 +1,65 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import { env, execPath, platform } from "node:process";
+import { env, execPath, platform, stderr } from "node:process";
 import { fileURLToPath } from "node:url";
 import { debuglog } from "node:util";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { handoffDesktopUrl } from "./pi/desktop-url-handoff.ts";
+import { DesktopHandoffError, handoffDesktopUrl } from "./pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "./pi/desktop-url-handoff.ts";
 import { registerNativePiAuthoring } from "./pi/native-authoring.ts";
+import { createNodeRemovalApprovalPresenter } from "./server/node-removal-approval.ts";
+import type { RemovalApprovalHost } from "./server/removal-approval.ts";
+import type { StoreRootOptions } from "./storage/store-root.ts";
 
-export function createStandaloneArtefacts(handoff: DesktopHandoffDependencies, getAgentDir?: () => string) {
+interface StandaloneArtefactOptions {
+	readonly storeOptions?: StoreRootOptions;
+	readonly writeDiagnostic?: (message: string) => void;
+}
+
+function writeLocalDiagnostic(message: string): void {
+	stderr.write(`pi-artefacts: ${message}\n`);
+}
+
+export function createStandaloneArtefacts(
+	handoff: DesktopHandoffDependencies,
+	getAgentDir?: () => string,
+	{ storeOptions, writeDiagnostic = writeLocalDiagnostic }: StandaloneArtefactOptions = {},
+) {
 	return (pi: Readonly<ExtensionAPI>) => {
 		let workspace: string | undefined = void 0;
 		pi.on("session_start", (_event, ctx) => {
 			workspace = ctx.cwd;
 		});
+		const open: RemovalApprovalHost["open"] = (url, signal, requireCurrent) =>
+			handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent);
 		return registerNativePiAuthoring(pi, {
 			...(getAgentDir === undefined ? {} : { getAgentDir }),
+			...(storeOptions === undefined ? {} : { storeOptions }),
 			composition: {
-				staticPreview: {
-					launch: (url, signal, requireCurrent) => handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent),
+				staticPreview: { launch: open },
+				appDataRemoval: {
+					onDiagnostic: () => {
+						writeDiagnostic("Application data removal reported an internal diagnostic.");
+					},
 				},
 			},
+			presentAppDataRemoval: createNodeRemovalApprovalPresenter({
+				open: (url, signal, requireCurrent) =>
+					handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent, () => {
+						const reason: unknown = signal.reason;
+						return Error.isError(reason) ? reason : new DesktopHandoffError("cancelled");
+					}),
+				monotonicNow: () => performance.now(),
+				scheduleExpiry: (expire, delayMs) => {
+					const timer = setTimeout(expire, delayMs);
+					return () => {
+						clearTimeout(timer);
+					};
+				},
+			}),
 		});
 	};
 }
