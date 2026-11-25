@@ -600,7 +600,86 @@ build. The extension does not migrate existing data between roots.
 ## Node contract
 
 Import types and discovery helpers from `pi-artefacts/contract` in Node or TypeScript. This import does not require Pi,
-open storage or start a runtime. A Pi runtime must register an offer before discovery can return a client.
+open storage or start a runtime. The packaged Pi extension registers native tools and commands, not a v1 offer. The
+example below needs a host that supplies a v1 offer on the shared event bus (for example, `pi.events` in Pi 1.5.0).
+`discover` returns a promise, but only accepts offers made synchronously during the `DISCOVER` event. It checks offer
+compatibility, not provider identity.
+
+Pass a chosen writable binding for an artefact with no published head. The example omits `base_version` to assert that
+condition. For a later publication, set `base_version` to the expected catalogue head version, not the binding's
+selected version. Supply a `save` callback that persists the exact request, operation ID, session ID and consumer ID
+before publication. Record the host's backing store and use the host's branch information to identify the originating
+branch for recovery.
+
+```ts
+import type { BindingId, EventBusLike, OperationId, PublishInput, Result } from "pi-artefacts/contract";
+import { discover, newOperationId } from "pi-artefacts/contract";
+
+interface SavedPublication {
+  readonly request: PublishInput;
+  readonly operationId: OperationId;
+  readonly sessionId: string;
+  readonly consumerId: string;
+}
+
+function checked<T>(result: Result<T>): T {
+  if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`, { cause: result.error });
+  return result.value;
+}
+
+export async function publishFirstVersion(
+  bus: EventBusLike,
+  bindingId: BindingId,
+  save: (publication: SavedPublication) => Promise<void>,
+) {
+  const offer = checked(await discover(bus));
+  const client = checked(offer.connect({ consumerId: "example-publisher" }));
+  try {
+    const limit = 20;
+    let cursor: string | undefined;
+    do {
+      const page = checked(await client.bindings({ limit, ...(cursor === undefined ? {} : { cursor }) }));
+      cursor = page.nextCursor;
+      const binding = page.items.find((item) => item.id === bindingId);
+      if (binding === undefined) continue;
+
+      const request: PublishInput = {
+        bindingId: binding.id,
+        expectedBindingGeneration: binding.generation,
+        versionDescription: "First publication",
+        source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Hello</h1>" } }] },
+      };
+      const operationId = newOperationId();
+      const { sessionId, consumerId } = client.context;
+      await save({ request, operationId, sessionId, consumerId });
+      const receipt = checked(await client.publish(request, { operationId }));
+      console.log("Committed version", receipt.version.ref);
+      if (receipt.registry.status === "pending") {
+        console.warn("Pi registry pending", receipt.registry.reason, receipt.registry.recordId);
+      }
+      return receipt;
+    } while (cursor !== undefined);
+    throw new Error("The binding is not available on this branch.");
+  } finally {
+    client.dispose();
+  }
+}
+```
+
+`publish` success returns the committed publication receipt even when the Pi registry is pending. For `transition`, wait
+until Pi is idle. For `stale-branch`, return to the originating branch. For `append-failed`, consult the provider's
+diagnostics if available. `unrecorded` means inspection did not observe a matching registry record. None of these
+reasons calls for publishing a new version.
+
+If the outcome is uncertain, reconnect to the same backing store, session and consumer. Inspect
+`client.operation(operationId)` and use the receipt if the publication committed. Before retrying `publish` or calling
+`client.reconcile(operationId)`, verify that the originating branch is active. If the first call never reserved the
+operation ID, a retry can start a new publication on the active branch. For an exact retry, reuse the saved request and
+operation ID. Do not rerun the example to generate a new ID.
+
+Dispose the client on exit. If a longer-lived client's signal aborts or a call returns `stale_runtime`, dispose it and
+rediscover before doing more work. Start paging again without the old cursor when the client or binding snapshot
+changes.
 
 ## Offline library catalogue
 
