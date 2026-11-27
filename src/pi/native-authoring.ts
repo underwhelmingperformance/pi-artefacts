@@ -8,6 +8,7 @@ import { newOperationId } from "../api/identifiers.ts";
 import { ArtefactSettings } from "../config/artefact-settings.ts";
 import type { ArtefactSettingsContext, ArtefactSettingsIo } from "../config/artefact-settings.ts";
 import { nativeArtefactSettingsIo } from "../config/native-settings-io.ts";
+import type { AppDataGrantApprovalPresenter } from "../server/app-data-grant-approval.ts";
 import { startNodeGallery, startNodeInertPreview } from "../server/node-inert-preview.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
@@ -15,6 +16,7 @@ import { nodeAppDataBackupRename } from "../storage/app-data-backup-rename.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
 import { registerArtefactConfigurationCommand } from "./artefact-configuration-command.ts";
+import { registerArtefactDataTool } from "./artefact-data-tool.ts";
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
@@ -33,6 +35,7 @@ export interface NativePiAuthoringOptions extends Omit<
 		readonly staticPreview?: Partial<StaticPreviewDependencies>;
 	};
 	readonly presentAppDataRemoval?: AppDataRemovalPresentation["confirm"];
+	readonly presentAppDataGrant?: AppDataGrantApprovalPresenter;
 	readonly workspaceId?: string;
 	readonly storageRoot?: string;
 	readonly getAgentDir?: () => string;
@@ -126,6 +129,14 @@ export function registerNativePiAuthoring(
 			return runtime.removeAppData(ctx, input, present);
 		},
 		options.presentAppDataRemoval,
+		(ctx, input, present) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.grantAgentAppData(ctx, input, present);
+		},
+		options.presentAppDataGrant,
 		(ctx) => {
 			const runtime = lifecycle.current();
 			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
@@ -185,6 +196,13 @@ export function registerNativePiAuthoring(
 			}
 			return admission;
 		},
+	});
+	registerArtefactDataTool(pi, (ctx) => {
+		const runtime = lifecycle.current();
+		if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		return runtime;
 	});
 	return lifecycle;
 }

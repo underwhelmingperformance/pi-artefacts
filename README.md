@@ -575,6 +575,22 @@ Use `/artefacts data` in the native TUI to inspect metadata for an originating b
 `bindingId`, `expectedBindingGeneration` and an exact `ref` containing `artefactId` and `version`. The command displays
 metadata only. It does not append to the conversation or grant access to the page or agent.
 
+Set `app_data: true` when publishing with `artefact` to opt in. Omitting `app_data` preserves the checked previous
+head's setting and defaults to off on the first publication. Explicit `false` disables access without deleting records.
+Publication does not grant access.
+
+Use `/artefacts data-grant` with the same JSON selection from the idle native TUI. The selection must be the originating
+binding at the exact current published head with application data enabled. Pi opens a separate trusted local review page
+that shows the selection and warns that values read by the agent can enter the model context and Pi transcript. The page
+contains no document keys or values. Approve only in the browser; the terminal can only cancel. The review expires after
+two minutes.
+
+Once approved, the `artefact_data` tool can `get` one document by key with that exact `selection`. There is no agent
+query or write access, and authored pages do not gain any database capability. Only one grant is active at a time. The
+grant remains in memory and applies only to the original session, branch, binding generation and enabled published head.
+A new head, changed binding generation, branch navigation or reload requires fresh consent. An already admitted read can
+still finish after a later publication, but only for its original Pi run, after storage work has drained.
+
 Use `/artefacts data-backup` with the same JSON selection to save a consistent point-in-time copy when the originating
 binding is active and idle. The command does not change or publish the artefact or write to its live database. It saves
 an empty database if one exists; a missing database produces no file. A concurrent database write does not change the

@@ -96,8 +96,8 @@ export class LockCancelledError extends Error {
 		this.#cancellationReason = signal?.reason;
 	}
 
-	wasCancelledBy(reason: Readonly<Error>): boolean {
-		return this.#cancellationReason === reason;
+	wasCancelledBy(reason: unknown): boolean {
+		return reason !== undefined && Object.is(this.#cancellationReason, reason);
 	}
 }
 

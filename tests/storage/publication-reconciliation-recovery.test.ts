@@ -1,24 +1,29 @@
-import { open, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { runInNewContext } from "node:vm";
 
 import { describe, expect, it, vi } from "vitest";
 
+import type { PublishInput } from "../../src/api/types.ts";
 import {
 	decodePublicationRecord,
 	ownPublication,
 	publicationRecordId,
 	PublicationConflictError,
 } from "../../src/domain/publication.ts";
-import type { PublicationOperation, PublicationRecord } from "../../src/domain/publication.ts";
+import type { CommittedPublication, PublicationOperation, PublicationRecord } from "../../src/domain/publication.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { PiPublicationRegistryAppend, PUBLICATION_REFERENCE_TYPE } from "../../src/pi/publication-registry.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { readAtomicText } from "../../src/storage/atomic-file.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
+import { readReferenceManifest } from "../../src/storage/retained-reference-metadata.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { registryFixture } from "../pi/publication-registry-fixture.ts";
@@ -86,6 +91,250 @@ function inspection(
 			: {}),
 	};
 }
+
+async function pendingAppDataInput(
+	root: StoreRoot,
+	publisher: Publications,
+	predecessor: boolean | undefined,
+	setting: Pick<PublishInput, "appData" | "title">,
+) {
+	const initial = publicationInput();
+	if (predecessor === undefined) {
+		return { ...initial, request: { ...initial.request, ...setting } };
+	}
+	const first = await root.run((scope) =>
+		publisher.publish({ ...initial, request: { ...initial.request, appData: predecessor } }, scope),
+	);
+	const next = nextPublication(initial, first);
+	return { ...next, request: { ...next.request, ...setting } };
+}
+
+async function predecessorCompletion(
+	root: StoreRoot,
+	consumer: "replay" | "reconciliation",
+): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
+	const gate = new PublicationProtocol();
+	const original = publicationInput();
+	const initial = { ...original, request: { ...original.request, appData: true } };
+	let manifestCommitted = false;
+	const predecessor = await root.run((scope) =>
+		new Publications(root, gate, {
+			rename: (source, destination) => {
+				nodeAtomicMetadataIo.rename(source, destination);
+				manifestCommitted = true;
+			},
+			recordIo: {
+				...nodeAtomicFileIo,
+				rename: (source, destination) =>
+					manifestCommitted
+						? Promise.reject(new Error("Interrupted predecessor journal completion"))
+						: nodeAtomicFileIo.rename(source, destination),
+			},
+		}).publish(initial, scope),
+	);
+	const owned = ownPublication(initial, root.identity.storageId, root.modelLimits);
+	const predecessorPath = root.operationPaths(owned.operation).record;
+	const readPredecessor = async () => {
+		const value: unknown = JSON.parse(await readFile(predecessorPath, "utf8"));
+		return decodePublicationRecord(value, owned.operation, root.modelLimits);
+	};
+	const incomplete = await readPredecessor();
+	const input = nextPublication(original, predecessor);
+	const pending = await stage(root, gate, input);
+	const readManifest = () => root.run((scope) => readReferenceManifest(root, predecessor.version.ref, scope));
+	const before = await readManifest();
+	const fence = join(root.paths.locks, "operations.lock");
+	const reading = Promise.withResolvers<void>();
+	const releaseRead = Promise.withResolvers<void>();
+	const writerEntering = Promise.withResolvers<void>();
+	const writerLocks = new KernelLocks();
+	const writer = await StoreRoot.open(root.path, {
+		locks: {
+			probe: (path) => writerLocks.probe(path),
+			acquire: (path, options) => {
+				if (path === fence) {
+					writerEntering.resolve();
+				}
+				return writerLocks.acquire(path, options);
+			},
+		},
+	});
+	const atCapture = Promise.withResolvers<void>();
+	const releaseCapture = Promise.withResolvers<void>();
+	let pausedPredecessorRead = false;
+	let pausedCaptureRead = false;
+	const publisher = new Publications(root, gate, {
+		recordIo: {
+			...nodeAtomicFileIo,
+			open: async (path, flags, mode) => {
+				const handle = await nodeAtomicFileIo.open(path, flags, mode);
+				if (path === predecessorPath && !pausedPredecessorRead) {
+					pausedPredecessorRead = true;
+					reading.resolve();
+					await releaseRead.promise;
+				}
+				return handle;
+			},
+		},
+		captureReadIo: {
+			openRead: async (path) => {
+				if (!pausedCaptureRead) {
+					pausedCaptureRead = true;
+					atCapture.resolve();
+					await releaseCapture.promise;
+				}
+				return open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+			},
+		},
+	});
+	const resumed = root.run<CommittedPublication | PublicationOperation>((scope) =>
+		consumer === "replay"
+			? publisher.publish(input, scope)
+			: publisher.reconcile(originScope, input.operationId, scope),
+	);
+	const writerRun: { completing?: Promise<PublicationOperation> } = {};
+	try {
+		await Promise.race([reading.promise, resumed]);
+		const duringRead = await root.locks.probe(fence);
+		const completing = writer.run((scope) =>
+			new Publications(writer, gate).reconcile(originScope, initial.operationId, scope),
+		);
+		writerRun.completing = completing;
+		await Promise.race([writerEntering.promise, completing]);
+		if (duringRead === "free") {
+			// Reproduce the replacement before the unfenced reader can verify the journal identity.
+			await completing;
+		}
+		releaseRead.resolve();
+		await Promise.race([atCapture.promise, resumed]);
+		const completed = await completing;
+		const atFirstCaptureRead = await root.locks.probe(fence);
+		const journal = await readPredecessor();
+		const manifest = await readManifest();
+		releaseCapture.resolve();
+		return {
+			actual: {
+				initialState: incomplete.state,
+				duringRead,
+				atFirstCaptureRead,
+				journal,
+				manifest,
+				completed,
+				resumed: await resumed,
+			},
+			expected: {
+				initialState: "capturing",
+				duringRead: "held",
+				atFirstCaptureRead: "free",
+				journal: { ...incomplete, state: "committed" },
+				manifest: before,
+				completed: inspection(incomplete),
+				resumed: consumer === "replay" ? pending.result : inspection(pending),
+			},
+		};
+	} finally {
+		releaseRead.resolve();
+		releaseCapture.resolve();
+		await Promise.allSettled([resumed, writerRun.completing]);
+		await writer.close();
+	}
+}
+
+describe("pending publication application data", () => {
+	it.each(["replay", "reconciliation"] as const)(
+		"fences inherited application data during same-head journal completion on %s",
+		(consumer) =>
+			withReferenceStore(async (root) => {
+				const { actual, expected } = await predecessorCompletion(root, consumer);
+				expect(actual).toStrictEqual(expected);
+			}),
+	);
+
+	it.each([
+		{ scenario: "first omission", predecessor: undefined, request: {}, inconsistent: true },
+		{ scenario: "explicit false", predecessor: true, request: { appData: false }, inconsistent: true },
+		{ scenario: "inheritance from an enabled predecessor", predecessor: true, request: {}, inconsistent: false },
+		{
+			scenario: "first omission with a matching journal request",
+			predecessor: undefined,
+			request: {},
+			inconsistent: true,
+			journalRequest: { requestedAppData: true },
+		},
+		{
+			scenario: "explicit false and a custom title with a matching journal request",
+			predecessor: true,
+			request: { appData: false, title: "Explicit title" },
+			inconsistent: true,
+			journalRequest: { requestedAppData: true },
+		},
+		{
+			scenario: "explicit true with a matching journal request",
+			predecessor: true,
+			request: { appData: true, title: "Title" },
+			inconsistent: false,
+			journalRequest: { requestedAppData: false },
+		},
+	])("rejects inconsistent $scenario evidence on retry and reconciliation", async (testCase) => {
+		await withReferenceStore(async (root) => {
+			const gate = new PublicationProtocol();
+			const publisher = new Publications(root, gate);
+			const input = await pendingAppDataInput(root, publisher, testCase.predecessor, testCase.request);
+			const record = await stage(root, gate, input);
+			const { record: recordPath } = root.operationPaths(record.operation);
+			const inconsistent = JSON.stringify({
+				...record,
+				...testCase.journalRequest,
+				result: { ...record.result, version: { ...record.result.version, appData: testCase.inconsistent } },
+			});
+			await writeFile(recordPath, inconsistent);
+			const readManifest = () => root.run((scope) => readReferenceManifest(root, record.result.version.ref, scope));
+			const before = await readManifest();
+			const reconcile = () => root.run((scope) => publisher.reconcile(originScope, input.operationId, scope));
+			await expect(reconcile()).rejects.toBeInstanceOf(StorageRecordError);
+			await expect(root.run((scope) => publisher.publish(input, scope))).rejects.toBeInstanceOf(StorageRecordError);
+			expect({ journal: await readFile(recordPath, "utf8"), manifest: await readManifest() }).toStrictEqual({
+				journal: inconsistent,
+				manifest: before,
+			});
+			await writeFile(recordPath, JSON.stringify(record));
+			await expect(reconcile()).resolves.toStrictEqual(inspection(record));
+			await expect(root.run((scope) => publisher.publish(input, scope))).resolves.toStrictEqual(record.result);
+		});
+	});
+});
+
+describe("committed file publication application data", () => {
+	it("rejects a contradictory journal request on checked replay and reconciliation", async () => {
+		await withReferenceStore(async (root) => {
+			const publisher = new Publications(root, new PublicationProtocol());
+			const initial = publicationInput();
+			const input = { ...initial, request: { ...initial.request, appData: true } };
+			const publish = () => root.run((scope) => publisher.publish(input, scope));
+			const reconcile = () => root.run((scope) => publisher.reconcile(originScope, input.operationId, scope));
+			const committed = await publish();
+			const { operation } = ownPublication(input, root.identity.storageId, root.modelLimits);
+			const { record: path } = root.operationPaths(operation);
+			const original = await readFile(path, "utf8");
+			const record = decodePublicationRecord(JSON.parse(original), operation, root.modelLimits);
+			const inconsistent = JSON.stringify({ ...record, requestedAppData: false });
+			const readManifest = () => root.run((scope) => readReferenceManifest(root, committed.version.ref, scope));
+			const manifest = await readManifest();
+
+			await writeFile(path, inconsistent);
+			await expect(publish()).rejects.toBeInstanceOf(StorageRecordError);
+			await expect(reconcile()).rejects.toBeInstanceOf(StorageRecordError);
+			expect({ journal: await readFile(path, "utf8"), manifest: await readManifest() }).toStrictEqual({
+				journal: inconsistent,
+				manifest,
+			});
+
+			await writeFile(path, original);
+			await expect(publish()).resolves.toStrictEqual(committed);
+			await expect(reconcile()).resolves.toStrictEqual(inspection(record));
+		});
+	});
+});
 
 async function nativeDrainEvidence(root: StoreRoot, mode: string, detached: boolean) {
 	const gate = new RecordingPublicationProtocol();
@@ -699,6 +948,129 @@ async function retainedHeadEvidence(root: StoreRoot, phase: string) {
 	}
 }
 
+function conflictInspection(record: PublicationRecord): Extract<PublicationOperation, { status: "failed" }> {
+	const { result: _result, status: _status, ...core } = inspection(record);
+	return {
+		...core,
+		status: "failed",
+		error: {
+			code: "conflict",
+			message: "Publication base version does not match the artefact head",
+			retryable: false,
+			operationId: record.operation.operationId,
+		},
+	};
+}
+
+async function preliminaryHeadEvidence(
+	root: StoreRoot,
+	scenario: "conflict" | "conflict and release failure" | "generation and release failure" | "release failure only",
+) {
+	const input = publicationInput();
+	const gate = new PublicationProtocol();
+	const record = await stage(root, gate, input);
+	const conflict = scenario === "conflict" || scenario === "conflict and release failure";
+	const staleGeneration = scenario === "generation and release failure";
+	const secondary = conflict
+		? new Error("Preliminary fence close reported failure after release")
+		: new PublicationConflictError("head");
+	const winner = conflict
+		? await root.run((scope) => new Publications(root, new PublicationProtocol()).publish(publicationInput(), scope))
+		: undefined;
+	const { record: journal, lock: operationLock } = root.operationPaths(record.operation);
+	const { ref } = record.result.version;
+	const readJournal = async () => {
+		const raw: unknown = JSON.parse(await readFile(journal, "utf8"));
+		return decodePublicationRecord(raw, record.operation, root.modelLimits);
+	};
+	const manifest = await readReferenceManifest(root, ref);
+	const fence = join(root.paths.locks, "operations.lock");
+	const unlocked = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let ownsOperation = false;
+	let preliminarySeen = false;
+	const locks: KernelLockProvider = {
+		probe: (path) => root.locks.probe(path),
+		acquire: async (path, options) => {
+			const lock = await root.locks.acquire(path, options);
+			ownsOperation ||= path === operationLock;
+			if (path !== fence || !ownsOperation || preliminarySeen) {
+				return lock;
+			}
+			preliminarySeen = true;
+			return {
+				...lock,
+				run: (use, signal) => lock.run(use, signal),
+				close: async () => {
+					await lock.close();
+					unlocked.resolve();
+					await release.promise;
+					if (scenario !== "conflict") {
+						throw secondary;
+					}
+				},
+			};
+		},
+	};
+	const admitted = await StoreRoot.open(root.path, { locks });
+	const publisher = new Publications(admitted, gate);
+	gate.active = !staleGeneration;
+	const pending = admitted.run((scope) => publisher.reconcile(originScope, input.operationId, scope));
+	const observed = Promise.allSettled([pending]);
+	try {
+		await Promise.race([unlocked.promise, observed]);
+		const during = {
+			fence: await root.locks.probe(fence),
+			operation: await root.locks.probe(operationLock),
+			manifest: await readReferenceManifest(root, ref),
+			journal: await readJournal(),
+		};
+		release.resolve();
+		const [outcome] = await observed;
+		const failure: unknown = outcome.status === "rejected" ? outcome.reason : undefined;
+		const members: readonly unknown[] = failure instanceof AggregateError ? failure.errors : [];
+		const cause: unknown = failure instanceof AggregateError ? failure.cause : undefined;
+		const failed = conflictInspection(record);
+		const primary = new PublicationConflictError(staleGeneration ? "generation" : "head");
+		const combined = { status: "rejected", cause: primary, members: [primary, secondary] };
+		const expectedOutcome = {
+			conflict: { status: "fulfilled", value: failed },
+			"conflict and release failure": combined,
+			"generation and release failure": combined,
+			"release failure only": { status: "rejected", reason: secondary },
+		}[scenario];
+		const after = { journal: await readJournal(), manifest: await readReferenceManifest(root, ref) };
+		gate.active = true;
+		const retry = await root.run((scope) =>
+			new Publications(root, gate).reconcile(originScope, input.operationId, scope),
+		);
+		return {
+			actual: {
+				head: manifest?.head,
+				during,
+				outcome: failure instanceof AggregateError ? { status: outcome.status, cause, members } : outcome,
+				primaryRetained: cause !== undefined && members[0] === cause,
+				releaseRetained: failure === secondary || members[1] === secondary,
+				after,
+				retry,
+			},
+			expected: {
+				head: winner?.version.ref,
+				during: { fence: "free", operation: "held", manifest, journal: record },
+				outcome: expectedOutcome,
+				primaryRetained: scenario === "conflict and release failure" || staleGeneration,
+				releaseRetained: scenario !== "conflict",
+				after: { journal: conflict ? { ...record, state: "failed", failure: failed.error } : record, manifest },
+				retry: conflict ? failed : inspection(record),
+			},
+		};
+	} finally {
+		release.resolve();
+		await observed;
+		await admitted.close();
+	}
+}
+
 async function finalHeadEvidence(root: StoreRoot) {
 	const gate = new PublicationProtocol();
 	const input = publicationInput();
@@ -738,20 +1110,7 @@ async function finalHeadEvidence(root: StoreRoot) {
 		release.resolve();
 		await Promise.allSettled([pending]);
 		const actual = await admitted.run((scope) => publisher.operation(originScope, input.operationId, scope));
-		const { result: _result, status: _status, ...core } = inspection(record);
-		return {
-			actual,
-			expected: {
-				...core,
-				status: "failed",
-				error: {
-					code: "conflict",
-					message: "Publication base version does not match the artefact head",
-					retryable: false,
-					operationId: input.operationId,
-				},
-			},
-		};
+		return { actual, expected: conflictInspection(record) };
 	} finally {
 		release.resolve();
 		await Promise.allSettled([pending]);
@@ -963,6 +1322,18 @@ describe("publication reconciliation invocation recovery", () => {
 	it.each(["binding", "artefact"])("does not persist an earlier genuine head error at the %s wait", async (phase) => {
 		await withReferenceStore(async (root) => {
 			const { actual, expected } = await retainedHeadEvidence(root, phase);
+			expect(actual).toStrictEqual(expected);
+		});
+	});
+
+	it.each([
+		"conflict",
+		"conflict and release failure",
+		"generation and release failure",
+		"release failure only",
+	] as const)("reports a preliminary %s only after the real operations fence drains", async (scenario) => {
+		await withReferenceStore(async (root) => {
+			const { actual, expected } = await preliminaryHeadEvidence(root, scenario);
 			expect(actual).toStrictEqual(expected);
 		});
 	});

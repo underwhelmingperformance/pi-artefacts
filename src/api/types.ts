@@ -76,6 +76,8 @@ export interface VersionInfo {
 	readonly sha256: string;
 	readonly files: readonly FileInfo[];
 	readonly libraryBundleId: string;
+	/** Absent means application data is disabled. */
+	readonly appData?: boolean;
 }
 export interface ArtefactSummary {
 	readonly id: ArtefactId;
@@ -376,6 +378,7 @@ export interface PublishInput {
 	readonly base_version?: number;
 	readonly versionDescription: string;
 	readonly title?: string;
+	readonly appData?: boolean;
 	readonly source:
 		| { readonly kind: "draft"; readonly draftId: DraftId }
 		| { readonly kind: "files"; readonly files: readonly FileInput[] };

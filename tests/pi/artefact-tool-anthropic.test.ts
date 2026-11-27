@@ -113,6 +113,7 @@ describe("artefact tool Anthropic request", () => {
 			required: ["action"],
 			properties: [
 				"action",
+				"app_data",
 				"artefactId",
 				"base_version",
 				"bindingId",
@@ -139,6 +140,7 @@ describe("artefact tool Anthropic request", () => {
 		});
 		expect({
 			action: properties.get("action"),
+			appData: properties.get("app_data"),
 			artefactId: properties.get("artefactId"),
 			scope: properties.get("scope"),
 			query: properties.get("query"),
@@ -163,6 +165,7 @@ describe("artefact tool Anthropic request", () => {
 					"list",
 				],
 			},
+			appData: { enum: [true, false] },
 			artefactId: {
 				type: "string",
 				maxLength: 64,

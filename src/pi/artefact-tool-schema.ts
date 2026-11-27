@@ -9,6 +9,7 @@ import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 
 // This closed JSON Schema subset is also accepted by Pi 1.5's TypeBox-shaped tool contract.
 type Schema =
+	| { readonly description: string }
 	| { readonly type: "string"; readonly maxLength: number; readonly pattern?: string }
 	| { readonly type: "integer"; readonly minimum: number; readonly maximum: number }
 	| { readonly enum: readonly (string | number | boolean)[] }
@@ -23,16 +24,16 @@ type Schema =
 
 const text: Schema = { type: "string", maxLength: 65_536 };
 const label: Schema = { type: "string", maxLength: 4096 };
-const literal = (...values: readonly (string | number | boolean)[]): Schema => ({ enum: values });
-const union = (...schemas: readonly Schema[]): Schema => ({ anyOf: schemas });
+export const literal = (...values: readonly (string | number | boolean)[]): Schema => ({ enum: values });
+export const union = (...schemas: readonly Schema[]): Schema => ({ anyOf: schemas });
 const array = (items: Schema): Schema => ({ type: "array", items, maxItems: 10_000 });
-const object = (properties: Readonly<Record<string, Schema>>, optional: readonly string[] = []): Schema => ({
+export const object = (properties: Readonly<Record<string, Schema>>, optional: readonly string[] = []): Schema => ({
 	type: "object",
 	properties,
 	required: Object.keys(properties).filter((key) => !optional.includes(key)),
 	additionalProperties: false,
 });
-const id = (kind: string): Schema => ({
+export const id = (kind: string): Schema => ({
 	type: "string",
 	maxLength: 64,
 	pattern: `^${kind}_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
@@ -42,7 +43,7 @@ const catalogueText: Schema = { type: "string", maxLength: 1024 };
 const catalogueScopes = ["session", "workspace", "global"] as const;
 const catalogueScope = literal(...catalogueScopes);
 const catalogueLimit: Schema = { type: "integer", minimum: 1, maximum: 100 };
-const ref = object({
+export const ref = object({
 	artefactId: id("artefact"),
 	version: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
 });
@@ -106,16 +107,20 @@ const openTarget = union(bindingTarget, versionTarget, object({ kind: literal("g
 const versionNumber: Schema = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const limitBytes: Schema = { type: "integer", minimum: 0, maximum: DEFAULT_FILE_INPUT_LIMITS.versionBytes };
 const paths = fileArray(filePath);
-const version = object({
-	ref,
-	title: text,
-	versionDescription: text,
-	createdAt: { type: "string", maxLength: 24, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
-	sha256,
-	// Version metadata describes configured store limits, independently of bounded wire content.
-	files: array(fileInfo),
-	libraryBundleId: sha256,
-});
+const version = object(
+	{
+		ref,
+		title: text,
+		versionDescription: text,
+		createdAt: { type: "string", maxLength: 24, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
+		sha256,
+		// Version metadata describes configured store limits, independently of bounded wire content.
+		files: array(fileInfo),
+		libraryBundleId: sha256,
+		appData: literal(true, false),
+	},
+	["appData"],
+);
 const publicationReceipt = object({ ...receiptFields, version });
 const readSnapshot = object({
 	version,
@@ -216,6 +221,7 @@ export const artefactToolParameters = {
 			...versionPageInput,
 			status: operationStatus,
 			base_version: versionNumber,
+			app_data: literal(true, false),
 			versionDescription: text,
 			source,
 			target: openTarget,
@@ -238,6 +244,7 @@ export const artefactToolParameters = {
 			"limit",
 			"status",
 			"base_version",
+			"app_data",
 			"versionDescription",
 			"source",
 			"target",
@@ -286,12 +293,13 @@ export const artefactToolParameters = {
 				bindingId: id("binding"),
 				expectedBindingGeneration: id("generation"),
 				base_version: versionNumber,
+				app_data: literal(true, false),
 				versionDescription: text,
 				title: text,
 				source,
 				operation_id: operationId,
 			},
-			["base_version", "title", "operation_id"],
+			["base_version", "title", "app_data", "operation_id"],
 		),
 		object({ action: literal("open"), target: openTarget, viewer: literal("static"), launch: literal(true, false) }, [
 			"launch",
@@ -397,7 +405,11 @@ function codePointLengthWithin(value: string, maximum: number): boolean {
 	return true;
 }
 
-function matches(schema: Schema, value: unknown): boolean {
+export function matches(schema: Schema, value: unknown): boolean {
+	if ("description" in schema) {
+		// An unconstrained JSON Schema property; its owning adapter checks the domain representation.
+		return true;
+	}
 	if ("anyOf" in schema) {
 		return schema.anyOf.some((branch) => matches(branch, value));
 	}

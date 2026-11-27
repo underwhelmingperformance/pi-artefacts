@@ -35,6 +35,7 @@ import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { PublicationOperationLimitError } from "../../src/storage/publication-namespace.ts";
 import type { PublicationOptions } from "../../src/storage/publications.ts";
 import { Publications } from "../../src/storage/publications.ts";
+import { readReferenceManifest } from "../../src/storage/retained-reference-metadata.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -65,6 +66,26 @@ async function draftPublication(root: StoreRoot, ownerChange: Partial<DraftOwner
 		},
 	};
 	return { request, gate, draft, owner };
+}
+
+async function draftAfterAppDataPredecessor(root: StoreRoot) {
+	const { request, gate } = await draftPublication(root);
+	const publisher = new Publications(root, gate);
+	const original = publicationInput();
+	const predecessor = await root.run((scope) =>
+		publisher.publish({ ...original, request: { ...original.request, appData: false } }, scope),
+	);
+	const { generation } = predecessor.successorBinding;
+	const input = {
+		...request,
+		origin: { ...request.origin, bindingGeneration: generation },
+		request: {
+			...request.request,
+			base_version: predecessor.version.ref.version,
+			expectedBindingGeneration: generation,
+		},
+	};
+	return { input, gate, publisher, predecessor };
 }
 
 async function storedRecord(root: StoreRoot, request: ReturnType<typeof ownDraftPublication>) {
@@ -1106,6 +1127,89 @@ describe("draft publications", () => {
 			expect(record.draftSource?.birthOwner).toStrictEqual(owner);
 		});
 	});
+
+	it("rejects draft inheritance before allocating when the head disagrees with its canonical commit", async () => {
+		await withReferenceStore(async (root) => {
+			const { input, publisher, predecessor } = await draftAfterAppDataPredecessor(root);
+			const manifest = await root.run((scope) => readReferenceManifest(root, predecessor.version.ref, scope));
+			const paths = root.artefactPaths(predecessor.version.ref.artefactId);
+			const claim = root.allocationPath(predecessor.version.ref);
+			const claimBytes = await readFile(claim, "utf8");
+			const forged = JSON.stringify({ ...manifest, versions: [{ ...predecessor.version, appData: true }] });
+			await writeFile(paths.manifest, forged);
+			const owned = ownDraftPublication(input, root.identity.storageId, root.modelLimits);
+			await expect(root.run((scope) => publisher.publishDraft(input, scope))).rejects.toBeInstanceOf(
+				StorageRecordError,
+			);
+			await expect(readFile(paths.manifest, "utf8")).resolves.toStrictEqual(forged);
+			await expect(readFile(root.operationPaths(owned.operation).record, "utf8")).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			await expect(readdir(paths.allocations)).resolves.toStrictEqual([basename(claim)]);
+			await expect(readFile(claim, "utf8")).resolves.toStrictEqual(claimBytes);
+		});
+	});
+
+	it.each([
+		{ state: "draft-reserved", interrupt: (): PublicationOptions => ({ recordIo: interruptedRecordWrite(2) }) },
+		{ state: "capturing", interrupt: (): PublicationOptions => ({ rename: interruptManifest }) },
+	])(
+		"preserves the $state draft journal when opt-in disagrees with the checked predecessor",
+		async ({ state, interrupt }) => {
+			await withReferenceStore(async (root) => {
+				const { input, gate, publisher } = await draftAfterAppDataPredecessor(root);
+				const interrupted = new Publications(root, gate, interrupt());
+				await assertReservedInterruption(root.run((scope) => interrupted.publishDraft(input, scope)));
+				const owned = ownDraftPublication(input, root.identity.storageId, root.modelLimits);
+				const record = await storedRecord(root, owned);
+				expect(record.state).toBe(state);
+				const { record: operation } = root.operationPaths(owned.operation);
+				const { manifest } = root.artefactPaths(record.binding.artefactId);
+				const before = await readFile(manifest, "utf8");
+				const inconsistent = JSON.stringify({
+					...record,
+					result: { ...record.result, version: { ...record.result.version, appData: true } },
+				});
+				await writeFile(operation, inconsistent);
+				const reconcile = () =>
+					root.run((scope) => publisher.reconcile(originScope, owned.operation.operationId, scope));
+				const unchanged = async () => {
+					expect({
+						manifest: await readFile(manifest, "utf8"),
+						journal: await readFile(operation, "utf8"),
+					}).toStrictEqual({
+						manifest: before,
+						journal: inconsistent,
+					});
+				};
+				await expect(reconcile()).rejects.toBeInstanceOf(StorageRecordError);
+				await unchanged();
+				await expect(root.run((scope) => publisher.publishDraft(input, scope))).rejects.toBeInstanceOf(
+					StorageRecordError,
+				);
+				await unchanged();
+
+				await writeFile(operation, JSON.stringify(record));
+				const source = new OwnedFiles([{ path: "index.html", content: { kind: "utf8", text: "Original draft" } }]);
+				const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(source));
+				await expect(reconcile()).resolves.toStrictEqual(
+					inspection(record, {
+						...record.result,
+						version: {
+							...record.result.version,
+							sha256: inventory.digest,
+							files: inventory.files.map(({ path, bytes, sha256 }) => ({
+								path,
+								bytes,
+								sha256,
+								mediaType: "text/html",
+							})),
+						},
+					}),
+				);
+			});
+		},
+	);
 
 	it("reconciles captured original bytes only on the eligible branch", async () => {
 		await withReferenceStore(async (root) => {

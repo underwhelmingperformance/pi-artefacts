@@ -292,6 +292,46 @@ function currentRecord() {
 	};
 }
 
+function committedFileRecordWithAppData(requestedAppData: boolean | undefined, appData: boolean | undefined) {
+	const record = currentRecord();
+	const request = requestedAppData === undefined ? {} : { appData: requestedAppData };
+	return {
+		...record,
+		state: "committed",
+		requestDigest: own({ ...input, request: { ...input.request, ...request } }).requestDigest,
+		...(requestedAppData === undefined ? {} : { requestedAppData }),
+		result: {
+			...record.result,
+			version: { ...record.result.version, ...(appData === undefined ? {} : { appData }) },
+		},
+	};
+}
+
+describe("committed file publication application data", () => {
+	it.each([
+		[undefined, undefined],
+		[undefined, false],
+		[undefined, true],
+		[false, false],
+		[true, true],
+	] as const)("preserves requested %s and effective %s", (requestedAppData, appData) => {
+		const record = committedFileRecordWithAppData(requestedAppData, appData);
+		expect(decodePublicationRecord(record, record.operation, limits)).toStrictEqual(record);
+	});
+
+	it.each([
+		[false, undefined],
+		[false, true],
+		[true, undefined],
+		[true, false],
+	] as const)("rejects requested %s and effective %s", (requestedAppData, appData) => {
+		const record = committedFileRecordWithAppData(requestedAppData, appData);
+		const error = captureFailure(() => decodePublicationRecord(record, record.operation, limits));
+		expect(error).toBeInstanceOf(StorageRecordError);
+		expect(error.cause).toBeInstanceOf(InputValidationError);
+	});
+});
+
 describe("publication record format", () => {
 	it.each([{}, { base_version: 1 }, { base_version: 7 }])(
 		"preserves the complete current record with original head assertion %j",

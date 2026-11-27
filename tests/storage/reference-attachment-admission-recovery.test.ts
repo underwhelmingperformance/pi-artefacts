@@ -17,7 +17,7 @@ import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { createInput, interruptedReservation } from "./binding-create-fixtures.ts";
-import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -231,8 +231,10 @@ describe("reference attachment initial admission recovery", () => {
 
 	it.each(["create", "publish"] as const)("rejects an existing %s record during early recovery", async (kind) => {
 		await withReferenceStore(async (root) => {
-			const source = await seedReferenceVersion(root);
-			const publish = publicationInput();
+			const initial = publicationInput();
+			const publications = new Publications(root, new PublicationProtocol());
+			const source = await root.run((scope) => publications.publish(initial, scope));
+			const publish = nextPublication(initial, source);
 			const input = {
 				...attachmentInput(source.version.ref),
 				operationId: publish.operationId,
@@ -250,13 +252,7 @@ describe("reference attachment initial admission recovery", () => {
 							scope,
 						),
 					),
-				publish: () =>
-					root.run((scope) =>
-						new Publications(root, new PublicationProtocol()).publish(
-							{ ...publish, request: { ...publish.request, base_version: source.version.ref.version } },
-							scope,
-						),
-					),
+				publish: () => root.run((scope) => publications.publish(publish, scope)),
 			};
 			await actions[kind]();
 			const primary = new Error("Before kind validation");

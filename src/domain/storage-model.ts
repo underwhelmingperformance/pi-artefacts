@@ -268,15 +268,15 @@ export function decodeVersionInfo(
 	value: unknown,
 	limits: StorageModelLimits = DEFAULT_STORAGE_MODEL_LIMITS,
 ): VersionInfo {
-	const record = fields(value, [
-		"ref",
-		"title",
-		"versionDescription",
-		"createdAt",
-		"sha256",
-		"files",
-		"libraryBundleId",
-	]);
+	const record = fields(
+		value,
+		["ref", "title", "versionDescription", "createdAt", "sha256", "files", "libraryBundleId"],
+		["appData"],
+	);
+	const appData = record.get("appData");
+	if (record.has("appData") && typeof appData !== "boolean") {
+		return invalid("Invalid application data setting");
+	}
 	const createdAt = text(record.get("createdAt"), 32, true);
 	if (
 		!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(createdAt) ||
@@ -293,6 +293,7 @@ export function decodeVersionInfo(
 		sha256: digest(record.get("sha256")),
 		files: fileInventory(record.get("files"), limits),
 		libraryBundleId: digest(record.get("libraryBundleId")),
+		...(typeof appData === "boolean" ? { appData } : {}),
 	};
 }
 

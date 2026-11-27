@@ -16,7 +16,7 @@ import type {
 import { parseCaptureInventory } from "./capture-inventory.ts";
 import { draftIdentifier, parseDraftOwner } from "./draft.ts";
 import type { DraftOwner } from "./draft.ts";
-import { fingerprintOperation } from "./fingerprint.ts";
+import { fingerprintOperation, fingerprintOperationWithInventory } from "./fingerprint.ts";
 import {
 	fixedDataFields,
 	InputLimitError,
@@ -26,6 +26,7 @@ import {
 } from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
 import { OwnedFiles } from "./owned-files.ts";
+import type { CapturedFileInfo } from "./owned-files.ts";
 import { referenceRef } from "./retained-reference.ts";
 import { StorageRecordError } from "./storage-errors.ts";
 import { decodeBindingSnapshot, decodeVersionInfo, operationKeyDigest, parseOperationKey } from "./storage-model.ts";
@@ -49,6 +50,7 @@ interface PublicationRecordCore {
 	readonly kind: "publish";
 	readonly operation: OperationKey;
 	readonly base_version?: number;
+	readonly requestedAppData?: boolean;
 	readonly registry?: RegistryStatus;
 	readonly requestDigest: string;
 	readonly origin: OperationOrigin;
@@ -70,6 +72,7 @@ export interface DraftPublicationSource {
 }
 
 export type DraftPublicationReservation = Omit<PublicationRecordCore, "result" | "draftSource" | "registry"> & {
+	readonly requestedAppData?: never;
 	readonly registry?: never;
 	readonly draftSource: DraftPublicationSource;
 	readonly result: {
@@ -106,6 +109,7 @@ export function publicationReservationProjection(
 		origin: record.origin,
 		binding: record.binding,
 		...(record.base_version === undefined ? {} : { base_version: record.base_version }),
+		...(record.requestedAppData === undefined ? {} : { requestedAppData: record.requestedAppData }),
 		...(record.initialArtefact ? { initialArtefact: record.initialArtefact } : {}),
 		...(record.draftSource ? { draftSource: record.draftSource } : {}),
 		result: {
@@ -115,6 +119,7 @@ export function publicationReservationProjection(
 				versionDescription: version.versionDescription,
 				createdAt: version.createdAt,
 				libraryBundleId: version.libraryBundleId,
+				...(version.appData === undefined ? {} : { appData: version.appData }),
 			},
 			successorBinding,
 		},
@@ -370,7 +375,7 @@ export function ownPublishRequest(value: unknown, limits: StorageModelLimits): O
 		const raw = publicationFields(
 			value,
 			["bindingId", "expectedBindingGeneration", "versionDescription", "source"],
-			["base_version", "title"],
+			["base_version", "title", "appData"],
 		);
 		const bindingId = parseIdentifier("binding", raw.get("bindingId"));
 		const generation = parseIdentifier("generation", raw.get("expectedBindingGeneration"));
@@ -403,6 +408,7 @@ export function ownPublishRequest(value: unknown, limits: StorageModelLimits): O
 			versionDescription: text(raw.get("versionDescription")),
 			...(typeof base === "number" ? { base_version: base } : {}),
 			...(raw.has("title") ? { title: text(raw.get("title")) } : {}),
+			...publicationAppData(raw),
 			source: ownedSource,
 		};
 	});
@@ -458,14 +464,7 @@ function ownPublicationSource(
 		if (!owned) {
 			throw new InputValidationError("Missing complete files");
 		}
-		const requestDigest = fingerprintOperation(
-			"publish",
-			{
-				request,
-				bundleDigest,
-			},
-			owned,
-		);
+		const requestDigest = filePublicationDigest(request, bundleDigest, OwnedFiles.inventoryOf(owned));
 		return {
 			operation,
 			origin,
@@ -506,7 +505,7 @@ export function decodePublicationRecord(
 		const fields = publicationFields(
 			value,
 			["schemaVersion", "kind", "operation", "requestDigest", "origin", "binding", "state", "result"],
-			["initialArtefact", "base_version", "registry", "failure", "draftSource"],
+			["initialArtefact", "base_version", "registry", "failure", "draftSource", "requestedAppData"],
 		);
 		const operation = parseOperationKey(fields.get("operation"));
 		const state = fields.get("state");
@@ -535,6 +534,17 @@ export function decodePublicationRecord(
 			throw new InputValidationError("Terminal publication state requires its failure outcome");
 		}
 		const draftSource = fields.has("draftSource") ? decodeDraftPublicationSource(fields.get("draftSource")) : undefined;
+		const requestedAppData = fields.get("requestedAppData");
+		if (fields.has("requestedAppData")) {
+			if (typeof requestedAppData !== "boolean" || draftSource !== undefined) {
+				throw new InputValidationError("Invalid original file publication application data setting");
+			}
+			if (state === "committed" && !publicationAppDataMatchesRequest(requestedAppData, version.appData)) {
+				throw new InputValidationError(
+					"Committed file publication application data setting disagrees with the request",
+				);
+			}
+		}
 		if (draftSource) {
 			checkDraftPublicationSource(
 				draftSource,
@@ -552,6 +562,7 @@ export function decodePublicationRecord(
 			...(draftSource ? { draftSource } : {}),
 			operation,
 			...(typeof base === "number" ? { base_version: base } : {}),
+			...(typeof requestedAppData === "boolean" ? { requestedAppData } : {}),
 			...(fields.has("registry") ? { registry: decodePublicationRegistry(fields.get("registry"), operation) } : {}),
 			requestDigest: parseLibraryBundleId(fields.get("requestDigest")),
 			origin,
@@ -570,6 +581,37 @@ export function decodePublicationRecord(
 	}
 }
 
+function filePublicationDigest(
+	request: PublicationInput["request"],
+	bundleDigest: string,
+	files: readonly CapturedFileInfo[],
+): string {
+	return fingerprintOperationWithInventory("publish", { request, bundleDigest }, files);
+}
+
+export function requirePendingFilePublicationRequest(record: PublicationRecord): void {
+	const { version } = record.result;
+	const files = version.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 }));
+	const request: PublicationInput["request"] = {
+		bindingId: record.binding.id,
+		expectedBindingGeneration: record.binding.generation,
+		versionDescription: version.versionDescription,
+		...(record.base_version === undefined ? {} : { base_version: record.base_version }),
+		...(record.requestedAppData === undefined ? {} : { appData: record.requestedAppData }),
+	};
+	// The resolved title is either the exact requested title or a default; the fingerprint distinguishes omission.
+	if (
+		filePublicationDigest(request, version.libraryBundleId, files) === record.requestDigest ||
+		filePublicationDigest({ ...request, title: version.title }, version.libraryBundleId, files) === record.requestDigest
+	) {
+		return;
+	}
+	throw new StorageRecordError(
+		"publication operation",
+		new InputValidationError("Pending file publication disagrees with its original request fingerprint"),
+	);
+}
+
 function draftPublicationDigest(
 	origin: OperationOrigin,
 	request: DraftPublicationSource["request"],
@@ -584,12 +626,27 @@ function draftPublicationDigest(
 	});
 }
 
+function publicationAppData(fields: ReadonlyMap<string, unknown>): { readonly appData?: boolean } {
+	const appData = fields.get("appData");
+	if (!fields.has("appData")) {
+		return {};
+	}
+	if (typeof appData !== "boolean") {
+		throw new InputValidationError("Invalid application data setting");
+	}
+	return { appData };
+}
+
+function publicationAppDataMatchesRequest(requested: boolean | undefined, effective: boolean | undefined): boolean {
+	return requested === undefined || requested === effective;
+}
+
 function decodeDraftPublicationSource(value: unknown): DraftPublicationSource {
 	const fields = fixedDataFields(value, [["request", "birthOwner"]]);
 	const raw = publicationFields(
 		fields.get("request"),
 		["bindingId", "expectedBindingGeneration", "versionDescription", "source"],
-		["base_version", "title"],
+		["base_version", "title", "appData"],
 	);
 	const source = fixedDataFields(raw.get("source"), [["kind", "draftId"]]);
 	if (source.get("kind") !== "draft") {
@@ -608,6 +665,7 @@ function decodeDraftPublicationSource(value: unknown): DraftPublicationSource {
 			source: { kind: "draft", draftId: draftIdentifier("draft", source.get("draftId")) },
 			...(typeof base === "number" ? { base_version: base } : {}),
 			...(raw.has("title") ? { title: text(raw.get("title")) } : {}),
+			...publicationAppData(raw),
 		},
 	};
 }
@@ -617,7 +675,7 @@ function checkDraftPublicationSource(
 	binding: BindingSnapshot,
 	origin: OperationOrigin,
 	digest: unknown,
-	version: Pick<VersionInfo, "title" | "versionDescription" | "libraryBundleId">,
+	version: Pick<VersionInfo, "title" | "versionDescription" | "libraryBundleId" | "appData">,
 	base: unknown,
 	initialArtefact?: InitialArtefact,
 ): void {
@@ -630,6 +688,7 @@ function checkDraftPublicationSource(
 		source.birthOwner.sessionId !== origin.sessionId ||
 		source.request.base_version !== base ||
 		source.request.versionDescription !== version.versionDescription ||
+		!publicationAppDataMatchesRequest(source.request.appData, version.appData) ||
 		(source.request.title !== undefined && source.request.title !== version.title) ||
 		digest !== draftPublicationDigest(origin, source.request, version.libraryBundleId, initialArtefact)
 	) {
@@ -646,7 +705,7 @@ export function decodeStoredPublicationRecord(
 		const fields = publicationFields(
 			value,
 			["schemaVersion", "kind", "operation", "requestDigest", "origin", "binding", "state", "result"],
-			["initialArtefact", "base_version", "registry", "failure", "draftSource"],
+			["initialArtefact", "base_version", "registry", "failure", "draftSource", "requestedAppData"],
 		);
 		const state = fields.get("state");
 		if (state !== "draft-reserved" && state !== "draft-failed") {
@@ -658,9 +717,11 @@ export function decodeStoredPublicationRecord(
 		}
 		const source = decodeDraftPublicationSource(fields.get("draftSource"));
 		const result = fixedDataFields(fields.get("result"), [["version", "successorBinding"]]);
-		const pending = fixedDataFields(result.get("version"), [
+		const pending = publicationFields(
+			result.get("version"),
 			["ref", "title", "versionDescription", "createdAt", "libraryBundleId"],
-		]);
+			["appData"],
+		);
 		const createdAt = text(pending.get("createdAt"), 32);
 		if (
 			!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(createdAt) ||
@@ -675,6 +736,7 @@ export function decodeStoredPublicationRecord(
 			versionDescription: text(pending.get("versionDescription")),
 			createdAt,
 			libraryBundleId: parseLibraryBundleId(pending.get("libraryBundleId")),
+			...publicationAppData(pending),
 		};
 		const operation = parseOperationKey(fields.get("operation"));
 		if (
@@ -682,6 +744,7 @@ export function decodeStoredPublicationRecord(
 			fields.get("kind") !== "publish" ||
 			(expected !== undefined && operationKeyDigest(operation) !== operationKeyDigest(expected)) ||
 			fields.has("registry") ||
+			fields.has("requestedAppData") ||
 			fields.has("failure") !== (state === "draft-failed")
 		) {
 			throw new InputValidationError("Invalid draft reservation identity or outcome");

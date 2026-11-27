@@ -311,6 +311,7 @@ async function invokeAuthoring(
 					versionDescription: fields.get("versionDescription"),
 					source: fields.get("source"),
 					...(fields.has("base_version") ? { base_version: fields.get("base_version") } : {}),
+					...(fields.has("app_data") ? { appData: fields.get("app_data") } : {}),
 					...(fields.has("title") ? { title: fields.get("title") } : {}),
 				},
 				mutation,
@@ -383,6 +384,7 @@ export function registerArtefactTool(
 			"Author artefacts as HTML with `index.html` at the root of the draft.",
 			"Use the draft directory from the tool result. Keep supporting files inside it and use relative paths in the HTML.",
 			"If a tool response is lost, inspect `bindings` and `operations` before repeating a mutation.",
+			"Use publish `app_data: true` to opt in to local application data. Omission preserves the previous head setting (off on first publish); false disables access without deleting records. Opt-in does not grant access.",
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
 		description:

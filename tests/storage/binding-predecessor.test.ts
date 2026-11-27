@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -81,6 +81,7 @@ interface AttemptInput {
 	readonly head: number;
 	readonly notification: Notification;
 	readonly source?: "files" | "draft";
+	readonly appData?: boolean;
 	readonly options?: Pick<PublicationOptions, "rename" | "recordIo" | "manifestIo">;
 }
 
@@ -121,6 +122,7 @@ function mutationAttempt(
 				bindingId: source.binding.id,
 				expectedBindingGeneration: source.binding.generation,
 				base_version: request.head,
+				...(request.appData === undefined ? {} : { appData: request.appData }),
 			},
 		};
 		const publisher = new Publications(root, gate, request.options);
@@ -565,6 +567,10 @@ const draftSuccessors = successors.map(({ kind, conflict }) => ({
 	loserState: kind === "checkout" ? "reserved" : "capturing",
 }));
 
+function differentRequestDigest(digest: string): string {
+	return digest === "a".repeat(64) ? "b".repeat(64) : "a".repeat(64);
+}
+
 async function commitmentMismatch(root: StoreRoot, kind: MutationKind, damage: string) {
 	const source = await checkoutSource(root);
 	const head = source.second.version.ref.version;
@@ -582,7 +588,7 @@ async function commitmentMismatch(root: StoreRoot, kind: MutationKind, damage: s
 	}
 	const damaged = decodePublicationRecord(
 		damage === "digest"
-			? { ...original, requestDigest: original.requestDigest === "a".repeat(64) ? "b".repeat(64) : "a".repeat(64) }
+			? { ...original, requestDigest: differentRequestDigest(original.requestDigest) }
 			: {
 					...original,
 					result: { ...original.result, version: { ...original.result.version, title: "Mismatched title" } },
@@ -593,7 +599,13 @@ async function commitmentMismatch(root: StoreRoot, kind: MutationKind, damage: s
 	const text = JSON.stringify(damaged);
 	const manifest = await manifestText(root, source.binding);
 	await writeFile(root.operationPaths(first.operation).record, text);
-	const second = mutationAttempt(root, source, { kind, consumerId: "second", head: head + 1, notification: "noop" });
+	const second = mutationAttempt(root, source, {
+		kind,
+		consumerId: "second",
+		head: head + 1,
+		notification: "noop",
+		appData: false,
+	});
 	const observed = await Promise.allSettled([second.run()]);
 	const loser = await storedAttempt(root, second);
 	return {
@@ -650,7 +662,13 @@ async function continuationRead(root: StoreRoot, kind: MutationKind, damage: str
 		continuation = "{}";
 		failure = publicationRecordFailure(root, first.operation, {});
 	}
-	const second = mutationAttempt(root, source, { kind, consumerId: "second", head: head + 1, notification: "noop" });
+	const second = mutationAttempt(root, source, {
+		kind,
+		consumerId: "second",
+		head: head + 1,
+		notification: "noop",
+		appData: false,
+	});
 	const reads = continuationReads(path, journal.reservation(), continuation);
 	let observed: readonly PromiseSettledResult<CommittedCheckout | CommittedPublication>[] = [];
 	const identity: { cause?: unknown } = {};
@@ -847,6 +865,54 @@ describe("predecessor commitment proof mismatches", () => {
 	);
 });
 
+describe("omitted application data setting", () => {
+	it.each(["files", "draft"] as const)(
+		"rejects %s publication with mismatched predecessor evidence before reserving the operation",
+		async (publicationSource) => {
+			await withReferenceStore(async (root) => {
+				const source = await checkoutSource(root);
+				const head = source.second.version.ref.version;
+				const first = mutationAttempt(root, source, {
+					kind: "publish",
+					consumerId: "first",
+					head,
+					notification: "noop",
+					appData: true,
+				});
+				await first.run();
+				const original = await storedAttempt(root, first);
+				const path = root.operationPaths(first.operation).record;
+				const damaged = JSON.stringify({
+					...original,
+					requestDigest: differentRequestDigest(original.requestDigest),
+				});
+				await writeFile(path, damaged);
+				const manifest = await manifestText(root, source.binding);
+				const operations = await readdir(root.paths.operations);
+				const second = mutationAttempt(root, source, {
+					kind: "publish",
+					consumerId: "second",
+					head: head + 1,
+					notification: "noop",
+					source: publicationSource,
+				});
+				await expect(second.run()).rejects.toStrictEqual(
+					new StorageRecordError(
+						"publication commit",
+						new InputValidationError("Manifest and reserved operation disagree"),
+					),
+				);
+				const remainingOperations = await readdir(root.paths.operations);
+				expect({
+					manifest: await manifestText(root, source.binding),
+					evidence: await readFile(path, "utf8"),
+					operations: remainingOperations.toSorted(),
+				}).toStrictEqual({ manifest, evidence: damaged, operations: operations.toSorted() });
+			});
+		},
+	);
+});
+
 describe("checked captured-continuation reads", () => {
 	it.each(
 		successors.flatMap(({ kind }) => ["mismatch", "malformed", "unavailable"].map((damage) => ({ kind, damage }))),
@@ -921,6 +987,7 @@ describe("draft predecessor continuation", () => {
 					consumerId: "second",
 					head: head + 1,
 					notification: "noop",
+					appData: false,
 				});
 				const observed = await Promise.allSettled([second.run()]);
 				const loser = await storedAttempt(root, second);

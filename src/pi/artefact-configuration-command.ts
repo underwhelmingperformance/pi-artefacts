@@ -14,6 +14,7 @@ import { appDataBackupRequest } from "../domain/app-data-backup.ts";
 import { appDataInspectionSelection, appDataOperationRequest } from "../domain/app-data-selection.ts";
 import { AppDataConflictError, AppDataQuotaError } from "../domain/app-data.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
+import type { AppDataGrantApprovalPresenter } from "../server/app-data-grant-approval.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import { AppDataRemovalBusyError, AppDataRemovalUncertainError } from "../storage/app-data-store.ts";
@@ -27,6 +28,7 @@ import { AppDataRemovalAuthorityUnavailableError, AppDataRemovalCancelledError }
 import type {
 	AdmittedCaptureCleanup,
 	AppDataBackupPresentation,
+	AppDataGrantPresentation,
 	AppDataInspectionPresentation,
 	AppDataRemovalPresentation,
 } from "./authoring-runtime.ts";
@@ -403,6 +405,104 @@ async function appDataRemovalCommand(
 	}
 }
 
+async function appDataGrantCommand(
+	args: string,
+	ctx: ReadonlyDeep<ExtensionCommandContext>,
+	grant: (input: unknown, present: AppDataGrantPresentation) => Promise<boolean>,
+	confirm: AppDataGrantApprovalPresenter | undefined,
+): Promise<void> {
+	if (ctx.mode !== "tui" || !ctx.hasUI) {
+		throw new ArtefactConfigurationCommandError("/artefacts data-grant requires the native TUI.");
+	}
+	const { ui, signal } = ctx;
+	if (signal?.aborted === true) {
+		return;
+	}
+	if (!ctx.isIdle()) {
+		ui.notify("Pi is busy. Retry /artefacts data-grant when Pi is idle.", "error");
+		return;
+	}
+	const isCurrentUi = (): boolean => {
+		try {
+			return ctx.mode === "tui" && ctx.hasUI && ctx.ui === ui && ctx.signal === signal && ctx.isIdle();
+		} catch {
+			return false;
+		}
+	};
+	let selection: ReturnType<typeof appDataInspectionSelection> | undefined = undefined;
+	try {
+		selection = validateInput(() => parseAppDataCommandInput(args, appDataInspectionSelection));
+	} catch {
+		ui.notify(
+			"Use /artefacts data-grant <JSON object with bindingId, expectedBindingGeneration and ref {artefactId, version}>.",
+			"error",
+		);
+		return;
+	}
+	if (confirm === undefined) {
+		ui.notify("No browser opener is configured for application data approval.", "error");
+		return;
+	}
+	const cancellation = new AbortController();
+	const cancelled = new DOMException("Application data grant cancelled", "AbortError");
+	try {
+		const granted = await grant(selection, {
+			isCurrentUi,
+			cancellation: cancellation.signal,
+			confirm: async (approval) => {
+				approval.requireCurrent();
+				const dismissal = new AbortController();
+				const dialogSignal = AbortSignal.any([approval.signal, dismissal.signal]);
+				const terminal = (async () => {
+					try {
+						await ui.select("Review application data access in your browser", ["Cancel grant"], {
+							signal: dialogSignal,
+						});
+					} catch (error) {
+						if (dialogSignal.aborted && error === dialogSignal.reason) {
+							return {};
+						}
+						const selectorFailure = errorCause(error);
+						cancellation.abort(selectorFailure);
+						return { selectorFailure };
+					}
+					if (!dialogSignal.aborted) {
+						cancellation.abort(cancelled);
+					}
+					return {};
+				})();
+				const [decision] = await Promise.allSettled([Promise.try(() => confirm(approval))]);
+				dismissal.abort();
+				const { selectorFailure: terminalFailure } = await terminal;
+				if (decision.status === "rejected") {
+					const reviewFailure = errorCause(decision.reason);
+					if (terminalFailure !== undefined && reviewFailure !== terminalFailure) {
+						throw new AggregateError([reviewFailure, terminalFailure], "Grant review and terminal control failed", {
+							cause: reviewFailure,
+						});
+					}
+					throw reviewFailure;
+				}
+				if (terminalFailure !== undefined) {
+					throw terminalFailure;
+				}
+				return decision.value;
+			},
+		});
+		if (granted && isCurrentUi()) {
+			ui.notify("Agent read access to application data granted for this version and binding.", "info");
+		}
+	} catch (error) {
+		if (!isCurrentUi() || error === cancelled || error instanceof AuthoringAdmissionError) {
+			return;
+		}
+		ui.notify(
+			error instanceof AppDataAuthorityError ? error.message : "Application data access could not be granted.",
+			"error",
+		);
+	}
+}
+
 export function registerArtefactConfigurationCommand(
 	pi: Readonly<Pick<ExtensionAPI, "registerCommand" | "sendMessage">>,
 	settings: ArtefactSettings,
@@ -427,12 +527,18 @@ export function registerArtefactConfigurationCommand(
 		present: AppDataRemovalPresentation,
 	) => Promise<void>,
 	presentAppDataRemoval: AppDataRemovalPresentation["confirm"] | undefined,
+	grantAppData: (
+		ctx: ReadonlyDeep<ExtensionCommandContext>,
+		input: unknown,
+		present: AppDataGrantPresentation,
+	) => Promise<boolean>,
+	presentAppDataGrant: AppDataGrantApprovalPresenter | undefined,
 	admitCaptureCleanup: (ctx: ReadonlyDeep<ExtensionCommandContext>) => AdmittedCaptureCleanup,
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (text === "gallery" || text.startsWith("gallery ")) {
@@ -456,6 +562,16 @@ export function registerArtefactConfigurationCommand(
 					ctx,
 					(input, present) => removeAppData(ctx, input, present),
 					presentAppDataRemoval,
+				);
+				return;
+			}
+			const dataGrant = "data-grant";
+			if (text === dataGrant || text.startsWith(`${dataGrant} `)) {
+				await appDataGrantCommand(
+					text.slice(dataGrant.length).trim(),
+					ctx,
+					(input, present) => grantAppData(ctx, input, present),
+					presentAppDataGrant,
 				);
 				return;
 			}

@@ -1,4 +1,5 @@
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { basename } from "node:path";
 
 import pMap from "p-map";
 import { describe, expect, it } from "vitest";
@@ -9,8 +10,10 @@ import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { ownPublication, PublicationConflictError, PublicationLimitError } from "../../src/domain/publication.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeBindingSnapshot } from "../../src/domain/storage-model.ts";
 import { Publications } from "../../src/storage/publications.ts";
+import { readReferenceManifest } from "../../src/storage/retained-reference-metadata.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
@@ -186,6 +189,70 @@ describe("concrete publications", () => {
 			} finally {
 				await restarted.close();
 			}
+		});
+	});
+
+	it("preserves checked application data support on omission and replays the exact original setting", async () => {
+		await withReferenceStore(async (root) => {
+			const request = publicationInput();
+			const gate = new PublicationProtocol();
+			const publisher = new Publications(root, gate, { now });
+			const first = await root.run((scope) => publisher.publish(request, scope));
+			const next = nextPublication(request, first);
+			const enabled = { ...next, request: { ...next.request, appData: true } };
+			const second = await root.run((scope) => publisher.publish(enabled, scope));
+			const omitted = nextPublication(request, second);
+			const third = await root.run((scope) => publisher.publish(omitted, scope));
+			await expect(
+				root.run((scope) => publisher.publish({ ...omitted, request: { ...omitted.request, appData: true } }, scope)),
+			).rejects.toBeInstanceOf(PublicationConflictError);
+			const last = nextPublication(request, third);
+			const disabled = { ...last, request: { ...last.request, appData: false } };
+			const fourth = await root.run((scope) => publisher.publish(disabled, scope));
+			const fifth = await root.run((scope) => publisher.publish(nextPublication(request, fourth), scope));
+			expect({
+				first: first.version.appData,
+				later: [second.version, third.version, fourth.version, fifth.version],
+			}).toStrictEqual({
+				first: undefined,
+				later: [
+					{ ...first.version, ref: { ...first.version.ref, version: 2 }, appData: true },
+					{ ...first.version, ref: { ...first.version.ref, version: 3 }, appData: true },
+					{ ...first.version, ref: { ...first.version.ref, version: 4 }, appData: false },
+					{ ...first.version, ref: { ...first.version.ref, version: 5 }, appData: false },
+				],
+			});
+			const restarted = await StoreRoot.open(root.path);
+			try {
+				const replay = new Publications(restarted, gate);
+				await expect(restarted.run((scope) => replay.publish(omitted, scope))).resolves.toStrictEqual(third);
+				await expect(restarted.run((scope) => replay.publish(disabled, scope))).resolves.toStrictEqual(fourth);
+			} finally {
+				await restarted.close();
+			}
+		});
+	});
+
+	it("rejects an inherited application data setting that disagrees with the canonical commit", async () => {
+		await withReferenceStore(async (root) => {
+			const request = publicationInput();
+			const publisher = new Publications(root, new PublicationProtocol(), { now });
+			const first = await root.run((scope) => publisher.publish(request, scope));
+			const manifest = await root.run((scope) => readReferenceManifest(root, first.version.ref, scope));
+			const paths = root.artefactPaths(binding.artefactId);
+			const claim = root.allocationPath(first.version.ref);
+			const claimBytes = await readFile(claim, "utf8");
+			const forged = JSON.stringify({ ...manifest, versions: [{ ...first.version, appData: true }] });
+			await writeFile(paths.manifest, forged);
+			const next = nextPublication(request, first);
+			const owned = ownPublication(next, root.identity.storageId, root.modelLimits);
+			await expect(root.run((scope) => publisher.publish(next, scope))).rejects.toBeInstanceOf(StorageRecordError);
+			await expect(readFile(paths.manifest, "utf8")).resolves.toStrictEqual(forged);
+			await expect(readFile(root.operationPaths(owned.operation).record, "utf8")).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			await expect(readdir(paths.allocations)).resolves.toStrictEqual([basename(claim)]);
+			await expect(readFile(claim, "utf8")).resolves.toStrictEqual(claimBytes);
 		});
 	});
 

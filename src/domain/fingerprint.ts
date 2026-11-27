@@ -11,6 +11,7 @@ import {
 	validateInput,
 } from "./input-errors.ts";
 import { OwnedFiles } from "./owned-files.ts";
+import type { CapturedFileInfo } from "./owned-files.ts";
 
 export type CanonicalValue =
 	| null
@@ -205,14 +206,27 @@ export function fingerprintOperation(
 	files?: OwnedFiles,
 	limits: unknown = DEFAULT_CANONICAL_INPUT_LIMITS,
 ): string {
+	return validateInput(() =>
+		fingerprintOperationWithInventory(
+			method,
+			input,
+			files === undefined ? undefined : OwnedFiles.inventoryOf(files),
+			limits,
+		),
+	);
+}
+
+export function fingerprintOperationWithInventory(
+	method: string,
+	input: CanonicalValue,
+	files: readonly CapturedFileInfo[] | undefined,
+	limits: unknown = DEFAULT_CANONICAL_INPUT_LIMITS,
+): string {
 	return validateInput(() => {
 		if (typeof method !== "string" || method.length === 0 || input === undefined) {
 			throw new InputValidationError("Expected a method identity.");
 		}
-		const inventory =
-			files === undefined
-				? undefined
-				: OwnedFiles.inventoryOf(files).toSorted((first, second) => compareText(first.path, second.path));
+		const inventory = files?.toSorted((first, second) => compareText(first.path, second.path));
 		const hasher = new CanonicalHasher(parseLimits(limits));
 		hasher.write({ version: "pi-artefacts:operation:v1", method, input, files: inventory });
 		return hasher.digest();

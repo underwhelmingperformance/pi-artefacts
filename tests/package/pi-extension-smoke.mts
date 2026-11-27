@@ -380,7 +380,7 @@ const factory: CreateAgentSessionRuntimeFactory = async (input) => {
 				origin: "package",
 				baseDir: packageRoot,
 				changelogPath: join(packageRoot, "CHANGELOG.md"),
-				tools: ["artefact"],
+				tools: ["artefact", "artefact_data"],
 				commands: ["artefacts"],
 			},
 		],
@@ -423,7 +423,7 @@ try {
 			errors.push(error);
 		},
 	});
-	assert.deepEqual(session.getActiveToolNames(), ["artefact"]);
+	assert.deepEqual(session.getActiveToolNames(), ["artefact", "artefact_data"]);
 	const outcomes: unknown[] = [];
 	session.subscribe((event) => {
 		if (event.type === "tool_execution_end") {

@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { constants } from "node:fs";
 import { basename, join } from "node:path";
 
-import type { BindingSnapshot, OperationOrigin } from "../api/types.ts";
+import type { BindingSnapshot, OperationOrigin, VersionInfo } from "../api/types.ts";
 import { decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { decodeBindingCreateRecord } from "../domain/binding-create.ts";
@@ -16,10 +16,11 @@ import { decodeStoredPublicationRecord, PublicationConflictError } from "../doma
 import type { StoredPublicationRecord } from "../domain/publication.ts";
 import { decodeReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
+import { sameReference } from "../domain/retained-reference.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
-import type { OperationKey } from "../domain/storage-model.ts";
+import type { ArtefactManifest, OperationKey } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicFileIo } from "./atomic-file-io.ts";
 import type { AtomicFileHandle, AtomicFileIo } from "./atomic-file-io.ts";
@@ -28,7 +29,7 @@ import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { ManagedDirectoryIo } from "./managed-descendants.ts";
-import { PublicationCommitReads } from "./publication-commit.ts";
+import { PublicationCommitReads, publicationCommitVersionDigest } from "./publication-commit.ts";
 import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
 import { checkTreeCancellation } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
@@ -356,6 +357,28 @@ export class PublicationNamespace {
 			}
 			throw new StorageRecordError("publication operation", errorCause(error));
 		}
+	}
+
+	/** Check an exact manifest member against the canonical writer's record without taking another lock. */
+	async requirePublicationMember(
+		manifest: ArtefactManifest,
+		version: VersionInfo,
+		scope: LockScope,
+		requireAdmission?: () => void,
+	): Promise<void> {
+		const member = manifest.publications.find((entry) => sameReference(entry.ref, version.ref));
+		if (!member) {
+			throw new StorageRecordError("publication commit", new InputValidationError("Missing publication evidence"));
+		}
+		const directory = this.#root.managedDirectory("operations", this.#directoryIo);
+		const record = await this.#publication(member.operation, async (name, expected) => {
+			const stored = await this.#readNamedRecord(directory, name, expected, scope.signal, requireAdmission);
+			return stored?.record;
+		});
+		PublicationCommitReads.prove(record, {
+			requestDigest: member.requestDigest,
+			versionDigest: publicationCommitVersionDigest(version),
+		});
 	}
 
 	/** Keep the namespace fence acquired until the final commit uses these original operation facts. */

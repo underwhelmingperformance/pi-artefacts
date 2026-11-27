@@ -4,7 +4,7 @@ import { lstat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { BindingSnapshot, OperationOrigin, Page, RegistryStatus } from "../api/types.ts";
+import type { BindingSnapshot, OperationOrigin, Page, PublishInput, RegistryStatus } from "../api/types.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import { DraftConflictError, DraftSourceChangedError } from "../domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
@@ -19,6 +19,7 @@ import {
 	publicationFailureOutcome,
 	publicationFollowsHead,
 	publicationRecordId,
+	requirePendingFilePublicationRequest,
 	PublicationConflictError,
 	PublicationFailedError,
 	PublicationLimitError,
@@ -62,7 +63,7 @@ import {
 } from "./publication-namespace.ts";
 import type { CommittedPredecessor, PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
 import { PublicationPage, publicationListingDigest } from "./publication-pages.ts";
-import { readReferenceManifest } from "./retained-reference-metadata.ts";
+import { readArtefactManifest, readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
 import { CaptureEvidenceError, SealedCaptures, sealedCaptureInfo } from "./sealed-captures.ts";
 import type { SealedCapture } from "./sealed-captures.ts";
@@ -620,13 +621,18 @@ export class Publications {
 									throw new PublicationFailedError(record.failure);
 								}
 								if (record.state === "draft-reserved") {
-									this.#requireBinding(record.origin, record.binding);
-									this.#checkHead(
-										record,
-										await readReferenceManifest(this.#root, record.result.version.ref, scope),
-										onHeadConflict,
-									);
-									record = await this.#captureDraft(record, scope, fresh, rememberCapture);
+									const reservation = record;
+									await this.#namespaceLock(scope, async (namespaceScope) => {
+										this.#requireBinding(reservation.origin, reservation.binding);
+										const manifest = await readReferenceManifest(
+											this.#root,
+											reservation.result.version.ref,
+											namespaceScope,
+										);
+										this.#checkHead(reservation, manifest, onHeadConflict);
+										await this.#checkPendingAppData(reservation, manifest, namespaceScope);
+									});
+									record = await this.#captureDraft(reservation, scope, fresh, rememberCapture);
 									adopt(record);
 								}
 								return await this.#publish(input, record, scope, recover, remember, onHeadConflict);
@@ -1112,6 +1118,42 @@ export class Publications {
 		}
 	}
 
+	/** Keep the operations fence from the manifest read through the predecessor journal proof. */
+	async #publicationAppData(
+		appData: boolean | undefined,
+		baseVersion: number | undefined,
+		manifest: ArtefactManifest | undefined,
+		scope: LockScope,
+	): Promise<Pick<PublishInput, "appData">> {
+		if (appData !== undefined) {
+			return { appData };
+		}
+		if (!manifest?.head || manifest.head.version !== baseVersion) {
+			return {};
+		}
+		const head = manifest.versions.find((version) => version.ref.version === manifest.head?.version);
+		if (!head) {
+			throw new StorageRecordError("publication commit", new InputValidationError("Missing head metadata"));
+		}
+		await this.#namespace.requirePublicationMember(manifest, head, scope);
+		return head.appData === undefined ? {} : { appData: head.appData };
+	}
+
+	async #checkPendingAppData(
+		record: StoredPublicationRecord,
+		manifest: ArtefactManifest | undefined,
+		scope: LockScope,
+	): Promise<void> {
+		const requested = record.draftSource?.request.appData ?? record.requestedAppData;
+		const { appData } = await this.#publicationAppData(requested, record.base_version, manifest, scope);
+		if (record.result.version.appData !== appData) {
+			throw new StorageRecordError(
+				"publication operation",
+				new InputValidationError("Reserved application data setting disagrees with the request or predecessor"),
+			);
+		}
+	}
+
 	async #reserveDraft(input: DraftPublicationInput, scope: LockScope): Promise<DraftPublicationReservation> {
 		const binding = this.#requireBinding(input.origin);
 		if (
@@ -1134,8 +1176,9 @@ export class Publications {
 		) {
 			throw new DraftConflictError(inspected.draft.id);
 		}
+		const manifest = await readArtefactManifest(this.#root, binding.artefactId, scope);
+		const appData = await this.#publicationAppData(input.request.appData, input.request.base_version, manifest, scope);
 		const claim = await new VersionAllocations(this.#root).allocate(binding.artefactId, input.operation, scope);
-		const manifest = await readReferenceManifest(this.#root, claim.ref, scope);
 		const metadata = manifest ?? input.initialArtefact;
 		if (
 			!metadata ||
@@ -1167,6 +1210,7 @@ export class Publications {
 						versionDescription: input.request.versionDescription,
 						createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
 						libraryBundleId: input.bundleDigest,
+						...appData,
 					},
 					successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
 				},
@@ -1234,8 +1278,9 @@ export class Publications {
 		if (binding.id !== input.request.bindingId || binding.generation !== input.request.expectedBindingGeneration) {
 			throw new PublicationConflictError("generation");
 		}
+		const manifest = await readArtefactManifest(this.#root, binding.artefactId, scope);
+		const appData = await this.#publicationAppData(input.request.appData, input.request.base_version, manifest, scope);
 		const claim = await new VersionAllocations(this.#root).allocate(binding.artefactId, input.operation, scope);
-		const manifest = await readReferenceManifest(this.#root, claim.ref, scope);
 		const metadata = manifest ?? input.initialArtefact;
 		if (!metadata) {
 			throw new InputValidationError("First publication requires initial artefact metadata");
@@ -1258,6 +1303,7 @@ export class Publications {
 				sha256: inventory.digest,
 				files: inventory.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256, mediaType: mediaType(path) })),
 				libraryBundleId: input.bundleDigest,
+				...appData,
 			},
 			successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
 		};
@@ -1267,6 +1313,7 @@ export class Publications {
 				kind: "publish",
 				operation: input.operation,
 				...(input.request.base_version === undefined ? {} : { base_version: input.request.base_version }),
+				...(input.request.appData === undefined ? {} : { requestedAppData: input.request.appData }),
 				origin: input.origin,
 				binding,
 				...(manifest ? {} : { initialArtefact: metadata }),
@@ -1319,17 +1366,53 @@ export class Publications {
 		onHeadConflict: (failure: Readonly<PublicationConflictError>) => void,
 		rememberCapture?: (record: PublicationRecord) => void,
 	): Promise<CommittedPublication | undefined> {
-		let record = reservation;
-		if (record.state === "failed" || record.state === "draft-failed") {
+		if (reservation.state === "failed" || reservation.state === "draft-failed") {
 			return undefined;
 		}
-		try {
-			this.#requireBinding(record.origin, record.binding);
-			this.#checkHead(
-				record,
-				await readReferenceManifest(this.#root, record.result.version.ref, scope),
-				onHeadConflict,
+		let preliminaryFailure: Error | undefined = undefined;
+		let preliminaryConflict: Readonly<PublicationConflictError> | undefined = undefined;
+		const checked = await this.#namespaceLock(scope, async (namespaceScope) => {
+			const [head] = await Promise.allSettled([
+				Promise.try(async () => {
+					this.#requireBinding(reservation.origin, reservation.binding);
+					const manifest = await readReferenceManifest(this.#root, reservation.result.version.ref, namespaceScope);
+					this.#checkHead(reservation, manifest, (failure) => {
+						preliminaryConflict = failure;
+						onHeadConflict(failure);
+					});
+					return manifest;
+				}),
+			]);
+			if (head.status === "rejected") {
+				// Settlement can take the same fence, so retain the failure through native drainage.
+				preliminaryFailure = errorCause(head.reason);
+				return { status: "blocked" as const, failure: preliminaryFailure };
+			}
+			if (reservation.state === "capturing" && !reservation.draftSource) {
+				// The sealed capture must prove this same inventory before the pending result can commit.
+				requirePendingFilePublicationRequest(reservation);
+			}
+			await this.#checkPendingAppData(reservation, head.value, namespaceScope);
+			return { status: "ready" as const };
+		}).catch((error: unknown) => {
+			if (!preliminaryFailure) {
+				throw errorCause(error);
+			}
+			const failure = publicationFailure(
+				preliminaryFailure,
+				error,
+				"Publication head check and namespace fence failed",
 			);
+			if (preliminaryFailure !== preliminaryConflict) {
+				throw failure;
+			}
+			return { status: "blocked" as const, failure };
+		});
+		if (checked.status === "blocked") {
+			return settle(checked.failure);
+		}
+		let record: StoredPublicationRecord = reservation;
+		try {
 			if (record.state === "draft-reserved") {
 				record = await this.#captureDraft(record, scope, false, rememberCapture);
 			}
@@ -1488,8 +1571,18 @@ export class Publications {
 		if (record.state === "failed") {
 			throw new PublicationFailedError(record.failure);
 		}
-		this.#requireBinding(record.origin, record.binding);
-		this.#checkHead(record, await readReferenceManifest(this.#root, record.result.version.ref, scope), onHeadConflict);
+		await this.#namespaceLock(scope, async (namespaceScope) => {
+			this.#requireBinding(record.origin, record.binding);
+			const manifest = await readReferenceManifest(this.#root, record.result.version.ref, namespaceScope);
+			this.#checkHead(record, manifest, onHeadConflict);
+			if ("files" in input && record.requestedAppData !== input.request.appData) {
+				throw new StorageRecordError(
+					"publication operation",
+					new InputValidationError("Reserved application data request disagrees with the supplied request"),
+				);
+			}
+			await this.#checkPendingAppData(record, manifest, namespaceScope);
+		});
 		await this.#retainPending(record, scope);
 		const captures = new SealedCaptures(this.#root, this.#root.fileLimits, undefined, this.#options.captureReadIo);
 		const captureExists = await lstat(this.#root.operationPaths(input.operation).capture).then(

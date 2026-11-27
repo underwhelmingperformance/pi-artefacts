@@ -10,8 +10,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DesktopHandoffError, handoffDesktopUrl } from "./pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "./pi/desktop-url-handoff.ts";
 import { registerNativePiAuthoring } from "./pi/native-authoring.ts";
+import type { LocalApprovalHost } from "./server/local-approval.ts";
+import { createNodeAppDataGrantApprovalPresenter } from "./server/node-app-data-grant-approval.ts";
 import { createNodeRemovalApprovalPresenter } from "./server/node-removal-approval.ts";
-import type { RemovalApprovalHost } from "./server/removal-approval.ts";
 import type { StoreRootOptions } from "./storage/store-root.ts";
 
 interface StandaloneArtefactOptions {
@@ -33,8 +34,23 @@ export function createStandaloneArtefacts(
 		pi.on("session_start", (_event, ctx) => {
 			workspace = ctx.cwd;
 		});
-		const open: RemovalApprovalHost["open"] = (url, signal, requireCurrent) =>
+		const open: LocalApprovalHost["open"] = (url, signal, requireCurrent) =>
 			handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent);
+		const approvalHost: LocalApprovalHost = {
+			open: (url, signal, requireCurrent) =>
+				handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent, () => {
+					const reason: unknown = signal.reason;
+					return Error.isError(reason) ? reason : new DesktopHandoffError("cancelled");
+				}),
+			monotonicNow: () => performance.now(),
+			scheduleExpiry: (expire, delayMs) => {
+				const timer = setTimeout(expire, delayMs);
+				return () => {
+					clearTimeout(timer);
+				};
+			},
+		};
+		const presentGrant = createNodeAppDataGrantApprovalPresenter(approvalHost);
 		return registerNativePiAuthoring(pi, {
 			...(getAgentDir === undefined ? {} : { getAgentDir }),
 			...(storeOptions === undefined ? {} : { storeOptions }),
@@ -46,20 +62,14 @@ export function createStandaloneArtefacts(
 					},
 				},
 			},
-			presentAppDataRemoval: createNodeRemovalApprovalPresenter({
-				open: (url, signal, requireCurrent) =>
-					handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent, () => {
-						const reason: unknown = signal.reason;
-						return Error.isError(reason) ? reason : new DesktopHandoffError("cancelled");
-					}),
-				monotonicNow: () => performance.now(),
-				scheduleExpiry: (expire, delayMs) => {
-					const timer = setTimeout(expire, delayMs);
-					return () => {
-						clearTimeout(timer);
-					};
-				},
-			}),
+			presentAppDataRemoval: createNodeRemovalApprovalPresenter(approvalHost),
+			presentAppDataGrant: (request) =>
+				presentGrant({
+					...request,
+					diagnose: () => {
+						writeDiagnostic("Application data grant review reported an internal diagnostic.");
+					},
+				}),
 		});
 	};
 }

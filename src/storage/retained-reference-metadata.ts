@@ -314,8 +314,17 @@ export async function checkedSelectedPublishedReference(
 	scope: LockScope,
 	io?: ManagedDirectoryIo,
 ): Promise<VersionInfo> {
-	const { version } = await readPublishedReferenceMetadata(root, ref, scope, "require-manifest", io);
+	const { version } = await checkedSelectedPublishedReferenceEvidence(root, ref, scope, io);
 	return version;
+}
+
+export function checkedSelectedPublishedReferenceEvidence(
+	root: StoreRoot,
+	ref: VersionRef,
+	scope: LockScope,
+	io?: ManagedDirectoryIo,
+): Promise<PublishedReferenceEvidence> {
+	return readPublishedReferenceMetadata(root, ref, scope, "require-manifest", io);
 }
 
 async function readPublishedReferenceMetadata(
