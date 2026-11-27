@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { expect, test as base } from "@playwright/test";
 import type { Page } from "@playwright/test";
@@ -35,7 +36,20 @@ const authoredDescription = "Synthetic authored description";
 const authoredBody = "Synthetic authored body";
 const key = "synthetic-key";
 const value = "synthetic-value";
-const privateText = [authoredTitle, authoredDescription, authoredBody, key, value];
+const keyPrefix = "synthetic-";
+const firstMatch = { key: "synthetic-first", value: "synthetic-first-page-value" };
+const caseMismatch = { key: "Synthetic-first", value: "synthetic-case-mismatch-value" };
+const privateText = [
+	authoredTitle,
+	authoredDescription,
+	authoredBody,
+	key,
+	value,
+	firstMatch.key,
+	firstMatch.value,
+	caseMismatch.key,
+	caseMismatch.value,
+];
 const denied = {
 	schemaVersion: 1,
 	ok: false,
@@ -183,39 +197,45 @@ function hasStreamFactory(sdk: unknown): sdk is { readonly createAssistantMessag
 }
 
 type AgentStream = AgentSession["agent"]["streamFunction"];
+type AppDataRead =
+	| { readonly action: "get"; readonly key: string }
+	| {
+			readonly action: "list";
+			readonly limit: number;
+			readonly keyPrefix?: string | null;
+			readonly cursor?: string | null;
+	  };
 
-async function getThroughPi(
+async function appDataThroughPi(
 	session: ReadonlyDeep<Pick<AgentSession, "prompt" | "sessionManager" | "subscribe">>,
 	installStream: (stream: AgentStream) => () => void,
 	selection: AppDataSelection,
 	id: string,
-	result: Readonly<object>,
-	isError: boolean,
+	request: AppDataRead,
 ) {
 	const sdk = await loadSdkPublicExport("@earendil-works/pi-ai");
 	if (!hasStreamFactory(sdk)) {
 		throw new Error("Offline Pi fixture stream is unavailable");
 	}
-	const content = [{ type: "text", text: JSON.stringify(result, undefined, 2) }];
-	const toolResults: boolean[] = [];
-	const delivered: boolean[] = [];
+	const toolResults: { readonly isError: boolean; readonly structuredContent: unknown; readonly content: unknown }[] =
+		[];
+	const delivered: unknown[][] = [];
 	const unsubscribe = session.subscribe((event) => {
 		if (event.type === "tool_execution_end" && event.toolCallId === id) {
 			const fields = dataFields(event.result);
-			toolResults.push(
-				event.isError === isError &&
-					isDeepStrictEqual(fields.get("structuredContent"), result) &&
-					isDeepStrictEqual(fields.get("content"), content),
-			);
+			toolResults.push({
+				isError: event.isError,
+				structuredContent: fields.get("structuredContent"),
+				content: fields.get("content"),
+			});
 		}
 	});
 	let called = false;
 	const restoreStream = installStream((model, context) => {
 		if (called) {
 			delivered.push(
-				context.messages.some(
-					(message) =>
-						message.role === "toolResult" && message.toolCallId === id && isDeepStrictEqual(message.content, content),
+				context.messages.flatMap((message) =>
+					message.role === "toolResult" && message.toolCallId === id ? [structuredClone(message.content)] : [],
 				),
 			);
 		}
@@ -236,7 +256,7 @@ async function getThroughPi(
 								type: "toolCall",
 								id,
 								name: "artefact_data",
-								arguments: { action: "get", selection: { ...selection, ref: { ...selection.ref } }, key },
+								arguments: { ...request, selection: { ...selection, ref: { ...selection.ref } } },
 							},
 						],
 				stopReason: reason,
@@ -260,18 +280,38 @@ async function getThroughPi(
 		restoreStream();
 		unsubscribe();
 	}
-	const transcript = session.sessionManager
+	let manager = session.sessionManager;
+	if (request.action === "list") {
+		const file = manager.getSessionFile();
+		if (file === undefined) {
+			throw new Error("The application data list transcript was not persisted");
+		}
+		manager = SessionManager.open(file);
+	}
+	const transcript = manager
 		.getEntries()
 		.flatMap((entry) =>
 			entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === id
-				? [isDeepStrictEqual(entry.message.content, content)]
+				? [entry.message.content]
 				: [],
 		);
-	expect({ toolResults, delivered, transcript }).toStrictEqual({
-		toolResults: [true],
-		delivered: [true],
-		transcript: [true],
-	});
+	const expectEnvelope = (structuredContent: unknown, text: string, isError: boolean) => {
+		const content = [{ type: "text", text }];
+		expect({
+			toolResults: toolResults.map((actual) => isDeepStrictEqual(actual, { isError, structuredContent, content })),
+			delivered: delivered.map((actual) => isDeepStrictEqual(actual, [content])),
+			transcript: transcript.map((actual) => isDeepStrictEqual(actual, content)),
+		}).toStrictEqual({ toolResults: [true], delivered: [true], transcript: [true] });
+	};
+	return {
+		structuredContent: toolResults.at(0)?.structuredContent,
+		expectResult: (result: Readonly<object>, isError: boolean) => {
+			expectEnvelope(result, JSON.stringify(result, undefined, 2), isError);
+		},
+		expectPreparationError: () => {
+			expectEnvelope(undefined, "Invalid application data tool arguments", true);
+		},
+	};
 }
 
 async function commandEndedBeforeReview(command: Promise<void>): Promise<never> {
@@ -287,6 +327,7 @@ for (const [decision, expectedOutcome] of [
 ] as const) {
 	test(`released Pi application data grant: ${decision} the original Chromium review`, async ({ page }) => {
 		const browser = await browserTransport(page);
+		const approved = decision === "approve";
 		const inactive = decision === "expire" || decision === "revoke";
 		const closing = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -315,11 +356,18 @@ for (const [decision, expectedOutcome] of [
 			AppDataGrantApprovalError,
 		);
 		const startup: { ui?: ExtensionUIContext } = {};
+		const toolCalls: string[] = [];
 		const host = await authoringRuntimeFixture({
 			extensionTools: true,
+			persistent: approved,
 			register: (pi, _lifecycle, paths) => {
 				pi.on("session_start", (_event, ctx) => {
 					startup.ui = ctx.ui;
+				});
+				pi.on("tool_call", (event) => {
+					if (event.toolName === "artefact_data") {
+						toolCalls.push(event.toolCallId);
+					}
 				});
 				return registerNativePiAuthoring(pi, {
 					getAgentDir: () => paths.agentDir,
@@ -415,12 +463,40 @@ for (const [decision, expectedOutcome] of [
 				expectedBindingGeneration: binding.generation,
 				ref: version.ref,
 			});
-			const receipt = await new AppDataStore(root).mutate(
-				binding.artefactId,
-				"offline-fixture",
-				parseAppDataMutation("create", { key, value, operationId: newOperationId() }),
-				() => {},
-			);
+			if (approved) {
+				const nullArgument: unknown = JSON.parse("null");
+				if (nullArgument !== null) {
+					throw new TypeError("Expected a JSON null fixture");
+				}
+				const invalidLists = [
+					["list-null-prefix", { limit: 1, keyPrefix: nullArgument }],
+					["list-null-cursor", { limit: 1, cursor: nullArgument }],
+					["list-fractional-limit", { limit: 1.5 }],
+				] as const;
+				await invalidLists.reduce(async (previous, [id, fields]) => {
+					await previous;
+					const rejected = await appDataThroughPi(session, installStream, selection, id, { action: "list", ...fields });
+					rejected.expectPreparationError();
+				}, Promise.resolve());
+				expect(toolCalls).toStrictEqual([]);
+			}
+			const store = new AppDataStore(root);
+			const create = (document: Readonly<{ key: string; value: string }>, incarnation?: string) =>
+				store.mutate(
+					binding.artefactId,
+					"offline-fixture",
+					parseAppDataMutation("create", {
+						...document,
+						operationId: newOperationId(),
+						...(incarnation === undefined ? {} : { incarnation }),
+					}),
+					() => {},
+				);
+			const receipt = await create({ key, value });
+			if (approved) {
+				await create(caseMismatch, receipt.incarnation);
+				await create(firstMatch, receipt.incarnation);
+			}
 			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
 			const readState = () => readFile(dataPath, "utf8");
 			const initialState = await readState();
@@ -428,7 +504,10 @@ for (const [decision, expectedOutcome] of [
 			if (typeof anchor !== "string") {
 				throw new TypeError("The published binding has no branch anchor");
 			}
-			await getThroughPi(session, installStream, selection, "before-review", denied, true);
+			const get = { action: "get", key } as const;
+			const before = await appDataThroughPi(session, installStream, selection, "before-review", get);
+			before.expectResult(denied, true);
+			expect(toolCalls).toStrictEqual(["before-review"]);
 			const entries = structuredClone(session.sessionManager.getEntries());
 			command = session.prompt(`/artefacts data-grant ${JSON.stringify(selection)}`);
 			const early = commandEndedBeforeReview(command);
@@ -470,14 +549,37 @@ for (const [decision, expectedOutcome] of [
 				isDeepStrictEqual(session.sessionManager.getEntries(), entries),
 				"review must not enter the transcript",
 			).toBe(true);
-			const approved = decision === "approve";
 			const granted = {
 				schemaVersion: 1,
 				ok: true,
 				action: "get",
 				value: { incarnation: receipt.incarnation, document: { key, revision: receipt.revision, value } },
 			};
-			await getThroughPi(session, installStream, selection, "after-review", approved ? granted : denied, !approved);
+			const after = await appDataThroughPi(session, installStream, selection, "after-review", get);
+			after.expectResult(approved ? granted : denied, !approved);
+			if (approved) {
+				const list = { action: "list", limit: 1, keyPrefix } as const;
+				const first = await appDataThroughPi(session, installStream, selection, "list-first-page", list);
+				const cursor = dataFields(dataFields(first.structuredContent).get("value")).get("nextCursor");
+				if (typeof cursor !== "string" || cursor.length === 0) {
+					throw new Error("The first application data page did not include a cursor");
+				}
+				const listed = { schemaVersion: 1, ok: true, action: "list" };
+				const pageFields = { incarnation: receipt.incarnation, revision: 3 };
+				first.expectResult(
+					{
+						...listed,
+						value: {
+							...pageFields,
+							items: [{ key: firstMatch.key, revision: pageFields.revision, value: firstMatch.value }],
+							nextCursor: cursor,
+						},
+					},
+					false,
+				);
+				const next = await appDataThroughPi(session, installStream, selection, "list-next-page", { ...list, cursor });
+				next.expectResult({ ...listed, value: { ...pageFields, items: [granted.value.document] } }, false);
+			}
 			expect({
 				requests: browser.requests,
 				dialogs,
@@ -497,7 +599,7 @@ for (const [decision, expectedOutcome] of [
 				expiryDisposals: 1,
 				outcomes: [expectedOutcome],
 			});
-			expect((await readState()) === initialState, "grant and get must not modify application data").toBe(true);
+			expect((await readState()) === initialState, "grant and reads must not modify application data").toBe(true);
 		} finally {
 			cleanup.abort();
 			release.resolve();

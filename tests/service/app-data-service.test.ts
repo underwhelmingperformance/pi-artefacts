@@ -808,6 +808,61 @@ describe("local tracker app data service", () => {
 		});
 	});
 
+	it("lists literal key prefixes in code-unit order and scopes their cursors to the exact query and database", async () => {
+		await withReferenceStore(async (root) => {
+			const incarnation = "00000000-0000-4000-8000-000000000001";
+			const otherIncarnation = "00000000-0000-4000-8000-000000000002";
+			const service = tracker(root, trackerAdmission(), { newIncarnation: () => incarnation });
+			const other = tracker(root, trackerAdmission({ artefactId: fixtureId("artefact", 9), version: 1 }), {
+				newIncarnation: () => incarnation,
+			});
+			const keyPrefix = `A_${"b".repeat(61)}`;
+			const upperKey = `${keyPrefix}Z`;
+			const lowerKey = `${keyPrefix}a`;
+			const seed = async (target: AppDataService) => {
+				await target.create(create(lowerKey, 0));
+				await target.create(create(keyPrefix.toLowerCase(), 1, incarnation));
+				await target.create(create("A-", 2, incarnation));
+				await target.create(create(upperKey, 3, incarnation));
+			};
+			await seed(service);
+			await seed(other);
+			const upper = { key: upperKey, value: 3, revision: 4 };
+			const lower = { key: lowerKey, value: 0, revision: 1 };
+			const first = await service.list({ limit: 1, keyPrefix });
+			const cursor = requireCursor(first.nextCursor);
+			const second = await service.list({ limit: 2, keyPrefix, cursor });
+			const exact = await service.list({ limit: 1, keyPrefix: upperKey });
+			const missing = await service.list({ limit: 1, keyPrefix: "Missing" });
+			expect({ first, second, exact, missing }).toStrictEqual({
+				first: { incarnation, revision: 4, items: [upper], nextCursor: cursor },
+				second: { incarnation, revision: 4, items: [lower] },
+				exact: { incarnation, revision: 4, items: [upper] },
+				missing: { incarnation, revision: 4, items: [] },
+			});
+			expect(Buffer.byteLength(cursor, "utf8")).toBeLessThanOrEqual(APP_DATA_LIMITS.cursorBytes);
+			const unfilteredPage = await service.list({ limit: 2 });
+			const unfiltered = requireCursor(unfilteredPage.nextCursor);
+			await [
+				() => service.list({ limit: 1, keyPrefix: "A_", cursor }),
+				() => service.list({ limit: 1, cursor }),
+				() => service.list({ limit: 1, keyPrefix, cursor: unfiltered }),
+				() => other.list({ limit: 1, keyPrefix, cursor }),
+				() => service.list({ limit: 1, keyPrefix, cursor: cursor.replace(incarnation, otherIncarnation) }),
+			].reduce(async (previous, list) => {
+				await previous;
+				await expect(list()).rejects.toStrictEqual(new AppDataConflictError("cursor"));
+			}, Promise.resolve());
+			await expect(
+				service.list({ limit: 1, keyPrefix, cursor: cursor.padStart(APP_DATA_LIMITS.cursorBytes + 1, " ") }),
+			).rejects.toBeInstanceOf(InputValidationError);
+			await service.create(create("Elsewhere", true, incarnation));
+			await expect(service.list({ limit: 1, keyPrefix, cursor })).rejects.toStrictEqual(
+				new AppDataConflictError("cursor"),
+			);
+		});
+	});
+
 	const cancellation = new Error("Fixture cancellation");
 
 	it.each([
@@ -1605,6 +1660,7 @@ describe("local tracker app data service", () => {
 			const admission = trackerAdmission();
 			const service = tracker(root, admission);
 			await expect(service.list({ limit: 17 })).rejects.toBeInstanceOf(InputValidationError);
+			await expect(service.list({ limit: 17, keyPrefix: "Entry" })).rejects.toBeInstanceOf(InputValidationError);
 			await expect(service.get({ key: "task", ref: allocation.ref })).rejects.toBeInstanceOf(InputValidationError);
 			admission.readOnly();
 			await expect(service.create(create("task", true))).rejects.toBeInstanceOf(AppDataAuthorityError);
@@ -1652,26 +1708,41 @@ describe("local tracker app data service", () => {
 		});
 	});
 
-	it("continues at the last delivered key when the encoded page reaches its byte budget", async () => {
-		await withReferenceStore(async (root) => {
-			const service = tracker(root);
-			const value = "x".repeat(APP_DATA_LIMITS.stringBytes);
-			const { incarnation } = await service.create(create("a", value));
-			const keys = ["b", "c", "d"];
-			await keys.reduce(async (pending, key) => {
-				await pending;
-				await service.create(create(key, value, incarnation));
-			}, Promise.resolve());
-			const first = await service.list({ limit: 16 });
-			const second = await service.list({ limit: 16, cursor: requireCursor(first.nextCursor) });
-			expect({
-				first: first.items.map(({ key }) => key),
-				second: second.items.map(({ key }) => key),
-				final: second.nextCursor,
-			}).toStrictEqual({ first: ["a", "b", "c"], second: ["d"], final: undefined });
-			expect(Buffer.byteLength(JSON.stringify(first), "utf8")).toBeLessThanOrEqual(APP_DATA_LIMITS.pageBytes);
-		});
-	});
+	it.each([
+		{ name: "unfiltered", filter: {} },
+		{ name: "key prefix", filter: { keyPrefix: "Entry_" } },
+	])(
+		"continues at the last delivered key when the encoded page reaches its byte budget ($name)",
+		async ({ filter }) => {
+			await withReferenceStore(async (root) => {
+				const service = tracker(root);
+				const value = "x".repeat(APP_DATA_LIMITS.stringBytes);
+				const keys = ["Entry_a", "Entry_b", "Entry_c", "Entry_d"] as const;
+				const { incarnation } = await service.create(create(keys[0], value));
+				await keys.slice(1).reduce(async (pending, key) => {
+					await pending;
+					await service.create(create(key, value, incarnation));
+				}, Promise.resolve());
+				const query = { limit: APP_DATA_LIMITS.pageItems, ...filter };
+				const first = await service.list(query);
+				const cursor = requireCursor(first.nextCursor);
+				const second = await service.list({ ...query, cursor });
+				const documents = keys.map((key, index) => ({ key, revision: index + 1, value }));
+				expect(first).toStrictEqual({ incarnation, revision: 4, items: documents.slice(0, 3), nextCursor: cursor });
+				expect(second).toStrictEqual({ incarnation, revision: 4, items: documents.slice(3) });
+				expect(Buffer.byteLength(JSON.stringify(first), "utf8")).toBeLessThanOrEqual(APP_DATA_LIMITS.pageBytes);
+			});
+		},
+	);
+
+	it.each(["", "a".repeat(65), "_Entry", "Entry*", "Entry%", " Entry", "Entry\n", "Éntry", undefined, 1])(
+		"rejects invalid application data list key prefix %j",
+		async (keyPrefix) => {
+			await withReferenceStore(async (root) => {
+				await expect(tracker(root).list({ limit: 1, keyPrefix })).rejects.toBeInstanceOf(InputValidationError);
+			});
+		},
+	);
 
 	it.each([
 		{ name: "authority", admission: () => trackerAdmission(allocation.ref, "other-grant") },

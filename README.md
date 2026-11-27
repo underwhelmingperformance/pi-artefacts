@@ -585,11 +585,17 @@ that shows the selection and warns that values read by the agent can enter the m
 contains no document keys or values. Approve only in the browser; the terminal can only cancel. The review expires after
 two minutes.
 
-Once approved, the `artefact_data` tool can `get` one document by key with that exact `selection`. There is no agent
-query or write access, and authored pages do not gain any database capability. Only one grant is active at a time. The
-grant remains in memory and applies only to the original session, branch, binding generation and enabled published head.
-A new head, changed binding generation, branch navigation or reload requires fresh consent. An already admitted read can
-still finish after a later publication, but only for its original Pi run, after storage work has drained.
+Once approved, the `artefact_data` tool can `get` one document by key or `list` a bounded page with that exact
+`selection`. For `list`, supply a `limit` from 1 to 16 and optionally a literal, case-sensitive `keyPrefix`. A prefix
+uses the document key rules: 1–64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit.
+Results are in key order. Pass `nextCursor` as `cursor` with the same prefix (or still omit the prefix for an unfiltered
+list). Restart without the cursor if the prefix or database changes.
+
+There is no agent write access, and authored pages do not gain any database capability. Only one grant is active at a
+time. The grant remains in memory and applies only to the original session, branch, binding generation and enabled
+published head. A new head, changed binding generation, branch navigation or reload requires fresh consent. An already
+admitted read can still finish after a later publication, but only for its original Pi run, after storage work has
+drained.
 
 Use `/artefacts data-backup` with the same JSON selection to save a consistent point-in-time copy when the originating
 binding is active and idle. The command does not change or publish the artefact or write to its live database. It saves

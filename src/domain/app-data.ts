@@ -18,6 +18,7 @@ export type AppDataAction = "create" | "update" | "delete";
 
 export const APP_DATA_LIMITS = Object.freeze({
 	records: 128,
+	keyLength: 64,
 	inputBytes: 16 * 1024,
 	depth: 12,
 	nodes: 1024,
@@ -236,7 +237,12 @@ export function appDataDigest(value: unknown): string {
 }
 
 function documentKey(value: unknown): string {
-	if (typeof value !== "string" || value.length > 64 || !/^[a-zA-Z0-9]/u.test(value) || /[^a-zA-Z0-9_-]/u.test(value)) {
+	if (
+		typeof value !== "string" ||
+		value.length > APP_DATA_LIMITS.keyLength ||
+		!/^[a-zA-Z0-9]/u.test(value) ||
+		/[^a-zA-Z0-9_-]/u.test(value)
+	) {
 		throw new InputValidationError("Invalid application data document key");
 	}
 	return value;
@@ -269,23 +275,10 @@ interface AppDataCursor {
 	readonly incarnation: string;
 	readonly revision: number;
 	readonly after: string;
+	readonly keyPrefix: string | undefined;
 }
 
-interface AppDataList {
-	readonly limit: number;
-	readonly cursor?: AppDataCursor;
-}
-
-export function parseAppDataList(value: unknown): AppDataList {
-	const fields = fixedDataFields(value, [["limit"], ["limit", "cursor"]]);
-	const limit = positiveRevision(fields.get("limit"));
-	if (limit > APP_DATA_LIMITS.pageItems) {
-		throw new InputValidationError("Application data page limit is too large");
-	}
-	if (!fields.has("cursor")) {
-		return { limit };
-	}
-	const cursor = fields.get("cursor");
+function parseAppDataCursor(cursor: unknown): AppDataCursor {
 	if (
 		typeof cursor !== "string" ||
 		cursor.length > APP_DATA_LIMITS.cursorBytes ||
@@ -294,20 +287,47 @@ export function parseAppDataList(value: unknown): AppDataList {
 		throw new InputValidationError("Invalid application data cursor");
 	}
 	const parsed: unknown = JSON.parse(cursor);
-	const parts = fixedDataFields(parsed, [["artefactId", "incarnation", "revision", "after"]]);
+	const names = ["artefactId", "incarnation", "revision", "after"];
+	const parts = fixedDataFields(parsed, [names, [...names, "keyPrefixLength"]]);
 	const artefact = parseIdentifier("artefact", parts.get("artefactId"));
 	if (!artefact.ok) {
 		throw new InputValidationError("Invalid application data cursor scope");
 	}
+	const after = documentKey(parts.get("after"));
+	const keyPrefixLength = parts.has("keyPrefixLength") ? positiveRevision(parts.get("keyPrefixLength")) : undefined;
+	if (keyPrefixLength !== undefined && keyPrefixLength > after.length) {
+		throw new InputValidationError("Invalid application data cursor prefix length");
+	}
 	return {
-		limit,
-		cursor: {
-			artefactId: artefact.value,
-			incarnation: appDataIncarnation(parts.get("incarnation")),
-			revision: positiveRevision(parts.get("revision")),
-			after: documentKey(parts.get("after")),
-		},
+		artefactId: artefact.value,
+		incarnation: appDataIncarnation(parts.get("incarnation")),
+		revision: positiveRevision(parts.get("revision")),
+		after,
+		keyPrefix: keyPrefixLength === undefined ? undefined : after.slice(0, keyPrefixLength),
 	};
+}
+
+interface AppDataList {
+	readonly limit: number;
+	readonly keyPrefix: string | undefined;
+	readonly cursor?: AppDataCursor;
+}
+
+export function parseAppDataList(value: unknown): AppDataList {
+	const fields = fixedDataFields(value, [
+		["limit"],
+		["limit", "cursor"],
+		["limit", "keyPrefix"],
+		["limit", "keyPrefix", "cursor"],
+	]);
+	const limit = positiveRevision(fields.get("limit"));
+	if (limit > APP_DATA_LIMITS.pageItems) {
+		throw new InputValidationError("Application data page limit is too large");
+	}
+	const keyPrefix = fields.has("keyPrefix") ? documentKey(fields.get("keyPrefix")) : undefined;
+	return fields.has("cursor")
+		? { limit, keyPrefix, cursor: parseAppDataCursor(fields.get("cursor")) }
+		: { limit, keyPrefix };
 }
 
 export function parseAppDataMutation(action: AppDataAction, value: unknown): AppDataMutation {
@@ -533,7 +553,7 @@ export function appDataNextRetirementFits(state: AppDataState, stateBytes: numbe
 }
 
 export function appDataPage(state: ActiveAppData | undefined, request: AppDataList): AppDataPage {
-	const { cursor, limit } = request;
+	const { cursor, keyPrefix, limit } = request;
 	const revision = state?.receipts.length ?? 0;
 	if (
 		cursor &&
@@ -541,6 +561,7 @@ export function appDataPage(state: ActiveAppData | undefined, request: AppDataLi
 			cursor.artefactId !== state.artefactId ||
 			cursor.incarnation !== state.incarnation ||
 			cursor.revision !== revision ||
+			cursor.keyPrefix !== keyPrefix ||
 			!state.documents.some(({ key }) => key === cursor.after))
 	) {
 		throw new AppDataConflictError("cursor");
@@ -550,7 +571,10 @@ export function appDataPage(state: ActiveAppData | undefined, request: AppDataLi
 	}
 	const { artefactId, incarnation } = state;
 	const documents = state.documents
-		.filter(({ key }) => cursor === undefined || key > cursor.after)
+		.filter(
+			({ key }) =>
+				(keyPrefix === undefined || key.startsWith(keyPrefix)) && (cursor === undefined || key > cursor.after),
+		)
 		.toSorted((first, second) => (first.key < second.key ? -1 : Number(first.key > second.key)));
 	let page: AppDataPage = { incarnation, revision, items: [] };
 	for (const [index, current] of documents.slice(0, limit).entries()) {
@@ -562,7 +586,14 @@ export function appDataPage(state: ActiveAppData | undefined, request: AppDataLi
 						incarnation,
 						revision,
 						items,
-						nextCursor: JSON.stringify({ artefactId, incarnation, revision, after: current.key }),
+						// The last key already contains the prefix; encoding its length keeps the existing cursor byte cap.
+						nextCursor: JSON.stringify({
+							artefactId,
+							incarnation,
+							revision,
+							after: current.key,
+							keyPrefixLength: keyPrefix?.length,
+						}),
 					};
 		if (encodedBytes(next) > APP_DATA_LIMITS.pageBytes) {
 			// One maximum-sized document and the fixed page/cursor envelope always fit.

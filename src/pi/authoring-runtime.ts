@@ -29,8 +29,8 @@ import {
 	appDataOperationRequest,
 } from "../domain/app-data-selection.ts";
 import type { AppDataSelection } from "../domain/app-data-selection.ts";
-import { appDataDigest, parseAppDataGet } from "../domain/app-data.ts";
-import type { AppDataGet } from "../domain/app-data.ts";
+import { AppDataConflictError, appDataDigest, parseAppDataGet } from "../domain/app-data.ts";
+import type { AppDataGet, AppDataPage } from "../domain/app-data.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import type { CaptureCleanupPlan } from "../domain/capture-cleanup.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
@@ -328,6 +328,11 @@ interface AgentAppDataGrant {
 	readonly origin: PiRegistryBranch;
 	readonly selection: AppDataSelection;
 }
+
+type AgentAppDataRead<Snapshot> = (
+	service: Readonly<Pick<AppDataService, "get" | "list">>,
+	signal: Readonly<AbortSignal>,
+) => Promise<Snapshot>;
 
 interface AppDataCommandOrigin {
 	readonly origin: PiRegistryBranch;
@@ -1162,15 +1167,50 @@ export class PiAuthoringRuntime {
 		}
 	}
 
-	async getAgentAppData<Result>(
+	getAgentAppData<Result>(
 		ctx: PiRegistryContext,
 		selected: unknown,
 		input: unknown,
 		disclose: (snapshot: AppDataGet) => Result,
 		toolSignal?: Readonly<AbortSignal>,
 	): Promise<Result> {
+		return this.#readAgentAppData(
+			ctx,
+			selected,
+			() => {
+				const key = validateInput(() => parseAppDataGet(input));
+				return (service, signal) => service.get({ key }, signal);
+			},
+			disclose,
+			toolSignal,
+		);
+	}
+
+	listAgentAppData<Result>(
+		ctx: PiRegistryContext,
+		selected: unknown,
+		input: unknown,
+		disclose: (page: AppDataPage) => Result,
+		toolSignal?: Readonly<AbortSignal>,
+	): Promise<Result> {
+		return this.#readAgentAppData(
+			ctx,
+			selected,
+			() => (service, signal) => service.list(input, signal),
+			disclose,
+			toolSignal,
+		);
+	}
+
+	async #readAgentAppData<Snapshot, Result>(
+		ctx: PiRegistryContext,
+		selected: unknown,
+		prepareRead: () => AgentAppDataRead<Snapshot>,
+		disclose: (snapshot: Snapshot) => Result,
+		toolSignal?: Readonly<AbortSignal>,
+	): Promise<Result> {
 		const selection = appDataInspectionSelection(selected);
-		const key = validateInput(() => parseAppDataGet(input));
+		const readSnapshot = prepareRead();
 		const grant = this.#agentAppDataGrant;
 		if (!grant || !isDeepStrictEqual(grant.selection, selection)) {
 			throw new AppDataAuthorityError();
@@ -1243,22 +1283,34 @@ export class PiAuthoringRuntime {
 			await this.#withAgentAppDataHead(checked);
 			const { ref, bindingId, expectedBindingGeneration } = selection;
 			const service = new AppDataService(new AppDataStore(checked.root), {
-				admit: () =>
-					Promise.resolve({
-						ref,
-						bindingId,
-						bindingGeneration: expectedBindingGeneration,
-						authority: "native-pi-agent-read",
-						recheck: () => {
-							checked.requireSelection();
-							return true;
-						},
-					}),
+				admit: (access) =>
+					Promise.resolve(
+						access === "read"
+							? {
+									ref,
+									bindingId,
+									bindingGeneration: expectedBindingGeneration,
+									authority: "native-pi-agent-read",
+									recheck: () => {
+										checked.requireSelection();
+										return true;
+									},
+								}
+							: undefined,
+					),
 			});
-			// Drain the document lock before taking the final writer fence. Once admitted, only the original recipient matters.
-			const snapshot = await service.get({ key }, signal);
+			// A cursor conflict also reveals checked state. Drain the data lock before fencing either result.
+			const snapshot = await readSnapshot(service, signal).catch((error: unknown) => {
+				if (error instanceof AppDataConflictError && error.kind === "cursor") {
+					return error;
+				}
+				throw error;
+			});
 			await this.#withAgentAppDataHead(checked);
 			requireRecipient();
+			if (snapshot instanceof AppDataConflictError) {
+				throw snapshot;
+			}
 			return disclose(snapshot);
 		} catch (error) {
 			// The awaited storage scopes have drained; unrelated failures in the outcome still take precedence.
