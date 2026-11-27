@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ownPublication } from "../../src/domain/publication.ts";
+import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
 import {
 	parsePublicationOperationLimits,
@@ -14,6 +16,7 @@ import {
 } from "../../src/storage/publication-namespace.ts";
 import { PublicationCursorError } from "../../src/storage/publication-pages.ts";
 import { Publications } from "../../src/storage/publications.ts";
+import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import {
 	nextPublication,
 	publicationInput,
@@ -24,6 +27,7 @@ import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const operationScope = { sessionId: "session", consumerId: "consumer" };
 const operationLimits = { entries: 3, recordBytes: 1_048_576 };
+const now = () => new Date("2026-07-01T00:00:00.000Z");
 
 function cursorOf(cursor: string | undefined): string {
 	if (cursor === undefined) {
@@ -111,15 +115,63 @@ describe("publication namespace budgets", () => {
 		});
 	});
 
-	it("bounds record writes with the same byte budget as inspection before creating a capture", async () => {
+	it("checks the file reservation for version 10 against the size of a version 9 reservation", async () => {
 		await withReferenceStore(async (root) => {
-			const publisher = new Publications(root, new PublicationProtocol(), {
-				operationLimits: { ...operationLimits, recordBytes: 1 },
+			const input = publicationInput();
+			const gate = new PublicationProtocol();
+			const { artefactId } = gate.binding;
+			const { operation } = ownPublication(input, root.identity.storageId, root.modelLimits);
+			const allocations = new VersionAllocations(root);
+			await Promise.all(
+				Array.from({ length: 8 }, () => {
+					const earlier = { ...operation, operationId: newOperationId() };
+					return root.run((scope) => allocations.allocate(artefactId, earlier, scope));
+				}),
+			);
+			const observation = { bytes: 0 };
+			const measure = new Publications(root, gate, {
+				now,
+				recordIo: {
+					...nodeAtomicFileIo,
+					rename: async (temporary) => {
+						const text = await readFile(temporary);
+						observation.bytes = text.byteLength;
+						throw new Error("Interrupt version 9 before reservation visibility");
+					},
+				},
 			});
-			await expect(root.run((scope) => publisher.publish(publicationInput(), scope))).rejects.toStrictEqual(
+			await expect(root.run((scope) => measure.publish(input, scope))).rejects.toBeInstanceOf(AtomicFileError);
+			const recordBytes = observation.bytes;
+			expect(recordBytes).toBeGreaterThan(1);
+			const publisher = new Publications(root, gate, { now, operationLimits: { ...operationLimits, recordBytes } });
+			const next = { ...input, operationId: newOperationId() };
+
+			await expect(root.run((scope) => publisher.publish(next, scope))).rejects.toStrictEqual(
+				new PublicationOperationLimitError("recordBytes", recordBytes),
+			);
+			await expect(readdir(root.paths.operations)).resolves.toStrictEqual([]);
+			const claims = await readdir(root.artefactPaths(artefactId).allocations);
+			expect(claims.toSorted()).toStrictEqual(Array.from({ length: 9 }, (_, index) => `${index + 1}.json`));
+		});
+	});
+
+	it("preserves an owned claim when its file reservation exceeds the record budget", async () => {
+		await withReferenceStore(async (root) => {
+			const input = publicationInput();
+			const gate = new PublicationProtocol();
+			const { artefactId } = gate.binding;
+			const { operation } = ownPublication(input, root.identity.storageId, root.modelLimits);
+			const claim = await root.run((scope) => new VersionAllocations(root).allocate(artefactId, operation, scope));
+			const path = root.allocationPath(claim.ref);
+			const text = await readFile(path, "utf8");
+			const publisher = new Publications(root, gate, { operationLimits: { ...operationLimits, recordBytes: 1 } });
+
+			await expect(root.run((scope) => publisher.publish(input, scope))).rejects.toStrictEqual(
 				new PublicationOperationLimitError("recordBytes", 1),
 			);
 			await expect(readdir(root.paths.operations)).resolves.toStrictEqual([]);
+			await expect(readdir(root.artefactPaths(artefactId).allocations)).resolves.toStrictEqual([basename(path)]);
+			await expect(readFile(path, "utf8")).resolves.toStrictEqual(text);
 		});
 	});
 

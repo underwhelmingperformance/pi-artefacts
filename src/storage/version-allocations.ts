@@ -191,14 +191,14 @@ function checkEvidence(
 	}
 }
 
-async function allocateClaim(
+async function selectClaim(
 	root: StoreRoot,
 	id: ArtefactId,
 	operation: OperationKey,
 	namespace: Namespace,
 	scope: LockScope,
 	io: AtomicFileIo,
-): Promise<AllocationClaim> {
+): Promise<{ readonly claim: AllocationClaim; readonly owned: boolean }> {
 	const claims = await readAllocationClaims(root, id, namespace.allocations, scope, {
 		publications: namespace.manifest?.publications ?? [],
 		io,
@@ -219,7 +219,7 @@ async function allocateClaim(
 	const digest = operationKeyDigest(operation);
 	const existing = claims.values().find((claim) => operationKeyDigest(claim.operation) === digest);
 	if (existing) {
-		return existing;
+		return { claim: existing, owned: true };
 	}
 	const published = namespace.manifest?.publications.find((entry) => operationKeyDigest(entry.operation) === digest);
 	const maximum = Math.max(0, ...numbers);
@@ -231,17 +231,10 @@ async function allocateClaim(
 		throw new ManagedEntryLimitError(namespace.allocations.path);
 	}
 	const ref = { artefactId: id, version: published?.ref.version ?? maximum + 1 };
-	const claim = decodeAllocationClaim({ schemaVersion: 1, ref, operation }, root.identity.storageId, ref);
-	await namespace.allocations.verify();
-	await replaceAtomicText(
-		namespace.allocations.path,
-		basename(root.allocationPath(ref)),
-		JSON.stringify(claim),
-		scope.signal ? { signal: scope.signal } : {},
-		io,
-	);
-	await namespace.allocations.verify();
-	return claim;
+	return {
+		claim: decodeAllocationClaim({ schemaVersion: 1, ref, operation }, root.identity.storageId, ref),
+		owned: false,
+	};
 }
 
 /**
@@ -278,6 +271,25 @@ export class VersionAllocations {
 		useAllocation: (claim: AllocationClaim, paths: ArtefactPaths, scope: LockScope) => Promise<Value>,
 		options: LockOptions = {},
 	): Promise<Value> {
+		return this.#run(value, operation, admission, useAllocation, options);
+	}
+
+	prepareReservation<Value>(
+		value: ArtefactId,
+		operation: OperationKey,
+		admission: LockScope,
+		prepare: (claim: AllocationClaim) => Value,
+	): Promise<Value> {
+		return this.#run(value, operation, admission, prepare, { prepareBeforeClaim: true });
+	}
+
+	#run<Value>(
+		value: unknown,
+		operation: unknown,
+		admission: LockScope,
+		useAllocation: (claim: AllocationClaim, paths: ArtefactPaths, scope: LockScope) => Value | Promise<Value>,
+		options: LockOptions & { readonly prepareBeforeClaim?: true },
+	): Promise<Value> {
 		return admission.track(async () => {
 			const parsed = parseIdentifier("artefact", value);
 			if (!parsed.ok) {
@@ -300,8 +312,22 @@ export class VersionAllocations {
 					const result = await lock.run(async (scope) => {
 						const verifyLock = await requireFile(lockDirectory, basename(paths.lock));
 						const namespace = await admitNamespace(this.#root, parsed.value, scope, this.#io);
-						const claim = await allocateClaim(this.#root, parsed.value, key, namespace, scope, this.#io);
-						const callbackValue = await useAllocation(claim, paths, scope);
+						const { claim, owned } = await selectClaim(this.#root, parsed.value, key, namespace, scope, this.#io);
+						const prepared = options.prepareBeforeClaim
+							? { value: await useAllocation(claim, paths, scope) }
+							: undefined;
+						if (!owned) {
+							await namespace.allocations.verify();
+							await replaceAtomicText(
+								namespace.allocations.path,
+								basename(this.#root.allocationPath(claim.ref)),
+								JSON.stringify(claim),
+								scope.signal ? { signal: scope.signal } : {},
+								this.#io,
+							);
+							await namespace.allocations.verify();
+						}
+						const callbackValue = prepared === undefined ? await useAllocation(claim, paths, scope) : prepared.value;
 						return { callbackValue, namespace, verifyLock };
 					}, signal);
 					await drainAll([

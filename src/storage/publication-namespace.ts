@@ -782,18 +782,37 @@ export class PublicationNamespace {
 		await directory.verify();
 	}
 
+	prepareWrite(record: StoredPublicationRecord): (scope: LockScope) => Promise<void> {
+		const text = this.#recordText(record);
+		return (scope) => this.#writeText(record.operation, text, scope);
+	}
+
 	async write(
 		record: Exclude<StoredOperation, CaptureCleanupRecord>,
 		scope: LockScope,
 		finalise?: (temporary: string, path: string) => void,
 	): Promise<void> {
+		const text = this.#recordText(record);
+		await this.#writeText(record.operation, text, scope, finalise);
+	}
+
+	#recordText(record: Exclude<StoredOperation, CaptureCleanupRecord>): string {
 		const text = JSON.stringify(record);
 		if (Buffer.byteLength(text) > this.#limits.recordBytes) {
 			throw new PublicationOperationLimitError("recordBytes", this.#limits.recordBytes);
 		}
+		return text;
+	}
+
+	async #writeText(
+		operation: OperationKey,
+		text: string,
+		scope: LockScope,
+		finalise?: (temporary: string, path: string) => void,
+	): Promise<void> {
 		const directory = await this.directory();
-		const name = basename(this.#root.operationPaths(record.operation).record);
-		const digest = operationKeyDigest(record.operation);
+		const name = basename(this.#root.operationPaths(operation).record);
+		const digest = operationKeyDigest(operation);
 		const names = await directory.names(this.#limits.entries);
 		const options = scope.signal ? { signal: scope.signal } : {};
 		this.#checkCapacity(names, digest);

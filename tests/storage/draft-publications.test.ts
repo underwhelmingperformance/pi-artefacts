@@ -528,6 +528,19 @@ function assertCurrentRecoveryFailure(failure: Readonly<Error>, primary: Readonl
 }
 
 describe("draft publication admission and committed replay", () => {
+	it("rejects an over-budget draft reservation before creating a claim or capture", async () => {
+		await withReferenceStore(async (root) => {
+			const { request, gate } = await draftPublication(root);
+			const publisher = new Publications(root, gate, { operationLimits: { entries: 16, recordBytes: 1 } });
+
+			await expect(root.run((scope) => publisher.publishDraft(request, scope))).rejects.toStrictEqual(
+				new PublicationOperationLimitError("recordBytes", 1),
+			);
+			await expect(readdir(root.paths.operations)).resolves.toStrictEqual([]);
+			await expect(readdir(root.artefactPaths(gate.binding.artefactId).allocations)).resolves.toStrictEqual([]);
+		});
+	});
+
 	it.each([
 		{ kind: "normal", fault: "none" },
 		{ kind: "close-error", fault: "namespace-close" },

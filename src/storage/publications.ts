@@ -1178,7 +1178,6 @@ export class Publications {
 		}
 		const manifest = await readArtefactManifest(this.#root, binding.artefactId, scope);
 		const appData = await this.#publicationAppData(input.request.appData, input.request.base_version, manifest, scope);
-		const claim = await new VersionAllocations(this.#root).allocate(binding.artefactId, input.operation, scope);
 		const metadata = manifest ?? input.initialArtefact;
 		if (
 			!metadata ||
@@ -1191,37 +1190,45 @@ export class Publications {
 		if (!generation.ok) {
 			throw new InputValidationError("Invalid generated binding generation");
 		}
-		const record = decodeStoredPublicationRecord(
-			{
-				schemaVersion: 1,
-				kind: "publish",
-				operation: input.operation,
-				origin: input.origin,
-				binding,
-				requestDigest: input.requestDigest,
-				...(input.request.base_version === undefined ? {} : { base_version: input.request.base_version }),
-				...(input.initialArtefact ? { initialArtefact: input.initialArtefact } : {}),
-				draftSource: { request: input.request, birthOwner: owner },
-				state: "draft-reserved",
-				result: {
-					version: {
-						ref: claim.ref,
-						title: input.request.title ?? metadata.title,
-						versionDescription: input.request.versionDescription,
-						createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
-						libraryBundleId: input.bundleDigest,
-						...appData,
-					},
-					successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
-				},
-			},
+		const { record, write } = await new VersionAllocations(this.#root).prepareReservation(
+			binding.artefactId,
 			input.operation,
-			this.#root.modelLimits,
+			scope,
+			(claim) => {
+				const reservation = decodeStoredPublicationRecord(
+					{
+						schemaVersion: 1,
+						kind: "publish",
+						operation: input.operation,
+						origin: input.origin,
+						binding,
+						requestDigest: input.requestDigest,
+						...(input.request.base_version === undefined ? {} : { base_version: input.request.base_version }),
+						...(input.initialArtefact ? { initialArtefact: input.initialArtefact } : {}),
+						draftSource: { request: input.request, birthOwner: owner },
+						state: "draft-reserved",
+						result: {
+							version: {
+								ref: claim.ref,
+								title: input.request.title ?? metadata.title,
+								versionDescription: input.request.versionDescription,
+								createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
+								libraryBundleId: input.bundleDigest,
+								...appData,
+							},
+							successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
+						},
+					},
+					input.operation,
+					this.#root.modelLimits,
+				);
+				if (reservation.state !== "draft-reserved") {
+					throw new InputValidationError("Expected draft reservation");
+				}
+				return { record: reservation, write: this.#namespace.prepareWrite(reservation) };
+			},
 		);
-		if (record.state !== "draft-reserved") {
-			throw new InputValidationError("Expected draft reservation");
-		}
-		await this.#namespace.write(record, scope);
+		await write(scope);
 		return record;
 	}
 
@@ -1280,7 +1287,6 @@ export class Publications {
 		}
 		const manifest = await readArtefactManifest(this.#root, binding.artefactId, scope);
 		const appData = await this.#publicationAppData(input.request.appData, input.request.base_version, manifest, scope);
-		const claim = await new VersionAllocations(this.#root).allocate(binding.artefactId, input.operation, scope);
 		const metadata = manifest ?? input.initialArtefact;
 		if (!metadata) {
 			throw new InputValidationError("First publication requires initial artefact metadata");
@@ -1294,37 +1300,50 @@ export class Publications {
 		if (!generation.ok) {
 			throw new InputValidationError("Invalid generated binding generation");
 		}
-		const result: CommittedPublication = {
-			version: {
-				ref: claim.ref,
-				title: input.request.title ?? metadata.title,
-				versionDescription: input.request.versionDescription,
-				createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
-				sha256: inventory.digest,
-				files: inventory.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256, mediaType: mediaType(path) })),
-				libraryBundleId: input.bundleDigest,
-				...appData,
-			},
-			successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
-		};
-		const record = decodePublicationRecord(
-			{
-				schemaVersion: 1,
-				kind: "publish",
-				operation: input.operation,
-				...(input.request.base_version === undefined ? {} : { base_version: input.request.base_version }),
-				...(input.request.appData === undefined ? {} : { requestedAppData: input.request.appData }),
-				origin: input.origin,
-				binding,
-				...(manifest ? {} : { initialArtefact: metadata }),
-				requestDigest: input.requestDigest,
-				state: "reserved",
-				result,
-			},
+		const { record, write } = await new VersionAllocations(this.#root).prepareReservation(
+			binding.artefactId,
 			input.operation,
-			this.#root.modelLimits,
+			scope,
+			(claim) => {
+				const result: CommittedPublication = {
+					version: {
+						ref: claim.ref,
+						title: input.request.title ?? metadata.title,
+						versionDescription: input.request.versionDescription,
+						createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
+						sha256: inventory.digest,
+						files: inventory.files.map(({ path, bytes, sha256 }) => ({
+							path,
+							bytes,
+							sha256,
+							mediaType: mediaType(path),
+						})),
+						libraryBundleId: input.bundleDigest,
+						...appData,
+					},
+					successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
+				};
+				const reservation = decodePublicationRecord(
+					{
+						schemaVersion: 1,
+						kind: "publish",
+						operation: input.operation,
+						...(input.request.base_version === undefined ? {} : { base_version: input.request.base_version }),
+						...(input.request.appData === undefined ? {} : { requestedAppData: input.request.appData }),
+						origin: input.origin,
+						binding,
+						...(manifest ? {} : { initialArtefact: metadata }),
+						requestDigest: input.requestDigest,
+						state: "reserved",
+						result,
+					},
+					input.operation,
+					this.#root.modelLimits,
+				);
+				return { record: reservation, write: this.#namespace.prepareWrite(reservation) };
+			},
 		);
-		await this.#namespace.write(record, scope);
+		await write(scope);
 		return record;
 	}
 
