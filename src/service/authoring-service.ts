@@ -32,8 +32,18 @@ import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { normaliseFilePath } from "../domain/file-path.ts";
 import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { OwnedFiles } from "../domain/owned-files.ts";
-import { ownPublishRequest, parsePublicationScope, publicationFields } from "../domain/publication.ts";
-import type { StoredPublicationRecord, PublicationRecord, PublicationOperation } from "../domain/publication.ts";
+import {
+	matchesPublicationRequest,
+	ownPublishRequest,
+	parsePublicationScope,
+	publicationFields,
+} from "../domain/publication.ts";
+import type {
+	OwnedPublishRequest,
+	StoredPublicationRecord,
+	PublicationRecord,
+	PublicationOperation,
+} from "../domain/publication.ts";
 import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
@@ -409,10 +419,30 @@ export class AuthoringService {
 		const mutation = mutationOptions(options, context.signal);
 		const request = ownPublishRequest(value, this.#root.modelLimits);
 		this.#require(context);
-		return this.#root.run(async (scope) => {
-			await this.bindings(context);
+		const operation = this.#key(context, mutation.operationId);
+		const proved: { receipt?: PublicationReceipt } = {};
+		const pending = this.#root.run(async (scope) => {
+			const replay = await this.#root.run((bindingScope) => {
+				const prepare = async (): Promise<PublicationReceipt | undefined> => {
+					const projected = await context.bindings(bindingScope);
+					const recorded = await this.#recordedPublicationRetry(context, request, operation, scope, (receipt) => {
+						proved.receipt = receipt;
+					});
+					if (recorded === "refresh") {
+						return prepare();
+					}
+					if (recorded) {
+						return recorded;
+					}
+					await this.#mergeBindings(context, bindingScope, projected);
+					return undefined;
+				};
+				return prepare();
+			}, context.signal);
+			if (replay) {
+				return replay;
+			}
 			this.#requireCurrentBranch(context);
-			const operation = this.#key(context, mutation.operationId);
 			const existing = await this.#record(operation, scope);
 			const records = existing?.kind === "publish" ? [] : await this.#records(scope);
 			const initial = records.find(
@@ -482,6 +512,52 @@ export class AuthoringService {
 			}
 			return this.#publicationReceipt(context, commitment.record, mode, mutation.signal);
 		}, mutation.signal);
+		return Promise.try(async () => {
+			const [drained] = await Promise.allSettled([pending]);
+			if (drained.status === "fulfilled") {
+				return drained.value;
+			}
+			if (proved.receipt) {
+				return proved.receipt;
+			}
+			throw errorCause(drained.reason);
+		});
+	}
+
+	#recordedPublicationRetry(
+		context: AuthoringContext,
+		request: OwnedPublishRequest,
+		operation: OperationKey,
+		scope: LockScope,
+		remember: (receipt: PublicationReceipt) => void,
+	): Promise<PublicationReceipt | "refresh" | undefined> {
+		return this.#locked(scope, async (): Promise<PublicationReceipt | "refresh" | undefined> => {
+			const saved = await this.#namespace.read(operation);
+			if (saved?.kind !== "publish" || saved.state !== "committed" || !matchesPublicationRequest(saved, request)) {
+				return undefined;
+			}
+			const checked = await this.#provePublication(saved, scope);
+			if (checked.state !== "committed") {
+				return undefined;
+			}
+			this.#require(context);
+			if (!context.validate(context.origin)) {
+				return "refresh";
+			}
+			if (!context.validate(checked.origin) || !context.eligible(checked)) {
+				return undefined;
+			}
+			const receipt = this.#publicationReceipt(context, checked, "inspect", scope.signal);
+			this.#require(context);
+			if (scope.signal?.aborted === true) {
+				throw new LockCancelledError(this.#root.path);
+			}
+			if (receipt.registry.status !== "recorded") {
+				return undefined;
+			}
+			remember(receipt);
+			return receipt;
+		});
 	}
 
 	async #publicationFiles(
@@ -839,44 +915,52 @@ export class AuthoringService {
 		this.#require(context);
 		return this.#root.run(async (scope) => {
 			const projected = await context.bindings(scope);
-			const records = await this.#records(scope);
-			const merge = async (selected: readonly BindingSnapshot[]): Promise<readonly BindingSnapshot[]> => {
-				// Refresh compatible new references without discarding this invocation's selected ancestry.
-				if (!context.validate(context.origin)) {
-					return merge(await context.bindings(scope));
+			return this.#mergeBindings(context, scope, projected);
+		}, context.signal);
+	}
+
+	async #mergeBindings(
+		context: AuthoringContext,
+		scope: LockScope,
+		projected: readonly BindingSnapshot[],
+	): Promise<readonly BindingSnapshot[]> {
+		const records = await this.#records(scope);
+		const merge = async (selected: readonly BindingSnapshot[]): Promise<readonly BindingSnapshot[]> => {
+			// Refresh compatible new references without discarding this invocation's selected ancestry.
+			if (!context.validate(context.origin)) {
+				return merge(await context.bindings(scope));
+			}
+			this.#requireCurrentBranch(context);
+			const bindings = new Map(selected.map((binding) => [binding.id, binding]));
+			const eligible = records.filter((record) => record.state === "committed" && context.eligible(record));
+			for (const record of eligible) {
+				if (authoringPredecessor(record) === undefined && !bindings.has(authoringBinding(record).id)) {
+					bindings.set(authoringBinding(record).id, authoringBinding(record));
+					context.consume(record);
 				}
-				this.#requireCurrentBranch(context);
-				const bindings = new Map(selected.map((binding) => [binding.id, binding]));
-				const eligible = records.filter((record) => record.state === "committed" && context.eligible(record));
+			}
+			// Namespace order is not generation order. Advance only exact canonical predecessor links.
+			let remaining = eligible.length;
+			while (remaining > 0) {
+				remaining -= 1;
+				let advanced = false;
 				for (const record of eligible) {
-					if (authoringPredecessor(record) === undefined && !bindings.has(authoringBinding(record).id)) {
+					if (
+						authoringPredecessor(record) !== undefined &&
+						isDeepStrictEqual(bindings.get(authoringBinding(record).id), authoringPredecessor(record))
+					) {
 						bindings.set(authoringBinding(record).id, authoringBinding(record));
 						context.consume(record);
+						advanced = true;
 					}
 				}
-				// Namespace order is not generation order. Advance only exact canonical predecessor links.
-				let remaining = eligible.length;
-				while (remaining > 0) {
-					remaining -= 1;
-					let advanced = false;
-					for (const record of eligible) {
-						if (
-							authoringPredecessor(record) !== undefined &&
-							isDeepStrictEqual(bindings.get(authoringBinding(record).id), authoringPredecessor(record))
-						) {
-							bindings.set(authoringBinding(record).id, authoringBinding(record));
-							context.consume(record);
-							advanced = true;
-						}
-					}
-					if (!advanced) {
-						break;
-					}
+				if (!advanced) {
+					break;
 				}
-				return structuredClone([...bindings.values()]);
-			};
-			return merge(projected);
-		}, context.signal);
+			}
+			return structuredClone([...bindings.values()]);
+		};
+		return merge(projected);
 	}
 
 	async bindingsPage(

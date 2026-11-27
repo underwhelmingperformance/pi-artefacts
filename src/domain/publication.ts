@@ -581,6 +581,29 @@ export function decodePublicationRecord(
 	}
 }
 
+export function matchesPublicationRequest(record: PublicationRecord, request: OwnedPublishRequest): boolean {
+	const { source, ...fields } = request;
+	const bundleDigest = record.result.version.libraryBundleId;
+	if (source.kind === "draft") {
+		return (
+			record.draftSource !== undefined &&
+			draftPublicationDigest(record.origin, { ...fields, source }, bundleDigest, record.initialArtefact) ===
+				record.requestDigest
+		);
+	}
+	if (record.draftSource !== undefined) {
+		return false;
+	}
+	try {
+		return filePublicationDigest(fields, bundleDigest, OwnedFiles.inventoryOf(source.files)) === record.requestDigest;
+	} catch (error) {
+		if (error instanceof InputLimitError) {
+			return false;
+		}
+		throw error;
+	}
+}
+
 function filePublicationDigest(
 	request: PublicationInput["request"],
 	bundleDigest: string,
