@@ -7,11 +7,13 @@ import { debuglog } from "node:util";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { DesktopHandoffError, handoffDesktopUrl } from "./pi/desktop-url-handoff.ts";
+import { DesktopHandoffError, handoffDesktopUrl, handoffPrivateReviewUrl } from "./pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "./pi/desktop-url-handoff.ts";
 import { registerNativePiAuthoring } from "./pi/native-authoring.ts";
+import { bindPrivateReviewPresenter } from "./pi/private-review-commands.ts";
 import type { LocalApprovalHost } from "./server/local-approval.ts";
 import { createNodeAppDataGrantApprovalPresenter } from "./server/node-app-data-grant-approval.ts";
+import { createNodePrivateReviewFormPresenter } from "./server/node-private-review-form.ts";
 import { createNodeRemovalApprovalPresenter } from "./server/node-removal-approval.ts";
 import type { StoreRootOptions } from "./storage/store-root.ts";
 
@@ -51,6 +53,13 @@ export function createStandaloneArtefacts(
 			},
 		};
 		const presentGrant = createNodeAppDataGrantApprovalPresenter(approvalHost);
+		bindPrivateReviewPresenter(
+			pi,
+			createNodePrivateReviewFormPresenter({
+				...approvalHost,
+				open: (url, signal, requireCurrent) => handoffPrivateReviewUrl(url, signal, handoff, workspace, requireCurrent),
+			}),
+		);
 		return registerNativePiAuthoring(pi, {
 			...(getAgentDir === undefined ? {} : { getAgentDir }),
 			...(storeOptions === undefined ? {} : { storeOptions }),

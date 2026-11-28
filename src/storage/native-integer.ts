@@ -23,6 +23,27 @@ export class NativeSyscallError extends Error {
 	}
 }
 
+export function nativeIntegerResult(
+	syscall: string,
+	result: unknown,
+	errno: number,
+	failureResult: -1 | 0 = -1,
+): number {
+	if (typeof result !== "number" || !Number.isInteger(result) || result > 0x7f_ff_ff_ff) {
+		throw new TypeError(`${syscall} returned an invalid integer result`);
+	}
+	if (result === failureResult) {
+		if (!Number.isInteger(errno) || errno <= 0 || errno > 0x7f_ff_ff_ff) {
+			throw new TypeError(`${syscall} returned an invalid errno`);
+		}
+		throw new NativeSyscallError(syscall, errno);
+	}
+	if (result < 0) {
+		throw new TypeError(`${syscall} returned an invalid failure result`);
+	}
+	return result;
+}
+
 export class NativeIntegerCall {
 	readonly #syscall: string;
 	readonly #native: NativeInvocation;
@@ -42,20 +63,7 @@ export class NativeIntegerCall {
 				return;
 			}
 			try {
-				const errno = this.#native.errno();
-				if (typeof result !== "number" || !Number.isInteger(result) || result > 0x7f_ff_ff_ff) {
-					throw new TypeError(`${this.#syscall} returned an invalid integer result`);
-				}
-				if (result === this.#failureResult) {
-					if (!Number.isInteger(errno) || errno <= 0 || errno > 0x7f_ff_ff_ff) {
-						throw new TypeError(`${this.#syscall} returned an invalid errno`);
-					}
-					throw new NativeSyscallError(this.#syscall, errno);
-				}
-				if (result < 0) {
-					throw new TypeError(`${this.#syscall} returned an invalid failure result`);
-				}
-				completion.resolve(result);
+				completion.resolve(nativeIntegerResult(this.#syscall, result, this.#native.errno(), this.#failureResult));
 			} catch (error) {
 				completion.reject(errorCause(error));
 			}

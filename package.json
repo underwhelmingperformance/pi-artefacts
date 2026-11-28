@@ -26,6 +26,10 @@
 			"default": "./dist/node/api/contract.js"
 		},
 		"./offline-libraries": "./dist/node/offline-libraries/catalogue.js",
+		"./src/extension*": null,
+		"./src/pi/exact-review-session*": null,
+		"./src/pi/private-review-commands*": null,
+		"./src/storage/exact-review-drafts*": null,
 		"./src/*": "./src/*"
 	},
 	"scripts": {

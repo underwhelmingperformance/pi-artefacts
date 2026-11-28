@@ -17,7 +17,7 @@ const styleHash = createHash("sha256").update(stylesheet).digest("base64");
 const decisionField = "decision";
 const cancelDecision = "cancel";
 
-function approvalPage(title: string, content: string): string {
+export function approvalPage(title: string, content: string): string {
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${stylesheet}</style></head><body><main><h1>${title}</h1>${content}</main></body></html>`;
 }
 

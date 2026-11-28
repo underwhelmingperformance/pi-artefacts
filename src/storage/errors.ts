@@ -54,8 +54,8 @@ export class UnsupportedFilesystemError extends Error {
 	readonly path: string;
 	readonly platform: string;
 	readonly filesystem: string;
-	constructor(path: string, platform: string, filesystem: string) {
-		super("Storage requires a tested local filesystem profile");
+	constructor(path: string, platform: string, filesystem: string, options?: Readonly<ErrorOptions>) {
+		super("Storage requires a tested local filesystem profile", options);
 		this.path = path;
 		this.platform = platform;
 		this.filesystem = filesystem;

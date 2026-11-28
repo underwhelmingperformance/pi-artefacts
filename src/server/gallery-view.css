@@ -28,10 +28,19 @@ label {
 
 input,
 select,
+textarea,
 button {
 	@apply box-border max-w-full rounded-[0.25rem] border border-solid border-view-border;
 	@apply bg-view-surface p-[0.4rem] text-inherit;
 	font: inherit;
+}
+
+label:has(textarea) {
+	@apply w-full;
+}
+
+textarea {
+	@apply w-full resize-y;
 }
 
 a {

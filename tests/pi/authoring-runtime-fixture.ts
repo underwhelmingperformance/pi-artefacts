@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -80,7 +80,8 @@ export async function authoringRuntimeFixture(
 		readonly onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>;
 	} = {},
 ) {
-	const directory = await mkdtemp(join(tmpdir(), "artefacts-authoring-runtime-"));
+	const temporaryRoot = await realpath(tmpdir());
+	const directory = await mkdtemp(join(temporaryRoot, "artefacts-authoring-runtime-"));
 	const cwd = join(directory, "work");
 	const agentDir = join(directory, "agent");
 	await Promise.all([mkdir(cwd), mkdir(agentDir)]);

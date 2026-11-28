@@ -21,6 +21,9 @@ import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
 import type { AppDataRemovalPresentation, PiAuthoringComposition } from "./authoring-runtime.ts";
+import { registerNativeReviewDraftCommand } from "./native-review-draft-command.ts";
+import { nativeReviewCommands, privateReviewPresenter } from "./private-review-commands.ts";
+import { nodePiSavedPointIo } from "./saved-point-io.ts";
 import { standaloneWorkspaceId } from "./standalone-workspace.ts";
 
 const TOOL_CONSUMER = "artefact-tool";
@@ -49,7 +52,7 @@ export interface NativePiAuthoringOptions extends Omit<
 	readonly openStore?: (storageRoot: string) => Promise<StoreRoot>;
 }
 
-/** Compose the Pi tool, configuration command and authoring lifecycle for a native host. */
+/** Compose the Pi tools, commands and authoring lifecycle for a native host. */
 export function registerNativePiAuthoring(
 	pi: Readonly<Pick<ExtensionAPI, "on" | "appendEntry" | "registerCommand" | "registerTool" | "sendMessage">>,
 	options: NativePiAuthoringOptions = {},
@@ -146,11 +149,16 @@ export function registerNativePiAuthoring(
 		},
 	);
 	const staticPreview = options.composition?.staticPreview;
+	const presentPrivateReviewForm = privateReviewPresenter(pi);
+	const nativeReview =
+		options.composition?.nativeReview ??
+		(presentPrivateReviewForm === undefined ? undefined : { pointIo: nodePiSavedPointIo });
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
 		composition: {
 			...options.composition,
+			...(nativeReview === undefined ? {} : { nativeReview }),
 			appDataBackup: {
 				...appDataBackup,
 				rename: appDataBackup?.rename ?? nodeAppDataBackupRename,
@@ -203,6 +211,20 @@ export function registerNativePiAuthoring(
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		return runtime;
+	});
+	if (presentPrivateReviewForm === undefined) {
+		return lifecycle;
+	}
+	registerNativeReviewDraftCommand(pi, {
+		newOperationId,
+		present: presentPrivateReviewForm,
+		run: (ctx, input, isCurrentUi, use) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return nativeReviewCommands(runtime).run(ctx, input, isCurrentUi, use);
+		},
 	});
 	return lifecycle;
 }

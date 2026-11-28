@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, macos-15]
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -33,11 +33,14 @@ jobs:
         env:
           VITEST_MAX_WORKERS: 3
       - name: Install Chromium for browser tests
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' || matrix.runner == 'ubuntu-latest'
         run: pnpm exec playwright install chromium
       - name: Check the viewer in Chromium
         if: runner.os == 'macOS'
         run: pnpm test:browser
+      - name: Check private review in Chromium on Linux
+        if: matrix.runner == 'ubuntu-latest'
+        run: pnpm test:browser private-review-form.spec.ts
 
   packed-package:
     name: Sandboxed package (${{ matrix.system }})

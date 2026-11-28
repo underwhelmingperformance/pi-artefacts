@@ -17,6 +17,7 @@ import type {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 	getAgentDir,
+	InteractiveMode,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -24,6 +25,8 @@ import type { JsonObject, ReadonlyDeep } from "type-fest";
 
 import type { startNodeGallery } from "../../src/server/node-inert-preview.ts";
 import type { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import { exercisePackedPrivateReview } from "./pi-private-review-smoke.mts";
+import type { WithGioHandoff } from "./pi-private-review-smoke.mts";
 
 type Stream = Awaited<ReturnType<AgentSession["agent"]["streamFunction"]>>;
 interface HostSdk {
@@ -32,6 +35,7 @@ interface HostSdk {
 	readonly createAgentSessionFromServices: typeof createAgentSessionFromServices;
 	readonly createAgentSessionRuntime: typeof createAgentSessionRuntime;
 	readonly getAgentDir: typeof getAgentDir;
+	readonly InteractiveMode: typeof InteractiveMode;
 	readonly SessionManager: typeof SessionManager;
 	readonly SettingsManager: typeof SettingsManager;
 }
@@ -46,6 +50,7 @@ function isHostSdk(value: unknown): value is HostSdk {
 			"createAgentSessionFromServices",
 			"createAgentSessionRuntime",
 			"getAgentDir",
+			"InteractiveMode",
 			"SessionManager",
 			"SettingsManager",
 		].every((name) => typeof Reflect.get(value, name) === "function")
@@ -164,8 +169,23 @@ function assertGalleryOutcome(
 }
 
 type DesktopHandoff =
-	| { readonly status: "dispatched"; readonly urls: readonly string[] }
+	| { readonly status: "dispatched"; readonly urls: readonly string[]; readonly reviewPrivateValues: readonly string[] }
 	| { readonly status: "debug-refused" | "linux-only" };
+
+function authoringReceipt(outcome: unknown, action: "create" | "publish") {
+	assert.ok(typeof outcome === "object" && outcome !== null && "structuredContent" in outcome);
+	const result = outcome.structuredContent;
+	assert.ok(typeof result === "object" && result !== null && "value" in result);
+	assert.ok("ok" in result && result.ok === true && "action" in result && result.action === action);
+	const { value } = result;
+	assert.ok(typeof value === "object" && value !== null && "binding" in value);
+	const { binding } = value;
+	assert.ok(typeof binding === "object" && binding !== null && "id" in binding && "generation" in binding);
+	assert.ok(typeof binding.id === "string" && typeof binding.generation === "string");
+	return { bindingId: binding.id, expectedBindingGeneration: binding.generation, value };
+}
+
+type ReceiveDesktopUrl = () => Promise<string>;
 
 async function exerciseDesktopHandoff(
 	invoke: Invoke,
@@ -173,6 +193,7 @@ async function exerciseDesktopHandoff(
 	session: ReadonlyDeep<Pick<AgentSession, "prompt" | "sessionManager">>,
 	notices: readonly string[],
 	checkOmittedLaunch: () => Promise<void>,
+	checkPrivateReview: (withGioHandoff: WithGioHandoff) => Promise<readonly string[]>,
 ): Promise<DesktopHandoff> {
 	if (process.platform !== "linux") {
 		await checkOmittedLaunch();
@@ -197,57 +218,59 @@ async function exerciseDesktopHandoff(
 		}),
 	);
 
+	const withGioHandoff = async <Result,>(use: (receive: ReceiveDesktopUrl) => Promise<Result>): Promise<Result> => {
+		const message = Promise.withResolvers<PromiseSettledResult<string>>();
+		await using listener = createServer((socket) => {
+			const receive = async (): Promise<void> => {
+				try {
+					message.resolve({ status: "fulfilled", value: await text(socket) });
+				} catch (error) {
+					message.resolve({ status: "rejected", reason: error });
+				}
+			};
+			void receive();
+		});
+		const ready = once(listener, "listening");
+		listener.listen(socketPath);
+		await ready;
+		return await use(async () => {
+			const received = await message.promise;
+			assert.ok(received.status === "fulfilled", "Could not read the helper's socket evidence");
+			const evidence: unknown = JSON.parse(received.value);
+			assert.ok(typeof evidence === "object" && evidence !== null && "argv" in evidence);
+			const { argv, ...metadata } = evidence;
+			assert.ok(Array.isArray(argv));
+			const url: unknown = argv[2];
+			assert.ok(typeof url === "string");
+			assert.equal(argv.length === 3 && argv[0] === join(trustedBin, "gio") && argv[1] === "open", true);
+			assert.deepEqual(metadata, { cwd: "/", path: trustedBin, runtimeDir });
+			return url;
+		});
+	};
+
 	const exercise = async (
 		scope: "session" | "workspace",
 		request: () => Promise<void>,
 	): Promise<string | undefined> => {
-		const message = Promise.withResolvers<PromiseSettledResult<string>>();
-		await using listener = debug
-			? undefined
-			: createServer((socket) => {
-					const receive = async (): Promise<void> => {
-						try {
-							message.resolve({ status: "fulfilled", value: await text(socket) });
-						} catch (error) {
-							message.resolve({ status: "rejected", reason: error });
-						}
-					};
-					void receive();
-				});
-		if (listener !== undefined) {
-			const ready = once(listener, "listening");
-			listener.listen(socketPath);
-			await ready;
-		}
-		// Assert the host reports a successful handoff before waiting for helper evidence.
-		await request();
 		if (debug) {
+			await request();
 			return void 0;
 		}
-		const received = await message.promise;
-		assert.ok(received.status === "fulfilled", "Could not read the helper's socket evidence");
-		const evidence: unknown = JSON.parse(received.value);
-		assert.ok(typeof evidence === "object" && evidence !== null && "argv" in evidence);
-		const args = evidence.argv;
-		assert.ok(Array.isArray(args));
-		const url: unknown = args[2];
-		assert.ok(typeof url === "string");
-		assert.deepEqual(evidence, {
-			argv: [join(trustedBin, "gio"), "open", url],
-			cwd: "/",
-			path: trustedBin,
-			runtimeDir,
+		return withGioHandoff(async (receive) => {
+			// Assert the host reports a successful handoff before waiting for helper evidence.
+			await request();
+			const url = await receive();
+			assert.equal(/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/p\/[0-9a-f]{64}\/gallery$/u.test(url), true);
+			const response = await fetchGalleryLoopback(url);
+			const html = await response.text();
+			assert.equal(response.status, 200);
+			assert.equal(html.includes(`<option value="${scope}" selected>`), true);
+			const titles = [...html.matchAll(/<h3><a href="[^"]+">(?<title>[^<]+)<\/a><\/h3>/gu)]
+				.map((match) => match.groups?.["title"] ?? "")
+				.toSorted((left, right) => left.localeCompare(right));
+			assert.deepEqual(titles, scope === "session" ? [sessionTitle] : [sessionTitle, otherSessionTitle]);
+			return url;
 		});
-		assert.equal(/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/p\/[0-9a-f]{64}\/gallery$/u.test(url), true);
-		const response = await fetchGalleryLoopback(url);
-		const html = await response.text();
-		assert.equal(response.status, 200);
-		assert.equal(html.includes(`<option value="${scope}" selected>`), true);
-		const titles = [...html.matchAll(/<h3><a href="[^"]+">(?<title>[^<]+)<\/a><\/h3>/gu)]
-			.map((match) => match.groups?.["title"] ?? "")
-			.toSorted((left, right) => left.localeCompare(right));
-		assert.deepEqual(titles, scope === "session" ? [sessionTitle] : [sessionTitle, otherSessionTitle]);
-		return url;
 	};
 	const toolUrl = await exercise("session", async () => {
 		await checkOmittedLaunch();
@@ -295,7 +318,10 @@ async function exerciseDesktopHandoff(
 	}
 	assert.ok(toolUrl !== undefined && commandUrl !== undefined);
 	assert.equal(toolUrl !== commandUrl, true);
-	return { status: "dispatched", urls: [toolUrl, commandUrl] };
+	// Darwin's stock handoff uses an absolute /usr/bin/open; only the controlled Linux helper can receive the form.
+	await writeFile(join(trustedBin, "gio"), helper);
+	const reviewPrivateValues = await checkPrivateReview(withGioHandoff);
+	return { status: "dispatched", urls: [toolUrl, commandUrl], reviewPrivateValues };
 }
 
 const errors: unknown[] = [];
@@ -381,7 +407,7 @@ const factory: CreateAgentSessionRuntimeFactory = async (input) => {
 				baseDir: packageRoot,
 				changelogPath: join(packageRoot, "CHANGELOG.md"),
 				tools: ["artefact", "artefact_data"],
-				commands: ["artefacts"],
+				commands: ["artefacts", "artefacts-review"],
 			},
 		],
 	);
@@ -405,6 +431,14 @@ const runtime = await sdk.createAgentSessionRuntime(factory, {
 });
 const { session } = runtime;
 const storageRoot = join(agentDir, "artefacts");
+for (const path of [
+	"extension.ts",
+	"pi/private-review-commands.ts",
+	"pi/exact-review-session.ts",
+	"storage/exact-review-drafts.ts",
+]) {
+	assert.throws(() => import.meta.resolve(`pi-artefacts/src/${path}`), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+}
 const runtimeLeases = join(storageRoot, "leases");
 const lockSource = new URL("dist/node/storage/kernel-lock.js", import.meta.resolve("pi-artefacts/package.json"));
 const locks: unknown = await import(lockSource.href);
@@ -563,20 +597,63 @@ try {
 	};
 	spawnStart.subscribe(recordSpawnOptions);
 	try {
-		desktopHandoff = await exerciseDesktopHandoff(invoke, outcomes, session, notices, async () => {
-			await invoke("packed-gallery", {
-				action: "open",
-				viewer: "static",
-				target: { kind: "gallery", scope: "workspace" },
-			});
-			assert.equal(spawnOptions.length, 0, "Omitted launch spawned a child process");
-			assertGalleryOutcome(outcomes.at(2), "not-requested", "workspace");
-			assert.deepEqual(notices, []);
-		});
+		desktopHandoff = await exerciseDesktopHandoff(
+			invoke,
+			outcomes,
+			session,
+			notices,
+			async () => {
+				await invoke("packed-gallery", {
+					action: "open",
+					viewer: "static",
+					target: { kind: "gallery", scope: "workspace" },
+				});
+				assert.equal(spawnOptions.length, 0, "Omitted launch spawned a child process");
+				assertGalleryOutcome(outcomes.at(2), "not-requested", "workspace");
+				assert.deepEqual(notices, []);
+			},
+			async (withGioHandoff) => {
+				const { bindingId, expectedBindingGeneration } = authoringReceipt(outcomes[0], "create");
+				await invoke("packed-review-publication", {
+					action: "publish",
+					bindingId,
+					expectedBindingGeneration,
+					versionDescription: "Packed review target",
+					source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<p>Fixture</p>" } }] },
+				});
+				const published = authoringReceipt(outcomes.at(-1), "publish");
+				assert.equal(published.bindingId, bindingId);
+				const { value: publication } = published;
+				assert.ok("version" in publication);
+				const { version } = publication;
+				assert.ok(typeof version === "object" && version !== null && "ref" in version);
+				const { ref } = version;
+				assert.ok(typeof ref === "object" && ref !== null && "artefactId" in ref && typeof ref.artefactId === "string");
+				assert.ok("version" in ref && ref.version === 1);
+				const unsubscribe = session.extensionRunner.onError((error) => {
+					errors.push(error);
+				});
+				try {
+					return await exercisePackedPrivateReview(
+						(terminal) =>
+							new sdk.InteractiveMode(runtime, { terminal, tuiMode: "fullscreen", initialThemeSetting: "dark" }),
+						session,
+						{
+							bindingId,
+							expectedBindingGeneration: published.expectedBindingGeneration,
+							ref: { artefactId: ref.artefactId, version: ref.version },
+						},
+						withGioHandoff,
+					);
+				} finally {
+					unsubscribe();
+				}
+			},
+		);
 	} finally {
 		spawnStart.unsubscribe(recordSpawnOptions);
 	}
-	assert.equal(spawnOptions.length, desktopHandoff.status === "dispatched" ? 3 : 0);
+	assert.equal(spawnOptions.length, desktopHandoff.status === "dispatched" ? 7 : 0);
 	assert.equal(configuration.length, 1);
 	const memoryEntries = session.sessionManager.getEntries();
 	const visible = JSON.stringify({ memoryEntries, notices, outcomes, errors, spawnOptions });
@@ -588,6 +665,10 @@ try {
 	assert.equal(entries.includes('"toolCallId":"packed-handoff"'), process.platform === "linux");
 	assert.equal(galleryCapability.test(entries), false);
 	if (desktopHandoff.status === "dispatched") {
+		for (const privateValue of desktopHandoff.reviewPrivateValues) {
+			assert.equal(visible.includes(privateValue), false, "Private review reached Pi output or spawn diagnostics");
+			assert.equal(entries.includes(privateValue), false, "Private review reached the transcript");
+		}
 		for (const url of desktopHandoff.urls) {
 			const capability = galleryCapability.exec(url)?.groups?.["token"];
 			assert.ok(capability !== undefined);
@@ -611,7 +692,7 @@ try {
 }
 assert.ok(leaseFile !== undefined);
 assert.equal(await new locks.KernelLocks().probe(join(runtimeLeases, leaseFile)), "free");
-assert.deepEqual(errors, []);
+assert.equal(errors.length, 0, "Pi reported an extension error");
 assert.ok(desktopHandoff !== undefined);
 if (desktopHandoff.status === "dispatched") {
 	await Promise.all(desktopHandoff.urls.map((url) => assert.rejects(fetchGalleryLoopback(url), TypeError)));
@@ -626,5 +707,6 @@ console.log(
 		workspace: true,
 		leaseReleased: true,
 		desktopHandoff: desktopHandoff.status,
+		privateReview: desktopHandoff.status === "dispatched" ? "saved-and-closed" : "not-exercised",
 	}),
 );

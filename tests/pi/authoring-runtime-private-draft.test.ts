@@ -1,0 +1,1147 @@
+import assert from "node:assert/strict";
+import { copyFile, readFile, realpath, rename } from "node:fs/promises";
+import { basename, join } from "node:path";
+
+import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
+import pMap from "p-map";
+import type { ReadonlyDeep } from "type-fest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { newOperationId } from "../../src/api/identifiers.ts";
+import type {
+	DraftRequestAuthority,
+	ExactReviewDraftSelection,
+	ExactReviewDraftState,
+} from "../../src/domain/exact-review-draft.ts";
+import { ReviewConflictError } from "../../src/domain/review-journal.ts";
+import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
+import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
+import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
+import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
+import { bindPrivateReviewPresenter, nativeReviewCommands } from "../../src/pi/private-review-commands.ts";
+import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
+import type { PiSavedPointIo } from "../../src/pi/saved-point-io.ts";
+import { createNodePrivateReviewFormPresenter } from "../../src/server/node-private-review-form.ts";
+import type { PrivateReviewFormPresenter, PrivateReviewFormRequest } from "../../src/server/private-review-form.ts";
+import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import type { ExactReviewDraftWriteIo } from "../../src/storage/exact-review-drafts.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { RetainedReferences } from "../../src/storage/retained-references.ts";
+import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+import { captureTerminal } from "./interactive-terminal-fixture.ts";
+
+type Host = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
+const hosts: Host[] = [];
+
+async function host(options: Parameters<typeof authoringRuntimeFixture>[0] = {}, draftIo?: ExactReviewDraftWriteIo) {
+	const fixture = await authoringRuntimeFixture({
+		persistent: true,
+		register: (pi, lifecycle) =>
+			registerPiAuthoringLifecycle(pi, {
+				...lifecycle,
+				composition: {
+					...lifecycle.composition,
+					nativeReview:
+						draftIo === undefined ? { pointIo: nodePiSavedPointIo } : { pointIo: nodePiSavedPointIo, draftIo },
+				},
+			}),
+		...options,
+	});
+	hosts.push(fixture);
+	return fixture;
+}
+
+interface NativeDraftHostOptions extends Pick<NativePiAuthoringOptions, "storeOptions"> {
+	readonly presentPrivateReviewForm?: PrivateReviewFormPresenter;
+	readonly pointIo?: PiSavedPointIo;
+	readonly draftIo?: ExactReviewDraftWriteIo;
+	readonly beforeShutdown?: () => Promise<void>;
+}
+
+async function nativeHost({
+	pointIo = nodePiSavedPointIo,
+	draftIo,
+	beforeShutdown,
+	presentPrivateReviewForm,
+	...options
+}: NativeDraftHostOptions = {}) {
+	const fixture = await host({
+		register: (pi, _lifecycle, paths) => {
+			if (beforeShutdown !== undefined) {
+				pi.on("session_shutdown", beforeShutdown);
+			}
+			if (presentPrivateReviewForm !== undefined) {
+				bindPrivateReviewPresenter(pi, presentPrivateReviewForm);
+			}
+			return registerNativePiAuthoring(pi, {
+				...options,
+				getAgentDir: () => paths.agentDir,
+				composition: { nativeReview: draftIo === undefined ? { pointIo } : { pointIo, draftIo } },
+			});
+		},
+	});
+	return { fixture, session: fixture.runtime.session };
+}
+
+async function publish(fixture: ReadonlyDeep<Host>) {
+	const manager = fixture.runtime.session.sessionManager;
+	manager.appendMessage({ role: "user", content: "Original conversation", timestamp: 1 });
+	const client = fixture.active().connect("private-draft-test");
+	const { binding } = await client.create(
+		{ format: "html", title: "Draft target", description: "Native draft fixture", feedback: "consumer" },
+		{ operationId: newOperationId() },
+	);
+	const result = await client.publish(
+		{
+			bindingId: binding.id,
+			expectedBindingGeneration: binding.generation,
+			versionDescription: "First version",
+			source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<p>Target</p>" } }] },
+		},
+		{ operationId: newOperationId() },
+	);
+	const file = manager.getSessionFile();
+	assert.ok(file !== undefined);
+	const selection: ExactReviewDraftSelection = {
+		bindingId: result.binding.id,
+		expectedBindingGeneration: result.binding.generation,
+		ref: result.version.ref,
+	};
+	return { manager, selection, file };
+}
+
+function advance(client: ReadonlyDeep<AuthoringClient>, selection: ExactReviewDraftSelection) {
+	return client.publish(
+		{
+			bindingId: selection.bindingId,
+			expectedBindingGeneration: selection.expectedBindingGeneration,
+			base_version: selection.ref.version,
+			versionDescription: "New version",
+			source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<p>Next</p>" } }] },
+		},
+		{ operationId: newOperationId() },
+	);
+}
+
+function admit(fixture: ReadonlyDeep<Host>, selection: ExactReviewDraftSelection) {
+	return nativeReviewCommands(fixture.active()).admit(fixture.context(), selection);
+}
+
+const userComment = "Private review draft 🦊\nSecond line";
+
+function firstSave(selection: ExactReviewDraftSelection) {
+	const { ref, expectedBindingGeneration } = selection;
+	return {
+		action: "save",
+		input: { ref, expectedBindingGeneration, operationId: newOperationId(), expectedRevision: 0, userComment },
+	} as const;
+}
+
+async function saveInitial(fixture: ReadonlyDeep<Host>, selection: ExactReviewDraftSelection) {
+	const review = await admit(fixture, selection);
+	const mutation = firstSave(selection);
+	await review.mutate(mutation);
+	return { review, mutation };
+}
+
+function interruptedRelease() {
+	const kernel = new KernelLocks();
+	const closing = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let interrupt = true;
+	const locks: KernelLockProvider = {
+		probe: (path) => kernel.probe(path),
+		acquire: async (path, options) => {
+			const lock = await kernel.acquire(path, options);
+			if (!basename(path).startsWith("review-") || !interrupt) {
+				return lock;
+			}
+			interrupt = false;
+			return {
+				run: (operation, signal) => lock.run(operation, signal),
+				close: async () => {
+					closing.resolve();
+					await release.promise;
+					await lock.close();
+					throw new Error("Review lock cleanup failed after release");
+				},
+			};
+		},
+	};
+	return { locks, closing: closing.promise, release: release.resolve };
+}
+
+function holdOperationSettlement() {
+	const kernel = new KernelLocks();
+	const unlocked = Promise.withResolvers<void>();
+	const settle = Promise.withResolvers<void>();
+	let holdNext = false;
+	const locks: KernelLockProvider = {
+		probe: (path) => kernel.probe(path),
+		acquire: async (path, options) => {
+			const lock = await kernel.acquire(path, options);
+			const { ownedFileIdentity } = lock;
+			if (!holdNext || basename(path) !== "operations.lock" || ownedFileIdentity === undefined) {
+				return lock;
+			}
+			holdNext = false;
+			return {
+				ownedFileIdentity: () => ownedFileIdentity.call(lock),
+				run: (operation, signal) => lock.run(operation, signal),
+				close: async () => {
+					await lock.close();
+					unlocked.resolve();
+					await settle.promise;
+				},
+			};
+		},
+	};
+	return {
+		locks,
+		unlocked: unlocked.promise,
+		settle: settle.resolve,
+		hold: () => {
+			holdNext = true;
+		},
+	};
+}
+
+function localReviewForm() {
+	const opened = Promise.withResolvers<URL>();
+	const present = createNodePrivateReviewFormPresenter({
+		monotonicNow: () => 0,
+		scheduleExpiry: () => () => {},
+		open: (url, _signal, requireCurrent) => {
+			requireCurrent();
+			opened.resolve(new URL(url));
+			return Promise.resolve();
+		},
+	});
+	return { opened: opened.promise, present };
+}
+
+function holdSavedPointClose() {
+	const kernel = new KernelLocks();
+	const descriptorClosing = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const leaseClosing = Promise.withResolvers<boolean>();
+	let hold = false;
+	let running = 0;
+	const pointIo: PiSavedPointIo = {
+		...nodePiSavedPointIo,
+		open: async (path) => {
+			const descriptor = await nodePiSavedPointIo.open(path);
+			return {
+				...descriptor,
+				close: async () => {
+					if (hold) {
+						descriptorClosing.resolve();
+						await release.promise;
+					}
+					await descriptor.close();
+				},
+			};
+		},
+	};
+	const locks: KernelLockProvider = {
+		probe: (path) => kernel.probe(path),
+		acquire: async (path, options) => {
+			const lock = await kernel.acquire(path, options);
+			const { ownedFileIdentity } = lock;
+			if (!basename(path).startsWith("runtime-") || ownedFileIdentity === undefined) {
+				return lock;
+			}
+			return {
+				ownedFileIdentity: () => ownedFileIdentity.call(lock),
+				run: async (operation, signal) => {
+					running += 1;
+					try {
+						return await lock.run(operation, signal);
+					} finally {
+						running -= 1;
+					}
+				},
+				close: () => {
+					leaseClosing.resolve(running > 0);
+					return lock.close();
+				},
+			};
+		},
+	};
+	return {
+		pointIo,
+		locks,
+		descriptorClosing: descriptorClosing.promise,
+		leaseClosing: leaseClosing.promise,
+		hold: () => {
+			hold = true;
+		},
+		release: release.resolve,
+	};
+}
+
+function captureBrowserForm() {
+	const opened = Promise.withResolvers<PrivateReviewFormRequest>();
+	const finish = Promise.withResolvers<void>();
+	return {
+		opened: opened.promise,
+		finish: finish.resolve,
+		present: async (request: PrivateReviewFormRequest) => {
+			const closed = Promise.withResolvers<void>();
+			const abort = () => {
+				closed.resolve();
+			};
+			request.signal.addEventListener("abort", abort, { once: true });
+			try {
+				request.signal.throwIfAborted();
+				opened.resolve(request);
+				await Promise.race([closed.promise, finish.promise]);
+			} finally {
+				request.signal.removeEventListener("abort", abort);
+			}
+		},
+	};
+}
+
+const browserAuthority: DraftRequestAuthority = { signal: new AbortController().signal, requireCurrent: () => {} };
+
+async function browserDraft(
+	form: Readonly<Pick<PrivateReviewFormRequest, "presentDraft">>,
+): Promise<ExactReviewDraftState> {
+	const shown = Promise.withResolvers<ExactReviewDraftState>();
+	await form.presentDraft((state) => {
+		shown.resolve(state);
+	}, browserAuthority);
+	return shown.promise;
+}
+
+function holdStagedDraftClose() {
+	const staged = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const draftIo: ExactReviewDraftWriteIo = {
+		atomic: {
+			...nodeAtomicFileIo,
+			open: async (...args) => {
+				const handle = await nodeAtomicFileIo.open(...args);
+				return {
+					...handle,
+					close: async () => {
+						await handle.close();
+						staged.resolve();
+						await release.promise;
+					},
+				};
+			},
+		},
+		rename: nodeAtomicMetadataIo.rename,
+	};
+	return { staged: staged.promise, release: release.resolve, draftIo };
+}
+
+function unexpectedCompletion(message: string): () => never {
+	return () => {
+		throw new Error(message);
+	};
+}
+
+describe("exact-point private draft runtime", () => {
+	afterEach(async () => {
+		await pMap(hosts.splice(0).toReversed(), (fixture) => fixture.close(), { concurrency: 1 });
+	});
+
+	it.each(["regular", "fullscreen"] as const)(
+		"reuses an exact browser Save without writing its text to Pi in %s mode",
+		async (tuiMode) => {
+			const browser = captureBrowserForm();
+			const { fixture, session } = await nativeHost({ presentPrivateReviewForm: browser.present });
+			const { selection, file } = await publish(fixture);
+			const transcript = await readFile(file, "utf8");
+			const terminal = captureTerminal(100, 45);
+			const frames: string[] = [];
+			const mode = new InteractiveMode(fixture.runtime, {
+				terminal: {
+					...terminal.terminal,
+					write: (frame) => {
+						frames.push(frame);
+						terminal.terminal.write(frame);
+					},
+				},
+				tuiMode,
+				initialThemeSetting: "dark",
+			});
+			try {
+				await mode.init();
+				const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+				const frame = terminal.frame((text) => text.includes("Private review in browser"));
+				try {
+					const form = await Promise.race([
+						browser.opened,
+						command.then(unexpectedCompletion("Pi did not open the form")),
+					]);
+					await Promise.race([frame, command.then(unexpectedCompletion("Pi did not show the close control"))]);
+					const before = await browserDraft(form);
+					const action = { kind: "save", userComment } as const;
+					await form.commit(action, before.revision, browserAuthority);
+					await form.commit(action, before.revision, browserAuthority);
+					const after = await browserDraft(form);
+					terminal.input("\u001B");
+					await command;
+					expect({
+						before,
+						after,
+						terminal: frames.join("").includes("Private review draft 🦊"),
+						transcript: await readFile(file, "utf8"),
+					}).toStrictEqual({
+						before: { status: "empty", revision: 0 },
+						after: { status: "saved", revision: 1, userComment },
+						terminal: false,
+						transcript,
+					});
+					await expect(form.commit(action, before.revision, browserAuthority)).rejects.toMatchObject({
+						name: "ReviewConflictError",
+						kind: "authority",
+					});
+				} finally {
+					browser.finish();
+					await command;
+				}
+			} finally {
+				mode.stop();
+			}
+		},
+	);
+
+	it("does not present a form after a same-leaf Pi UI rebind during admission", async () => {
+		const gate = holdSavedPointClose();
+		const browser = captureBrowserForm();
+		const { fixture, session } = await nativeHost({ pointIo: gate.pointIo, presentPrivateReviewForm: browser.present });
+		const { selection } = await publish(fixture);
+		const terminal = captureTerminal(100, 45);
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: terminal.terminal,
+			tuiMode: "regular",
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			const { ui } = session.extensionRunner.createCommandContext();
+			gate.hold();
+			const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+			try {
+				await Promise.race([
+					gate.descriptorClosing,
+					command.then(unexpectedCompletion("Pi did not read the saved point")),
+				]);
+				session.extensionRunner.setUIContext({ ...ui }, "tui");
+				gate.release();
+				await expect(Promise.race([browser.opened, command])).resolves.toBeUndefined();
+			} finally {
+				gate.release();
+				browser.finish();
+				await command;
+			}
+		} finally {
+			mode.stop();
+		}
+	});
+
+	it("revokes a staged browser Save when Pi disposes the status dialog for reload", async () => {
+		const gate = holdStagedDraftClose();
+		const browser = captureBrowserForm();
+		const shuttingDown = Promise.withResolvers<void>();
+		const finishShutdown = Promise.withResolvers<void>();
+		const { fixture, session } = await nativeHost({
+			draftIo: gate.draftIo,
+			presentPrivateReviewForm: browser.present,
+			beforeShutdown: async () => {
+				shuttingDown.resolve();
+				await finishShutdown.promise;
+			},
+		});
+		const { selection } = await publish(fixture);
+		const terminal = captureTerminal(100, 45);
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: terminal.terminal,
+			tuiMode: "regular",
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+			try {
+				const form = await Promise.race([
+					browser.opened,
+					command.then(unexpectedCompletion("Pi did not open the form")),
+				]);
+				const before = await browserDraft(form);
+				const attempt = Promise.allSettled([
+					form.commit({ kind: "save", userComment }, before.revision, browserAuthority),
+				]);
+				await Promise.race([gate.staged, attempt.then(unexpectedCompletion("The draft did not stage"))]);
+				const reload = session.extensionRunner.createCommandContext().reload();
+				try {
+					await Promise.race([shuttingDown.promise, reload.then(unexpectedCompletion("Reload bypassed shutdown"))]);
+					gate.release();
+					const [result] = await attempt;
+					expect(result).toMatchObject({
+						status: "rejected",
+						reason: { name: "AtomicFileError", cause: { name: "ReviewConflictError" } },
+					});
+				} finally {
+					finishShutdown.resolve();
+					await reload;
+				}
+			} finally {
+				gate.release();
+				finishShutdown.resolve();
+				browser.finish();
+				await command;
+			}
+			const review = await nativeReviewCommands(fixture.active()).admit(
+				session.extensionRunner.createCommandContext(),
+				selection,
+			);
+			await expect(review.read()).resolves.toStrictEqual({ status: "empty", revision: 0 });
+		} finally {
+			mode.stop();
+		}
+	});
+
+	it("reports a revision conflict after Discard while the first browser Save is still settling", async () => {
+		const gate = holdOperationSettlement();
+		const browser = localReviewForm();
+		const { fixture, session } = await nativeHost({
+			storeOptions: { locks: gate.locks },
+			presentPrivateReviewForm: browser.present,
+		});
+		const { selection, file } = await publish(fixture);
+		const contender = await host({
+			storageRoot: join(fixture.directory, "agent", "artefacts"),
+			initialManager: () => SessionManager.open(file),
+		});
+		const review = await admit(contender, selection);
+		const terminal = captureTerminal(100, 45);
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: terminal.terminal,
+			tuiMode: "regular",
+			initialThemeSetting: "dark",
+		});
+		const posts: Promise<number>[] = [];
+		try {
+			await mode.init();
+			const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+			try {
+				const url = await Promise.race([
+					browser.opened,
+					command.then(unexpectedCompletion("Pi did not open the form")),
+				]);
+				assert.equal(url.href, `${url.origin}/review`);
+				const pairing = await fetch(url);
+				const offer = await pairing.text();
+				const code = /id="pairing-code">(?<code>[a-f0-9]{8})</u.exec(offer)?.groups?.["code"];
+				const ticket = /name="pairing" value="(?<ticket>[a-f0-9]{64})"/u.exec(offer)?.groups?.["ticket"];
+				assert.ok(code !== undefined);
+				assert.ok(ticket !== undefined);
+				for (const character of code) {
+					terminal.input(character);
+				}
+				terminal.input("\r");
+				const headers = { "Content-Type": "application/x-www-form-urlencoded", Origin: url.origin };
+				const opened = await fetch(url, { method: "POST", headers, body: `pairing=${ticket}` });
+				const html = await opened.text();
+				const action = /<form method="post" action="(?<action>[^" ]+)"/u.exec(html)?.groups?.["action"];
+				const capability = /name="capability" value="(?<key>[a-f0-9]{64})"/u.exec(html)?.groups?.["key"];
+				assert.equal(action, "/decision");
+				assert.ok(capability !== undefined);
+				const post = async (body: string) => {
+					const response = await fetch(new URL(action, url), {
+						method: "POST",
+						headers,
+						body: `capability=${capability}&${body}`,
+					});
+					await response.text();
+					return response.status;
+				};
+				const body = new URLSearchParams({ decision: "save", userComment }).toString();
+				gate.hold();
+				const first = post(body);
+				posts.push(first);
+				await Promise.race([
+					gate.unlocked,
+					first.then(unexpectedCompletion("The first Save did not drain through the gate")),
+				]);
+				const { ref, expectedBindingGeneration } = selection;
+				await review.mutate({
+					action: "discard",
+					input: { ref, expectedBindingGeneration, expectedRevision: 1, operationId: newOperationId() },
+				});
+				const retry = post(body);
+				posts.push(retry);
+				await expect(retry).resolves.toBe(409);
+				gate.settle();
+				await expect(first).resolves.toBe(200);
+				await expect(review.read()).resolves.toStrictEqual({ status: "empty", revision: 2 });
+				await expect(post("decision=close")).resolves.toBe(200);
+				await command;
+			} finally {
+				gate.settle();
+				terminal.input("\u001B");
+				await Promise.allSettled(posts);
+				await command;
+			}
+		} finally {
+			mode.stop();
+		}
+	});
+
+	it("rejects a staged Save when the form expires during the final saved-point check", async () => {
+		const gate = holdStagedDraftClose();
+		const browser = captureBrowserForm();
+		let afterProof = browserAuthority.requireCurrent;
+		const pointIo: PiSavedPointIo = {
+			...nodePiSavedPointIo,
+			inspectAtFence: (path) => {
+				const proof = nodePiSavedPointIo.inspectAtFence(path);
+				afterProof();
+				return proof;
+			},
+		};
+		const { fixture, session } = await nativeHost({
+			pointIo,
+			draftIo: gate.draftIo,
+			presentPrivateReviewForm: browser.present,
+		});
+		const { selection } = await publish(fixture);
+		const terminal = captureTerminal(100, 45);
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: terminal.terminal,
+			tuiMode: "regular",
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+			try {
+				const form = await Promise.race([
+					browser.opened,
+					command.then(unexpectedCompletion("Pi did not open the form")),
+				]);
+				const { revision } = await browserDraft(form);
+				const expired = new ReviewConflictError("authority");
+				let { requireCurrent } = browserAuthority;
+				const access: DraftRequestAuthority = {
+					signal: browserAuthority.signal,
+					requireCurrent: () => {
+						requireCurrent();
+					},
+				};
+				const attempt = Promise.allSettled([form.commit({ kind: "save", userComment }, revision, access)]);
+				await Promise.race([gate.staged, attempt.then(unexpectedCompletion("The draft did not stage"))]);
+				afterProof = () => {
+					requireCurrent = () => {
+						throw expired;
+					};
+				};
+				gate.release();
+				const [result] = await attempt;
+				expect(result).toMatchObject({ status: "rejected", reason: { name: "AtomicFileError", cause: expired } });
+				await expect(browserDraft(form)).resolves.toStrictEqual({ status: "empty", revision: 0 });
+			} finally {
+				gate.release();
+				browser.finish();
+				await command;
+			}
+		} finally {
+			mode.stop();
+		}
+	});
+
+	it.each(["shutdown", "navigation"] as const)(
+		"drains the form and dialog before Pi completes %s",
+		async (transition) => {
+			const opened = Promise.withResolvers<void>();
+			const closing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const events: string[] = [];
+			const { fixture, session } = await nativeHost({
+				presentPrivateReviewForm: async ({ signal }) => {
+					const revoked = Promise.withResolvers<void>();
+					const abort = () => {
+						revoked.resolve();
+					};
+					signal.addEventListener("abort", abort, { once: true });
+					try {
+						signal.throwIfAborted();
+						opened.resolve();
+						await revoked.promise;
+						closing.resolve();
+						await release.promise;
+						events.push("form closed");
+					} finally {
+						signal.removeEventListener("abort", abort);
+					}
+				},
+			});
+			const { selection } = await publish(fixture);
+			const [earlier] = session.sessionManager.getBranch();
+			assert.ok(earlier !== undefined);
+			const terminal = captureTerminal(100, 45);
+			const mode = new InteractiveMode(fixture.runtime, {
+				terminal: terminal.terminal,
+				tuiMode: "regular",
+				initialThemeSetting: "dark",
+			});
+			try {
+				await mode.init();
+				const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+				try {
+					await Promise.race([opened.promise, command.then(unexpectedCompletion("Pi did not open the form"))]);
+					const transitions = {
+						shutdown: () => fixture.runtime.dispose(),
+						navigation: () => session.navigateTree(earlier.id),
+					};
+					const completed = (async () => {
+						await transitions[transition]();
+						events.push("Pi transition complete");
+					})();
+					try {
+						await Promise.race([closing.promise, completed.then(unexpectedCompletion("Pi did not revoke the form"))]);
+						expect(events).toStrictEqual([]);
+					} finally {
+						release.resolve();
+						await completed;
+					}
+					await command;
+					expect(events).toStrictEqual(["form closed", "Pi transition complete"]);
+				} finally {
+					release.resolve();
+					terminal.input("\u001B");
+					await command;
+				}
+			} finally {
+				mode.stop();
+			}
+		},
+	);
+
+	it.each(["binding", "point"] as const)(
+		"closes the idle form after a %s change without a browser request",
+		async (kind) => {
+			const browser = captureBrowserForm();
+			const { fixture, session } = await nativeHost({ presentPrivateReviewForm: browser.present });
+			const { selection } = await publish(fixture);
+			const mode = new InteractiveMode(fixture.runtime, {
+				terminal: captureTerminal(100, 45).terminal,
+				tuiMode: "regular",
+				initialThemeSetting: "dark",
+			});
+			try {
+				await mode.init();
+				const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+				try {
+					const form = await Promise.race([
+						browser.opened,
+						command.then(unexpectedCompletion("Pi did not open the form")),
+					]);
+					const client = fixture.active().connect("private-draft-test");
+					const changes = {
+						binding: () =>
+							client.publish(
+								{
+									bindingId: selection.bindingId,
+									expectedBindingGeneration: selection.expectedBindingGeneration,
+									base_version: selection.ref.version,
+									versionDescription: "Advance the binding",
+									source: {
+										kind: "files",
+										files: [{ path: "index.html", content: { kind: "utf8", text: "<p>Updated</p>" } }],
+									},
+								},
+								{ operationId: newOperationId() },
+							),
+						point: () =>
+							client.create(
+								{ format: "html", title: "Another binding", description: "Advance the point", feedback: "consumer" },
+								{ operationId: newOperationId() },
+							),
+					};
+					const before = session.sessionManager.getLeafId();
+					const result = await changes[kind]();
+					expect({
+						status: result.registry.status,
+						leafChanged: session.sessionManager.getLeafId() !== before,
+						aborted: form.signal.aborted,
+					}).toStrictEqual({
+						status: "recorded",
+						leafChanged: true,
+						aborted: true,
+					});
+				} finally {
+					browser.finish();
+					await command;
+				}
+			} finally {
+				mode.stop();
+			}
+		},
+	);
+
+	it("does not start a private result after the selected version becomes unavailable", async () => {
+		const browser = captureBrowserForm();
+		const { fixture, session } = await nativeHost({ presentPrivateReviewForm: browser.present });
+		const { selection } = await publish(fixture);
+		const { artefactId, version } = selection.ref;
+		const versions = join(fixture.directory, "agent", "artefacts", "artefacts", artefactId, "versions");
+		const envelope = join(versions, String(version));
+		const displaced = join(fixture.directory, "unavailable-version");
+		const terminal = captureTerminal(100, 45);
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: terminal.terminal,
+			tuiMode: "regular",
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			const command = session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+			try {
+				const form = await Promise.race([
+					browser.opened,
+					command.then(unexpectedCompletion("Pi did not open the form")),
+				]);
+				const { revision } = await browserDraft(form);
+				await form.commit({ kind: "save", userComment }, revision, browserAuthority);
+				await rename(envelope, displaced);
+				try {
+					let delivered = false;
+					const [result] = await Promise.allSettled([
+						form.present(() => {
+							delivered = true;
+						}, browserAuthority),
+					]);
+					expect({ delivered, result }).toMatchObject({
+						delivered: false,
+						result: { status: "rejected", reason: { name: "StorageIoError" } },
+					});
+				} finally {
+					await rename(displaced, envelope);
+				}
+				await expect(browserDraft(form)).resolves.toStrictEqual({ status: "saved", revision: 1, userComment });
+			} finally {
+				browser.finish();
+				await command;
+			}
+		} finally {
+			mode.stop();
+		}
+	});
+
+	it.each(["initial admission", "draft read"] as const)(
+		"drains saved-point descriptor close during %s before releasing the store lease",
+		async (phase) => {
+			const gate = holdSavedPointClose();
+			const { fixture, session } = await nativeHost({ pointIo: gate.pointIo, storeOptions: { locks: gate.locks } });
+			const { selection } = await publish(fixture);
+			const current = fixture.active();
+			const getReview = () =>
+				nativeReviewCommands(current).admit(session.extensionRunner.createCommandContext(), selection);
+			const operations = {
+				"initial admission": () => {
+					gate.hold();
+					return getReview();
+				},
+				"draft read": async () => {
+					const review = await getReview();
+					gate.hold();
+					return review.read();
+				},
+			};
+			const outcome = Promise.allSettled([operations[phase]()]);
+			let closing = Promise.resolve();
+			try {
+				await Promise.race([
+					gate.descriptorClosing,
+					outcome.then(() => {
+						throw new Error("Observation finished before descriptor close");
+					}),
+				]);
+				closing = current.close();
+				await expect(gate.leaseClosing).resolves.toBe(true);
+			} finally {
+				gate.release();
+				await outcome;
+				await closing;
+			}
+		},
+	);
+
+	it("rejects an oversized live ancestry before projecting bindings", async () => {
+		const fixture = await host();
+		const { selection } = await publish(fixture);
+		const context = fixture.context();
+		const sessionManager: typeof context.sessionManager = {
+			...context.sessionManager,
+			getSessionId: () => context.sessionManager.getSessionId(),
+			getLeafId: () => "32769",
+			getBranch: () => {
+				throw new Error("Native admission must use the bounded ancestry reader");
+			},
+			getEntry: (id) => ({
+				id,
+				parentId: String(Number(id) - 1),
+				type: "custom",
+				customType: "fixture",
+				data: {},
+				timestamp: "2026-01-01T00:00:00.000Z",
+			}),
+		};
+		await expect(
+			nativeReviewCommands(fixture.active()).admit({ ...context, sessionManager }, selection),
+		).rejects.toMatchObject({
+			name: "ReviewSavedPointUnavailableError",
+			cause: { name: "PiSavedPointError", kind: "limit" },
+		});
+	});
+
+	it("keeps drafts for two immutable versions at the same session point separate", async () => {
+		const fixture = await host();
+		const { selection } = await publish(fixture);
+		const client = fixture.active().connect("another-version");
+		const second = await advance(client, selection);
+		const versionOne = { ...selection, expectedBindingGeneration: second.binding.generation };
+		const versionTwo = { ...versionOne, ref: second.version.ref };
+		const { review: older } = await saveInitial(fixture, versionOne);
+		const newer = await admit(fixture, versionTwo);
+		const request = firstSave(versionTwo);
+		const newerComment = "Different private comment";
+		await newer.mutate({ ...request, input: { ...request.input, userComment: newerComment } });
+		expect({ old: await older.read(), new: await newer.read() }).toStrictEqual({
+			old: { status: "saved", userComment, revision: 1 },
+			new: { status: "saved", userComment: newerComment, revision: 1 },
+		});
+	});
+
+	it("does not allocate shared retention for an exact private draft", async () => {
+		const fixture = await host();
+		const { selection } = await publish(fixture);
+		const root = fixture.roots.at(-1);
+		assert.ok(root !== undefined);
+		const inspect = () => root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.inspect()));
+		const before = await inspect();
+		await saveInitial(fixture, selection);
+		await expect(inspect()).resolves.toStrictEqual(before);
+	});
+
+	it("reopens and discards at the original persisted point after a runtime restart without changing the transcript", async () => {
+		const original = await host();
+		const { selection, file } = await publish(original);
+		const before = await readFile(file, "utf8");
+		const { mutation } = await saveInitial(original, selection);
+		await original.runtime.dispose();
+		const restored = await host({
+			storageRoot: join(original.directory, "store"),
+			initialManager: () => SessionManager.open(file),
+		});
+		const review = await admit(restored, selection);
+		const current = await review.read();
+		const { ref, expectedBindingGeneration } = selection;
+		const operationId = newOperationId();
+		const discarded = await review.mutate({
+			action: "discard",
+			input: { ref, operationId, expectedBindingGeneration, expectedRevision: 1 },
+		});
+		await expect(review.mutate(mutation)).rejects.toMatchObject({ name: "ReviewConflictError", kind: "revision" });
+		expect({
+			current,
+			discarded,
+			cleared: await review.read(),
+			transcript: await readFile(file, "utf8"),
+			errors: restored.errors,
+			appended: restored.appendCalls,
+		}).toStrictEqual({
+			current: { status: "saved", revision: 1, userComment },
+			discarded: { operationId, revision: 2 },
+			cleared: { status: "empty", revision: 2 },
+			transcript: before,
+			errors: [],
+			appended: [],
+		});
+	});
+
+	it("does not offer Save at a hidden usage leaf before Pi persists a sibling", async () => {
+		const present = vi.fn<PrivateReviewFormPresenter>(() => Promise.resolve());
+		const { fixture, session } = await nativeHost({ presentPrivateReviewForm: present });
+		const { manager, selection, file } = await publish(fixture);
+		const anchor = manager.getLeafId();
+		assert.ok(anchor !== null);
+		const usage = manager.appendUsage("fixture", "fixture", "fixture", {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: captureTerminal(100, 45).terminal,
+			tuiMode: "regular",
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			await session.prompt(`/artefacts-review ${JSON.stringify(selection)}`);
+			await session.navigateTree(anchor);
+			const sibling = manager.appendCustomEntry("fixture:sibling-after-usage");
+			const reopened = SessionManager.open(file);
+			expect({
+				browserOpens: present.mock.calls.length,
+				previousLeaf: reopened.getEntry(usage.id)?.type,
+				lastLeaf: reopened.getLeafId(),
+			}).toStrictEqual({ browserOpens: 0, previousLeaf: "usage", lastLeaf: sibling });
+		} finally {
+			mode.stop();
+		}
+	});
+
+	it("keeps a descendant and its sibling separate and refuses a stale attempt after navigation", async () => {
+		const original = await host();
+		const { manager, selection } = await publish(original);
+		const point = manager.getLeafId();
+		assert.ok(point !== null);
+		const { review, mutation } = await saveInitial(original, selection);
+		const later = manager.appendCustomEntry("fixture:later-point");
+		const laterReview = await admit(original, selection);
+		await expect(laterReview.read()).resolves.toStrictEqual({ status: "empty", revision: 0 });
+		await expect(review.mutate(mutation)).rejects.toMatchObject({ name: "AuthoringAdmissionError" });
+		const { session } = original.runtime;
+		await session.navigateTree(point);
+		manager.appendCustomEntry("fixture:sibling-point");
+		const sibling = await admit(original, selection);
+		await expect(sibling.read()).resolves.toStrictEqual({ status: "empty", revision: 0 });
+		await session.navigateTree(later);
+		await session.navigateTree(point);
+		const returned = await admit(original, selection);
+		await expect(returned.read()).resolves.toStrictEqual({ status: "saved", revision: 1, userComment });
+	});
+
+	it.each([
+		["copied", (copy: string) => Promise.resolve(copy)],
+		[
+			"replaced",
+			async (copy: string, file: string) => {
+				await rename(copy, file);
+				return file;
+			},
+		],
+	] as const)("does not restore private text from a %s session", async (_kind, prepare) => {
+		const original = await host();
+		const { selection, file } = await publish(original);
+		await saveInitial(original, selection);
+		const copy = join(await realpath(original.directory), "copy.jsonl");
+		await copyFile(file, copy);
+		const resumePath = await prepare(copy, file);
+		const resumed = await host({
+			storageRoot: join(original.directory, "store"),
+			initialManager: () => SessionManager.open(resumePath),
+		});
+		const review = await admit(resumed, selection);
+		await expect(review.read()).resolves.toStrictEqual({ status: "empty", revision: 0 });
+	});
+
+	it("does not inherit the original binding's private draft in a fork", async () => {
+		const fixture = await host();
+		const { manager, selection } = await publish(fixture);
+		const leaf = manager.getLeafId();
+		assert.ok(leaf !== null);
+		await saveInitial(fixture, selection);
+		await fixture.runtime.fork(leaf, { position: "at" });
+		await expect(admit(fixture, selection)).rejects.toMatchObject({ name: "ReviewConflictError", kind: "authority" });
+		const client = fixture.active().connect("forked-draft-test");
+		const [binding] = await client.bindings();
+		assert.ok(binding !== undefined);
+		const review = await admit(fixture, {
+			bindingId: binding.id,
+			expectedBindingGeneration: binding.generation,
+			ref: selection.ref,
+		});
+		await expect(review.read()).resolves.toStrictEqual({ status: "empty", revision: 0 });
+	});
+
+	it("returns the committed receipt after the review lock drains despite a release error", async () => {
+		const release = interruptedRelease();
+		const fixture = await host({ store: { locks: release.locks } });
+		const { selection } = await publish(fixture);
+		const review = await admit(fixture, selection);
+		const request = firstSave(selection);
+		let settled = false;
+		const save = async () => {
+			try {
+				return await review.mutate(request);
+			} finally {
+				settled = true;
+			}
+		};
+		const result = Promise.allSettled([save()]);
+		let settledBeforeRelease = false;
+		try {
+			await Promise.race([
+				release.closing,
+				result.then(() => {
+					throw new Error("Save settled before releasing its lock");
+				}),
+			]);
+			settledBeforeRelease = settled;
+		} finally {
+			release.release();
+		}
+		expect({ settledBeforeRelease, result: await result, state: await review.read() }).toStrictEqual({
+			settledBeforeRelease: false,
+			result: [{ status: "fulfilled", value: { operationId: request.input.operationId, revision: 1 } }],
+			state: { status: "saved", userComment, revision: 1 },
+		});
+	});
+
+	it("does not install staged private text after the active leaf changes", async () => {
+		const staged = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const original = await host(
+			{},
+			{
+				atomic: {
+					...nodeAtomicFileIo,
+					open: async (...args) => {
+						const handle = await nodeAtomicFileIo.open(...args);
+						staged.resolve();
+						await release.promise;
+						return handle;
+					},
+				},
+				rename: nodeAtomicMetadataIo.rename,
+			},
+		);
+		const { manager, selection } = await publish(original);
+		const point = manager.getLeafId();
+		assert.ok(point !== null);
+		const review = await admit(original, selection);
+		const attempt = Promise.allSettled([review.mutate(firstSave(selection))]);
+		try {
+			await Promise.race([
+				staged.promise,
+				attempt.then(() => {
+					throw new Error("Save settled before staging");
+				}),
+			]);
+			manager.appendCustomEntry("fixture:other-point");
+		} finally {
+			release.resolve();
+		}
+		const [result] = await attempt;
+		expect(result).toMatchObject({
+			status: "rejected",
+			reason: { name: "AtomicFileError", cause: { name: "AuthoringAdmissionError" } },
+		});
+		manager.branch(point);
+		const originalPoint = await admit(original, selection);
+		await expect(originalPoint.read()).resolves.toStrictEqual({ status: "empty", revision: 0 });
+	});
+});

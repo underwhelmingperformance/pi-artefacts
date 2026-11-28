@@ -1,6 +1,8 @@
 import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import type { Writable } from "node:stream";
 
+import { reviewFormPath } from "../server/private-review-pairing.ts";
+
 export const MAX_DESKTOP_EXEC_BYTES = 256 * 1024;
 
 const desktopHelperCwd = "/";
@@ -20,7 +22,8 @@ const linuxDesktopSessionKeys = [
 interface DesktopHandoffChild {
 	readonly stdin: Pick<Writable, "once" | "end" | "destroy">;
 	readonly on: (event: "error", listener: () => void) => void;
-	readonly once: (event: "exit", listener: (code: number | null) => void) => void;
+	readonly once: (event: "exit" | "close", listener: (code: number | null) => void) => void;
+	readonly kill: (signal: "SIGKILL") => boolean;
 	readonly off: {
 		(event: "error", listener: () => void): void;
 		(event: "exit", listener: (code: number | null) => void): void;
@@ -122,13 +125,50 @@ function ignoreLateError(): void {
 	// A detached helper can still emit an error after we abandon observation.
 }
 
-export async function handoffDesktopUrl(
+export function handoffDesktopUrl(
 	url: string,
 	signal: Readonly<AbortSignal>,
 	host: DesktopHandoffDependencies,
 	workspace: string | undefined,
 	requireCurrent: () => void,
 	cancellationError: () => Error = () => new DesktopHandoffError("cancelled"),
+): Promise<void> {
+	return startDesktopHandoff(url, signal, host, workspace, requireCurrent, {
+		observe: (helper, request) => observeDesktopHandoff(helper, signal, request, requireCurrent, cancellationError),
+		cancellationError,
+	});
+}
+
+export function handoffPrivateReviewUrl(
+	url: string,
+	signal: Readonly<AbortSignal>,
+	host: DesktopHandoffDependencies,
+	workspace: string | undefined,
+	requireCurrent: () => void,
+): Promise<void> {
+	const target = URL.parse(url);
+	if (target === null || url !== `${target.origin}${reviewFormPath}`) {
+		return Promise.reject(new DesktopHandoffError("invalid-url"));
+	}
+	return startDesktopHandoff(url, signal, host, workspace, requireCurrent, {
+		observe: (helper, request) => observeOwnedDesktopHandoff(helper, signal, request, requireCurrent),
+		cancellationError: () => new DesktopHandoffError("cancelled"),
+	});
+}
+
+async function startDesktopHandoff(
+	url: string,
+	signal: Readonly<AbortSignal>,
+	host: DesktopHandoffDependencies,
+	workspace: string | undefined,
+	requireCurrent: () => void,
+	{
+		observe,
+		cancellationError,
+	}: Readonly<{
+		observe: (helper: DesktopHandoffChild, request: string) => Promise<void>;
+		cancellationError: () => Error;
+	}>,
 ): Promise<void> {
 	if (signal.aborted) {
 		throw cancellationError();
@@ -206,7 +246,56 @@ export async function handoffDesktopUrl(
 		}
 	};
 	requireCurrent();
-	return observeDesktopHandoff(start(), signal, request, requireCurrent, cancellationError);
+	return observe(start(), request);
+}
+
+function observeOwnedDesktopHandoff(
+	helper: DesktopHandoffChild,
+	signal: Readonly<AbortSignal>,
+	request: string,
+	requireCurrent: () => void,
+): Promise<void> {
+	const handoff = Promise.withResolvers<void>();
+	let failure: Readonly<Error> | undefined = undefined;
+	const stop = (error: Readonly<Error>): void => {
+		if (failure !== undefined) {
+			return;
+		}
+		failure = error;
+		helper.stdin.destroy();
+		helper.kill("SIGKILL");
+	};
+	const cancel = (): void => {
+		stop(new DesktopHandoffError("cancelled"));
+	};
+	const failed = (): void => {
+		stop(new DesktopHandoffError("spawn-failed"));
+	};
+	helper.on("error", failed);
+	helper.stdin.once("error", failed);
+	helper.once("close", (code) => {
+		signal.removeEventListener("abort", cancel);
+		helper.off("error", failed);
+		if (code === 0 && failure === undefined) {
+			handoff.resolve();
+			return;
+		}
+		handoff.reject(failure ?? new DesktopHandoffError("helper-failed"));
+	});
+	signal.addEventListener("abort", cancel, { once: true });
+	try {
+		if (signal.aborted) {
+			cancel();
+			return handoff.promise;
+		}
+		requireCurrent();
+		if (failure === undefined) {
+			helper.stdin.end(request);
+		}
+	} catch (error) {
+		stop(Error.isError(error) ? error : new DesktopHandoffError("spawn-failed"));
+	}
+	return handoff.promise;
 }
 
 function observeDesktopHandoff(

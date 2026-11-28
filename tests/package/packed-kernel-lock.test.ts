@@ -28,8 +28,14 @@ async function execute(
 	args: readonly string[],
 	{
 		input,
+		privateOutput,
 		...options
-	}: { readonly cwd?: string; readonly env?: Readonly<NodeJS.ProcessEnv>; readonly input?: string } = {},
+	}: {
+		readonly cwd?: string;
+		readonly env?: Readonly<NodeJS.ProcessEnv>;
+		readonly input?: string;
+		readonly privateOutput?: true;
+	} = {},
 ): Promise<{ stdout: string; stderr: string }> {
 	const child = createTestProcess(() => spawn(command, args, options));
 	const exited: Promise<readonly unknown[]> = once(child, "close");
@@ -37,7 +43,11 @@ async function execute(
 	const [status, stdout, stderr] = await Promise.all([exited, text(child.stdout), text(child.stderr), sent]);
 	const [code] = status;
 	if (code !== 0) {
-		throw new Error(`${command} exited with ${String(code)}\n${stdout}\n${stderr}`);
+		const location = /\bpi-(?:extension|private-review)-smoke\.mts:\d{1,4}:\d{1,4}\b/u.exec(stderr)?.[0];
+		const privateFailure =
+			location === undefined ? "Private smoke output withheld" : `Private smoke failed at ${location}`;
+		const output = privateOutput === true ? `\n${privateFailure}` : `\n${stdout}\n${stderr}`;
+		throw new Error(`${command} exited with ${String(code)}${output}`);
 	}
 	return { stdout, stderr };
 }
@@ -53,6 +63,7 @@ function runningPnpm(): string {
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const extensionFile = "pi-extension-smoke.mts";
+const privateReviewFile = "pi-private-review-smoke.mts";
 const backupRenameFile = "app-data-backup-rename-smoke.mts";
 const gioFixture = "desktop-gio-fixture.mjs";
 const linux = process.platform === "linux";
@@ -98,9 +109,11 @@ function executePackedExtension(
 		],
 		{
 			cwd: consumer,
+			privateOutput: true,
 			env: {
 				...environment,
 				PI_CODING_AGENT_DIR: join(directory, "agent"),
+				PI_OFFLINE: "1",
 				JITI_FS_CACHE: "false",
 				NODE_DEBUG: mode === "debug" ? "cHiLd_PrOcEs*" : "",
 				...(linux
@@ -136,21 +149,35 @@ async function executePackedExtensions(consumer: string, storage: string, enviro
 		: undefined;
 	const darwinBootstrap = darwin ? await executePackedDarwinBootstrap(consumer) : undefined;
 	return {
-		normal,
+		normal: packedExtensionEvidence(normal, linux ? "dispatched" : "linux-only"),
 		darwinBootstrap,
-		// On a regression Node's stderr can contain both the viewer URL and the process environment.
-		debug: debug === undefined ? undefined : { stdout: debug.stdout, stderrEmpty: debug.stderr === "" },
+		debug: debug === undefined ? undefined : packedExtensionEvidence(debug, "debug-refused"),
 	};
 }
 
-function packedExtensionOutput(desktopHandoff: string): string {
-	return `${JSON.stringify({ packageEntry: true, skill: true, authoring: true, gallery: true, configuration: true, workspace: true, leaseReleased: true, desktopHandoff })}\n`;
+function packedExtensionEvidence(
+	output: { readonly stdout: string; readonly stderr: string },
+	desktopHandoff: "dispatched" | "debug-refused" | "linux-only",
+) {
+	const expected = {
+		packageEntry: true,
+		skill: true,
+		authoring: true,
+		gallery: true,
+		configuration: true,
+		workspace: true,
+		leaseReleased: true,
+		desktopHandoff,
+		privateReview: desktopHandoff === "dispatched" ? "saved-and-closed" : "not-exercised",
+	};
+	// Either stream can expose private data or a live capability if the smoke test fails.
+	return { stdoutMatches: output.stdout === `${JSON.stringify(expected)}\n`, stderrEmpty: output.stderr === "" };
 }
 
 const expectedExtensions = {
-	normal: { stdout: packedExtensionOutput(linux ? "dispatched" : "linux-only"), stderr: "" },
+	normal: { stdoutMatches: true, stderrEmpty: true },
 	darwinBootstrap: darwin ? { stdout: `-u ${bootstrapSmokeUrl}\n`, stderr: "stderr retained\n" } : undefined,
-	debug: linux ? { stdout: packedExtensionOutput("debug-refused"), stderrEmpty: true } : undefined,
+	debug: linux ? { stdoutMatches: true, stderrEmpty: true } : undefined,
 };
 
 describe("packed kernel locks", () => {
@@ -286,7 +313,7 @@ describe("packed kernel locks", () => {
 				env: environment,
 			});
 			await Promise.all(
-				[extensionFile, backupRenameFile, gioFixture].map((file) =>
+				[extensionFile, privateReviewFile, backupRenameFile, gioFixture].map((file) =>
 					copyFile(join(repository, "tests/package", file), join(consumer, file)),
 				),
 			);

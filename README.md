@@ -569,6 +569,35 @@ If cancellation arrives during apply's locked target read, apply still checks it
 stopping. A matching pending or complete receipt is returned with the cancellation error; cancellation does not start an
 unrelated journal scan or further mutation.
 
+## Private review drafts
+
+Use `/artefacts-review` in the idle Pi terminal UI to open a private draft in your local browser. Pass a JSON object
+with `bindingId`, `expectedBindingGeneration` and an exact `ref` containing `artefactId` and `version`. The binding must
+be available at the current conversation point. Save or discard the draft in the browser. Use
+`/artefacts-review discard` with the same selection to open the discard confirmation directly.
+
+Reopen from the same point in the original persisted Pi conversation and use the same binding and version. Restart opens
+at the last persisted entry, regardless of the previous tree selection. In Pi's tree, use the `all` filter for
+selectable bookkeeping entries and choose **No summary** if prompted. The command requires a point that Pi can select
+directly after leaving it. Pi selects the parent of a user message or custom message, and hides some bookkeeping and
+assistant entries even in the `all` filter.
+
+Later conversation points, siblings, forks and copied or replaced session files cannot recover the draft. The extension
+does not add a conversation entry to save a draft. The form cannot open until Pi persists the point. The extension
+checks the whole session file, including other branches. If the file grows beyond 16 MiB or 32,768 entries, the draft
+cannot be reopened even at its original point.
+
+The form is separate from the artefact viewer and has no access to authored content. Enter the eight-character code from
+the browser in Pi, press Enter, then choose **Continue to private review** in the browser. Pi pairs only the tab with
+that code. The code alone cannot open a draft. The desktop opens a local URL without a capability, and the browser
+submits its private credentials only in form bodies. The form runs no scripts. Draft text stays out of Pi's terminal
+output, transcript and diagnostics. The command does not send it to the model or include it in exports. Use Close in the
+browser or press Escape in Pi to end the form session. The form expires after two minutes. If the browser loses the Save
+response, resubmit the original request before the form expires. A newer revision makes the original request conflict.
+The session file must be on APFS on macOS or a supported local Linux filesystem that reports both file creation time and
+mount identity. On Linux, private review requires x64 or arm64, glibc with `statx` support and readable procfs mount
+information. Open the session at its canonical path without symbolic link components.
+
 ## Private application data
 
 Use `/artefacts data` in the native TUI to inspect metadata for an originating binding. Pass a JSON object with

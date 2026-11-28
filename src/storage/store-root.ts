@@ -527,6 +527,16 @@ export class StoreRoot {
 		}
 	}
 
+	verifyReviewDirectoryAtUse(stat: Parameters<typeof verifyDirectoryIdentityAtUse>[1]): void {
+		const [root] = this.#directories;
+		const reviews = this.#directories.find((entry) => entry.path === this.paths.reviews);
+		if (!root || !reviews) {
+			throw new UnsafeStoreEntryError(this.paths.reviews);
+		}
+		verifyDirectoryIdentityAtUse(root, stat);
+		verifyDirectoryIdentityAtUse(reviews, stat);
+	}
+
 	managedDirectory(name: keyof StorePaths, io?: ManagedDirectoryIo): ManagedDirectory {
 		const [root] = this.#directories;
 		const path = this.paths[name];

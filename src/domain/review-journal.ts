@@ -127,7 +127,7 @@ export function reviewHash(value: unknown): string {
 	return value;
 }
 
-function comment(value: unknown): string {
+export function reviewComment(value: unknown): string {
 	if (
 		typeof value !== "string" ||
 		value.length === 0 ||
@@ -145,7 +145,7 @@ export function reviewDraft(value: unknown): ReviewDraft {
 	return {
 		ref: referenceRef(fields.get("ref")),
 		bindingGeneration: identifier("generation", fields.get("bindingGeneration")),
-		userComment: comment(fields.get("userComment")),
+		userComment: reviewComment(fields.get("userComment")),
 	};
 }
 
@@ -159,7 +159,7 @@ export function saveReviewInput(value: unknown): SaveReviewDraftInput {
 			expectedRevision: revision(fields.get("expectedRevision")),
 			ref: referenceRef(fields.get("ref")),
 			expectedBindingGeneration: identifier("generation", fields.get("expectedBindingGeneration")),
-			userComment: comment(fields.get("userComment")),
+			userComment: reviewComment(fields.get("userComment")),
 		};
 	});
 }
@@ -279,7 +279,7 @@ function submittedReview(value: unknown): SubmittedReview {
 			id: identifier("annotation", annotation.get("id")),
 			ref: referenceRef(annotation.get("ref")),
 			kind: "document",
-			userComment: comment(annotation.get("userComment")),
+			userComment: reviewComment(annotation.get("userComment")),
 			submittedFrom: "trusted-shell",
 		},
 	};

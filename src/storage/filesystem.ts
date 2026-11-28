@@ -72,7 +72,7 @@ export function createFilesystemProbe(dependencies: FilesystemProbeDependencies)
 		const { type } = await statfs(canonical);
 		// Statfs alone cannot distinguish ext4 from ext2/ext3, so require mount metadata too.
 		const filesystem = linuxMountFilesystem(await readMountinfo(), canonical);
-		return { platform, filesystem: linuxMagic[filesystem] === type ? filesystem : "unknown" };
+		return { platform, filesystem: matchesLinuxFilesystem(filesystem, type) ? filesystem : "unknown" };
 	};
 }
 
@@ -87,6 +87,10 @@ export const probeFilesystem: FilesystemProbe = createFilesystemProbe({
 		return DarwinFilesystem.probe(directory);
 	},
 });
+
+export function matchesLinuxFilesystem(filesystem: string, type: number): boolean {
+	return linuxMagic[filesystem] === type;
+}
 
 export function linuxMountFilesystem(mountinfo: string, directory: string): string {
 	let longest = -1;

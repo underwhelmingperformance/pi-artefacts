@@ -59,7 +59,10 @@ interface LocalApprovalPlan<Display> {
 	};
 }
 
-function headersMatch(headers: readonly string[], expected: Readonly<Record<string, string | undefined>>): boolean {
+export function headersMatch(
+	headers: readonly string[],
+	expected: Readonly<Record<string, string | undefined>>,
+): boolean {
 	const fields = new Map<string, string>();
 	for (let index = 0; index < headers.length; index += 2) {
 		const name = headers[index]?.toLowerCase();
@@ -74,7 +77,7 @@ function headersMatch(headers: readonly string[], expected: Readonly<Record<stri
 	return Object.entries(expected).every(([name, value]) => fields.get(name) === value);
 }
 
-function approvalPaths(
+export function approvalPaths(
 	capability: () => string,
 	Failure: LocalApprovalFailure,
 ): { readonly review: string; readonly decision: string } {
@@ -89,7 +92,7 @@ function approvalPaths(
 	return { review: `/review/${reviewKey}`, decision: `/decision/${decisionKey}` };
 }
 
-function loopbackHost(origin: string, Failure: LocalApprovalFailure): string {
+export function loopbackHost(origin: string, Failure: LocalApprovalFailure): string {
 	const target = URL.parse(origin);
 	if (target === null || origin !== target.origin || !origin.startsWith("http://127.0.0.1:") || target.port === "0") {
 		throw new Failure("Expected an ephemeral IPv4 loopback approval origin");

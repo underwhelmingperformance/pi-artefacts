@@ -4,7 +4,12 @@ import { setImmediate } from "node:timers/promises";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { DesktopHandoffError, handoffDesktopUrl, MAX_DESKTOP_EXEC_BYTES } from "../../src/pi/desktop-url-handoff.ts";
+import {
+	DesktopHandoffError,
+	handoffDesktopUrl,
+	handoffPrivateReviewUrl,
+	MAX_DESKTOP_EXEC_BYTES,
+} from "../../src/pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
 
 const url = `http://127.0.0.1:49152/p/${"a".repeat(64)}/viewer`;
@@ -70,27 +75,21 @@ function setup(
 		return child;
 	});
 	const controller = new AbortController();
+	const host: DesktopHandoffDependencies = {
+		platform,
+		spawn,
+		nodeExecutable,
+		bootstrapPath: () => bootstrap,
+		childProcessDebugEnabled: () => false,
+		environment: () => environment,
+		realpath: (path) => Promise.resolve(path),
+		isDirectory: () => Promise.resolve(true),
+		isExecutableFile: (path) => Promise.resolve(path === "/host/bin/gio"),
+		...overrides,
+	};
 	const launch = (target = url, requireCurrent: () => void = () => {}, cancellationError?: () => Error) =>
-		handoffDesktopUrl(
-			target,
-			controller.signal,
-			{
-				platform,
-				spawn,
-				nodeExecutable,
-				bootstrapPath: () => bootstrap,
-				childProcessDebugEnabled: () => false,
-				environment: () => environment,
-				realpath: (path) => Promise.resolve(path),
-				isDirectory: () => Promise.resolve(true),
-				isExecutableFile: (path) => Promise.resolve(path === "/host/bin/gio"),
-				...overrides,
-			},
-			workspaceDirectory,
-			requireCurrent,
-			cancellationError,
-		);
-	return { child, spawn, spawned: spawned.promise, controller, launch, requests };
+		handoffDesktopUrl(target, controller.signal, host, workspaceDirectory, requireCurrent, cancellationError);
+	return { child, spawn, spawned: spawned.promise, controller, launch, requests, host };
 }
 
 describe("desktop URL handoff", () => {
@@ -330,6 +329,47 @@ describe("desktop URL handoff", () => {
 		workspacePath.resolve(workspace);
 		await expect(pending).rejects.toStrictEqual(new DesktopHandoffError("cancelled"));
 		expect(spawn.mock.calls).toStrictEqual([]);
+	});
+
+	it.each(["/review#fixture", "/review?key=fixture", "/review/fixture"])(
+		"refuses a private review desktop URL with a variable target: %s",
+		(target) => {
+			const { spawn, controller, host } = setup();
+			spawn.mockImplementation(() => {
+				throw new Error("Private review must not launch with a variable target");
+			});
+			return expect(
+				handoffPrivateReviewUrl(new URL(target, url).href, controller.signal, host, workspace, () => {}),
+			).rejects.toStrictEqual(new DesktopHandoffError("invalid-url"));
+		},
+	);
+
+	it("terminates the private review helper and waits for its streams to close", async () => {
+		const { child, controller, host } = setup();
+		const delivered = Promise.withResolvers<void>();
+		child.stdin.once("data", () => {
+			delivered.resolve();
+		});
+		const launch = handoffPrivateReviewUrl(new URL("/review", url).href, controller.signal, host, workspace, () => {});
+		const settled = vi.fn<() => void>();
+		const rejection = (async () => {
+			try {
+				await expect(launch).rejects.toStrictEqual(new DesktopHandoffError("cancelled"));
+			} finally {
+				settled();
+			}
+		})();
+		await delivered.promise;
+		controller.abort();
+		child.emit("exit", child.exitCode, "SIGKILL");
+		await Promise.resolve();
+		expect({ kill: child.kill.mock.calls, unref: child.unref.mock.calls, settled: settled.mock.calls }).toStrictEqual({
+			kill: [["SIGKILL"]],
+			unref: [],
+			settled: [],
+		});
+		child.emit("close", child.exitCode, "SIGKILL");
+		await rejection;
 	});
 
 	it("abandons a cancelled helper without signalling it or throwing a late error", async () => {
