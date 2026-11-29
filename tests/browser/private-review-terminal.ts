@@ -96,6 +96,7 @@ async function run(): Promise<void> {
 	const diagnostics: string[] = [];
 	let pairingDisplayed = false;
 	const fixture = await authoringRuntimeFixture({
+		workspaceDirectory: root,
 		initialManager: () => {
 			if (phase === "resume") {
 				return SessionManager.open(file);
@@ -197,7 +198,8 @@ async function run(): Promise<void> {
 						diagnostics.length === 0 &&
 						fixture.errors.length === 0 &&
 						JSON.stringify(fixture.runtime.session.sessionManager.getEntries()) === entries &&
-						!writes.join("").includes("Private notes"),
+						!writes.join("").includes("Private notes") &&
+						!writes.join("").includes("Submitted annotation"),
 				);
 			} catch {
 				reply("checked", false);

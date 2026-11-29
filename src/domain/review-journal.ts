@@ -34,10 +34,16 @@ export interface ReviewOperation extends ReviewReceipt {
 	readonly digest: string;
 }
 
+export interface ReviewSubmissionPoint {
+	readonly leafDigest: string;
+	readonly ancestryDigest: string;
+}
+
 export interface SubmittedReview {
 	readonly bindingGeneration: Generation;
 	readonly annotation: AnnotationSnapshot;
 	readonly anchor: { readonly kind: "document" };
+	readonly submissionPoint?: ReviewSubmissionPoint;
 }
 
 export interface ReviewHead {
@@ -138,6 +144,17 @@ export function reviewComment(value: unknown): string {
 		throw new InputValidationError("Expected a bounded non-empty review comment");
 	}
 	return value;
+}
+
+export function reviewPlainComment(value: unknown): string {
+	const text = reviewComment(value);
+	for (const character of text) {
+		const code = character.codePointAt(0) ?? 0;
+		if ((code < 32 && code !== 10) || (code >= 127 && code <= 159)) {
+			throw new InputValidationError("Control characters are not allowed in review text");
+		}
+	}
+	return text;
 }
 
 export function reviewDraft(value: unknown): ReviewDraft {
@@ -262,7 +279,18 @@ export function decodeReviewHead(value: unknown, scope: string): ReviewHead {
 }
 
 function submittedReview(value: unknown): SubmittedReview {
-	const entry = fixedDataFields(value, [["bindingGeneration", "annotation", "anchor"]]);
+	const entry = fixedDataFields(value, [
+		["bindingGeneration", "annotation", "anchor"],
+		["bindingGeneration", "annotation", "anchor", "submissionPoint"],
+	]);
+	let submissionPoint: ReviewSubmissionPoint | undefined = undefined;
+	if (entry.has("submissionPoint")) {
+		const point = fixedDataFields(entry.get("submissionPoint"), [["leafDigest", "ancestryDigest"]]);
+		submissionPoint = {
+			leafDigest: reviewHash(point.get("leafDigest")),
+			ancestryDigest: reviewHash(point.get("ancestryDigest")),
+		};
+	}
 	const anchor = fixedDataFields(entry.get("anchor"), [["kind"]]);
 	const annotation = fixedDataFields(entry.get("annotation"), [["id", "ref", "kind", "userComment", "submittedFrom"]]);
 	if (
@@ -275,6 +303,7 @@ function submittedReview(value: unknown): SubmittedReview {
 	return {
 		bindingGeneration: identifier("generation", entry.get("bindingGeneration")),
 		anchor: { kind: "document" },
+		...(submissionPoint === undefined ? {} : { submissionPoint }),
 		annotation: {
 			id: identifier("annotation", annotation.get("id")),
 			ref: referenceRef(annotation.get("ref")),

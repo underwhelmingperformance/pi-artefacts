@@ -72,8 +72,10 @@ export async function authoringRuntimeFixture(
 		readonly mode?: "print" | "json" | "rpc";
 		readonly extensionTools?: true;
 		readonly persistent?: boolean;
+		readonly workspaceDirectory?: string;
+		readonly workspaceId?: string;
 		readonly storageRoot?: string;
-		readonly initialManager?: (cwd: string, sessionDir: string) => SessionManager;
+		readonly initialManager?: (cwd: string, sessionDir: string) => SessionManager | Promise<SessionManager>;
 		readonly create?: AuthoringOptions;
 		readonly store?: StoreRootOptions;
 		readonly composition?: PiAuthoringComposition;
@@ -82,9 +84,9 @@ export async function authoringRuntimeFixture(
 ) {
 	const temporaryRoot = await realpath(tmpdir());
 	const directory = await mkdtemp(join(temporaryRoot, "artefacts-authoring-runtime-"));
-	const cwd = join(directory, "work");
+	const cwd = options.workspaceDirectory ?? join(directory, "work");
 	const agentDir = join(directory, "agent");
-	await Promise.all([mkdir(cwd), mkdir(agentDir)]);
+	await Promise.all([mkdir(cwd, { recursive: true }), mkdir(agentDir)]);
 	const roots: StoreRoot[] = [];
 	const errors: unknown[] = [];
 	const diagnostics: Readonly<Error>[] = [];
@@ -167,7 +169,7 @@ export async function authoringRuntimeFixture(
 							await controls.tree?.();
 						});
 						const lifecycleOptions: Parameters<typeof registerPiAuthoringLifecycle>[1] = {
-							workspaceId: "workspace",
+							workspaceId: options.workspaceId ?? "workspace",
 							composition: {
 								...(options.composition?.appDataRemoval === undefined
 									? {}
@@ -260,7 +262,7 @@ export async function authoringRuntimeFixture(
 		};
 	};
 	const manager =
-		options.initialManager?.(cwd, join(directory, "sessions")) ??
+		(await options.initialManager?.(cwd, join(directory, "sessions"))) ??
 		(options.persistent === true
 			? SessionManager.create(cwd, join(directory, "sessions"))
 			: SessionManager.inMemory(cwd));

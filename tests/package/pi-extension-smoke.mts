@@ -435,7 +435,9 @@ for (const path of [
 	"extension.ts",
 	"pi/private-review-commands.ts",
 	"pi/exact-review-session.ts",
+	"service/document-annotations.ts",
 	"storage/exact-review-drafts.ts",
+	"storage/review-journals.ts",
 ]) {
 	assert.throws(() => import.meta.resolve(`pi-artefacts/src/${path}`), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
 }
@@ -653,7 +655,7 @@ try {
 	} finally {
 		spawnStart.unsubscribe(recordSpawnOptions);
 	}
-	assert.equal(spawnOptions.length, desktopHandoff.status === "dispatched" ? 7 : 0);
+	assert.equal(spawnOptions.length, desktopHandoff.status === "dispatched" ? 9 : 0);
 	assert.equal(configuration.length, 1);
 	const memoryEntries = session.sessionManager.getEntries();
 	const visible = JSON.stringify({ memoryEntries, notices, outcomes, errors, spawnOptions });

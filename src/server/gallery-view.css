@@ -59,6 +59,10 @@ li {
 	@apply py-2;
 }
 
+.annotation-comment {
+	@apply whitespace-pre-wrap wrap-anywhere;
+}
+
 dl {
 	@apply my-2 grid grid-cols-[minmax(7rem,auto)_minmax(0,1fr)] gap-x-3 gap-y-1;
 }

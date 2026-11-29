@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
-import type { Generation } from "../api/types.ts";
+import type { Generation, VersionRef } from "../api/types.ts";
 import { exactReviewMutation } from "../domain/exact-review-draft.ts";
 import type {
 	DraftRequestAuthority,
@@ -11,6 +11,8 @@ import type {
 import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
+import { DocumentAnnotations } from "../service/document-annotations.ts";
+import type { AnnotationBindingAuthority, DocumentAnnotationPage } from "../service/document-annotations.ts";
 import { ExactReviewDrafts } from "../storage/exact-review-drafts.ts";
 import type { ExactReviewDraftWriteIo } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
@@ -29,11 +31,14 @@ interface ExactReviewAuthority {
 interface ExactReviewSelection {
 	readonly key: ExactReviewDraftKey;
 	readonly generation: Generation;
+	readonly workspaceId: string;
+	readonly selectedVersion: VersionRef | undefined;
 }
 
 export class ExactReviewSession {
 	readonly #root: StoreRoot;
 	readonly #drafts: ExactReviewDrafts;
+	readonly #annotations: DocumentAnnotations | undefined;
 	readonly #selection: ExactReviewSelection;
 	readonly #authority: ExactReviewAuthority;
 	#proof: ReviewPointProof;
@@ -47,6 +52,9 @@ export class ExactReviewSession {
 	) {
 		this.#root = root;
 		this.#drafts = new ExactReviewDrafts(root, io);
+		if (selection.selectedVersion !== undefined && sameReference(selection.selectedVersion, selection.key.ref)) {
+			this.#annotations = new DocumentAnnotations(root, selection);
+		}
 		this.#selection = selection;
 		this.#authority = authority;
 		this.#proof = proof;
@@ -146,6 +154,66 @@ export class ExactReviewSession {
 		return committed.receipt;
 	}
 
+	async documentAnnotations(
+		input: unknown,
+		access: DraftRequestAuthority,
+		present?: (page: DocumentAnnotationPage) => undefined,
+	): Promise<DocumentAnnotationPage> {
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		const page = await this.#root.run(
+			(scope) => annotations.page(input, this.#annotationAuthority(scope, signal, access), present),
+			signal,
+		);
+		this.requireDelivery(access);
+		return page;
+	}
+
+	async submitDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt> {
+		const annotations = this.#selectedAnnotations();
+		const result: { receipt?: ReviewReceipt } = {};
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		try {
+			await this.#root.run(async (scope) => {
+				result.receipt = await annotations.submit(input, this.#annotationAuthority(scope, signal, access));
+			}, signal);
+		} catch (error) {
+			if (result.receipt !== undefined) {
+				return result.receipt;
+			}
+			throw error;
+		}
+		if (result.receipt === undefined) {
+			throw new ReviewConflictError("authority");
+		}
+		return result.receipt;
+	}
+
+	#annotationAuthority(
+		scope: LockScope,
+		signal: Readonly<AbortSignal>,
+		access: DraftRequestAuthority,
+	): AnnotationBindingAuthority {
+		return {
+			scope,
+			requireCurrent: () => {
+				this.requireDelivery(access);
+			},
+			useBinding: (use) => this.#useCurrentBinding(scope, signal, use, access),
+		};
+	}
+
+	requireAnnotationSelection(): void {
+		this.#selectedAnnotations();
+	}
+
+	#selectedAnnotations(): DocumentAnnotations {
+		if (this.#annotations === undefined) {
+			throw new ReviewConflictError("authority");
+		}
+		return this.#annotations;
+	}
+
 	present(use: () => undefined, access: DraftRequestAuthority): Promise<void> {
 		return this.#useVersion(
 			() =>
@@ -159,12 +227,19 @@ export class ExactReviewSession {
 
 	#withCurrentBinding(use: (scope: LockScope) => Promise<void>, access?: DraftRequestAuthority): Promise<void> {
 		const signal = access === undefined ? this.signal : AbortSignal.any([this.signal, access.signal]);
-		return this.#root.run(async (scope) => {
-			await this.#refresh(signal, access);
-			await this.#authority.useBinding(scope, (bindingScope) => {
-				this.requireDelivery(access);
-				return use(bindingScope);
-			});
-		}, signal);
+		return this.#root.run((scope) => this.#useCurrentBinding(scope, signal, use, access), signal);
+	}
+
+	async #useCurrentBinding(
+		scope: LockScope,
+		signal: Readonly<AbortSignal>,
+		use: (scope: LockScope) => Promise<void>,
+		access: DraftRequestAuthority | undefined,
+	): Promise<void> {
+		await this.#refresh(signal, access);
+		await this.#authority.useBinding(scope, (bindingScope) => {
+			this.requireDelivery(access);
+			return use(bindingScope);
+		});
 	}
 }

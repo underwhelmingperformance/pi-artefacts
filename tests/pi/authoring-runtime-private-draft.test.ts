@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFile, readFile, realpath, rename } from "node:fs/promises";
+import { appendFile, copyFile, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -28,6 +28,7 @@ import type { ExactReviewDraftWriteIo } from "../../src/storage/exact-review-dra
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
+import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 import { captureTerminal } from "./interactive-terminal-fixture.ts";
 
@@ -345,10 +346,273 @@ function unexpectedCompletion(message: string): () => never {
 	};
 }
 
-describe("exact-point private draft runtime", () => {
-	afterEach(async () => {
-		await pMap(hosts.splice(0).toReversed(), (fixture) => fixture.close(), { concurrency: 1 });
+async function closeHosts(): Promise<void> {
+	await pMap(hosts.splice(0).toReversed(), (fixture) => fixture.close(), { concurrency: 1 });
+}
+
+type Session = Host["runtime"]["session"];
+type StreamFunction = Session["agent"]["streamFunction"];
+type AssistantStream = Awaited<ReturnType<StreamFunction>>;
+
+function hasAssistantStreamFactory(
+	value: unknown,
+): value is { createAssistantMessageEventStream: () => AssistantStream } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"createAssistantMessageEventStream" in value &&
+		typeof value.createAssistantMessageEventStream === "function"
+	);
+}
+
+async function continueConversation(
+	session: Readonly<Pick<Session, "prompt">>,
+	installStream: (stream: StreamFunction) => () => void,
+): Promise<void> {
+	const sdk = await loadSdkPublicExport("@earendil-works/pi-ai");
+	assert.ok(hasAssistantStreamFactory(sdk));
+	const restore = installStream((model) => {
+		const stream = sdk.createAssistantMessageEventStream();
+		stream.push({
+			type: "done",
+			reason: "stop",
+			message: {
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [{ type: "text", text: "The conversation continues." }],
+				stopReason: "stop",
+				timestamp: 2,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			},
+		});
+		return stream;
 	});
+	try {
+		await session.prompt("Continue the original conversation");
+	} finally {
+		restore();
+	}
+}
+
+async function assertAnnotationRoundTrip(
+	review: Readonly<Awaited<ReturnType<typeof admit>>>,
+	{ ref }: ExactReviewDraftSelection,
+): Promise<void> {
+	const input = { operationId: newOperationId(), expectedRevision: 0, userComment: "Persisted annotation" };
+	const receipt = await review.submitDocument(input, browserAuthority);
+	assert.ok(receipt.annotationId !== undefined);
+	await expect(review.submitDocument(input, browserAuthority)).resolves.toStrictEqual(receipt);
+	await expect(review.documentAnnotations({}, browserAuthority)).resolves.toStrictEqual({
+		revision: 1,
+		items: [
+			{
+				id: receipt.annotationId,
+				ref,
+				kind: "document",
+				userComment: input.userComment,
+				submittedFrom: "trusted-shell",
+			},
+		],
+	});
+}
+
+describe("whole-document annotations", () => {
+	afterEach(closeHosts);
+
+	it("submits and replays a comment without using or changing the private draft", async () => {
+		const fixture = await host();
+		const { selection, file, manager } = await publish(fixture);
+		const transcript = await readFile(file, "utf8");
+		const review = await admit(fixture, selection);
+		await review.mutate(firstSave(selection));
+		const input = { operationId: newOperationId(), expectedRevision: 0, userComment: "Submitted comment 🦊" };
+		const authority: DraftRequestAuthority = { signal: new AbortController().signal, requireCurrent: () => {} };
+		const first = await review.submitDocument(input, authority);
+		const second = await review.submitDocument(input, authority);
+		assert.ok(first.annotationId !== undefined);
+		await expect(
+			review.submitDocument({ ...input, userComment: "Different comment" }, authority),
+		).rejects.toMatchObject({
+			name: "ReviewConflictError",
+			kind: "operation",
+		});
+		const reopened = await admit(fixture, selection);
+		const submitted = await reopened.documentAnnotations({}, authority);
+		expect({
+			first,
+			second,
+			submitted,
+			draft: await reopened.read(),
+			transcript: await readFile(file, "utf8"),
+		}).toStrictEqual({
+			first: { operationId: input.operationId, revision: 1, annotationId: first.annotationId },
+			second: { operationId: input.operationId, revision: 1, annotationId: first.annotationId },
+			submitted: {
+				revision: 1,
+				items: [
+					{
+						id: first.annotationId,
+						ref: selection.ref,
+						kind: "document",
+						userComment: input.userComment,
+						submittedFrom: "trusted-shell",
+					},
+				],
+			},
+			draft: { status: "saved", revision: 1, userComment },
+			transcript,
+		});
+		const originalLeaf = manager.getLeafId();
+		const { session } = fixture.runtime;
+		await continueConversation(session, (stream) => {
+			const previous = session.agent.streamFunction;
+			session.agent.streamFunction = stream;
+			return () => {
+				session.agent.streamFunction = previous;
+			};
+		});
+		assert.notEqual(manager.getLeafId(), originalLeaf);
+		await expect(review.documentAnnotations({}, authority)).rejects.toMatchObject({ name: "AuthoringAdmissionError" });
+		const descendant = await admit(fixture, selection);
+		expect({ page: await descendant.documentAnnotations({}, authority), draft: await descendant.read() }).toStrictEqual(
+			{
+				page: submitted,
+				draft: { status: "empty", revision: 0 },
+			},
+		);
+		await expect(descendant.submitDocument(input, authority)).rejects.toMatchObject({
+			name: "ReviewConflictError",
+			kind: "operation",
+		});
+	});
+
+	it("uses the full workspace identity without imposing the journal owner text limit", async () => {
+		const fixture = await host({ workspaceId: `/${"w".repeat(1023)}` });
+		const { selection } = await publish(fixture);
+		const review = await admit(fixture, selection);
+		const input = { operationId: newOperationId(), expectedRevision: 0, userComment: "A comment in a long workspace" };
+		const invalid = review.submitDocument({ ...input, userComment: "Not allowed\u001B" }, browserAuthority);
+		await expect(invalid).rejects.toMatchObject({ name: "InputValidationError" });
+		const submitted = await review.submitDocument(input, browserAuthority);
+		assert.ok(submitted.annotationId !== undefined);
+		await expect(review.documentAnnotations({}, browserAuthority)).resolves.toStrictEqual({
+			revision: 1,
+			items: [
+				{
+					id: submitted.annotationId,
+					ref: selection.ref,
+					kind: "document",
+					userComment: input.userComment,
+					submittedFrom: "trusted-shell",
+				},
+			],
+		});
+	});
+
+	it("opens and submits annotations in a persisted Pi session with a long ID", async () => {
+		const sessionId = "s".repeat(257);
+		const fixture = await host({
+			initialManager: async (cwd) => {
+				const path = join(cwd, "explicit-session.jsonl");
+				await writeFile(
+					path,
+					`${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-01-01T00:00:00Z", cwd })}\n`,
+				);
+				return SessionManager.open(path);
+			},
+		});
+		const { manager, selection } = await publish(fixture);
+		expect(manager.getSessionId()).toBe(sessionId);
+		const review = await admit(fixture, selection);
+		await expect(review.documentAnnotations({}, browserAuthority)).resolves.toStrictEqual({ revision: 0, items: [] });
+		await assertAnnotationRoundTrip(review, selection);
+	});
+
+	it("submits from a persisted Pi point with a long leaf ID", async () => {
+		const fixture = await host();
+		const { manager, selection, file } = await publish(fixture);
+		const parentId = manager.getLeafId();
+		const [root] = fixture.roots;
+		assert.ok(parentId !== null);
+		assert.ok(root !== undefined);
+		await fixture.runtime.dispose();
+		const leafId = "leaf-".padEnd(300, "l");
+		await appendFile(
+			file,
+			`${JSON.stringify({ type: "session_info", id: leafId, parentId, timestamp: "2026-01-01T00:00:00Z", name: "Saved point" })}\n`,
+		);
+		const reopened = await host({ storageRoot: root.path, initialManager: () => SessionManager.open(file) });
+		expect(reopened.runtime.session.sessionManager.getLeafId()).toBe(leafId);
+		await assertAnnotationRoundTrip(await admit(reopened, selection), selection);
+	});
+
+	it("reads only the exact version selected by the checked binding", async () => {
+		const fixture = await host();
+		const { selection } = await publish(fixture);
+		const authority: DraftRequestAuthority = { signal: new AbortController().signal, requireCurrent: () => {} };
+		const original = await admit(fixture, selection);
+		await original.submitDocument(
+			{ operationId: newOperationId(), expectedRevision: 0, userComment: "Version one" },
+			authority,
+		);
+		const client = fixture.active().connect("private-draft-test");
+		const { version, binding } = await advance(client, selection);
+		const nextSelection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref };
+		const current = await admit(fixture, nextSelection);
+		await expect(current.documentAnnotations({}, authority)).resolves.toStrictEqual({ revision: 0, items: [] });
+		const obsolete = await admit(fixture, { ...nextSelection, ref: selection.ref });
+		await expect(obsolete.documentAnnotations({}, authority)).rejects.toMatchObject({
+			name: "ReviewConflictError",
+			kind: "authority",
+		});
+	});
+
+	it("compares annotation revisions and replays an older submission without adding a second comment", async () => {
+		const fixture = await host();
+		const { selection } = await publish(fixture);
+		const review = await admit(fixture, selection);
+		const authority: DraftRequestAuthority = { signal: new AbortController().signal, requireCurrent: () => {} };
+		const first = { operationId: newOperationId(), expectedRevision: 0, userComment: "First comment" };
+		const second = { operationId: newOperationId(), expectedRevision: 1, userComment: "Second comment" };
+		const firstReceipt = await review.submitDocument(first, authority);
+		await expect(review.submitDocument({ ...second, expectedRevision: 0 }, authority)).rejects.toMatchObject({
+			name: "ReviewConflictError",
+			kind: "revision",
+		});
+		const secondReceipt = await review.submitDocument(second, authority);
+		const newest = await review.documentAnnotations({ limit: 1 }, authority);
+		assert.ok(newest.nextCursor !== undefined);
+		const older = await review.documentAnnotations({ limit: 1, cursor: newest.nextCursor }, authority);
+		const expected = (annotationId: typeof firstReceipt.annotationId, text: string) => ({
+			id: annotationId,
+			ref: selection.ref,
+			kind: "document",
+			userComment: text,
+			submittedFrom: "trusted-shell",
+		});
+		expect({ newest, older, replay: await review.submitDocument(first, authority) }).toStrictEqual({
+			newest: {
+				revision: 2,
+				items: [expected(secondReceipt.annotationId, second.userComment)],
+				nextCursor: newest.nextCursor,
+			},
+			older: { revision: 2, items: [expected(firstReceipt.annotationId, first.userComment)] },
+			replay: firstReceipt,
+		});
+	});
+});
+
+describe("exact-point private draft runtime", () => {
+	afterEach(closeHosts);
 
 	it.each(["regular", "fullscreen"] as const)(
 		"reuses an exact browser Save without writing its text to Pi in %s mode",

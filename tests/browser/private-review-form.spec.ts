@@ -45,7 +45,7 @@ function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: "in
 }
 
 for (const tuiMode of ["regular", "fullscreen"] as const) {
-	test(`saves, reopens and discards a multiline draft from ${tuiMode} Pi`, async ({ page }) => {
+	test(`keeps private drafts separate from submitted annotations in ${tuiMode} Pi`, async ({ page }) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-terminal-"));
 		await using initial = launchPi(tuiMode, scratch.path, "initial");
 		let terminal = initial;
@@ -127,6 +127,28 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await page.keyboard.press("Tab");
 		await expect(close).toBeFocused();
 		await page.keyboard.press("Enter");
+		await expect(page.getByRole("heading", { name: "Private draft form closed" })).toBeVisible();
+		await closed.wait();
+
+		const comment = "<b>Submitted annotation</b> 🐿️\nSecond line.";
+		closed = await run(`/artefacts-review annotate ${args}`);
+		await expect(page.getByRole("heading", { name: "Whole-document annotations" })).toBeVisible();
+		await expect(page.getByRole("button", { name: "Save private draft" })).toHaveCount(0);
+		await expect(page.locator("body")).not.toContainText("Private notes");
+		const annotation = page.getByRole("textbox", { name: "Whole-document comment" });
+		await expect(annotation).toHaveJSProperty("spellcheck", false);
+		await expect(annotation).toHaveAttribute("autocomplete", "off");
+		await expect(annotation).toHaveAttribute("autocapitalize", "off");
+		await expect(annotation).toHaveAttribute("autocorrect", "off");
+		await expect(annotation).toHaveValue("");
+		await annotation.fill(comment);
+		await annotation.focus();
+		await page.keyboard.press("Tab");
+		await expect(page.getByRole("button", { name: "Add annotation" })).toBeFocused();
+		await page.keyboard.press("Enter");
+		await expect(page.getByRole("heading", { name: "Annotation added" })).toBeVisible();
+		await close.click();
+		await expect(page.getByRole("heading", { name: "Annotation form closed" })).toBeVisible();
 		await closed.wait();
 
 		const initialCheck = terminal.reply("checked");
@@ -140,6 +162,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using restarted = launchPi(tuiMode, scratch.path, "resume");
 		terminal = restarted;
 		expect(await terminal.reply("ready")).toBe(true);
+		closed = await run(`/artefacts-review annotate ${args}`);
+		const submitted = page.getByRole("list", { name: "Submitted annotations" });
+		await expect(submitted.getByRole("listitem")).toHaveText(comment);
+		await expect(submitted.locator("b")).toHaveCount(0);
+		await expect(page.locator("body")).not.toContainText("Private notes");
+		terminal.send("\u001B");
+		await closed.wait();
 		const tree = terminal.reply("tree");
 		terminal.command("/tree");
 		await tree;

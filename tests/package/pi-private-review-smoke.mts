@@ -17,6 +17,7 @@ type CreateTui = (
 export type WithGioHandoff = <Result>(use: (receive: () => Promise<string>) => Promise<Result>) => Promise<Result>;
 
 const draftText = "Synthetic packed private review draft\nSecond line";
+const annotationText = "Synthetic packed submitted annotation\nLocal review only";
 
 type PostDecision = (fields: Readonly<Record<string, string>>) => Promise<Response>;
 
@@ -78,13 +79,16 @@ export async function exercisePackedPrivateReview(
 		await tui.init();
 		const entriesBefore = JSON.stringify(session.sessionManager.getEntries());
 		const transcriptBefore = await readFile(sessionFile, "utf8");
-		const privateValues = [draftText, ...draftText.split("\n")];
-		const useForm = (action: "edit" | "discard", use: (html: string, post: PostDecision) => Promise<void>) =>
+		const privateValues = [draftText, ...draftText.split("\n"), ...annotationText.split("\n")];
+		const useForm = (
+			action: "edit" | "discard" | "annotate",
+			use: (html: string, post: PostDecision) => Promise<void>,
+		) =>
 			withGioHandoff(async (receive) => {
 				mounted = Promise.withResolvers<void>();
 				paired = Promise.withResolvers<void>();
 				const args = JSON.stringify(selection);
-				const command = session.prompt(`/artefacts-review ${action === "discard" ? `discard ${args}` : args}`);
+				const command = session.prompt(`/artefacts-review ${action === "edit" ? args : `${action} ${args}`}`);
 				const [url] = await Promise.race([
 					Promise.all([receive(), mounted.promise]),
 					command.then(() => {
@@ -121,7 +125,7 @@ export async function exercisePackedPrivateReview(
 				});
 				assert.equal(form.status, 200);
 				const html = await form.text();
-				assert.equal(html.includes('name="userComment"'), action === "edit");
+				assert.equal(html.includes('name="userComment"'), action !== "discard");
 				assert.ok(html.includes(`<dt>Version</dt><dd>${selection.ref.version}</dd>`));
 				for (const id of [selection.bindingId, selection.expectedBindingGeneration, selection.ref.artefactId]) {
 					assert.ok(html.includes(`<dd><code>${id}</code></dd>`));
@@ -138,7 +142,10 @@ export async function exercisePackedPrivateReview(
 						redirect: "error",
 					});
 				await use(html, post);
-				await expectDecisionPage(post({ decision: "close" }), "Private draft form closed");
+				await expectDecisionPage(
+					post({ decision: "close" }),
+					action === "annotate" ? "Annotation form closed" : "Private draft form closed",
+				);
 				await command;
 				await assert.rejects(fetch(reviewUrl, { redirect: "error" }), TypeError);
 				privateValues.push(ticket, decisionKey, code);
@@ -149,6 +156,14 @@ export async function exercisePackedPrivateReview(
 		});
 		await useForm("edit", (html) => {
 			assert.equal(html.includes(`\n${draftText}</textarea>`), true, "Expected the saved multiline draft");
+			return Promise.resolve();
+		});
+		await useForm("annotate", async (html, post) => {
+			assert.equal(html.includes("Save private draft") || html.includes(draftText), false);
+			await expectDecisionPage(post({ decision: "annotate", userComment: annotationText }), "Annotation added");
+		});
+		await useForm("annotate", (html) => {
+			assert.equal(html.includes(annotationText), true, "Expected the submitted annotation");
 			return Promise.resolve();
 		});
 		await useForm("discard", async (html, post) => {

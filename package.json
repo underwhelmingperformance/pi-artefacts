@@ -29,7 +29,9 @@
 		"./src/extension*": null,
 		"./src/pi/exact-review-session*": null,
 		"./src/pi/private-review-commands*": null,
+		"./src/service/document-annotations*": null,
 		"./src/storage/exact-review-drafts*": null,
+		"./src/storage/review-journals*": null,
 		"./src/*": "./src/*"
 	},
 	"scripts": {

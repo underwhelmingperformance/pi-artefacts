@@ -598,6 +598,16 @@ The session file must be on APFS on macOS or a supported local Linux filesystem 
 mount identity. On Linux, private review requires x64 or arm64, glibc with `statx` support and readable procfs mount
 information. Open the session at its canonical path without symbolic link components.
 
+## Whole-document annotations
+
+Use `/artefacts-review annotate` with the same JSON selection to open the submitted annotations for the binding's exact
+selected version. Pair the tab in Pi as for a private draft. Enter a comment and choose **Add annotation** to add it to
+the local review record. This action does not read or change a private draft, send feedback or start a model turn.
+
+Reopen annotations after continuing the conversation with the same original session file, workspace, binding and
+selected version. The original binding must still be available on the active branch. Select **Older annotations** when
+the list has another page. The live form closes when its original conversation point or binding authority changes.
+
 ## Private application data
 
 Use `/artefacts data` in the native TUI to inspect metadata for an originating binding. Pass a JSON object with

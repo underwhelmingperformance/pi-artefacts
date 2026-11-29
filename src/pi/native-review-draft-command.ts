@@ -38,10 +38,10 @@ function commandSelection(args: string): ReviewInvocation {
 		throw new InputValidationError("Private draft selection is too long.");
 	}
 	const text = args.trim();
-	const discard = text.startsWith("discard ");
+	const initial = (["discard", "annotate"] as const).find((mode) => text.startsWith(`${mode} `)) ?? "edit";
 	try {
-		const input: unknown = JSON.parse(discard ? text.slice(8) : text);
-		return { initial: discard ? "discard" : "edit", selection: exactReviewSelection(input) };
+		const input: unknown = JSON.parse(initial === "edit" ? text : text.slice(initial.length + 1));
+		return { initial, selection: exactReviewSelection(input) };
 	} catch (error) {
 		throw new InputValidationError("Invalid private draft selection.", { cause: error });
 	}
@@ -165,8 +165,15 @@ function browserRequest(
 		presentDraft: async (effect, access) => {
 			await session.read(bind(access), effect);
 		},
+		presentAnnotations: async (input, effect, access) => {
+			await session.documentAnnotations(input, bind(access), effect);
+		},
 		present: (effect, access) => session.present(effect, bind(access)),
 		commit: async (action, expectedRevision, access) => {
+			if (action.kind === "annotate") {
+				await session.submitDocument({ operationId, expectedRevision, userComment: action.userComment }, bind(access));
+				return;
+			}
 			const input = { operationId, expectedRevision, expectedBindingGeneration, ref };
 			const mutation =
 				action.kind === "save"
@@ -212,13 +219,16 @@ async function runPrivateReview(
 		ui.notify("Specify the binding ID, binding generation and exact published version as JSON.", "error");
 		return;
 	}
-	if (!canSelectPointDirectly(ctx.sessionManager.getLeafEntry())) {
+	if (invocation.initial !== "annotate" && !canSelectPointDirectly(ctx.sessionManager.getLeafEntry())) {
 		ui.notify("Private review requires a point that Pi can select directly in its tree.", "error");
 		return;
 	}
 	try {
 		await dependencies.run(ctx, invocation.selection, isCurrent, async (session) => {
 			session.requireRecipient();
+			if (invocation.initial === "annotate") {
+				session.requireAnnotationSelection();
+			}
 			const operationId = dependencies.newOperationId();
 			await withBrowserDialog(ui, session.signal, (signal, onPairing) =>
 				present(browserRequest(session, invocation, operationId, { signal, onPairing })),
@@ -238,7 +248,7 @@ export function registerNativeReviewDraftCommand(
 	let running = false;
 	pi.registerCommand("artefacts-review", {
 		description:
-			"Open a private review draft in a local browser: /artefacts-review [discard] <JSON bindingId, expectedBindingGeneration, ref>",
+			"Open local review: /artefacts-review [discard|annotate] <JSON bindingId, expectedBindingGeneration, ref>",
 		handler: async (args, ctx) => {
 			if (running) {
 				return;

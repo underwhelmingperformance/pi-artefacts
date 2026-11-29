@@ -68,7 +68,10 @@ function observeTargets(host: string, recordTarget: (target: string) => void): (
 }
 
 describe(createNodePrivateReviewFormPresenter, () => {
-	it("serves the bounded native edit, accepts a full-size form body on loopback, and closes on the explicit close request", async () => {
+	it.each([
+		{ initial: "edit", action: "save", heading: "Private draft saved" },
+		{ initial: "annotate", action: "annotate", heading: "Annotation added" },
+	] as const)("uses fixed HTTP request URLs for the $initial form", async ({ initial, action, heading }) => {
 		const uuid = "12345678-1234-4234-8234-123456789abc";
 		const selection = exactReviewSelection({
 			bindingId: `binding_${uuid}`,
@@ -90,7 +93,7 @@ describe(createNodePrivateReviewFormPresenter, () => {
 		});
 		const result = present({
 			selection,
-			initial: "edit",
+			initial,
 			signal: owner.signal,
 			onPairing: (confirm) => {
 				pairing.resolve(confirm);
@@ -98,6 +101,7 @@ describe(createNodePrivateReviewFormPresenter, () => {
 			},
 			requireCurrent: () => {},
 			presentDraft: (effect) => Promise.try(effect, { status: "empty", revision: 0 }),
+			presentAnnotations: (_input, effect) => Promise.try(effect, { items: [], revision: 0 }),
 			present: (effect) => Promise.try(effect),
 			commit,
 		});
@@ -135,14 +139,14 @@ describe(createNodePrivateReviewFormPresenter, () => {
 				distinct: decision.pathname !== review.pathname,
 			}).toStrictEqual({ hostname: "127.0.0.1", status: 200, cache: "no-store", distinct: true });
 			const userComment = "界".repeat(16_384);
-			const encoded = new URLSearchParams({ capability, decision: "save", userComment });
+			const encoded = new URLSearchParams({ capability, decision: action, userComment });
 			const saved = await exchange(decision, encoded.toString());
 			expect({
 				status: saved.status,
-				message: saved.body.includes("Private draft saved"),
+				message: saved.body.includes(heading),
 				echoed: saved.body.includes(userComment),
-				commits: commit.mock.calls.map(([action, revision]) => [action, revision]),
-			}).toStrictEqual({ status: 200, message: true, echoed: false, commits: [[{ kind: "save", userComment }, 0]] });
+				commits: commit.mock.calls.map(([mutation, revision]) => [mutation, revision]),
+			}).toStrictEqual({ status: 200, message: true, echoed: false, commits: [[{ kind: action, userComment }, 0]] });
 			const closed = await exchange(decision, `capability=${capability}&decision=close`);
 			expect(closed.status).toBe(200);
 			await result;

@@ -25,7 +25,7 @@ import { assertNoActiveUses, DEFAULT_ACTIVE_USE_LIMITS } from "./active-use-reco
 import { nodeAtomicFileIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import type { LockOptions, LockScope } from "./kernel-lock.ts";
-import { ManagedDirectory } from "./managed-descendants.ts";
+import type { ManagedDirectory } from "./managed-descendants.ts";
 import { referenceOptions, runReferenceFence, withReferenceMethods } from "./reference-fence.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 import { ReferenceSnapshotFile } from "./reference-snapshot.ts";
@@ -54,7 +54,7 @@ export interface RetainedReferenceInspection extends ReferenceSnapshot {
 }
 
 export interface ReferenceFence {
-	readonly retainPublished: (input: unknown) => Promise<ReferenceReceipt>;
+	readonly retainPublished: (input: unknown, requireAuthority?: () => void) => Promise<ReferenceReceipt>;
 	readonly retainPendingPublication: (input: unknown) => Promise<ReferenceReceipt>;
 	readonly inspect: () => Promise<RetainedReferenceInspection>;
 	readonly tombstoneUnretained: (ref: unknown) => Promise<{ readonly revision: number; readonly ref: VersionRef }>;
@@ -109,7 +109,8 @@ export class RetainedReferences {
 						scope,
 						(invoke): ReferenceFence =>
 							Object.freeze({
-								retainPublished: (input: unknown) => invoke(() => this.#retainPublished(input, scope)),
+								retainPublished: (input: unknown, requireAuthority?: () => void) =>
+									invoke(() => this.#retainPublished(input, scope, requireAuthority)),
 								retainPendingPublication: (input: unknown) => invoke(() => this.#retainPending(input, scope)),
 								inspect: () => invoke(() => this.#inspect(scope)),
 								tombstoneUnretained: (ref: unknown) => invoke(() => this.#tombstone(ref, scope)),
@@ -122,9 +123,8 @@ export class RetainedReferences {
 	}
 
 	async #read(scope: LockScope): Promise<LedgerState> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		const referenceDirectory = await ancestor.child("references");
-		const tombstoneDirectory = await ancestor.child("tombstones");
+		const referenceDirectory = this.#root.managedDirectory("references");
+		const tombstoneDirectory = this.#root.managedDirectory("tombstones");
 		const read = (directory: ManagedDirectory, field: "records" | "refs"): Promise<unknown> =>
 			this.#snapshot.read(
 				directory,
@@ -166,7 +166,12 @@ export class RetainedReferences {
 		}
 	}
 
-	async #add(state: LedgerState, value: DurableReference, scope: LockScope): Promise<ReferenceReceipt> {
+	async #add(
+		state: LedgerState,
+		value: DurableReference,
+		scope: LockScope,
+		requireAuthority?: () => void,
+	): Promise<ReferenceReceipt> {
 		const [record] = decodeReferenceSnapshot(
 			{ schemaVersion: 1, storageId: this.#root.identity.storageId, revision: 0, records: [value] },
 			this.#root.identity.storageId,
@@ -184,11 +189,11 @@ export class RetainedReferences {
 		}
 		const revision = this.#next(state.references.revision, state.references.records.length);
 		const replacement = { ...state.references, revision, records: [...state.references.records, record] };
-		await this.#snapshot.write(state.referenceDirectory, replacement, scope);
+		await this.#snapshot.write(state.referenceDirectory, replacement, scope, requireAuthority);
 		return { revision, record };
 	}
 
-	async #retainPublished(input: unknown, scope: LockScope): Promise<ReferenceReceipt> {
+	async #retainPublished(input: unknown, scope: LockScope, requireAuthority?: () => void): Promise<ReferenceReceipt> {
 		const request = validateInput(() => {
 			const fields = fixedDataFields(input, [["id", "owner", "ref"]]);
 			return {
@@ -208,6 +213,7 @@ export class RetainedReferences {
 				target: { kind: "published", ref: request.ref, libraryBundleId: version.libraryBundleId },
 			},
 			scope,
+			requireAuthority,
 		);
 	}
 

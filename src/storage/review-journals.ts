@@ -13,6 +13,7 @@ import {
 	reviewDraft,
 	reviewHash,
 	reviewScope,
+	ReviewConflictError,
 } from "../domain/review-journal.ts";
 import type {
 	ReviewCommit,
@@ -29,8 +30,7 @@ import { finaliseAtomicText } from "./atomic-file.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
 import { errorCause, LockCancelledError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
-import { ManagedDirectory } from "./managed-descendants.ts";
-import type { ManagedDirectoryIo } from "./managed-descendants.ts";
+import type { ManagedDirectory, ManagedDirectoryIo } from "./managed-descendants.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface ReviewJournalOptions {
@@ -40,6 +40,31 @@ export interface ReviewJournalOptions {
 	readonly rename?: (temporary: string, path: string) => void;
 	readonly stageRename?: (temporary: string, path: string) => void;
 	readonly unlink?: (path: string) => Promise<void>;
+}
+
+interface ReviewJournalPosition {
+	readonly id: string;
+	readonly revision: number;
+}
+
+export interface ReviewJournalContinuation {
+	readonly token: string;
+}
+
+interface CheckedDocumentContinuation {
+	readonly head: ReviewHead;
+	readonly limit: number;
+	readonly position: ReviewJournalPosition;
+}
+
+interface DocumentReviewPage {
+	readonly items: readonly SubmittedReview[];
+	readonly next?: ReviewJournalContinuation;
+}
+
+interface DocumentPageRequest {
+	readonly limit: number;
+	readonly continuation: ReviewJournalContinuation | undefined;
 }
 
 export interface CheckedReviewJournal {
@@ -55,7 +80,20 @@ export interface CheckedReviewJournal {
 	) => Promise<void>;
 }
 
+export interface CheckedDocumentJournal {
+	readonly head: ReviewHead;
+	readonly append: (next: ReviewCommit, validate: () => void, committed: () => void) => Promise<void>;
+}
+
+type ReviewJournalKind = "draft-review" | "document";
+
+interface ReviewJournalKey {
+	readonly kind: ReviewJournalKind;
+	readonly scopeId: string;
+}
+
 interface ReviewNamespace {
+	readonly kind: ReviewJournalKind;
 	readonly directory: ManagedDirectory;
 	readonly records: ManagedDirectory;
 	readonly drafts: ManagedDirectory;
@@ -67,11 +105,34 @@ interface CommitEntry {
 	readonly value: ReviewCommit;
 }
 
+export interface DocumentJournalSnapshot {
+	readonly head: ReviewHead;
+	readonly run: <Value>(
+		admission: LockScope,
+		use: (journal: CheckedDocumentJournal, scope: LockScope) => Promise<Value>,
+	) => Promise<Value>;
+}
+
+interface ReviewOperationInspection {
+	readonly snapshot: DocumentJournalSnapshot;
+	readonly operation: ReviewOperation | undefined;
+}
+
+class ReviewHeadRecoveryError extends AggregateError {
+	override readonly name = "ReviewHeadRecoveryError";
+
+	constructor(writeFailure: unknown, readFailure: unknown) {
+		const cause = errorCause(writeFailure);
+		super([cause, errorCause(readFailure)], "Review head recovery failed", { cause });
+	}
+}
+
 /** One owner CAS; staged records grant no visibility until reachable from the atomic head. */
 export class ReviewJournals {
 	readonly #root: StoreRoot;
 	readonly #options: ReviewJournalOptions;
 	readonly #reader: Pick<CheckedJsonRecordReader, "read">;
+	readonly #documentContinuations = new WeakMap<ReviewJournalContinuation, CheckedDocumentContinuation>();
 	constructor(root: StoreRoot, options: ReviewJournalOptions = {}) {
 		this.#root = root;
 		this.#options = options;
@@ -84,10 +145,8 @@ export class ReviewJournals {
 			});
 	}
 
-	async read(owner: ReviewOwner, scope: Pick<LockScope, "signal">): Promise<CheckedReviewJournal> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path, this.#options.directoryIo);
-		const reviews = await ancestor.child("reviews");
-		const scopeId = reviewScope(this.#root.identity.storageId, owner);
+	async #open({ kind, scopeId }: ReviewJournalKey, scope: Pick<LockScope, "signal">): Promise<ReviewNamespace> {
+		const reviews = this.#root.managedDirectory("reviews", this.#options.directoryIo);
 		const directory = await reviews.child(scopeId, true);
 		const names = await directory.names(64);
 		for (const name of names) {
@@ -120,20 +179,22 @@ export class ReviewJournals {
 			await drafts.inspectEntries(1, rejectEvidence);
 			await this.#stage(directory, "head.json", { schemaVersion: 1, scope: scopeId, revision: 0 }, scope);
 		}
+		const head = await this.#readHead(directory, scopeId, scope);
+		return { kind, directory, records, drafts, head };
+	}
+
+	async #readHead(directory: ManagedDirectory, scopeId: string, scope: Pick<LockScope, "signal">): Promise<ReviewHead> {
 		const record = await this.#reader.read(directory, "head.json", scope);
-		const head = decodeReviewHead(record.value, scopeId);
+		const head = Object.freeze(decodeReviewHead(record.value, scopeId));
 		await record.verify();
-		const namespace = { directory, records, drafts, head };
+		return head;
+	}
+
+	async read(owner: ReviewOwner, scope: Pick<LockScope, "signal">): Promise<CheckedReviewJournal> {
+		const namespace = await this.#open(this.#key(owner, "draft-review"), scope);
 		return {
-			head,
-			operation: async (id): Promise<ReviewOperation | undefined> => {
-				for await (const entry of this.#history(namespace, scope)) {
-					if (entry.value.operation.operationId === id) {
-						return entry.value.operation;
-					}
-				}
-				return undefined;
-			},
+			head: namespace.head,
+			operation: (id) => this.#operation(namespace, scope, id),
 			draft: async (ref) => {
 				const latest = await this.#latest(namespace, ref, scope);
 				return latest?.value.operation.action === "save" ? this.#readDraft(namespace, latest, scope) : undefined;
@@ -169,13 +230,92 @@ export class ReviewJournals {
 		admission: LockScope,
 		use: (journal: CheckedReviewJournal, scope: LockScope) => Promise<Value>,
 	): Promise<Value> {
-		const lockPath = join(this.#root.paths.locks, `review-${reviewScope(this.#root.identity.storageId, owner)}.lock`);
-		return withReviewLock(this.#root, lockPath, admission, async (scope) => use(await this.read(owner, scope), scope));
+		const { scopeId } = this.#key(owner, "draft-review");
+		return withReviewLock(this.#root, this.#lockPath(scopeId), admission, async (scope) =>
+			use(await this.read(owner, scope), scope),
+		);
 	}
 
-	#history(namespace: ReviewNamespace, scope: Pick<LockScope, "signal">): AsyncIterable<CommitEntry> {
-		let id = namespace.head.commit;
-		let { revision } = namespace.head;
+	#documentSnapshot(namespace: ReviewNamespace): DocumentJournalSnapshot {
+		const scopeId = namespace.head.scope;
+		return {
+			head: namespace.head,
+			run: (admission, use) =>
+				withReviewLock(this.#root, this.#lockPath(scopeId), admission, async (scope) => {
+					await namespace.records.verify();
+					const head = await this.#readHead(namespace.directory, scopeId, scope);
+					return use(
+						{
+							head,
+							append: (next, validate, committed) =>
+								this.#append({ ...namespace, head }, next, undefined, scope, validate, committed),
+						},
+						scope,
+					);
+				}),
+		};
+	}
+
+	async inspectDocumentOperation(
+		owner: ReviewOwner,
+		admission: LockScope,
+		target: Readonly<{ ref: VersionRef; operationId: OperationId }>,
+	): Promise<ReviewOperationInspection> {
+		const namespace = await this.#snapshotDocument(owner, admission);
+		for await (const { id, value } of this.#history(namespace, admission)) {
+			if (!sameReference(value.ref, target.ref)) {
+				throw new StorageRecordError(id, new InputValidationError("Invalid document annotation history"));
+			}
+			if (value.operation.operationId === target.operationId) {
+				return { snapshot: this.#documentSnapshot(namespace), operation: value.operation };
+			}
+		}
+		return { snapshot: this.#documentSnapshot(namespace), operation: undefined };
+	}
+
+	async inspectDocumentPage(owner: ReviewOwner, admission: LockScope, { limit, continuation }: DocumentPageRequest) {
+		const namespace = await this.#snapshotDocument(owner, admission);
+		const page = await this.#documentPage(namespace, limit, admission, continuation);
+		return { snapshot: this.#documentSnapshot(namespace), page };
+	}
+
+	#snapshotDocument(owner: ReviewOwner, admission: LockScope): Promise<ReviewNamespace> {
+		const key = this.#key(owner, "document");
+		// Committed records are immutable and remain readable after the owner lock is released.
+		return withReviewLock(this.#root, this.#lockPath(key.scopeId), admission, (scope) => this.#open(key, scope));
+	}
+
+	#key(owner: ReviewOwner, kind: ReviewJournalKind): ReviewJournalKey {
+		const ownerScope = reviewScope(this.#root.identity.storageId, owner);
+		const scopeId =
+			kind === "document" ? reviewDigest(["pi-artefacts:document-review-journal:v1", ownerScope]) : ownerScope;
+		return { kind, scopeId };
+	}
+
+	#lockPath(scopeId: string): string {
+		return join(this.#root.paths.locks, `review-${scopeId}.lock`);
+	}
+
+	async #operation(
+		namespace: ReviewNamespace,
+		scope: Pick<LockScope, "signal">,
+		id: OperationId,
+	): Promise<ReviewOperation | undefined> {
+		for await (const { value } of this.#history(namespace, scope)) {
+			if (value.operation.operationId === id) {
+				return value.operation;
+			}
+		}
+		return undefined;
+	}
+
+	#history(
+		namespace: ReviewNamespace,
+		scope: Pick<LockScope, "signal">,
+		position?: ReviewJournalPosition,
+	): AsyncIterable<CommitEntry> {
+		let id = position?.id ?? namespace.head.commit;
+		let revision = position?.revision ?? namespace.head.revision;
 		return {
 			[Symbol.asyncIterator]: () => ({
 				next: async (): Promise<IteratorResult<CommitEntry>> => {
@@ -185,7 +325,11 @@ export class ReviewJournals {
 					const name = `${id}.json`;
 					const record = await this.#reader.read(namespace.records, name, scope);
 					const value = decodeReviewCommit(record.value, namespace.head.scope);
-					if (reviewDigest(value) !== id || value.operation.revision !== revision) {
+					if (
+						reviewDigest(value) !== id ||
+						value.operation.revision !== revision ||
+						!this.#matchesKind(namespace, value)
+					) {
 						throw new StorageRecordError(id, new InputValidationError("Broken review ancestry"));
 					}
 					await record.verify();
@@ -209,6 +353,52 @@ export class ReviewJournals {
 			}
 		}
 		return undefined;
+	}
+
+	async #documentPage(
+		namespace: ReviewNamespace,
+		limit: number,
+		scope: Pick<LockScope, "signal">,
+		continuation?: ReviewJournalContinuation,
+	): Promise<DocumentReviewPage> {
+		const { head } = namespace;
+		const start = this.#documentPosition(head, limit, continuation);
+		const items: SubmittedReview[] = [];
+		for await (const { id, value } of this.#history(namespace, scope, start)) {
+			const { submitted } = value;
+			if (submitted?.submissionPoint === undefined) {
+				throw new StorageRecordError(id, new InputValidationError("Expected a checked document annotation"));
+			}
+			if (items.length === limit) {
+				const position = { id, revision: value.operation.revision };
+				const next = Object.freeze({ token: reviewDigest([head.scope, head.commit, limit, position]) });
+				this.#documentContinuations.set(next, { head, limit, position });
+				return { items, next };
+			}
+			items.push(submitted);
+		}
+		return { items };
+	}
+
+	#documentPosition(
+		head: ReviewHead,
+		limit: number,
+		token: ReviewJournalContinuation | undefined,
+	): ReviewJournalPosition | undefined {
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+			throw new InputValidationError("Invalid document annotation page size");
+		}
+		if (token === undefined) {
+			return undefined;
+		}
+		const checked = this.#documentContinuations.get(token);
+		if (checked === undefined || checked.head.scope !== head.scope || checked.limit !== limit) {
+			throw new InputValidationError("Invalid document annotation continuation");
+		}
+		if (checked.head.commit !== head.commit || checked.head.revision !== head.revision) {
+			throw new ReviewConflictError("revision");
+		}
+		return checked.position;
 	}
 
 	async #submitted(
@@ -290,6 +480,10 @@ export class ReviewJournals {
 		}
 	}
 
+	#matchesKind(namespace: ReviewNamespace, commit: ReviewCommit): boolean {
+		return (namespace.kind === "document") === (commit.submitted?.submissionPoint !== undefined);
+	}
+
 	async #append(
 		namespace: ReviewNamespace,
 		next: ReviewCommit,
@@ -300,6 +494,7 @@ export class ReviewJournals {
 	): Promise<void> {
 		const checked = decodeReviewCommit(next, namespace.head.scope);
 		if (
+			!this.#matchesKind(namespace, checked) ||
 			checked.operation.revision !== namespace.head.revision + 1 ||
 			checked.previous !== namespace.head.commit ||
 			(checked.operation.action === "save"
@@ -308,7 +503,7 @@ export class ReviewJournals {
 		) {
 			throw new InputValidationError("Review replacement must advance exactly once with its payload");
 		}
-		const obsolete = await this.#latest(namespace, checked.ref, scope);
+		const obsolete = namespace.kind === "draft-review" ? await this.#latest(namespace, checked.ref, scope) : undefined;
 		const id = reviewDigest(checked);
 		if (draft) {
 			await this.#stage(namespace.drafts, `${id}.json`, draft, scope);
@@ -320,6 +515,7 @@ export class ReviewJournals {
 			revision: checked.operation.revision,
 			commit: id,
 		};
+		let renameThrew = false;
 		try {
 			await finaliseAtomicText(
 				namespace.directory.path,
@@ -330,12 +526,29 @@ export class ReviewJournals {
 						throw new LockCancelledError(path);
 					}
 					validate();
-					(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
+					try {
+						(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
+					} catch (error) {
+						renameThrew = true;
+						throw error;
+					}
 					committed();
 				},
 				scope.signal ? { signal: scope.signal } : {},
 				this.#options.io ?? nodeAtomicFileIo,
 			);
+		} catch (error) {
+			if (!renameThrew) {
+				throw error;
+			}
+			const [installed] = await Promise.allSettled([this.#hasHead(namespace, head)]);
+			if (installed.status === "rejected") {
+				throw new ReviewHeadRecoveryError(error, installed.reason);
+			}
+			if (!installed.value) {
+				throw error;
+			}
+			committed();
 		} finally {
 			// Only a checked, published head permits retiring a superseded body. Cleanup is best effort, not erasure.
 			await this.#retire(namespace, head, obsolete);
@@ -343,15 +556,19 @@ export class ReviewJournals {
 		await namespace.directory.verify();
 	}
 
+	async #hasHead(namespace: ReviewNamespace, expected: ReviewHead): Promise<boolean> {
+		const record = await this.#reader.read(namespace.directory, "head.json");
+		const actual = decodeReviewHead(record.value, expected.scope);
+		await record.verify();
+		return actual.commit === expected.commit && actual.revision === expected.revision;
+	}
+
 	async #retire(namespace: ReviewNamespace, expected: ReviewHead, obsolete: CommitEntry | undefined): Promise<void> {
 		if (obsolete?.value.operation.action !== "save") {
 			return;
 		}
 		try {
-			const record = await this.#reader.read(namespace.directory, "head.json");
-			const actual = decodeReviewHead(record.value, expected.scope);
-			await record.verify();
-			if (actual.commit === expected.commit && actual.revision === expected.revision) {
+			if (await this.#hasHead(namespace, expected)) {
 				const name = `${obsolete.id}.json`;
 				const verify = await namespace.drafts.file(name);
 				if (verify) {

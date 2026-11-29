@@ -6,11 +6,16 @@ import type {
 } from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
+import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
+import type { DocumentAnnotationPage } from "../service/document-annotations.ts";
 import { approvalResponse } from "./local-approval-view.ts";
 import type { LocalApprovalResponse } from "./local-approval-view.ts";
 import { headersMatch, loopbackHost } from "./local-approval.ts";
 import type { LocalApprovalDependencies, LocalApprovalExchange, LocalApprovalListener } from "./local-approval.ts";
 import {
+	documentAnnotationResult,
+	documentAnnotationsClosed,
+	documentAnnotationsPage,
 	privateReviewClosed,
 	privateReviewCommentUnits,
 	privateReviewPage,
@@ -23,17 +28,22 @@ import { PrivateReviewPairing, reviewFormPath } from "./private-review-pairing.t
 import type { ConfirmReviewPairing } from "./private-review-pairing.ts";
 
 export type PrivateReviewFormAction =
-	| { readonly kind: "save"; readonly userComment: string }
+	| { readonly kind: "save" | "annotate"; readonly userComment: string }
 	| { readonly kind: "discard" };
 
 export interface PrivateReviewFormRequest {
 	readonly selection: ExactReviewDraftSelection;
-	readonly initial: "edit" | "discard";
+	readonly initial: "edit" | "discard" | "annotate";
 	readonly signal: Readonly<AbortSignal>;
 	readonly onPairing: (confirm: ConfirmReviewPairing) => () => void;
 	readonly requireCurrent: () => void;
 	readonly presentDraft: (
 		effect: (state: ExactReviewDraftState) => undefined,
+		authority: DraftRequestAuthority,
+	) => Promise<void>;
+	readonly presentAnnotations?: (
+		input: { readonly limit: number; readonly cursor?: string },
+		effect: (page: DocumentAnnotationPage) => undefined,
 		authority: DraftRequestAuthority,
 	) => Promise<void>;
 	readonly present: (effect: () => undefined, authority: DraftRequestAuthority) => Promise<void>;
@@ -56,30 +66,46 @@ export class PrivateReviewFormError extends Error {
 
 const formTimeoutMs = 2 * 60_000;
 const savePrefix = "decision=save&userComment=";
+const annotatePrefix = "decision=annotate&userComment=";
+const olderPrefix = "decision=older&cursor=";
+const annotationPageSize = 10;
 const discardBody = "decision=discard";
 const closeBody = "decision=close";
 const pairingPrefix = "pairing=";
 const pairingBodyLength = pairingPrefix.length + 64;
 // One UTF-16 unit can take three UTF-8 bytes, each escaped as a three-character triplet.
-const maxFormBytes = savePrefix.length + privateReviewCommentUnits * 9;
+const maxFormBytes = annotatePrefix.length + privateReviewCommentUnits * 9;
 const unavailable = approvalResponse(404, "No private draft form is available for this request.");
 const invalid = approvalResponse(
 	400,
 	"Invalid submission. Return to the form and use a bounded, non-empty draft without control characters.",
 );
-const conflict = approvalResponse(
-	409,
-	"This private draft form already has a different submission or an action is in progress.",
+const invalidAnnotation = approvalResponse(
+	400,
+	"Invalid submission. Return to the form and use a bounded, non-empty comment without control characters.",
 );
+const invalidAnnotationPage = approvalResponse(
+	400,
+	"Invalid annotation page request. Return to the form and try again.",
+);
+const conflict = approvalResponse(409, "This form already has a different submission or an action is in progress.");
 
 const superseded = approvalResponse(
 	409,
 	"The saved draft changed after this form opened. Close the form in Pi and reopen it to see the current draft.",
 );
 
+const annotationSuperseded = approvalResponse(
+	409,
+	"The submitted annotations changed after this form opened. Close the form in Pi and reopen it.",
+);
+
 type ApplyResult = "applied" | "superseded" | "unverified";
 
-type IssuedRevision = Readonly<Pick<ExactReviewDraftState, "status" | "revision">>;
+interface IssuedRevision {
+	readonly revision: number;
+	readonly status: ExactReviewDraftState["status"] | "annotations";
+}
 type RenderResponse = () => LocalApprovalResponse;
 type StartResponse = (render: RenderResponse, onStart?: (response: LocalApprovalResponse) => void) => undefined;
 
@@ -112,18 +138,36 @@ function parseAction(
 	if (initial === "discard") {
 		return state.status === "saved" && body === discardBody ? { kind: "discard" } : undefined;
 	}
-	if (!body.startsWith(savePrefix)) {
+	const prefix = initial === "annotate" ? annotatePrefix : savePrefix;
+	const text = formValue(body, prefix);
+	if (text === undefined) {
 		return undefined;
 	}
-	const value = body.slice(savePrefix.length);
+	try {
+		return {
+			kind: initial === "annotate" ? "annotate" : "save",
+			userComment: exactReviewComment(text.replaceAll(/\r\n?/gu, "\n")),
+		};
+	} catch (error) {
+		if (error instanceof InputValidationError) {
+			return undefined;
+		}
+		throw error;
+	}
+}
+
+function formValue(body: string, prefix: string): string | undefined {
+	if (!body.startsWith(prefix)) {
+		return undefined;
+	}
+	const value = body.slice(prefix.length);
 	if (/[^a-zA-Z0-9*_.+%-]/u.test(value)) {
 		return undefined;
 	}
 	try {
-		const text = decodeURIComponent(value.replaceAll("+", " ")).replaceAll(/\r\n?/gu, "\n");
-		return { kind: "save", userComment: exactReviewComment(text) };
+		return decodeURIComponent(value.replaceAll("+", " "));
 	} catch (error) {
-		if (error instanceof URIError || error instanceof InputValidationError) {
+		if (error instanceof URIError) {
 			return undefined;
 		}
 		throw error;
@@ -133,7 +177,7 @@ function parseAction(
 function sameAction(left: PrivateReviewFormAction, right: PrivateReviewFormAction): boolean {
 	return left.kind === "discard"
 		? right.kind === "discard"
-		: right.kind === "save" && left.userComment === right.userComment;
+		: right.kind === left.kind && left.userComment === right.userComment;
 }
 
 function revisionConflict(error: unknown): boolean {
@@ -158,7 +202,11 @@ export async function presentPrivateReviewForm(
 	}
 	const selection = exactReviewSelection(request.selection);
 	const { initial } = request;
-	if (initial !== "edit" && initial !== "discard") {
+	if (
+		initial !== "edit" &&
+		initial !== "discard" &&
+		(initial !== "annotate" || request.presentAnnotations === undefined)
+	) {
 		throw new InputValidationError("Invalid private draft form action");
 	}
 	const pairing = new PrivateReviewPairing(dependencies.capability);
@@ -255,10 +303,11 @@ export async function presentPrivateReviewForm(
 	}
 
 	function submitted(origin: string): LocalApprovalResponse {
-		return inFlight === 0 ? privateReviewRetryPage(origin, pairing.decision) : conflict;
+		const title = initial === "annotate" ? "Annotation submission received" : "Private draft submission received";
+		return inFlight === 0 ? privateReviewRetryPage(origin, pairing.decision, title) : conflict;
 	}
 
-	function showDraft(exchange: LocalApprovalExchange, origin: string): Promise<void> {
+	function showDraft(exchange: LocalApprovalExchange, origin: string, mode: "edit" | "discard"): Promise<void> {
 		if (submission !== undefined) {
 			return respondCurrent(exchange, () => submitted(origin));
 		}
@@ -277,12 +326,60 @@ export async function presentPrivateReviewForm(
 					}
 					const draft =
 						status === "saved" ? { status, revision, userComment: exactReviewComment(state.userComment) } : state;
-					const page = privateReviewPage(selection, initial, draft, origin, pairing.decision);
+					const page = privateReviewPage(selection, mode, draft, origin, pairing.decision);
 					issued = { revision, status };
 					return page;
 				});
 			}, authority),
 		);
+	}
+
+	function showAnnotations(exchange: LocalApprovalExchange, origin: string, cursor?: string): Promise<void> {
+		const { presentAnnotations } = request;
+		if (presentAnnotations === undefined) {
+			throw new PrivateReviewFormError("Annotation reads are unavailable");
+		}
+		if (submission !== undefined) {
+			return respondCurrent(exchange, () => submitted(origin));
+		}
+		return respondPrivately(exchange, async (start) => {
+			const presentPage = (continuation?: string) =>
+				presentAnnotations(
+					{ limit: annotationPageSize, ...(continuation === undefined ? {} : { cursor: continuation }) },
+					(page) => {
+						start(() => {
+							if (submission !== undefined) {
+								return submitted(origin);
+							}
+							if (!Number.isSafeInteger(page.revision) || page.revision < 0) {
+								throw new PrivateReviewFormError("Invalid annotation form revision");
+							}
+							if (issued !== undefined && issued.revision !== page.revision) {
+								return annotationSuperseded;
+							}
+							const response = documentAnnotationsPage(selection, page, origin, pairing.decision);
+							issued = { revision: page.revision, status: "annotations" };
+							return response;
+						});
+					},
+					authority,
+				);
+			try {
+				await presentPage(cursor).catch((error: unknown) => {
+					if (cursor !== undefined && error instanceof DocumentAnnotationCursorError) {
+						return presentPage();
+					}
+					throw error;
+				});
+			} catch (error) {
+				if (!revisionConflict(error)) {
+					throw error;
+				}
+				await request.present(() => {
+					start(() => annotationSuperseded);
+				}, authority);
+			}
+		});
 	}
 
 	async function apply(action: PrivateReviewFormAction, revision: number): Promise<ApplyResult> {
@@ -331,7 +428,7 @@ export async function presentPrivateReviewForm(
 		}
 		const maximum = openingDraft
 			? pairingBodyLength
-			: decisionPrefix.length + (initial === "edit" ? maxFormBytes : discardBody.length);
+			: decisionPrefix.length + (initial === "discard" ? discardBody.length : maxFormBytes);
 		const length = formLength(exchange.rawHeaders, host, origin, maximum);
 		if (length === undefined) {
 			await exchange.respond(unavailable);
@@ -346,7 +443,7 @@ export async function presentPrivateReviewForm(
 			const ticket = submittedBody.startsWith(pairingPrefix) ? submittedBody.slice(pairingPrefix.length) : "";
 			const admitted = pairing.check(ticket);
 			if (admitted.status === "paired") {
-				await showDraft(exchange, origin);
+				await (initial === "annotate" ? showAnnotations(exchange, origin) : showDraft(exchange, origin, initial));
 				return;
 			}
 			await exchange.respond(
@@ -360,12 +457,13 @@ export async function presentPrivateReviewForm(
 		}
 		const body = submittedBody.slice(decisionPrefix.length);
 		if (body === closeBody) {
+			const closeResponse = initial === "annotate" ? documentAnnotationsClosed : privateReviewClosed;
 			let accepted = false;
 			await respondCurrent(
 				exchange,
-				() => (inFlight === 0 ? privateReviewClosed : conflict),
+				() => (inFlight === 0 ? closeResponse : conflict),
 				(response) => {
-					if (response === privateReviewClosed) {
+					if (response === closeResponse) {
 						closing = true;
 						accepted = true;
 					}
@@ -376,9 +474,18 @@ export async function presentPrivateReviewForm(
 			}
 			return;
 		}
+		if (initial === "annotate" && body.startsWith(olderPrefix)) {
+			const cursor = formValue(body, olderPrefix);
+			if (cursor === undefined || cursor.length === 0 || cursor.length > 2048) {
+				await exchange.respond(invalidAnnotationPage);
+				return;
+			}
+			await showAnnotations(exchange, origin, cursor);
+			return;
+		}
 		const action = parseAction(body, initial, state);
 		if (action === undefined) {
-			await exchange.respond(invalid);
+			await exchange.respond(initial === "annotate" ? invalidAnnotation : invalid);
 			return;
 		}
 		requireCurrent();
@@ -391,11 +498,16 @@ export async function presentPrivateReviewForm(
 			return;
 		}
 		const result = await apply(submission, state.revision);
-		await respondCurrent(exchange, () =>
-			result === "superseded"
+		await respondCurrent(exchange, () => {
+			if (action.kind === "annotate") {
+				return result === "superseded"
+					? annotationSuperseded
+					: documentAnnotationResult(result === "applied", origin, pairing.decision);
+			}
+			return result === "superseded"
 				? superseded
-				: privateReviewResult(action.kind, result === "applied", origin, pairing.decision),
-		);
+				: privateReviewResult(action.kind, result === "applied", origin, pairing.decision);
+		});
 	}
 
 	request.signal.addEventListener("abort", cancel, { once: true });

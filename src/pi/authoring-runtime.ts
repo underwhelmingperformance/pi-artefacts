@@ -1018,14 +1018,14 @@ export class PiAuthoringRuntime {
 		const proof = await root.run(() => savedPoints.observe(signal, projected), signal);
 		requireCurrent();
 		proof.recheck();
-		const key = { ...proof.point, bindingId, ref };
+		const key = { ...proof.point, bindingId: binding.id, ref };
 		const namespace = new PublicationNamespace(
 			root,
 			this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
 		);
 		return new ExactReviewSession(
 			root,
-			{ key, generation: binding.generation },
+			{ key, generation: binding.generation, workspaceId: this.#workspaceId, selectedVersion: binding.selectedVersion },
 			{
 				signal,
 				requireOrigin: requireCurrent,

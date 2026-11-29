@@ -1,0 +1,302 @@
+import type { AnnotationSnapshot, Generation, Page } from "../api/types.ts";
+import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
+import { fixedDataFields, validateInput } from "../domain/input-errors.ts";
+import { sameReference } from "../domain/retained-reference.ts";
+import {
+	ReviewConflictError,
+	reviewAnnotationId,
+	reviewDigest,
+	reviewPlainComment,
+	reviewReadInput,
+	reviewReceipt,
+	submitReviewInput,
+} from "../domain/review-journal.ts";
+import type {
+	ReviewCommit,
+	ReviewHead,
+	ReviewOperation,
+	ReviewReceipt,
+	ReviewSubmissionPoint,
+	SubmitReviewInput,
+} from "../domain/review-journal.ts";
+import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { LockScope } from "../storage/kernel-lock.ts";
+import { checkedSelectedPublishedReference } from "../storage/retained-reference-metadata.ts";
+import { RetainedReferences } from "../storage/retained-references.ts";
+import { ReviewJournals } from "../storage/review-journals.ts";
+import type {
+	CheckedDocumentJournal,
+	DocumentJournalSnapshot,
+	ReviewJournalContinuation,
+} from "../storage/review-journals.ts";
+import type { StoreRoot } from "../storage/store-root.ts";
+
+interface DocumentAnnotationSelection {
+	readonly key: ExactReviewDraftKey;
+	readonly workspaceId: string;
+	readonly generation: Generation;
+}
+
+interface AnnotationAuthority {
+	readonly scope: LockScope;
+	readonly requireCurrent: () => void;
+}
+
+export interface AnnotationBindingAuthority extends AnnotationAuthority {
+	readonly useBinding: (use: (scope: LockScope) => Promise<void>) => Promise<void>;
+}
+
+interface SubmitDocumentAnnotationInput extends SubmitReviewInput {
+	readonly userComment: string;
+}
+
+function checkedSubmission(value: unknown): SubmitDocumentAnnotationInput {
+	return validateInput(() => {
+		const fields = fixedDataFields(value, [["operationId", "expectedRevision", "userComment"]]);
+		return {
+			...submitReviewInput({
+				operationId: fields.get("operationId"),
+				expectedRevision: fields.get("expectedRevision"),
+			}),
+			userComment: reviewPlainComment(fields.get("userComment")),
+		};
+	});
+}
+
+function sameHead(left: ReviewHead, right: ReviewHead): boolean {
+	return left.scope === right.scope && left.commit === right.commit && left.revision === right.revision;
+}
+
+interface InspectedSubmission {
+	readonly input: SubmitDocumentAnnotationInput;
+	readonly digest: string;
+	readonly snapshot: DocumentJournalSnapshot;
+	readonly operation: ReviewOperation | undefined;
+}
+
+interface AnnotationPageContinuations {
+	readonly requested: ReviewJournalContinuation | undefined;
+	readonly next: ReviewJournalContinuation | undefined;
+}
+
+export interface DocumentAnnotationPage extends Page<AnnotationSnapshot> {
+	readonly revision: number;
+}
+
+export class DocumentAnnotationCursorError extends Error {
+	override readonly name = "DocumentAnnotationCursorError";
+
+	constructor() {
+		super("The annotation page continuation is no longer available");
+	}
+}
+
+export class DocumentAnnotations {
+	readonly #root: StoreRoot;
+	readonly #owner: ReviewOwner;
+	readonly #selection: DocumentAnnotationSelection;
+	readonly #submissionPoint: ReviewSubmissionPoint;
+	readonly #journals: Pick<ReviewJournals, "inspectDocumentOperation" | "inspectDocumentPage">;
+	readonly #retained: Pick<RetainedReferences, "run">;
+	#continuations: AnnotationPageContinuations | undefined;
+
+	constructor(
+		root: StoreRoot,
+		selection: DocumentAnnotationSelection,
+		journals = new ReviewJournals(root),
+		retained = new RetainedReferences(root),
+	) {
+		this.#root = root;
+		this.#selection = selection;
+		this.#journals = journals;
+		this.#retained = retained;
+		const { key, workspaceId } = selection;
+		const { sessionId, leafId, ancestryDigest } = key.point;
+		this.#submissionPoint = { leafDigest: reviewDigest(["pi-artefacts:annotation-leaf:v1", leafId]), ancestryDigest };
+		this.#owner = {
+			sessionId: reviewDigest(["pi-artefacts:annotation-session:v1", sessionId]),
+			workspaceId: reviewDigest(["pi-artefacts:annotation-workspace:v1", workspaceId]),
+			bindingId: key.bindingId,
+			branchId: reviewDigest([
+				"pi-artefacts:document-annotations:v1",
+				key.file.path,
+				key.file.dev,
+				key.file.ino,
+				key.file.birthtimeNs,
+				key.ref.artefactId,
+				key.ref.version,
+			]),
+		};
+	}
+
+	async page(
+		value: unknown,
+		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
+		present?: (page: DocumentAnnotationPage) => undefined,
+	): Promise<DocumentAnnotationPage> {
+		const fields = fixedDataFields(value, [[], ["limit"], ["cursor"], ["limit", "cursor"]]);
+		const { ref } = this.#selection.key;
+		const { limit, cursor } = reviewReadInput({ ...Object.fromEntries(fields), ref });
+		requireCurrent();
+		const requested = this.#findContinuation(cursor);
+		const { snapshot, page } = await this.#journals.inspectDocumentPage(this.#owner, scope, {
+			limit,
+			continuation: requested,
+		});
+		const items = page.items.map(({ annotation }) => {
+			if (!sameReference(annotation.ref, ref)) {
+				throw new ReviewConflictError("authority");
+			}
+			return annotation;
+		});
+		const result = {
+			items,
+			revision: snapshot.head.revision,
+			...(page.next === undefined ? {} : { nextCursor: page.next.token }),
+		};
+		let admitted = false;
+		await useBinding((bindingScope) =>
+			snapshot.run(bindingScope, (journal, journalScope) => {
+				requireCurrent();
+				if (!sameHead(snapshot.head, journal.head)) {
+					throw new ReviewConflictError("revision");
+				}
+				return this.#retained.run(journalScope, async (_fence, fenceScope) => {
+					await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
+					requireCurrent();
+					this.#continuations = { requested, next: page.next };
+					present?.(result);
+					admitted = true;
+				});
+			}),
+		);
+		requireCurrent();
+		if (!admitted) {
+			throw new ReviewConflictError("authority");
+		}
+		return result;
+	}
+
+	#findContinuation(cursor: string | undefined): ReviewJournalContinuation | undefined {
+		if (cursor === undefined) {
+			return undefined;
+		}
+		const { next, requested } = this.#continuations ?? {};
+		const issued = [next, requested].find((candidate) => candidate?.token === cursor);
+		if (issued === undefined) {
+			throw new DocumentAnnotationCursorError();
+		}
+		return issued;
+	}
+
+	#commit(journal: CheckedDocumentJournal, input: SubmitDocumentAnnotationInput, digest: string): ReviewCommit {
+		const { key, generation } = this.#selection;
+		const { ref } = key;
+		const { operationId, userComment } = input;
+		const id = reviewAnnotationId(journal.head.scope, operationId);
+		return {
+			schemaVersion: 1,
+			scope: journal.head.scope,
+			...(journal.head.commit === undefined ? {} : { previous: journal.head.commit }),
+			operation: { action: "submit", digest, annotationId: id, operationId, revision: journal.head.revision + 1 },
+			ref,
+			bindingGeneration: generation,
+			submitted: {
+				bindingGeneration: generation,
+				anchor: { kind: "document" },
+				submissionPoint: this.#submissionPoint,
+				annotation: { id, ref, kind: "document", userComment, submittedFrom: "trusted-shell" },
+			},
+		};
+	}
+
+	async submit(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt> {
+		const input = checkedSubmission(value);
+		const receipt = (await this.#submitAtHead(input, authority)) ?? (await this.#submitAtHead(input, authority));
+		if (receipt === undefined) {
+			throw new ReviewConflictError("revision");
+		}
+		return receipt;
+	}
+
+	async #submitAtHead(
+		input: SubmitDocumentAnnotationInput,
+		authority: AnnotationBindingAuthority,
+	): Promise<ReviewReceipt | undefined> {
+		const { scope, requireCurrent, useBinding } = authority;
+		const { key, generation } = this.#selection;
+		const { ref } = key;
+		requireCurrent();
+		const { snapshot, operation } = await this.#journals.inspectDocumentOperation(this.#owner, scope, {
+			ref,
+			operationId: input.operationId,
+		});
+		const digest = reviewDigest([snapshot.head.scope, generation, this.#submissionPoint, input]);
+		const inspected = { input, digest, snapshot, operation };
+		const result: { receipt?: ReviewReceipt; headChanged?: true } = {};
+		try {
+			await useBinding(async (bindingScope) => {
+				const admitted = await this.#admitSubmission(inspected, { scope: bindingScope, requireCurrent }, (receipt) => {
+					result.receipt = receipt;
+				});
+				if (!admitted) {
+					result.headChanged = true;
+				}
+			});
+		} catch (error) {
+			if (result.receipt === undefined) {
+				throw error;
+			}
+		}
+		if (result.headChanged) {
+			return undefined;
+		}
+		if (result.receipt === undefined) {
+			throw new ReviewConflictError("authority");
+		}
+		return result.receipt;
+	}
+
+	#admitSubmission(
+		{ input, digest, snapshot, operation }: InspectedSubmission,
+		{ scope, requireCurrent }: AnnotationAuthority,
+		committed: (receipt: ReviewReceipt) => void,
+	): Promise<boolean> {
+		const { ref } = this.#selection.key;
+		const { head } = snapshot;
+		return snapshot.run(scope, async (journal, journalScope) => {
+			requireCurrent();
+			if (!sameHead(head, journal.head)) {
+				return false;
+			}
+			await this.#retained.run(journalScope, async (fence, fenceScope) => {
+				await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
+				requireCurrent();
+				if (operation !== undefined) {
+					if (operation.action !== "submit" || operation.digest !== digest) {
+						throw new ReviewConflictError("operation");
+					}
+					committed(reviewReceipt(operation));
+					return;
+				}
+				if (input.expectedRevision !== head.revision) {
+					throw new ReviewConflictError("revision");
+				}
+				const next = this.#commit(journal, input, digest);
+				await fence.retainPublished(
+					{
+						id: `review-composition:${head.scope}:${ref.artefactId}:${ref.version}`,
+						owner: { kind: "review-composition", ...this.#owner },
+						ref,
+					},
+					requireCurrent,
+				);
+				requireCurrent();
+				await journal.append(next, requireCurrent, () => {
+					committed(reviewReceipt(next.operation));
+				});
+			});
+			return true;
+		});
+	}
+}

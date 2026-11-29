@@ -1,7 +1,7 @@
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BindingId, Generation, OperationId, VersionRef } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
-import { discardReviewInput, reviewComment, reviewDigest, saveReviewInput } from "./review-journal.ts";
+import { discardReviewInput, reviewDigest, reviewPlainComment, saveReviewInput } from "./review-journal.ts";
 import type { DiscardReviewDraftInput, SaveReviewDraftInput } from "./review-journal.ts";
 
 export interface ReviewAncestryPoint {
@@ -148,12 +148,5 @@ function decodeState(value: unknown): ExactReviewDraftState {
 }
 
 export function exactReviewComment(value: unknown): string {
-	const userComment = reviewComment(value);
-	for (const character of userComment) {
-		const code = character.codePointAt(0) ?? 0;
-		if ((code < 32 && code !== 10) || (code >= 127 && code <= 159)) {
-			throw new InputValidationError("Terminal controls are not allowed in private draft text");
-		}
-	}
-	return userComment;
+	return reviewPlainComment(value);
 }

@@ -11,6 +11,7 @@ import type { LocalApprovalExchange, LocalApprovalListener } from "../../src/ser
 import { presentPrivateReviewForm } from "../../src/server/private-review-form.ts";
 import type { PrivateReviewFormRequest } from "../../src/server/private-review-form.ts";
 import { PrivateReviewPairing } from "../../src/server/private-review-pairing.ts";
+import { DocumentAnnotationCursorError } from "../../src/service/document-annotations.ts";
 
 const uuid = "12345678-1234-4234-8234-123456789abc";
 const selection = exactReviewSelection({
@@ -235,6 +236,86 @@ describe(PrivateReviewPairing, () => {
 });
 
 describe(presentPrivateReviewForm, () => {
+	it("returns to the newest annotations when an older page continuation has expired", async () => {
+		const pageRead = vi
+			.fn<NonNullable<PrivateReviewFormRequest["presentAnnotations"]>>()
+			.mockImplementation((_input, effect) => Promise.try(effect, { items: [], revision: 3, nextCursor: "new-cursor" }))
+			.mockImplementationOnce((_input, effect) =>
+				Promise.try(effect, { items: [], revision: 3, nextCursor: "expired-cursor" }),
+			)
+			.mockRejectedValueOnce(new DocumentAnnotationCursorError());
+		const form = fixture({ initial: "annotate", presentAnnotations: pageRead });
+		try {
+			const path = await form.action();
+			const older = await form.submit(path, "decision=older&cursor=expired-cursor");
+			const { response } = await older.start;
+			await older.finished;
+			expect({
+				status: response.status,
+				next: response.body.includes('value="new-cursor"'),
+				reads: pageRead.mock.calls.map(([input]) => input),
+			}).toStrictEqual({
+				status: 200,
+				next: true,
+				reads: [{ limit: 10 }, { limit: 10, cursor: "expired-cursor" }, { limit: 10 }],
+			});
+			const posted = await form.submit(path, "decision=annotate&userComment=Still%20paired");
+			await posted.finished;
+			expect(form.commit.mock.calls.map(([action, revision]) => ({ action, revision }))).toStrictEqual([
+				{ action: { kind: "annotate", userComment: "Still paired" }, revision: 3 },
+			]);
+		} finally {
+			await form.clean();
+		}
+	});
+
+	it("lists and adds annotations without accepting private-draft decisions", async () => {
+		const pageRead = vi.fn<NonNullable<PrivateReviewFormRequest["presentAnnotations"]>>((_input, effect) =>
+			Promise.try(effect, { items: [], revision: 3, nextCursor: "cursor-1" }),
+		);
+		const form = fixture({ initial: "annotate", presentAnnotations: pageRead });
+		try {
+			const { start } = await form.page();
+			const { response } = await start;
+			const path = formAction(response);
+			const older = await form.submit(path, "decision=older&cursor=cursor-1");
+			const olderPage = await older.start;
+			const rejected = await form.submit(path, "decision=save&userComment=must+not+save");
+			const rejectedPage = await rejected.start;
+			const malformed = await form.submit(path, "decision=older&cursor=");
+			const { response: malformedPage } = await malformed.start;
+			const added = await form.submit(path, "decision=annotate&userComment=A+comment");
+			const addedPage = await added.start;
+			const competing = await form.submit(path, "decision=annotate&userComment=Different+comment");
+			const { response: competingPage } = await competing.start;
+			expect({
+				annotationForm: response.body.includes("Whole-document annotations"),
+				draftControl: response.body.includes("Save private draft"),
+				olderStatus: olderPage.response.status,
+				rejectedStatus: rejectedPage.response.status,
+				malformed: { status: malformedPage.status, body: malformedPage.body },
+				competing: { status: competingPage.status, body: competingPage.body },
+				addedAnnotation: addedPage.response.body.includes("Annotation added"),
+				reads: pageRead.mock.calls.map(([input]) => input),
+				drafts: form.read.mock.calls,
+				changes: form.commit.mock.calls.map(([action, revision]) => ({ action, revision })),
+			}).toStrictEqual({
+				annotationForm: true,
+				draftControl: false,
+				olderStatus: 200,
+				rejectedStatus: 400,
+				malformed: { status: 400, body: "Invalid annotation page request. Return to the form and try again." },
+				competing: { status: 409, body: "This form already has a different submission or an action is in progress." },
+				addedAnnotation: true,
+				reads: [{ limit: 10 }, { limit: 10, cursor: "cursor-1" }],
+				drafts: [],
+				changes: [{ action: { kind: "annotate", userComment: "A comment" }, revision: 3 }],
+			});
+		} finally {
+			await form.clean();
+		}
+	});
+
 	it("starts private delivery in the fence, preserves the first textarea including its leading newline, and drains outside", async () => {
 		const form = fixture();
 		const drain = Promise.withResolvers<boolean>();
