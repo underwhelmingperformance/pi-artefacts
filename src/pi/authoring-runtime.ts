@@ -964,13 +964,17 @@ export class PiAuthoringRuntime {
 		selection: ExactReviewDraftSelection,
 		isCurrentUi: () => boolean,
 		use: (session: ExactReviewSession) => Promise<void>,
+		callerSignal?: Readonly<AbortSignal>,
 	): Promise<void> {
 		this.#lifetime.signal.throwIfAborted();
+		callerSignal?.throwIfAborted();
 		const drained = Promise.withResolvers<void>();
 		const controller = new AbortController();
+		const signal = callerSignal === undefined ? controller.signal : AbortSignal.any([controller.signal, callerSignal]);
 		this.#reviewCommands.set(drained.promise, { selection, isCurrent: isCurrentUi, controller });
 		try {
-			const session = await this.#admitNativeReview(ctx, selection, isCurrentUi, controller.signal);
+			const session = await this.#admitNativeReview(ctx, selection, isCurrentUi, signal);
+			signal.throwIfAborted();
 			await use(session);
 		} finally {
 			this.#reviewCommands.delete(drained.promise);
@@ -998,20 +1002,19 @@ export class PiAuthoringRuntime {
 		const projection = await root.run((scope) => projector.project(origin, scope, { bindingId, signal }), signal);
 		requireOrigin();
 		const projected = projection.bindings.find((candidate) => candidate.binding.id === bindingId);
-		if (
-			projected === undefined ||
-			projected.binding.generation !== expectedBindingGeneration ||
-			projected.binding.artefactId !== ref.artefactId
-		) {
+		if (projected === undefined || projected.binding.artefactId !== ref.artefactId) {
 			throw new ReviewConflictError("authority");
 		}
 		const { binding } = projected;
+		if (binding.generation !== expectedBindingGeneration) {
+			throw new ReviewConflictError("binding");
+		}
 		const requireCurrent = (): void => {
 			signal.throwIfAborted();
 			requireOrigin();
 			for (const fact of this.#consumedBindings.values()) {
 				if (isDeepStrictEqual(fact.expected, binding) && this.#available(fact, origin, origin)) {
-					throw new ReviewConflictError("authority");
+					throw new ReviewConflictError("binding");
 				}
 			}
 		};
@@ -1029,7 +1032,7 @@ export class PiAuthoringRuntime {
 			{
 				signal,
 				requireOrigin: requireCurrent,
-				observe: (operationSignal) => savedPoints.observe(operationSignal, projected),
+				observe: (operationSignal) => savedPoints.observe(signal, projected, operationSignal),
 				useBinding: (scope, use) =>
 					namespace.withCommittedBindingAdvances(
 						binding,
@@ -1037,7 +1040,7 @@ export class PiAuthoringRuntime {
 						(advances, locked) => {
 							requireCurrent();
 							if (advances.some((candidate) => this.#available(candidate, origin, origin))) {
-								throw new ReviewConflictError("authority");
+								throw new ReviewConflictError("binding");
 							}
 							return use(locked);
 						},
@@ -2071,7 +2074,7 @@ export class PiAuthoringRuntime {
 						review.selection.bindingId === expected?.id &&
 						review.selection.expectedBindingGeneration === expected.generation
 					) {
-						review.controller.abort(new ReviewConflictError("authority"));
+						review.controller.abort(new ReviewConflictError("binding"));
 					}
 				}
 			}

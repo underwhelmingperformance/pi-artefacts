@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, rename } from "node:fs/promises";
+import { mkdir, readdir, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import pMap from "p-map";
@@ -15,11 +15,15 @@ import {
 } from "../../src/domain/review-journal.ts";
 import type { ReviewCommit } from "../../src/domain/review-journal.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { DocumentAnnotations } from "../../src/service/document-annotations.ts";
+import {
+	DocumentAnnotations,
+	DocumentAnnotationSubmissionUnverifiedError,
+} from "../../src/service/document-annotations.ts";
 import type { AnnotationBindingAuthority, DocumentAnnotationPage } from "../../src/service/document-annotations.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.ts";
+import { StorageIoError } from "../../src/storage/errors.ts";
 import type { LockScope } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
@@ -98,6 +102,10 @@ function bindingAuthority(
 
 function submit(root: StoreRoot, service: DocumentAnnotations, input: unknown, beforeBinding?: () => Promise<void>) {
 	return root.run((scope) => service.submit(input, bindingAuthority(root, scope, beforeBinding)));
+}
+
+function replay(root: StoreRoot, service: DocumentAnnotations, input: unknown, beforeBinding?: () => Promise<void>) {
+	return root.run((scope) => service.replay(input, bindingAuthority(root, scope, beforeBinding)));
 }
 
 function readPage(
@@ -281,6 +289,140 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
+	it("replays only the original committed Add and checks absence without staging or retaining", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const writer = new DocumentAnnotations(root, selection);
+			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "  Original\ncomment  " };
+			const receipt = await submit(root, writer, input);
+			await submit(root, writer, { expectedRevision: 1, operationId: newOperationId(), userComment: "Later" });
+			const stages: string[] = [];
+			const retained = new RetainedReferences(
+				root,
+				undefined,
+				onStageClosed(() => {
+					stages.push("retention");
+				}),
+			);
+			const journals = new ReviewJournals(root, {
+				io: onStageClosed(() => {
+					stages.push("journal");
+				}),
+			});
+			const reader = new DocumentAnnotations(root, selection, journals, retained);
+			const inspect = () => root.run((scope) => retained.run(scope, (fence) => fence.inspect()));
+			const before = { ledger: await inspect(), page: await readPage(root, writer, {}) };
+
+			await expect(replay(root, reader, input)).resolves.toStrictEqual(receipt);
+			await expect(replay(root, reader, { ...input, userComment: input.userComment.trim() })).rejects.toStrictEqual(
+				new ReviewConflictError("operation"),
+			);
+			await expect(replay(root, reader, { ...input, expectedRevision: 1 })).rejects.toStrictEqual(
+				new ReviewConflictError("operation"),
+			);
+			await expect(
+				replay(root, reader, { ...input, expectedRevision: 2, operationId: newOperationId() }),
+			).resolves.toBeUndefined();
+			expect({ ledger: await inspect(), page: await readPage(root, writer, {}), stages }).toStrictEqual({
+				...before,
+				stages: [],
+			});
+		});
+	});
+
+	it.each([
+		{ missing: "journal and owner lock", prepare: () => {}, error: StorageIoError },
+		{
+			missing: "journal directory",
+			prepare: async (root: StoreRoot, service: DocumentAnnotations) => {
+				await readPage(root, service, {});
+				const [collection] = await readdir(root.paths.reviews);
+				assert.ok(collection !== undefined);
+				await rename(join(root.paths.reviews, collection), join(root.path, "displaced-journal"));
+			},
+			error: StorageIoError,
+		},
+		{
+			missing: "head",
+			prepare: async (root: StoreRoot, service: DocumentAnnotations) => {
+				await readPage(root, service, {});
+				const [collection] = await readdir(root.paths.reviews);
+				assert.ok(collection !== undefined);
+				await unlink(join(root.paths.reviews, collection, "head.json"));
+			},
+			error: StorageRecordError,
+		},
+		{
+			missing: "owner lock",
+			prepare: async (root: StoreRoot, service: DocumentAnnotations) => {
+				await readPage(root, service, {});
+				const locks = await readdir(root.paths.locks);
+				const lock = locks.find((name) => name.startsWith("review-"));
+				assert.ok(lock !== undefined);
+				await unlink(join(root.paths.locks, lock));
+			},
+			error: StorageIoError,
+		},
+	])("does not initialise or report definite absence with a missing $missing", async ({ prepare, error }) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const service = new DocumentAnnotations(root, annotationSelection(version.ref));
+			await prepare(root, service);
+			const entries = async () => {
+				const journal = await readdir(root.paths.reviews, { recursive: true });
+				const locks = await readdir(root.paths.locks);
+				return { journal: journal.toSorted(), locks: locks.toSorted() };
+			};
+			const before = await entries();
+			await expect(
+				replay(root, service, { expectedRevision: 0, operationId: newOperationId(), userComment: "Unknown" }),
+			).rejects.toBeInstanceOf(error);
+			await expect(entries()).resolves.toStrictEqual(before);
+		});
+	});
+
+	it("rechecks an absent Add when another request commits it before binding admission", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const writer = new DocumentAnnotations(root, selection);
+			await readPage(root, writer, {});
+			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Committed during replay" };
+			const committed: { receipt?: Awaited<ReturnType<typeof submit>> } = {};
+			const receipt = await replay(root, new DocumentAnnotations(root, selection), input, async () => {
+				committed.receipt ??= await submit(root, writer, input);
+			});
+			assert.ok(committed.receipt !== undefined);
+			expect(receipt).toStrictEqual(committed.receipt);
+		});
+	});
+
+	it("does not return a checked replay if authority expires during binding drainage", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const service = new DocumentAnnotations(root, annotationSelection(version.ref));
+			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Already committed" };
+			await submit(root, service, input);
+			const available = new AbortController();
+			const failure = new ReviewConflictError("authority");
+			const pending = root.run((scope) => {
+				const authority = bindingAuthority(root, scope);
+				return service.replay(input, {
+					scope,
+					requireCurrent: () => {
+						available.signal.throwIfAborted();
+					},
+					useBinding: async (use) => {
+						await authority.useBinding(use);
+						available.abort(failure);
+					},
+				});
+			});
+			await expect(pending).rejects.toStrictEqual(failure);
+		});
+	});
+
 	it("reads a page outside the publication fence and never presents it after the head advances", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
@@ -301,7 +443,7 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it.each(["page", "replay", "append"] as const)(
+	it.each(["page", "replay", "submit receipt", "append"] as const)(
 		"rejects %s when the inspected records directory changes",
 		async (action) => {
 			await withReferenceStore(async (root) => {
@@ -328,7 +470,8 @@ describe(DocumentAnnotations, () => {
 							service.page({}, authority, (page) => {
 								pages.push(page);
 							}),
-						replay: () => service.submit(first, authority),
+						replay: () => service.replay(first, authority),
+						"submit receipt": () => service.submit(first, authority),
 						append: () => service.submit(next, authority),
 					};
 					return requests[action]();
@@ -427,10 +570,44 @@ describe(DocumentAnnotations, () => {
 			const service = new DocumentAnnotations(root, selection, new ReviewJournals(root, { reader }));
 			await expect(submit(root, service, input)).rejects.toStrictEqual(new ReviewConflictError("revision"));
 			await expect(submit(root, competing, input)).rejects.toStrictEqual(new ReviewConflictError("revision"));
+			await expect(replay(root, service, input)).resolves.toBeUndefined();
 			const page = await readPage(root, competing, {});
 			expect({ revision: page.revision, comments: page.items.map((item) => item.userComment) }).toStrictEqual({
 				revision: 2,
 				comments: ["Competing", "First"],
+			});
+		});
+	});
+
+	it.each([
+		{ action: "submit", run: submit },
+		{ action: "replay", run: replay },
+	])("limits $action to two head changes and returns the original receipt once stable", async ({ run }) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const service = new DocumentAnnotations(root, selection);
+			const competing = new DocumentAnnotations(root, selection);
+			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "  Original\ncomment  " };
+			const receipt = await submit(root, service, input);
+			let attempts = 0;
+			const pending = run(root, service, input, async () => {
+				assert.ok(attempts < 2);
+				const expectedRevision = receipt.revision + attempts;
+				attempts += 1;
+				await submit(root, competing, {
+					expectedRevision,
+					operationId: newOperationId(),
+					userComment: `Unrelated comment ${attempts}`,
+				});
+			});
+			await expect(pending).rejects.toBeInstanceOf(DocumentAnnotationSubmissionUnverifiedError);
+			expect(attempts).toBe(2);
+			await expect(run(root, service, input)).resolves.toStrictEqual(receipt);
+			const page = await readPage(root, service, {});
+			expect({ revision: page.revision, comments: page.items.map(({ userComment }) => userComment) }).toStrictEqual({
+				revision: 3,
+				comments: ["Unrelated comment 2", "Unrelated comment 1", input.userComment],
 			});
 		});
 	});

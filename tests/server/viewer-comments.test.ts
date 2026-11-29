@@ -1,0 +1,2299 @@
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+
+import pMap from "p-map";
+import { describe, expect, it, vi } from "vitest";
+
+import { parseIdentifier } from "../../src/api/identifiers.ts";
+import { ReviewConflictError } from "../../src/domain/review-journal.ts";
+import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
+import type { ConfirmViewerReviewPairing } from "../../src/server/private-review-pairing.ts";
+import { ViewerComments } from "../../src/server/viewer-comments.ts";
+import type { RunViewerComments } from "../../src/server/viewer-comments.ts";
+import { DocumentAnnotationSubmissionUnverifiedError } from "../../src/service/document-annotations.ts";
+
+const origin = new URL("http://127.0.0.1:4321");
+const capability = "a".repeat(64);
+const ticket = "b".repeat(64);
+const code = "cccc0001";
+const replacementTicket = "d".repeat(64);
+const replacementCode = "eeee0002";
+const replacementCapability = "f".repeat(64);
+function operationId(last: "c" | "d") {
+	const parsed = parseIdentifier("operation", `operation_12345678-1234-4234-8234-123456789ab${last}`);
+	assert.ok(parsed.ok);
+	return parsed.value;
+}
+const operation = operationId("c");
+const nextOperation = operationId("d");
+const unavailable = { kind: "error", reason: "unavailable" };
+
+type Session = Parameters<Parameters<RunViewerComments>[1]>[0]["session"];
+type Delivery = (
+	signal: Readonly<AbortSignal> | undefined,
+	result: LocalApprovalResponse,
+	disconnected: Readonly<AbortSignal>,
+) => Promise<boolean>;
+
+function transport() {
+	const responses = new Map<Readonly<AbortSignal>, boolean>();
+	const deliver: Delivery = (_signal, _result, disconnected) => {
+		const sent = !disconnected.aborted;
+		responses.set(disconnected, sent);
+		return Promise.resolve(sent);
+	};
+	return { deliver, responses };
+}
+
+function pauseResponse(deliver: Delivery, connection: Readonly<AbortSignal>) {
+	const responding = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const delivery: Delivery = async (...args) => {
+		if (args[2] === connection) {
+			responding.resolve();
+			await release.promise;
+		}
+		return deliver(...args);
+	};
+	return { deliver: delivery, responding: responding.promise, resume: release.resolve };
+}
+
+function fixture(
+	deliver?: Delivery,
+	admit?: (signal: Readonly<AbortSignal>) => Promise<void>,
+	extraTokens: readonly string[] = [],
+) {
+	const revoked = new AbortController();
+	const pairing = Promise.withResolvers<ConfirmViewerReviewPairing>();
+	const expiry = Promise.withResolvers<() => void>();
+	const removePairing = vi.fn<() => void>();
+	const pairingBinding = vi.fn<Session["withAnnotationPairingBinding"]>((effect, authority) => {
+		authority.requireCurrent();
+		effect();
+		return Promise.resolve();
+	});
+	let revision = 0;
+	const commits = new Set<string>();
+	const requireDelivery = vi.fn<Session["requireDelivery"]>(() => {
+		revoked.signal.throwIfAborted();
+	});
+	const submit = vi.fn<Session["submitDocument"]>(async (input, authority) => {
+		authority.requireCurrent();
+		if (!commits.has(input.operationId)) {
+			if (input.expectedRevision !== revision) {
+				throw new ReviewConflictError("revision");
+			}
+			commits.add(input.operationId);
+			revision++;
+		}
+		await Promise.resolve();
+	});
+	const replay = vi.fn<Session["replayDocument"]>();
+	const read = vi.fn<Session["documentAnnotations"]>(async (_input, authority, present) => {
+		await Promise.resolve();
+		authority.requireCurrent();
+		const page = { items: [], revision };
+		present(page);
+		return page;
+	});
+	const tokens = [
+		capability,
+		ticket,
+		"c".repeat(64),
+		replacementTicket,
+		"e".repeat(64),
+		replacementCapability,
+		...extraTokens,
+	].values();
+	const operations = [operation, nextOperation].values();
+	const run = vi.fn<RunViewerComments>(async (signal, use) => {
+		await admit?.(signal);
+		signal.throwIfAborted();
+		await use({
+			session: {
+				requireDelivery,
+				withAnnotationPairingBinding: pairingBinding,
+				documentAnnotations: read,
+				replayDocument: replay,
+				submitDocument: submit,
+			},
+			signal: AbortSignal.any([signal, revoked.signal]),
+			onPairing: (confirm) => {
+				pairing.resolve(confirm);
+				return removePairing;
+			},
+		});
+	});
+	const viewer = new ViewerComments(origin.origin, {
+		monotonicNow: () => 0,
+		scheduleExpiry: (expire) => {
+			expiry.resolve(expire);
+			return () => {};
+		},
+		capability: () => tokens.next().value ?? "",
+		newOperationId: () => {
+			const next = operations.next();
+			assert.ok(next.done !== true);
+			return next.value;
+		},
+		run,
+	});
+	const confirmCode = async (value = code) => (await pairing.promise)(value);
+	return {
+		viewer,
+		confirmCode,
+		confirm: async (value = code) => {
+			const result = await confirmCode(value);
+			return typeof result === "object" ? result.isCurrent() || undefined : result;
+		},
+		pairingBinding,
+		removePairing,
+		expire: async () => {
+			const expire = await expiry.promise;
+			expire();
+		},
+		revoke: (kind: "authority" | "binding" = "authority") => {
+			revoked.abort(new ReviewConflictError(kind));
+		},
+		read,
+		replay,
+		submit,
+		requireDelivery,
+		run,
+		async start(preparedTicket = ticket) {
+			assert.deepEqual(await this.post({ action: "prepare" }), { kind: "prepared", ticket: preparedTicket });
+			return this.post({ action: "start", ticket: preparedTicket });
+		},
+		advance: () => {
+			revision++;
+		},
+		async post(fields: Readonly<Record<string, string>>, disconnected = new AbortController().signal) {
+			const { handled, response } = this.request(fields, disconnected);
+			await handled;
+			const result = await response;
+			const parsed: unknown = JSON.parse(result.body);
+			return parsed;
+		},
+		request(fields: Readonly<Record<string, string>>, disconnected = new AbortController().signal) {
+			const body = new URLSearchParams(fields).toString();
+			const response = Promise.withResolvers<LocalApprovalResponse>();
+			const handled = viewer.handle({
+				method: "POST",
+				target: "/viewer/comments",
+				disconnected,
+				rawHeaders: [
+					"Host",
+					origin.host,
+					"Origin",
+					origin.origin,
+					"Content-Type",
+					"application/x-www-form-urlencoded",
+					"Content-Length",
+					String(body.length),
+				],
+				readBody: () => Promise.resolve(body),
+				respond: (result, signal?: Readonly<AbortSignal>) => {
+					response.resolve(result);
+					return deliver?.(signal, result, disconnected) ?? Promise.resolve(!disconnected.aborted);
+				},
+			});
+			return { handled, response: response.promise };
+		},
+	};
+}
+
+function blockedAdmission() {
+	const opening = Promise.withResolvers<void>();
+	const cancelled = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const { deliver, responses } = transport();
+	const review = fixture(deliver, (signal) => {
+		signal.addEventListener(
+			"abort",
+			() => {
+				cancelled.resolve();
+			},
+			{ once: true },
+		);
+		opening.resolve();
+		return release.promise;
+	});
+	return { review, responses, opening: opening.promise, cancelled: cancelled.promise, release: release.resolve };
+}
+
+describe("viewer comments", () => {
+	it("bounds outstanding Close acknowledgements without refusing a prepared tab's withdrawal", async () => {
+		const tokens = Array.from({ length: 6 }, (_, index) => (index + 16).toString(16).repeat(32));
+		const pendingTickets = [
+			"c".repeat(64),
+			replacementTicket,
+			"e".repeat(64),
+			replacementCapability,
+			...tokens.slice(0, 4),
+		];
+		const release = Promise.withResolvers<boolean>();
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const reviewing = fixture(deliver, undefined, tokens);
+		try {
+			await expect(reviewing.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket });
+			const closing = await pMap(
+				pendingTickets,
+				async (pending) => {
+					await expect(reviewing.post({ action: "prepare" })).resolves.toStrictEqual({
+						kind: "prepared",
+						ticket: pending,
+					});
+					const delivery = Promise.withResolvers<void>();
+					deliver.mockImplementationOnce(() => {
+						delivery.resolve();
+						return release.promise;
+					});
+					const result = reviewing.post({ action: "close", ticket: pending });
+					await delivery.promise;
+					return { result };
+				},
+				{ concurrency: 1 },
+			);
+			await expect(reviewing.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "error", reason: "conflict" });
+			await expect(reviewing.post({ action: "close", ticket })).resolves.toStrictEqual({ kind: "closed" });
+			release.resolve(true);
+			await expect(Promise.all(closing.map(({ result }) => result))).resolves.toStrictEqual(
+				pendingTickets.map(() => ({ kind: "closed" })),
+			);
+			await expect(reviewing.post({ action: "prepare" })).resolves.toStrictEqual({
+				kind: "prepared",
+				ticket: tokens[5],
+			});
+		} finally {
+			release.resolve(true);
+			await reviewing.viewer.close();
+		}
+	});
+
+	it("refuses excess Close retries while the original acknowledgement drains", async () => {
+		const { review, responses, opening, cancelled, release } = blockedAdmission();
+		const original = new AbortController();
+		const overflow = new AbortController();
+		const retries = Array.from({ length: 8 }, () => new AbortController().signal);
+		const request = { action: "close", ticket };
+		try {
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket });
+			const starting = review.post({ action: "start", ticket });
+			await opening;
+			const closing = review.post(request, original.signal);
+			await cancelled;
+			const waiting = retries.map((signal) => review.post(request, signal));
+			const excess = review.post(request, overflow.signal);
+			try {
+				await expect(review.post({ action: "start", ticket })).resolves.toStrictEqual(unavailable);
+				expect([overflow.signal, original.signal, ...retries].filter((signal) => responses.has(signal))).toStrictEqual([
+					overflow.signal,
+				]);
+				await expect(excess).resolves.toStrictEqual({ kind: "error", reason: "conflict" });
+			} finally {
+				release();
+				await Promise.all([starting, closing, excess, ...waiting]);
+			}
+			await expect(Promise.all([closing, ...waiting])).resolves.toStrictEqual(
+				[original.signal, ...retries].map(() => ({ kind: "closed" })),
+			);
+		} finally {
+			release();
+			await review.viewer.close();
+		}
+	});
+
+	it("releases a disconnected Close retry before the original acknowledgement drains", async () => {
+		const { review, responses, opening, cancelled, release } = blockedAdmission();
+		const original = new AbortController();
+		const lost = new AbortController();
+		const replacement = new AbortController();
+		const overflow = new AbortController();
+		const others = Array.from({ length: 7 }, () => new AbortController().signal);
+		const request = { action: "close", ticket };
+		try {
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket });
+			const starting = review.post({ action: "start", ticket });
+			await opening;
+			const closing = review.post(request, original.signal);
+			await cancelled;
+			const { handled } = review.request(request, lost.signal);
+			let detached = false;
+			const observeDisconnection = async () => {
+				await handled;
+				detached = true;
+			};
+			const disconnected = observeDisconnection();
+			const waiting = others.map((signal) => review.post(request, signal));
+			try {
+				await expect(review.post({ action: "start", ticket })).resolves.toStrictEqual(unavailable);
+				const detachedBeforeAbort = detached;
+				lost.abort();
+				await review.post({ action: "start", ticket });
+				expect([detachedBeforeAbort, detached]).toStrictEqual([false, true]);
+				const retrying = review.post(request, replacement.signal);
+				const excess = review.post(request, overflow.signal);
+				try {
+					await expect(review.post({ action: "start", ticket })).resolves.toStrictEqual(unavailable);
+					expect(
+						[overflow.signal, original.signal, lost.signal, replacement.signal, ...others].filter((signal) =>
+							responses.has(signal),
+						),
+					).toStrictEqual([overflow.signal]);
+					await expect(excess).resolves.toStrictEqual({ kind: "error", reason: "conflict" });
+				} finally {
+					release();
+					await Promise.all([retrying, excess]);
+				}
+				expect({
+					closed: await closing,
+					retried: await retrying,
+					lostReplied: responses.has(lost.signal),
+				}).toStrictEqual({
+					closed: { kind: "closed" },
+					retried: { kind: "closed" },
+					lostReplied: false,
+				});
+			} finally {
+				release();
+				await Promise.all([starting, closing, disconnected, ...waiting]);
+			}
+		} finally {
+			release();
+			await review.viewer.close();
+		}
+	});
+
+	it("holds Close retry slots until their HTTP responses settle", async () => {
+		const original = new AbortController();
+		const nextOriginal = new AbortController();
+		const { deliver } = transport();
+		const response = pauseResponse(deliver, original.signal);
+		const nextResponse = pauseResponse(response.deliver, nextOriginal.signal);
+		const retries = Array.from({ length: 8 }, () => new AbortController().signal);
+		const { deliver: deliverRetries, paused } = retries.reduce<{
+			readonly deliver: Delivery;
+			readonly paused: readonly ReturnType<typeof pauseResponse>[];
+		}>(
+			(previous, signal) => {
+				const pause = pauseResponse(previous.deliver, signal);
+				return { deliver: pause.deliver, paused: [...previous.paused, pause] };
+			},
+			{ deliver: nextResponse.deliver, paused: [] },
+		);
+		const settle = () => {
+			for (const pause of paused) {
+				pause.resume();
+			}
+		};
+		const review = fixture(deliverRetries);
+		const request = { action: "close", ticket };
+		const nextRequest = { action: "close", ticket: replacementTicket };
+		try {
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket });
+			const closing = review.post(request, original.signal);
+			await response.responding;
+			const pending = retries.map((signal) => review.post(request, signal));
+			let nextClosing: Promise<unknown> = Promise.resolve();
+			try {
+				await Promise.all(paused.map(({ responding }) => responding));
+				const duringDelivery = await review.post(request);
+				response.resume();
+				const closed = await closing;
+				const afterOriginal = await review.post(request);
+				await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({
+					kind: "prepared",
+					ticket: replacementTicket,
+				});
+				nextClosing = review.post(nextRequest, nextOriginal.signal);
+				await nextResponse.responding;
+				const whileRetriesSettle = await review.post(nextRequest);
+				settle();
+				const retried = await Promise.all(pending);
+				const afterRetries = await review.post(nextRequest);
+				nextResponse.resume();
+				const nextClosed = await nextClosing;
+				expect({
+					duringDelivery,
+					closed,
+					afterOriginal,
+					whileRetriesSettle,
+					retried,
+					afterRetries,
+					nextClosed,
+				}).toStrictEqual({
+					duringDelivery: { kind: "error", reason: "conflict" },
+					closed: { kind: "closed" },
+					afterOriginal: unavailable,
+					whileRetriesSettle: { kind: "error", reason: "conflict" },
+					retried: retries.map(() => ({ kind: "closed" })),
+					afterRetries: { kind: "closed" },
+					nextClosed: { kind: "closed" },
+				});
+			} finally {
+				response.resume();
+				settle();
+				nextResponse.resume();
+				await Promise.all([closing, nextClosing, ...pending]);
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each(["expire", "revoke"] as const)("stops delivering after %s", async (stop) => {
+		const review = fixture();
+		try {
+			const offer = { kind: "pair", code, ticket };
+			const start = await review.start();
+			const pending = await review.post({ action: "pair", ticket });
+			assert.strictEqual(review.read.mock.calls.length, 0);
+			assert.strictEqual(await review.confirm(), true);
+			const paired = await review.post({ action: "pair", ticket });
+			await review[stop]();
+			const revoked = await review.post({ action: "read", capability });
+			expect({ start, pending, paired, revoked, reads: review.read.mock.calls.length }).toStrictEqual({
+				start: offer,
+				pending: offer,
+				paired: { kind: "page", capability, operation, revision: 0, comments: [] },
+				revoked: unavailable,
+				reads: 1,
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("requires reopening when a local advance cancels a paired review", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			review.revoke("binding");
+			const read = await review.post({ action: "read", capability });
+			const start = await review.post({ action: "prepare" });
+			expect({ read, start }).toStrictEqual({
+				read: { kind: "error", reason: "binding-changed" },
+				start: { kind: "error", reason: "binding-changed" },
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("admits Add after the first page's native work drains", async () => {
+		const delivered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = fixture(deliver);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			const page = review.read.getMockImplementation();
+			assert.ok(page !== undefined);
+			review.read.mockImplementationOnce(async (...args) => {
+				const result = await page(...args);
+				await release.promise;
+				return result;
+			});
+			deliver.mockImplementationOnce(() => {
+				delivered.resolve();
+				return Promise.resolve(true);
+			});
+			const firstPage = review.post({ action: "pair", ticket });
+			await delivered.promise;
+			const submitted = Promise.withResolvers<void>();
+			review.requireDelivery.mockImplementationOnce(() => {
+				submitted.resolve();
+			});
+			const add = review.post({ action: "add", capability, operation, revision: "0", comment: "Follow-up" });
+			await submitted.promise;
+			release.resolve();
+			const [first, saved] = await Promise.all([firstPage, add]);
+			expect({ first, saved }).toStrictEqual({
+				first: { kind: "page", capability, operation, revision: 0, comments: [] },
+				saved: { kind: "page", capability, operation: nextOperation, revision: 1, comments: [], saved: true },
+			});
+		} finally {
+			release.resolve();
+			await review.viewer.close();
+		}
+	});
+
+	it("replays the original submission after its browser connection closes after commit", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const connection = new AbortController();
+			const commit = review.submit.getMockImplementation();
+			assert.ok(commit !== undefined);
+			review.submit.mockImplementationOnce(async (input, authority) => {
+				await commit(input, authority);
+				connection.abort();
+			});
+			const comment = "A comment about the whole artefact";
+			const add = { action: "add", capability, operation, revision: "0", comment };
+			const disconnected = await review.post(add, connection.signal);
+			const refreshed = await review.post({ action: "read", capability });
+			const changed = await review.post({ ...add, revision: "1" });
+			expect({ disconnected, refreshed, changed }).toStrictEqual({
+				disconnected: unavailable,
+				refreshed: { kind: "page", capability, operation, revision: 1, comments: [] },
+				changed: { kind: "error", reason: "conflict" },
+			});
+			review.submit.mockRejectedValueOnce(new DocumentAnnotationSubmissionUnverifiedError());
+			await expect(review.post(add)).resolves.toStrictEqual({ kind: "error", reason: "unverified" });
+			await expect(review.post(add)).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation: nextOperation,
+				revision: 1,
+				comments: [],
+				saved: true,
+			});
+			const submission = { operationId: operation, expectedRevision: 0, userComment: comment };
+			expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([submission, submission, submission]);
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{
+			receipt: { operationId: nextOperation, revision: 1 },
+			expected: { kind: "page", capability, operation, revision: 1, comments: [], saved: true },
+		},
+		{ receipt: undefined, expected: { kind: "error", reason: "attempt-unavailable" } },
+	])(
+		"checks the journal without submitting an operation from an older pairing: $receipt",
+		async ({ receipt, expected }) => {
+			const review = fixture();
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				review.advance();
+				review.replay.mockResolvedValueOnce(receipt);
+				const result = await review.post({
+					action: "add",
+					capability,
+					operation: nextOperation,
+					revision: "0",
+					comment: "Recover the original submission",
+				});
+				expect({
+					result,
+					attempts: review.replay.mock.calls.map(([input]) => input),
+					submitted: review.submit.mock.calls,
+				}).toStrictEqual({
+					result: expected,
+					attempts: [
+						{ operationId: nextOperation, expectedRevision: 0, userComment: "Recover the original submission" },
+					],
+					submitted: [],
+				});
+			} finally {
+				await review.viewer.close();
+			}
+		},
+	);
+
+	it("keeps the original tab authorised until Pi pairs its replacement", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			const confirmation = await review.confirmCode();
+			assert.ok(typeof confirmation === "object");
+			const presentable = confirmation.isCurrent();
+			await review.post({ action: "pair", ticket });
+			const offer = await review.start(replacementTicket);
+			const waiting = await review.post({ action: "pair", ticket: replacementTicket });
+			const original = await review.post({ action: "read", capability });
+			assert.strictEqual(await review.confirm(replacementCode), true);
+			const revoked = await review.post({ action: "read", capability });
+			const supersededClose = await review.post({ action: "close", ticket });
+			const paired = await review.post({ action: "pair", ticket: replacementTicket });
+			const pendingOffer = { kind: "pair", code: replacementCode, ticket: replacementTicket };
+			expect({
+				offer,
+				waiting,
+				original,
+				revoked,
+				supersededClose,
+				paired,
+				presentable,
+				superseded: confirmation.isCurrent(),
+			}).toStrictEqual({
+				presentable: true,
+				superseded: false,
+				offer: pendingOffer,
+				waiting: pendingOffer,
+				original: { kind: "page", capability, operation, revision: 0, comments: [] },
+				revoked: unavailable,
+				supersededClose: unavailable,
+				paired: {
+					kind: "page",
+					capability: replacementCapability,
+					operation: nextOperation,
+					revision: 0,
+					comments: [],
+				},
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{
+			cause: "expiry",
+			stop: (review: Readonly<Pick<ReturnType<typeof fixture>, "expire">>) => review.expire(),
+			result: undefined,
+		},
+		{
+			cause: "close",
+			stop: (review: Readonly<Pick<ReturnType<typeof fixture>, "post">>) => review.post({ action: "close", ticket }),
+			result: { kind: "closed" },
+		},
+	])("cancels a pending first-page response on $cause", async ({ stop, result }) => {
+		const started = Promise.withResolvers<{ readonly signal: Readonly<AbortSignal> | undefined }>();
+		const release = Promise.withResolvers<boolean>();
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = fixture(deliver);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			deliver.mockImplementationOnce((signal) => {
+				started.resolve({ signal });
+				return release.promise;
+			});
+			const read = review.post({ action: "pair", ticket });
+			try {
+				const { signal } = await started.promise;
+				assert.ok(signal !== undefined);
+				const stopped = Promise.withResolvers<"aborted">();
+				signal.addEventListener(
+					"abort",
+					() => {
+						stopped.resolve("aborted");
+					},
+					{ once: true },
+				);
+				const finished = stop(review);
+				const first = await Promise.race([stopped.promise, finished]);
+				release.resolve(false);
+				expect({ first, response: await finished }).toStrictEqual({ first: "aborted", response: result });
+			} finally {
+				release.resolve(false);
+				await read;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{
+			closeBy: "ticket",
+			initial: [],
+			request: { action: "pair", ticket },
+			closeRequest: { action: "close", ticket },
+			alternate: { action: "close", capability },
+			wrongKind: { action: "close", capability: ticket },
+		},
+		{
+			closeBy: "capability",
+			initial: [{ action: "pair", ticket }],
+			request: { action: "read", capability },
+			closeRequest: { action: "close", capability },
+			alternate: { action: "close", ticket },
+			wrongKind: { action: "close", ticket: capability },
+		},
+	] as const)("retries a lost Close by $closeBy and preserves a later offer", async (example) => {
+		const { initial, request, closeRequest, alternate, wrongKind } = example;
+		const draining = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const original = new AbortController();
+		const retried = new AbortController();
+		const { deliver, responses } = transport();
+		const response = pauseResponse(deliver, original.signal);
+		const delivery = vi.fn<Delivery>(response.deliver);
+		const review = fixture(delivery);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await Promise.all(initial.map((first) => review.post(first)));
+			const page = review.read.getMockImplementation();
+			assert.ok(page !== undefined);
+			review.read.mockImplementationOnce(async (...args) => {
+				const result = await page(...args);
+				draining.resolve(args[1].signal);
+				await release.promise;
+				args[1].requireCurrent();
+				return result;
+			});
+			delivery.mockResolvedValueOnce(false);
+			const interrupted = review.post(request);
+			try {
+				const signal = await draining.promise;
+				const offer = await review.start(replacementTicket);
+				const queued = Promise.withResolvers<void>();
+				review.requireDelivery.mockImplementationOnce(() => {
+					queued.resolve();
+				});
+				const followUp = review.post(request);
+				await queued.promise;
+				const aborted = Promise.withResolvers<"aborted">();
+				signal.addEventListener(
+					"abort",
+					() => {
+						aborted.resolve("aborted");
+					},
+					{ once: true },
+				);
+				const closing = review.post(closeRequest, original.signal);
+				await expect(Promise.race([aborted.promise, closing])).resolves.toBe("aborted");
+				const retry = review.post(closeRequest, retried.signal);
+				const wrongClose = await review.post(alternate);
+				const wrongKindClose = await review.post(wrongKind);
+				const waiting = await review.post({ action: "pair", ticket: replacementTicket });
+				const earlyConfirmation = await review.confirm(replacementCode);
+				const responsesBeforeDrain = [original.signal, retried.signal].map((connection) =>
+					delivery.mock.calls.some((call) => call[2] === connection),
+				);
+				release.resolve();
+				await response.responding;
+				const retriedClose = await retry;
+				const cancelledFollowUp = await followUp;
+				const confirmed = await review.confirm(replacementCode);
+				const retryAfterDrain = await review.post(closeRequest);
+				const oldTicket = await review.post({ action: "pair", ticket });
+				const oldCapability = await review.post({ action: "read", capability });
+				const oldAdd = await review.post({ action: "add", capability, operation, revision: "0", comment: "Closed" });
+				original.abort();
+				response.resume();
+				const closed = await closing;
+				const sent = [responses.get(original.signal), responses.get(retried.signal)];
+				const oldClose = await review.post(closeRequest);
+				const paired = await review.post({ action: "pair", ticket: replacementTicket });
+				const replay = await review.post({
+					action: "add",
+					capability: replacementCapability,
+					operation,
+					revision: "0",
+					comment: "The closed tab's operation",
+				});
+				const pendingOffer = { kind: "pair", code: replacementCode, ticket: replacementTicket };
+				expect({
+					offer,
+					waiting,
+					earlyConfirmation,
+					responsesBeforeDrain,
+					closed,
+					sent,
+					retriedClose,
+					retryAfterDrain,
+					wrongClose,
+					wrongKindClose,
+					cancelledFollowUp,
+					confirmed,
+					oldTicket,
+					oldCapability,
+					oldAdd,
+					oldClose,
+					paired,
+					replay,
+					admissions: review.run.mock.calls.map(([admission]) => admission.aborted),
+					reads: review.read.mock.calls.length,
+					submitted: review.submit.mock.calls,
+				}).toStrictEqual({
+					offer: pendingOffer,
+					waiting: pendingOffer,
+					earlyConfirmation: false,
+					responsesBeforeDrain: [false, false],
+					closed: { kind: "closed" },
+					sent: [false, true],
+					retriedClose: { kind: "closed" },
+					retryAfterDrain: { kind: "closed" },
+					wrongClose: unavailable,
+					wrongKindClose: unavailable,
+					cancelledFollowUp: unavailable,
+					confirmed: true,
+					oldTicket: { kind: "error", reason: "invalid" },
+					oldCapability: unavailable,
+					oldAdd: unavailable,
+					oldClose: unavailable,
+					paired: {
+						kind: "page",
+						capability: replacementCapability,
+						operation: nextOperation,
+						revision: 0,
+						comments: [],
+					},
+					replay: { kind: "error", reason: "attempt-unavailable" },
+					admissions: [false],
+					reads: initial.length + 2,
+					submitted: [],
+				});
+			} finally {
+				release.resolve();
+				response.resume();
+				await interrupted;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{
+			state: "prepared",
+			ready: (review: Readonly<Pick<ReturnType<typeof fixture>, "post">>) => review.post({ action: "prepare" }),
+			readyReply: { kind: "prepared", ticket },
+			nextTicket: replacementTicket,
+			nextCode: "eeee0001",
+			admissions: 1,
+		},
+		{
+			state: "pending",
+			ready: (review: Readonly<Pick<ReturnType<typeof fixture>, "start">>) => review.start(),
+			readyReply: { kind: "pair", ticket, code },
+			nextTicket: "e".repeat(64),
+			nextCode: "ffff0001",
+			admissions: 2,
+		},
+	] as const)("retries an immediate $state withdrawal while its reply is pending across reopening", async (example) => {
+		const original = new AbortController();
+		const retried = new AbortController();
+		const response = pauseResponse(transport().deliver, original.signal);
+		const retryResponse = pauseResponse(response.deliver, retried.signal);
+		const review = fixture(retryResponse.deliver);
+		try {
+			await expect(example.ready(review)).resolves.toStrictEqual(example.readyReply);
+			const request = { action: "close", ticket };
+			const closing = review.post(request, original.signal);
+			try {
+				await response.responding;
+				const retryBeforeReopening = await review.post(request);
+				const offer = await review.start(example.nextTicket);
+				const retrying = review.post(request, retried.signal);
+				await retryResponse.responding;
+				const withdrawn = await review.post({ action: "start", ticket });
+				const pending = await review.post({ action: "pair", ticket: example.nextTicket });
+				response.resume();
+				const closed = await closing;
+				const settled = await review.post(request);
+				retryResponse.resume();
+				const retryAfterReopening = await retrying;
+				const newOffer = { kind: "pair", ticket: example.nextTicket, code: example.nextCode };
+				expect({
+					retryBeforeReopening,
+					offer,
+					retryAfterReopening,
+					withdrawn,
+					pending,
+					closed,
+					settled,
+					admissions: review.run.mock.calls.length,
+				}).toStrictEqual({
+					retryBeforeReopening: { kind: "closed" },
+					offer: newOffer,
+					retryAfterReopening: { kind: "closed" },
+					withdrawn: unavailable,
+					pending: newOffer,
+					closed: { kind: "closed" },
+					settled: unavailable,
+					admissions: example.admissions,
+				});
+			} finally {
+				response.resume();
+				retryResponse.resume();
+				await closing;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{ state: "pending", confirm: () => Promise.resolve(), confirmed: undefined },
+		{ state: "paired", confirm: (confirm: ReturnType<typeof fixture>["confirm"]) => confirm(), confirmed: true },
+	])("acknowledges the sole $state tab's Close before native release and waits to reopen", async (example) => {
+		const releasing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const review = fixture();
+		const run = review.run.getMockImplementation();
+		assert.ok(run !== undefined);
+		review.run.mockImplementationOnce(async (...args) => {
+			await run(...args);
+			releasing.resolve();
+			await release.promise;
+		});
+		try {
+			await review.start();
+			assert.strictEqual(await example.confirm(review.confirm), example.confirmed);
+			const request = { action: "close", ticket };
+			const closing = review.post(request);
+			await releasing.promise;
+			await expect(Promise.race([closing, setImmediate("draining")])).resolves.toStrictEqual({ kind: "closed" });
+			const [oldClose, oldPair, oldRead] = await Promise.all([
+				review.post(request),
+				review.post({ action: "pair", ticket }),
+				review.post({ action: "read", capability }),
+			]);
+			const preparing = review.post({ action: "prepare" });
+			await expect(Promise.race([preparing, setImmediate("draining")])).resolves.toBe("draining");
+			const competing = review.post({ action: "prepare" });
+			await expect(Promise.race([competing, setImmediate("draining")])).resolves.toStrictEqual({
+				kind: "error",
+				reason: "conflict",
+			});
+			expect({ oldClose, oldPair, oldRead, admissions: review.run.mock.calls.length }).toStrictEqual({
+				oldClose: unavailable,
+				oldPair: { kind: "error", reason: "invalid" },
+				oldRead: unavailable,
+				admissions: 1,
+			});
+			release.resolve();
+			const independentTicket = "e".repeat(64);
+			const prepared = await preparing;
+			const offer = await review.post({ action: "start", ticket: independentTicket });
+			const staleClose = await review.post(request);
+			expect({ prepared, offer, staleClose, admissions: review.run.mock.calls.length }).toStrictEqual({
+				prepared: { kind: "prepared", ticket: independentTicket },
+				offer: { kind: "pair", code: "ffff0001", ticket: independentTicket },
+				staleClose: unavailable,
+				admissions: 2,
+			});
+		} finally {
+			release.resolve();
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{
+			work: "only a delivered offer",
+			finishContinue: (release: () => void) => {
+				release();
+			},
+			beforeOfferDrain: { kind: "closed" },
+			continued: { kind: "pair", code: replacementCode, ticket: replacementTicket },
+		},
+		{
+			work: "a delivered offer and an in-flight Continue",
+			finishContinue: () => {},
+			beforeOfferDrain: "draining",
+			continued: unavailable,
+		},
+	])("withdraws the last pending tab with $work while the paired tab's Close and retry drain", async (example) => {
+		const reading = Promise.withResolvers<Readonly<AbortSignal>>();
+		const releaseRead = Promise.withResolvers<void>();
+		const queued = Promise.withResolvers<void>();
+		const releaseQueue = Promise.withResolvers<boolean>();
+		const offering = Promise.withResolvers<void>();
+		const releaseOffer = Promise.withResolvers<void>();
+		const original = new AbortController();
+		const retried = new AbortController();
+		const { deliver, responses } = transport();
+		const delivery = vi.fn<Delivery>(deliver);
+		const review = fixture(delivery);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			await review.start(replacementTicket);
+			review.pairingBinding.mockImplementationOnce(async (effect) => {
+				offering.resolve();
+				await releaseOffer.promise;
+				effect();
+			});
+			const continuing = review.post({ action: "pair", ticket: replacementTicket });
+			await offering.promise;
+			example.finishContinue(releaseOffer.resolve);
+			const followUp = new AbortController();
+			const page = review.read.getMockImplementation();
+			assert.ok(page !== undefined);
+			review.read.mockImplementationOnce(async (...args) => {
+				reading.resolve(args[1].signal);
+				await releaseRead.promise;
+				return page(...args);
+			});
+			const read = review.post({ action: "read", capability });
+			const signal = await reading.promise;
+			const reached = Promise.withResolvers<void>();
+			review.requireDelivery.mockImplementationOnce(() => {
+				reached.resolve();
+			});
+			const queuedRead = review.post({ action: "read", capability }, followUp.signal);
+			await reached.promise;
+			delivery.mockImplementationOnce((_signal, _result, disconnected) => {
+				assert.equal(disconnected, followUp.signal);
+				queued.resolve();
+				return releaseQueue.promise;
+			});
+			const request = { action: "close", capability };
+			const closing = review.post(request, original.signal);
+			await queued.promise;
+			assert.equal(signal.aborted, true);
+			const admission = review.run.mock.lastCall?.[0];
+			assert.ok(admission !== undefined);
+			assert.equal(admission.aborted, false);
+			original.abort();
+			const withdrawing = review.post({ action: "close", ticket: replacementTicket });
+			const beforeOfferDrain = await Promise.race([withdrawing, setImmediate("draining")]);
+			releaseOffer.resolve();
+			const continued = await continuing;
+			const withdrawn = await Promise.race([withdrawing, setImmediate("draining")]);
+			expect({ beforeOfferDrain, continued, withdrawn }).toStrictEqual({
+				beforeOfferDrain: example.beforeOfferDrain,
+				continued: example.continued,
+				withdrawn: { kind: "closed" },
+			});
+			assert.equal(admission.aborted, true);
+			const retry = review.post(request, retried.signal);
+			const alternate = await review.post({ action: "close", ticket });
+			const shutdown = review.viewer.close();
+			releaseRead.resolve();
+			await expect(read).resolves.toStrictEqual(unavailable);
+			await expect(Promise.race([shutdown, setImmediate("draining")])).resolves.toBe("draining");
+			expect([
+				responses.get(original.signal),
+				responses.get(retried.signal),
+				review.removePairing.mock.calls.length,
+			]).toStrictEqual([undefined, undefined, 0]);
+			releaseQueue.resolve(true);
+			const [closed, retriedClose, cancelledRead] = await Promise.all([closing, retry, queuedRead, shutdown]);
+			expect({
+				closed,
+				retriedClose,
+				alternate,
+				cancelledRead,
+				sent: [responses.get(original.signal), responses.get(retried.signal)],
+				removed: review.removePairing.mock.calls.length,
+			}).toStrictEqual({
+				closed: { kind: "closed" },
+				retriedClose: { kind: "closed" },
+				alternate: unavailable,
+				cancelledRead: unavailable,
+				sent: [false, true],
+				removed: 1,
+			});
+		} finally {
+			releaseOffer.resolve();
+			releaseRead.resolve();
+			releaseQueue.resolve(true);
+			await review.viewer.close();
+		}
+	});
+
+	it("does not preserve offers superseded by Pi confirmation when the paired tab closes", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			await review.start(replacementTicket);
+			assert.strictEqual(await review.confirm(), true);
+			const closed = await review.post({ action: "close", ticket });
+			const confirmed = await review.confirm(replacementCode);
+			const superseded = await review.post({ action: "start", ticket: replacementTicket });
+			expect({
+				closed,
+				confirmed,
+				superseded,
+				admissions: review.run.mock.calls.map(([signal]) => signal.aborted),
+			}).toStrictEqual({ closed: { kind: "closed" }, confirmed: false, superseded: unavailable, admissions: [true] });
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("preserves an applicable Start while the paired tab closes", async () => {
+		const verifying = Promise.withResolvers<Readonly<AbortSignal>>();
+		const issue = Promise.withResolvers<void>();
+		const issued = Promise.withResolvers<void>();
+		const releaseFence = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<boolean>();
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = fixture(deliver);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({
+				kind: "prepared",
+				ticket: replacementTicket,
+			});
+			review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+				verifying.resolve(authority.signal);
+				await issue.promise;
+				effect();
+				issued.resolve();
+				await releaseFence.promise;
+			});
+			const start = review.post({ action: "start", ticket: replacementTicket });
+			try {
+				const verifyingSignal = await Promise.race([
+					verifying.promise,
+					start.then(() => assert.fail("Start did not enter the binding fence")),
+				]);
+				const closed = await review.post({ action: "close", ticket });
+				assert.equal(verifyingSignal.aborted, false);
+				deliver.mockClear();
+				deliver.mockImplementationOnce((signal) => {
+					assert.ok(signal !== undefined);
+					started.resolve(signal);
+					return release.promise;
+				});
+				issue.resolve();
+				await issued.promise;
+				assert.equal(deliver.mock.calls.length, 1);
+				const signal = await started.promise;
+				releaseFence.resolve();
+				release.resolve(!signal.aborted);
+				const offer = await start;
+				const confirmed = await review.confirm(replacementCode);
+				const paired = await review.post({ action: "pair", ticket: replacementTicket });
+				expect({ closed, offer, confirmed, paired, aborted: signal.aborted }).toStrictEqual({
+					closed: { kind: "closed" },
+					offer: { kind: "pair", code: replacementCode, ticket: replacementTicket },
+					confirmed: true,
+					paired: { kind: "page", capability: replacementCapability, operation, revision: 0, comments: [] },
+					aborted: false,
+				});
+			} finally {
+				issue.resolve();
+				releaseFence.resolve();
+				release.resolve(false);
+				await start;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("prepares a withdrawable ticket without running native admission or offering a code", async () => {
+		const review = fixture();
+		try {
+			const unsolicited = await review.post({ action: "start", ticket });
+			const prepared = await review.post({ action: "prepare" });
+			const pending = await review.post({ action: "pair", ticket });
+			const closed = await review.post({ action: "close", ticket });
+			const withdrawn = await review.post({ action: "start", ticket });
+			expect({
+				unsolicited,
+				prepared,
+				pending,
+				closed,
+				withdrawn,
+				admissions: review.run.mock.calls.length,
+			}).toStrictEqual({
+				unsolicited: unavailable,
+				prepared: { kind: "prepared", ticket },
+				pending: { kind: "error", reason: "invalid" },
+				closed: { kind: "closed" },
+				withdrawn: unavailable,
+				admissions: 0,
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("rejects unpaired reads, adds and capability closes while Start opens admission", async () => {
+		const { review, responses, opening, release } = blockedAdmission();
+		const connections = Array.from({ length: 3 }, () => new AbortController().signal);
+		try {
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket });
+			const starting = review.post({ action: "start", ticket });
+			await opening;
+			const requests = [
+				{ action: "read", capability },
+				{ action: "add", capability, operation, revision: "0", comment: "Not paired" },
+				{ action: "close", capability },
+			] as const;
+			const denied = requests.map((request, index) => review.post(request, connections[index]));
+			try {
+				await expect(review.post({ action: "pair", ticket })).resolves.toStrictEqual({
+					kind: "error",
+					reason: "invalid",
+				});
+				expect(connections.map((signal) => responses.get(signal))).toStrictEqual([true, true, true]);
+				await expect(Promise.all(denied)).resolves.toStrictEqual(requests.map(() => unavailable));
+				expect([review.read.mock.calls, review.submit.mock.calls]).toStrictEqual([[], []]);
+			} finally {
+				release();
+				await Promise.all([starting, ...denied]);
+			}
+			await expect(starting).resolves.toStrictEqual({ kind: "pair", code, ticket });
+		} finally {
+			release();
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{ stop: "close", beforeClose: () => {} },
+		{
+			stop: "disconnect",
+			beforeClose: (disconnect: () => void, signal: Readonly<AbortSignal>) => {
+				disconnect();
+				assert.equal(signal.aborted, true);
+			},
+		},
+	])("retries a withdrawal while admission drains after $stop", async ({ beforeClose }) => {
+		const admission = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const retried = new AbortController();
+		const { deliver, responses } = transport();
+		const review = fixture(deliver, (signal) => {
+			admission.resolve(signal);
+			return release.promise;
+		});
+		const connection = new AbortController();
+		const original = new AbortController();
+		const otherTicket = "c".repeat(64);
+		assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket });
+		assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket: otherTicket });
+		const start = review.post({ action: "start", ticket }, connection.signal);
+		try {
+			const signal = await admission.promise;
+			const cancelled = Promise.withResolvers<"aborted">();
+			signal.addEventListener(
+				"abort",
+				() => {
+					cancelled.resolve("aborted");
+				},
+				{ once: true },
+			);
+			beforeClose(() => {
+				connection.abort();
+			}, signal);
+			const request = { action: "close", ticket };
+			const closing = review.post(request, original.signal);
+			await expect(Promise.race([cancelled.promise, closing])).resolves.toBe("aborted");
+			await expect(start).resolves.toStrictEqual(unavailable);
+			original.abort();
+			const retry = review.post(request, retried.signal);
+			const withdrawn = await review.post({ action: "start", ticket });
+			const beforeDrain = [responses.get(original.signal), responses.get(retried.signal)];
+			release.resolve();
+			const [closed, retriedClose] = await Promise.all([closing, retry]);
+			const remaining = await review.post({ action: "start", ticket: otherTicket });
+			expect({
+				beforeDrain,
+				closed,
+				retriedClose,
+				withdrawn,
+				remaining,
+				admissions: review.run.mock.calls.length,
+			}).toStrictEqual({
+				beforeDrain: [undefined, undefined],
+				closed: { kind: "closed" },
+				retriedClose: { kind: "closed" },
+				withdrawn: unavailable,
+				remaining: { kind: "pair", code: "dddd0002", ticket: otherTicket },
+				admissions: 2,
+			});
+		} finally {
+			release.resolve();
+			await start;
+			await review.viewer.close();
+		}
+	});
+
+	it.each([{ spareTickets: [] }, { spareTickets: [replacementTicket] }])(
+		"withdraws a prepared ticket during another tab's cancelled admission (spare tickets: $spareTickets.length)",
+		async ({ spareTickets }) => {
+			const admitted = Promise.withResolvers<Readonly<AbortSignal>>();
+			const release = Promise.withResolvers<void>();
+			const other = new AbortController();
+			const { deliver, responses } = transport();
+			const review = fixture(deliver, (signal) => {
+				admitted.resolve(signal);
+				return release.promise;
+			});
+			const otherTicket = "c".repeat(64);
+			assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket });
+			assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket: otherTicket });
+			await pMap(
+				spareTickets,
+				async (spareTicket) => {
+					assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket: spareTicket });
+				},
+				{ concurrency: 1 },
+			);
+			const first = review.post({ action: "start", ticket });
+			try {
+				const signal = await admitted.promise;
+				const original = new AbortController();
+				const closing = review.post({ action: "close", ticket }, original.signal);
+				await expect(first).resolves.toStrictEqual(unavailable);
+				assert.equal(signal.aborted, true);
+				const withdrawing = review.post({ action: "close", ticket: otherTicket }, other.signal);
+				await expect(review.post({ action: "start", ticket: otherTicket })).resolves.toStrictEqual(unavailable);
+				const beforeDrain = [responses.get(original.signal), responses.get(other.signal)];
+				release.resolve();
+				expect({ beforeDrain, first: await closing, other: await withdrawing }).toStrictEqual({
+					beforeDrain: [undefined, true],
+					first: { kind: "closed" },
+					other: { kind: "closed" },
+				});
+			} finally {
+				release.resolve();
+				await first;
+				await review.viewer.close();
+			}
+		},
+	);
+
+	it("starts another prepared tab after a cancelled admission drains", async () => {
+		const admitted = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const review = fixture(undefined, (signal) => {
+			admitted.resolve(signal);
+			return release.promise;
+		});
+		const otherTicket = "c".repeat(64);
+		assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket });
+		assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket: otherTicket });
+		const first = review.post({ action: "start", ticket });
+		try {
+			const signal = await admitted.promise;
+			const closing = review.post({ action: "close", ticket });
+			await expect(first).resolves.toStrictEqual(unavailable);
+			assert.equal(signal.aborted, true);
+			const other = review.post({ action: "start", ticket: otherTicket });
+			const pair = await review.post({ action: "pair", ticket: otherTicket });
+			expect({ pair, admissions: review.run.mock.calls.length }).toStrictEqual({
+				pair: { kind: "error", reason: "invalid" },
+				admissions: 1,
+			});
+			release.resolve();
+			expect({ closed: await closing, offer: await other, admissions: review.run.mock.calls.length }).toStrictEqual({
+				closed: { kind: "closed" },
+				offer: { kind: "pair", code: "dddd0002", ticket: otherTicket },
+				admissions: 2,
+			});
+		} finally {
+			release.resolve();
+			await first;
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{ tab: "same", nextTicket: ticket, nextCode: "dddd0001" },
+		{ tab: "different", nextTicket: "c".repeat(64), nextCode: "dddd0002" },
+	])(
+		"starts the $tab prepared tab only after disconnected Start verification drains",
+		async ({ nextTicket, nextCode }) => {
+			const verifying = Promise.withResolvers<Readonly<AbortSignal>>();
+			const release = Promise.withResolvers<void>();
+			const connection = new AbortController();
+			const otherTicket = "c".repeat(64);
+			const review = fixture();
+			try {
+				assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket });
+				assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket: otherTicket });
+				review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+					verifying.resolve(authority.signal);
+					await release.promise;
+					effect();
+				});
+				const first = review.post({ action: "start", ticket }, connection.signal);
+				try {
+					const signal = await Promise.race([
+						verifying.promise,
+						first.then(() => assert.fail("Start did not enter the binding fence")),
+					]);
+					connection.abort();
+					assert.equal(signal.aborted, true);
+					const next = review.post({ action: "start", ticket: nextTicket });
+					const pending = await review.post({ action: "pair", ticket: nextTicket });
+					expect({
+						pending,
+						admissions: review.run.mock.calls.length,
+						removed: review.removePairing.mock.calls.length,
+					}).toStrictEqual({ pending: { kind: "error", reason: "invalid" }, admissions: 1, removed: 0 });
+					release.resolve();
+					expect({ first: await first, next: await next, admissions: review.run.mock.calls.length }).toStrictEqual({
+						first: unavailable,
+						next: { kind: "pair", code: nextCode, ticket: nextTicket },
+						admissions: 2,
+					});
+				} finally {
+					release.resolve();
+					await first;
+				}
+			} finally {
+				await review.viewer.close();
+			}
+		},
+	);
+
+	it("lets successive disconnected Starts release the same ticket while its prior offer drains", async () => {
+		const previous = new AbortController();
+		const { deliver, responses } = transport();
+		const offer = pauseResponse(deliver, previous.signal);
+		const review = fixture(offer.deliver);
+		const request = { action: "start", ticket };
+		try {
+			await expect(review.start()).resolves.toStrictEqual({ kind: "pair", code, ticket });
+			const draining = review.post(request, previous.signal);
+			try {
+				await offer.responding;
+				previous.abort();
+				await pMap(
+					Array.from({ length: 3 }, () => new AbortController()),
+					async (connection) => {
+						const retrying = review.post(request, connection.signal);
+						const duplicate = new AbortController();
+						const competing = review.post(request, duplicate.signal);
+						try {
+							await review.post({ action: "pair", ticket: replacementTicket });
+							expect(
+								[previous.signal, connection.signal, duplicate.signal].map((signal) => responses.get(signal)),
+							).toStrictEqual([undefined, undefined, true]);
+							await expect(competing).resolves.toStrictEqual(unavailable);
+						} finally {
+							connection.abort();
+						}
+						await expect(retrying).resolves.toStrictEqual(unavailable);
+					},
+					{ concurrency: 1 },
+				);
+				const retry = review.post(request);
+				offer.resume();
+				const pair = { kind: "pair", code, ticket };
+				expect({
+					replies: await Promise.all([draining, retry]),
+					admissions: review.run.mock.calls.length,
+				}).toStrictEqual({
+					replies: [pair, pair],
+					admissions: 1,
+				});
+			} finally {
+				offer.resume();
+				await draining;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("withdraws only the closing tab while another Start waits for admission", async () => {
+		const admission = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const review = fixture(undefined, (signal) => {
+			admission.resolve(signal);
+			return release.promise;
+		});
+		const otherTicket = "c".repeat(64);
+		assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket });
+		assert.deepEqual(await review.post({ action: "prepare" }), { kind: "prepared", ticket: otherTicket });
+		const first = review.post({ action: "start", ticket });
+		const second = review.post({ action: "start", ticket: otherTicket });
+		try {
+			const signal = await admission.promise;
+			const cancelled = Promise.withResolvers<"aborted">();
+			signal.addEventListener(
+				"abort",
+				() => {
+					cancelled.resolve("aborted");
+				},
+				{ once: true },
+			);
+			const closing = review.post({ action: "close", ticket });
+			await expect(Promise.race([cancelled.promise, closing])).resolves.toStrictEqual({ kind: "closed" });
+			release.resolve();
+			const [withdrawn, offer] = await Promise.all([first, second]);
+			expect({ withdrawn, offer, admissions: review.run.mock.calls.length }).toStrictEqual({
+				withdrawn: unavailable,
+				offer: { kind: "pair", code: "dddd0002", ticket: otherTicket },
+				admissions: 1,
+			});
+		} finally {
+			release.resolve();
+			await Promise.all([first, second]);
+			await review.viewer.close();
+		}
+	});
+
+	it("cancels an admission when the only Start disconnects before the server finishes its reply", async () => {
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const admitted = Promise.withResolvers<Readonly<AbortSignal>>();
+		const review = fixture(deliver, (signal) => {
+			admitted.resolve(signal);
+			return Promise.resolve();
+		});
+		const connection = new AbortController();
+		try {
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket });
+			deliver.mockImplementationOnce(() => {
+				connection.abort();
+				return Promise.resolve(false);
+			});
+			const start = await review.post({ action: "start", ticket }, connection.signal);
+			const { aborted } = await admitted.promise;
+			const closed = await review.post({ action: "close", ticket });
+			const withdrawn = await review.post({ action: "start", ticket });
+			expect({ start, aborted, closed, withdrawn }).toStrictEqual({
+				start: { kind: "pair", code, ticket },
+				aborted: true,
+				closed: { kind: "closed" },
+				withdrawn: unavailable,
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("closes a pending first offer without confirming it in Pi", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			const closed = await review.post({ action: "close", ticket });
+			const confirmed = await review.confirm();
+			const page = await review.post({ action: "pair", ticket });
+			expect({ closed, confirmed, page }).toStrictEqual({
+				closed: { kind: "closed" },
+				confirmed: false,
+				page: { kind: "error", reason: "invalid" },
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("withdraws an unconfirmed replacement without closing the paired review", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			await review.start(replacementTicket);
+			const closed = await review.post({ action: "close", ticket: replacementTicket });
+			const confirmed = await review.confirm(replacementCode);
+			const page = await review.post({ action: "read", capability });
+			expect({ closed, confirmed, page }).toStrictEqual({
+				closed: { kind: "closed" },
+				confirmed: false,
+				page: { kind: "page", capability, operation, revision: 0, comments: [] },
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("closes a confirmed pairing after the first comment page fails", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			review.read.mockRejectedValue(new Error("Comments unavailable"));
+			const firstPage = await review.post({ action: "pair", ticket });
+			const wrongTab = await review.post({ action: "close", ticket: replacementTicket });
+			const closed = await review.post({ action: "close", ticket });
+			const expired = await review.post({ action: "pair", ticket });
+			expect({ firstPage, wrongTab, closed, expired }).toStrictEqual({
+				firstPage: { kind: "error", reason: "unverified" },
+				wrongTab: unavailable,
+				closed: { kind: "closed" },
+				expired: { kind: "error", reason: "invalid" },
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each(["start", "pair"] as const)(
+		"joins a withdrawn replacement's %s fence before either Close reply",
+		async (action) => {
+			const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+			const release = Promise.withResolvers<void>();
+			const cancelled = Promise.withResolvers<"cancelled">();
+			const original = new AbortController();
+			const retry = new AbortController();
+			const { deliver, responses } = transport();
+			const review = fixture(deliver);
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				await review.start(replacementTicket);
+				review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+					authority.signal.addEventListener(
+						"abort",
+						() => {
+							cancelled.resolve("cancelled");
+						},
+						{ once: true },
+					);
+					entered.resolve(authority.signal);
+					await release.promise;
+					effect();
+				});
+				const requesting = review.post({ action, ticket: replacementTicket });
+				try {
+					const signal = await Promise.race([
+						entered.promise,
+						requesting.then(() => assert.fail("Pairing response did not enter the binding fence")),
+					]);
+					const request = { action: "close", ticket: replacementTicket };
+					const closing = review.post(request, original.signal);
+					await expect(Promise.race([cancelled.promise, closing])).resolves.toBe("cancelled");
+					original.abort();
+					const retrying = review.post(request, retry.signal);
+					const originalPage = await review.post({ action: "read", capability });
+					const beforeDrain = [responses.get(original.signal), responses.get(retry.signal)];
+					release.resolve();
+					const [result, closed, retried] = await Promise.all([requesting, closing, retrying]);
+					expect({ aborted: signal.aborted, beforeDrain, result, closed, retried, originalPage }).toStrictEqual({
+						aborted: true,
+						beforeDrain: [undefined, undefined],
+						result: unavailable,
+						closed: { kind: "closed" },
+						retried: { kind: "closed" },
+						originalPage: { kind: "page", capability, operation, revision: 0, comments: [] },
+					});
+				} finally {
+					release.resolve();
+					await requesting;
+				}
+			} finally {
+				await review.viewer.close();
+			}
+		},
+	);
+
+	it.each([
+		{
+			action: "start",
+			ready: (review: Readonly<Pick<ReturnType<typeof fixture>, "post">>) => review.post({ action: "prepare" }),
+			readyReply: { kind: "prepared", ticket },
+		},
+		{
+			action: "pair",
+			ready: (review: Readonly<Pick<ReturnType<typeof fixture>, "start">>) => review.start(),
+			readyReply: { kind: "pair", code, ticket },
+		},
+	] as const)(
+		"enqueues $action under the binding fence and releases it before delivery completes",
+		async ({ action, ready, readyReply }) => {
+			const checked = Promise.withResolvers<{ readonly callbackResult: unknown }>();
+			const releaseFence = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			const releaseDelivery = Promise.withResolvers<boolean>();
+			const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+			const review = fixture(deliver);
+			const offer = { kind: "pair", code, ticket };
+			try {
+				await expect(ready(review)).resolves.toStrictEqual(readyReply);
+				deliver.mockClear();
+				deliver.mockReturnValueOnce(releaseDelivery.promise);
+				review.pairingBinding.mockImplementationOnce(async (effect) => {
+					const runEffect: () => unknown = effect;
+					const callbackResult = runEffect();
+					checked.resolve({ callbackResult });
+					await Promise.resolve(callbackResult);
+					await releaseFence.promise;
+					released.resolve();
+				});
+				const requesting = review.post({ action, ticket });
+				try {
+					const { callbackResult } = await Promise.race([
+						checked.promise,
+						requesting.then(() => assert.fail("Pairing response did not enter the binding fence")),
+					]);
+					expect({ callbackResult, bodies: deliver.mock.calls.map(([, response]) => response.body) }).toStrictEqual({
+						callbackResult: undefined,
+						bodies: [JSON.stringify(offer)],
+					});
+					releaseFence.resolve();
+					await released.promise;
+					// A committed advance can still happen before the enqueued response reaches the browser.
+					review.pairingBinding.mockRejectedValueOnce(new ReviewConflictError("binding"));
+					const confirmed = await review.confirm();
+					releaseDelivery.resolve(false);
+					expect({ confirmed, reply: await requesting, responses: deliver.mock.calls.length }).toStrictEqual({
+						confirmed: undefined,
+						reply: offer,
+						responses: 1,
+					});
+					await expect(review.post({ action: "pair", ticket })).resolves.toStrictEqual({
+						kind: "error",
+						reason: "binding-changed",
+					});
+				} finally {
+					releaseFence.resolve();
+					releaseDelivery.resolve(false);
+					await requesting;
+				}
+			} finally {
+				await review.viewer.close();
+			}
+		},
+	);
+
+	it("drains an enqueued Start without replying again when the binding fence fails", async () => {
+		const enqueued = Promise.withResolvers<Readonly<AbortSignal>>();
+		const cancelled = Promise.withResolvers<"cancelled">();
+		const releaseDelivery = Promise.withResolvers<boolean>();
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = fixture(deliver);
+		const connection = new AbortController();
+		try {
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket });
+			deliver.mockClear();
+			deliver.mockImplementationOnce((signal) => {
+				assert.ok(signal !== undefined);
+				signal.addEventListener(
+					"abort",
+					() => {
+						cancelled.resolve("cancelled");
+					},
+					{ once: true },
+				);
+				enqueued.resolve(signal);
+				return releaseDelivery.promise;
+			});
+			review.pairingBinding.mockImplementationOnce((effect) => {
+				effect();
+				return Promise.reject(new ReviewConflictError("binding"));
+			});
+			const requesting = review.post({ action: "start", ticket }, connection.signal);
+			try {
+				await Promise.race([enqueued.promise, requesting.then(() => assert.fail("Start did not enqueue the offer"))]);
+				await expect(Promise.race([cancelled.promise, requesting])).resolves.toBe("cancelled");
+				await expect(review.post({ action: "pair", ticket })).resolves.toStrictEqual({
+					kind: "error",
+					reason: "binding-changed",
+				});
+				const closing = review.viewer.close();
+				const removedBeforeDrain = review.removePairing.mock.calls.length;
+				releaseDelivery.reject(new Error("Delivery failed"));
+				const reply = await requesting;
+				await closing;
+				const responses = deliver.mock.calls.filter((call) => call[2] === connection.signal).length;
+				expect({ reply, responses, removedBeforeDrain, removed: review.removePairing.mock.calls.length }).toStrictEqual(
+					{
+						reply: { kind: "pair", code, ticket },
+						responses: 1,
+						removedBeforeDrain: 0,
+						removed: 1,
+					},
+				);
+			} finally {
+				releaseDelivery.resolve(false);
+				await requesting;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("opens the paired page if Pi confirms before the pending Continue callback runs", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const review = fixture();
+		try {
+			await review.start();
+			review.pairingBinding.mockImplementationOnce(async (effect) => {
+				entered.resolve();
+				await release.promise;
+				effect();
+			});
+			const continuing = review.post({ action: "pair", ticket });
+			try {
+				await Promise.race([
+					entered.promise,
+					continuing.then(() => assert.fail("Continue did not enter the binding fence")),
+				]);
+				assert.strictEqual(await review.confirm(), true);
+				release.resolve();
+				await expect(continuing).resolves.toStrictEqual({
+					kind: "page",
+					capability,
+					operation,
+					revision: 0,
+					comments: [],
+				});
+			} finally {
+				release.resolve();
+				await continuing;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("bounds offer checks even if tabs withdraw before their checks drain", async () => {
+		const tokens = Array.from({ length: 13 }, (_, index) => (index + 16).toString(16).padStart(64, "0"));
+		const nextTicket = "1".repeat(64);
+		const review = fixture(undefined, undefined, [...tokens, nextTicket, "2".repeat(64)]);
+		const release = Promise.withResolvers<void>();
+		const requests: Promise<unknown>[] = [];
+		try {
+			await review.start();
+			await expect(review.confirm()).resolves.toBe(true);
+			await pMap(
+				[replacementTicket, "e".repeat(64), replacementCapability, ...tokens],
+				async (pendingTicket) => {
+					await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({
+						kind: "prepared",
+						ticket: pendingTicket,
+					});
+					const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+					review.pairingBinding.mockImplementationOnce(async (_effect, { signal }) => {
+						entered.resolve(signal);
+						await release.promise;
+					});
+					requests.push(review.post({ action: "start", ticket: pendingTicket }));
+					const signal = await entered.promise;
+					requests.push(review.post({ action: "close", ticket: pendingTicket }));
+					await expect(review.post({ action: "pair", ticket: pendingTicket })).resolves.toStrictEqual({
+						kind: "error",
+						reason: "invalid",
+					});
+					assert.equal(signal.aborted, true);
+				},
+				{ concurrency: 1 },
+			);
+			await expect(review.post({ action: "prepare" })).resolves.toStrictEqual({ kind: "prepared", ticket: nextTicket });
+			await expect(review.post({ action: "start", ticket: nextTicket })).resolves.toStrictEqual({
+				kind: "error",
+				reason: "conflict",
+			});
+		} finally {
+			release.resolve();
+			await Promise.all(requests);
+			await review.viewer.close();
+		}
+	});
+
+	it("joins an enqueued pending Continue on paired Close without disturbing a replacement tab", async () => {
+		const enqueued = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<boolean>();
+		const cancelled = Promise.withResolvers<"cancelled">();
+		const { deliver, responses } = transport();
+		const delivery = vi.fn<Delivery>(deliver);
+		const review = fixture(delivery);
+		const closeConnection = new AbortController();
+		try {
+			await review.start();
+			delivery.mockImplementationOnce((signal) => {
+				assert.ok(signal !== undefined);
+				signal.addEventListener(
+					"abort",
+					() => {
+						cancelled.resolve("cancelled");
+					},
+					{ once: true },
+				);
+				enqueued.resolve(signal);
+				return release.promise;
+			});
+			const continuing = review.post({ action: "pair", ticket });
+			try {
+				const signal = await Promise.race([
+					enqueued.promise,
+					continuing.then(() => assert.fail("Continue did not enqueue the pending offer")),
+				]);
+				assert.strictEqual(await review.confirm(), true);
+				const replacement = await review.start(replacementTicket);
+				const closing = review.post({ action: "close", capability }, closeConnection.signal);
+				await expect(Promise.race([cancelled.promise, closing])).resolves.toBe("cancelled");
+				const pending = await review.post({ action: "pair", ticket: replacementTicket });
+				const closedBeforeDrain = responses.get(closeConnection.signal);
+				release.resolve(!signal.aborted);
+				expect({
+					aborted: signal.aborted,
+					result: await continuing,
+					closedBeforeDrain,
+					closed: await closing,
+					pending,
+				}).toStrictEqual({
+					aborted: true,
+					result: { kind: "pair", code, ticket },
+					closedBeforeDrain: undefined,
+					closed: { kind: "closed" },
+					pending: replacement,
+				});
+			} finally {
+				release.resolve(false);
+				await continuing;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each(["start", "pair"] as const)("joins a cancelled %s fence before releasing admission", async (action) => {
+		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const review = fixture();
+		try {
+			await review.start();
+			review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+				entered.resolve(authority.signal);
+				await release.promise;
+				effect();
+			});
+			const requesting = review.post({ action, ticket });
+			try {
+				const signal = await Promise.race([
+					entered.promise,
+					requesting.then(() => assert.fail("Pairing response did not enter the binding fence")),
+				]);
+				const closing = review.viewer.close();
+				await expect(review.post({ action: "pair", ticket })).resolves.toStrictEqual(unavailable);
+				const removedBeforeDrain = review.removePairing.mock.calls.length;
+				release.resolve();
+				const result = await requesting;
+				await closing;
+				expect({
+					aborted: signal.aborted,
+					removedBeforeDrain,
+					result,
+					removed: review.removePairing.mock.calls.length,
+				}).toStrictEqual({ aborted: true, removedBeforeDrain: 0, result: unavailable, removed: 1 });
+			} finally {
+				release.resolve();
+				await requesting;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("applies pairing in the binding fence and allows only one confirmation at a time", async () => {
+		const entered = Promise.withResolvers<void>();
+		const apply = Promise.withResolvers<void>();
+		const applied = Promise.withResolvers<void>();
+		const leave = Promise.withResolvers<void>();
+		const review = fixture();
+		try {
+			const offer = await review.start();
+			review.pairingBinding.mockClear();
+			review.pairingBinding.mockImplementationOnce(async (effect) => {
+				entered.resolve();
+				await apply.promise;
+				effect();
+				applied.resolve();
+				await leave.promise;
+			});
+			const confirming = review.confirm();
+			try {
+				await Promise.race([
+					entered.promise,
+					confirming.then(() => assert.fail("Confirmation did not enter its fence")),
+				]);
+				const duplicate = await review.confirm();
+				const attempts = review.pairingBinding.mock.calls.length;
+				const before = await review.post({ action: "pair", ticket });
+				apply.resolve();
+				await applied.promise;
+				const inside = await review.post({ action: "pair", ticket });
+				leave.resolve();
+				const confirmed = await confirming;
+				expect({
+					duplicate,
+					before,
+					inside,
+					confirmed,
+					attempts,
+				}).toStrictEqual({
+					duplicate: undefined,
+					before: offer,
+					inside: { kind: "page", capability, operation, revision: 0, comments: [] },
+					confirmed: true,
+					attempts: 1,
+				});
+			} finally {
+				apply.resolve();
+				leave.resolve();
+				await confirming;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("retries withdrawal while its confirmation drains without closing the paired tab", async () => {
+		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const originalClose = new AbortController();
+		const retried = new AbortController();
+		const { deliver, responses } = transport();
+		const review = fixture(deliver);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			await review.start(replacementTicket);
+			review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+				entered.resolve(authority.signal);
+				await release.promise;
+				effect();
+			});
+			const confirming = review.confirm(replacementCode);
+			try {
+				const signal = await Promise.race([
+					entered.promise,
+					confirming.then(() => assert.fail("Replacement confirmation did not enter its fence")),
+				]);
+				const aborted = Promise.withResolvers<"aborted">();
+				signal.addEventListener(
+					"abort",
+					() => {
+						aborted.resolve("aborted");
+					},
+					{ once: true },
+				);
+				const request = { action: "close", ticket: replacementTicket };
+				const closing = review.post(request, originalClose.signal);
+				try {
+					await expect(Promise.race([aborted.promise, closing])).resolves.toBe("aborted");
+					originalClose.abort();
+					const retry = review.post(request, retried.signal);
+					const original = await review.post({ action: "read", capability });
+					const responsesBeforeDrain = [responses.get(originalClose.signal), responses.get(retried.signal)];
+					release.resolve();
+					const [confirmed, closed, retriedClose] = await Promise.all([confirming, closing, retry]);
+					expect({
+						responsesBeforeDrain,
+						original,
+						confirmed,
+						closed,
+						retriedClose,
+						removed: review.removePairing.mock.calls.length,
+					}).toStrictEqual({
+						responsesBeforeDrain: [undefined, undefined],
+						original: { kind: "page", capability, operation, revision: 0, comments: [] },
+						confirmed: undefined,
+						closed: { kind: "closed" },
+						retriedClose: { kind: "closed" },
+						removed: 0,
+					});
+				} finally {
+					release.resolve();
+					await closing;
+				}
+			} finally {
+				release.resolve();
+				await confirming;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("drains a cancelled confirmation before releasing admission and suppresses its result", async () => {
+		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const review = fixture();
+		try {
+			await review.start();
+			review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+				effect();
+				entered.resolve(authority.signal);
+				await release.promise;
+			});
+			const confirming = review.confirm();
+			try {
+				const signal = await Promise.race([
+					entered.promise,
+					confirming.then(() => assert.fail("Confirmation did not enter its fence")),
+				]);
+				const closing = review.viewer.close();
+				await expect(review.post({ action: "pair", ticket })).resolves.toStrictEqual(unavailable);
+				const removedBeforeDrain = review.removePairing.mock.calls.length;
+				release.resolve();
+				const confirmed = await confirming;
+				await closing;
+				expect({
+					aborted: signal.aborted,
+					removedBeforeDrain,
+					confirmed,
+					removed: review.removePairing.mock.calls.length,
+				}).toStrictEqual({
+					aborted: true,
+					removedBeforeDrain: 0,
+					confirmed: undefined,
+					removed: 1,
+				});
+			} finally {
+				release.resolve();
+				await confirming;
+			}
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("reports a superseded binding at confirmation without starting the first read", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			const superseded = new ReviewConflictError("binding");
+			review.pairingBinding.mockRejectedValueOnce(
+				new AggregateError([superseded], "Confirm failed", { cause: superseded }),
+			);
+			const confirmed = await review.confirm();
+			const pair = await review.post({ action: "pair", ticket });
+			expect({ confirmed, pair, reads: review.read.mock.calls.length }).toStrictEqual({
+				confirmed: undefined,
+				pair: { kind: "error", reason: "binding-changed" },
+				reads: 0,
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("reports a superseded binding when review admission refuses it", async () => {
+		const review = fixture(undefined, () => Promise.reject(new ReviewConflictError("binding")));
+		try {
+			await expect(review.start()).resolves.toStrictEqual({
+				kind: "error",
+				reason: "binding-changed",
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{ action: "pair", method: "read", request: { action: "pair", ticket } },
+		{
+			action: "add",
+			method: "submit",
+			request: { action: "add", capability, operation, revision: "0", comment: "Do not reroute" },
+		},
+	] as const)("ends review when $action finds a superseded binding", async ({ method, request }) => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const superseded = new ReviewConflictError("binding");
+			review[method].mockRejectedValueOnce(
+				new AggregateError([superseded], "Review work failed", { cause: superseded }),
+			);
+			const rejected = await review.post(request);
+			const later = await review.post({ action: "read", capability });
+			expect({ rejected, later }).toStrictEqual({
+				rejected: { kind: "error", reason: "binding-changed" },
+				later: { kind: "error", reason: "binding-changed" },
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("restores the newest page when another annotation invalidates the cursor", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			review.advance();
+			review.read.mockRejectedValueOnce(new ReviewConflictError("revision"));
+			const cursor = "previous-page";
+			await expect(review.post({ action: "read", capability, cursor })).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation,
+				comments: [],
+				revision: 1,
+				newest: true,
+			});
+			expect(review.read.mock.calls.map(([input]) => input)).toStrictEqual([
+				{ limit: 10 },
+				{ limit: 10, cursor },
+				{ limit: 10 },
+			]);
+			const comment = "A comment after refreshing the list";
+			await expect(
+				review.post({ action: "add", capability, operation, revision: "1", comment }),
+			).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation: nextOperation,
+				comments: [],
+				revision: 2,
+				saved: true,
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("does not retire an issued Add operation when a later read response is lost", async () => {
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = fixture(deliver);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			review.advance();
+			deliver.mockResolvedValueOnce(false);
+			await review.post({ action: "read", capability });
+			const comment = "The last displayed page used the original operation";
+			await expect(
+				review.post({ action: "add", capability, operation, revision: "0", comment }),
+			).resolves.toStrictEqual({
+				kind: "error",
+				reason: "stale",
+			});
+			expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([
+				{ operationId: operation, expectedRevision: 0, userComment: comment },
+			]);
+			await expect(review.post({ action: "read", capability })).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation: nextOperation,
+				revision: 1,
+				comments: [],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("replays a lost revision refusal before issuing a fresh operation", async () => {
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = fixture(deliver);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			review.submit.mockRejectedValueOnce(new ReviewConflictError("revision"));
+			const comment = "Preserve this text when comments change";
+			const add = { action: "add", capability, operation, revision: "0", comment };
+			const stale = { kind: "error", reason: "stale" };
+			deliver.mockResolvedValueOnce(false);
+			await expect(review.post(add)).resolves.toStrictEqual(stale);
+			await expect(review.post(add)).resolves.toStrictEqual(stale);
+			await expect(review.post({ ...add, comment: "Different text" })).resolves.toStrictEqual({
+				kind: "error",
+				reason: "conflict",
+			});
+			expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([
+				{ operationId: operation, expectedRevision: 0, userComment: comment },
+			]);
+			await expect(review.post({ action: "read", capability })).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation: nextOperation,
+				revision: 0,
+				comments: [],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+});

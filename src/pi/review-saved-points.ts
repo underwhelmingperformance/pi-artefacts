@@ -78,6 +78,7 @@ export class PiReviewSavedPoints {
 	async observe(
 		signal: Readonly<AbortSignal>,
 		selected?: Pick<PiProjectedBinding, "entryId" | "reference">,
+		observationSignal?: Readonly<AbortSignal>,
 	): Promise<ReviewPointProof> {
 		this.pin();
 		if (!this.#file) {
@@ -87,6 +88,7 @@ export class PiReviewSavedPoints {
 		try {
 			await observePiSavedPoint(this.#active, this.#io, {
 				signal,
+				...(observationSignal === undefined ? {} : { observationSignal }),
 				expectedFile: this.#file,
 				...(selected
 					? {

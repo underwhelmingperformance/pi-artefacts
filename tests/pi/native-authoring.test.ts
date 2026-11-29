@@ -8,7 +8,7 @@ import { access, chmod, open, readdir, readFile, realpath, stat, writeFile } fro
 import { basename, join, relative, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, AgentSessionEvent, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
 import { parse } from "parse5";
@@ -36,6 +36,7 @@ import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
 import { PiRegistryAttemptError } from "../../src/pi/registry-append.ts";
 import { PUBLICATION_REFERENCE_TYPE } from "../../src/pi/registry-reference.ts";
+import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
 import type { AppDataGrantApprovalPresenter } from "../../src/server/app-data-grant-approval.ts";
 import { InertPreviewError } from "../../src/server/inert-preview.ts";
@@ -59,6 +60,7 @@ import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+import { captureTerminal } from "./interactive-terminal-fixture.ts";
 
 type Stream = Awaited<ReturnType<AgentSession["agent"]["streamFunction"]>>;
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
@@ -69,7 +71,10 @@ async function fixture(
 		NonNullable<Parameters<typeof authoringRuntimeFixture>[0]>,
 		"create" | "mode" | "persistent" | "initialManager" | "storageRoot"
 	> &
-		Pick<NativePiAuthoringOptions, "composition" | "presentAppDataGrant" | "presentAppDataRemoval" | "storeOptions"> & {
+		Pick<
+			NativePiAuthoringOptions,
+			"composition" | "presentAppDataGrant" | "presentAppDataRemoval" | "storeOptions" | "viewerCommentTiming"
+		> & {
 			readonly agentDirectory?: (directory: string) => string;
 			readonly standalone?: boolean;
 			readonly beforeCompact?: () => Promise<void>;
@@ -79,10 +84,11 @@ async function fixture(
 		agentDirectory = (directory: string) => directory,
 		standalone = false,
 		beforeCompact,
-		composition: { appDataBackup, appDataInspection, appDataRemoval, staticPreview, ...composition } = {},
+		composition: { appDataBackup, appDataInspection, appDataRemoval, nativeReview, staticPreview, ...composition } = {},
 		presentAppDataRemoval,
 		presentAppDataGrant,
 		storeOptions,
+		viewerCommentTiming,
 		...runtime
 	} = options;
 	const roots: StoreRoot[] = [];
@@ -113,10 +119,12 @@ async function fixture(
 					...(appDataBackup === undefined ? {} : { appDataBackup }),
 					...(appDataInspection === undefined ? {} : { appDataInspection }),
 					...(appDataRemoval === undefined ? {} : { appDataRemoval }),
+					...(nativeReview === undefined ? {} : { nativeReview }),
 					...(staticPreview === undefined ? {} : { staticPreview }),
 				},
 				...(presentAppDataRemoval === undefined ? {} : { presentAppDataRemoval }),
 				...(presentAppDataGrant === undefined ? {} : { presentAppDataGrant }),
+				...(viewerCommentTiming === undefined ? {} : { viewerCommentTiming }),
 				...(standalone ? {} : { workspaceId: "embedded:workspace/../unchanged" }),
 				...(runtime.storageRoot === undefined ? {} : { storageRoot: runtime.storageRoot }),
 				getAgentDir: () => agentDirectory(paths.agentDir),
@@ -186,6 +194,85 @@ async function galleryLaunchRefusalFixture(withOpener: boolean) {
 		},
 	});
 	return { ...value, started, launches, closed };
+}
+
+interface ViewerStartActions {
+	readonly advanceLeaf: () => void;
+	readonly rebindUi: () => void;
+	readonly advanceBinding: () => Promise<void>;
+	readonly start: () => Promise<Response>;
+	readonly startWhileBindingAdvances: () => Promise<Response>;
+	readonly startReplacementAfterBindingAdvance: () => Promise<Response>;
+	readonly continueAfterBindingAdvance: () => Promise<Response>;
+}
+
+interface ViewerConfirmationActions {
+	readonly advanceBinding: () => Promise<void>;
+	readonly reply: unknown;
+	readonly terminal: ReturnType<typeof captureTerminal>;
+	readonly promptClosed: Promise<void>;
+	readonly pair: () => Promise<Response>;
+}
+
+async function confirmViewerAfterBindingAdvance({
+	advanceBinding,
+	reply,
+	terminal,
+	promptClosed,
+	pair,
+}: ReadonlyDeep<ViewerConfirmationActions>) {
+	assert.ok(typeof reply === "object" && reply !== null && "code" in reply && typeof reply.code === "string");
+	await advanceBinding();
+	const fullCode = terminal.frame((frame) => frame.includes("8 of 8 characters entered"));
+	for (const key of reply.code) {
+		terminal.input(key);
+	}
+	await fullCode;
+	const success = terminal.frame((frame) => frame.includes("Browser paired."));
+	terminal.input("\r");
+	const completion = await Promise.race([promptClosed.then(() => "closed"), success.then(() => "paired")]);
+	const response = await pair();
+	const result: unknown = await response.json();
+	return { completion, status: response.status, result };
+}
+
+function pauseViewerSavedPoint() {
+	const closing = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	let pauseNext = false;
+	const pointIo: typeof nodePiSavedPointIo = {
+		...nodePiSavedPointIo,
+		open: async (path) => {
+			const descriptor = await nodePiSavedPointIo.open(path);
+			if (!pauseNext) {
+				return descriptor;
+			}
+			pauseNext = false;
+			return {
+				...descriptor,
+				close: async () => {
+					await descriptor.close();
+					closing.resolve();
+					await resume.promise;
+				},
+			};
+		},
+	};
+	return {
+		pointIo,
+		startWhileBindingAdvances: async (start: () => Promise<Response>, advance: () => Promise<void>) => {
+			pauseNext = true;
+			const starting = start();
+			try {
+				await Promise.race([closing.promise, starting.then(() => assert.fail("Start did not check the Pi point"))]);
+				await advance();
+			} finally {
+				resume.resolve();
+				await starting;
+			}
+			return starting;
+		},
+	};
 }
 
 function fetchLoopback(value: string): Promise<Response> {
@@ -1718,6 +1805,334 @@ describe("native Pi authoring", () => {
 		await expect(fetch(url)).rejects.toBeInstanceOf(TypeError);
 		await expect(probeRuntimeLease(lastRoot(roots).paths.leases, lastRoot(roots).leaseId)).resolves.toBe("free");
 		unsubscribe();
+	});
+
+	it.each([
+		{
+			sessionKind: "--no-session",
+			persistent: false,
+			checkSessionFile: (path: string | undefined): Promise<void> => {
+				assert.equal(path, undefined);
+				return Promise.resolve();
+			},
+		},
+		{
+			sessionKind: "a persistent session not yet on disk",
+			persistent: true,
+			checkSessionFile: async (path: string | undefined): Promise<void> => {
+				assert.ok(path !== undefined);
+				await assert.rejects(access(path), { code: "ENOENT" });
+			},
+		},
+	])(
+		"offers static binding review only with a session file target: $sessionKind",
+		async ({ persistent, checkSessionFile }) => {
+			const { host, ui, unsubscribe } = await fixture({
+				persistent,
+				composition: { nativeReview: { pointIo: nodePiSavedPointIo } },
+				viewerCommentTiming: { monotonicNow: () => 0, scheduleExpiry: () => () => {} },
+			});
+			const { session } = host.runtime;
+			await session.bindExtensions({ mode: "tui", uiContext: ui() });
+			const client = host.active().connect("static-binding-review");
+			const { binding } = await client.create(
+				{ format: "html", title: "Static review", description: "Benign source", feedback: "pi" },
+				{ operationId: newOperationId() },
+			);
+			await client.publish(
+				{
+					bindingId: binding.id,
+					expectedBindingGeneration: binding.generation,
+					versionDescription: "First",
+					source: {
+						kind: "files",
+						files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Static review source</h1>" } }],
+					},
+				},
+				{ operationId: newOperationId() },
+			);
+			await checkSessionFile(session.sessionManager.getSessionFile());
+			const { url, execution } = await client.open({
+				target: { kind: "binding", bindingId: binding.id },
+				viewer: "static",
+			});
+			const response = await fetchLoopback(url);
+			const page = await response.text();
+			expect({
+				status: response.status,
+				execution: execution.status,
+				source: page.includes("Static review source"),
+				preview: page.includes(">Limited source-derived preview</button>"),
+				comment: page.includes(">Comment</button>"),
+				comments: page.includes(">Comments</summary>"),
+			}).toStrictEqual({
+				status: 200,
+				execution: "inert",
+				source: true,
+				preview: true,
+				comment: persistent,
+				comments: persistent,
+			});
+			unsubscribe();
+		},
+	);
+
+	it.each([
+		{
+			change: "same-leaf UI rebind",
+			apply: ({ rebindUi, start }: ViewerStartActions) => {
+				rebindUi();
+				return start();
+			},
+			sameLeaf: true,
+			sameUi: false,
+			status: 404,
+			reply: { kind: "error", reason: "unavailable" },
+			prompted: [],
+		},
+		{
+			change: "leaf advance without a UI rebind",
+			apply: ({ advanceLeaf, start }: ViewerStartActions) => {
+				advanceLeaf();
+				return start();
+			},
+			sameLeaf: false,
+			sameUi: true,
+			status: 200,
+			reply: {
+				kind: "pair",
+				code: expect.stringMatching(/^[a-f0-9]{8}$/u) as unknown,
+				ticket: expect.stringMatching(/^[a-f0-9]{64}$/u) as unknown,
+			},
+			prompted: ["original"],
+		},
+		{
+			change: "unrecorded binding advance in another Pi runtime before Start",
+			apply: async ({ advanceBinding, start }: ViewerStartActions) => {
+				await advanceBinding();
+				return start();
+			},
+			sameLeaf: true,
+			sameUi: true,
+			status: 409,
+			reply: { kind: "error", reason: "binding-changed" },
+			prompted: [],
+		},
+		{
+			change: "unrecorded binding advance in another Pi runtime during Start",
+			apply: ({ startWhileBindingAdvances }: ViewerStartActions) => startWhileBindingAdvances(),
+			sameLeaf: true,
+			sameUi: true,
+			status: 409,
+			reply: { kind: "error", reason: "binding-changed" },
+			prompted: [],
+		},
+		{
+			change: "unrecorded binding advance in another Pi runtime after Start",
+			apply: ({ start }: ViewerStartActions) => start(),
+			confirm: confirmViewerAfterBindingAdvance,
+			confirmation: { completion: "closed", status: 409, result: { kind: "error", reason: "binding-changed" } },
+			sameLeaf: true,
+			sameUi: true,
+			status: 200,
+			reply: {
+				kind: "pair",
+				code: expect.stringMatching(/^[a-f0-9]{8}$/u) as unknown,
+				ticket: expect.stringMatching(/^[a-f0-9]{64}$/u) as unknown,
+			},
+			prompted: ["original"],
+		},
+		{
+			change: "unrecorded binding advance in another Pi runtime before a second tab starts",
+			apply: ({ startReplacementAfterBindingAdvance }: ViewerStartActions) => startReplacementAfterBindingAdvance(),
+			sameLeaf: true,
+			sameUi: true,
+			status: 409,
+			reply: { kind: "error", reason: "binding-changed" },
+			prompted: ["original"],
+		},
+		{
+			change: "unrecorded binding advance in another Pi runtime before a pending tab continues",
+			apply: ({ continueAfterBindingAdvance }: ViewerStartActions) => continueAfterBindingAdvance(),
+			sameLeaf: true,
+			sameUi: true,
+			status: 409,
+			reply: { kind: "error", reason: "binding-changed" },
+			prompted: ["original"],
+		},
+	])("starts static viewer review only for its current binding and original Pi UI: $change", async (scenario) => {
+		// Keep automatic reconciliation from appending the other runtime's committed operation.
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const gate = pauseViewerSavedPoint();
+		const { host, roots, unsubscribe } = await fixture({
+			persistent: true,
+			composition: { nativeReview: { pointIo: gate.pointIo } },
+			viewerCommentTiming: { monotonicNow: () => 0, scheduleExpiry: () => () => {} },
+		});
+		const { session } = host.runtime;
+		const { extensionRunner, sessionManager } = session;
+		const terminal = captureTerminal(100, 45);
+		const mode = new InteractiveMode(host.runtime, {
+			terminal: terminal.terminal,
+			tuiMode: "regular",
+			initialThemeSetting: "dark",
+		});
+		try {
+			// Answer Pi's terminal attribute query rather than advancing the reconciliation clock.
+			const attributes = terminal.frame((data) => data.includes("\u001B[c"), { raw: true });
+			const ready = mode.init();
+			await attributes;
+			terminal.input("\u001B[?1;2c");
+			await ready;
+			const ui = extensionRunner.getUIContext();
+			const prompted: ("original" | "replacement")[] = [];
+			const promptClosed = Promise.withResolvers<void>();
+			const bindUi = (recipient: "original" | "replacement") => {
+				extensionRunner.setUIContext(
+					{
+						...ui,
+						custom: (factory, options) => {
+							prompted.push(recipient);
+							return ui.custom(factory, options).finally(() => {
+								promptClosed.resolve();
+							});
+						},
+					},
+					"tui",
+				);
+			};
+			bindUi("original");
+			sessionManager.appendMessage({ role: "user", content: "Persist the review branch", timestamp: 1 });
+			const { binding, client, version } = await publishForInspection(host);
+			const { url } = await client.open({ target: { kind: "binding", bindingId: binding.id }, viewer: "static" });
+			const response = await fetchLoopback(url);
+			assert.equal(response.status, 200);
+			const page = await response.text();
+			const path = /\bdata-url="(?<path>[^"]+)"/u.exec(page)?.groups?.["path"];
+			assert.ok(path !== undefined);
+			const endpoint = new URL(path, url);
+			assert.equal(endpoint.origin, new URL(url).origin);
+			const origin = extensionRunner.getUIContext();
+			const leaf = sessionManager.getLeafId();
+			const sessionId = sessionManager.getSessionId();
+			const root = lastRoot(roots);
+			const advanceBinding = async () => {
+				const file = sessionManager.getSessionFile();
+				assert.ok(file !== undefined);
+				const transcript = await readFile(file, "utf8");
+				const other = await fixture({ storageRoot: root.path, initialManager: () => SessionManager.open(file) });
+				try {
+					other.host.controls.persistentAppendFailure = new Error("Leave the second runtime's checkout unrecorded");
+					const writer = other.host.active().connect("static-binding-review");
+					const checkedOut = await writer.checkout(
+						{ bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
+						{ operationId: newOperationId() },
+					);
+					expect(checkedOut.registry).toStrictEqual({
+						status: "pending",
+						recordId: checkedOut.registry.recordId,
+						reason: "append-failed",
+					});
+					await expect(readFile(file, "utf8")).resolves.toBe(transcript);
+					assert.notEqual(checkedOut.binding.generation, binding.generation);
+				} finally {
+					other.unsubscribe();
+				}
+			};
+			const post = (fields: Readonly<Record<string, string>>) =>
+				fetch(endpoint, {
+					method: "POST",
+					redirect: "error",
+					headers: { Origin: endpoint.origin, "Content-Type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams(fields),
+				});
+			const prepareTab = async () => {
+				const prepare = await post({ action: "prepare" });
+				const prepared: unknown = await prepare.json();
+				assert.ok(typeof prepared === "object");
+				assert.ok(prepared !== null);
+				assert.ok("ticket" in prepared);
+				const { ticket } = prepared;
+				assert.ok(typeof ticket === "string");
+				assert.match(ticket, /^[a-f0-9]{64}$/u);
+				expect({ status: prepare.status, prepared }).toStrictEqual({
+					status: 200,
+					prepared: { kind: "prepared", ticket },
+				});
+				return ticket;
+			};
+			const ticket = await prepareTab();
+			assert.deepEqual(prompted, []);
+			const begin = () => post({ action: "start", ticket });
+			const admitFirstTab = async () => {
+				const first = await begin();
+				const reply: unknown = await first.json();
+				expect({ status: first.status, reply }).toStrictEqual({
+					status: 200,
+					reply: { kind: "pair", ticket, code: expect.stringMatching(/^[a-f0-9]{8}$/u) as unknown },
+				});
+			};
+			const start = await scenario.apply({
+				advanceLeaf: () => {
+					sessionManager.appendCustomEntry("Advance the review branch before Start");
+				},
+				rebindUi: () => {
+					bindUi("replacement");
+				},
+				advanceBinding,
+				start: begin,
+				startWhileBindingAdvances: () => gate.startWhileBindingAdvances(begin, advanceBinding),
+				startReplacementAfterBindingAdvance: async () => {
+					await admitFirstTab();
+					const replacement = await prepareTab();
+					await advanceBinding();
+					return post({ action: "start", ticket: replacement });
+				},
+				continueAfterBindingAdvance: async () => {
+					await admitFirstTab();
+					await advanceBinding();
+					return post({ action: "pair", ticket });
+				},
+			});
+			const reply: unknown = await start.json();
+			const confirmation = await scenario.confirm?.({
+				advanceBinding,
+				reply,
+				terminal,
+				promptClosed: promptClosed.promise,
+				pair: () => post({ action: "pair", ticket }),
+			});
+			expect({
+				sameSession: sessionManager.getSessionId() === sessionId,
+				sameLeaf: sessionManager.getLeafId() === leaf,
+				sameUi: extensionRunner.getUIContext() === origin,
+			}).toStrictEqual({ sameSession: true, sameLeaf: scenario.sameLeaf, sameUi: scenario.sameUi });
+			const stillOpen = await fetchLoopback(url);
+			expect({
+				status: start.status,
+				reply,
+				confirmation,
+				prompted,
+				viewerStatus: stillOpen.status,
+				viewerUnchanged: (await stillOpen.text()) === page,
+				reviewJournals: await readdir(root.paths.reviews),
+			}).toStrictEqual({
+				status: scenario.status,
+				reply: scenario.reply,
+				confirmation: scenario.confirmation,
+				prompted: scenario.prompted,
+				viewerStatus: 200,
+				viewerUnchanged: true,
+				reviewJournals: [],
+			});
+		} finally {
+			try {
+				await host.active().close();
+			} finally {
+				mode.stop();
+				unsubscribe();
+			}
+		}
 	});
 
 	it("hands off a gallery through the released Pi slash command without persisting a bearer", async () => {

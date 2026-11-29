@@ -2,8 +2,8 @@ import { InputValidationError } from "../domain/input-errors.ts";
 
 export const reviewFormPath = "/review";
 export const reviewPairingCodeLength = 8;
-const maxPendingTabs = 8;
-const maxOffers = 65_535;
+export const maxPendingReviewTabs = 8;
+const maxPairingTickets = 65_535;
 
 export interface ReviewPairingOffer {
 	readonly code: string;
@@ -12,47 +12,123 @@ export interface ReviewPairingOffer {
 
 export type ConfirmReviewPairing = (code: string) => boolean;
 
+/** A successful result must still own its tab when Pi presents it. */
+export type ViewerReviewPairingResult = { readonly isCurrent: () => boolean } | false | undefined;
+export type ConfirmViewerReviewPairing = (code: string) => Promise<ViewerReviewPairingResult>;
+
 type PairingStatus =
-	| { readonly status: "paired" | "unknown" }
+	| { readonly status: "paired" | "prepared" | "unknown" }
 	| { readonly status: "pending"; readonly offer: ReviewPairingOffer };
+
+interface PendingPairing {
+	serial?: number;
+	code?: string;
+	delivered?: true;
+}
 
 export class PrivateReviewPairing {
 	readonly #capability: () => string;
-	readonly #pending = new Map<string, string>();
-	readonly decision: string;
+	readonly #pending = new Map<string, PendingPairing>();
+	readonly #mode: "once" | "renewable";
+	#decision: string;
+	#decisionUsed = false;
 	#paired: string | undefined;
-	#offers = 0;
+	#serial = 0;
 
-	constructor(capability: () => string) {
+	constructor(capability: () => string, mode: "once" | "renewable" = "once") {
 		this.#capability = capability;
-		this.decision = this.#newToken();
+		this.#mode = mode;
+		this.#decision = this.#newToken();
+	}
+
+	get decision(): string {
+		return this.#decision;
+	}
+
+	get hasPendingTickets(): boolean {
+		return this.#pending.size > 0;
+	}
+
+	get hasDeliveredOffer(): boolean {
+		return this.#pending.values().some(({ delivered }) => delivered === true);
+	}
+
+	recordDelivery(ticket: string): void {
+		const pending = this.#pending.get(ticket);
+		if (pending?.code !== undefined) {
+			pending.delivered = true;
+		}
+	}
+
+	clearUndeliveredOffers(): void {
+		for (const pending of this.#pending.values()) {
+			if (pending.code !== undefined && pending.delivered !== true) {
+				delete pending.code;
+				delete pending.serial;
+			}
+		}
 	}
 
 	issue(): ReviewPairingOffer | undefined {
-		if (this.#paired !== undefined || this.#offers === maxOffers) {
+		const ticket = this.prepare();
+		return ticket === undefined ? undefined : this.offer(ticket);
+	}
+
+	prepare(canEvict: (ticket: string) => boolean = () => true): string | undefined {
+		if ((this.#decisionUsed && this.#mode === "once") || this.#serial === maxPairingTickets) {
 			return undefined;
 		}
 		const ticket = this.#newToken();
-		if (ticket === this.decision || this.#pending.values().some((pending) => pending === ticket)) {
+		if (ticket === this.#decision || ticket === this.#paired || this.#pending.has(ticket)) {
 			return undefined;
 		}
-		this.#offers++;
-		// Do not reuse codes from tabs whose offers have been evicted.
-		const code = `${this.#newToken().slice(0, 4)}${this.#offers.toString(16).padStart(4, "0")}`;
-		const oldest = this.#pending.keys().next();
-		if (this.#pending.size === maxPendingTabs && oldest.done !== true) {
-			this.#pending.delete(oldest.value);
+		if (this.#pending.size === maxPendingReviewTabs) {
+			const oldest = this.#pending.keys().find((pending) => canEvict(pending));
+			if (oldest === undefined) {
+				return undefined;
+			}
+			this.#pending.delete(oldest);
 		}
-		this.#pending.set(code, ticket);
-		return { code, ticket };
+		this.#pending.set(ticket, { serial: ++this.#serial });
+		return ticket;
 	}
 
-	confirm(code: string): boolean {
-		const match = this.#pending.get(code);
-		if (match === undefined || this.#paired !== undefined) {
+	offer(ticket: string): ReviewPairingOffer | undefined {
+		const pending = this.#pending.get(ticket);
+		if (pending === undefined) {
+			return undefined;
+		}
+		if (pending.serial === undefined) {
+			if (this.#serial === maxPairingTickets) {
+				return undefined;
+			}
+			pending.serial = ++this.#serial;
+		}
+		// Do not reuse codes from evicted tabs or cancelled admissions.
+		pending.code ??= `${this.#newToken().slice(0, 4)}${pending.serial.toString(16).padStart(4, "0")}`;
+		return { code: pending.code, ticket };
+	}
+
+	ticketForCode(code: string): string | undefined {
+		return this.#pending.entries().find(([, pending]) => pending.code === code)?.[0];
+	}
+
+	confirm(code: string, ticket = this.ticketForCode(code)): boolean {
+		if (ticket === undefined || this.#pending.get(ticket)?.code !== code) {
 			return false;
 		}
-		this.#paired = match;
+		if (this.#decisionUsed) {
+			if (this.#mode === "once") {
+				return false;
+			}
+			const decision = this.#newToken();
+			if (decision === this.#decision || decision === this.#paired || this.#pending.has(decision)) {
+				return false;
+			}
+			this.#decision = decision;
+		}
+		this.#decisionUsed = true;
+		this.#paired = ticket;
 		this.#pending.clear();
 		return true;
 	}
@@ -61,12 +137,22 @@ export class PrivateReviewPairing {
 		if (this.#paired === ticket) {
 			return { status: "paired" };
 		}
-		const match = this.#pending.entries().find(([, value]) => value === ticket);
-		if (match !== undefined) {
-			const [code] = match;
-			return { status: "pending", offer: { code, ticket } };
+		const pending = this.#pending.get(ticket);
+		if (pending === undefined) {
+			return { status: "unknown" };
 		}
-		return { status: "unknown" };
+		const { code } = pending;
+		return code === undefined ? { status: "prepared" } : { status: "pending", offer: { code, ticket } };
+	}
+
+	withdraw(ticket: string): boolean {
+		return this.#pending.delete(ticket);
+	}
+
+	revokePaired(): string | undefined {
+		const ticket = this.#paired;
+		this.#paired = undefined;
+		return ticket;
 	}
 
 	#newToken(): string {

@@ -15,6 +15,7 @@ export const sourceViewScript = String.raw`(() => {
 	const inventory = new Map(links.map((link) => [link.href, link]));
 	let current = links.find((link) => link.hasAttribute("aria-current"));
 	let canonical = current;
+	const retrySource = document.querySelector("#retry-source");
 	const versionLabel = document.querySelector("#source-version");
 	const openingVersion = versionLabel?.dataset.version;
 	const previousLink = document.querySelector("#previous-source-link");
@@ -32,6 +33,7 @@ export const sourceViewScript = String.raw`(() => {
 	const sourceButton = document.querySelector("#show-source");
 	const renditionButton = document.querySelector("#show-rendition");
 	let mode = "source";
+	let modeChoice = 0;
 	function sourceUrl(link) {
 		return link === previous ? previousLink.dataset.sourceUrl : sourcePath + new URL(link.href).search;
 	}
@@ -57,8 +59,13 @@ export const sourceViewScript = String.raw`(() => {
 	}
 	if (modeControls && sourceButton && renditionButton) {
 		modeControls.hidden = false;
-		sourceButton.addEventListener("click", () => showMode("source"));
-		renditionButton.addEventListener("click", () => showMode("rendition"));
+		sourceButton.addEventListener("click", () => chooseMode("source"));
+		renditionButton.addEventListener("click", () => chooseMode("rendition"));
+		if (modeControls.hasAttribute("data-preview-first")) showMode("rendition");
+	}
+	function chooseMode(next) {
+		modeChoice++;
+		showMode(next);
 	}
 	function* sourceTextNodes(code) {
 		const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
@@ -145,6 +152,7 @@ export const sourceViewScript = String.raw`(() => {
 	function cancelSelection() {
 		const request = ++sequence;
 		pending?.abort();
+		if (retrySource) retrySource.hidden = true;
 		notice.textContent = "";
 		finishSelection();
 		return request;
@@ -187,10 +195,15 @@ export const sourceViewScript = String.raw`(() => {
 	async function select(link, push, inspect = false) {
 		if (inspect && (pending || !matchesCanonicalLocation())) return;
 		const traversal = !push && !inspect;
-		if (!inspect) showMode("source");
+		const deferredMode = !inspect && retrySource !== null;
+		const choice = modeChoice;
+		if (!inspect && !deferredMode) showMode("source");
 		const request = cancelSelection();
 		if (link === current) {
-			if (!inspect) abandonTraversal();
+			if (!inspect) {
+				showMode("source");
+				abandonTraversal();
+			}
 			if (push) pushLocation(link);
 			if (previous) previous.disabled = !matchesCanonicalLocation();
 			return;
@@ -244,15 +257,22 @@ export const sourceViewScript = String.raw`(() => {
 			document.title = "Inert artefact preview: " + file;
 			if (versionLabel) versionLabel.textContent = "Exact source — version " + version;
 			if (previous) previous.textContent = earlier ? "Return to version " + openingVersion + " source" : readPreviousLabel;
-			if (mode === "source") restore(sourceUrl(link));
+			if (deferredMode && choice === modeChoice && mode !== "source") showMode("source");
+			else if (mode === "source") restore(sourceUrl(link));
 			notice.textContent = inspect ? "Loaded " + label + ". Preview unchanged." : "Showing " + label + ".";
 		} catch {
 			if (request !== sequence) return;
 			notice.textContent = failureNotice;
 			if (earlier) return;
+			if (retrySource && traversal) {
+				notice.textContent = "Could not read " + file + ". Still showing " + title.textContent + ".";
+				retrySource.hidden = false;
+				return;
+			}
 			if (recoveryList) {
 				recordRecovery(link, traversal);
-			} else if (!inspect) {
+			// Full navigation would discard the current comment or its retry state.
+			} else if (!inspect && !retrySource) {
 				if (push) location.assign(link.href);
 				else location.reload();
 			}
@@ -275,6 +295,12 @@ export const sourceViewScript = String.raw`(() => {
 		previous.hidden = false;
 		document.querySelector("#previous-source-help")?.removeAttribute("hidden");
 	}
+	retrySource?.addEventListener("click", () => {
+		const link = linkAtLocation();
+		if (!link) return;
+		link.focus();
+		void select(link, false);
+	});
 	addEventListener("popstate", () => {
 		const link = linkAtLocation();
 		if (link) void select(link, false);

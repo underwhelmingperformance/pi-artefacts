@@ -86,7 +86,7 @@ export type ReviewReadInput = ({ readonly ref: VersionRef } | { readonly expecte
 
 export class ReviewConflictError extends Error {
 	override readonly name = "ReviewConflictError";
-	readonly kind: "authority" | "revision" | "operation" | "draft";
+	readonly kind: "authority" | "binding" | "revision" | "operation" | "draft";
 	constructor(kind: ReviewConflictError["kind"]) {
 		super("Review authority, operation identity or generation conflicts");
 		this.kind = kind;

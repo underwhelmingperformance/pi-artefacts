@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BindingSnapshot, OpenInput, OpenReceipt, Scope, VersionRef } from "../api/types.ts";
+import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import type { GalleryRead, SetGalleryResponseGuard } from "../server/gallery.ts";
 import { InertPreviewError } from "../server/inert-preview.ts";
@@ -44,6 +45,7 @@ export interface StaticPreviewDependencies {
 		ref: VersionRef,
 		reader: CheckedPublishedReader,
 		previousSource?: PreviousSource,
+		selection?: ExactReviewDraftSelection,
 	) => Promise<InertPreview>;
 	readonly startGallery?: (scope: Scope, read: GalleryRead, isRequestActive?: () => boolean) => Promise<StaticViewer>;
 	readonly viewerId: () => string;
@@ -417,7 +419,14 @@ export class StaticPreviews {
 								previousRef === undefined || readPreviousSource === undefined
 									? undefined
 									: { ref: previousRef, read: readPreviousSource };
-							return dependencies.start(ref, reader, previousSource);
+							if (selected === undefined) {
+								return dependencies.start(ref, reader, previousSource);
+							}
+							return dependencies.start(ref, reader, previousSource, {
+								bindingId: selected.id,
+								expectedBindingGeneration: selected.generation,
+								ref,
+							});
 						};
 						if (selected === undefined) {
 							return usePreview(start);

@@ -71,6 +71,7 @@ export function createStandaloneArtefacts(
 					},
 				},
 			},
+			viewerCommentTiming: { monotonicNow: approvalHost.monotonicNow, scheduleExpiry: approvalHost.scheduleExpiry },
 			presentAppDataRemoval: createNodeRemovalApprovalPresenter(approvalHost),
 			presentAppDataGrant: (request) =>
 				presentGrant({

@@ -43,6 +43,8 @@ interface ExpectedCustomEntry {
 interface PiSavedPointOptions {
 	/** For final use, pass the original lifecycle's signal, revoked even if the active point returns. */
 	readonly signal?: Readonly<AbortSignal>;
+	/** Cancel the observation without revoking a proof reused by later requests. */
+	readonly observationSignal?: Readonly<AbortSignal>;
 	/** Pin an earlier observed file instance. A matching point in a replacement does not rebind it. */
 	readonly expectedFile?: PiSavedPointFileIdentity;
 	readonly expectedCustomEntry?: ExpectedCustomEntry;
@@ -506,7 +508,12 @@ export async function observePiSavedPoint(
 	io: PiSavedPointIo,
 	options: PiSavedPointOptions = {},
 ): Promise<PiSavedPointObservation> {
-	const { signal, atFence } = options;
+	const { signal: lifetime, observationSignal, atFence } = options;
+	const signal =
+		lifetime !== undefined && observationSignal !== undefined
+			? AbortSignal.any([lifetime, observationSignal])
+			: (lifetime ?? observationSignal);
+	const readOptions = signal === undefined ? options : { ...options, signal };
 	let observed:
 		| {
 				readonly evidence: PiSavedPointEvidence;
@@ -537,7 +544,7 @@ export async function observePiSavedPoint(
 			throw new PiSavedPointError("malformed");
 		}
 		const head = { manager, path, sessionId: manager.getSessionId(), header, leafId, leaf };
-		const named = await inspectOriginal(active, head, io, options);
+		const named = await inspectOriginal(active, head, io, readOptions);
 		if (!named) {
 			return { status: "missing", reason: "no-file" };
 		}
@@ -571,10 +578,10 @@ export async function observePiSavedPoint(
 			}),
 			recheck: (): undefined => {
 				try {
-					checkFence(active, head, file, stamp, io, signal);
+					checkFence(active, head, file, stamp, io, lifetime);
 					checkCurrentAncestry(manager, ancestry);
 					disk.recheck();
-					checkCancelled(signal);
+					checkCancelled(lifetime);
 				} catch (error) {
 					throw savedPointIoFailure(error);
 				}

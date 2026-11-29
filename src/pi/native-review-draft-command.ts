@@ -1,6 +1,7 @@
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
+	ExtensionContext,
 	ExtensionUIContext,
 	SessionEntry,
 } from "@earendil-works/pi-coding-agent";
@@ -14,7 +15,11 @@ import { InputValidationError } from "../domain/input-errors.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { PrivateReviewFormPresenter, PrivateReviewFormRequest } from "../server/private-review-form.ts";
 import { reviewPairingCodeLength } from "../server/private-review-pairing.ts";
-import type { ConfirmReviewPairing } from "../server/private-review-pairing.ts";
+import type {
+	ConfirmReviewPairing,
+	ConfirmViewerReviewPairing,
+	ViewerReviewPairingResult,
+} from "../server/private-review-pairing.ts";
 import type { ExactReviewSession } from "./exact-review-session.ts";
 
 interface PrivateReviewCommand {
@@ -47,8 +52,8 @@ function commandSelection(args: string): ReviewInvocation {
 	}
 }
 
-function currentRecipient(
-	ctx: ReadonlyDeep<ExtensionCommandContext>,
+export function currentReviewRecipient(
+	ctx: ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui" | "signal" | "isIdle" | "sessionManager">>,
 	ui: ReadonlyDeep<ExtensionUIContext>,
 ): () => boolean {
 	const { signal } = ctx;
@@ -72,28 +77,95 @@ function currentRecipient(
 	};
 }
 
-async function withBrowserDialog(
+const activeDialogs = new WeakSet<object>();
+
+type DialogPairing = ConfirmReviewPairing | ConfirmViewerReviewPairing;
+type OpenBrowserReview = (
+	signal: Readonly<AbortSignal>,
+	onPairing: (confirm: DialogPairing) => () => void,
+) => Promise<void>;
+
+export async function withBrowserReviewDialog(
 	ui: ReadonlyDeep<ExtensionUIContext>,
 	origin: Readonly<AbortSignal>,
-	open: (signal: Readonly<AbortSignal>, onPairing: PrivateReviewFormRequest["onPairing"]) => Promise<void>,
+	open: OpenBrowserReview,
+	pairingMode: "once" | "renewable" = "once",
+	isCurrentRecipient: () => boolean = () => true,
+): Promise<void> {
+	if (activeDialogs.has(ui)) {
+		throw new ReviewConflictError("authority");
+	}
+	activeDialogs.add(ui);
+	try {
+		await browserReviewDialog(ui, origin, open, pairingMode, isCurrentRecipient);
+	} finally {
+		activeDialogs.delete(ui);
+	}
+}
+
+async function browserReviewDialog(
+	ui: ReadonlyDeep<ExtensionUIContext>,
+	origin: Readonly<AbortSignal>,
+	open: OpenBrowserReview,
+	pairingMode: "once" | "renewable",
+	isCurrentRecipient: () => boolean,
 ): Promise<void> {
 	const lifetime = new AbortController();
 	const signal = AbortSignal.any([origin, lifetime.signal]);
 	const cancel = () => {
 		lifetime.abort(new ReviewConflictError("authority"));
 	};
-	let confirm: ConfirmReviewPairing | undefined = undefined;
-	const onPairing: PrivateReviewFormRequest["onPairing"] = (confirmCode) => {
+	let confirm: DialogPairing | undefined = undefined;
+	const pending: { confirmation?: Promise<void> } = {};
+	const onPairing = (confirmCode: DialogPairing) => {
 		confirm = confirmCode;
 		return () => {
 			confirm = undefined;
 		};
 	};
 	const mounted = Promise.withResolvers<() => void>();
+	// Pi's inline custom UI dismisses the active selector; viewer pairing must leave it in place.
+	const options = pairingMode === "renewable" ? { overlay: true } : undefined;
 	const dialog = ui.custom<void>((tui, _theme, _keys, done) => {
 		let code = "";
-		let message = "Enter the pairing code from the browser, then press Enter.";
+		const instructions = "Enter the pairing code from the browser, then press Enter.";
+		let message = instructions;
 		let paired = false;
+		const showResult = (result: boolean | undefined) => {
+			paired = result === true;
+			if (result === undefined) {
+				message = instructions;
+				return;
+			}
+			message = paired ? "Browser paired. Continue in the browser." : "Code not matched. Try again.";
+			if (paired && pairingMode === "renewable") {
+				message += "\nTo pair another tab or a reloaded tab, enter its code here.";
+			}
+		};
+		const complete = async (result: Promise<ViewerReviewPairingResult>, confirmCode: DialogPairing | undefined) => {
+			try {
+				const accepted = await result;
+				if (!signal.aborted && confirm === confirmCode && isCurrentRecipient()) {
+					showResult(typeof accepted === "object" ? accepted.isCurrent() || undefined : accepted);
+					tui.requestRender();
+				}
+			} catch (error) {
+				lifetime.abort(error);
+			} finally {
+				delete pending.confirmation;
+			}
+		};
+		// The renewable prompt can close while open and confirmation still hold the native review.
+		if (pairingMode === "renewable") {
+			const dismiss = () => {
+				done();
+			};
+			if (signal.aborted) {
+				dismiss();
+			} else {
+				signal.addEventListener("abort", dismiss, { once: true });
+			}
+		}
 		mounted.resolve(done);
 		return {
 			render: (width) =>
@@ -107,18 +179,33 @@ async function withBrowserDialog(
 					cancel();
 					return;
 				}
-				if (paired || signal.aborted) {
+				if (
+					(paired && pairingMode === "once") ||
+					signal.aborted ||
+					pending.confirmation !== undefined ||
+					!isCurrentRecipient()
+				) {
 					return;
 				}
 				if (matchesKey(input, "enter")) {
-					paired = code.length === reviewPairingCodeLength && confirm?.(code) === true;
-					message = paired ? "Browser paired. Continue in the browser." : "Code not matched. Try again.";
+					const confirmCode = confirm;
+					const result = code.length === reviewPairingCodeLength ? (confirmCode?.(code) ?? false) : false;
 					code = "";
+					if (typeof result === "boolean") {
+						showResult(result);
+					} else {
+						message = "Checking pairing code…";
+						pending.confirmation = complete(result, confirmCode);
+					}
 				} else if (matchesKey(input, "backspace")) {
 					code = code.slice(0, -1);
 				} else {
 					const character = decodeKittyPrintable(input) ?? input;
 					if (code.length < reviewPairingCodeLength && /^[a-fA-F0-9]$/u.test(character)) {
+						if (paired) {
+							paired = false;
+							message = instructions;
+						}
 						code += character.toLowerCase();
 					}
 				}
@@ -126,7 +213,7 @@ async function withBrowserDialog(
 			},
 			dispose: cancel,
 		};
-	});
+	}, options);
 	const done = await Promise.race([mounted.promise, dialog]);
 	try {
 		if (typeof done === "function" && !signal.aborted) {
@@ -134,7 +221,10 @@ async function withBrowserDialog(
 		}
 	} finally {
 		cancel();
-		done?.();
+		await pending.confirmation;
+		if (pairingMode === "once") {
+			done?.();
+		}
 		await dialog;
 	}
 }
@@ -210,7 +300,7 @@ async function runPrivateReview(
 		return;
 	}
 	const { ui } = ctx;
-	const isCurrent = currentRecipient(ctx, ui);
+	const isCurrent = currentReviewRecipient(ctx, ui);
 	const { present } = dependencies;
 	let invocation: ReviewInvocation | undefined = undefined;
 	try {
@@ -230,7 +320,7 @@ async function runPrivateReview(
 				session.requireAnnotationSelection();
 			}
 			const operationId = dependencies.newOperationId();
-			await withBrowserDialog(ui, session.signal, (signal, onPairing) =>
+			await withBrowserReviewDialog(ui, session.signal, (signal, onPairing) =>
 				present(browserRequest(session, invocation, operationId, { signal, onPairing })),
 			);
 		});

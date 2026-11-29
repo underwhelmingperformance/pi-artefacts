@@ -1,0 +1,1108 @@
+import type { OperationId } from "../api/types.ts";
+import type { DraftRequestAuthority } from "../domain/exact-review-draft.ts";
+import { ReviewConflictError } from "../domain/review-journal.ts";
+import type { ReviewReceipt } from "../domain/review-journal.ts";
+import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
+import type { DocumentAnnotationPage } from "../service/document-annotations.ts";
+import { previewResponse } from "./inert-preview.ts";
+import type { PreviewResponse } from "./inert-preview.ts";
+import type { LocalApprovalExchange, LocalApprovalHost } from "./local-approval.ts";
+import { maxPendingReviewTabs, PrivateReviewPairing } from "./private-review-pairing.ts";
+import type {
+	ConfirmViewerReviewPairing,
+	ReviewPairingOffer,
+	ViewerReviewPairingResult,
+} from "./private-review-pairing.ts";
+import { formLength, reviewConflict, revisionConflict } from "./review-form-input.ts";
+import { viewerCommentBodyLimit, viewerCommentInput } from "./viewer-comment-input.ts";
+
+interface ViewerAnnotationSubmission {
+	readonly operationId: OperationId;
+	readonly expectedRevision: number;
+	readonly userComment: string;
+}
+
+interface ViewerAnnotationSession {
+	readonly requireDelivery: (authority?: DraftRequestAuthority) => void;
+	readonly withAnnotationPairingBinding: (effect: () => undefined, authority: DraftRequestAuthority) => Promise<void>;
+	readonly documentAnnotations: (
+		input: { readonly limit: number; readonly cursor?: string },
+		authority: DraftRequestAuthority,
+		present: (page: DocumentAnnotationPage) => undefined,
+	) => Promise<DocumentAnnotationPage>;
+	readonly submitDocument: (input: ViewerAnnotationSubmission, authority: DraftRequestAuthority) => Promise<unknown>;
+	readonly replayDocument: (
+		input: ViewerAnnotationSubmission,
+		authority: DraftRequestAuthority,
+	) => Promise<ReviewReceipt | undefined>;
+}
+
+interface ViewerCommentScope {
+	readonly session: ViewerAnnotationSession;
+	readonly signal: Readonly<AbortSignal>;
+	readonly onPairing: (confirm: ConfirmViewerReviewPairing) => () => void;
+}
+
+export type RunViewerComments = (
+	signal: Readonly<AbortSignal>,
+	use: (scope: ViewerCommentScope) => Promise<void>,
+) => Promise<void>;
+
+export interface ViewerCommentHost extends Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry"> {
+	readonly capability: () => string;
+	readonly newOperationId: () => OperationId;
+	readonly run: RunViewerComments;
+}
+
+interface IssuedOperation {
+	readonly id: OperationId;
+	readonly firstRevision: number;
+	latestRevision: number;
+	submission?: { readonly comment: string; readonly revision: number; outcome: "unknown" | "stale" };
+}
+
+type Input = NonNullable<ReturnType<typeof viewerCommentInput>>;
+type AdmittedInput = Exclude<Input, { readonly action: "prepare" | "start" }>;
+type CloseInput = Extract<Input, { readonly action: "close" }>;
+type AdmissionResult = ViewerCommentScope | "unavailable" | "binding-changed";
+
+interface ViewerCommentAdmission {
+	readonly signal: Readonly<AbortSignal>;
+	readonly stop: (reason: unknown, ticket?: string) => void;
+	readonly share: (scope: ViewerCommentScope) => void;
+	readonly ready: ViewerCompletion<AdmissionResult>;
+	readonly drained: ViewerCompletion<void>;
+	readonly openingDrain: (ticket: string | undefined) => Promise<void> | undefined;
+}
+
+interface ViewerPairingConfirmation {
+	readonly ticket: string;
+	readonly controller: AbortController;
+	readonly drained: Readonly<PromiseWithResolvers<void>>;
+}
+
+interface ViewerOfferRequest {
+	readonly action: "start" | "pair";
+	readonly ticket: string;
+	readonly signal: Readonly<AbortSignal>;
+	readonly cancel: () => void;
+	readonly drained: ViewerCompletion<void>;
+}
+
+interface WaitingPairedRequest {
+	readonly ready: ViewerCompletion<void>;
+	readonly drained: Readonly<PromiseWithResolvers<void>>;
+}
+
+type Failure =
+	| "unavailable"
+	| "invalid"
+	| "conflict"
+	| "stale"
+	| "unverified"
+	| "binding-changed"
+	| "attempt-unavailable";
+type Reply =
+	| { readonly kind: "prepared"; readonly ticket: string }
+	| ({ readonly kind: "pair" } & ReviewPairingOffer)
+	| { readonly kind: "closed" }
+	| { readonly kind: "error"; readonly reason: Failure }
+	| {
+			readonly kind: "page";
+			readonly capability: string;
+			readonly operation: OperationId;
+			readonly revision: number;
+			readonly comments: readonly string[];
+			readonly cursor?: string;
+			readonly saved?: true;
+			readonly newest?: true;
+	  };
+
+const timeoutMs = 2 * 60_000;
+const pageSize = 10;
+
+function jsonReply(status: number, reply: Reply): PreviewResponse {
+	const response = previewResponse(status, JSON.stringify(reply), undefined, "application/json; charset=utf-8");
+	return { ...response, headers: { ...response.headers, "Cross-Origin-Resource-Policy": "same-origin" } };
+}
+
+const unavailable = jsonReply(404, { kind: "error", reason: "unavailable" });
+const conflict = jsonReply(409, { kind: "error", reason: "conflict" });
+const stale = jsonReply(409, { kind: "error", reason: "stale" });
+const invalid = jsonReply(400, { kind: "error", reason: "invalid" });
+const unverified = jsonReply(503, { kind: "error", reason: "unverified" });
+const closed = jsonReply(200, { kind: "closed" });
+const bindingChanged = jsonReply(409, { kind: "error", reason: "binding-changed" });
+const attemptUnavailable = jsonReply(409, { kind: "error", reason: "attempt-unavailable" });
+
+function closeCredential(input: CloseInput): string {
+	return "ticket" in input ? `ticket:${input.ticket}` : `capability:${input.capability}`;
+}
+
+type ViewerCompletionResult<Value> = { readonly value: Value } | { readonly error: Readonly<Error> };
+
+class ViewerCompletion<Value> {
+	// Waiters must be removable while their producer is still draining.
+	readonly #waiters = new Set<(result: ViewerCompletionResult<Value>) => void>();
+	#result: ViewerCompletionResult<Value> | undefined;
+
+	get value(): Value | undefined {
+		return this.#result !== undefined && "value" in this.#result ? this.#result.value : undefined;
+	}
+
+	resolve(value: Value): void {
+		this.#settle({ value });
+	}
+
+	reject(error: Readonly<Error>): void {
+		this.#settle({ error });
+	}
+
+	#settle(result: ViewerCompletionResult<Value>): void {
+		if (this.#result !== undefined) {
+			return;
+		}
+		this.#result = result;
+		for (const complete of this.#waiters) {
+			complete(result);
+		}
+	}
+
+	wait(signal?: Readonly<AbortSignal>): Promise<Value | void> {
+		if (signal?.aborted === true) {
+			return Promise.resolve();
+		}
+		const result = this.#result;
+		if (result !== undefined) {
+			return "value" in result ? Promise.resolve(result.value) : Promise.reject(result.error);
+		}
+		const waiter = Promise.withResolvers<Value | void>();
+		const complete = (settled: ViewerCompletionResult<Value>) => {
+			detach();
+			if ("value" in settled) {
+				waiter.resolve(settled.value);
+			} else {
+				waiter.reject(settled.error);
+			}
+		};
+		const cancel = () => {
+			detach();
+			waiter.resolve();
+		};
+		const detach = () => {
+			this.#waiters.delete(complete);
+			signal?.removeEventListener("abort", cancel);
+		};
+		this.#waiters.add(complete);
+		signal?.addEventListener("abort", cancel, { once: true });
+		return waiter.promise;
+	}
+}
+
+class ViewerCloseAcknowledgements {
+	readonly #pending = new Map<string, ViewerCompletion<true>>();
+	#activeRetries = 0;
+
+	get blocksPreparation(): boolean {
+		return [...this.#pending.values()].filter(({ value }) => value === true).length >= maxPendingReviewTabs;
+	}
+
+	retry(exchange: LocalApprovalExchange, input: Input): Promise<void> | undefined {
+		if (exchange.disconnected.aborted || input.action !== "close") {
+			return undefined;
+		}
+		const acknowledgement = this.#pending.get(closeCredential(input));
+		return acknowledgement === undefined ? undefined : this.#retryResponse(exchange, acknowledgement);
+	}
+
+	async #retryResponse(
+		exchange: LocalApprovalExchange,
+		acknowledgement: Readonly<ViewerCompletion<true>>,
+	): Promise<void> {
+		if (this.#activeRetries >= maxPendingReviewTabs) {
+			await exchange.respond(conflict);
+			return;
+		}
+		this.#activeRetries++;
+		try {
+			const { disconnected } = exchange;
+			if (acknowledgement.value !== true) {
+				await acknowledgement.wait(disconnected);
+			}
+			if (!disconnected.aborted) {
+				await exchange.respond(closed);
+			}
+		} finally {
+			this.#activeRetries--;
+		}
+	}
+
+	async acknowledge(exchange: LocalApprovalExchange, input: CloseInput, drain: Promise<unknown>): Promise<void> {
+		const credential = closeCredential(input);
+		const acknowledgement = new ViewerCompletion<true>();
+		this.#pending.set(credential, acknowledgement);
+		try {
+			try {
+				await drain;
+			} catch (error) {
+				acknowledgement.reject(Error.isError(error) ? error : new Error("Close drain failed", { cause: error }));
+				throw error;
+			}
+			acknowledgement.resolve(true);
+			await exchange.respond(closed);
+		} finally {
+			this.#pending.delete(credential);
+		}
+	}
+}
+
+class PairedViewerComments {
+	readonly #host: ViewerCommentHost;
+	readonly #pairing: PrivateReviewPairing;
+	readonly #lifetime = new AbortController();
+	readonly #deadline: number;
+	readonly #cancelExpiry: () => void;
+	readonly #starting = new Map<string, ViewerOfferRequest>();
+	// Join only the requests that reached this admission, not Starts waiting for it to drain.
+	readonly #offerRequests = new Set<ViewerOfferRequest>();
+	readonly #closeAcknowledgements: ViewerCloseAcknowledgements;
+	#admission: ViewerCommentAdmission | undefined;
+	#confirmation: ViewerPairingConfirmation | undefined;
+	#activeRequest: Promise<void> | undefined;
+	#waitingRequest: WaitingPairedRequest | undefined;
+	#operation: IssuedOperation | undefined;
+	#previous: IssuedOperation | undefined;
+	#retired: readonly (IssuedOperation | undefined)[] = [];
+	#paired: AbortController | undefined;
+	#lastTabClosed = false;
+	readonly #done = new ViewerCompletion<void>();
+
+	constructor(host: ViewerCommentHost, closeAcknowledgements: ViewerCloseAcknowledgements) {
+		this.#host = host;
+		this.#closeAcknowledgements = closeAcknowledgements;
+		this.#pairing = new PrivateReviewPairing(host.capability, "renewable");
+		this.#deadline = host.monotonicNow() + timeoutMs;
+		this.#cancelExpiry = host.scheduleExpiry(() => {
+			this.stop();
+		}, timeoutMs);
+	}
+
+	#beginAdmission(): ViewerCommentAdmission {
+		const lifetime = new AbortController();
+		const ready = new ViewerCompletion<AdmissionResult>();
+		const drained = new ViewerCompletion<void>();
+		let phase: "opening" | "shared" | { readonly cancelledBy: string } = "opening";
+		const admission: ViewerCommentAdmission = {
+			signal: lifetime.signal,
+			stop: (reason, ticket) => {
+				if (lifetime.signal.aborted) {
+					return;
+				}
+				if (phase === "opening" && ticket !== undefined) {
+					phase = { cancelledBy: ticket };
+				}
+				ready.resolve(reviewConflict(reason, "binding") ? "binding-changed" : "unavailable");
+				lifetime.abort(reason);
+			},
+			share: (scope) => {
+				phase = "shared";
+				ready.resolve(scope);
+			},
+			ready,
+			drained,
+			openingDrain: (ticket) =>
+				typeof phase === "object" && phase.cancelledBy === ticket ? drained.wait() : undefined,
+		};
+		this.#admission = admission;
+		void this.#run(admission);
+		return admission;
+	}
+
+	async #run(admission: Readonly<ViewerCommentAdmission>): Promise<void> {
+		try {
+			await this.#host.run(admission.signal, (scope) => this.#use(scope, admission));
+		} catch (error) {
+			if (!admission.signal.aborted) {
+				this.stop(error);
+			}
+		} finally {
+			if (!admission.signal.aborted) {
+				this.stop();
+			}
+			this.#admission = undefined;
+			admission.drained.resolve();
+			if (this.#lifetime.signal.aborted) {
+				this.#done.resolve();
+			}
+		}
+	}
+
+	waitForDone(signal?: Readonly<AbortSignal>): Promise<void> {
+		return this.#done.wait(signal);
+	}
+
+	get bindingChanged(): boolean {
+		return reviewConflict(this.#lifetime.signal.reason, "binding");
+	}
+
+	get lastTabClosed(): boolean {
+		return this.#lastTabClosed;
+	}
+
+	stop(reason: unknown = new ReviewConflictError("authority"), ticket?: string): void {
+		if (this.#lifetime.signal.aborted) {
+			return;
+		}
+		this.#lifetime.abort(reason);
+		this.#cancelExpiry();
+		const admission = this.#admission;
+		if (admission === undefined) {
+			this.#done.resolve();
+			return;
+		}
+		admission.stop(reason, ticket);
+	}
+
+	async #use(scope: ViewerCommentScope, admission: Readonly<ViewerCommentAdmission>): Promise<void> {
+		const ended = Promise.withResolvers<void>();
+		const lifetime = AbortSignal.any([scope.signal, admission.signal]);
+		const finish = () => {
+			if (!admission.signal.aborted) {
+				this.stop(lifetime.reason);
+			}
+			ended.resolve();
+		};
+		if (lifetime.aborted) {
+			finish();
+			return;
+		}
+		const remove = scope.onPairing((code) => this.#confirm(code, scope, lifetime));
+		// Once available to offer and confirm codes, the scope is shared; only its individual requests belong to tabs.
+		admission.share(scope);
+		lifetime.addEventListener("abort", finish, { once: true });
+		try {
+			if (lifetime.aborted) {
+				finish();
+			}
+			await ended.promise;
+			await Promise.all([
+				...this.#pairedDrains(),
+				this.#confirmation?.drained.promise,
+				...this.#offerRequests.values().map(({ drained }) => drained.wait()),
+			]);
+		} finally {
+			lifetime.removeEventListener("abort", finish);
+			remove();
+		}
+	}
+
+	async #confirm(
+		code: string,
+		scope: ViewerCommentScope,
+		lifetime: Readonly<AbortSignal>,
+	): Promise<ViewerReviewPairingResult> {
+		if (this.#confirmation !== undefined) {
+			return undefined;
+		}
+		const ticket = this.#pairing.ticketForCode(code);
+		if (lifetime.aborted || ticket === undefined || this.#hasRequests()) {
+			return false;
+		}
+		const attempt: ViewerPairingConfirmation = {
+			ticket,
+			controller: new AbortController(),
+			drained: Promise.withResolvers(),
+		};
+		this.#confirmation = attempt;
+		const signal = AbortSignal.any([lifetime, attempt.controller.signal]);
+		const authority: DraftRequestAuthority = {
+			signal,
+			requireCurrent: () => {
+				signal.throwIfAborted();
+				this.#requireCurrent(scope);
+			},
+		};
+		const confirmed: { pairing?: AbortController } = {};
+		try {
+			authority.requireCurrent();
+			await scope.session.withAnnotationPairingBinding(() => {
+				authority.requireCurrent();
+				if (this.#hasRequests() || !this.#pairing.confirm(code, ticket)) {
+					return;
+				}
+				confirmed.pairing = new AbortController();
+				this.#paired = confirmed.pairing;
+				for (const request of [...this.#starting.values(), ...this.#offerRequests]) {
+					if (request.ticket !== ticket) {
+						request.cancel();
+					}
+				}
+				this.#retired = [this.#operation, this.#previous];
+				this.#operation = undefined;
+				this.#previous = undefined;
+			}, authority);
+			authority.requireCurrent();
+			const { pairing } = confirmed;
+			return pairing === undefined ? false : { isCurrent: () => this.#paired === pairing };
+		} catch (error) {
+			if (!signal.aborted) {
+				this.stop(error);
+			}
+			return undefined;
+		} finally {
+			this.#confirmation = undefined;
+			attempt.drained.resolve();
+		}
+	}
+
+	#cancelConfirmation(ticket: string | undefined): Promise<void> | undefined {
+		const attempt = this.#confirmation;
+		if (attempt === undefined || attempt.ticket !== ticket) {
+			return undefined;
+		}
+		attempt.controller.abort(new ReviewConflictError("authority"));
+		return attempt.drained.promise;
+	}
+
+	#cancelOffers(ticket: string | undefined): readonly Promise<void>[] {
+		if (ticket === undefined) {
+			return [];
+		}
+		this.#starting.get(ticket)?.cancel();
+		const drains: Promise<void>[] = [];
+		for (const request of this.#offerRequests) {
+			if (request.ticket === ticket) {
+				request.cancel();
+				drains.push(request.drained.wait());
+			}
+		}
+		return drains;
+	}
+
+	#hasRequests(): boolean {
+		return this.#activeRequest !== undefined || this.#waitingRequest !== undefined;
+	}
+
+	#available(): boolean {
+		if (this.#host.monotonicNow() >= this.#deadline) {
+			this.stop();
+		}
+		return !this.#lifetime.signal.aborted;
+	}
+
+	#requireCurrent({ signal, session }: ViewerCommentScope): void {
+		this.#available();
+		this.#lifetime.signal.throwIfAborted();
+		signal.throwIfAborted();
+		session.requireDelivery();
+	}
+
+	async handle(exchange: LocalApprovalExchange, input: Input): Promise<void> {
+		if (!this.#available()) {
+			if (this.#lastTabClosed && input.action === "pair") {
+				await exchange.respond(invalid);
+				return;
+			}
+			await exchange.respond(this.bindingChanged ? bindingChanged : unavailable);
+			return;
+		}
+		if (input.action === "prepare") {
+			const ticket = this.#pairing.prepare(
+				(pending) =>
+					!this.#starting.has(pending) &&
+					!this.#offerRequests.values().some((request) => request.ticket === pending) &&
+					this.#pairing.check(pending).status === "prepared",
+			);
+			await exchange.respond(ticket === undefined ? unavailable : jsonReply(200, { kind: "prepared", ticket }));
+			return;
+		}
+		if (input.action === "start") {
+			await this.#start(exchange, input.ticket);
+			return;
+		}
+		if (input.action === "close" && "ticket" in input && this.#pairing.check(input.ticket).status !== "paired") {
+			if (!this.#pairing.withdraw(input.ticket)) {
+				await exchange.respond(unavailable);
+				return;
+			}
+			await this.#closeTab(exchange, input, input.ticket);
+			return;
+		}
+		if (input.action === "pair") {
+			const { status } = this.#pairing.check(input.ticket);
+			if (status === "prepared" || status === "unknown") {
+				await exchange.respond(invalid);
+				return;
+			}
+		}
+		const admission = this.#admission;
+		if (admission === undefined || admission.signal.aborted) {
+			await exchange.respond(unavailable);
+			return;
+		}
+		// Pending and paired tickets can only exist once admission has shared its scope.
+		const scope = admission.ready.value;
+		if (scope === undefined || typeof scope === "string" || exchange.disconnected.aborted) {
+			await exchange.respond(scope === "binding-changed" ? bindingChanged : unavailable);
+			return;
+		}
+		await this.#handle(exchange, input, admission, scope);
+	}
+
+	#closeTab(
+		exchange: LocalApprovalExchange,
+		input: CloseInput,
+		ticket: string | undefined,
+		pairedDrains: readonly (Promise<void> | undefined)[] = [],
+	): Promise<void> {
+		const admission = this.#admission;
+		const offers = this.#cancelOffers(ticket);
+		const confirmation = this.#cancelConfirmation(ticket);
+		if (this.#paired === undefined && !this.#pairing.hasPendingTickets) {
+			this.#lastTabClosed = true;
+			this.stop(undefined, ticket);
+		} else {
+			this.#cancelIdleAdmission(ticket);
+		}
+		const opening = admission?.openingDrain(ticket);
+		return this.#closeAcknowledgements.acknowledge(
+			exchange,
+			input,
+			Promise.all([...pairedDrains, ...offers, confirmation, opening]),
+		);
+	}
+
+	#cancelIdleAdmission(ticket: string | undefined): void {
+		const admission = this.#admission;
+		if (
+			admission === undefined ||
+			this.#paired !== undefined ||
+			this.#pairing.hasDeliveredOffer ||
+			[...this.#starting.values(), ...this.#offerRequests].some(
+				({ signal, ticket: pending }) => !signal.aborted && this.#canStart(pending),
+			)
+		) {
+			return;
+		}
+		this.#pairing.clearUndeliveredOffers();
+		admission.stop(new ReviewConflictError("authority"), ticket);
+	}
+
+	#pairedDrains(): readonly (Promise<void> | undefined)[] {
+		return [this.#activeRequest, this.#waitingRequest?.drained.promise];
+	}
+
+	#canStart(ticket: string): boolean {
+		const { status } = this.#pairing.check(ticket);
+		return status === "prepared" || status === "pending";
+	}
+
+	async #start(exchange: LocalApprovalExchange, ticket: string): Promise<void> {
+		if (!this.#canStart(ticket) || exchange.disconnected.aborted || this.#starting.has(ticket)) {
+			await exchange.respond(unavailable);
+			return;
+		}
+		const request = this.#offerRequest(exchange, "start", ticket);
+		const { signal } = request;
+		this.#starting.set(ticket, request);
+		const finish = () => {
+			if (this.#starting.get(ticket) === request) {
+				this.#starting.delete(ticket);
+				this.#cancelIdleAdmission(ticket);
+			}
+		};
+		signal.addEventListener("abort", finish, { once: true });
+		let admission: ViewerCommentAdmission | undefined = undefined;
+		try {
+			const previous = this.#admission;
+			const previousOffer = this.#offerRequests
+				.values()
+				.find((offer) => offer.action === "start" && offer.ticket === ticket);
+			const drain = previous?.signal.aborted === true ? previous.drained : previousOffer?.drained;
+			if (drain !== undefined) {
+				await drain.wait(signal);
+				if (signal.aborted || !this.#available() || !this.#canStart(ticket)) {
+					await exchange.respond(this.bindingChanged ? bindingChanged : unavailable);
+					return;
+				}
+			}
+			admission = this.#admission ?? this.#beginAdmission();
+			const scope = await admission.ready.wait(signal);
+			if (scope === undefined || typeof scope === "string" || signal.aborted) {
+				await exchange.respond(scope === "binding-changed" ? bindingChanged : unavailable);
+				return;
+			}
+			await this.#deliverOffer(exchange, scope, admission, request);
+		} catch (error) {
+			if (!signal.aborted && admission?.signal.aborted !== true) {
+				this.stop(error);
+			}
+			await exchange.respond(reviewConflict(error, "binding") ? bindingChanged : unavailable);
+		} finally {
+			signal.removeEventListener("abort", finish);
+			finish();
+		}
+	}
+
+	#offerRequest(
+		exchange: LocalApprovalExchange,
+		action: ViewerOfferRequest["action"],
+		ticket: string,
+	): ViewerOfferRequest {
+		const controller = new AbortController();
+		return {
+			action,
+			ticket,
+			signal: AbortSignal.any([exchange.disconnected, controller.signal]),
+			cancel: () => {
+				controller.abort();
+			},
+			drained: new ViewerCompletion<void>(),
+		};
+	}
+
+	async #deliverOffer(
+		exchange: LocalApprovalExchange,
+		scope: ViewerCommentScope,
+		admission: Readonly<ViewerCommentAdmission>,
+		request: Readonly<ViewerOfferRequest>,
+	): Promise<Readonly<AbortController> | undefined> {
+		const { action, ticket } = request;
+		const signal = AbortSignal.any([scope.signal, admission.signal, request.signal]);
+		if (this.#offerRequests.size >= maxPendingReviewTabs * 2) {
+			await exchange.respond(conflict, signal);
+			return undefined;
+		}
+		const authority: DraftRequestAuthority = {
+			signal,
+			requireCurrent: () => {
+				signal.throwIfAborted();
+				if (this.#admission !== admission || !this.#offerRequests.has(request)) {
+					throw new ReviewConflictError("authority");
+				}
+				this.#requireCurrent(scope);
+			},
+		};
+		this.#offerRequests.add(request);
+		try {
+			authority.requireCurrent();
+			const checked: {
+				paired: AbortController | undefined;
+				delivery: Promise<boolean | { readonly error: unknown }> | undefined;
+			} = { paired: undefined, delivery: undefined };
+			try {
+				await scope.session.withAnnotationPairingBinding(() => {
+					authority.requireCurrent();
+					const current = this.#pairing.check(ticket);
+					if (action === "pair" && current.status === "paired") {
+						checked.paired = this.#paired;
+						return;
+					}
+					const pending = current.status === "pending" ? current.offer : undefined;
+					const offer = action === "start" ? this.#pairing.offer(ticket) : pending;
+					if (offer !== undefined) {
+						// Enqueue under the fence, but confirmation must recheck the binding even for a delivered code.
+						checked.delivery = Promise.try(() =>
+							exchange.respond(jsonReply(200, { kind: "pair", ...offer }), signal),
+						).catch((error: unknown) => ({ error }));
+					}
+				}, authority);
+				authority.requireCurrent();
+			} catch (error) {
+				if (checked.delivery === undefined) {
+					throw error;
+				}
+				if (!signal.aborted) {
+					this.stop(error);
+				}
+			}
+			if (checked.delivery !== undefined) {
+				const sent = await checked.delivery;
+				if (!signal.aborted) {
+					if (typeof sent !== "boolean") {
+						this.stop(sent.error);
+					} else if (sent) {
+						this.#pairing.recordDelivery(ticket);
+					}
+				}
+				return undefined;
+			}
+			if (checked.paired !== undefined) {
+				return checked.paired;
+			}
+			await exchange.respond(action === "start" ? unavailable : invalid, signal);
+		} catch (error) {
+			if (!signal.aborted) {
+				throw error;
+			}
+			await exchange.respond(reviewConflict(signal.reason, "binding") ? bindingChanged : unavailable);
+		} finally {
+			this.#offerRequests.delete(request);
+			request.drained.resolve();
+			if (action === "pair") {
+				this.#cancelIdleAdmission(ticket);
+			}
+		}
+		return undefined;
+	}
+
+	async #handle(
+		exchange: LocalApprovalExchange,
+		input: AdmittedInput,
+		admission: Readonly<ViewerCommentAdmission>,
+		scope: ViewerCommentScope,
+	): Promise<void> {
+		const delivery = AbortSignal.any([scope.signal, admission.signal, exchange.disconnected]);
+		let paired: AbortController | undefined = undefined;
+		let waiting: WaitingPairedRequest | undefined = undefined;
+		let completed: PromiseWithResolvers<void> | undefined = undefined;
+		try {
+			delivery.throwIfAborted();
+			this.#requireCurrent(scope);
+			if (input.action === "close") {
+				await this.#closeRequest(exchange, input, delivery);
+				return;
+			}
+			if (input.action === "pair") {
+				if (this.#pairing.check(input.ticket).status === "pending") {
+					if (this.#offerRequests.values().some(({ action, ticket }) => action === "pair" && ticket === input.ticket)) {
+						await exchange.respond(conflict, delivery);
+						return;
+					}
+					const confirmed = await this.#deliverOffer(
+						exchange,
+						scope,
+						admission,
+						this.#offerRequest(exchange, "pair", input.ticket),
+					);
+					if (confirmed === undefined) {
+						return;
+					}
+					delivery.throwIfAborted();
+					this.#requireCurrent(scope);
+					if (this.#paired !== confirmed) {
+						await exchange.respond(invalid);
+						return;
+					}
+				}
+				if (this.#pairing.check(input.ticket).status !== "paired") {
+					await exchange.respond(invalid);
+					return;
+				}
+			}
+			paired = this.#paired;
+			if (paired === undefined || (input.action !== "pair" && input.capability !== this.#pairing.decision)) {
+				await exchange.respond(unavailable);
+				return;
+			}
+			const signal = AbortSignal.any([delivery, paired.signal]);
+			const authority: DraftRequestAuthority = {
+				signal,
+				requireCurrent: () => {
+					signal.throwIfAborted();
+					this.#requireCurrent(scope);
+				},
+			};
+			if (this.#waitingRequest !== undefined) {
+				await exchange.respond(conflict, signal);
+				return;
+			}
+			if (this.#activeRequest !== undefined) {
+				waiting = { ready: new ViewerCompletion<void>(), drained: Promise.withResolvers<void>() };
+				this.#waitingRequest = waiting;
+				await waiting.ready.wait(signal);
+				authority.requireCurrent();
+				this.#waitingRequest = undefined;
+				waiting.drained.resolve();
+				waiting = undefined;
+			}
+			completed = Promise.withResolvers<void>();
+			this.#activeRequest = completed.promise;
+			await this.#pairedRequest(exchange, scope.session, input, authority);
+		} catch (error) {
+			const changed = reviewConflict(error, "binding");
+			if (
+				!exchange.disconnected.aborted &&
+				(changed || (!admission.signal.aborted && paired?.signal.aborted !== true))
+			) {
+				this.stop(error);
+			}
+			await exchange.respond(changed ? bindingChanged : unavailable, paired?.signal);
+		} finally {
+			if (waiting !== undefined) {
+				this.#waitingRequest = undefined;
+				waiting.drained.resolve();
+			}
+			if (completed !== undefined) {
+				this.#activeRequest = undefined;
+				completed.resolve();
+				this.#waitingRequest?.ready.resolve();
+			}
+		}
+	}
+
+	async #closeRequest(
+		exchange: LocalApprovalExchange,
+		input: CloseInput,
+		signal: Readonly<AbortSignal>,
+	): Promise<void> {
+		const paired = this.#paired;
+		if (
+			paired === undefined ||
+			("ticket" in input
+				? this.#pairing.check(input.ticket).status !== "paired"
+				: input.capability !== this.#pairing.decision)
+		) {
+			await exchange.respond(unavailable, signal);
+			return;
+		}
+		const ticket = this.#pairing.revokePaired();
+		this.#paired = undefined;
+		// Only the journal may recover a submission from a closed tab.
+		this.#operation = undefined;
+		this.#previous = undefined;
+		this.#retired = [];
+		// Another pairing cannot be confirmed until the former pairing's active and queued requests drain.
+		const drains = this.#pairedDrains();
+		paired.abort(new ReviewConflictError("authority"));
+		await this.#closeTab(exchange, input, ticket, drains);
+	}
+
+	async #pairedRequest(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		input: Exclude<AdmittedInput, { readonly action: "close" }>,
+		authority: DraftRequestAuthority,
+	): Promise<void> {
+		if (input.action === "add") {
+			const response = await this.#add(session, input, authority);
+			if (response !== undefined) {
+				await exchange.respond(response, authority.signal);
+				return;
+			}
+		}
+		await this.#page(exchange, session, authority, input);
+	}
+
+	async #add(
+		session: ViewerAnnotationSession,
+		input: Extract<Input, { readonly action: "add" }>,
+		authority: DraftRequestAuthority,
+	): Promise<PreviewResponse | undefined> {
+		const operation = [this.#operation, this.#previous, ...this.#retired].find(
+			(candidate) => candidate?.id === input.operation,
+		);
+		const requested = { operationId: input.operation, expectedRevision: input.revision, userComment: input.comment };
+		if (operation === undefined) {
+			return this.#replay(session, requested, authority);
+		}
+		if (input.revision < operation.firstRevision || input.revision > operation.latestRevision) {
+			return conflict;
+		}
+		operation.submission ??= { comment: input.comment, revision: input.revision, outcome: "unknown" };
+		const { submission } = operation;
+		if (submission.comment !== input.comment || submission.revision !== input.revision) {
+			return conflict;
+		}
+		if (submission.outcome === "stale") {
+			return stale;
+		}
+		try {
+			await session.submitDocument(requested, authority);
+		} catch (error) {
+			if (reviewConflict(error, "binding")) {
+				throw error;
+			}
+			authority.requireCurrent();
+			if (revisionConflict(error)) {
+				submission.outcome = "stale";
+				return stale;
+			}
+			return unverified;
+		}
+		return undefined;
+	}
+
+	async #replay(
+		session: ViewerAnnotationSession,
+		input: ViewerAnnotationSubmission,
+		authority: DraftRequestAuthority,
+	): Promise<PreviewResponse | undefined> {
+		try {
+			const replay = await session.replayDocument(input, authority);
+			authority.requireCurrent();
+			return replay === undefined ? attemptUnavailable : undefined;
+		} catch (error) {
+			if (reviewConflict(error, "binding")) {
+				throw error;
+			}
+			authority.requireCurrent();
+			return reviewConflict(error, "operation") ? attemptUnavailable : unverified;
+		}
+	}
+
+	async #page(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		authority: DraftRequestAuthority,
+		input: Exclude<AdmittedInput, { readonly action: "close" }>,
+	): Promise<void> {
+		let delivery: Promise<boolean> | undefined = undefined;
+		let newest = false;
+		const present = (page: DocumentAnnotationPage): undefined => {
+			authority.requireCurrent();
+			const saved = input.action === "add";
+			if (saved && this.#operation?.id === input.operation) {
+				this.#previous = this.#operation;
+				this.#operation = undefined;
+			}
+			const issued = this.#operation;
+			if (issued?.submission?.outcome === "stale") {
+				this.#previous = issued;
+				this.#operation = undefined;
+			}
+			// A read can be lost. The browser may still have an earlier revision for this operation.
+			this.#operation ??= {
+				id: this.#host.newOperationId(),
+				firstRevision: page.revision,
+				latestRevision: page.revision,
+			};
+			this.#operation.latestRevision = Math.max(this.#operation.latestRevision, page.revision);
+			delivery = exchange.respond(
+				jsonReply(200, {
+					kind: "page",
+					capability: this.#pairing.decision,
+					operation: this.#operation.id,
+					revision: page.revision,
+					comments: page.items.map(({ userComment }) => userComment),
+					...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
+					...(saved ? { saved: true } : {}),
+					...(newest ? { newest: true } : {}),
+				}),
+				authority.signal,
+			);
+		};
+		const cursor = input.action === "read" ? input.cursor : undefined;
+		try {
+			try {
+				await session.documentAnnotations(
+					cursor === undefined ? { limit: pageSize } : { limit: pageSize, cursor },
+					authority,
+					present,
+				);
+			} catch (error) {
+				if (
+					delivery !== undefined ||
+					cursor === undefined ||
+					(!(error instanceof DocumentAnnotationCursorError) && !revisionConflict(error))
+				) {
+					throw error;
+				}
+				authority.requireCurrent();
+				newest = true;
+				await session.documentAnnotations({ limit: pageSize }, authority, present);
+			}
+		} catch (error) {
+			if (delivery === undefined) {
+				if (reviewConflict(error, "binding")) {
+					throw error;
+				}
+				authority.requireCurrent();
+				await exchange.respond(revisionConflict(error) ? conflict : unverified, authority.signal);
+				return;
+			}
+		}
+		await (delivery ?? exchange.respond(unavailable, authority.signal));
+	}
+}
+
+export class ViewerComments {
+	readonly #host: ViewerCommentHost;
+	readonly #origin: string;
+	readonly #authority: string;
+	// The original HTTP response can outlive its admission without keeping native work open.
+	readonly #closeAcknowledgements = new ViewerCloseAcknowledgements();
+	#current: PairedViewerComments | undefined;
+	#preparingAfterClose = false;
+	#bindingChanged = false;
+	#closed = false;
+
+	constructor(origin: string, host: ViewerCommentHost) {
+		this.#host = host;
+		this.#origin = origin;
+		this.#authority = new URL(origin).host;
+	}
+
+	async handle(exchange: LocalApprovalExchange): Promise<void> {
+		if (this.#closed || exchange.method !== "POST") {
+			await exchange.respond(unavailable);
+			return;
+		}
+		const length = formLength(exchange.rawHeaders, this.#authority, this.#origin, viewerCommentBodyLimit);
+		if (length === undefined) {
+			await exchange.respond(unavailable);
+			return;
+		}
+		const body = await exchange.readBody(length);
+		if (this.#closed || exchange.disconnected.aborted || body.length !== length) {
+			await exchange.respond(unavailable);
+			return;
+		}
+		const input = viewerCommentInput(body);
+		if (input === undefined) {
+			await exchange.respond(invalid);
+			return;
+		}
+		const retry = this.#closeAcknowledgements.retry(exchange, input);
+		if (retry !== undefined) {
+			await retry;
+			return;
+		}
+		if (input.action === "prepare" && this.#current?.lastTabClosed === true) {
+			if (this.#preparingAfterClose) {
+				await exchange.respond(conflict);
+				return;
+			}
+			this.#preparingAfterClose = true;
+			try {
+				await this.#current.waitForDone(exchange.disconnected);
+			} finally {
+				this.#preparingAfterClose = false;
+			}
+			if (this.#closed || exchange.disconnected.aborted) {
+				await exchange.respond(unavailable);
+				return;
+			}
+		}
+		if (this.#bindingChanged) {
+			await exchange.respond(bindingChanged);
+			return;
+		}
+		if (input.action === "prepare" && this.#closeAcknowledgements.blocksPreparation) {
+			await exchange.respond(conflict);
+			return;
+		}
+		if (this.#current === undefined && input.action === "prepare") {
+			const review = new PairedViewerComments(this.#host, this.#closeAcknowledgements);
+			this.#current = review;
+			void this.#release(review);
+		}
+		if (this.#current === undefined) {
+			await exchange.respond(input.action === "pair" ? invalid : unavailable);
+			return;
+		}
+		await this.#current.handle(exchange, input);
+	}
+
+	async #release(review: PairedViewerComments): Promise<void> {
+		await review.waitForDone();
+		this.#bindingChanged = review.bindingChanged;
+		this.#current = undefined;
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		this.#current?.stop();
+		await this.#current?.waitForDone();
+	}
+}

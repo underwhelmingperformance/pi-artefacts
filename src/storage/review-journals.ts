@@ -29,7 +29,7 @@ import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { finaliseAtomicText } from "./atomic-file.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
 import { errorCause, LockCancelledError } from "./errors.ts";
-import type { LockScope } from "./kernel-lock.ts";
+import type { LockOptions, LockScope } from "./kernel-lock.ts";
 import type { ManagedDirectory, ManagedDirectoryIo } from "./managed-descendants.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -145,9 +145,13 @@ export class ReviewJournals {
 			});
 	}
 
-	async #open({ kind, scopeId }: ReviewJournalKey, scope: Pick<LockScope, "signal">): Promise<ReviewNamespace> {
+	async #open(
+		{ kind, scopeId }: ReviewJournalKey,
+		scope: Pick<LockScope, "signal">,
+		existingOnly = false,
+	): Promise<ReviewNamespace> {
 		const reviews = this.#root.managedDirectory("reviews", this.#options.directoryIo);
-		const directory = await reviews.child(scopeId, true);
+		const directory = await reviews.child(scopeId, !existingOnly);
 		const names = await directory.names(64);
 		for (const name of names) {
 			if (
@@ -168,9 +172,9 @@ export class ReviewJournals {
 					}
 				}),
 		);
-		const records = await directory.child("records", true);
-		const drafts = await directory.child("drafts", true);
-		if (!(await directory.file("head.json"))) {
+		const records = await directory.child("records", !existingOnly);
+		const drafts = await directory.child("drafts", !existingOnly);
+		if (!existingOnly && !(await directory.file("head.json"))) {
 			// Operation staging starts only after the empty head exists; evidence here means its authority was lost.
 			const rejectEvidence = () => {
 				throw new StorageRecordError(directory.path, new InputValidationError("Missing review owner head"));
@@ -236,12 +240,12 @@ export class ReviewJournals {
 		);
 	}
 
-	#documentSnapshot(namespace: ReviewNamespace): DocumentJournalSnapshot {
+	#documentSnapshot(namespace: ReviewNamespace, existingOnly = false): DocumentJournalSnapshot {
 		const scopeId = namespace.head.scope;
 		return {
 			head: namespace.head,
 			run: (admission, use) =>
-				withReviewLock(this.#root, this.#lockPath(scopeId), admission, async (scope) => {
+				this.#withDocumentLock(scopeId, admission, existingOnly, async (scope) => {
 					await namespace.records.verify();
 					const head = await this.#readHead(namespace.directory, scopeId, scope);
 					return use(
@@ -259,18 +263,27 @@ export class ReviewJournals {
 	async inspectDocumentOperation(
 		owner: ReviewOwner,
 		admission: LockScope,
-		target: Readonly<{ ref: VersionRef; operationId: OperationId }>,
+		{
+			ref,
+			operationId,
+			existingOnly = false,
+		}: Readonly<{
+			ref: VersionRef;
+			operationId: OperationId;
+			existingOnly?: boolean;
+		}>,
 	): Promise<ReviewOperationInspection> {
-		const namespace = await this.#snapshotDocument(owner, admission);
+		const namespace = await this.#snapshotDocument(owner, admission, existingOnly);
+		const snapshot = this.#documentSnapshot(namespace, existingOnly);
 		for await (const { id, value } of this.#history(namespace, admission)) {
-			if (!sameReference(value.ref, target.ref)) {
+			if (!sameReference(value.ref, ref)) {
 				throw new StorageRecordError(id, new InputValidationError("Invalid document annotation history"));
 			}
-			if (value.operation.operationId === target.operationId) {
-				return { snapshot: this.#documentSnapshot(namespace), operation: value.operation };
+			if (value.operation.operationId === operationId) {
+				return { snapshot, operation: value.operation };
 			}
 		}
-		return { snapshot: this.#documentSnapshot(namespace), operation: undefined };
+		return { snapshot, operation: undefined };
 	}
 
 	async inspectDocumentPage(owner: ReviewOwner, admission: LockScope, { limit, continuation }: DocumentPageRequest) {
@@ -279,10 +292,21 @@ export class ReviewJournals {
 		return { snapshot: this.#documentSnapshot(namespace), page };
 	}
 
-	#snapshotDocument(owner: ReviewOwner, admission: LockScope): Promise<ReviewNamespace> {
+	#snapshotDocument(owner: ReviewOwner, admission: LockScope, existingOnly = false): Promise<ReviewNamespace> {
 		const key = this.#key(owner, "document");
 		// Committed records are immutable and remain readable after the owner lock is released.
-		return withReviewLock(this.#root, this.#lockPath(key.scopeId), admission, (scope) => this.#open(key, scope));
+		return this.#withDocumentLock(key.scopeId, admission, existingOnly, (scope) =>
+			this.#open(key, scope, existingOnly),
+		);
+	}
+
+	#withDocumentLock<Value>(
+		scopeId: string,
+		admission: LockScope,
+		existingOnly: boolean,
+		use: (scope: LockScope) => Promise<Value>,
+	): Promise<Value> {
+		return withReviewLock(this.#root, this.#lockPath(scopeId), admission, use, { existingOnly });
 	}
 
 	#key(owner: ReviewOwner, kind: ReviewJournalKind): ReviewJournalKey {
@@ -587,9 +611,10 @@ export function withReviewLock<Value>(
 	path: string,
 	admission: LockScope,
 	use: (scope: LockScope) => Promise<Value>,
+	options: Pick<LockOptions, "existingOnly"> = {},
 ): Promise<Value> {
 	return root.track(admission, async () => {
-		const lock = await root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
+		const lock = await root.locks.acquire(path, admission.signal ? { ...options, signal: admission.signal } : options);
 		const [result] = await Promise.allSettled([Promise.try(() => lock.run(use, admission.signal))]);
 		const [release] = await Promise.allSettled([Promise.try(() => lock.close())]);
 		if (result.status === "rejected") {

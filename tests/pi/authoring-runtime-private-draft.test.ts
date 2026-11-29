@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { appendFile, copyFile, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 
 import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
@@ -18,6 +19,7 @@ import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts"
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
+import { withBrowserReviewDialog } from "../../src/pi/native-review-draft-command.ts";
 import { bindPrivateReviewPresenter, nativeReviewCommands } from "../../src/pi/private-review-commands.ts";
 import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import type { PiSavedPointIo } from "../../src/pi/saved-point-io.ts";
@@ -428,6 +430,43 @@ async function assertAnnotationRoundTrip(
 describe("whole-document annotations", () => {
 	afterEach(closeHosts);
 
+	it("replays a committed Add after its request disconnects without renewing the Pi session", async () => {
+		const fixture = await host();
+		const { selection } = await publish(fixture);
+		const review = await admit(fixture, selection);
+		const request = new AbortController();
+		const firstAccess: DraftRequestAuthority = {
+			signal: request.signal,
+			requireCurrent: () => {
+				request.signal.throwIfAborted();
+			},
+		};
+		const input = { operationId: newOperationId(), expectedRevision: 0, userComment: "Recover the original comment" };
+		const receipt = await review.submitDocument(input, firstAccess);
+		const disconnected = new Error("Browser disconnected before receiving the Add response");
+		request.abort(disconnected);
+		expect(() => {
+			review.requireDelivery(firstAccess);
+		}).toThrow(disconnected);
+		const replay = await review.submitDocument(input, browserAuthority);
+		const page = await review.documentAnnotations({}, browserAuthority);
+		expect({ replay, page }).toStrictEqual({
+			replay: receipt,
+			page: {
+				revision: 1,
+				items: [
+					{
+						id: receipt.annotationId,
+						ref: selection.ref,
+						kind: "document",
+						userComment: input.userComment,
+						submittedFrom: "trusted-shell",
+					},
+				],
+			},
+		});
+	});
+
 	it("submits and replays a comment without using or changing the private draft", async () => {
 		const fixture = await host();
 		const { selection, file, manager } = await publish(fixture);
@@ -566,6 +605,7 @@ describe("whole-document annotations", () => {
 		);
 		const client = fixture.active().connect("private-draft-test");
 		const { version, binding } = await advance(client, selection);
+		await expect(admit(fixture, selection)).rejects.toMatchObject({ name: "ReviewConflictError", kind: "binding" });
 		const nextSelection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref };
 		const current = await admit(fixture, nextSelection);
 		await expect(current.documentAnnotations({}, authority)).resolves.toStrictEqual({ revision: 0, items: [] });
@@ -574,6 +614,40 @@ describe("whole-document annotations", () => {
 			name: "ReviewConflictError",
 			kind: "authority",
 		});
+	});
+
+	it("refuses an admitted review after an unrecorded binding advance in another Pi runtime", async () => {
+		const fixture = await host();
+		const { selection, file, manager } = await publish(fixture);
+		const [root] = fixture.roots;
+		assert.ok(root !== undefined);
+		const other = await host({ storageRoot: root.path, initialManager: () => SessionManager.open(file) });
+		other.controls.persistentAppendFailure = new Error("Leave the publication unrecorded");
+		const review = await admit(fixture, selection);
+		await expect(review.documentAnnotations({}, browserAuthority)).resolves.toStrictEqual({ revision: 0, items: [] });
+		const leaf = manager.getLeafId();
+		const transcript = await readFile(file, "utf8");
+		const { registry, binding } = await advance(other.active().connect("private-draft-test"), selection);
+		expect({ registry, leaf: manager.getLeafId(), transcript: await readFile(file, "utf8") }).toStrictEqual({
+			registry: { status: "pending", recordId: registry.recordId, reason: "append-failed" },
+			leaf,
+			transcript,
+		});
+
+		// The review can still prove its Pi point; only the binding fence knows about the advance.
+		review.requireDelivery(browserAuthority);
+		await expect(review.documentAnnotations({}, browserAuthority)).rejects.toMatchObject({
+			name: "ReviewConflictError",
+			kind: "binding",
+		});
+
+		await expect(fixture.active().connect("private-draft-test").bindings()).resolves.toStrictEqual([binding]);
+		assert.throws(
+			() => {
+				review.requireDelivery(browserAuthority);
+			},
+			{ name: "ReviewConflictError", kind: "binding" },
+		);
 	});
 
 	it("compares annotation revisions and replays an older submission without adding a second comment", async () => {
@@ -613,6 +687,188 @@ describe("whole-document annotations", () => {
 
 describe("exact-point private draft runtime", () => {
 	afterEach(closeHosts);
+
+	it.each([
+		{ tuiMode: "regular", firstDrain: "native" },
+		{ tuiMode: "fullscreen", firstDrain: "confirmation" },
+	] as const)(
+		"dismisses the withdrawn viewer overlay before native work drains in $tuiMode mode",
+		async ({ tuiMode, firstDrain }) => {
+			const fixture = await host();
+			const { session } = fixture.runtime;
+			session.sessionManager.appendMessage({ role: "user", content: "Original conversation", timestamp: 1 });
+			const terminal = captureTerminal(100, 45);
+			const mode = new InteractiveMode(fixture.runtime, {
+				terminal: terminal.terminal,
+				tuiMode,
+				initialThemeSetting: "dark",
+			});
+			try {
+				await mode.init();
+				const { ui: releasedUi } = session.extensionRunner.createCommandContext();
+				const render = Promise.withResolvers<() => void>();
+				let dismissals = 0;
+				const ui: typeof releasedUi = {
+					...releasedUi,
+					custom: (factory, options) =>
+						releasedUi.custom((tui, theme, keys, done) => {
+							render.resolve(() => {
+								tui.renderNow(true);
+							});
+							return factory(tui, theme, keys, (result) => {
+								dismissals += 1;
+								done(result);
+							});
+						}, options),
+				};
+				const tree = terminal.frame((text) => text.includes("Session Tree"));
+				for (const key of "/tree\r") {
+					terminal.input(key);
+				}
+				await tree;
+				const search = terminal.frame((text) => text.includes("Type to search: tree-"));
+				terminal.input("tree-");
+				await search;
+
+				const origin = new AbortController();
+				const pairingCode = "f83a91de";
+				const release = {
+					native: Promise.withResolvers<void>(),
+					confirmation: Promise.withResolvers<void>(),
+				};
+				const isCurrent = vi.fn<() => boolean>(() => true);
+				const confirm = vi.fn<(code: string) => Promise<{ isCurrent: () => boolean }>>(async () => {
+					await release.confirmation.promise;
+					return { isCurrent };
+				});
+				const listening = Promise.withResolvers<void>();
+				const aborted = Promise.withResolvers<void>();
+				const shown = terminal.frame((text) => text.includes("Private review in browser"));
+				const dialog = withBrowserReviewDialog(
+					ui,
+					origin.signal,
+					async (signal, onPairing) => {
+						signal.addEventListener(
+							"abort",
+							() => {
+								aborted.resolve();
+							},
+							{ once: true },
+						);
+						const remove = onPairing(confirm);
+						listening.resolve();
+						await aborted.promise;
+						await release.native.promise;
+						remove();
+					},
+					"renewable",
+				);
+				try {
+					await Promise.race([
+						Promise.all([shown, listening.promise]),
+						dialog.then(unexpectedCompletion("Pi did not show viewer pairing")),
+					]);
+					const masked = terminal.frame((text) => text.includes("8 of 8 characters entered"));
+					for (const key of pairingCode) {
+						terminal.input(key);
+					}
+					await expect(masked).resolves.not.toContain(pairingCode);
+					terminal.input("\r");
+					expect(confirm.mock.calls).toStrictEqual([[pairingCode]]);
+					origin.abort(new ReviewConflictError("authority"));
+					await aborted.promise;
+					const probe = "focus-probe";
+					for (const key of probe) {
+						terminal.input(key);
+					}
+					const renderNow = await render.promise;
+					const frame = terminal.frame(() => true);
+					renderNow();
+					const restored = await frame;
+					expect({
+						overlayVisible: restored.includes("Private review in browser"),
+						selectorFocused: restored.includes(`Type to search: tree-${probe}`),
+					}).toStrictEqual({ overlayVisible: false, selectorFocused: true });
+
+					const reopen = vi.fn<() => Promise<void>>(() => Promise.resolve());
+					const openAnotherReview = () =>
+						withBrowserReviewDialog(ui, new AbortController().signal, reopen, "renewable");
+					const expectOwned = () =>
+						expect(openAnotherReview()).rejects.toMatchObject({
+							name: "ReviewConflictError",
+							kind: "authority",
+						});
+					await expectOwned();
+					release[firstDrain].resolve();
+					await setImmediate();
+					await expectOwned();
+
+					release.native.resolve();
+					release.confirmation.resolve();
+					await dialog;
+					await openAnotherReview();
+					expect({
+						dismissals,
+						reopened: reopen.mock.calls.length,
+						lateConfirmation: isCurrent.mock.calls.length,
+					}).toStrictEqual({ dismissals: 2, reopened: 1, lateConfirmation: 0 });
+				} finally {
+					origin.abort();
+					release.native.resolve();
+					release.confirmation.resolve();
+					await dialog;
+				}
+			} finally {
+				mode.stop();
+			}
+		},
+	);
+
+	it.each(["before factory", "before mount"] as const)(
+		"does not mount the renewable viewer overlay after cancellation %s",
+		async (cancelAt) => {
+			const fixture = await host();
+			const mode = new InteractiveMode(fixture.runtime, {
+				terminal: captureTerminal(100, 45).terminal,
+				tuiMode: "regular",
+				initialThemeSetting: "dark",
+			});
+			try {
+				await mode.init();
+				const { ui: releasedUi } = fixture.runtime.session.extensionRunner.createCommandContext();
+				const origin = new AbortController();
+				const cancel: Partial<Record<typeof cancelAt, () => void>> = {
+					[cancelAt]: () => {
+						origin.abort();
+					},
+				};
+				const open = vi.fn<() => Promise<void>>(() => Promise.resolve());
+				let mounted = false;
+				const ui: typeof releasedUi = {
+					...releasedUi,
+					custom: (factory, options) =>
+						releasedUi.custom(
+							(tui, theme, keys, done) => {
+								cancel["before factory"]?.();
+								const component = factory(tui, theme, keys, done);
+								cancel["before mount"]?.();
+								return component;
+							},
+							{
+								...options,
+								onHandle: () => {
+									mounted = true;
+								},
+							},
+						),
+				};
+				await withBrowserReviewDialog(ui, origin.signal, open, "renewable");
+				expect({ mounted, opened: open.mock.calls.length }).toStrictEqual({ mounted: false, opened: 0 });
+			} finally {
+				mode.stop();
+			}
+		},
+	);
 
 	it.each(["regular", "fullscreen"] as const)(
 		"reuses an exact browser Save without writing its text to Pi in %s mode",
@@ -989,9 +1245,12 @@ describe("exact-point private draft runtime", () => {
 		},
 	);
 
-	it.each(["binding", "point"] as const)(
-		"closes the idle form after a %s change without a browser request",
-		async (kind) => {
+	it.each([
+		{ kind: "binding", expectedConflict: "binding" },
+		{ kind: "point", expectedConflict: "authority" },
+	] as const)(
+		"closes the idle form after a $kind change without a browser request",
+		async ({ kind, expectedConflict }) => {
 			const browser = captureBrowserForm();
 			const { fixture, session } = await nativeHost({ presentPrivateReviewForm: browser.present });
 			const { selection } = await publish(fixture);
@@ -1041,6 +1300,9 @@ describe("exact-point private draft runtime", () => {
 						leafChanged: true,
 						aborted: true,
 					});
+					const reason: unknown = form.signal.reason;
+					assert.ok(reason instanceof ReviewConflictError);
+					expect(reason.kind).toBe(expectedConflict);
 				} finally {
 					browser.finish();
 					await command;
@@ -1098,6 +1360,34 @@ describe("exact-point private draft runtime", () => {
 		} finally {
 			mode.stop();
 		}
+	});
+
+	it("cancels viewer review admission while the saved-point descriptor drains", async () => {
+		const gate = holdSavedPointClose();
+		const { fixture, session } = await nativeHost({ pointIo: gate.pointIo });
+		const { selection } = await publish(fixture);
+		const controller = new AbortController();
+		const use = vi.fn<() => Promise<void>>(() => Promise.resolve());
+		gate.hold();
+		const review = nativeReviewCommands(fixture.active()).run(
+			session.extensionRunner.createCommandContext(),
+			selection,
+			() => true,
+			use,
+			controller.signal,
+		);
+		const outcome = Promise.allSettled([review]);
+		try {
+			await Promise.race([
+				gate.descriptorClosing,
+				review.then(unexpectedCompletion("Pi did not read the saved point")),
+			]);
+			controller.abort(new ReviewConflictError("authority"));
+		} finally {
+			gate.release();
+			await outcome;
+		}
+		expect(use).not.toHaveBeenCalled();
 	});
 
 	it.each(["initial admission", "draft read"] as const)(

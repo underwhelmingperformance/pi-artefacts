@@ -45,6 +45,7 @@ function handoffFixture() {
 					reply("opened", url);
 					done();
 					queueMicrotask(() => {
+						child.emit("exit", 0);
 						child.emit("close", 0);
 					});
 				},
@@ -56,7 +57,12 @@ function handoffFixture() {
 	return host;
 }
 
-async function reviewTarget(fixture: ReadonlyDeep<Pick<ReviewHost, "active" | "runtime">>) {
+async function reviewTarget(
+	fixture: ReadonlyDeep<Pick<ReviewHost, "active" | "runtime">>,
+	phase: "initial" | "source-only",
+) {
+	const html = "<p>Authored content</p>";
+	const entry = phase === "source-only" ? html.padEnd(262_145, " ") : html;
 	const { sessionManager } = fixture.runtime.session;
 	sessionManager.appendMessage({ role: "user", content: "Start the private review fixture", timestamp: 1 });
 	const client = fixture.active().connect("browser-review-test");
@@ -71,7 +77,10 @@ async function reviewTarget(fixture: ReadonlyDeep<Pick<ReviewHost, "active" | "r
 			versionDescription: "First version",
 			source: {
 				kind: "files",
-				files: [{ path: "index.html", content: { kind: "utf8", text: "<p>Authored content</p>" } }],
+				files: [
+					{ path: "index.html", content: { kind: "utf8", text: entry } },
+					{ path: "notes.txt", content: { kind: "utf8", text: "Published notes" } },
+				],
 			},
 		},
 		{ operationId: newOperationId() },
@@ -88,13 +97,14 @@ async function reviewTarget(fixture: ReadonlyDeep<Pick<ReviewHost, "active" | "r
 async function run(): Promise<void> {
 	const [tuiMode, scratch, phase] = process.argv.slice(2);
 	assert.ok(tuiMode === "regular" || tuiMode === "fullscreen");
-	assert.ok(scratch !== undefined && (phase === "initial" || phase === "resume"));
+	assert.ok(scratch !== undefined && (phase === "initial" || phase === "source-only" || phase === "resume"));
 	const root = await realpath(scratch);
 	const file = join(root, "review.jsonl");
 	const agentDir = join(root, "agent");
 	await mkdir(agentDir, { recursive: true });
 	const diagnostics: string[] = [];
 	let pairingDisplayed = false;
+	let watchPairingEntry = false;
 	const fixture = await authoringRuntimeFixture({
 		workspaceDirectory: root,
 		initialManager: () => {
@@ -143,6 +153,13 @@ async function run(): Promise<void> {
 			write: (data) => {
 				writes.push(data);
 				terminal.terminal.write(data);
+				if (data.includes("Enter the pairing code from the browser, then press Enter.")) {
+					pairingDisplayed = false;
+				}
+				if (watchPairingEntry && data.includes("Pairing code: 1 of 8 characters entered")) {
+					watchPairingEntry = false;
+					reply("pairing-entry", true);
+				}
 				if (!pairingDisplayed && data.includes("Browser paired. Continue in the browser.")) {
 					pairingDisplayed = true;
 					reply("paired", true);
@@ -164,7 +181,7 @@ async function run(): Promise<void> {
 	try {
 		await mode.init();
 		const { sessionManager } = fixture.runtime.session;
-		const selection = phase === "initial" ? await reviewTarget(fixture) : undefined;
+		const selection = phase === "resume" ? undefined : await reviewTarget(fixture, phase);
 		if (phase === "resume") {
 			const leaf = sessionManager.getLeafEntry();
 			assert.ok(leaf?.type === "custom" && leaf.customType === "fixture-review-sibling");
@@ -174,6 +191,9 @@ async function run(): Promise<void> {
 		process.on("message", (message: unknown) => {
 			if (typeof message === "string") {
 				terminal.input(message);
+			}
+			if (typeof message === "object" && message !== null && "watchPairingEntry" in message) {
+				watchPairingEntry = true;
 			}
 			if (phase === "initial" && typeof message === "object" && message !== null && "persistSibling" in message) {
 				const leaf = sessionManager.getLeafEntry();
@@ -199,14 +219,32 @@ async function run(): Promise<void> {
 						fixture.errors.length === 0 &&
 						JSON.stringify(fixture.runtime.session.sessionManager.getEntries()) === entries &&
 						!writes.join("").includes("Private notes") &&
-						!writes.join("").includes("Submitted annotation"),
+						!writes.join("").includes("Submitted annotation") &&
+						!writes.join("").includes("Local annotation"),
 				);
 			} catch {
 				reply("checked", false);
 			}
 		};
+		const openPreview = async (message: unknown): Promise<void> => {
+			if (selection === undefined || typeof message !== "object" || message === null || !("openPreview" in message)) {
+				return;
+			}
+			try {
+				const client = fixture.active().connect("browser-viewer-test");
+				const receipt = await client.open({
+					target: { kind: "binding", bindingId: selection.bindingId },
+					viewer: "static",
+					launch: true,
+				});
+				reply("preview-ready", receipt.launch === "opened");
+			} catch {
+				reply("preview-ready", false);
+			}
+		};
 		process.on("message", (message: unknown) => {
 			void check(message);
+			void openPreview(message);
 		});
 		reply("ready", selection === undefined ? true : JSON.stringify(selection));
 		await mode.run();

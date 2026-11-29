@@ -33,7 +33,7 @@ export interface LocalApprovalExchange {
 	readonly rawHeaders: readonly string[];
 	readonly disconnected: Readonly<AbortSignal>;
 	readonly readBody: (length: number) => Promise<string>;
-	readonly respond: (response: LocalApprovalResponse) => Promise<boolean>;
+	readonly respond: (response: LocalApprovalResponse, signal?: Readonly<AbortSignal>) => Promise<boolean>;
 }
 
 export type LocalApprovalListener = (handler: (exchange: LocalApprovalExchange) => Promise<void>) => Promise<{

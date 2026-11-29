@@ -970,6 +970,20 @@ gallery from the current session context after a transition that revoked the URL
 
 ## Inert exact-version preview
 
+In interactive Pi, open the static viewer for a binding to see its selected published version and the **Comment**
+control. The viewer starts in Preview when it can render the artefact. Choose **Comment** to write about the whole
+artefact, or expand **Comments** to read local comments. On first use, enter the browser's pairing code in Pi and
+continue in the same tab. The composer shows the published title and version. **Add comment** saves locally. It does not
+send feedback, change a private draft or start a model turn. **Close review** ends the paired review and leaves the
+preview open. An open by version reference alone is read-only because it does not select a binding.
+
+The viewer keeps each pending Add in memory. When session storage is available, it also keeps the text and operation
+identity there until Pi confirms the result or the user chooses a new submission. The record includes no pairing
+credentials. Without session storage, saving and exact retry still work in the open tab. If a save is unverified, the
+viewer warns when a reload would lose the attempt. After a reload with a retained attempt, pair again and retry the same
+Add. Pi can recover a committed result from the checked journal after in-memory retry state expires. If Pi cannot verify
+the original attempt, check **Comments** before choosing **Use a new submission**.
+
 The Pi package and embedded hosts using `registerNativePiAuthoring` expose the `artefact` tool action `open` with
 `viewer: "static"` and a `binding` or exact `version` target. A binding selects its checked published version, not the
 global head or a dirty draft. Admission captures the current session, branch and runtime generation synchronously and
@@ -1062,9 +1076,10 @@ Forward, supersedes earlier-source reads. If an opening-version file cannot be l
 from earlier source, the comparison viewer keeps the displayed source and offers an ordinary link for each unresolved
 file. A successful inline retry clears only its own recovery link. After a failed Back or Forward, comparison is
 unavailable while the URL selects a different file from the viewer's retained selection. Returning to the displayed file
-dismisses only the failed selection. Viewers with JavaScript but without an earlier-source control instead open the
-requested page automatically when an inline file load fails. Loading earlier source does not switch modes or create or
-replace the inert frame.
+dismisses only the failed selection. A reviewable viewer keeps its current page on an inline file-load failure. If Back
+or Forward fails, **Retry source selection** fetches the file at the current URL without discarding comment state. Other
+enhanced viewers without an earlier-source control open the requested page automatically when an inline load fails.
+Loading earlier source does not switch modes or create or replace the inert frame.
 
 The source view colours basic tokens in HTML, SVG, CSS, JavaScript and JSON. It uses the file's media type, does not
 highlight embedded languages and treats template strings as single tokens. Markdown and plain text remain uncoloured.
@@ -1090,22 +1105,26 @@ selection returns to source. Cross-version semantic relocation, active preview, 
 last-good rendering remain separate work.
 
 Each preview binds one ephemeral IPv4 loopback listener. A fresh random 256-bit capability covers the opening version
-and at most one earlier entry source for the listener's lifetime. Only exact GET targets and one exact numeric Host are
-accepted. File selection admits only precomputed `?file=N` viewer and escaped-source fragment targets for the opening
-version. The optional earlier-source route serves only the admitted predecessor's entry. Filenames never become request
-paths. Other queries, encoded aliases, absolute request targets and other methods fail closed. A page contains only its
-selected file, not templates for the entire publication. Escaped fragments are retained once per file; pages are
-assembled on demand and selecting files requires no storage reads or browser-side corpus cache. The URL is a bearer
-capability for **inert source and its limited rendition**, not a grant of execution. Keep it private; there is no
-ordinary-browser attestation, cookie, CORS API or execution activation parameter.
+and at most one earlier entry source for the listener's lifetime. Every request must use the exact numeric Host. The
+listener serves the viewer, escaped source and inert rendition on exact GET targets. File selection admits only
+precomputed `?file=N` targets for the opening version. The optional earlier-source route serves only the admitted
+predecessor's entry. Filenames never become request paths. The listener rejects other queries, encoded aliases and
+absolute request targets. A page contains only its selected file. The listener retains escaped fragments once per file
+and assembles pages on demand. Selecting files requires no storage reads or browser-side corpus cache.
+
+An eligible binding viewer also accepts bounded, same-origin form POSTs on its capability-scoped comments route. The
+trusted controls use that route for pairing, local submissions, reads and review closure. The route returns JSON. The
+viewer URL authorises reading **inert source and its limited rendition**. It does not grant review or execution
+authority. Pi confirms the browser's pairing code before the tab can read or submit comments. Keep the viewer URL
+private. The listener uses no cookie, CORS API or execution activation parameter.
 
 All application responses use `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
-`X-Content-Type-Options: nosniff`. Success is UTF-8 HTML; errors are fixed UTF-8 plain text, never authored data. The
-viewer CSP is `default-src 'none'` with only exact SHA-256 hashes for the fixed build-owned controller and stylesheet,
-`connect-src 'self'`, `base-uri 'none'`, `form-action 'none'` and `frame-ancestors 'none'`. Its `frame-src` admits only
-the exact rendition route. The controller can retrieve only the finite same-origin escaped-source inventory. It
-validates the fixed wrapper/token grammar before attaching a fragment. The source region never renders authored markup.
-There is no content bridge or host API. Fragment and error policies retain
+`X-Content-Type-Options: nosniff`. Source, viewer and rendition GETs return UTF-8 HTML. Their error bodies use fixed
+UTF-8 plain text without authored data. The viewer CSP is `default-src 'none'` with exact SHA-256 hashes for the fixed
+build-owned controller and stylesheet, `connect-src 'self'`, `base-uri 'none'`, `form-action 'none'` and
+`frame-ancestors 'none'`. Its `frame-src` admits only the exact rendition route. The source controller validates the
+fixed wrapper and token grammar before attaching any escaped fragment. The source region never renders authored markup.
+The inert rendition has no content bridge or host API. Fragment and error policies retain
 `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox`, so direct fragment
 navigation is opaque and script-free.
 

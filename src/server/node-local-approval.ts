@@ -15,7 +15,7 @@ import type {
 
 type ApprovalIncoming = Readonly<Pick<IncomingMessage, "method" | "url" | "iterator">> & {
 	readonly rawHeaders: readonly string[];
-	readonly socket: Readonly<Pick<Socket, "destroyed" | "off" | "once">>;
+	readonly socket: Readonly<Pick<Socket, "destroy" | "destroyed" | "off" | "once">>;
 };
 type ApprovalOutgoing = Readonly<
 	Pick<
@@ -41,6 +41,11 @@ function approvalExchange(request: ApprovalIncoming, response: ApprovalOutgoing)
 	};
 	const onFinish = () => {
 		complete(true);
+	};
+	const cancelDelivery = () => {
+		if (!response.writableFinished && !request.socket.destroyed) {
+			request.socket.destroy();
+		}
 	};
 	// A pipelined response can lose its socket before the response has been assigned to it.
 	request.socket.once("close", onClose);
@@ -69,17 +74,25 @@ function approvalExchange(request: ApprovalIncoming, response: ApprovalOutgoing)
 			}
 			return offset === length ? body.toString("latin1") : "";
 		},
-		respond: ({ status, headers, body }) => {
-			if (!disconnected.signal.aborted && !response.headersSent && !response.destroyed) {
-				response.writeHead(status, { ...headers, "Content-Length": Buffer.byteLength(body, "utf8") });
-				response.end(body);
+		respond: async ({ status, headers, body }, signal) => {
+			signal?.addEventListener("abort", cancelDelivery, { once: true });
+			try {
+				if (signal?.aborted === true) {
+					cancelDelivery();
+				}
+				if (!request.socket.destroyed && !response.headersSent && !response.destroyed) {
+					response.writeHead(status, { ...headers, "Content-Length": Buffer.byteLength(body, "utf8") });
+					response.end(body);
+				}
+				return await finished.promise;
+			} finally {
+				signal?.removeEventListener("abort", cancelDelivery);
 			}
-			return finished.promise;
 		},
 	};
 }
 
-async function listenNodeLocalApproval(
+export async function listenNodeLocalApproval(
 	handler: Parameters<LocalApprovalListener>[0],
 	Failure: LocalApprovalFailure,
 ): ReturnType<LocalApprovalListener> {

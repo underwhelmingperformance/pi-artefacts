@@ -5,7 +5,6 @@ import type {
 	ExactReviewDraftState,
 } from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
-import { ReviewConflictError } from "../domain/review-journal.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
 import type { DocumentAnnotationPage } from "../service/document-annotations.ts";
 import { approvalResponse } from "./local-approval-view.ts";
@@ -26,6 +25,7 @@ import {
 } from "./private-review-form-view.ts";
 import { PrivateReviewPairing, reviewFormPath } from "./private-review-pairing.ts";
 import type { ConfirmReviewPairing } from "./private-review-pairing.ts";
+import { formLength, formValue, revisionConflict } from "./review-form-input.ts";
 
 export type PrivateReviewFormAction =
 	| { readonly kind: "save" | "annotate"; readonly userComment: string }
@@ -109,27 +109,6 @@ interface IssuedRevision {
 type RenderResponse = () => LocalApprovalResponse;
 type StartResponse = (render: RenderResponse, onStart?: (response: LocalApprovalResponse) => void) => undefined;
 
-function formLength(headers: readonly string[], host: string, origin: string, maximum: number): number | undefined {
-	const index = headers.findIndex(
-		(header, position) => position % 2 === 0 && header.toLowerCase() === "content-length",
-	);
-	const length = index === -1 ? undefined : headers[index + 1];
-	if (length === undefined || !/^[1-9][0-9]{0,5}$/u.test(length) || Number(length) > maximum) {
-		return undefined;
-	}
-	return headersMatch(headers, {
-		host,
-		origin,
-		"content-type": "application/x-www-form-urlencoded",
-		"content-length": length,
-		"transfer-encoding": undefined,
-		"content-encoding": undefined,
-		expect: undefined,
-	})
-		? Number(length)
-		: undefined;
-}
-
 function parseAction(
 	body: string,
 	initial: PrivateReviewFormRequest["initial"],
@@ -156,37 +135,10 @@ function parseAction(
 	}
 }
 
-function formValue(body: string, prefix: string): string | undefined {
-	if (!body.startsWith(prefix)) {
-		return undefined;
-	}
-	const value = body.slice(prefix.length);
-	if (/[^a-zA-Z0-9*_.+%-]/u.test(value)) {
-		return undefined;
-	}
-	try {
-		return decodeURIComponent(value.replaceAll("+", " "));
-	} catch (error) {
-		if (error instanceof URIError) {
-			return undefined;
-		}
-		throw error;
-	}
-}
-
 function sameAction(left: PrivateReviewFormAction, right: PrivateReviewFormAction): boolean {
 	return left.kind === "discard"
 		? right.kind === "discard"
 		: right.kind === left.kind && left.userComment === right.userComment;
-}
-
-function revisionConflict(error: unknown): boolean {
-	const seen = new Set<AggregateError>();
-	while (error instanceof AggregateError && !seen.has(error)) {
-		seen.add(error);
-		error = error.cause;
-	}
-	return error instanceof ReviewConflictError && error.kind === "revision";
 }
 
 function privateReviewFailure(reason: unknown): Error {

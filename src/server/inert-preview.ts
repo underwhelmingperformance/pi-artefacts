@@ -12,6 +12,7 @@ import { StaticHtmlError, transformStaticHtml } from "../export/static-html.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
 import { sourceViewScript, sourceViewStylesheet } from "./source-view.ts";
+import { viewerCommentsMarkup, viewerCommentsScript, viewerCommentsStylesheet } from "./viewer-comments-view.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	readonly files: readonly {
@@ -70,6 +71,7 @@ type PreviewRouteResult = LoopbackResponse | Promise<LoopbackResponse>;
 type InertPreviewDependencies = CheckedPublishedReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
+	readonly comments?: (path: string, origin: string) => void;
 } & (
 		| { readonly listen: LoopbackListener; readonly previousSource?: undefined }
 		| { readonly listen: LoopbackListener<PreviewRouteResult>; readonly previousSource: PreviousSource }
@@ -119,6 +121,10 @@ function notFound(): PreviewResponse {
 
 const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
+const reviewStylesheet = `${sourceViewStylesheet}\n${viewerCommentsStylesheet}`;
+const reviewScript = `${sourceViewScript}\n${viewerCommentsScript}`;
+const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
+const reviewScriptHash = createHash("sha256").update(reviewScript).digest("base64");
 
 type FileSource =
 	| { readonly kind: "text"; readonly html: string }
@@ -194,7 +200,11 @@ type InertRendition =
 async function readPublication(
 	ref: VersionRef,
 	reader: CheckedPublishedReader,
-): Promise<{ readonly sources: readonly PublishedSource[]; readonly rendition: InertRendition }> {
+): Promise<{
+	readonly title: string;
+	readonly sources: readonly PublishedSource[];
+	readonly rendition: InertRendition;
+}> {
 	const snapshot = await reader.readPublished({
 		ref: { ...ref },
 		limitBytes: DEFAULT_FILE_INPUT_LIMITS.versionBytes,
@@ -219,12 +229,13 @@ async function readPublication(
 		.map(({ info, data }) => ({ info, content: checkedSource(data, info, highlighter) }));
 	try {
 		const document = await transformStaticHtml({ version, files: checkedFiles, truncated: false });
-		return { sources, rendition: { kind: "available", html: document.html } };
+		return { title: version.title, sources, rendition: { kind: "available", html: document.html } };
 	} catch (error) {
 		if (!(error instanceof StaticHtmlError)) {
 			throw error;
 		}
 		return {
+			title: version.title,
 			sources,
 			rendition: {
 				kind: "unavailable",
@@ -308,7 +319,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		throw new InertPreviewError(parsed.error.message);
 	}
 	const ref = parsed.value;
-	const { previousSource } = dependencies;
+	const { comments, previousSource } = dependencies;
 	let previous: VersionRef | undefined = undefined;
 	if (previousSource !== undefined) {
 		const candidate = parseVersionRef(previousSource.ref);
@@ -317,7 +328,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		}
 		previous = candidate.value;
 	}
-	const { sources, rendition } = await readPublication(ref, dependencies);
+	const { title, sources, rendition } = await readPublication(ref, dependencies);
 	const capability = dependencies.capability();
 	if (!/^[0-9a-f]{64}$/u.test(capability)) {
 		throw new InertPreviewError("Invalid preview capability.");
@@ -415,7 +426,25 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				? ""
 				: `<p><a id="previous-source-link" href="${previousPagePath}" data-source-url="${previousPath}">Open version ${previous.version} entry source</a><button type="button" id="previous-source" data-version="${previous.version}" aria-describedby="previous-source-help" hidden>Read version ${previous.version} entry source</button></p><p id="previous-source-help" hidden>${rendition.kind === "available" ? `Source only; the limited preview stays on version ${ref.version}.` : "Source only; the opening version has no limited preview."}</p>`;
 		const sourceRecoveryList = previous === undefined ? "" : `<ul id="source-recoveries" hidden></ul>`;
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button></div>`;
+		const sourceRetry =
+			comments === undefined
+				? ""
+				: '<button type="button" id="retry-source" aria-describedby="selection-status" hidden>Retry source selection</button>';
+		const commentControl =
+			comments === undefined
+				? ""
+				: ' <button type="button" id="open-comment" aria-controls="comment-composer">Comment</button>';
+		const previewFirst = comments !== undefined && rendition.kind === "available";
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button>${commentControl}</div>`;
+		const commentsPath = `/p/${capability}/comments`;
+		const commentsMarkup = comments === undefined ? "" : viewerCommentsMarkup(commentsPath, title, ref.version);
+		const viewerControls = previewFirst
+			? `${modeControls}<div id="review-layout">${commentsMarkup}${renditionMarkup}</div>`
+			: `${renditionMarkup}${modeControls}${commentsMarkup}`;
+		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
+		const script = comments === undefined ? sourceViewScript : reviewScript;
+		const styleHash = comments === undefined ? sourceStyleHash : reviewStyleHash;
+		const scriptHash = comments === undefined ? sourceScriptHash : reviewScriptHash;
 		for (const [index, selected] of sources.entries()) {
 			documents.set(selectionPath(sourcePath, index), () => previewResponse(200, sourceMarkup(selected.content)));
 			documents.set(selectionPath(shellPath, index), () => {
@@ -427,11 +456,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 					.join("");
 				return previewResponse(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${sourceViewStylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${navigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${renditionMarkup}${modeControls}${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRecoveryList}</main><script>${sourceViewScript}</script></body></html>`,
-					`default-src 'none'; script-src 'sha256-${sourceScriptHash}'; style-src 'sha256-${sourceStyleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${navigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${viewerControls}${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script></body></html>`,
+					`default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});
 		}
+		comments?.(commentsPath, shell.origin);
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {

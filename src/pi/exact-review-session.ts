@@ -169,6 +169,17 @@ export class ExactReviewSession {
 		return page;
 	}
 
+	async replayDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt | undefined> {
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		const receipt = await this.#root.run(
+			(scope) => annotations.replay(input, this.#annotationAuthority(scope, signal, access)),
+			signal,
+		);
+		this.requireDelivery(access);
+		return receipt;
+	}
+
 	async submitDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt> {
 		const annotations = this.#selectedAnnotations();
 		const result: { receipt?: ReviewReceipt } = {};
@@ -205,6 +216,18 @@ export class ExactReviewSession {
 
 	requireAnnotationSelection(): void {
 		this.#selectedAnnotations();
+	}
+
+	/** Start the viewer prompt synchronously under the binding fence, without opening a journal. */
+	async admitAnnotationReview(admit: () => void): Promise<void> {
+		this.requireAnnotationSelection();
+		await this.#withCurrentBinding(() => Promise.try(admit));
+		this.requireDelivery();
+	}
+
+	withAnnotationPairingBinding(effect: () => undefined, access: DraftRequestAuthority): Promise<void> {
+		this.requireAnnotationSelection();
+		return this.#withCurrentBinding(() => Promise.try(effect), access);
 	}
 
 	#selectedAnnotations(): DocumentAnnotations {

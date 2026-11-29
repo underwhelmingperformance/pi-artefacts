@@ -16,6 +16,7 @@ interface NativeReviewCommands {
 		selection: ExactReviewDraftSelection,
 		isCurrentUi: () => boolean,
 		use: (session: ExactReviewSession) => Promise<void>,
+		callerSignal?: Readonly<AbortSignal>,
 	) => Promise<void>;
 }
 

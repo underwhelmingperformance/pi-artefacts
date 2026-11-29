@@ -74,6 +74,12 @@ interface InspectedSubmission {
 	readonly operation: ReviewOperation | undefined;
 }
 
+type AnnotationOperationMode = "submit" | "replay";
+
+interface CheckedOperation {
+	readonly receipt: ReviewReceipt | undefined;
+}
+
 interface AnnotationPageContinuations {
 	readonly requested: ReviewJournalContinuation | undefined;
 	readonly next: ReviewJournalContinuation | undefined;
@@ -88,6 +94,14 @@ export class DocumentAnnotationCursorError extends Error {
 
 	constructor() {
 		super("The annotation page continuation is no longer available");
+	}
+}
+
+export class DocumentAnnotationSubmissionUnverifiedError extends Error {
+	override readonly name = "DocumentAnnotationSubmissionUnverifiedError";
+
+	constructor() {
+		super("The annotation submission could not be verified against the current journal head");
 	}
 }
 
@@ -211,56 +225,83 @@ export class DocumentAnnotations {
 	}
 
 	async submit(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt> {
-		const input = checkedSubmission(value);
-		const receipt = (await this.#submitAtHead(input, authority)) ?? (await this.#submitAtHead(input, authority));
+		const { receipt } = await this.#checkOperation(value, authority, "submit");
 		if (receipt === undefined) {
-			throw new ReviewConflictError("revision");
+			throw new ReviewConflictError("authority");
 		}
 		return receipt;
 	}
 
-	async #submitAtHead(
-		input: SubmitDocumentAnnotationInput,
+	async replay(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt | undefined> {
+		const { receipt } = await this.#checkOperation(value, authority, "replay");
+		return receipt;
+	}
+
+	async #checkOperation(
+		value: unknown,
 		authority: AnnotationBindingAuthority,
-	): Promise<ReviewReceipt | undefined> {
-		const { scope, requireCurrent, useBinding } = authority;
+		mode: AnnotationOperationMode,
+	): Promise<CheckedOperation> {
+		const input = checkedSubmission(value);
+		const checked =
+			(await this.#checkAtHead(input, authority, mode)) ?? (await this.#checkAtHead(input, authority, mode));
+		if (checked === undefined) {
+			throw new DocumentAnnotationSubmissionUnverifiedError();
+		}
+		return checked;
+	}
+
+	async #checkAtHead(
+		input: SubmitDocumentAnnotationInput,
+		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
+		mode: AnnotationOperationMode,
+	): Promise<CheckedOperation | undefined> {
 		const { key, generation } = this.#selection;
-		const { ref } = key;
 		requireCurrent();
 		const { snapshot, operation } = await this.#journals.inspectDocumentOperation(this.#owner, scope, {
-			ref,
+			ref: key.ref,
 			operationId: input.operationId,
+			existingOnly: mode === "replay",
 		});
 		const digest = reviewDigest([snapshot.head.scope, generation, this.#submissionPoint, input]);
 		const inspected = { input, digest, snapshot, operation };
-		const result: { receipt?: ReviewReceipt; headChanged?: true } = {};
+		const result: { checked?: CheckedOperation; headChanged?: true } = {};
 		try {
 			await useBinding(async (bindingScope) => {
-				const admitted = await this.#admitSubmission(inspected, { scope: bindingScope, requireCurrent }, (receipt) => {
-					result.receipt = receipt;
-				});
+				const admitted = await this.#admitOperation(
+					inspected,
+					{ scope: bindingScope, requireCurrent },
+					mode,
+					(checked) => {
+						result.checked = checked;
+					},
+				);
 				if (!admitted) {
 					result.headChanged = true;
 				}
 			});
 		} catch (error) {
-			if (result.receipt === undefined) {
+			if (mode === "replay" || result.checked?.receipt === undefined) {
 				throw error;
 			}
+		}
+		if (mode === "replay") {
+			requireCurrent();
 		}
 		if (result.headChanged) {
 			return undefined;
 		}
-		if (result.receipt === undefined) {
+		if (result.checked === undefined) {
 			throw new ReviewConflictError("authority");
 		}
-		return result.receipt;
+		return result.checked;
 	}
 
-	#admitSubmission(
+	#admitOperation(
 		{ input, digest, snapshot, operation }: InspectedSubmission,
 		{ scope, requireCurrent }: AnnotationAuthority,
-		committed: (receipt: ReviewReceipt) => void,
+		mode: AnnotationOperationMode,
+		checked: (result: CheckedOperation) => void,
 	): Promise<boolean> {
 		const { ref } = this.#selection.key;
 		const { head } = snapshot;
@@ -269,33 +310,41 @@ export class DocumentAnnotations {
 			if (!sameHead(head, journal.head)) {
 				return false;
 			}
-			await this.#retained.run(journalScope, async (fence, fenceScope) => {
-				await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
-				requireCurrent();
-				if (operation !== undefined) {
-					if (operation.action !== "submit" || operation.digest !== digest) {
-						throw new ReviewConflictError("operation");
+			await this.#retained.run(
+				journalScope,
+				async (fence, fenceScope) => {
+					await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
+					requireCurrent();
+					if (operation !== undefined) {
+						if (operation.action !== "submit" || operation.digest !== digest) {
+							throw new ReviewConflictError("operation");
+						}
+						checked({ receipt: reviewReceipt(operation) });
+						return;
 					}
-					committed(reviewReceipt(operation));
-					return;
-				}
-				if (input.expectedRevision !== head.revision) {
-					throw new ReviewConflictError("revision");
-				}
-				const next = this.#commit(journal, input, digest);
-				await fence.retainPublished(
-					{
-						id: `review-composition:${head.scope}:${ref.artefactId}:${ref.version}`,
-						owner: { kind: "review-composition", ...this.#owner },
-						ref,
-					},
-					requireCurrent,
-				);
-				requireCurrent();
-				await journal.append(next, requireCurrent, () => {
-					committed(reviewReceipt(next.operation));
-				});
-			});
+					if (mode === "replay") {
+						checked({ receipt: undefined });
+						return;
+					}
+					if (input.expectedRevision !== head.revision) {
+						throw new ReviewConflictError("revision");
+					}
+					const next = this.#commit(journal, input, digest);
+					await fence.retainPublished(
+						{
+							id: `review-composition:${head.scope}:${ref.artefactId}:${ref.version}`,
+							owner: { kind: "review-composition", ...this.#owner },
+							ref,
+						},
+						requireCurrent,
+					);
+					requireCurrent();
+					await journal.append(next, requireCurrent, () => {
+						checked({ receipt: reviewReceipt(next.operation) });
+					});
+				},
+				{ existingOnly: mode === "replay" },
+			);
 			return true;
 		});
 	}

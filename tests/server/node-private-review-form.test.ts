@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { IncomingMessage, request } from "node:http";
 import type { IncomingHttpHeaders } from "node:http";
+import { createConnection } from "node:net";
 
 import { describe, expect, it, vi } from "vitest";
 
 import { exactReviewSelection } from "../../src/domain/exact-review-draft.ts";
+import { approvalResponse } from "../../src/server/local-approval-view.ts";
+import type { LocalApprovalExchange } from "../../src/server/local-approval.ts";
+import { listenNodeLocalApproval } from "../../src/server/node-local-approval.ts";
 import { createNodePrivateReviewFormPresenter } from "../../src/server/node-private-review-form.ts";
+import { PrivateReviewFormError } from "../../src/server/private-review-form.ts";
 import type { PrivateReviewFormRequest } from "../../src/server/private-review-form.ts";
 
 interface Observation {
@@ -66,6 +72,58 @@ function observeTargets(host: string, recordTarget: (target: string) => void): (
 		diagnostic.unsubscribe(record);
 	};
 }
+
+describe(listenNodeLocalApproval, () => {
+	it("drains a queued response on cancellation without closing the listener", async () => {
+		const first = Promise.withResolvers<void>();
+		const queued = Promise.withResolvers<void>();
+		const delivered = Promise.withResolvers<boolean>();
+		const review = new AbortController();
+		const readyResponse = approvalResponse(200, "Ready");
+		const ready = async (incoming: LocalApprovalExchange): Promise<void> => {
+			await incoming.respond(readyResponse);
+		};
+		const routes = new Map<string, (incoming: LocalApprovalExchange) => Promise<void>>([
+			["/", ready],
+			[
+				"/first",
+				async (incoming) => {
+					await first.promise;
+					await ready(incoming);
+				},
+			],
+			[
+				"/queued",
+				async (incoming) => {
+					const pending = incoming.respond(approvalResponse(200, "Queued"), review.signal);
+					queued.resolve();
+					delivered.resolve(await pending);
+				},
+			],
+		]);
+		const listener = await listenNodeLocalApproval(async (incoming) => {
+			const handle = routes.get(incoming.target);
+			assert.ok(handle !== undefined);
+			await handle(incoming);
+		}, PrivateReviewFormError);
+		const url = new URL(listener.origin);
+		const socket = createConnection({ host: url.hostname, port: Number(url.port) });
+		const connected = once(socket, "connect");
+		const closed = once(socket, "close");
+		try {
+			await connected;
+			socket.write(`GET /first HTTP/1.1\r\nHost: ${url.host}\r\n\r\nGET /queued HTTP/1.1\r\nHost: ${url.host}\r\n\r\n`);
+			await queued.promise;
+			review.abort();
+			await Promise.all([closed, expect(delivered.promise).resolves.toBe(false)]);
+			await expect(exchange(url)).resolves.toMatchObject({ status: 200, body: "Ready" });
+		} finally {
+			first.resolve();
+			socket.destroy();
+			await Promise.all([closed, listener.close()]);
+		}
+	});
+});
 
 describe(createNodePrivateReviewFormPresenter, () => {
 	it.each([

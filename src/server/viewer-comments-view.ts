@@ -1,0 +1,410 @@
+import { createHash } from "node:crypto";
+
+import { escapeSource } from "./source-highlighting.ts";
+
+export function viewerCommentsMarkup(path: string, title: string, version: number): string {
+	const recovery = createHash("sha256").update(path).digest("hex");
+	return `<div id="viewer-comments" data-url="${escapeSource(path)}" data-recovery="${recovery}" hidden>
+<section id="review-pairing" aria-label="Pair review with Pi" hidden>
+<p id="pairing-help" hidden>Enter this code in Pi and press Enter. Pairing code: <code id="pairing-code"></code></p>
+<button type="button" id="continue-review">Continue review</button>
+</section>
+<section id="comment-composer" aria-labelledby="comment-heading" hidden>
+<h2 id="comment-heading">Whole artefact</h2>
+<p>${escapeSource(title)} · Version ${version}</p>
+<form id="comment-form" method="post" autocomplete="off">
+<label for="whole-artefact-comment">Whole-artefact comment</label>
+<textarea id="whole-artefact-comment" rows="4" maxlength="16384" required disabled spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" writingsuggestions="false"></textarea>
+<button type="submit" id="add-comment" disabled>Add comment</button>
+<button type="button" id="new-submission" hidden>Use a new submission</button>
+<button type="button" id="refresh-comments" hidden>Refresh comments</button>
+</form>
+</section>
+<p id="comment-status" role="status"></p>
+<details id="comments"><summary>Comments</summary>
+<p id="empty-comments" hidden>No comments submitted.</p>
+<ol id="submitted-annotations" aria-label="Submitted annotations" tabindex="-1" hidden></ol>
+<button type="button" id="newest-comments" hidden>Newest comments</button>
+<button type="button" id="older-comments" hidden>Older comments</button>
+</details>
+<button type="button" id="close-review" hidden>Close review</button>
+<button type="button" id="dismiss-review" hidden>Dismiss review in this tab</button>
+</div>`;
+}
+
+export const viewerCommentsStylesheet = `#view-mode[data-preview-first]:not([hidden]){display:flex;flex-wrap:wrap;gap:.5rem}#viewer-comments{max-width:44rem;overflow-wrap:anywhere}#viewer-comments section,#comments{border:1px solid var(--source-comment);padding:.75rem;margin-block:.75rem}#viewer-comments h2,#review-pairing p{margin-block-start:0}#comment-form textarea{display:block;box-sizing:border-box;width:100%;margin-block:.5rem;padding:.5rem;resize:vertical;font:inherit;color:inherit;background:var(--source-bg);border:1px solid var(--source-comment)}#comments summary{cursor:pointer}#submitted-annotations li{white-space:pre-wrap;margin-block:.5rem}#viewer-comments :is(summary,textarea,ol):focus-visible{outline:2px solid var(--source-tag);outline-offset:3px}#comment-status:empty{margin:0}@media(min-width:70rem){#review-layout:has(#comment-composer:not([hidden]),#comments[open],#review-pairing:not([hidden])){display:grid;grid-template-columns:minmax(0,1fr) minmax(18rem,26rem);gap:1rem;align-items:start}#viewer-comments{grid-column:2;grid-row:1}#rendition-panel{grid-column:1;grid-row:1;min-width:0}}`;
+
+export const viewerCommentsScript = String.raw`(() => {
+	const review = document.querySelector("#viewer-comments");
+	const endpoint = review?.dataset.url;
+	const open = document.querySelector("#open-comment");
+	if (!endpoint || !open) return;
+	const pairing = review.querySelector("#review-pairing");
+	const pairingHelp = review.querySelector("#pairing-help");
+	const code = review.querySelector("#pairing-code");
+	const proceed = review.querySelector("#continue-review");
+	const composer = review.querySelector("#comment-composer");
+	const form = review.querySelector("#comment-form");
+	const text = review.querySelector("#whole-artefact-comment");
+	const add = review.querySelector("#add-comment");
+	const newSubmission = review.querySelector("#new-submission");
+	const refresh = review.querySelector("#refresh-comments");
+	const notice = review.querySelector("#comment-status");
+	const details = review.querySelector("#comments");
+	const summary = details.querySelector("summary");
+	const list = review.querySelector("#submitted-annotations");
+	const empty = review.querySelector("#empty-comments");
+	const newest = review.querySelector("#newest-comments");
+	const older = review.querySelector("#older-comments");
+	const close = review.querySelector("#close-review");
+	const dismiss = review.querySelector("#dismiss-review");
+	let ticket;
+	let offerReceived = false;
+	let page;
+	let showingOlder = false;
+	const recoveryKey = "pi-artefacts:pending-comment";
+	let pendingAdd = restoreAdd();
+	let reloadRecoveryAvailable = pendingAdd !== undefined;
+	let retryUnavailable = false;
+	let refreshRequired = false;
+	let activity;
+	let closeUnverified = false;
+	let changedBinding = false;
+	let focusEpoch = 0;
+	document.addEventListener("focusin", () => { focusEpoch++; });
+
+	function restoreAdd() {
+		try {
+			const saved = JSON.parse(sessionStorage.getItem(recoveryKey));
+			if (saved?.recovery === review.dataset.recovery && typeof saved.operation === "string" &&
+				/^[a-z0-9_-]{1,64}$/.test(saved.operation) && Number.isSafeInteger(saved.revision) && saved.revision >= 0 &&
+				typeof saved.comment === "string" && saved.comment.length <= text.maxLength) {
+				return { operation: saved.operation, revision: saved.revision, comment: saved.comment };
+			}
+		} catch {}
+	}
+	function keepAdd(attempt) {
+		pendingAdd = attempt;
+		try {
+			sessionStorage.setItem(recoveryKey, JSON.stringify({ recovery: review.dataset.recovery, ...attempt }));
+			reloadRecoveryAvailable = true;
+		} catch {
+			reloadRecoveryAvailable = false;
+		}
+	}
+	function clearAdd() {
+		pendingAdd = undefined;
+		reloadRecoveryAvailable = false;
+		retryUnavailable = false;
+		try { sessionStorage.removeItem(recoveryKey); } catch {}
+	}
+	const checkPreviousAdd = "A previous submission may have saved. Pair with Pi to check the same submission.";
+	const retryAdd = "A previous submission may have saved. Retry Add comment to check the same submission.";
+	function withReloadWarning(message) {
+		return pendingAdd && !reloadRecoveryAvailable ? message + " This tab cannot recover the submission after a reload." : message;
+	}
+
+	function syncControls() {
+		const busy = activity !== undefined;
+		const closing = activity?.action === "close";
+		pairing.hidden = ticket === undefined;
+		proceed.textContent = offerReceived ? "Continue review" : "Start review";
+		proceed.disabled = busy;
+		open.disabled = changedBinding;
+		text.disabled = page === undefined && !changedBinding;
+		text.readOnly = busy || pendingAdd !== undefined || changedBinding;
+		add.disabled = page === undefined || busy || refreshRequired || retryUnavailable;
+		newSubmission.hidden = page === undefined || !retryUnavailable;
+		newSubmission.disabled = busy;
+		refresh.hidden = !refreshRequired;
+		refresh.disabled = busy;
+		close.hidden = page === undefined && ticket === undefined && activity?.action !== "prepare";
+		close.disabled = closing;
+		dismiss.hidden = !closing && !closeUnverified;
+		newest.hidden = !showingOlder;
+		older.hidden = page?.cursor === undefined;
+		newest.disabled = older.disabled = busy || (pendingAdd !== undefined && !retryUnavailable);
+	}
+	const nonEmptyString = (value) => typeof value === "string" && value.length > 0;
+	async function request(action, fields, signal) {
+		try {
+			const response = await fetch(endpoint, {
+				method: "POST",
+				signal,
+				credentials: "omit",
+				redirect: "error",
+				referrerPolicy: "no-referrer",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ action, ...fields }),
+			});
+			const result = await response.json();
+			if (result?.kind === "error" && ["unavailable", "invalid", "conflict", "stale", "unverified", "binding-changed", "attempt-unavailable"].includes(result.reason)) return result;
+			if (!response.ok) return;
+			if (result?.kind === "prepared" && nonEmptyString(result.ticket)) return result;
+			if (result?.kind === "pair" && nonEmptyString(result.code) && nonEmptyString(result.ticket)) return result;
+			if (result?.kind === "closed") return result;
+			if (result?.kind === "page" && nonEmptyString(result.capability) && nonEmptyString(result.operation) &&
+				Number.isSafeInteger(result.revision) && result.revision >= 0 && Array.isArray(result.comments) && result.comments.every((comment) => typeof comment === "string") &&
+				(result.cursor === undefined || nonEmptyString(result.cursor)) &&
+				(result.saved === undefined || result.saved === true) &&
+				(result.newest === undefined || result.newest === true)) return result;
+		} catch {
+			// A failed exchange does not establish whether a submission committed.
+		}
+	}
+	function focusOrigin() {
+		return { element: document.activeElement, epoch: focusEpoch };
+	}
+	async function act(action, fields, apply, origin = focusOrigin()) {
+		if (activity && (action !== "close" || activity.action === "close")) return;
+		activity?.controller.abort();
+		const current = { action, controller: new AbortController() };
+		activity = current;
+		closeUnverified = false;
+		syncControls();
+		const result = await request(action, fields, current.controller.signal);
+		if (activity !== current) return;
+		activity = undefined;
+		const focus = result?.kind === "error" && result.reason === "binding-changed" ? endChangedBinding() : apply(result);
+		syncControls();
+		if (focusEpoch === origin.epoch && (document.activeElement === origin.element || document.activeElement === document.body)) {
+			focus?.focus();
+		}
+	}
+	function showPairing(offer) {
+		ticket = offer.ticket;
+		offerReceived = true;
+		code.textContent = offer.code;
+		pairingHelp.hidden = false;
+		proceed.setAttribute("aria-describedby", pairingHelp.id);
+	}
+	function hidePairingInstructions() {
+		pairingHelp.hidden = true;
+		code.textContent = "";
+		proceed.removeAttribute("aria-describedby");
+	}
+	function showPage(result, fromCursor = false) {
+		page = result;
+		showingOlder = fromCursor;
+		const items = result.comments.map((comment) => {
+			const item = document.createElement("li");
+			item.textContent = comment;
+			return item;
+		});
+		list.replaceChildren(...items);
+		list.hidden = items.length === 0;
+		empty.hidden = !list.hidden;
+	}
+	function clearReview() {
+		ticket = undefined;
+		offerReceived = false;
+		hidePairingInstructions();
+		page = undefined;
+		showingOlder = false;
+		retryUnavailable = false;
+		closeUnverified = false;
+		refreshRequired = false;
+		list.replaceChildren();
+		list.hidden = empty.hidden = true;
+	}
+	function endExpiredReview() {
+		clearReview();
+		notice.textContent = withReloadWarning("Review ended. Choose Comment to pair again." + (pendingAdd ? " " + checkPreviousAdd : ""));
+		return open;
+	}
+	function endChangedBinding() {
+		changedBinding = true;
+		clearReview();
+		if (pendingAdd) composer.hidden = false;
+		notice.textContent = withReloadWarning("The binding changed. Reopen the artefact from Pi to review the current version." +
+			(pendingAdd ? " A previous submission may have saved on this version." : ""));
+		return composer.hidden ? summary : text;
+	}
+	function startPrepared(origin) {
+		void act("start", { ticket }, (result) => {
+			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
+			if (result?.kind !== "pair" || result.ticket !== ticket) {
+				notice.textContent = "Could not start review. Retry Start review.";
+				return proceed;
+			}
+			showPairing(result);
+			notice.textContent = pendingAdd ? checkPreviousAdd : "";
+			return proceed;
+		}, origin);
+	}
+	function start() {
+		if (changedBinding || activity) return;
+		if (ticket !== undefined) {
+			if (offerReceived) proceed.focus();
+			else startPrepared();
+			return;
+		}
+		const origin = focusOrigin();
+		void act("prepare", {}, (result) => {
+			if (result?.kind !== "prepared") {
+				notice.textContent = "Could not prepare review. Choose Comment to try again.";
+				return open;
+			}
+			ticket = result.ticket;
+			startPrepared(origin);
+		}, origin);
+	}
+	const readFailed = "Could not read comments. Try again.";
+	function read(cursor, moveFocus) {
+		if (!page || (pendingAdd && !retryUnavailable)) return;
+		const fields = cursor === undefined ? { capability: page.capability } : { capability: page.capability, cursor };
+		void act("read", fields, (result) => {
+			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
+			if (result?.kind !== "page") {
+				notice.textContent = readFailed;
+				return;
+			}
+			showPage(result, cursor !== undefined && result.newest !== true);
+			if (notice.textContent === readFailed) notice.textContent = "";
+			if (result.newest === true) notice.textContent = "Comments changed. Showing the newest comments.";
+			if (refreshRequired) {
+				refreshRequired = false;
+				notice.textContent = "Comments refreshed. You can add your comment now.";
+				return text;
+			}
+			if (moveFocus && details.open) return list.hidden ? summary : list;
+		});
+	}
+	open.addEventListener("click", () => {
+		composer.hidden = false;
+		if (page) text.focus();
+		else start();
+	});
+	proceed.addEventListener("click", () => {
+		if (activity || ticket === undefined) return;
+		if (!offerReceived) {
+			startPrepared();
+			return;
+		}
+		hidePairingInstructions();
+		notice.textContent = pendingAdd ? checkPreviousAdd : "";
+		void act("pair", { ticket }, (result) => {
+			if (result?.kind === "pair") {
+				showPairing(result);
+				notice.textContent = "Confirm the pairing code in Pi, then continue.";
+				return proceed;
+			}
+			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
+			if (result?.kind === "error" && result.reason === "invalid") {
+				ticket = undefined;
+				offerReceived = false;
+				notice.textContent = "This pairing is no longer valid. Choose Comment to pair again.";
+				return composer.hidden ? summary : open;
+			}
+			if (result?.kind !== "page") {
+				notice.textContent = "Could not continue review. Retry Continue review.";
+				return proceed;
+			}
+			ticket = undefined;
+			offerReceived = false;
+			showPage(result);
+			notice.textContent = pendingAdd ? withReloadWarning(retryAdd) : "";
+			return composer.hidden ? summary : text;
+		});
+	});
+	form.addEventListener("submit", (event) => {
+		event.preventDefault();
+		if (!page || activity || refreshRequired || retryUnavailable) return;
+		const attempt = pendingAdd ?? { operation: page.operation, revision: page.revision, comment: text.value };
+		if (!pendingAdd) keepAdd(attempt);
+		void act("add", { capability: page.capability, ...attempt }, (result) => {
+			if (result?.kind === "page" && result.saved === true) {
+				clearAdd();
+				showPage(result);
+				text.value = "";
+				notice.textContent = "Comment added locally";
+				return text;
+			}
+			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
+			if (result?.kind === "error" && result.reason === "attempt-unavailable") {
+				retryUnavailable = true;
+				notice.textContent = withReloadWarning("Pi can no longer verify this submission. Check Comments before choosing to use a new submission.");
+				return newSubmission;
+			}
+			if (result?.kind === "error" && result.reason === "stale") {
+				clearAdd();
+				refreshRequired = true;
+				notice.textContent = "Comments changed before your comment was saved. Refresh comments to try again.";
+				return refresh;
+			}
+			if (result?.kind === "error" && result.reason === "invalid") {
+				clearAdd();
+				notice.textContent = "This comment was not accepted. Check the text and try again.";
+				return text;
+			}
+			notice.textContent = withReloadWarning("Could not verify that the comment was added. Retry Add comment to check the same submission.");
+			return add;
+		});
+	});
+	newSubmission.addEventListener("click", () => {
+		if (!page || activity || !retryUnavailable) return;
+		clearAdd();
+		refreshRequired = true;
+		notice.textContent = "Refresh comments before adding the text with a new submission.";
+		syncControls();
+		refresh.focus();
+	});
+	details.addEventListener("toggle", () => {
+		if (!details.open) return;
+		if (page) read(undefined, false);
+		else start();
+	});
+	refresh.addEventListener("click", () => read(undefined, true));
+	newest.addEventListener("click", () => read(undefined, true));
+	older.addEventListener("click", () => read(page?.cursor, true));
+	function hideReview() {
+		clearReview();
+		composer.hidden = true;
+		details.open = false;
+	}
+	close.addEventListener("click", () => {
+		if (activity?.action === "prepare") {
+			activity.controller.abort();
+			activity = undefined;
+			hideReview();
+			notice.textContent = "Review request cancelled in this tab." + (pendingAdd ? " " + checkPreviousAdd : "");
+			syncControls();
+			open.focus();
+			return;
+		}
+		if (activity?.action === "close" || (!page && ticket === undefined)) return;
+		const fields = page ? { capability: page.capability } : { ticket };
+		notice.textContent = "Closing review…";
+		void act("close", fields, (result) => {
+			if (result?.kind === "error" && result.reason === "unavailable") {
+				composer.hidden = true;
+				details.open = false;
+				return endExpiredReview();
+			}
+			if (result?.kind !== "closed") {
+				closeUnverified = true;
+				notice.textContent = withReloadWarning("Could not confirm that Pi closed review. Retry Close review or dismiss review in this tab.");
+				return close;
+			}
+			hideReview();
+			if (!pendingAdd) text.value = "";
+			notice.textContent = withReloadWarning("Review closed." + (pendingAdd ? " " + checkPreviousAdd : ""));
+			return open;
+		});
+	});
+	dismiss.addEventListener("click", () => {
+		if (activity?.action !== "close" && !closeUnverified) return;
+		activity?.controller.abort();
+		activity = undefined;
+		hideReview();
+		notice.textContent = withReloadWarning("Review dismissed in this tab. Could not confirm that Pi closed review." + (pendingAdd ? " " + checkPreviousAdd : ""));
+		syncControls();
+		open.focus();
+	});
+	if (pendingAdd) {
+		text.value = pendingAdd.comment;
+		notice.textContent = checkPreviousAdd;
+		syncControls();
+	}
+	review.hidden = false;
+})();`;

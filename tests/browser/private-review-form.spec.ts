@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
+import type { Page, Route } from "@playwright/test";
 
-function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: "initial" | "resume") {
+function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: "initial" | "source-only" | "resume") {
 	const child = fork(new URL("private-review-terminal.ts", import.meta.url), [tuiMode, scratch, phase], {
 		env: { ...process.env, PI_OFFLINE: "1", TMPDIR: scratch, TMP: scratch, TEMP: scratch },
 		stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -44,7 +45,513 @@ function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: "in
 	};
 }
 
+async function pairPreview(
+	page: Readonly<Pick<Page, "locator" | "getByRole">>,
+	terminal: Readonly<Pick<ReturnType<typeof launchPi>, "send" | "reply">>,
+): Promise<void> {
+	const pairingCode = page.locator("#pairing-code");
+	await expect(pairingCode).toHaveText(/^[a-f0-9]{8}$/u);
+	const code = await pairingCode.textContent();
+	assert.ok(code !== null);
+	const [first, ...remaining] = code;
+	assert.ok(first !== undefined);
+	const entry = terminal.reply("pairing-entry");
+	terminal.send({ watchPairingEntry: true });
+	terminal.send(first);
+	assert.strictEqual(await entry, true);
+	const paired = terminal.reply("paired");
+	for (const character of remaining) {
+		terminal.send(character);
+	}
+	terminal.send("\r");
+	expect(await paired).toBe(true);
+	await page.getByRole("button", { name: "Continue review", exact: true }).click();
+}
+
+async function failNextContinue(page: Readonly<Pick<Page, "route">>, failure: "read" | "disconnect"): Promise<void> {
+	await page.route(
+		"**/comments",
+		async (route) => {
+			const request = route.request();
+			expect(new URLSearchParams(request.postData() ?? "").get("action")).toBe("pair");
+			const continued = await route.fetch();
+			expect(continued.ok()).toBe(true);
+			if (failure === "disconnect") {
+				await route.abort();
+				return;
+			}
+			await route.fulfill({ status: 503, json: { kind: "error", reason: "unverified" } });
+		},
+		{ times: 1 },
+	);
+}
+
 for (const tuiMode of ["regular", "fullscreen"] as const) {
+	test(`adds a local whole-artefact comment from the preview in ${tuiMode} Pi`, async ({ page, context }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-viewer-terminal-"));
+		await using terminal = launchPi(tuiMode, scratch.path, "initial");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		const opened = terminal.reply("opened");
+		terminal.send({ openPreview: true });
+		const url = await opened;
+		assert.ok(typeof url === "string");
+		expect(await terminal.reply("preview-ready")).toBe(true);
+		await page.goto(url);
+
+		const toolbar = page.getByRole("group", { name: "View mode" });
+		const comment = toolbar.getByRole("button", { name: "Comment", exact: true });
+		await expect(comment).toBeVisible();
+		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+		await expect(frame).toHaveAttribute("sandbox", "");
+		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
+		const comments = page.getByText("Comments", { exact: true });
+		const submitted = page.getByRole("list", { name: "Submitted annotations" });
+		await expect(submitted).toBeHidden();
+		const requested = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		await page.route(
+			"**/comments",
+			async (route) => {
+				requested.resolve();
+				await proceed.promise;
+				await route.continue();
+			},
+			{ times: 1 },
+		);
+		await comment.focus();
+		await page.keyboard.press("Enter");
+		await requested.promise;
+		const source = toolbar.getByRole("button", { name: "Exact source" });
+		try {
+			await source.focus();
+		} finally {
+			proceed.resolve();
+		}
+		await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+		await expect(page.locator("#pairing-help")).toBeVisible();
+		await expect(source).toBeFocused();
+		const continueReview = page.getByRole("button", { name: "Continue review", exact: true });
+		await page.route(
+			"**/comments",
+			(route) => route.fulfill({ status: 409, json: { kind: "error", reason: "conflict" } }),
+			{ times: 1 },
+		);
+		await continueReview.click();
+		await expect(page.locator("#comment-status")).toHaveText("Could not continue review. Retry Continue review.");
+		await continueReview.click();
+		await expect(page.locator("#comment-status")).toHaveText("Confirm the pairing code in Pi, then continue.");
+		await failNextContinue(page, "read");
+		await pairPreview(page, terminal);
+		await expect(page.locator("#comment-status")).toHaveText("Could not continue review. Retry Continue review.");
+		await expect(page.locator("#pairing-help")).toBeHidden();
+		await expect(continueReview).toHaveAccessibleDescription("");
+		await continueReview.click();
+
+		const composer = page.getByRole("region", { name: "Whole artefact" });
+		await expect(composer).toContainText("Private review");
+		await expect(composer).toContainText(/Version 1\b/u);
+		const commentText = "<b>Local annotation</b> 🐿️";
+		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
+		await editor.fill(commentText);
+		const add = composer.getByRole("button", { name: "Add comment" });
+		await page.route(
+			"**/comments",
+			(route) =>
+				route.fulfill({
+					status: 409,
+					json: { kind: "error", reason: "stale" },
+				}),
+			{ times: 1 },
+		);
+		await add.click();
+		await expect(add).toBeDisabled();
+		await composer.getByRole("button", { name: "Refresh comments" }).click();
+		await expect(editor).toHaveValue(commentText);
+		const submission = page.waitForRequest(
+			(request) => request.url().endsWith("/comments") && request.method() === "POST",
+		);
+		await page.route(
+			"**/comments",
+			async (route) => {
+				const response = await route.fetch();
+				expect(response.ok()).toBe(true);
+				await route.abort();
+			},
+			{ times: 1 },
+		);
+		await add.click();
+		const firstSubmission = await submission;
+		await expect(page.locator("#comment-status")).toContainText("Retry Add comment to check the same submission.");
+		const notes = page.getByRole("link", { name: "notes.txt", exact: true });
+		await page.route("**/source?*", (route) => route.abort(), { times: 1 });
+		await notes.click();
+		await expect(page.locator("#selection-status")).toHaveText(
+			"Could not read notes.txt. Source and preview unchanged.",
+		);
+		await expect(editor).toHaveValue(commentText);
+		await expect(frame).toBeVisible();
+		await notes.click();
+		await expect(page.getByRole("heading", { name: "notes.txt", exact: true })).toBeVisible();
+		await page.route("**/source", (route) => route.abort(), { times: 1 });
+		await page.goBack();
+		await expect(page).toHaveURL(url);
+		await expect(page.locator("#selection-status")).toHaveText("Could not read index.html. Still showing notes.txt.");
+		await expect(notes).toHaveAttribute("aria-current", "page");
+		await page.getByRole("button", { name: "Retry source selection" }).click();
+		await expect(page.getByRole("heading", { name: "index.html", exact: true })).toBeVisible();
+		await expect(editor).toHaveValue(commentText);
+		await toolbar.getByRole("button", { name: "Limited source-derived preview" }).click();
+		const restoreAfterReload = async () => {
+			await page.reload();
+			await comment.click();
+			await pairPreview(page, terminal);
+			await expect(editor).toHaveValue(commentText);
+			await expect(editor).not.toBeEditable();
+		};
+		await restoreAfterReload();
+		await restoreAfterReload();
+		const replay = page.waitForRequest((request) => request.url().endsWith("/comments") && request.method() === "POST");
+		await add.click();
+		const retriedSubmission = await replay;
+		const originalFields = new URLSearchParams(firstSubmission.postData() ?? "");
+		const retriedFields = new URLSearchParams(retriedSubmission.postData() ?? "");
+		expect(retriedFields.get("capability")).not.toBe(originalFields.get("capability"));
+		originalFields.delete("capability");
+		retriedFields.delete("capability");
+		expect([...retriedFields]).toStrictEqual([...originalFields]);
+		await expect(page.getByRole("status").filter({ hasText: "Comment added locally" })).toBeVisible();
+		await expect(submitted).toBeHidden();
+		await comments.click();
+		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await expect(submitted.locator("b")).toHaveCount(0);
+		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
+		expect(context.pages()).toStrictEqual([page]);
+		await page.getByRole("button", { name: "Close review" }).click();
+		await expect(page.getByRole("status").filter({ hasText: "Review closed." })).toBeVisible();
+		await comments.click();
+		await pairPreview(page, terminal);
+		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await page.reload();
+		await comments.click();
+		await pairPreview(page, terminal);
+		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await comment.click();
+		const unsaved = "Keep this text after review ends";
+		await editor.fill(unsaved);
+		await page.route(
+			"**/comments",
+			async (route) => {
+				const original = new URLSearchParams(route.request().postData() ?? "");
+				const capability = original.get("capability");
+				assert.ok(capability !== null);
+				const body = new URLSearchParams({ action: "close", capability }).toString();
+				const closed = await route.fetch({ postData: body });
+				assert.ok(closed.ok());
+				await route.fulfill({ status: 404, json: { kind: "error", reason: "unavailable" } });
+			},
+			{ times: 1 },
+		);
+		await add.click();
+		const warning = page.getByRole("status").filter({ hasText: "A previous submission may have saved." });
+		await expect(warning).toBeVisible();
+		await comment.click();
+		await pairPreview(page, terminal);
+		await expect(editor).toHaveValue(unsaved);
+		await expect(warning).toBeVisible();
+		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await add.click();
+		await expect(add).toBeDisabled();
+		await expect(page.locator("#comment-status")).toHaveText(
+			"Pi can no longer verify this submission. Check Comments before choosing to use a new submission.",
+		);
+		await composer.getByRole("button", { name: "Use a new submission" }).click();
+		await composer.getByRole("button", { name: "Refresh comments" }).click();
+		await expect(add).toBeEnabled();
+		await expect(editor).toBeEditable();
+		await expect(editor).toHaveValue(unsaved);
+		const close = page.getByRole("button", { name: "Close review" });
+		const status = page.locator("#comment-status");
+		await close.click();
+		await expect(status).toHaveText("Review closed.");
+		await comment.click();
+		await expect(page.locator("#pairing-help")).toBeVisible();
+		await failNextContinue(page, "disconnect");
+		await pairPreview(page, terminal);
+		await expect(status).toHaveText("Could not continue review. Retry Continue review.");
+		await expect(close).toBeVisible();
+		await close.click();
+		await expect(status).toHaveText("Review closed.");
+		await expect(comment).toBeFocused();
+		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
+
+		await comment.click();
+		await pairPreview(page, terminal);
+		const interruptedText = "Keep this text when Pi cannot be reached";
+		await editor.fill(interruptedText);
+		const addResponded = Promise.withResolvers<void>();
+		const releaseAdd = Promise.withResolvers<void>();
+		await page.route(
+			"**/comments",
+			async (route) => {
+				const response = await route.fetch();
+				expect(response.ok()).toBe(true);
+				addResponded.resolve();
+				await releaseAdd.promise;
+			},
+			{ times: 1 },
+		);
+		await add.click();
+		try {
+			await addResponded.promise;
+			await expect(close).toBeEnabled();
+			const abortedAdd = page.waitForEvent(
+				"requestfailed",
+				(request) => new URLSearchParams(request.postData() ?? "").get("action") === "add",
+			);
+			await page.route("**/comments", (route) => route.abort(), { times: 1 });
+			await close.click();
+			await abortedAdd;
+			await expect(status).toContainText("Could not confirm that Pi closed review.");
+			await expect(editor).toHaveValue(interruptedText);
+			await expect(editor).not.toBeEditable();
+		} finally {
+			releaseAdd.resolve();
+		}
+		await page.route(
+			"**/comments",
+			async (route) => {
+				const response = await route.fetch();
+				expect(response.ok()).toBe(true);
+				await route.abort();
+			},
+			{ times: 1 },
+		);
+		await close.click();
+		await expect(status).toContainText("Could not confirm that Pi closed review.");
+		await page.getByRole("button", { name: "Dismiss review in this tab" }).click();
+		await expect(status).toHaveText(
+			"Review dismissed in this tab. Could not confirm that Pi closed review. A previous submission may have saved. Pair with Pi to check the same submission.",
+		);
+		await expect(close).toBeHidden();
+		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
+
+		const check = terminal.reply("checked");
+		terminal.send({ check: true });
+		expect(await check).toBe(true);
+
+		await page.reload();
+		await expect(status).toContainText("A previous submission may have saved.");
+		await expect(composer).toBeHidden();
+		await page.route(
+			"**/comments",
+			(route) => route.fulfill({ status: 409, json: { kind: "error", reason: "binding-changed" } }),
+			{ times: 1 },
+		);
+		await comments.click();
+		await expect(status).toContainText("The binding changed.");
+		await expect(editor).toBeVisible();
+		await expect(editor).toHaveValue(interruptedText);
+		await expect(editor).toBeEnabled();
+		await expect(editor).not.toBeEditable();
+		await expect(add).toBeDisabled();
+		await expect(comment).toBeDisabled();
+		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
+		await terminal.quit();
+	});
+
+	test(`keeps another tab's offer when closing a paired review in ${tuiMode} Pi`, async ({ page, context }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-viewer-tabs-"));
+		await using terminal = launchPi(tuiMode, scratch.path, "initial");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		const opened = terminal.reply("opened");
+		terminal.send({ openPreview: true });
+		const url = await opened;
+		assert.ok(typeof url === "string");
+		expect(await terminal.reply("preview-ready")).toBe(true);
+		await page.goto(url);
+		await page.getByRole("button", { name: "Comment", exact: true }).click();
+		await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+		const stale = await context.newPage();
+		await stale.goto(url);
+		const staleComment = stale.getByRole("button", { name: "Comment", exact: true });
+		await staleComment.click();
+		await expect(stale.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+		await failNextContinue(page, "disconnect");
+		await pairPreview(page, terminal);
+		await expect(page.locator("#comment-status")).toHaveText("Could not continue review. Retry Continue review.");
+
+		await stale.getByRole("button", { name: "Continue review", exact: true }).click();
+		await expect(stale.locator("#comment-status")).toHaveText(
+			"This pairing is no longer valid. Choose Comment to pair again.",
+		);
+		await expect(staleComment).toBeFocused();
+		await expect(stale).toHaveURL(url);
+		await expect(stale.getByTitle("Limited source-derived preview", { exact: true })).toBeVisible();
+		await stale.close();
+
+		const second = await context.newPage();
+		await second.goto(url);
+		await second.getByRole("button", { name: "Comment", exact: true }).click();
+		await expect(second.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+		const offeredCode = await second.locator("#pairing-code").textContent();
+		await page.getByRole("button", { name: "Close review" }).click();
+		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await expect(page).toHaveURL(url);
+		await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toBeVisible();
+
+		await second.getByRole("button", { name: "Continue review", exact: true }).click();
+		await expect(second.locator("#comment-status")).toHaveText("Confirm the pairing code in Pi, then continue.");
+		await expect(second.locator("#pairing-code")).toHaveText(offeredCode ?? "");
+		await pairPreview(second, terminal);
+		await expect(second.getByRole("textbox", { name: "Whole-artefact comment" })).toBeEditable();
+		await second.route("**/comments", (route) => route.abort(), { times: 1 });
+		const comments = second.getByText("Comments", { exact: true });
+		const status = second.locator("#comment-status");
+		await comments.click();
+		await expect(status).toHaveText("Could not read comments. Try again.");
+		await comments.click();
+		const read = second.waitForResponse(
+			(response) => new URLSearchParams(response.request().postData() ?? "").get("action") === "read",
+		);
+		await comments.click();
+		const response = await read;
+		expect(response.ok()).toBe(true);
+		await expect(status).toBeEmpty();
+		await second.getByRole("button", { name: "Close review" }).click();
+		await expect(second.locator("#comment-status")).toHaveText("Review closed.");
+		await second.close();
+		await terminal.quit();
+	});
+
+	test(`adds a local comment from exact source when rendition is unavailable in ${tuiMode} Pi`, async ({ page }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-viewer-source-only-"));
+		await using terminal = launchPi(tuiMode, scratch.path, "source-only");
+		await page.addInitScript(() => {
+			Object.defineProperty(globalThis, "sessionStorage", {
+				get: () => {
+					throw new DOMException("Session storage is unavailable", "SecurityError");
+				},
+			});
+		});
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		const opened = terminal.reply("opened");
+		terminal.send({ openPreview: true });
+		const url = await opened;
+		assert.ok(typeof url === "string");
+		expect(await terminal.reply("preview-ready")).toBe(true);
+		await page.goto(url);
+		await expect(page.getByRole("region", { name: "Exact source", exact: true })).toBeVisible();
+		await expect(
+			page.getByRole("status").filter({ hasText: "Limited source-derived preview unavailable (limit)" }),
+		).toBeVisible();
+		const toolbar = page.getByRole("group", { name: "View mode" });
+		await expect(toolbar.getByRole("button", { name: "Exact source", exact: true, pressed: true })).toBeVisible();
+		await expect(toolbar.getByRole("button", { name: "Limited source-derived preview" })).toBeDisabled();
+		await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toHaveCount(0);
+		const openComment = toolbar.getByRole("button", { name: "Comment", exact: true });
+		const starting = Promise.withResolvers<void>();
+		const releaseStart = Promise.withResolvers<void>();
+		const holdOffer = async (route: Route) => {
+			const fields = new URLSearchParams(route.request().postData() ?? "");
+			if (fields.get("action") !== "start") {
+				await route.fallback();
+				return;
+			}
+			const offered = await route.fetch();
+			expect(offered.ok()).toBe(true);
+			starting.resolve();
+			await releaseStart.promise;
+		};
+		await page.route("**/comments", holdOffer);
+		try {
+			await openComment.click();
+			await starting.promise;
+			const close = page.getByRole("button", { name: "Close review" });
+			await expect(close).toBeEnabled();
+			const cancelled = page.waitForEvent(
+				"requestfailed",
+				(request) => new URLSearchParams(request.postData() ?? "").get("action") === "start",
+			);
+			await close.click();
+			await cancelled;
+			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+			await expect(page).toHaveURL(url);
+			await expect(openComment).toBeFocused();
+		} finally {
+			releaseStart.resolve();
+			await page.unroute("**/comments", holdOffer);
+		}
+		await openComment.click();
+		await pairPreview(page, terminal);
+		const composer = page.getByRole("region", { name: "Whole artefact" });
+		await expect(composer).toContainText(/Version 1\b/u);
+		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
+		const add = composer.getByRole("button", { name: "Add comment" });
+		const status = page.locator("#comment-status");
+		await editor.fill("\t");
+		const firstAdd = page.waitForRequest(
+			(request) => request.url().endsWith("/comments") && request.method() === "POST",
+		);
+		await page.route(
+			"**/comments",
+			async (route) => {
+				const refused = await route.fetch();
+				expect(refused.status()).toBe(400);
+				await route.abort();
+			},
+			{ times: 1 },
+		);
+		await add.click();
+		await expect(status).toHaveText(
+			"Could not verify that the comment was added. Retry Add comment to check the same submission. This tab cannot recover the submission after a reload.",
+		);
+		const retryAdd = page.waitForRequest(
+			(request) => request.url().endsWith("/comments") && request.method() === "POST",
+		);
+		await add.click();
+		const retried = await retryAdd;
+		const original = await firstAdd;
+		expect(retried.postData()).toBe(original.postData());
+		await expect(status).toHaveText("This comment was not accepted. Check the text and try again.");
+		await expect(editor).toBeEditable();
+		const comment = "Local annotation from exact source";
+		await editor.fill(comment);
+		await add.click();
+		await expect(status).toHaveText("Comment added locally");
+		await page.getByText("Comments", { exact: true }).click();
+		await expect(page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem")).toHaveText(comment);
+		await page.getByRole("button", { name: "Close review" }).click();
+		await expect(status).toHaveText("Review closed.");
+		await toolbar.getByRole("button", { name: "Comment", exact: true }).click();
+		await pairPreview(page, terminal);
+		await editor.fill("Keep this text on the original version");
+		await page.route(
+			"**/comments",
+			async (route) => {
+				const fields = new URLSearchParams(route.request().postData() ?? "");
+				const capability = fields.get("capability");
+				assert.ok(capability !== null);
+				const closed = await route.fetch({ postData: new URLSearchParams({ action: "close", capability }).toString() });
+				expect(closed.ok()).toBe(true);
+				await route.fulfill({ status: 409, json: { kind: "error", reason: "binding-changed" } });
+			},
+			{ times: 1 },
+		);
+		await add.click();
+		await expect(status).toHaveText(
+			"The binding changed. Reopen the artefact from Pi to review the current version. A previous submission may have saved on this version. This tab cannot recover the submission after a reload.",
+		);
+		await expect(editor).toHaveValue("Keep this text on the original version");
+		await expect(editor).not.toBeEditable();
+		await expect(add).toBeDisabled();
+		await expect(toolbar.getByRole("button", { name: "Comment", exact: true })).toBeDisabled();
+		await expect(page.getByRole("region", { name: "Exact source", exact: true })).toBeVisible();
+		const checked = terminal.reply("checked");
+		terminal.send({ check: true });
+		expect(await checked).toBe(true);
+		await terminal.quit();
+	});
+
 	test(`keeps private drafts separate from submitted annotations in ${tuiMode} Pi`, async ({ page }) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-terminal-"));
 		await using initial = launchPi(tuiMode, scratch.path, "initial");

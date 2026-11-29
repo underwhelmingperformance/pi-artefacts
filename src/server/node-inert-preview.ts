@@ -17,6 +17,10 @@ import type {
 	PreviousSource,
 	StaticViewer,
 } from "./inert-preview.ts";
+import { listenNodeLocalApproval } from "./node-local-approval.ts";
+import { PrivateReviewFormError } from "./private-review-form.ts";
+import { ViewerComments } from "./viewer-comments.ts";
+import type { ViewerCommentHost } from "./viewer-comments.ts";
 
 export function responseDisconnectSignal(
 	socket: Readonly<Pick<Socket, "destroyed" | "off" | "once">>,
@@ -106,6 +110,42 @@ export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<Loo
 	};
 };
 
+function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
+	const state: { route?: { readonly path: string; readonly comments: ViewerComments } } = {};
+	const listen: typeof listenNodeLoopback = async (handler) => {
+		const listener = await listenNodeLocalApproval(async (exchange) => {
+			const { route } = state;
+			if (route !== undefined && exchange.target === route.path) {
+				await route.comments.handle(exchange);
+				return;
+			}
+			const hosts: string[] = [];
+			for (let index = 0; index < exchange.rawHeaders.length; index += 2) {
+				if (exchange.rawHeaders[index]?.toLowerCase() === "host") {
+					hosts.push(exchange.rawHeaders[index + 1] ?? "");
+				}
+			}
+			const result = await handler({ ...exchange, hosts, disconnectSignal: exchange.disconnected });
+			await exchange.respond(typeof result === "function" ? result() : result);
+		}, PrivateReviewFormError);
+		return {
+			origin: listener.origin,
+			close: async () => {
+				const [server] = await Promise.allSettled([listener.close(), state.route?.comments.close()]);
+				if (server.status === "rejected") {
+					throw new PrivateReviewFormError("Could not close the preview listener", server.reason);
+				}
+			},
+		};
+	};
+	return {
+		listen,
+		comments: (path: string, origin: string) => {
+			state.route = { path, comments: new ViewerComments(origin, { ...host, capability: nodePreviewCapability }) };
+		},
+	};
+}
+
 /** Composition boundary: the caller supplies its admitted, checked published reader. */
 export function startNodeInertPreview(
 	ref: unknown,
@@ -114,10 +154,22 @@ export function startNodeInertPreview(
 ): Promise<InertPreview> {
 	const dependencies = {
 		readPublished: reader.readPublished,
-		listen: listenNodeLoopback,
 		capability: nodePreviewCapability,
+		listen: listenNodeLoopback,
 	};
 	return startInertPreview(ref, previousSource === undefined ? dependencies : { ...dependencies, previousSource });
+}
+
+export function startNodeReviewableInertPreview(
+	ref: unknown,
+	reader: CheckedPublishedReader,
+	review: Omit<ViewerCommentHost, "capability">,
+): Promise<InertPreview> {
+	return startInertPreview(ref, {
+		readPublished: reader.readPublished,
+		capability: nodePreviewCapability,
+		...viewerCommentListener(review),
+	});
 }
 
 export function startNodeGallery(
