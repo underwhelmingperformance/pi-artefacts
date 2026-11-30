@@ -15,8 +15,8 @@ function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: "in
 	});
 	const lifetime = new AbortController();
 	const exited: Promise<readonly unknown[]> = once(child, "close");
-	child.once("close", () => {
-		lifetime.abort(new Error("Pi terminal fixture exited before replying"));
+	child.once("close", (code, signal) => {
+		lifetime.abort(new Error(`code: ${code ?? "none"}; signal: ${signal ?? "none"}`));
 	});
 	const messages: AsyncIterator<readonly unknown[]> = on(child, "message", { signal: lifetime.signal });
 	return {
@@ -26,7 +26,13 @@ function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: "in
 			child.send("\r");
 		},
 		async reply(kind: string): Promise<unknown> {
-			const next = await messages.next();
+			const next = await messages.next().catch((error: unknown) => {
+				const close: unknown = lifetime.signal.reason;
+				if (close instanceof Error && error instanceof Error && error.cause === close) {
+					throw new Error(`Pi terminal fixture closed while awaiting ${kind} (${close.message})`, { cause: error });
+				}
+				throw error;
+			});
 			assert.ok(next.done !== true);
 			const [message] = next.value;
 			assert.ok(typeof message === "object" && message !== null && "kind" in message && "value" in message);
@@ -44,6 +50,15 @@ function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: "in
 		},
 	};
 }
+
+test("reports a Pi terminal fixture exit before ready", async () => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-fixture-exit-"));
+	await using terminal = launchPi("fullscreen", join(scratch.path, "missing"), "initial");
+
+	await assert.rejects(terminal.reply("ready"), {
+		message: "Pi terminal fixture closed while awaiting ready (code: 1; signal: none)",
+	});
+});
 
 async function pairPreview(
 	page: Readonly<Pick<Page, "locator" | "getByRole">>,
