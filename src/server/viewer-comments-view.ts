@@ -111,8 +111,8 @@ export const viewerCommentsScript = String.raw`(() => {
 		proceed.textContent = offerReceived ? "Continue review" : "Start review";
 		proceed.disabled = busy;
 		open.disabled = changedBinding;
-		text.disabled = page === undefined && !changedBinding;
-		text.readOnly = busy || pendingAdd !== undefined || changedBinding;
+		text.disabled = page === undefined && !changedBinding && text.value.length === 0;
+		text.readOnly = page === undefined || busy || pendingAdd !== undefined || changedBinding;
 		add.disabled = page === undefined || busy || refreshRequired || retryUnavailable;
 		newSubmission.hidden = page === undefined || !retryUnavailable;
 		newSubmission.disabled = busy;
@@ -359,7 +359,7 @@ export const viewerCommentsScript = String.raw`(() => {
 	older.addEventListener("click", () => read(page?.cursor, true));
 	function hideReview() {
 		clearReview();
-		composer.hidden = true;
+		composer.hidden = !pendingAdd && text.value.length === 0;
 		details.open = false;
 	}
 	close.addEventListener("click", () => {
@@ -377,7 +377,7 @@ export const viewerCommentsScript = String.raw`(() => {
 		notice.textContent = "Closing review…";
 		void act("close", fields, (result) => {
 			if (result?.kind === "error" && result.reason === "unavailable") {
-				composer.hidden = true;
+				composer.hidden = !pendingAdd && text.value.length === 0;
 				details.open = false;
 				return endExpiredReview();
 			}
@@ -387,7 +387,6 @@ export const viewerCommentsScript = String.raw`(() => {
 				return close;
 			}
 			hideReview();
-			if (!pendingAdd) text.value = "";
 			notice.textContent = withReloadWarning("Review closed." + (pendingAdd ? " " + checkPreviousAdd : ""));
 			return open;
 		});

@@ -273,6 +273,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const status = page.locator("#comment-status");
 		await close.click();
 		await expect(status).toHaveText("Review closed.");
+		await expect(editor).toBeVisible();
+		await expect(editor).toHaveValue(unsaved);
+		await expect(editor).toHaveJSProperty("readOnly", true);
+		await expect(add).toBeDisabled();
 		await comment.click();
 		await expect(page.locator("#pairing-help")).toBeVisible();
 		await failNextContinue(page, "disconnect");
@@ -286,6 +290,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 
 		await comment.click();
 		await pairPreview(page, terminal);
+		await expect(editor).toBeEditable();
+		await expect(editor).toHaveValue(unsaved);
 		const interruptedText = "Keep this text when Pi cannot be reached";
 		await editor.fill(interruptedText);
 		const addResponded = Promise.withResolvers<void>();
