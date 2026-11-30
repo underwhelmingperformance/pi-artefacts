@@ -136,6 +136,43 @@ function onStageClosed(notify: () => void, directory?: string): AtomicFileIo {
 }
 
 describe(DocumentAnnotations, () => {
+	it("reopens a checked pin and its exact replay only in the original version journal", async () => {
+		await withReferenceStore(async (root) => {
+			const original = await seedReferenceVersion(root);
+			const later = await seedReferenceVersion(root, "later revision");
+			const { ref, libraryBundleId } = original.version;
+			const selection = annotationSelection(ref);
+			const pin = { kind: "pin", nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 }, context: "Published section" };
+			const operationId = newOperationId();
+			const userComment = "Private to local review";
+			const input = { expectedRevision: 0, operationId, userComment, pin };
+			const receipt = await submit(root, new DocumentAnnotations(root, selection), input);
+			const { annotationId } = receipt;
+			assert.ok(annotationId !== undefined);
+			const reopened = new DocumentAnnotations(root, selection);
+			await expect(replay(root, reopened, input)).resolves.toStrictEqual({ operationId, annotationId, revision: 1 });
+			await expect(
+				replay(root, reopened, { ...input, pin: { ...pin, position: { x: 0.5, y: 0.75 } } }),
+			).rejects.toMatchObject({ name: "ReviewConflictError", kind: "operation" });
+			await expect(readPage(root, reopened, {})).resolves.toStrictEqual({
+				revision: 1,
+				items: [{ id: annotationId, ref, kind: "pin", userComment, submittedFrom: "trusted-shell", pin }],
+			});
+			const laterJournal = new DocumentAnnotations(root, annotationSelection(later.version.ref));
+			const laterPage = await readPage(root, laterJournal, {});
+			const laterReplay = await replay(root, laterJournal, input);
+			const { records } = await root.run((scope) =>
+				new RetainedReferences(root).run(scope, (fence) => fence.inspect()),
+			);
+			const retained = records.filter(({ owner }) => owner.kind === "review-composition").map(({ target }) => target);
+			expect({ laterPage, laterReplay, retained }).toStrictEqual({
+				laterPage: { revision: 0, items: [] },
+				laterReplay: undefined,
+				retained: [{ kind: "published", ref, libraryBundleId }],
+			});
+		});
+	});
+
 	it("writes neither retention nor an annotation when authority expires during ledger staging", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);

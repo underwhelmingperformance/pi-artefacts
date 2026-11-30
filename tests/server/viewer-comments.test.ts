@@ -5,7 +5,8 @@ import pMap from "p-map";
 import { describe, expect, it, vi } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
-import { ReviewConflictError } from "../../src/domain/review-journal.ts";
+import { reviewAnnotationId, ReviewConflictError } from "../../src/domain/review-journal.ts";
+import type { RenditionTarget } from "../../src/export/rendition-targets.ts";
 import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
 import type { ConfirmViewerReviewPairing } from "../../src/server/private-review-pairing.ts";
 import { ViewerComments } from "../../src/server/viewer-comments.ts";
@@ -62,6 +63,7 @@ function fixture(
 	deliver?: Delivery,
 	admit?: (signal: Readonly<AbortSignal>) => Promise<void>,
 	extraTokens: readonly string[] = [],
+	targets?: ReadonlyMap<string, RenditionTarget>,
 ) {
 	const revoked = new AbortController();
 	const pairing = Promise.withResolvers<ConfirmViewerReviewPairing>();
@@ -124,20 +126,24 @@ function fixture(
 			},
 		});
 	});
-	const viewer = new ViewerComments(origin.origin, {
-		monotonicNow: () => 0,
-		scheduleExpiry: (expire) => {
-			expiry.resolve(expire);
-			return () => {};
+	const viewer = new ViewerComments(
+		origin.origin,
+		{
+			monotonicNow: () => 0,
+			scheduleExpiry: (expire) => {
+				expiry.resolve(expire);
+				return () => {};
+			},
+			capability: () => tokens.next().value ?? "",
+			newOperationId: () => {
+				const next = operations.next();
+				assert.ok(next.done !== true);
+				return next.value;
+			},
+			run,
 		},
-		capability: () => tokens.next().value ?? "",
-		newOperationId: () => {
-			const next = operations.next();
-			assert.ok(next.done !== true);
-			return next.value;
-		},
-		run,
-	});
+		targets,
+	);
 	const confirmCode = async (value = code) => (await pairing.promise)(value);
 	return {
 		viewer,
@@ -517,6 +523,97 @@ describe("viewer comments", () => {
 			});
 		} finally {
 			release.resolve();
+			await review.viewer.close();
+		}
+	});
+
+	it("admits only a checked rendition node and keeps its point in the exact Add identity", async () => {
+		const nodeId = "1".repeat(64);
+		const stableId = "chart";
+		const context = "Available document context";
+		const review = fixture(undefined, undefined, [], new Map([[nodeId, { label: "Chart", stableId, context }]]));
+		const point = { nodeId, position: { x: 0.25, y: 1 } };
+		const comment = "Separate user comment";
+		const add = { action: "add", capability, operation, revision: "0", comment, pin: JSON.stringify(point) };
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const unknown = await review.post({ ...add, pin: JSON.stringify({ ...point, nodeId: "2".repeat(64) }) });
+			const outside = await review.post({ ...add, pin: JSON.stringify({ ...point, position: { x: 0.25, y: 1.1 } }) });
+			const saved = await review.post(add);
+			const changed = await review.post({ ...add, pin: JSON.stringify({ ...point, position: { x: 0, y: 1 } }) });
+			expect({ unknown, outside, saved, changed }).toStrictEqual({
+				unknown: { kind: "error", reason: "invalid" },
+				outside: { kind: "error", reason: "invalid" },
+				saved: { kind: "page", capability, operation: nextOperation, revision: 1, comments: [], saved: true },
+				changed: { kind: "error", reason: "conflict" },
+			});
+			expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([
+				{
+					operationId: operation,
+					expectedRevision: 0,
+					userComment: comment,
+					pin: { kind: "pin", ...point, stableId, context },
+				},
+			]);
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("identifies checked pin annotations independently of their index or matching text and point", async () => {
+		const nodeId = "1".repeat(64);
+		const review = fixture(undefined, undefined, [], new Map([[nodeId, { label: "Chart" }]]));
+		const checked = parseIdentifier("artefact", "artefact_12345678-1234-4234-8234-123456789abc");
+		assert.ok(checked.ok);
+		const point = { nodeId, position: { x: 0.25, y: 1 } };
+		const first = reviewAnnotationId("fixture", operation);
+		const second = reviewAnnotationId("fixture", nextOperation);
+		const items = [first, second].map((id) => ({
+			id,
+			ref: { artefactId: checked.value, version: 1 },
+			kind: "pin" as const,
+			userComment: "Equal comments",
+			submittedFrom: "trusted-shell" as const,
+			pin: { kind: "pin" as const, ...point },
+		}));
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const readPage = (ordered: Awaited<ReturnType<Session["documentAnnotations"]>>["items"]) => {
+				review.read.mockImplementationOnce(async (_input, authority, present) => {
+					await Promise.resolve();
+					authority.requireCurrent();
+					const page = { items: ordered, revision: 2 };
+					present(page);
+					return page;
+				});
+				return review.post({ action: "read", capability });
+			};
+			const expected = {
+				kind: "page",
+				capability,
+				operation,
+				revision: 2,
+				comments: ["Equal comments", "Equal comments"],
+			};
+			await expect(readPage(items)).resolves.toStrictEqual({
+				...expected,
+				pins: [
+					{ annotationId: first, index: 0, ...point },
+					{ annotationId: second, index: 1, ...point },
+				],
+			});
+			await expect(readPage(items.toReversed())).resolves.toStrictEqual({
+				...expected,
+				pins: [
+					{ annotationId: second, index: 0, ...point },
+					{ annotationId: first, index: 1, ...point },
+				],
+			});
+		} finally {
 			await review.viewer.close();
 		}
 	});
@@ -2189,6 +2286,160 @@ describe("viewer comments", () => {
 				rejected: { kind: "error", reason: "binding-changed" },
 				later: { kind: "error", reason: "binding-changed" },
 			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("checks authority without opening a Comments page or changing an exact Add refusal", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const middle = { items: [], revision: 0, nextCursor: "oldest-page" };
+			review.read.mockImplementationOnce((_input, _authority, present) => {
+				present(middle);
+				return Promise.resolve(middle);
+			});
+			const page = { kind: "page", capability, operation, comments: [], revision: 0 };
+			await expect(review.post({ action: "read", capability, cursor: "middle-page" })).resolves.toStrictEqual({
+				...page,
+				cursor: "oldest-page",
+			});
+			review.advance();
+			const add = { action: "add", capability, operation, revision: "0", comment: "A refused Add" };
+			const stale = { kind: "error", reason: "stale" };
+			const refused = await review.post(add);
+			const bindingsBeforeCheck = review.pairingBinding.mock.calls.length;
+			const checked = await review.post({ action: "check", capability });
+			const retried = await review.post(add);
+			expect({
+				refused,
+				checked,
+				retried,
+				bindingChecks: review.pairingBinding.mock.calls.length - bindingsBeforeCheck,
+				reads: review.read.mock.calls.map(([input]) => input),
+				submissions: review.submit.mock.calls.length,
+				replays: review.replay.mock.calls.length,
+			}).toStrictEqual({
+				refused: stale,
+				checked: { kind: "checked" },
+				retried: stale,
+				bindingChecks: 1,
+				reads: [{ limit: 10 }, { limit: 10, cursor: "middle-page" }],
+				submissions: 1,
+				replays: 0,
+			});
+			const older = await review.post({ action: "read", capability, cursor: middle.nextCursor });
+			expect({ older, read: review.read.mock.calls.at(-1)?.[0] }).toStrictEqual({
+				older: { ...page, operation: nextOperation, revision: 1 },
+				read: { limit: 10, cursor: "oldest-page" },
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("checks only the live paired capability and accepts no Comments fields", async () => {
+		const review = fixture();
+		try {
+			const check = { action: "check", capability };
+			const unopened = await review.post(check);
+			await review.start();
+			const offered = await review.post(check);
+			const pairing = await review.confirmCode();
+			assert.ok(typeof pairing === "object");
+			const checking = review.pairingBinding.mock.calls.length;
+			const invalid = { kind: "error", reason: "invalid" };
+			const withTicket = await review.post({ action: "check", ticket });
+			const withCursor = await review.post({ ...check, cursor: "older" });
+			const withAddFields = await review.post({ ...check, operation, revision: "0", comment: "Not an Add" });
+			const otherCapability = await review.post({ ...check, capability: replacementCapability });
+			expect({ unopened, offered, withTicket, withCursor, withAddFields, otherCapability }).toStrictEqual({
+				unopened: unavailable,
+				offered: unavailable,
+				withTicket: invalid,
+				withCursor: invalid,
+				withAddFields: invalid,
+				otherCapability: unavailable,
+			});
+			expect(review.pairingBinding).toHaveBeenCalledTimes(checking);
+			const checked = await review.post(check);
+			const pairingCurrent = pairing.isCurrent();
+			const closed = await review.post({ action: "close", capability });
+			const ended = await review.post(check);
+			expect({ checked, pairingCurrent, closed, ended, reads: review.read.mock.calls.length }).toStrictEqual({
+				checked: { kind: "checked" },
+				pairingCurrent: true,
+				closed: { kind: "closed" },
+				ended: unavailable,
+				reads: 0,
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{ kind: "binding", outcome: { kind: "error", reason: "binding-changed" } },
+		{ kind: "authority", outcome: unavailable },
+	] as const)("returns a typed refusal when the check fence rejects $kind", async ({ kind, outcome }) => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			review.pairingBinding.mockRejectedValueOnce(new ReviewConflictError(kind));
+			const check = { action: "check", capability };
+			await expect(review.post(check)).resolves.toStrictEqual(outcome);
+			await expect(review.post(check)).resolves.toStrictEqual(outcome);
+			expect(review.read).not.toHaveBeenCalled();
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("drains the active check before acknowledging Close without delivering success", async () => {
+		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+		const release = Promise.withResolvers<void>();
+		const { deliver, responses } = transport();
+		const review = fixture(deliver);
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+				entered.resolve(authority.signal);
+				await release.promise;
+				effect();
+			});
+			const checking = review.post({ action: "check", capability });
+			try {
+				const signal = await Promise.race([
+					entered.promise,
+					checking.then(() => assert.fail("Check did not enter the binding fence")),
+				]);
+				const aborted = Promise.withResolvers<void>();
+				signal.addEventListener(
+					"abort",
+					() => {
+						aborted.resolve();
+					},
+					{ once: true },
+				);
+				const connection = new AbortController();
+				const closing = review.post({ action: "close", capability }, connection.signal);
+				await Promise.race([aborted.promise, closing.then(() => assert.fail("Close did not abort the check"))]);
+				const acknowledgedBeforeDrain = responses.get(connection.signal);
+				release.resolve();
+				expect({ acknowledgedBeforeDrain, checked: await checking, closed: await closing }).toStrictEqual({
+					acknowledgedBeforeDrain: undefined,
+					checked: unavailable,
+					closed: { kind: "closed" },
+				});
+			} finally {
+				release.resolve();
+				await checking;
+			}
 		} finally {
 			await review.viewer.close();
 		}

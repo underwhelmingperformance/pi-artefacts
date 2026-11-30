@@ -9,6 +9,8 @@ import type { ReadSnapshot } from "../api/types.ts";
 import { normaliseFilePath } from "../domain/file-path.ts";
 import { staticInlineStyle } from "./inline-style.ts";
 import { staticPng } from "./png.ts";
+import { RenditionTargets } from "./rendition-targets.ts";
+import type { RenditionTarget } from "./rendition-targets.ts";
 import { STATIC_HTML_LIMITS, StaticHtmlError } from "./static-html-types.ts";
 import type { StaticHtmlDocument, StaticHtmlLimits } from "./static-html-types.ts";
 
@@ -82,16 +84,17 @@ const WARNINGS = {
 	other: "Unsupported elements are reduced to text and supported child content.",
 } as const;
 const BASE_STYLE = `:root{color-scheme:light dark}body{font:1rem/1.6 system-ui,sans-serif;max-width:72rem;margin:auto;padding:1.5rem;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{border-collapse:collapse;display:block;overflow:auto}th,td{border:1px solid;padding:.4rem .7rem}pre{overflow:auto;padding:1rem;background:#8882}blockquote{border-inline-start:3px solid;padding-inline-start:1rem}aside{border:1px solid;padding:1rem;margin-block:1rem}`;
-const SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"><title></title><style>${BASE_STYLE}</style></head><body></body></html>`;
+const STATIC_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">`;
+const SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${STATIC_POLICY}<title></title><style>${BASE_STYLE}</style></head><body></body></html>`;
 
 type Element = DefaultTreeAdapterTypes.Element;
 type Node = DefaultTreeAdapterTypes.Node;
 
-class StaticSourceParser extends Parser<DefaultTreeAdapterMap> {
+class CheckedHtmlParser extends Parser<DefaultTreeAdapterMap> {
 	readonly #limits: StaticHtmlLimits;
 	#tags = 0;
-	constructor(limits: Readonly<StaticHtmlLimits>) {
-		super({ scriptingEnabled: false });
+	constructor(limits: Readonly<StaticHtmlLimits>, scriptingEnabled: boolean) {
+		super({ scriptingEnabled });
 		this.#limits = limits;
 	}
 
@@ -192,6 +195,22 @@ export async function transformStaticHtml(
 	snapshot: ReadonlyDeep<ReadSnapshot>,
 	overrides: Readonly<Partial<StaticHtmlLimits>> = {},
 ): Promise<StaticHtmlDocument> {
+	const { document } = await transform(snapshot, overrides, false);
+	return document;
+}
+
+export function transformReviewRendition(snapshot: ReadonlyDeep<ReadSnapshot>): Promise<{
+	readonly document: StaticHtmlDocument;
+	readonly targets?: ReadonlyMap<string, RenditionTarget>;
+}> {
+	return transform(snapshot, {}, true);
+}
+
+async function transform(
+	snapshot: ReadonlyDeep<ReadSnapshot>,
+	overrides: Readonly<Partial<StaticHtmlLimits>>,
+	review: boolean,
+): Promise<{ readonly document: StaticHtmlDocument; readonly targets?: ReadonlyMap<string, RenditionTarget> }> {
 	const limits = limitsFor(overrides);
 	const files = checkedFiles(snapshot, limits);
 	const source = files.get("index.html");
@@ -207,11 +226,12 @@ export async function transformStaticHtml(
 	} catch (error) {
 		throw new StaticHtmlError("snapshot", "HTML source is not valid UTF-8", { cause: error });
 	}
-	const parser = new StaticSourceParser(limits);
+	const parser = new CheckedHtmlParser(limits, false);
 	parser.tokenizer.write(sourceText, true);
 	const input = parser.document;
 	checkTree(input, limits);
-	const output = parse(SHELL);
+	const output = parse(review ? SHELL.replace(STATIC_POLICY, "") : SHELL);
+	const targets = review ? new RenditionTargets(snapshot.version.ref, input) : undefined;
 	const root = output.childNodes.find((node) => tree.isElementNode(node))!;
 	const head = root.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "head")!;
 	const body = root.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "body")!;
@@ -254,14 +274,24 @@ export async function transformStaticHtml(
 		addText(add(parent, "p"), value);
 	}
 	addText(0, snapshot.version.title);
-	const notice = add(1, "aside");
-	addText(add(notice, "h2"), "Static artefact export");
-	addText(add(notice, "p"), `${identity.ref.artefactId} · version ${identity.ref.version}`);
-	addText(add(notice, "p"), `Version SHA-256: ${identity.sha256}; library bundle: ${identity.libraryBundleId}`);
+	const notice = review ? undefined : add(1, "aside");
+	if (notice !== undefined) {
+		addText(add(notice, "h2"), "Static artefact export");
+		addText(add(notice, "p"), `${identity.ref.artefactId} · version ${identity.ref.version}`);
+		addText(add(notice, "p"), `Version SHA-256: ${identity.sha256}; library bundle: ${identity.libraryBundleId}`);
+	}
+	function markTarget(index: number, authoredElement: ReadonlyDeep<Element>): void {
+		const element = nodes[index]!;
+		targets?.add(element.tagName, authoredElement, (nodeId) => {
+			reserve(`data-review-node${nodeId}`);
+			element.attrs.push({ name: "data-review-node", value: nodeId });
+		});
+	}
 	const content = add(1, "article");
 	const images = new Map<string, string | undefined>();
 	let remainingImagePixels = limits.imagePixels;
-	const jobs: { readonly slot: number; readonly sourceUrl: string; readonly alt: string }[] = [];
+	const jobs: { readonly slot: number; readonly sourceUrl: string; readonly alt: string; readonly node: Element }[] =
+		[];
 	async function localImage(sourceUrl: string): Promise<string | undefined> {
 		// Only literal relative snapshot members are resolved; never URL or filesystem resolution.
 		if (!sourceUrl || /[:?#%\\]/u.test(sourceUrl) || sourceUrl.startsWith("/")) {
@@ -330,14 +360,14 @@ export async function transformStaticHtml(
 			if (name === "img") {
 				const slot = add(parent, "span");
 				const alt = attr("alt");
-				jobs.push({ slot, sourceUrl: attr("src"), alt });
+				jobs.push({ slot, sourceUrl: attr("src"), alt, node });
 				continue;
 			}
 			if (attr("class").split(/\s+/u).includes("mermaid")) {
 				warnings.add(WARNINGS.script);
 				placeholder(parent, "Library-generated visual omitted; authored text follows.");
 			}
-			if (SEMANTIC.has(name)) {
+			if (SEMANTIC.has(name) || (review && (name === "summary" || name === "details"))) {
 				const attrs: { name: string; value: string }[] = [];
 				const style = staticInlineStyle(attr("style"));
 				if (style.reduced) {
@@ -365,7 +395,11 @@ export async function transformStaticHtml(
 				if (name === "ol" && node.attrs.some((entry) => entry.name === "reversed")) {
 					attrs.push({ name: "reversed", value: "" });
 				}
+				if (name === "details" && node.attrs.some((entry) => entry.name === "open")) {
+					attrs.push({ name: "open", value: "" });
+				}
 				target = add(parent, name, attrs);
+				markTarget(target, node);
 			} else if (name === "canvas") {
 				warnings.add(WARNINGS.canvas);
 				placeholder(parent, "Canvas visual omitted; authored fallback follows.");
@@ -387,35 +421,50 @@ export async function transformStaticHtml(
 	}
 	await pMap(
 		jobs,
-		async ({ slot, sourceUrl, alt }) => {
+		async ({ slot, sourceUrl, alt, node }) => {
 			const url = await localImage(sourceUrl);
 			if (url === undefined) {
 				warnings.add(WARNINGS.images);
 				addText(slot, `Image omitted: ${alt || "no alternative text supplied"}`);
 				return;
 			}
-			add(slot, "img", [
+			const image = add(slot, "img", [
 				{ name: "src", value: url },
 				{ name: "alt", value: alt },
 			]);
+			markTarget(image, node);
 		},
 		{ concurrency: 1 },
 	);
-	for (const warning of warnings) {
-		addText(add(notice, "p"), warning);
+	if (notice !== undefined) {
+		for (const warning of warnings) {
+			addText(add(notice, "p"), warning);
+		}
 	}
 	const document = serialize(output);
 	const bytes = Buffer.byteLength(document);
 	if (bytes > limits.outputBytes) {
 		throw new StaticHtmlError("limit", "Static HTML exceeds the output byte limit");
 	}
+	let inventory: ReadonlyMap<string, RenditionTarget> | undefined = undefined;
+	if (targets !== undefined) {
+		// Account for the generated shell, wrappers and placeholders in the bounded output parse.
+		const renditionLimits = { ...limits, astNodes: limits.astNodes * 3, astDepth: limits.astDepth + 8 };
+		const rendition = new CheckedHtmlParser(renditionLimits, true);
+		rendition.tokenizer.write(document, true);
+		checkTree(rendition.document, renditionLimits);
+		inventory = targets.inventory(rendition.document);
+	}
 	return {
-		format: "html",
-		mode: "static",
-		capture: "source-derived",
-		html: document,
-		bytes,
-		source: identity,
-		warnings: [...warnings],
+		document: {
+			format: "html",
+			mode: "static",
+			capture: "source-derived",
+			html: document,
+			bytes,
+			source: identity,
+			warnings: [...warnings],
+		},
+		...(inventory === undefined ? {} : { targets: inventory }),
 	};
 }

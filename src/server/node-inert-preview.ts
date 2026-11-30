@@ -5,6 +5,7 @@ import type { ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
 import type { Scope } from "../api/types.ts";
+import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { startGallery } from "./gallery.ts";
 import type { GalleryRead } from "./gallery.ts";
 import { previewResponse, startInertPreview } from "./inert-preview.ts";
@@ -140,8 +141,11 @@ function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 	};
 	return {
 		listen,
-		comments: (path: string, origin: string) => {
-			state.route = { path, comments: new ViewerComments(origin, { ...host, capability: nodePreviewCapability }) };
+		comments: (path: string, origin: string, targets: ReadonlyMap<string, RenditionTarget> | undefined) => {
+			state.route = {
+				path,
+				comments: new ViewerComments(origin, { ...host, capability: nodePreviewCapability }, targets),
+			};
 		},
 	};
 }

@@ -10,6 +10,8 @@ import type {
 	OperationId,
 	VersionRef,
 } from "../api/types.ts";
+import { submittedAnnotationAnchor } from "./annotation-resolution.ts";
+import type { SubmittedAnnotationAnchor } from "./annotation-resolution.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 import { referenceRef, sameReference } from "./retained-reference.ts";
 import { reviewOwner } from "./review-owner.ts";
@@ -42,7 +44,7 @@ export interface ReviewSubmissionPoint {
 export interface SubmittedReview {
 	readonly bindingGeneration: Generation;
 	readonly annotation: AnnotationSnapshot;
-	readonly anchor: { readonly kind: "document" };
+	readonly anchor: SubmittedAnnotationAnchor;
 	readonly submissionPoint?: ReviewSubmissionPoint;
 }
 
@@ -291,23 +293,23 @@ function submittedReview(value: unknown): SubmittedReview {
 			ancestryDigest: reviewHash(point.get("ancestryDigest")),
 		};
 	}
-	const anchor = fixedDataFields(entry.get("anchor"), [["kind"]]);
+	const anchor = submittedAnnotationAnchor(entry.get("anchor"));
 	const annotation = fixedDataFields(entry.get("annotation"), [["id", "ref", "kind", "userComment", "submittedFrom"]]);
 	if (
-		anchor.get("kind") !== "document" ||
-		annotation.get("kind") !== "document" ||
-		annotation.get("submittedFrom") !== "trusted-shell"
+		annotation.get("kind") !== anchor.kind ||
+		annotation.get("submittedFrom") !== "trusted-shell" ||
+		(anchor.kind === "pin" && submissionPoint === undefined)
 	) {
 		throw new InputValidationError("Invalid original review annotation");
 	}
 	return {
 		bindingGeneration: identifier("generation", entry.get("bindingGeneration")),
-		anchor: { kind: "document" },
+		anchor,
 		...(submissionPoint === undefined ? {} : { submissionPoint }),
 		annotation: {
 			id: identifier("annotation", annotation.get("id")),
 			ref: referenceRef(annotation.get("ref")),
-			kind: "document",
+			kind: anchor.kind,
 			userComment: reviewComment(annotation.get("userComment")),
 			submittedFrom: "trusted-shell",
 		},

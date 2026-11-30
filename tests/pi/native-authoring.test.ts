@@ -1863,14 +1863,16 @@ describe("native Pi authoring", () => {
 				execution: execution.status,
 				source: page.includes("Static review source"),
 				preview: page.includes(">Limited source-derived preview</button>"),
-				comment: page.includes(">Comment</button>"),
+				wholeArtefact: page.includes(">Whole artefact</button>"),
+				pickElement: page.includes(">Pick element</button>"),
 				comments: page.includes(">Comments</summary>"),
 			}).toStrictEqual({
 				status: 200,
 				execution: "inert",
 				source: true,
 				preview: true,
-				comment: persistent,
+				wholeArtefact: persistent,
+				pickElement: persistent,
 				comments: persistent,
 			});
 			unsubscribe();

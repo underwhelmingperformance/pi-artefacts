@@ -59,6 +59,20 @@ ${closeForm(capability, "Cancel")}`;
 	return approvalResponse(200, approvalPage("Edit private draft", `${scope}${edit}`), target);
 }
 
+function submittedAnnotation({ userComment, pin }: DocumentAnnotationPage["items"][number]): string {
+	const comment = `<p class="annotation-comment">${escapeSource(userComment)}</p>`;
+	if (pin === undefined) {
+		return `<li><p><strong>Whole-artefact comment</strong></p>${comment}</li>`;
+	}
+	const context =
+		pin.context === undefined
+			? "<p>Open the exact version in Preview to locate this pin.</p>"
+			: `<p>Original context: <q>${escapeSource(pin.context)}</q></p>`;
+	const originalId =
+		pin.stableId === undefined ? "" : `<p>Original element ID: <code>${escapeSource(pin.stableId)}</code></p>`;
+	return `<li><p><strong>Element pin</strong></p>${context}${originalId}${comment}</li>`;
+}
+
 export function documentAnnotationsPage(
 	selection: ExactReviewDraftSelection,
 	page: DocumentAnnotationPage,
@@ -68,7 +82,7 @@ export function documentAnnotationsPage(
 	const submitted =
 		page.items.length === 0
 			? "<p>No annotations have been submitted for this selection.</p>"
-			: `<ol aria-label="Submitted annotations">${page.items.map(({ userComment }) => `<li><p class="annotation-comment">${escapeSource(userComment)}</p></li>`).join("")}</ol>`;
+			: `<ol aria-label="Submitted annotations">${page.items.map(submittedAnnotation).join("")}</ol>`;
 	const older =
 		page.nextCursor === undefined
 			? ""

@@ -601,8 +601,12 @@ information. Open the session at its canonical path without symbolic link compon
 ## Whole-document annotations
 
 Use `/artefacts-review annotate` with the same JSON selection to open the submitted annotations for the binding's exact
-selected version. Pair the tab in Pi as for a private draft. Enter a comment and choose **Add annotation** to add it to
-the local review record. This action does not read or change a private draft, send feedback or start a model turn.
+selected version. Pair the tab in Pi as for a private draft. This script-free form only adds whole-artefact comments.
+Enter a comment and choose **Add annotation** to add it to the local review record. This action does not read or change
+a private draft, send feedback or start a model turn.
+
+The list distinguishes whole-artefact comments from element pins and shows available original context for each pin. Open
+the exact version in Preview to locate a pin, including when the form has no original context to show.
 
 Reopen annotations after continuing the conversation with the same original session file, workspace, binding and
 selected version. The original binding must still be available on the active branch. Select **Older annotations** when
@@ -970,19 +974,31 @@ gallery from the current session context after a transition that revoked the URL
 
 ## Inert exact-version preview
 
-In interactive Pi, open the static viewer for a binding to see its selected published version and the **Comment**
-control. The viewer starts in Preview when it can render the artefact. Choose **Comment** to write about the whole
-artefact, or expand **Comments** to read local comments. On first use, enter the browser's pairing code in Pi and
-continue in the same tab. The composer shows the published title and version. **Add comment** saves locally. It does not
-send feedback, change a private draft or start a model turn. **Close review** ends the paired review and leaves the
-preview open. An open by version reference alone is read-only because it does not select a binding.
+In interactive Pi, open the static viewer for a binding to see its selected published version. When the limited preview
+is available, choose **Whole artefact** to comment on the version. If the preview has selectable elements, choose **Pick
+element** to pin a comment to a point. Open disclosures before picking and scroll the preview to reach offscreen
+targets. Click or tap an element, or use Tab to move and Enter to select. Escape cancels picking without discarding
+comment text. The composer shows the published title, version and selected target. Add is unavailable while picking;
+choosing a target keeps any text already entered. Switching modes or reloading the preview frame clears an unsubmitted
+target but keeps the text. Choose **Pick element** again before adding that comment.
 
-The viewer keeps each pending Add in memory. When session storage is available, it also keeps the text and operation
-identity there until Pi confirms the result or the user chooses a new submission. The record includes no pairing
-credentials. Without session storage, saving and exact retry still work in the open tab. If a save is unverified, the
-viewer warns when a reload would lose the attempt. After a reload with a retained attempt, pair again and retry the same
-Add. Pi can recover a committed result from the checked journal after in-memory retry state expires. If Pi cannot verify
-the original attempt, check **Comments** before choosing **Use a new submission**.
+Expand **Comments** to read local comments. Each pin has its own **Locate** button, which brings the saved point into
+view and focuses its marker when visible. Overlapping markers form one marker showing the number of comments in that
+group. Activate a marker to open its comment or show the corresponding group in **Comments**. Grouping does not change
+saved points. If the rendition is unavailable, **Comment** still opens the whole-artefact composer in exact source. An
+open by version reference alone is read-only because it does not select a binding.
+
+On first use, enter the browser's pairing code in Pi and continue in the same tab. **Add comment** saves locally. It
+does not send feedback, change a private draft or start a model turn. **Close review** ends the paired review and leaves
+the preview open.
+
+The viewer keeps each pending Add in memory without allowing its text or target to change. When session storage is
+available, it also keeps the attempt there until Pi confirms the result or the user chooses a new submission. The record
+includes no pairing credentials. Without session storage, saving and exact retry still work in the open tab. If a save
+is unverified, the viewer warns when a reload would lose the attempt. After a reload with a retained attempt, choose
+**Whole artefact** (or **Comment** if there is no rendition) to reopen the original composer, pair again and retry the
+same Add. Pi can recover a committed result from the checked journal after in-memory retry state expires. If Pi cannot
+verify the original attempt, check **Comments** before choosing **Use a new submission**.
 
 The Pi package and embedded hosts using `registerNativePiAuthoring` expose the `artefact` tool action `open` with
 `viewer: "static"` and a `binding` or exact `version` target. A binding selects its checked published version, not the
@@ -1058,9 +1074,9 @@ publication-asset or library routes.
 Trusted mode buttons distinguish **Exact source** from a **Limited source-derived preview** of `index.html`. The preview
 uses the bounded static HTML export transform on the exact checked snapshot, not the active renderer. It retains
 supported semantic content, inline styles and re-encoded local PNGs; scripts, forms, controls, active links and external
-resources are omitted. Its source-derived warnings remain visible. A transform refusal is labelled and leaves exact
-source and file selection available; corrupt checked reads still fail before listening. No last-good substitute is
-shown.
+resources are omitted. The read-only rendition shows itemised source-derived warnings. The review preview shows only a
+general limitations notice. A transform refusal is labelled and leaves exact source and file selection available;
+corrupt checked reads still fail before listening. No last-good substitute is shown.
 
 For native opens by exact `version`, the runtime selects the greatest published version number below the opening version
 from the same checked manifest evidence used to acquire the opening pin. An allocation gap is not a publication. The
@@ -1124,16 +1140,21 @@ UTF-8 plain text without authored data. The viewer CSP is `default-src 'none'` w
 build-owned controller and stylesheet, `connect-src 'self'`, `base-uri 'none'`, `form-action 'none'` and
 `frame-ancestors 'none'`. Its `frame-src` admits only the exact rendition route. The source controller validates the
 fixed wrapper and token grammar before attaching any escaped fragment. The source region never renders authored markup.
-The inert rendition has no content bridge or host API. Fragment and error policies retain
+Fragment and error policies retain
 `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox`, so direct fragment
 navigation is opaque and script-free.
 
-The dedicated rendition route serves only static transform output. The shell lazily creates a titled iframe with an
-empty sandbox and no-referrer policy. The rendition response independently applies an empty CSP sandbox and
-`default-src 'none'`, permitting only inline styles and data images, with `base-uri 'none'` and `form-action 'none'`.
-Frame ancestors are restricted to the exact viewer origin; the viewer itself cannot be framed. The rendition has an
-opaque origin, no authored scripts, network, forms, popups, navigation or parent access. Direct navigation retains the
-same script-free response policy. This is not new execution admission or an ordinary-browser enforcement profile.
+The dedicated rendition route serves bounded static transform output. The titled iframe uses a no-referrer policy, and
+its response independently applies `default-src 'none'`, permits inline styles and data images, and uses
+`base-uri 'none'` and `form-action 'none'`. Frame ancestors are restricted to the exact viewer origin; the viewer itself
+cannot be framed. Read-only renditions use empty iframe and CSP sandboxes and are script-free, including on direct
+navigation. Static HTML exports are also script-free.
+
+The reviewable rendition admits only one fixed build-owned bridge by exact CSP SHA-256 hash. Its iframe and CSP
+sandboxes allow scripts but not same-origin access, so the frame remains opaque. The bridge is inactive on direct
+navigation. In the frame it exchanges selection and geometry messages with the trusted shell; it has no host API,
+pairing credentials or comment submission authority. Authored scripts, network, forms, popups and navigation remain
+unavailable. This is not new execution admission or an ordinary-browser enforcement profile.
 
 Closing revokes all routes immediately and drains the listener, destroying incomplete/keep-alive sockets. Startup
 failure closes any listener already created. The caller owns teardown, which cancels and drains any outstanding earlier

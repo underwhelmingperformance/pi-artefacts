@@ -1,5 +1,5 @@
 import type { AnnotationResolution, AnnotationSnapshot, Generation, VersionRef } from "../api/types.ts";
-import { InputValidationError } from "./input-errors.ts";
+import { fixedDataFields, InputValidationError } from "./input-errors.ts";
 
 export interface NormalisedElementPosition {
 	readonly x: number;
@@ -15,13 +15,78 @@ export interface OriginalQuoteAnchor {
 	readonly start: number;
 }
 
-export interface OriginalPinAnchor {
-	readonly kind: "pin";
-	readonly stableId: string;
+export interface ElementPinPoint {
+	readonly nodeId: string;
 	readonly position: NormalisedElementPosition;
 }
 
-export type OriginalAnnotationAnchor = { readonly kind: "document" } | OriginalQuoteAnchor | OriginalPinAnchor;
+export interface OriginalPinAnchor extends ElementPinPoint {
+	readonly kind: "pin";
+	readonly stableId?: string;
+	readonly context?: string;
+}
+
+export type SubmittedAnnotationAnchor = { readonly kind: "document" } | OriginalPinAnchor;
+export type OriginalAnnotationAnchor = SubmittedAnnotationAnchor | OriginalQuoteAnchor;
+
+export function elementPinPoint(value: unknown): ElementPinPoint {
+	const fields = fixedDataFields(value, [["nodeId", "position"]]);
+	const nodeId = fields.get("nodeId");
+	if (typeof nodeId !== "string" || !/^[a-f0-9]{64}$/u.test(nodeId)) {
+		throw new InputValidationError("Invalid rendition node identity.");
+	}
+	const position = fixedDataFields(fields.get("position"), [["x", "y"]]);
+	return { nodeId, position: { x: fraction(position.get("x")), y: fraction(position.get("y")) } };
+}
+
+function fraction(value: unknown): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+		throw new InputValidationError("Pin coordinates must be finite values between zero and one.");
+	}
+	return value === 0 ? 0 : value;
+}
+
+export function pinEvidence(value: unknown, limit: number): value is string {
+	if (typeof value !== "string" || value.length === 0 || value.length > limit || !value.isWellFormed()) {
+		return false;
+	}
+	for (const character of value) {
+		const code = character.codePointAt(0) ?? 0;
+		if (code < 32 || (code >= 127 && code <= 159)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+export function submittedAnnotationAnchor(value: unknown): SubmittedAnnotationAnchor {
+	const base = ["kind", "nodeId", "position"];
+	const fields = fixedDataFields(value, [
+		["kind"],
+		base,
+		[...base, "stableId"],
+		[...base, "context"],
+		[...base, "stableId", "context"],
+	]);
+	if (fields.get("kind") === "document" && fields.size === 1) {
+		return { kind: "document" };
+	}
+	const stableId = fields.get("stableId");
+	const context = fields.get("context");
+	if (
+		fields.get("kind") !== "pin" ||
+		(fields.has("stableId") && !pinEvidence(stableId, 128)) ||
+		(fields.has("context") && !pinEvidence(context, 160))
+	) {
+		throw new InputValidationError("Invalid original review anchor.");
+	}
+	return {
+		kind: "pin",
+		...elementPinPoint({ nodeId: fields.get("nodeId"), position: fields.get("position") }),
+		...(typeof stableId === "string" ? { stableId } : {}),
+		...(typeof context === "string" ? { context } : {}),
+	};
+}
 
 /**
  * Text nodes are in document order with no inserted separators. Element ranges cover descendant text,
@@ -31,7 +96,12 @@ export interface AnnotationDocument {
 	readonly ref: VersionRef;
 	readonly bindingGeneration?: Generation;
 	readonly textNodes: readonly string[];
-	readonly elements: readonly { readonly stableId: string; readonly start: number; readonly end: number }[];
+	readonly elements: readonly {
+		readonly stableId?: string;
+		readonly nodeId?: string;
+		readonly start: number;
+		readonly end: number;
+	}[];
 }
 
 export function resolveAnnotation(
@@ -48,9 +118,9 @@ export function resolveAnnotation(
 	if (annotation.ref.artefactId === target.ref.artefactId) {
 		if (anchor.kind === "quote") {
 			status = resolveQuote(anchor, target, sameVersion);
-		} else if (anchor.kind === "pin") {
-			const matches = target.elements.filter((element) => element.stableId === anchor.stableId);
-			status = matchStatus(matches.length, sameVersion);
+		} else if (anchor.kind === "pin" && sameVersion) {
+			const matches = target.elements.filter((element) => element.nodeId === anchor.nodeId);
+			status = matchStatus(matches.length, true);
 		}
 	}
 	return {
@@ -66,17 +136,7 @@ function validateAnchor(anchor: OriginalAnnotationAnchor): void {
 		throw new InputValidationError("Quote text must not be empty.");
 	}
 	if (anchor.kind === "pin") {
-		const { x: horizontal, y: vertical } = anchor.position;
-		if (
-			!Number.isFinite(horizontal) ||
-			horizontal < 0 ||
-			horizontal > 1 ||
-			!Number.isFinite(vertical) ||
-			vertical < 0 ||
-			vertical > 1
-		) {
-			throw new InputValidationError("Pin coordinates must be finite values between zero and one.");
-		}
+		submittedAnnotationAnchor(anchor);
 	}
 }
 

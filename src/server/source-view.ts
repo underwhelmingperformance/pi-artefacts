@@ -44,10 +44,10 @@ export const sourceViewScript = String.raw`(() => {
 			if (!renditionPanel.querySelector("iframe")) {
 				const frame = document.createElement("iframe");
 				frame.title = "Limited source-derived preview";
-				frame.setAttribute("sandbox", "");
+				frame.setAttribute("sandbox", renditionPanel.dataset.navigation === undefined ? "" : "allow-scripts");
 				frame.referrerPolicy = "no-referrer";
 				frame.src = renditionPanel.dataset.url;
-				renditionPanel.append(frame);
+				renditionPanel.querySelector("#rendition-viewport").append(frame);
 			}
 		}
 		sourcePanel.hidden = next !== "source";
@@ -55,6 +55,7 @@ export const sourceViewScript = String.raw`(() => {
 		sourceButton.setAttribute("aria-pressed", String(next === "source"));
 		renditionButton.setAttribute("aria-pressed", String(next === "rendition"));
 		mode = next;
+		renditionPanel.dispatchEvent(new Event("rendition-mode"));
 		if (next === "source" && current) restore(sourceUrl(current));
 	}
 	if (modeControls && sourceButton && renditionButton) {

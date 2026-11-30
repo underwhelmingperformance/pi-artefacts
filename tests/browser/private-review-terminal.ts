@@ -16,6 +16,15 @@ import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
 import { captureTerminal } from "../pi/interactive-terminal-fixture.ts";
 
 type ReviewHost = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
+export type ReviewFixturePhase =
+	| "initial"
+	| "source-only"
+	| "pin-layout"
+	| "long-pick-labels"
+	| "no-targets"
+	| "empty-boxes"
+	| "collapsed-target"
+	| "resume";
 
 function reply(kind: string, value: string | boolean): void {
 	process.send?.({ kind, value });
@@ -59,10 +68,47 @@ function handoffFixture() {
 
 async function reviewTarget(
 	fixture: ReadonlyDeep<Pick<ReviewHost, "active" | "runtime">>,
-	phase: "initial" | "source-only",
+	phase: Exclude<ReviewFixturePhase, "resume">,
 ) {
-	const html = "<p>Authored content</p>";
-	const entry = phase === "source-only" ? html.padEnd(262_145, " ") : html;
+	const months = [
+		"January",
+		"February",
+		"March",
+		"April",
+		"May",
+		"June",
+		"July",
+		"August",
+		"September",
+		"October",
+		"November",
+		"December",
+	];
+	const html = `<h2>Demo report</h2><details><summary>Quarterly breakdown</summary><p>Revenue by quarter</p></details>
+<p>Authored content</p><h3>Monthly statements</h3><ol>${months.map((month) => `<li>${month}</li>`).join("")}</ol><hr>
+<p id="example&lt;id&gt;">&lt;em&gt;Original context&lt;/em&gt; &amp; details</p>
+<p>Retained paragraph text <kbd>Displaced key text</kbd> Trailing paragraph text</p>
+<p>Long paragraph${"<br>Line".repeat(85)}<br><span>End of long paragraph</span></p><p>End of report</p>`;
+	const columns = Array.from({ length: 36 }, (_, index) => `<td>Column ${index + 1}</td>`).join("");
+	const pinLayout = `<h2>First target</h2><p></p><details><summary>Disclosure</summary><p>Closed target</p></details>
+<pre>${"Spacer\n".repeat(40)}</pre><h2>${" ".repeat(600)}Q<strong>1</strong></h2><p></p>
+<h2>Next target with a wide heading for the regional sales chart</h2>
+<table><tr><td><table><tr><td colspan="24">Wide target</td></tr><tr>${columns}</tr></table></td></tr></table>
+<table><tr><td colspan="36">Oversized target${"<br>Line".repeat(80)}</td></tr><tr>${columns}</tr></table>
+<h2>Total</h2><h2>Total</h2><h2>Total (target 1 of 2)</h2>
+<section><p>Press target</p><p>Release target</p></section>
+<main>${"<br>".repeat(30)}</main>`;
+	const entries = {
+		initial: html,
+		"source-only": html.padEnd(262_145, " "),
+		"pin-layout": pinLayout,
+		"long-pick-labels": `<h2>Market movement matrix: ${"MMMMMMMM ".repeat(4).trimEnd()}</h2>
+<h2>Wholesale week overview: ${"WWWWWWWW ".repeat(4).trimEnd()}</h2>`,
+		"no-targets": "<main><span>Plain preview</span></main>",
+		"empty-boxes": "<main><div></div><section><div></div></section></main>",
+		"collapsed-target": `<details>${"<br>".repeat(60)}<p>Collapsed and below the fold</p></details>`,
+	};
+	const entry = entries[phase];
 	const { sessionManager } = fixture.runtime.session;
 	sessionManager.appendMessage({ role: "user", content: "Start the private review fixture", timestamp: 1 });
 	const client = fixture.active().connect("browser-review-test");
@@ -97,7 +143,17 @@ async function reviewTarget(
 async function run(): Promise<void> {
 	const [tuiMode, scratch, phase] = process.argv.slice(2);
 	assert.ok(tuiMode === "regular" || tuiMode === "fullscreen");
-	assert.ok(scratch !== undefined && (phase === "initial" || phase === "source-only" || phase === "resume"));
+	assert.ok(scratch !== undefined);
+	assert.ok(
+		phase === "initial" ||
+			phase === "source-only" ||
+			phase === "pin-layout" ||
+			phase === "long-pick-labels" ||
+			phase === "no-targets" ||
+			phase === "empty-boxes" ||
+			phase === "collapsed-target" ||
+			phase === "resume",
+	);
 	const root = await realpath(scratch);
 	const file = join(root, "review.jsonl");
 	const agentDir = join(root, "agent");
@@ -191,6 +247,10 @@ async function run(): Promise<void> {
 		process.on("message", (message: unknown) => {
 			if (typeof message === "string") {
 				terminal.input(message);
+			}
+			if (typeof message === "object" && message !== null && "endViewerReview" in message) {
+				terminal.input("\u0003");
+				reply("viewer-review-ended", true);
 			}
 			if (typeof message === "object" && message !== null && "watchPairingEntry" in message) {
 				watchPairingEntry = true;

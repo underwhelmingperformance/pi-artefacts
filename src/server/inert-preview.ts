@@ -8,7 +8,9 @@ import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
 import { decodeVersionInfo } from "../domain/storage-model.ts";
-import { StaticHtmlError, transformStaticHtml } from "../export/static-html.ts";
+import type { RenditionTarget } from "../export/rendition-targets.ts";
+import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../export/static-html.ts";
+import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutline } from "./rendition-review-bridge.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
 import { sourceViewScript, sourceViewStylesheet } from "./source-view.ts";
@@ -71,7 +73,7 @@ type PreviewRouteResult = LoopbackResponse | Promise<LoopbackResponse>;
 type InertPreviewDependencies = CheckedPublishedReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
-	readonly comments?: (path: string, origin: string) => void;
+	readonly comments?: (path: string, origin: string, targets: ReadonlyMap<string, RenditionTarget> | undefined) => void;
 } & (
 		| { readonly listen: LoopbackListener; readonly previousSource?: undefined }
 		| { readonly listen: LoopbackListener<PreviewRouteResult>; readonly previousSource: PreviousSource }
@@ -125,6 +127,11 @@ const reviewStylesheet = `${sourceViewStylesheet}\n${viewerCommentsStylesheet}`;
 const reviewScript = `${sourceViewScript}\n${viewerCommentsScript}`;
 const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
 const reviewScriptHash = createHash("sha256").update(reviewScript).digest("base64");
+
+function pickerInventory(targets: ReadonlyMap<string, RenditionTarget>): string {
+	const entries = Array.from(targets, ([id, { label }], index) => [id, { label, ordinal: index + 1 }]);
+	return escapeSource(JSON.stringify(entries));
+}
 
 type FileSource =
 	| { readonly kind: "text"; readonly html: string }
@@ -194,12 +201,13 @@ function checkedSource(bytes: Readonly<Buffer>, info: FileInfo, highlighter: Sou
 }
 
 type InertRendition =
-	| { readonly kind: "available"; readonly html: string }
+	| { readonly kind: "available"; readonly html: string; readonly targets?: ReadonlyMap<string, RenditionTarget> }
 	| { readonly kind: "unavailable"; readonly reason: string };
 
 async function readPublication(
 	ref: VersionRef,
 	reader: CheckedPublishedReader,
+	review: boolean,
 ): Promise<{
 	readonly title: string;
 	readonly sources: readonly PublishedSource[];
@@ -228,8 +236,15 @@ async function readPublication(
 		.toSorted((left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"))
 		.map(({ info, data }) => ({ info, content: checkedSource(data, info, highlighter) }));
 	try {
-		const document = await transformStaticHtml({ version, files: checkedFiles, truncated: false });
-		return { title: version.title, sources, rendition: { kind: "available", html: document.html } };
+		const input = { version, files: checkedFiles, truncated: false };
+		const { document, targets } = review
+			? await transformReviewRendition(input)
+			: { document: await transformStaticHtml(input), targets: undefined };
+		return {
+			title: version.title,
+			sources,
+			rendition: { kind: "available", html: document.html, ...(targets === undefined ? {} : { targets }) },
+		};
 	} catch (error) {
 		if (!(error instanceof StaticHtmlError)) {
 			throw error;
@@ -312,7 +327,7 @@ async function closeListeners(
 	}
 }
 
-/** One checked immutable version; exact source and a script-free rendition, never raw-file/asset routes. */
+/** One checked immutable version; exact source and an inert rendition, never raw-file/asset routes. */
 export async function startInertPreview(value: unknown, dependencies: InertPreviewDependencies): Promise<InertPreview> {
 	const parsed = parseVersionRef(value);
 	if (!parsed.ok) {
@@ -328,14 +343,17 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		}
 		previous = candidate.value;
 	}
-	const { title, sources, rendition } = await readPublication(ref, dependencies);
+	const { title, sources, rendition } = await readPublication(ref, dependencies, comments !== undefined);
 	const capability = dependencies.capability();
 	if (!/^[0-9a-f]{64}$/u.test(capability)) {
 		throw new InertPreviewError("Invalid preview capability.");
 	}
 	const shellPath = `/p/${capability}/viewer`;
 	const sourcePath = `/p/${capability}/source`;
-	const renditionPath = `/p/${capability}/rendition`;
+	const targets = rendition.kind === "available" && (rendition.targets?.size ?? 0) > 0 ? rendition.targets : undefined;
+	const navigation =
+		targets === undefined ? undefined : createHash("sha256").update(`review-rendition:${capability}`).digest("hex");
+	const renditionPath = `/p/${navigation ?? capability}/rendition`;
 	const previousPath =
 		previous === undefined ? undefined : `/p/${capability}/versions/${previous.version}/entry-source`;
 	const previousPagePath = previousPath === undefined ? undefined : `${previousPath}?page=1`;
@@ -409,17 +427,25 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		listeners.push(shell);
 		shellHost = checkedLoopbackHost(shell);
 		if (rendition.kind === "available") {
-			documents.set(renditionPath, () =>
-				previewResponse(
-					200,
-					rendition.html,
-					`default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin}; sandbox;`,
-				),
-			);
+			const policy = `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin};`;
+			const response =
+				navigation === undefined
+					? previewResponse(200, rendition.html, `${policy} sandbox;`)
+					: previewResponse(
+							200,
+							`${rendition.html.slice(0, -"</body></html>".length)}<style>${renditionReviewOutline}</style><script data-navigation="${navigation}" data-version="${ref.version}">${renditionReviewBridge}</script></body></html>`,
+							`${policy} script-src 'sha256-${renditionReviewBridgeHash}'; sandbox allow-scripts;`,
+						);
+			documents.set(renditionPath, () => response);
 		}
+		const pickerData = navigation === undefined ? "" : ` data-navigation="${navigation}" data-version="${ref.version}"`;
+		const pickerMarkup =
+			targets === undefined
+				? ""
+				: `<template id="rendition-targets">${pickerInventory(targets)}</template><p id="element-picker-status" role="status" aria-label="Element picker"></p>`;
 		const renditionMarkup =
 			rendition.kind === "available"
-				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}" hidden><h2>Limited source-derived preview — version ${ref.version}</h2><p>Source-derived from index.html. Authored scripts, controls and navigation are omitted; visuals and layout may be absent.</p></section>`
+				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}"${pickerData} hidden><h2>Limited source-derived preview — version ${ref.version}</h2><p>Source-derived from index.html. Authored scripts, form controls and navigation are omitted; visuals and layout may be absent.</p><div id="rendition-viewport"></div>${pickerMarkup}</section>`
 				: `<p role="status">${escapeSource(rendition.reason)}</p>`;
 		const previousSourceControl =
 			previous === undefined
@@ -433,9 +459,13 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		const commentControl =
 			comments === undefined
 				? ""
-				: ' <button type="button" id="open-comment" aria-controls="comment-composer">Comment</button>';
+				: ` <button type="button" id="open-comment" aria-controls="comment-composer">${rendition.kind === "available" ? "Whole artefact" : "Comment"}</button>`;
 		const previewFirst = comments !== undefined && rendition.kind === "available";
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button>${commentControl}</div>`;
+		const pickControl =
+			targets === undefined
+				? ""
+				: ' <button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>';
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button>${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const commentsMarkup = comments === undefined ? "" : viewerCommentsMarkup(commentsPath, title, ref.version);
 		const viewerControls = previewFirst
@@ -448,7 +478,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		for (const [index, selected] of sources.entries()) {
 			documents.set(selectionPath(sourcePath, index), () => previewResponse(200, sourceMarkup(selected.content)));
 			documents.set(selectionPath(shellPath, index), () => {
-				const navigation = sources
+				const fileNavigation = sources
 					.map(
 						(file, candidate) =>
 							`<li><a href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
@@ -456,12 +486,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 					.join("");
 				return previewResponse(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${navigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${viewerControls}${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script></body></html>`,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${fileNavigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${viewerControls}${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script></body></html>`,
 					`default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});
 		}
-		comments?.(commentsPath, shell.origin);
+		comments?.(commentsPath, shell.origin, targets);
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {

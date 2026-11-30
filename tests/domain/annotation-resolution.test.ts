@@ -21,7 +21,8 @@ const originalRef: VersionRef = { artefactId: identifier("artefact"), version: 1
 const laterRef: VersionRef = { ...originalRef, version: 2 };
 const generation = identifier("generation");
 const quote: OriginalAnnotationAnchor = { kind: "quote", exact: "hello", start: 0 };
-const pin: OriginalAnnotationAnchor = { kind: "pin", stableId: "chart", position: { x: 0.25, y: 0.75 } };
+const nodeId = "a".repeat(64);
+const pin: OriginalAnnotationAnchor = { kind: "pin", nodeId, position: { x: 0.25, y: 0.75 } };
 
 function annotation(kind: AnnotationSnapshot["kind"]): AnnotationSnapshot {
 	return {
@@ -161,24 +162,24 @@ describe(resolveAnnotation, () => {
 		{
 			label: "original element",
 			ref: originalRef,
-			elements: [{ stableId: "chart", start: 0, end: 0 }],
+			elements: [{ nodeId, start: 0, end: 0 }],
 			status: "exact",
 		},
 		{
-			label: "responsive element in a later version",
+			label: "reused node key in a later version",
 			ref: laterRef,
-			elements: [{ stableId: "chart", start: 4, end: 4 }],
-			status: "relocated",
+			elements: [{ nodeId, start: 4, end: 4 }],
+			status: "not-applicable",
 		},
-		{ label: "removed element", ref: laterRef, elements: [], status: "missing" },
+		{ label: "missing exact node", ref: originalRef, elements: [], status: "missing" },
 		{
-			label: "duplicate element identifiers",
-			ref: laterRef,
+			label: "duplicate author IDs in the original version",
+			ref: originalRef,
 			elements: [
-				{ stableId: "chart", start: 0, end: 0 },
-				{ stableId: "chart", start: 4, end: 4 },
+				{ nodeId, stableId: "chart", start: 0, end: 0 },
+				{ nodeId: "b".repeat(64), stableId: "chart", start: 4, end: 4 },
 			],
-			status: "ambiguous",
+			status: "exact",
 		},
 	] as const)("resolves a pin with $label independently of viewport geometry", ({ ref, elements, status }) => {
 		const target = document(["text"], { ref, elements, bindingGeneration: generation });
@@ -189,7 +190,7 @@ describe(resolveAnnotation, () => {
 		{ x: 0, y: 0 },
 		{ x: 1, y: 1 },
 	])("accepts normalised pin boundary positions %j", (position) => {
-		const target = document([], { elements: [{ stableId: "chart", start: 0, end: 0 }] });
+		const target = document([], { elements: [{ nodeId, start: 0, end: 0 }] });
 		expect(resolveAnnotation(annotation("pin"), { ...pin, position }, target)).toStrictEqual(expected("exact", target));
 	});
 

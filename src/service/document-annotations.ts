@@ -1,6 +1,8 @@
 import type { AnnotationSnapshot, Generation, Page } from "../api/types.ts";
+import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
+import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
-import { fixedDataFields, validateInput } from "../domain/input-errors.ts";
+import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import {
 	ReviewConflictError,
@@ -48,17 +50,24 @@ export interface AnnotationBindingAuthority extends AnnotationAuthority {
 
 interface SubmitDocumentAnnotationInput extends SubmitReviewInput {
 	readonly userComment: string;
+	readonly pin?: OriginalPinAnchor;
 }
 
 function checkedSubmission(value: unknown): SubmitDocumentAnnotationInput {
 	return validateInput(() => {
-		const fields = fixedDataFields(value, [["operationId", "expectedRevision", "userComment"]]);
+		const base = ["operationId", "expectedRevision", "userComment"];
+		const fields = fixedDataFields(value, [base, [...base, "pin"]]);
+		const anchor = fields.has("pin") ? submittedAnnotationAnchor(fields.get("pin")) : undefined;
+		if (anchor?.kind === "document") {
+			throw new InputValidationError("Expected an original element pin.");
+		}
 		return {
 			...submitReviewInput({
 				operationId: fields.get("operationId"),
 				expectedRevision: fields.get("expectedRevision"),
 			}),
 			userComment: reviewPlainComment(fields.get("userComment")),
+			...(anchor === undefined ? {} : { pin: anchor }),
 		};
 	});
 }
@@ -85,7 +94,7 @@ interface AnnotationPageContinuations {
 	readonly next: ReviewJournalContinuation | undefined;
 }
 
-export interface DocumentAnnotationPage extends Page<AnnotationSnapshot> {
+export interface DocumentAnnotationPage extends Page<AnnotationSnapshot & { readonly pin?: OriginalPinAnchor }> {
 	readonly revision: number;
 }
 
@@ -157,11 +166,11 @@ export class DocumentAnnotations {
 			limit,
 			continuation: requested,
 		});
-		const items = page.items.map(({ annotation }) => {
+		const items = page.items.map(({ annotation, anchor }) => {
 			if (!sameReference(annotation.ref, ref)) {
 				throw new ReviewConflictError("authority");
 			}
-			return annotation;
+			return anchor.kind === "pin" ? { ...annotation, pin: anchor } : annotation;
 		});
 		const result = {
 			items,
@@ -208,6 +217,7 @@ export class DocumentAnnotations {
 		const { ref } = key;
 		const { operationId, userComment } = input;
 		const id = reviewAnnotationId(journal.head.scope, operationId);
+		const anchor = input.pin ?? { kind: "document" };
 		return {
 			schemaVersion: 1,
 			scope: journal.head.scope,
@@ -217,9 +227,9 @@ export class DocumentAnnotations {
 			bindingGeneration: generation,
 			submitted: {
 				bindingGeneration: generation,
-				anchor: { kind: "document" },
+				anchor,
 				submissionPoint: this.#submissionPoint,
-				annotation: { id, ref, kind: "document", userComment, submittedFrom: "trusted-shell" },
+				annotation: { id, ref, kind: anchor.kind, userComment, submittedFrom: "trusted-shell" },
 			},
 		};
 	}
