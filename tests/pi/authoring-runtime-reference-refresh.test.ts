@@ -234,6 +234,7 @@ async function failedRefresh(kind: RefreshFailure, mode: "reference" | "copy") {
 	if (kind === "lifetime") {
 		closing = host.runtime.dispose();
 	}
+	const afterNavigation = kind === "navigation" ? await fences() : undefined;
 	releaseProjection.resolve();
 	if (reading) {
 		await childEntered.promise;
@@ -241,7 +242,7 @@ async function failedRefresh(kind: RefreshFailure, mode: "reference" | "copy") {
 	if (kind === "lifetime") {
 		await closing;
 	}
-	const during = await fences();
+	const during = afterNavigation ?? (await fences());
 	releaseChild.resolve();
 	const [outcome] = await attaching;
 	assert.ok(outcome?.status === "rejected");
