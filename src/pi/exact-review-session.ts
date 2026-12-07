@@ -12,12 +12,17 @@ import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import { DocumentAnnotations } from "../service/document-annotations.ts";
-import type { AnnotationBindingAuthority, DocumentAnnotationPage } from "../service/document-annotations.ts";
+import type {
+	AnnotationBindingAuthority,
+	DocumentAnnotationPage,
+	EarlierDocumentPins,
+} from "../service/document-annotations.ts";
 import { ExactReviewDrafts } from "../storage/exact-review-drafts.ts";
 import type { ExactReviewDraftWriteIo } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { checkedSelectedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
+import type { ReviewJournals } from "../storage/review-journals.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import type { ReviewPointProof } from "./review-saved-points.ts";
 
@@ -49,11 +54,12 @@ export class ExactReviewSession {
 		authority: ExactReviewAuthority,
 		proof: ReviewPointProof,
 		io?: ExactReviewDraftWriteIo,
+		journals?: ReviewJournals,
 	) {
 		this.#root = root;
 		this.#drafts = new ExactReviewDrafts(root, io);
 		if (selection.selectedVersion !== undefined && sameReference(selection.selectedVersion, selection.key.ref)) {
-			this.#annotations = new DocumentAnnotations(root, selection);
+			this.#annotations = new DocumentAnnotations(root, selection, journals);
 		}
 		this.#selection = selection;
 		this.#authority = authority;
@@ -163,6 +169,21 @@ export class ExactReviewSession {
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		const page = await this.#root.run(
 			(scope) => annotations.page(input, this.#annotationAuthority(scope, signal, access), present),
+			signal,
+		);
+		this.requireDelivery(access);
+		return page;
+	}
+
+	async earlierDocumentPins(
+		input: { readonly cursor?: string },
+		access: DraftRequestAuthority,
+		present: (page: EarlierDocumentPins) => undefined,
+	): Promise<EarlierDocumentPins> {
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		const page = await this.#root.run(
+			(scope) => annotations.earlierPins(input, this.#annotationAuthority(scope, signal, access), present),
 			signal,
 		);
 		this.requireDelivery(access);

@@ -11,13 +11,17 @@ import { LibraryBundles, libraryBundleInfo } from "../../src/storage/library-bun
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { SealedCaptures } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopes } from "../../src/storage/version-envelopes.ts";
 import { allocation, publishedManifest } from "../domain/storage-model-fixtures.ts";
 
-export async function withReferenceStore(use: (root: StoreRoot) => Promise<void>): Promise<void> {
+export async function withReferenceStore(
+	use: (root: StoreRoot) => Promise<void>,
+	options?: StoreRootOptions,
+): Promise<void> {
 	const directory = await mkdtemp(join(tmpdir(), "artefacts-references-"));
-	const root = await StoreRoot.open(join(directory, "store"));
+	const root = await StoreRoot.open(join(directory, "store"), options);
 	try {
 		await use(root);
 	} finally {

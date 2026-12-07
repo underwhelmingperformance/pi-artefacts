@@ -1,4 +1,4 @@
-import type { AnnotationSnapshot, Generation, Page } from "../api/types.ts";
+import type { AnnotationId, AnnotationSnapshot, Generation, Page, VersionRef } from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
@@ -23,7 +23,10 @@ import type {
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import { checkedSelectedPublishedReference } from "../storage/retained-reference-metadata.ts";
+import {
+	checkedSelectedPublishedReference,
+	checkedSelectedPublishedReferenceEvidence,
+} from "../storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
 import { ReviewJournals } from "../storage/review-journals.ts";
 import type {
@@ -94,6 +97,33 @@ interface AnnotationPageContinuations {
 	readonly next: ReviewJournalContinuation | undefined;
 }
 
+export interface EarlierDocumentPin {
+	readonly annotationId: AnnotationId;
+	readonly comment: string;
+	readonly version: number;
+}
+
+export type EarlierDocumentPins = Page<EarlierDocumentPin>;
+
+interface EarlierHistoryPosition {
+	readonly throughVersion: number;
+	readonly at?: ReviewJournalContinuation;
+}
+
+interface EarlierPinBatch {
+	readonly pins: readonly EarlierDocumentPin[];
+	readonly position?: EarlierHistoryPosition;
+}
+
+interface EarlierPinContinuation {
+	readonly token: string;
+	readonly head: ReviewHead;
+	readonly position: EarlierHistoryPosition;
+}
+
+const earlierVersionLimit = 8;
+const earlierPinLimit = 10;
+
 export interface DocumentAnnotationPage extends Page<AnnotationSnapshot & { readonly pin?: OriginalPinAnchor }> {
 	readonly revision: number;
 }
@@ -119,8 +149,12 @@ export class DocumentAnnotations {
 	readonly #owner: ReviewOwner;
 	readonly #selection: DocumentAnnotationSelection;
 	readonly #submissionPoint: ReviewSubmissionPoint;
-	readonly #journals: Pick<ReviewJournals, "inspectDocumentOperation" | "inspectDocumentPage">;
+	readonly #journals: Pick<
+		ReviewJournals,
+		"inspectDocumentOperation" | "inspectDocumentPage" | "inspectDocumentHistory" | "inspectDocumentHistoryHead"
+	>;
 	readonly #retained: Pick<RetainedReferences, "run">;
+	#earlierContinuation: EarlierPinContinuation | undefined;
 	#continuations: AnnotationPageContinuations | undefined;
 
 	constructor(
@@ -133,11 +167,15 @@ export class DocumentAnnotations {
 		this.#selection = selection;
 		this.#journals = journals;
 		this.#retained = retained;
-		const { key, workspaceId } = selection;
-		const { sessionId, leafId, ancestryDigest } = key.point;
+		const { leafId, ancestryDigest } = selection.key.point;
 		this.#submissionPoint = { leafDigest: reviewDigest(["pi-artefacts:annotation-leaf:v1", leafId]), ancestryDigest };
-		this.#owner = {
-			sessionId: reviewDigest(["pi-artefacts:annotation-session:v1", sessionId]),
+		this.#owner = this.#ownerFor(selection.key.ref);
+	}
+
+	#ownerFor(ref: VersionRef): ReviewOwner {
+		const { key, workspaceId } = this.#selection;
+		return {
+			sessionId: reviewDigest(["pi-artefacts:annotation-session:v1", key.point.sessionId]),
 			workspaceId: reviewDigest(["pi-artefacts:annotation-workspace:v1", workspaceId]),
 			bindingId: key.bindingId,
 			branchId: reviewDigest([
@@ -146,8 +184,8 @@ export class DocumentAnnotations {
 				key.file.dev,
 				key.file.ino,
 				key.file.birthtimeNs,
-				key.ref.artefactId,
-				key.ref.version,
+				ref.artefactId,
+				ref.version,
 			]),
 		};
 	}
@@ -198,6 +236,135 @@ export class DocumentAnnotations {
 			throw new ReviewConflictError("authority");
 		}
 		return result;
+	}
+
+	async earlierPins(
+		value: unknown,
+		authority: AnnotationBindingAuthority,
+		present?: (page: EarlierDocumentPins) => undefined,
+	): Promise<EarlierDocumentPins> {
+		const fields = fixedDataFields(value, [[], ["cursor"]]);
+		const cursor = fields.get("cursor");
+		const { scope, requireCurrent, useBinding } = authority;
+		requireCurrent();
+		const continuation = fields.has("cursor") ? this.#earlierContinuation : undefined;
+		if (fields.has("cursor") && (continuation === undefined || continuation.token !== cursor)) {
+			throw new DocumentAnnotationCursorError();
+		}
+		const { ref } = this.#selection.key;
+		const position = continuation?.position ?? { throughVersion: ref.version - 1 };
+		const batch = await this.#earlierPinBatch(position, authority);
+		const snapshot = await this.#journals.inspectDocumentHistoryHead(this.#owner, scope);
+		if (continuation !== undefined && !sameHead(continuation.head, snapshot.head)) {
+			throw new ReviewConflictError("revision");
+		}
+		const next =
+			batch.position === undefined
+				? undefined
+				: {
+						token: reviewDigest([
+							this.#owner,
+							this.#submissionPoint,
+							this.#selection.generation,
+							snapshot.head,
+							batch.position,
+						]),
+						head: snapshot.head,
+						position: batch.position,
+					};
+		const result = {
+			items: batch.pins,
+			...(next === undefined ? {} : { nextCursor: next.token }),
+		};
+		let admitted = false;
+		await useBinding((bindingScope) =>
+			snapshot.run(bindingScope, (head, journalScope) => {
+				requireCurrent();
+				if (!sameHead(snapshot.head, head)) {
+					throw new ReviewConflictError("revision");
+				}
+				return this.#retained.run(journalScope, async (_fence, fenceScope) => {
+					await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
+					requireCurrent();
+					this.#earlierContinuation = next;
+					present?.(result);
+					admitted = true;
+				});
+			}),
+		);
+		requireCurrent();
+		if (!admitted) {
+			throw new ReviewConflictError("authority");
+		}
+		return result;
+	}
+
+	async #earlierPinBatch(
+		position: EarlierHistoryPosition,
+		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
+	): Promise<EarlierPinBatch> {
+		const history: { refs?: readonly VersionRef[] } = {};
+		await useBinding((bindingScope) =>
+			this.#retained.run(bindingScope, async (_fence, fenceScope) => {
+				const { manifest } = await checkedSelectedPublishedReferenceEvidence(
+					this.#root,
+					this.#selection.key.ref,
+					fenceScope,
+				);
+				requireCurrent();
+				history.refs = manifest.versions
+					.filter(({ ref }) => ref.version <= position.throughVersion)
+					.map(({ ref }) => ref)
+					.toSorted((left, right) => right.version - left.version);
+			}),
+		);
+		const { refs } = history;
+		if (refs === undefined) {
+			throw new ReviewConflictError("authority");
+		}
+		if (position.at !== undefined && refs[0]?.version !== position.throughVersion) {
+			throw new DocumentAnnotationCursorError();
+		}
+		return this.#scanEarlierPins(refs, position.at, [], earlierVersionLimit, scope, requireCurrent);
+	}
+
+	async #scanEarlierPins(
+		refs: readonly VersionRef[],
+		at: ReviewJournalContinuation | undefined,
+		pins: readonly EarlierDocumentPin[],
+		remaining: number,
+		scope: LockScope,
+		requireCurrent: () => void,
+	): Promise<EarlierPinBatch> {
+		const [ref, ...older] = refs;
+		if (ref === undefined) {
+			return { pins };
+		}
+		if (remaining === 0 || pins.length === earlierPinLimit) {
+			return { pins, position: { throughVersion: ref.version } };
+		}
+		requireCurrent();
+		const { records, next } = await this.#journals.inspectDocumentHistory(
+			this.#ownerFor(ref),
+			ref,
+			scope,
+			earlierPinLimit - pins.length,
+			at,
+		);
+		const found = [
+			...pins,
+			...records.flatMap(({ submitted }) => {
+				if (submitted?.anchor.kind !== "pin") {
+					return [];
+				}
+				const { id, userComment } = submitted.annotation;
+				return [{ annotationId: id, comment: userComment, version: ref.version }];
+			}),
+		];
+		if (next !== undefined) {
+			return { pins: found, position: { throughVersion: ref.version, at: next } };
+		}
+		return this.#scanEarlierPins(older, undefined, found, remaining - 1, scope, requireCurrent);
 	}
 
 	#findContinuation(cursor: string | undefined): ReviewJournalContinuation | undefined {

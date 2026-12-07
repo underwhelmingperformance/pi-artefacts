@@ -1,17 +1,36 @@
 import assert from "node:assert/strict";
+import { lstat, readdir, unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
 import pMap from "p-map";
 import { describe, expect, it, vi } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
-import { reviewAnnotationId, ReviewConflictError } from "../../src/domain/review-journal.ts";
+import type { VersionRef } from "../../src/api/types.ts";
+import {
+	REVIEW_RECORD_MAXIMUM_BYTES,
+	reviewAnnotationId,
+	ReviewConflictError,
+} from "../../src/domain/review-journal.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import type { RenditionTarget } from "../../src/export/rendition-targets.ts";
+import { ExactReviewSession } from "../../src/pi/exact-review-session.ts";
 import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
+import { listenNodeLocalApproval } from "../../src/server/node-local-approval.ts";
+import { PrivateReviewFormError } from "../../src/server/private-review-form.ts";
 import type { ConfirmViewerReviewPairing } from "../../src/server/private-review-pairing.ts";
 import { ViewerComments } from "../../src/server/viewer-comments.ts";
 import type { RunViewerComments } from "../../src/server/viewer-comments.ts";
 import { DocumentAnnotationSubmissionUnverifiedError } from "../../src/service/document-annotations.ts";
+import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.ts";
+import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
+import { ReviewJournals } from "../../src/storage/review-journals.ts";
+import type { StoreRoot } from "../../src/storage/store-root.ts";
+import { binding } from "../domain/storage-model-fixtures.ts";
+import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 
 const origin = new URL("http://127.0.0.1:4321");
 const capability = "a".repeat(64);
@@ -46,6 +65,107 @@ function transport() {
 	return { deliver, responses };
 }
 
+function nativeHistoricalHeadBarrier(historical: string): {
+	readonly reader: Pick<CheckedJsonRecordReader, "read">;
+	readonly arm: () => void;
+	readonly entered: Promise<Readonly<AbortSignal>>;
+	readonly release: () => void;
+	readonly drained: () => boolean;
+} {
+	const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+	const release = Promise.withResolvers<void>();
+	const pending: { signal?: Readonly<AbortSignal> } = {};
+	let armed = false;
+	let drained = false;
+	const reader = new CheckedJsonRecordReader(
+		{
+			maximumBytes: REVIEW_RECORD_MAXIMUM_BYTES,
+			failure: (_kind, path, cause) => new StorageRecordError(path, cause ?? new Error("Unreadable review record")),
+		},
+		undefined,
+		{
+			lstat,
+			stat: async (handle) => {
+				const metadata = await handle.stat();
+				const { signal } = pending;
+				if (signal !== undefined) {
+					delete pending.signal;
+					entered.resolve(signal);
+					await release.promise;
+					drained = true;
+				}
+				return metadata;
+			},
+		},
+	);
+	return {
+		reader: {
+			read: (directory, name, options) => {
+				if (armed && directory.path === historical && name === "head.json") {
+					assert.ok(options?.signal instanceof AbortSignal);
+					pending.signal = options.signal;
+					armed = false;
+				}
+				return reader.read(directory, name, options);
+			},
+		},
+		arm: () => {
+			armed = true;
+		},
+		entered: entered.promise,
+		release: release.resolve,
+		drained: () => drained,
+	};
+}
+
+function nativeReferenceCloseBarrier() {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let armed = false;
+	const locks = new KernelLocks(undefined, undefined, {
+		...nodeKernelLockIo,
+		open: async (path, flags, mode) => {
+			const handle = await nodeKernelLockIo.open(path, flags, mode);
+			if (basename(path) !== "references.lock") {
+				return handle;
+			}
+			return {
+				fd: handle.fd,
+				stat: handle.stat.bind(handle),
+				close: async () => {
+					if (armed) {
+						armed = false;
+						entered.resolve();
+						await release.promise;
+					}
+					await handle.close();
+				},
+			};
+		},
+	});
+	return {
+		locks,
+		entered: entered.promise,
+		arm: (status: number) => {
+			armed = status === 200;
+		},
+		release: release.resolve,
+	};
+}
+
+function pairedDrainTransport(ioDrained: () => boolean) {
+	const reading = new AbortController().signal;
+	const closing = new AbortController().signal;
+	const deliveries: { status: number; reply: unknown; ioDrained: boolean }[] = [];
+	const deliver: Delivery = (_signal, { status, body }, connection) => {
+		if (connection === reading || connection === closing) {
+			deliveries.push({ status, reply: JSON.parse(body) as unknown, ioDrained: ioDrained() });
+		}
+		return Promise.resolve(!connection.aborted);
+	};
+	return { reading, closing, deliveries, deliver };
+}
+
 function pauseResponse(deliver: Delivery, connection: Readonly<AbortSignal>) {
 	const responding = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -64,6 +184,8 @@ function fixture(
 	admit?: (signal: Readonly<AbortSignal>) => Promise<void>,
 	extraTokens: readonly string[] = [],
 	targets?: ReadonlyMap<string, RenditionTarget>,
+	annotations?: Session | NonNullable<Session["earlierDocumentPins"]>,
+	viewerOrigin = origin,
 ) {
 	const revoked = new AbortController();
 	const pairing = Promise.withResolvers<ConfirmViewerReviewPairing>();
@@ -108,17 +230,22 @@ function fixture(
 		...extraTokens,
 	].values();
 	const operations = [operation, nextOperation].values();
+	const session =
+		typeof annotations === "object"
+			? annotations
+			: {
+					requireDelivery,
+					withAnnotationPairingBinding: pairingBinding,
+					documentAnnotations: read,
+					...(annotations === undefined ? {} : { earlierDocumentPins: annotations }),
+					replayDocument: replay,
+					submitDocument: submit,
+				};
 	const run = vi.fn<RunViewerComments>(async (signal, use) => {
 		await admit?.(signal);
 		signal.throwIfAborted();
 		await use({
-			session: {
-				requireDelivery,
-				withAnnotationPairingBinding: pairingBinding,
-				documentAnnotations: read,
-				replayDocument: replay,
-				submitDocument: submit,
-			},
+			session,
 			signal: AbortSignal.any([signal, revoked.signal]),
 			onPairing: (confirm) => {
 				pairing.resolve(confirm);
@@ -127,7 +254,7 @@ function fixture(
 		});
 	});
 	const viewer = new ViewerComments(
-		origin.origin,
+		viewerOrigin.origin,
 		{
 			monotonicNow: () => 0,
 			scheduleExpiry: (expire) => {
@@ -143,6 +270,7 @@ function fixture(
 			run,
 		},
 		targets,
+		session.earlierDocumentPins !== undefined,
 	);
 	const confirmCode = async (value = code) => (await pairing.promise)(value);
 	return {
@@ -189,9 +317,9 @@ function fixture(
 				disconnected,
 				rawHeaders: [
 					"Host",
-					origin.host,
+					viewerOrigin.host,
 					"Origin",
-					origin.origin,
+					viewerOrigin.origin,
 					"Content-Type",
 					"application/x-www-form-urlencoded",
 					"Content-Length",
@@ -204,6 +332,146 @@ function fixture(
 				},
 			});
 			return { handled, response: response.promise };
+		},
+	};
+}
+
+function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: ReviewJournals) {
+	const { signal } = new AbortController();
+	const proof = {
+		point: {
+			file: { path: "/fixture/session.jsonl", dev: "1", ino: "2", birthtimeNs: "3" },
+			point: { leafId: "persisted-leaf", ancestryDigest: "f".repeat(64), sessionId: "session" },
+		},
+		recheck: (): undefined => {},
+	};
+	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+	return new ExactReviewSession(
+		root,
+		{
+			key: { ...proof.point, bindingId: binding.id, ref },
+			generation: binding.generation,
+			workspaceId: "workspace",
+			selectedVersion: ref,
+		},
+		{
+			signal,
+			requireOrigin: () => {
+				signal.throwIfAborted();
+			},
+			observe: () => Promise.resolve(proof),
+			useBinding: (scope, use) =>
+				namespace.withCommittedBindingAdvances(binding, scope, (_advances, locked) => use(locked)),
+		},
+		proof,
+		undefined,
+		journals,
+	);
+}
+
+async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: string) {
+	const session = nativeReviewSession(root, ref);
+	const { annotationId } = await session.submitDocument(
+		{
+			operationId: operation,
+			expectedRevision: 0,
+			userComment: comment,
+			pin: { kind: "pin", nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } },
+		},
+		{
+			signal: session.signal,
+			requireCurrent: () => {
+				session.requireDelivery();
+			},
+		},
+	);
+	assert.ok(annotationId !== undefined);
+	return { annotationId, comment, version: ref.version };
+}
+
+interface LoopbackReviewRequest {
+	readonly inspected: PromiseWithResolvers<void>;
+	readonly settled: PromiseWithResolvers<void>;
+	readonly started: (result: LocalApprovalResponse) => void;
+}
+
+async function loopbackReview(session: Readonly<Session>) {
+	const dispatch: { next?: LoopbackReviewRequest } = {};
+	const listener = await listenNodeLocalApproval(async (exchange) => {
+		const { next: request } = dispatch;
+		assert.ok(request !== undefined);
+		delete dispatch.next;
+		try {
+			await viewer.handle({
+				...exchange,
+				readBody: (length) => {
+					const body = exchange.readBody(length);
+					// The paired handler makes its admission decision in the continuation of this body read.
+					void body.then(
+						(read) => {
+							queueMicrotask(request.inspected.resolve);
+							return read;
+						},
+						() => {},
+					);
+					return body;
+				},
+				respond: (result, signal) => {
+					const delivery = exchange.respond(result, signal);
+					request.started(result);
+					return delivery;
+				},
+			});
+		} finally {
+			request.settled.resolve();
+		}
+	}, PrivateReviewFormError);
+	const { viewer, confirm } = fixture(undefined, undefined, [], undefined, session, new URL(listener.origin));
+	const pending: Promise<unknown>[] = [];
+	function post(fields: Readonly<Record<string, string>>, afterReplyStarted?: (status: number) => void) {
+		assert.equal(dispatch.next, undefined);
+		const inspected = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
+		let responding = false;
+		dispatch.next = {
+			inspected,
+			settled,
+			started: ({ status }) => {
+				responding = true;
+				afterReplyStarted?.(status);
+			},
+		};
+		const reply = (async () => {
+			const response = await fetch(new URL("/viewer/comments", listener.origin), {
+				method: "POST",
+				headers: { Origin: listener.origin, Connection: "close", "Content-Type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams(fields),
+			});
+			const body: unknown = await response.json();
+			return { status: response.status, body };
+		})();
+		pending.push(Promise.allSettled([reply]));
+		return {
+			reply,
+			settled: settled.promise,
+			async replyDuringAdmission() {
+				await Promise.race([inspected.promise, reply]);
+				return responding ? reply : undefined;
+			},
+		};
+	}
+	return {
+		post,
+		async exchange(fields: Readonly<Record<string, string>>) {
+			const { reply, settled } = post(fields);
+			const response = await reply;
+			await settled;
+			return response;
+		},
+		confirm,
+		async close() {
+			await Promise.all([viewer.close(), listener.close()]);
+			await Promise.all(pending);
 		},
 	};
 }
@@ -2399,11 +2667,56 @@ describe("viewer comments", () => {
 		}
 	});
 
-	it("drains the active check before acknowledging Close without delivering success", async () => {
+	it("delivers metadata only to the paired Earlier recipient and binds its cursor to the view", async () => {
+		const pin = { annotationId: reviewAnnotationId(capability, operation), version: 1, comment: "A prior pin" };
+		const pages = [{ items: [], nextCursor: "private cursor" }, { items: [pin] }].values();
+		const earlier = vi.fn<NonNullable<Session["earlierDocumentPins"]>>(async (_input, authority, present) => {
+			await Promise.resolve();
+			authority.requireCurrent();
+			const page = pages.next().value;
+			assert.ok(page !== undefined);
+			present(page);
+			return page;
+		});
+		const review = fixture(undefined, undefined, [], undefined, earlier);
+		try {
+			await review.start();
+			const fields = { action: "earlier", capability, view: "1".repeat(64) };
+			await expect(review.post(fields)).resolves.toStrictEqual(unavailable);
+			expect(earlier).not.toHaveBeenCalled();
+			assert.strictEqual(await review.confirm(), true);
+			const cursor = replacementTicket;
+			await expect(review.post(fields)).resolves.toStrictEqual({ kind: "earlier", pins: [], cursor });
+			expect({
+				otherView: await review.post({ ...fields, view: "2".repeat(64), cursor }),
+				otherRecipient: await review.post({ ...fields, capability: "3".repeat(64), cursor }),
+				continuation: await review.post({ ...fields, cursor }),
+				inputs: earlier.mock.calls.map(([input]) => input),
+			}).toStrictEqual({
+				otherView: { kind: "error", reason: "invalid" },
+				otherRecipient: unavailable,
+				continuation: { kind: "earlier", pins: [pin] },
+				inputs: [{}, { cursor: "private cursor" }],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{ action: "check", capability },
+		{ action: "earlier", capability, view: "1".repeat(64) },
+	])("drains active $action work before acknowledging Close without delivering success", async (fields) => {
 		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
 		const release = Promise.withResolvers<void>();
 		const { deliver, responses } = transport();
-		const review = fixture(deliver);
+		const review = fixture(deliver, undefined, [], undefined, async (_input, authority, present) => {
+			entered.resolve(authority.signal);
+			await release.promise;
+			const page = { items: [] };
+			present(page);
+			return page;
+		});
 		try {
 			await review.start();
 			assert.strictEqual(await review.confirm(), true);
@@ -2412,11 +2725,11 @@ describe("viewer comments", () => {
 				await release.promise;
 				effect();
 			});
-			const checking = review.post({ action: "check", capability });
+			const checking = review.post(fields);
 			try {
 				const signal = await Promise.race([
 					entered.promise,
-					checking.then(() => assert.fail("Check did not enter the binding fence")),
+					checking.then(() => assert.fail("The paired read did not enter admitted work")),
 				]);
 				const aborted = Promise.withResolvers<void>();
 				signal.addEventListener(
@@ -2443,6 +2756,175 @@ describe("viewer comments", () => {
 		} finally {
 			await review.viewer.close();
 		}
+	});
+
+	it("drains native historical metadata before acknowledging paired Close", async () => {
+		await withReferenceStore(async (root) => {
+			const { version: original } = await seedReferenceVersion(root);
+			const { version: selected } = await seedReferenceVersion(root, "Later review");
+			const pin = await seedNativeEarlierPin(root, original.ref, "Keep this original pin in checked history");
+			const [owner] = await readdir(root.paths.reviews);
+			assert.ok(owner !== undefined);
+			const historical = join(root.paths.reviews, owner);
+			const ownerLock = join(root.paths.locks, `review-${owner}.lock`);
+			await unlink(join(root.versionPath(original.ref), "files", "index.html"));
+
+			const io = nativeHistoricalHeadBarrier(historical);
+			const journals = new ReviewJournals(root, { reader: io.reader });
+			const connections = pairedDrainTransport(io.drained);
+			const { deliveries } = connections;
+			const review = fixture(
+				connections.deliver,
+				undefined,
+				[],
+				undefined,
+				nativeReviewSession(root, selected.ref, journals),
+			);
+			const pending: Promise<unknown>[] = [];
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await expect(review.post({ action: "pair", ticket })).resolves.toStrictEqual({
+					kind: "page",
+					capability,
+					operation,
+					revision: 0,
+					comments: [],
+				});
+				const fields = { action: "earlier", capability, view: "1".repeat(64) };
+				await expect(review.post(fields)).resolves.toStrictEqual({
+					kind: "earlier",
+					pins: [pin],
+				});
+				io.arm();
+				const reading = review.post(fields, connections.reading);
+				pending.push(reading);
+				const signal = await Promise.race([
+					io.entered,
+					reading.then(() => assert.fail("Earlier bypassed native metadata")),
+				]);
+				assert.equal(signal.aborted, false);
+				const aborted = Promise.withResolvers<void>();
+				signal.addEventListener(
+					"abort",
+					() => {
+						aborted.resolve();
+					},
+					{ once: true },
+				);
+				const closing = review.post({ action: "close", capability }, connections.closing);
+				pending.push(closing);
+				await Promise.race([
+					aborted.promise,
+					closing.then(() => assert.fail("Close did not abort the admitted native read")),
+				]);
+				expect({ aborted: signal.aborted, held: await root.locks.probe(ownerLock), deliveries }).toStrictEqual({
+					aborted: true,
+					held: "held",
+					deliveries: [],
+				});
+				io.release();
+				const [earlierReply, closeReply] = await Promise.all([reading, closing]);
+				expect({
+					earlierReply,
+					closeReply,
+					deliveries,
+					lock: await root.locks.probe(ownerLock),
+					oldRecipient: await review.post(fields),
+					prepared: await review.post({ action: "prepare" }),
+				}).toStrictEqual({
+					earlierReply: unavailable,
+					closeReply: { kind: "closed" },
+					deliveries: [
+						{ status: 404, reply: unavailable, ioDrained: true },
+						{ status: 200, reply: { kind: "closed" }, ioDrained: true },
+					],
+					lock: "free",
+					oldRecipient: unavailable,
+					prepared: { kind: "prepared", ticket: "e".repeat(64) },
+				});
+			} finally {
+				io.release();
+				await Promise.allSettled(pending);
+				await review.viewer.close();
+			}
+		});
+	});
+
+	it("saves selected Add while a replied Earlier drains and overlapping Earlier is refused on native loopback", async () => {
+		const barrier = nativeReferenceCloseBarrier();
+		const { locks } = barrier;
+		await withReferenceStore(
+			async (root) => {
+				const { version: original } = await seedReferenceVersion(root);
+				const { version: selected } = await seedReferenceVersion(root, "Selected review");
+				const pin = await seedNativeEarlierPin(root, original.ref, "Checked historical pin");
+				const review = await loopbackReview(nativeReviewSession(root, selected.ref));
+				const referenceLock = join(root.paths.locks, "references.lock");
+				try {
+					assert.deepStrictEqual(await review.exchange({ action: "prepare" }), {
+						status: 200,
+						body: { kind: "prepared", ticket },
+					});
+					await expect(review.exchange({ action: "start", ticket })).resolves.toStrictEqual({
+						status: 200,
+						body: { kind: "pair", code, ticket },
+					});
+					assert.equal(await review.confirm(), true);
+					const empty = { kind: "page", capability, operation, revision: 0, comments: [] };
+					await expect(review.exchange({ action: "pair", ticket })).resolves.toStrictEqual({
+						status: 200,
+						body: empty,
+					});
+
+					const earlier = { action: "earlier", capability, view: "1".repeat(64) };
+					const originalRead = review.post(earlier, barrier.arm);
+					await Promise.race([
+						barrier.entered,
+						originalRead.settled.then(() =>
+							assert.fail("Earlier settled without entering post-reply retention release"),
+						),
+					]);
+					await expect(originalRead.reply).resolves.toStrictEqual({
+						status: 200,
+						body: { kind: "earlier", pins: [pin] },
+					});
+					await expect(locks.probe(referenceLock)).resolves.toBe("held");
+
+					const reopened = { ...earlier, view: "2".repeat(64) };
+					const replacement = review.post(reopened);
+					const earlierBeforeDrain = await replacement.replyDuringAdmission();
+					const comment = "Save this selected comment";
+					const add = review.post({ action: "add", capability, operation, revision: "0", comment });
+					const addBeforeDrain = await add.replyDuringAdmission();
+					const lockBeforeDrain = await locks.probe(referenceLock);
+					barrier.release();
+					await Promise.all([originalRead.settled, replacement.settled, add.settled, replacement.reply]);
+					const saved = { kind: "page", capability, operation: nextOperation, revision: 1, comments: [comment] };
+					expect({
+						earlierBeforeDrain,
+						addBeforeDrain,
+						lockBeforeDrain,
+						lockAfterDrain: await locks.probe(referenceLock),
+						add: await add.reply,
+						selected: await review.exchange({ action: "read", capability }),
+						retried: await review.exchange(reopened),
+					}).toStrictEqual({
+						earlierBeforeDrain: { status: 409, body: { kind: "error", reason: "conflict" } },
+						addBeforeDrain: undefined,
+						lockBeforeDrain: "held",
+						lockAfterDrain: "free",
+						add: { status: 200, body: { ...saved, saved: true } },
+						selected: { status: 200, body: saved },
+						retried: { status: 200, body: { kind: "earlier", pins: [pin] } },
+					});
+				} finally {
+					barrier.release();
+					await review.close();
+				}
+			},
+			{ locks },
+		);
 	});
 
 	it("restores the newest page when another annotation invalidates the cursor", async () => {

@@ -982,11 +982,17 @@ comment text. The composer shows the published title, version and selected targe
 choosing a target keeps any text already entered. Switching modes or reloading the preview frame clears an unsubmitted
 target but keeps the text. Choose **Pick element** again before adding that comment.
 
-Expand **Comments** to read local comments. Each pin has its own **Locate** button, which brings the saved point into
-view and focuses its marker when visible. Overlapping markers form one marker showing the number of comments in that
-group. Activate a marker to open its comment or show the corresponding group in **Comments**. Grouping does not change
-saved points. If the rendition is unavailable, **Comment** still opens the whole-artefact composer in exact source. An
-open by version reference alone is read-only because it does not select a binding.
+Expand **Comments** to read local comments. Each pin on the selected version has its own **Locate** button, which brings
+the saved point into view and focuses its marker when visible. Overlapping markers form one marker showing the number of
+comments in that group. Activate a marker to open its comment or show the corresponding group in **Comments**. Grouping
+does not change saved points.
+
+In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
+binding's checked history. Each shows its original version and text, without a marker or **Locate** button. **More
+earlier pins** continues to the next part, even if this part is empty. At the end, the same button becomes **Newest
+earlier pins**. The selected version's composer remains independent. **Earlier pins** is not available in exact source.
+If the rendition is unavailable, **Comment** still opens the whole-artefact composer in exact source. An open by version
+reference alone is read-only because it does not select a binding.
 
 On first use, enter the browser's pairing code in Pi and continue in the same tab. **Add comment** saves locally. It
 does not send feedback, change a private draft or start a model turn. **Close review** ends the paired review and leaves

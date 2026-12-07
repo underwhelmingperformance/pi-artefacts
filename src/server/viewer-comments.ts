@@ -7,7 +7,11 @@ import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
-import type { DocumentAnnotationPage } from "../service/document-annotations.ts";
+import type {
+	DocumentAnnotationPage,
+	EarlierDocumentPin,
+	EarlierDocumentPins,
+} from "../service/document-annotations.ts";
 import { previewResponse } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
 import type { LocalApprovalExchange, LocalApprovalHost } from "./local-approval.ts";
@@ -28,6 +32,11 @@ interface ViewerAnnotationSubmission {
 }
 
 interface ViewerAnnotationSession {
+	readonly earlierDocumentPins?: (
+		input: { readonly cursor?: string },
+		authority: DraftRequestAuthority,
+		present: (page: EarlierDocumentPins) => undefined,
+	) => Promise<EarlierDocumentPins>;
 	readonly requireDelivery: (authority?: DraftRequestAuthority) => void;
 	readonly withAnnotationPairingBinding: (effect: () => undefined, authority: DraftRequestAuthority) => Promise<void>;
 	readonly documentAnnotations: (
@@ -108,6 +117,7 @@ type Failure =
 	| "binding-changed"
 	| "attempt-unavailable";
 type Reply =
+	| { readonly kind: "earlier"; readonly pins: readonly EarlierDocumentPin[]; readonly cursor?: string }
 	| { readonly kind: "prepared"; readonly ticket: string }
 	| ({ readonly kind: "pair" } & ReviewPairingOffer)
 	| { readonly kind: "checked" }
@@ -275,10 +285,13 @@ class PairedViewerComments {
 	readonly #offerRequests = new Set<ViewerOfferRequest>();
 	readonly #closeAcknowledgements: ViewerCloseAcknowledgements;
 	readonly #targets: ReadonlyMap<string, RenditionTarget> | undefined;
+	readonly #earlierAvailable: boolean;
+	#earlierContinuation: { readonly view: string; readonly token: string; readonly cursor: string } | undefined;
 	#admission: ViewerCommentAdmission | undefined;
 	#confirmation: ViewerPairingConfirmation | undefined;
 	#activeRequest: Promise<void> | undefined;
 	#waitingRequest: WaitingPairedRequest | undefined;
+	#activeEarlier: Promise<void> | undefined;
 	#operation: IssuedOperation | undefined;
 	#previous: IssuedOperation | undefined;
 	#retired: readonly (IssuedOperation | undefined)[] = [];
@@ -290,8 +303,10 @@ class PairedViewerComments {
 		host: ViewerCommentHost,
 		closeAcknowledgements: ViewerCloseAcknowledgements,
 		targets: ReadonlyMap<string, RenditionTarget> | undefined,
+		earlierAvailable: boolean,
 	) {
 		this.#targets = targets;
+		this.#earlierAvailable = earlierAvailable;
 		this.#host = host;
 		this.#closeAcknowledgements = closeAcknowledgements;
 		this.#pairing = new PrivateReviewPairing(host.capability, "renewable");
@@ -444,6 +459,7 @@ class PairedViewerComments {
 				if (this.#hasRequests() || !this.#pairing.confirm(code, ticket)) {
 					return;
 				}
+				this.#earlierContinuation = undefined;
 				confirmed.pairing = new AbortController();
 				this.#paired = confirmed.pairing;
 				for (const request of [...this.#starting.values(), ...this.#offerRequests]) {
@@ -494,7 +510,7 @@ class PairedViewerComments {
 	}
 
 	#hasRequests(): boolean {
-		return this.#activeRequest !== undefined || this.#waitingRequest !== undefined;
+		return this.#activeRequest !== undefined || this.#waitingRequest !== undefined || this.#activeEarlier !== undefined;
 	}
 
 	#available(): boolean {
@@ -603,7 +619,7 @@ class PairedViewerComments {
 	}
 
 	#pairedDrains(): readonly (Promise<void> | undefined)[] {
-		return [this.#activeRequest, this.#waitingRequest?.drained.promise];
+		return [this.#activeRequest, this.#waitingRequest?.drained.promise, this.#activeEarlier];
 	}
 
 	#canStart(ticket: string): boolean {
@@ -817,6 +833,22 @@ class PairedViewerComments {
 					this.#requireCurrent(scope);
 				},
 			};
+			if (input.action === "earlier") {
+				signal.throwIfAborted();
+				if (this.#activeEarlier !== undefined) {
+					await exchange.respond(conflict, signal);
+					return;
+				}
+				const drained = Promise.withResolvers<void>();
+				this.#activeEarlier = drained.promise;
+				try {
+					await this.#earlierPage(exchange, scope.session, input, authority);
+				} finally {
+					this.#activeEarlier = undefined;
+					drained.resolve();
+				}
+				return;
+			}
 			if (this.#waitingRequest !== undefined) {
 				await exchange.respond(conflict, signal);
 				return;
@@ -876,6 +908,7 @@ class PairedViewerComments {
 		this.#operation = undefined;
 		this.#previous = undefined;
 		this.#retired = [];
+		this.#earlierContinuation = undefined;
 		// Another pairing cannot be confirmed until the former pairing's active and queued requests drain.
 		const drains = this.#pairedDrains();
 		paired.abort(new ReviewConflictError("authority"));
@@ -885,7 +918,7 @@ class PairedViewerComments {
 	async #pairedRequest(
 		exchange: LocalApprovalExchange,
 		session: ViewerAnnotationSession,
-		input: Exclude<AdmittedInput, { readonly action: "close" }>,
+		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" }>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
 		if (input.action === "add") {
@@ -908,6 +941,50 @@ class PairedViewerComments {
 			return;
 		}
 		await this.#page(exchange, session, authority, input);
+	}
+
+	async #earlierPage(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		{ view, cursor }: Extract<Input, { readonly action: "earlier" }>,
+		authority: DraftRequestAuthority,
+	): Promise<void> {
+		if (!this.#earlierAvailable || session.earlierDocumentPins === undefined) {
+			await exchange.respond(unavailable, authority.signal);
+			return;
+		}
+		const continuation = this.#earlierContinuation;
+		if (cursor !== undefined && (continuation?.view !== view || continuation.token !== cursor)) {
+			await exchange.respond(invalid, authority.signal);
+			return;
+		}
+		let delivery: Promise<boolean> | undefined = undefined;
+		try {
+			await session.earlierDocumentPins(
+				cursor === undefined || continuation === undefined ? {} : { cursor: continuation.cursor },
+				authority,
+				({ items, nextCursor }) => {
+					authority.requireCurrent();
+					const token = nextCursor === undefined ? undefined : this.#host.capability();
+					this.#earlierContinuation =
+						nextCursor === undefined || token === undefined ? undefined : { view, cursor: nextCursor, token };
+					delivery = exchange.respond(
+						jsonReply(200, { kind: "earlier", pins: items, ...(token === undefined ? {} : { cursor: token }) }),
+						authority.signal,
+					);
+				},
+			);
+		} catch (error) {
+			if (delivery === undefined) {
+				if (reviewConflict(error, "binding")) {
+					throw error;
+				}
+				authority.requireCurrent();
+				const response = revisionConflict(error) || error instanceof DocumentAnnotationCursorError ? stale : unverified;
+				delivery = exchange.respond(response, authority.signal);
+			}
+		}
+		await (delivery ?? exchange.respond(unavailable, authority.signal));
 	}
 
 	async #add(
@@ -1072,6 +1149,7 @@ export class ViewerComments {
 	readonly #origin: string;
 	readonly #authority: string;
 	readonly #targets: ReadonlyMap<string, RenditionTarget> | undefined;
+	readonly #earlierAvailable: boolean;
 	// The original HTTP response can outlive its admission without keeping native work open.
 	readonly #closeAcknowledgements = new ViewerCloseAcknowledgements();
 	#current: PairedViewerComments | undefined;
@@ -1079,8 +1157,14 @@ export class ViewerComments {
 	#bindingChanged = false;
 	#closed = false;
 
-	constructor(origin: string, host: ViewerCommentHost, targets?: ReadonlyMap<string, RenditionTarget>) {
+	constructor(
+		origin: string,
+		host: ViewerCommentHost,
+		targets?: ReadonlyMap<string, RenditionTarget>,
+		earlierAvailable = false,
+	) {
 		this.#targets = targets;
+		this.#earlierAvailable = earlierAvailable;
 		this.#host = host;
 		this.#origin = origin;
 		this.#authority = new URL(origin).host;
@@ -1136,7 +1220,12 @@ export class ViewerComments {
 			return;
 		}
 		if (this.#current === undefined && input.action === "prepare") {
-			const review = new PairedViewerComments(this.#host, this.#closeAcknowledgements, this.#targets);
+			const review = new PairedViewerComments(
+				this.#host,
+				this.#closeAcknowledgements,
+				this.#targets,
+				this.#earlierAvailable,
+			);
 			this.#current = review;
 			void this.#release(review);
 		}

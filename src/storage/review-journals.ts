@@ -1,6 +1,8 @@
 import { Buffer } from "node:buffer";
 import { unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+
+import pMap from "p-map";
 
 import type { OperationId, Page, VersionRef } from "../api/types.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
@@ -23,14 +25,17 @@ import type {
 	SubmittedReview,
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import { hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
-import { finaliseAtomicText } from "./atomic-file.ts";
+import { finaliseAtomicText, readAtomicText } from "./atomic-file.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
-import { errorCause, LockCancelledError } from "./errors.ts";
-import type { LockOptions, LockScope } from "./kernel-lock.ts";
+import { errorCause, LockCancelledError, StorageIoError } from "./errors.ts";
+import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
 import type { ManagedDirectory, ManagedDirectoryIo } from "./managed-descendants.ts";
+import { mapDrained } from "./sealed-tree-io.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface ReviewJournalOptions {
@@ -113,9 +118,21 @@ export interface DocumentJournalSnapshot {
 	) => Promise<Value>;
 }
 
+interface DocumentHistoryHeadSnapshot {
+	readonly head: ReviewHead;
+	readonly run: <Value>(
+		admission: LockScope,
+		use: (head: ReviewHead, scope: LockScope) => Promise<Value>,
+	) => Promise<Value>;
+}
+
 interface ReviewOperationInspection {
 	readonly snapshot: DocumentJournalSnapshot;
 	readonly operation: ReviewOperation | undefined;
+}
+
+function initialReviewHead(scope: string): ReviewHead {
+	return { schemaVersion: 1, scope, revision: 0 };
 }
 
 class ReviewHeadRecoveryError extends AggregateError {
@@ -133,6 +150,7 @@ export class ReviewJournals {
 	readonly #options: ReviewJournalOptions;
 	readonly #reader: Pick<CheckedJsonRecordReader, "read">;
 	readonly #documentContinuations = new WeakMap<ReviewJournalContinuation, CheckedDocumentContinuation>();
+	readonly #historyContinuations = new WeakMap<ReviewJournalContinuation, Omit<CheckedDocumentContinuation, "limit">>();
 	constructor(root: StoreRoot, options: ReviewJournalOptions = {}) {
 		this.#root = root;
 		this.#options = options;
@@ -152,7 +170,19 @@ export class ReviewJournals {
 	): Promise<ReviewNamespace> {
 		const reviews = this.#root.managedDirectory("reviews", this.#options.directoryIo);
 		const directory = await reviews.child(scopeId, !existingOnly);
-		const names = await directory.names(64);
+		await this.#checkNamespaceEntries(directory);
+		const records = await directory.child("records", !existingOnly);
+		const drafts = await directory.child("drafts", !existingOnly);
+		if (!existingOnly && !(await directory.file("head.json"))) {
+			await this.#requireNoOperations(directory, records, drafts);
+			await this.#stage(directory, "head.json", initialReviewHead(scopeId), scope);
+		}
+		const head = await this.#readHead(directory, scopeId, scope);
+		return { kind, directory, records, drafts, head };
+	}
+
+	async #checkNamespaceEntries(directory: ManagedDirectory, beforeIo?: () => void): Promise<readonly string[]> {
+		const names = await directory.names(64, beforeIo);
 		for (const name of names) {
 			if (
 				name !== "head.json" &&
@@ -163,28 +193,27 @@ export class ReviewJournals {
 				throw new UnsafeStoreEntryError(directory.path);
 			}
 		}
-		await Promise.all(
-			names
-				.filter((name) => name !== "records" && name !== "drafts")
-				.map(async (name) => {
-					if (!(await directory.file(name))) {
-						throw new UnsafeStoreEntryError(directory.path);
-					}
-				}),
-		);
-		const records = await directory.child("records", !existingOnly);
-		const drafts = await directory.child("drafts", !existingOnly);
-		if (!existingOnly && !(await directory.file("head.json"))) {
-			// Operation staging starts only after the empty head exists; evidence here means its authority was lost.
-			const rejectEvidence = () => {
-				throw new StorageRecordError(directory.path, new InputValidationError("Missing review owner head"));
-			};
-			await records.inspectEntries(1, rejectEvidence);
-			await drafts.inspectEntries(1, rejectEvidence);
-			await this.#stage(directory, "head.json", { schemaVersion: 1, scope: scopeId, revision: 0 }, scope);
-		}
-		const head = await this.#readHead(directory, scopeId, scope);
-		return { kind, directory, records, drafts, head };
+		const files = names.filter((name) => name !== "records" && name !== "drafts");
+		await mapDrained(files, async (name) => {
+			if (!(await directory.file(name, beforeIo))) {
+				throw new UnsafeStoreEntryError(directory.path);
+			}
+		});
+		return names;
+	}
+
+	async #requireNoOperations(
+		directory: ManagedDirectory,
+		records: ManagedDirectory | undefined,
+		drafts: ManagedDirectory | undefined,
+		beforeIo?: () => void,
+	): Promise<void> {
+		// Operation staging starts only after the empty head exists; evidence here means its authority was lost.
+		const rejectEvidence = () => {
+			throw new StorageRecordError(directory.path, new InputValidationError("Missing review owner head"));
+		};
+		await records?.inspectEntries(1, rejectEvidence, beforeIo);
+		await drafts?.inspectEntries(1, rejectEvidence, beforeIo);
 	}
 
 	async #readHead(directory: ManagedDirectory, scopeId: string, scope: Pick<LockScope, "signal">): Promise<ReviewHead> {
@@ -290,6 +319,232 @@ export class ReviewJournals {
 		const namespace = await this.#snapshotDocument(owner, admission);
 		const page = await this.#documentPage(namespace, limit, admission, continuation);
 		return { snapshot: this.#documentSnapshot(namespace), page };
+	}
+
+	inspectDocumentHistory(
+		owner: ReviewOwner,
+		ref: VersionRef,
+		admission: LockScope,
+		limit: number,
+		continuation?: ReviewJournalContinuation,
+	) {
+		return this.#withExistingDocumentHistory(this.#key(owner, "document"), admission, (namespace, scope) =>
+			this.#readDocumentHistory(namespace, ref, scope, limit, continuation),
+		);
+	}
+
+	async inspectDocumentHistoryHead(owner: ReviewOwner, admission: LockScope): Promise<DocumentHistoryHeadSnapshot> {
+		const key = this.#key(owner, "document");
+		const namespace = await this.#withSelectedHistoryOwnerLock(key.scopeId, admission, (scope) =>
+			this.#open(key, scope, true),
+		);
+		return {
+			head: namespace.head,
+			run: (delivery, use) =>
+				this.#withSelectedHistoryOwnerLock(key.scopeId, delivery, async (scope) => {
+					await namespace.records.verify();
+					return use(await this.#readHead(namespace.directory, key.scopeId, scope), scope);
+				}),
+		};
+	}
+
+	async #readDocumentHistory(
+		namespace: ReviewNamespace | undefined,
+		ref: VersionRef,
+		admission: LockScope,
+		limit: number,
+		continuation: ReviewJournalContinuation | undefined,
+	) {
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+			throw new InputValidationError("Invalid document annotation history limit");
+		}
+		const records: ReviewCommit[] = [];
+		const position = continuation === undefined ? undefined : this.#historyContinuations.get(continuation);
+		if (
+			continuation !== undefined &&
+			(position === undefined ||
+				namespace === undefined ||
+				position.head.scope !== namespace.head.scope ||
+				position.head.commit !== namespace.head.commit ||
+				position.head.revision !== namespace.head.revision)
+		) {
+			throw new ReviewConflictError("revision");
+		}
+		if (namespace === undefined) {
+			return { records };
+		}
+		for await (const { id, value } of this.#history(namespace, admission, position?.position)) {
+			if (!sameReference(value.ref, ref)) {
+				throw new StorageRecordError(id, new InputValidationError("Invalid document annotation history"));
+			}
+			records.push(value);
+			if (records.length === limit && value.previous !== undefined) {
+				const next = { id: value.previous, revision: value.operation.revision - 1 };
+				const issued = Object.freeze({ token: reviewDigest([namespace.head, next]) });
+				this.#historyContinuations.set(issued, { head: namespace.head, position: next });
+				return { records, next: issued };
+			}
+		}
+		return { records };
+	}
+
+	async #withExistingDocumentHistory<Value>(
+		key: ReviewJournalKey,
+		admission: LockScope,
+		use: (namespace: ReviewNamespace | undefined, scope: LockScope) => Promise<Value>,
+	): Promise<Value> {
+		const now = () => admission.signal?.throwIfAborted();
+		const admitLock = () => this.#admitHistoryOwnerLock(key.scopeId, admission);
+		let verifyLock = await admitLock();
+		if (verifyLock === undefined) {
+			const reviews = this.#root.managedDirectory("reviews", this.#options.directoryIo);
+			const directory = await this.#existingChild(reviews, key.scopeId, now);
+			if (directory === undefined) {
+				return use(undefined, admission);
+			}
+			// A first writer creates the lock before the namespace, possibly between the two observations.
+			verifyLock = await admitLock();
+			if (verifyLock === undefined) {
+				throw new StorageRecordError(directory.path, new InputValidationError("Missing document journal owner lock"));
+			}
+		}
+		return this.#withCheckedHistoryOwnerLock(key.scopeId, admission, verifyLock, async (scope) =>
+			use(await this.#openHistoricalNamespace(key, scope), scope),
+		);
+	}
+
+	#admitHistoryOwnerLock(scopeId: string, admission: LockScope) {
+		return this.#root
+			.managedDirectory("locks")
+			.file(basename(this.#lockPath(scopeId)), () => admission.signal?.throwIfAborted());
+	}
+
+	async #withSelectedHistoryOwnerLock<Value>(
+		scopeId: string,
+		admission: LockScope,
+		use: (scope: LockScope) => Promise<Value>,
+	): Promise<Value> {
+		const verifyLock = await this.#admitHistoryOwnerLock(scopeId, admission);
+		if (verifyLock === undefined) {
+			throw new UnsafeStoreEntryError(this.#lockPath(scopeId));
+		}
+		return this.#withCheckedHistoryOwnerLock(scopeId, admission, verifyLock, use);
+	}
+
+	#withCheckedHistoryOwnerLock<Value>(
+		scopeId: string,
+		admission: LockScope,
+		verifyLock: (opened: RuntimeLeaseFileIdentity) => Promise<void>,
+		use: (scope: LockScope) => Promise<Value>,
+	): Promise<Value> {
+		const path = this.#lockPath(scopeId);
+		return withReviewLock(
+			this.#root,
+			path,
+			admission,
+			async (scope, lock) => {
+				const opened = lock.ownedFileIdentity?.();
+				if (opened === undefined) {
+					throw new UnsafeStoreEntryError(path);
+				}
+				await verifyLock(opened);
+				return use(scope);
+			},
+			{ existingOnly: true },
+		);
+	}
+
+	async #openHistoricalNamespace(
+		{ kind, scopeId }: ReviewJournalKey,
+		scope: Pick<LockScope, "signal">,
+	): Promise<ReviewNamespace | undefined> {
+		const now = () => scope.signal?.throwIfAborted();
+		const reviews = this.#root.managedDirectory("reviews", this.#options.directoryIo);
+		const directory = await this.#existingChild(reviews, scopeId, now);
+		if (directory === undefined) {
+			return undefined;
+		}
+		const names = await this.#checkNamespaceEntries(directory, now);
+		if (names.includes("head.json") || (await directory.file("head.json", now))) {
+			const records = await directory.child("records", false, now);
+			const drafts = await directory.child("drafts", false, now);
+			const head = await this.#readHead(directory, scopeId, scope);
+			return { kind, directory, records, drafts, head };
+		}
+		const child = (name: "records" | "drafts") =>
+			names.includes(name) ? directory.child(name, false, now) : this.#existingChild(directory, name, now);
+		const records = await child("records");
+		const drafts = await child("drafts");
+		await this.#requireNoOperations(directory, records, drafts, now);
+		const temporaries = names.filter((name) => name.startsWith(".atomic-"));
+		if (
+			(records === undefined && drafts !== undefined) ||
+			(temporaries.length > 0 && (records === undefined || drafts === undefined))
+		) {
+			throw new StorageRecordError(directory.path, new InputValidationError("Invalid review owner initialisation"));
+		}
+		const encoding = JSON.stringify(initialReviewHead(scopeId));
+		await pMap(temporaries, (name) => this.#checkInitialHeadTemporary(directory, name, encoding, scope), {
+			concurrency: 1,
+		});
+		return undefined;
+	}
+
+	async #checkInitialHeadTemporary(
+		directory: ManagedDirectory,
+		name: string,
+		encoding: string,
+		scope: Pick<LockScope, "signal">,
+	): Promise<void> {
+		const path = join(directory.path, name);
+		const verify = await directory.file(name, () => scope.signal?.throwIfAborted());
+		const invalid = () =>
+			new StorageRecordError(path, new InputValidationError("Invalid initial review head temporary"));
+		if (verify === undefined) {
+			throw invalid();
+		}
+		const temporary = await readAtomicText(
+			directory.path,
+			name,
+			encoding.length,
+			{
+				...(scope.signal ? { signal: scope.signal } : {}),
+				checkOpened: async (handle) => {
+					const { dev, ino } = await handle.statBigInt();
+					await verify({ device: String(dev), inode: String(ino) });
+				},
+			},
+			this.#options.io,
+		).catch((error: unknown) => {
+			scope.signal?.throwIfAborted();
+			throw new StorageRecordError(path, errorCause(error));
+		});
+		await verify();
+		// The atomic writer writes one UTF-8 encoding in order; a short write can leave only a prefix.
+		if (temporary.status !== "found" || !encoding.startsWith(temporary.text)) {
+			throw invalid();
+		}
+	}
+
+	async #existingChild(
+		parent: ManagedDirectory,
+		name: string,
+		beforeIo: () => void,
+	): Promise<ManagedDirectory | undefined> {
+		try {
+			return await parent.child(name, false, beforeIo);
+		} catch (error) {
+			if (
+				!(error instanceof StorageIoError) ||
+				error.path !== join(parent.path, name) ||
+				!hasFileErrorCode(error.cause, "ENOENT")
+			) {
+				throw error;
+			}
+			beforeIo();
+			await parent.verify();
+			return undefined;
+		}
 	}
 
 	#snapshotDocument(owner: ReviewOwner, admission: LockScope, existingOnly = false): Promise<ReviewNamespace> {
@@ -610,12 +865,14 @@ export function withReviewLock<Value>(
 	root: StoreRoot,
 	path: string,
 	admission: LockScope,
-	use: (scope: LockScope) => Promise<Value>,
+	use: (scope: LockScope, lock: KernelLock) => Promise<Value>,
 	options: Pick<LockOptions, "existingOnly"> = {},
 ): Promise<Value> {
 	return root.track(admission, async () => {
 		const lock = await root.locks.acquire(path, admission.signal ? { ...options, signal: admission.signal } : options);
-		const [result] = await Promise.allSettled([Promise.try(() => lock.run(use, admission.signal))]);
+		const [result] = await Promise.allSettled([
+			Promise.try(() => lock.run((scope) => use(scope, lock), admission.signal)),
+		]);
 		const [release] = await Promise.allSettled([Promise.try(() => lock.close())]);
 		if (result.status === "rejected") {
 			const primary = errorCause(result.reason);

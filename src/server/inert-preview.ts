@@ -73,7 +73,12 @@ type PreviewRouteResult = LoopbackResponse | Promise<LoopbackResponse>;
 type InertPreviewDependencies = CheckedPublishedReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
-	readonly comments?: (path: string, origin: string, targets: ReadonlyMap<string, RenditionTarget> | undefined) => void;
+	readonly comments?: (
+		path: string,
+		origin: string,
+		targets: ReadonlyMap<string, RenditionTarget> | undefined,
+		earlierAvailable: boolean,
+	) => void;
 } & (
 		| { readonly listen: LoopbackListener; readonly previousSource?: undefined }
 		| { readonly listen: LoopbackListener<PreviewRouteResult>; readonly previousSource: PreviousSource }
@@ -467,7 +472,9 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: ' <button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>';
 		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button>${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
-		const commentsMarkup = comments === undefined ? "" : viewerCommentsMarkup(commentsPath, title, ref.version);
+		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
+		const commentsMarkup =
+			comments === undefined ? "" : viewerCommentsMarkup(commentsPath, title, ref.version, earlierAvailable);
 		const viewerControls = previewFirst
 			? `${modeControls}<div id="review-layout">${commentsMarkup}${renditionMarkup}</div>`
 			: `${renditionMarkup}${modeControls}${commentsMarkup}`;
@@ -491,7 +498,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				);
 			});
 		}
-		comments?.(commentsPath, shell.origin, targets);
+		comments?.(commentsPath, shell.origin, targets, earlierAvailable);
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {

@@ -141,10 +141,15 @@ function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 	};
 	return {
 		listen,
-		comments: (path: string, origin: string, targets: ReadonlyMap<string, RenditionTarget> | undefined) => {
+		comments: (
+			path: string,
+			origin: string,
+			targets: ReadonlyMap<string, RenditionTarget> | undefined,
+			earlierAvailable: boolean,
+		) => {
 			state.route = {
 				path,
-				comments: new ViewerComments(origin, { ...host, capability: nodePreviewCapability }, targets),
+				comments: new ViewerComments(origin, { ...host, capability: nodePreviewCapability }, targets, earlierAvailable),
 			};
 		},
 	};

@@ -8,7 +8,11 @@ import { privateReviewCommentUnits } from "./private-review-form-view.ts";
 import { formValue } from "./review-form-input.ts";
 
 const token = "[a-f0-9]{64}";
-const decision = new RegExp(`^action=(?<action>read|add|check|close)&capability=(?<capability>${token})(?=&|$)`, "u");
+const decision = new RegExp(
+	`^action=(?<action>read|add|check|close|earlier)&capability=(?<capability>${token})(?=&|$)`,
+	"u",
+);
+const earlierPage = new RegExp(`^&view=(?<view>${token})(?:&cursor=(?<cursor>${token}))?$`, "u");
 const pairing = new RegExp(`^action=(?<action>start|pair|close)&ticket=(?<ticket>${token})$`, "u");
 const addition = /^&operation=(?<operation>[a-z0-9_-]{1,64})&revision=(?<revision>0|[1-9][0-9]{0,15})&comment=/u;
 export const viewerCommentBodyLimit = privateReviewCommentUnits * 9 + 436;
@@ -19,6 +23,7 @@ type ViewerCommentInput =
 	| { readonly action: "pair"; readonly ticket: string }
 	| { readonly action: "check"; readonly capability: string }
 	| { readonly action: "read"; readonly capability: string; readonly cursor?: string }
+	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
 	| {
 			readonly action: "add";
 			readonly capability: string;
@@ -88,6 +93,12 @@ export function viewerCommentInput(body: string): ViewerCommentInput | undefined
 	}
 	if (action === "add") {
 		return parseAddition(tail, capability);
+	}
+	if (action === "earlier") {
+		const groups = earlierPage.exec(tail)?.groups;
+		const view = groups?.["view"];
+		const cursor = groups?.["cursor"];
+		return view === undefined ? undefined : { action, capability, view, ...(cursor === undefined ? {} : { cursor }) };
 	}
 	if (tail === "") {
 		return { action: "read", capability };

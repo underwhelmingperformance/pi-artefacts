@@ -522,9 +522,12 @@ export const viewerElementPickerScript = String.raw`function createElementPicker
 		canSubmit: () => ready && !!review && visible() && pick === undefined,
 		visible,
 		viewEpoch: () => viewEpoch,
-		setPins(next, replaceEntries, reveal) {
-			const focused = markerFocusOrigin();
-			const activeLocate = pins.find((pin) => pin.locate === document.activeElement);
+		setPins(next, replaceEntries, reveal, restoreFocus = true) {
+			const focused = restoreFocus === true ? markerFocusOrigin() : undefined;
+			const active = document.activeElement;
+			const activeLocate = pins.find((pin) => pin.locate === active);
+			const removedFocus = restoreFocus === 'removed-pin' && document.hasFocus() &&
+				(activeLocate || pins.some((pin) => pin.marker === active)) ? active : undefined;
 			const pendingLocate = activeLocate?.annotationId === locating ? activeLocate : undefined;
 			locating = markerFocus = locatedMarker = undefined;
 			groups.clear();
@@ -567,6 +570,11 @@ export const viewerElementPickerScript = String.raw`function createElementPicker
 				updateWatch();
 			} else refreshMarks();
 			if (document.activeElement !== document.body) return;
+			if (restoreFocus === 'removed-pin') {
+				if (removedFocus && !removedFocus.isConnected && document.hasFocus()) commentsSummary.focus();
+				return;
+			}
+			if (!restoreFocus) return;
 			if (activeLocate) {
 				const replacement = ready && visible() && pins.find((pin) => pin.annotationId === activeLocate.annotationId);
 				if (!replacement) {
