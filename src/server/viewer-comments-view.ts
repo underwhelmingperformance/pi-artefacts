@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { viewerAddSubmissionFactory } from "#viewer-add-submission-factory";
 import { viewerEarlierPinsFactory } from "#viewer-earlier-pins-factory";
+import { viewerPairingFactory } from "#viewer-pairing-factory";
 
 import { escapeSource } from "./source-highlighting.ts";
 import { viewerElementPickerScript, viewerElementPickerStylesheet } from "./viewer-element-picker.ts";
@@ -54,6 +55,7 @@ export const viewerCommentsScript = String.raw`(() => {
 	${viewerElementPickerScript}
 	const createViewerEarlierPins = ${viewerEarlierPinsFactory};
 	const createViewerAddSubmission = ${viewerAddSubmissionFactory};
+	const createViewerPairing = ${viewerPairingFactory};
 	const review = document.querySelector("#viewer-comments");
 	const endpoint = review?.dataset.url;
 	const open = document.querySelector("#open-comment");
@@ -82,8 +84,7 @@ export const viewerCommentsScript = String.raw`(() => {
 	const older = review.querySelector("#older-comments");
 	const close = review.querySelector("#close-review");
 	const dismiss = review.querySelector("#dismiss-review");
-	let ticket;
-	let offerReceived = false;
+	const pairingFlow = createViewerPairing();
 	let pairingPickEpoch;
 	let page;
 	let showingOlder = false;
@@ -164,14 +165,26 @@ export const viewerCommentsScript = String.raw`(() => {
 	function syncBusyControl(button, disabled = false) {
 		button.disabled = disabled || activity !== undefined;
 	}
+	function syncPairing() {
+		const state = pairingFlow.state;
+		pairing.hidden = state.kind === "inactive";
+		proceed.textContent = state.kind === "offered" || state.kind === "offer-hidden" ? "Continue review" : "Start review";
+		const shownCode = state.kind === "offered" ? state.code : "";
+		if (code.textContent !== shownCode) code.textContent = shownCode;
+		const hideInstructions = shownCode === "";
+		if (pairingHelp.hidden !== hideInstructions) {
+			pairingHelp.hidden = hideInstructions;
+			if (hideInstructions) proceed.removeAttribute("aria-describedby");
+			else proceed.setAttribute("aria-describedby", pairingHelp.id);
+		}
+		syncBusyControl(proceed);
+	}
 	function syncControls() {
 		const pendingAdd = submission.attempt;
 		const recovery = submission.state.kind;
 		syncComposerTarget(pendingAdd);
 		const closing = activity?.action === "close";
-		pairing.hidden = ticket === undefined;
-		proceed.textContent = offerReceived ? "Continue review" : "Start review";
-		syncBusyControl(proceed);
+		syncPairing();
 		open.disabled = changedBinding;
 		text.disabled = page === undefined && !changedBinding && text.value.length === 0;
 		const picking = picker?.picking() === true;
@@ -193,7 +206,7 @@ export const viewerCommentsScript = String.raw`(() => {
 		syncBusyControl(newSubmission);
 		refresh.hidden = recovery !== "refresh";
 		syncBusyControl(refresh);
-		close.hidden = page === undefined && ticket === undefined && activity?.action !== "prepare";
+		close.hidden = page === undefined && pairingFlow.state.kind === "inactive" && activity?.action !== "prepare";
 		close.disabled = closing;
 		dismiss.hidden = !closing && !closeUnverified;
 		newest.hidden = !showingOlder;
@@ -283,18 +296,6 @@ export const viewerCommentsScript = String.raw`(() => {
 			checkSelection?.();
 		}
 	}
-	function showPairing(offer) {
-		ticket = offer.ticket;
-		offerReceived = true;
-		code.textContent = offer.code;
-		pairingHelp.hidden = false;
-		proceed.setAttribute("aria-describedby", pairingHelp.id);
-	}
-	function hidePairingInstructions() {
-		pairingHelp.hidden = true;
-		code.textContent = "";
-		proceed.removeAttribute("aria-describedby");
-	}
 	function showPage(result, fromCursor = false) {
 		page = result;
 		showingOlder = fromCursor;
@@ -331,9 +332,7 @@ export const viewerCommentsScript = String.raw`(() => {
 	}
 	function clearReview(restoreFocus = true) {
 		clearPairingPick();
-		ticket = undefined;
-		offerReceived = false;
-		hidePairingInstructions();
+		pairingFlow.clear();
 		page = undefined;
 		earlierPins?.clear();
 		showingOlder = false;
@@ -360,31 +359,33 @@ export const viewerCommentsScript = String.raw`(() => {
 		return composer.hidden ? summary : text;
 	}
 	function startPrepared(origin) {
-		void act("start", { ticket }, (result) => {
-			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
-			if (result?.kind !== "pair" || result.ticket !== ticket) {
+		const state = pairingFlow.state;
+		if (state.kind !== "prepared") return;
+		void act("start", { ticket: state.ticket }, (result) => {
+			const outcome = pairingFlow.receiveStart(result);
+			if (outcome === "expired") return endExpiredReview();
+			if (outcome === "retry") {
 				notice.textContent = "Could not start review. Retry Start review.";
 				return proceed;
 			}
-			showPairing(result);
 			notice.textContent = submission.attempt ? checkPreviousAdd : "";
 			return proceed;
 		}, origin);
 	}
 	function start() {
 		if (changedBinding || activity) return;
-		if (ticket !== undefined) {
-			if (offerReceived) proceed.focus();
-			else startPrepared();
+		const state = pairingFlow.state;
+		if (state.kind !== "inactive") {
+			if (state.kind === "prepared") startPrepared();
+			else proceed.focus();
 			return;
 		}
 		const origin = focusOrigin();
 		void act("prepare", {}, (result) => {
-			if (result?.kind !== "prepared") {
+			if (!pairingFlow.prepare(result)) {
 				notice.textContent = "Could not prepare review. Choose " + openLabel + " to try again.";
 				return open;
 			}
-			ticket = result.ticket;
 			startPrepared(origin);
 		}, origin);
 	}
@@ -441,7 +442,7 @@ export const viewerCommentsScript = String.raw`(() => {
 				syncControls();
 			} else checkPick(picker.start);
 		} else {
-			if (ticket === undefined) pairingPickEpoch = picker.viewEpoch();
+			if (pairingFlow.state.kind === "inactive") pairingPickEpoch = picker.viewEpoch();
 			start();
 		}
 	});
@@ -459,40 +460,33 @@ export const viewerCommentsScript = String.raw`(() => {
 		else start();
 	});
 	proceed.addEventListener("click", () => {
-		if (activity || ticket === undefined) return;
-		if (!offerReceived) {
+		if (activity) return;
+		if (pairingFlow.state.kind === "prepared") {
 			startPrepared();
 			return;
 		}
-		hidePairingInstructions();
+		const fields = pairingFlow.beginContinue();
+		if (!fields) return;
 		notice.textContent = submission.attempt ? checkPreviousAdd : "";
-		void act("pair", { ticket }, (result) => {
-			if (result?.kind === "pair") {
-				showPairing(result);
-				notice.textContent = "Confirm the pairing code in Pi, then continue.";
-				return proceed;
+		void act("pair", fields, (result) => {
+			if (result?.kind === "page" && pairingFlow.admit()) {
+				showPage(result);
+				if (!submission.attempt && picker?.visible() && pairingPickEpoch === picker.viewEpoch()) {
+					notice.textContent = pickPaired;
+					return notice;
+				}
+				notice.textContent = submission.attempt ? withReloadWarning(retryAdd) : "";
+				return composer.hidden ? summary : text;
 			}
-			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
-			if (result?.kind === "error" && result.reason === "invalid") {
+			const outcome = pairingFlow.receiveContinue(result);
+			if (outcome === "expired") return endExpiredReview();
+			if (outcome === "invalid") {
 				clearPairingPick();
-				ticket = undefined;
-				offerReceived = false;
 				notice.textContent = "This pairing is no longer valid. Choose " + openLabel + " to pair again.";
 				return composer.hidden ? summary : open;
 			}
-			if (result?.kind !== "page") {
-				notice.textContent = "Could not continue review. Retry Continue review.";
-				return proceed;
-			}
-			ticket = undefined;
-			offerReceived = false;
-			showPage(result);
-			if (!submission.attempt && picker?.visible() && pairingPickEpoch === picker.viewEpoch()) {
-				notice.textContent = pickPaired;
-				return notice;
-			}
-			notice.textContent = submission.attempt ? withReloadWarning(retryAdd) : "";
-			return composer.hidden ? summary : text;
+			notice.textContent = outcome === "offered" ? "Confirm the pairing code in Pi, then continue." : "Could not continue review. Retry Continue review.";
+			return proceed;
 		});
 	});
 	form.addEventListener("submit", (event) => {
@@ -567,6 +561,7 @@ export const viewerCommentsScript = String.raw`(() => {
 			open.focus();
 			return;
 		}
+		const ticket = pairingFlow.ticket;
 		if (activity?.action === "close" || (!page && ticket === undefined)) return;
 		const fields = page ? { capability: page.capability } : { ticket };
 		clearPairingPick();

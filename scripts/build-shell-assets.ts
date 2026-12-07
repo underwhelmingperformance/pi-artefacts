@@ -73,6 +73,12 @@ export async function buildShellAssets(): Promise<void> {
 			factoryName: "createViewerAddSubmission",
 			exportName: "viewerAddSubmissionFactory",
 		}),
+		buildShellFactory({
+			entry: "viewer-pairing",
+			moduleName: "pairingModule",
+			factoryName: "createViewerPairing",
+			exportName: "viewerPairingFactory",
+		}),
 	]);
 }
 
