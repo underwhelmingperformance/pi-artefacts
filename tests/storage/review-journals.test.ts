@@ -9,11 +9,14 @@ import {
 	decodeReviewHead,
 	REVIEW_RECORD_MAXIMUM_BYTES,
 	ReviewConflictError,
+	reviewAnnotationId,
 	reviewDigest,
+	reviewReceipt,
 	reviewScope,
 	saveReviewInput,
 } from "../../src/domain/review-journal.ts";
-import type { ReviewReceipt } from "../../src/domain/review-journal.ts";
+import type { ReviewCommit, ReviewDraft, ReviewReceipt } from "../../src/domain/review-journal.ts";
+import type { ReviewOwner } from "../../src/domain/review-owner.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { ReviewService } from "../../src/service/review-service.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
@@ -23,6 +26,7 @@ import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.t
 import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
 import { ReferenceProtectionError } from "../../src/storage/reference-protection.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
+import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
@@ -110,6 +114,78 @@ function replacingReviewRecordReader(target: string): Pick<CheckedJsonRecordRead
 			return record;
 		},
 	};
+}
+
+function noop(): void {}
+
+function seedSubmittedHistory(root: StoreRoot, owner: ReviewOwner, draft: ReviewDraft, count: number) {
+	const journals = new ReviewJournals(root);
+	const scope = reviewScope(root.identity.storageId, owner);
+	const { ref, bindingGeneration, userComment } = draft;
+
+	return root.run((admission) => {
+		const append = (
+			prepare: (revision: number) => Pick<ReviewCommit, "operation" | "payloadDigest" | "submitted">,
+			body?: ReviewDraft,
+		) =>
+			journals.run(owner, admission, async (journal) => {
+				const { commit, revision } = journal.head;
+				if (commit === undefined) {
+					throw new Error("Expected a committed review before seeding history");
+				}
+				const fields = prepare(revision);
+				await journal.append(
+					{ schemaVersion: 1, scope, previous: commit, ref, bindingGeneration, ...fields },
+					body,
+					noop,
+					noop,
+				);
+				return reviewReceipt(fields.operation);
+			});
+
+		return Array.from({ length: count }).reduce<Promise<readonly ReviewReceipt[]>>(async (before) => {
+			const prior = await before;
+			await append((expectedRevision) => {
+				const operationId = newOperationId();
+				const input = saveReviewInput({
+					operationId,
+					expectedRevision,
+					ref,
+					expectedBindingGeneration: bindingGeneration,
+					userComment,
+				});
+				return {
+					operation: {
+						operationId,
+						revision: expectedRevision + 1,
+						action: "save",
+						digest: reviewDigest({ scope, action: "save", input }),
+					},
+					payloadDigest: reviewDigest(draft),
+				};
+			}, draft);
+			const receipt = await append((expectedRevision) => {
+				const operationId = newOperationId();
+				const input = { operationId, expectedRevision };
+				const annotationId = reviewAnnotationId(scope, operationId);
+				return {
+					operation: {
+						operationId,
+						revision: expectedRevision + 1,
+						action: "submit",
+						digest: reviewDigest({ scope, action: "submit", input }),
+						annotationId,
+					},
+					submitted: {
+						bindingGeneration,
+						anchor: { kind: "document" },
+						annotation: { id: annotationId, ref, kind: "document", userComment, submittedFrom: "trusted-shell" },
+					},
+				};
+			});
+			return [...prior, receipt];
+		}, Promise.resolve([]));
+	});
 }
 
 describe("checked review journal storage", () => {
@@ -298,18 +374,18 @@ describe("checked review journal storage", () => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
 			const userComment = "\u0001".repeat(16_000);
-			const receipts = await Array.from({ length: 90 }, (_, index) => index).reduce(async (before, index) => {
-				const prior = await before;
-				await fixture.service.saveDraft(
-					{ ...fixture.save, operationId: newOperationId(), expectedRevision: index * 2, userComment },
-					fixture.admission,
-				);
-				const receipt = await fixture.service.submit(
-					{ operationId: newOperationId(), expectedRevision: index * 2 + 1 },
-					fixture.admission,
-				);
-				return [...prior, receipt];
-			}, Promise.resolve<readonly ReviewReceipt[]>([]));
+			const save = { ...fixture.save, userComment };
+			const first = await submitFixture({ ...fixture, save });
+			const seeded = await seedSubmittedHistory(root, fixture.admission.owner, { ...fixture.draft, userComment }, 88);
+			await fixture.service.saveDraft(
+				{ ...save, operationId: newOperationId(), expectedRevision: 178 },
+				fixture.admission,
+			);
+			const last = await fixture.service.submit(
+				{ operationId: newOperationId(), expectedRevision: 179 },
+				fixture.admission,
+			);
+			const receipts = [first, ...seeded, last];
 			const directory = join(root.paths.reviews, reviewScope(root.identity.storageId, fixture.admission.owner));
 			const names = await readdir(join(directory, "records"));
 			const records = await Promise.all(names.map((name) => stat(join(directory, "records", name))));
@@ -334,9 +410,8 @@ describe("checked review journal storage", () => {
 				})),
 			);
 			expect(page.nextCursor).toStrictEqual(expect.any(String));
-			const [first] = receipts;
 			await expect(
-				fixture.service.submit({ operationId: first?.operationId, expectedRevision: 1 }, fixture.admission),
+				fixture.service.submit({ operationId: first.operationId, expectedRevision: 1 }, fixture.admission),
 			).resolves.toStrictEqual(first);
 		});
 	});
