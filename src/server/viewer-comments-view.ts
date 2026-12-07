@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { viewerAddSubmissionFactory } from "#viewer-add-submission-factory";
 import { viewerEarlierPinsFactory } from "#viewer-earlier-pins-factory";
 
 import { escapeSource } from "./source-highlighting.ts";
@@ -52,6 +53,7 @@ export const viewerCommentsStylesheet = `${viewerElementPickerStylesheet}\n${vie
 export const viewerCommentsScript = String.raw`(() => {
 	${viewerElementPickerScript}
 	const createViewerEarlierPins = ${viewerEarlierPinsFactory};
+	const createViewerAddSubmission = ${viewerAddSubmissionFactory};
 	const review = document.querySelector("#viewer-comments");
 	const endpoint = review?.dataset.url;
 	const open = document.querySelector("#open-comment");
@@ -110,11 +112,16 @@ export const viewerCommentsScript = String.raw`(() => {
 		if (selectedPin) selectionRequired = true;
 		selectedPin = undefined;
 	}, syncControls, () => focusEpoch, summary);
-	const recoveryKey = "pi-artefacts:pending-comment";
-	let pendingAdd = restoreAdd();
-	let reloadRecoveryAvailable = pendingAdd !== undefined;
-	let retryUnavailable = false;
-	let refreshRequired = false;
+	const submission = createViewerAddSubmission({
+		storage: {
+			read: (key) => sessionStorage.getItem(key) ?? undefined,
+			write: (key, value) => sessionStorage.setItem(key, value),
+			remove: (key) => sessionStorage.removeItem(key),
+		},
+		recovery: review.dataset.recovery,
+		commentLimit: text.maxLength,
+		isPin: (pin) => Boolean(picker?.validPoint(pin)),
+	});
 	let activity;
 	let closeUnverified = false;
 	let changedBinding = false;
@@ -128,7 +135,7 @@ export const viewerCommentsScript = String.raw`(() => {
 			syncControls();
 		});
 
-	function syncComposerTarget() {
+	function syncComposerTarget(pendingAdd) {
 		const point = pendingAdd ? pendingAdd.pin : selectedPin;
 		const pickAgain = selectionRequired && !pendingAdd;
 		const element = !!point || pickAgain;
@@ -142,32 +149,6 @@ export const viewerCommentsScript = String.raw`(() => {
 		if (element) text.setAttribute("aria-describedby", target.id);
 		else text.removeAttribute("aria-describedby");
 	}
-	function restoreAdd() {
-		try {
-			const saved = JSON.parse(sessionStorage.getItem(recoveryKey));
-			if (saved?.recovery === review.dataset.recovery && typeof saved.operation === "string" &&
-				/^[a-z0-9_-]{1,64}$/.test(saved.operation) && Number.isSafeInteger(saved.revision) && saved.revision >= 0 &&
-				typeof saved.comment === "string" && saved.comment.length <= text.maxLength &&
-				(saved.pin === undefined || picker?.validPoint(saved.pin))) {
-				return { operation: saved.operation, revision: saved.revision, comment: saved.comment, ...(saved.pin ? { pin: saved.pin } : {}) };
-			}
-		} catch {}
-	}
-	function keepAdd(attempt) {
-		pendingAdd = attempt;
-		try {
-			sessionStorage.setItem(recoveryKey, JSON.stringify({ recovery: review.dataset.recovery, ...attempt }));
-			reloadRecoveryAvailable = true;
-		} catch {
-			reloadRecoveryAvailable = false;
-		}
-	}
-	function clearAdd() {
-		pendingAdd = undefined;
-		reloadRecoveryAvailable = false;
-		retryUnavailable = false;
-		try { sessionStorage.removeItem(recoveryKey); } catch {}
-	}
 	const openLabel = open.textContent;
 	const checkPreviousAdd = "A previous submission may have saved. Pair with Pi to check the same submission.";
 	const retryAdd = "A previous submission may have saved. Retry Add comment to check the same submission.";
@@ -177,14 +158,16 @@ export const viewerCommentsScript = String.raw`(() => {
 		if (notice.textContent === pickPaired) notice.textContent = "";
 	}
 	function withReloadWarning(message) {
-		return pendingAdd && !reloadRecoveryAvailable ? message + " This tab cannot recover the submission after a reload." : message;
+		return submission.reloadWarning ? message + " This tab cannot recover the submission after a reload." : message;
 	}
 
 	function syncBusyControl(button, disabled = false) {
 		button.disabled = disabled || activity !== undefined;
 	}
 	function syncControls() {
-		syncComposerTarget();
+		const pendingAdd = submission.attempt;
+		const recovery = submission.state.kind;
+		syncComposerTarget(pendingAdd);
 		const closing = activity?.action === "close";
 		pairing.hidden = ticket === undefined;
 		proceed.textContent = offerReceived ? "Continue review" : "Start review";
@@ -193,7 +176,7 @@ export const viewerCommentsScript = String.raw`(() => {
 		text.disabled = page === undefined && !changedBinding && text.value.length === 0;
 		const picking = picker?.picking() === true;
 		text.readOnly = page === undefined || activity !== undefined || picking || pendingAdd !== undefined || changedBinding;
-		syncBusyControl(add, page === undefined || picking || refreshRequired || retryUnavailable ||
+		syncBusyControl(add, page === undefined || picking || recovery === "refresh" || recovery === "unverifiable" ||
 			(selectionRequired && !pendingAdd) || (!!(selectedPin || pendingAdd?.pin) && !picker?.visible()));
 		const pinsSuspended = closing || closeUnverified;
 		if (picker) {
@@ -206,16 +189,16 @@ export const viewerCommentsScript = String.raw`(() => {
 				locate.disabled = pinsSuspended || !picker.available();
 			}
 		}
-		newSubmission.hidden = page === undefined || !retryUnavailable;
+		newSubmission.hidden = page === undefined || recovery !== "unverifiable";
 		syncBusyControl(newSubmission);
-		refresh.hidden = !refreshRequired;
+		refresh.hidden = recovery !== "refresh";
 		syncBusyControl(refresh);
 		close.hidden = page === undefined && ticket === undefined && activity?.action !== "prepare";
 		close.disabled = closing;
 		dismiss.hidden = !closing && !closeUnverified;
 		newest.hidden = !showingOlder;
 		older.hidden = page?.cursor === undefined;
-		const selectedPagingDisabled = pendingAdd !== undefined && !retryUnavailable;
+		const selectedPagingDisabled = recovery === "retry";
 		syncBusyControl(newest, selectedPagingDisabled);
 		syncBusyControl(older, selectedPagingDisabled);
 		earlierPins?.sync();
@@ -354,9 +337,8 @@ export const viewerCommentsScript = String.raw`(() => {
 		page = undefined;
 		earlierPins?.clear();
 		showingOlder = false;
-		retryUnavailable = false;
+		submission.resetReview();
 		closeUnverified = false;
-		refreshRequired = false;
 		const clearEntries = () => {
 			list.replaceChildren();
 			list.hidden = empty.hidden = true;
@@ -366,15 +348,15 @@ export const viewerCommentsScript = String.raw`(() => {
 	}
 	function endExpiredReview(restoreFocus) {
 		clearReview(restoreFocus);
-		notice.textContent = withReloadWarning("Review ended. Choose " + openLabel + " to pair again." + (pendingAdd ? " " + checkPreviousAdd : ""));
+		notice.textContent = withReloadWarning("Review ended. Choose " + openLabel + " to pair again." + (submission.attempt ? " " + checkPreviousAdd : ""));
 		return open;
 	}
 	function endChangedBinding(restoreFocus) {
 		changedBinding = true;
 		clearReview(restoreFocus);
-		if (pendingAdd) composer.hidden = false;
+		if (submission.attempt) composer.hidden = false;
 		notice.textContent = withReloadWarning("The binding changed. Reopen the artefact from Pi to review the current version." +
-			(pendingAdd ? " A previous submission may have saved on this version." : ""));
+			(submission.attempt ? " A previous submission may have saved on this version." : ""));
 		return composer.hidden ? summary : text;
 	}
 	function startPrepared(origin) {
@@ -385,7 +367,7 @@ export const viewerCommentsScript = String.raw`(() => {
 				return proceed;
 			}
 			showPairing(result);
-			notice.textContent = pendingAdd ? checkPreviousAdd : "";
+			notice.textContent = submission.attempt ? checkPreviousAdd : "";
 			return proceed;
 		}, origin);
 	}
@@ -408,7 +390,7 @@ export const viewerCommentsScript = String.raw`(() => {
 	}
 	const readFailed = "Could not read comments. Try again.";
 	function read(cursor, moveFocus) {
-		if (activity || !page || (pendingAdd && !retryUnavailable)) return;
+		if (activity || !page || submission.state.kind === "retry") return;
 		const fields = cursor === undefined ? { capability: page.capability } : { capability: page.capability, cursor };
 		void act("read", fields, (result) => {
 			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
@@ -419,8 +401,7 @@ export const viewerCommentsScript = String.raw`(() => {
 			showPage(result, cursor !== undefined && result.newest !== true);
 			if (notice.textContent === readFailed) notice.textContent = "";
 			if (result.newest === true) notice.textContent = "Comments changed. Showing the newest comments.";
-			if (refreshRequired) {
-				refreshRequired = false;
+			if (submission.refreshed()) {
 				notice.textContent = "Comments refreshed. You can add your comment now.";
 				return text;
 			}
@@ -452,7 +433,7 @@ export const viewerCommentsScript = String.raw`(() => {
 		else if (!activity) check();
 	}
 	picker?.button.addEventListener("click", (event) => {
-		if (!event.isTrusted || activity || picker.button.disabled || pendingAdd) return;
+		if (!event.isTrusted || activity || picker.button.disabled || submission.attempt) return;
 		if (page) {
 			clearPairingPick();
 			if (picker.picking()) {
@@ -468,7 +449,7 @@ export const viewerCommentsScript = String.raw`(() => {
 		clearPairingPick();
 		picker?.stop();
 		checkSelectionAfterRead = undefined;
-		if (!pendingAdd) {
+		if (!submission.attempt) {
 			selectedPin = undefined;
 			selectionRequired = false;
 		}
@@ -484,7 +465,7 @@ export const viewerCommentsScript = String.raw`(() => {
 			return;
 		}
 		hidePairingInstructions();
-		notice.textContent = pendingAdd ? checkPreviousAdd : "";
+		notice.textContent = submission.attempt ? checkPreviousAdd : "";
 		void act("pair", { ticket }, (result) => {
 			if (result?.kind === "pair") {
 				showPairing(result);
@@ -506,59 +487,54 @@ export const viewerCommentsScript = String.raw`(() => {
 			ticket = undefined;
 			offerReceived = false;
 			showPage(result);
-			if (!pendingAdd && picker?.visible() && pairingPickEpoch === picker.viewEpoch()) {
+			if (!submission.attempt && picker?.visible() && pairingPickEpoch === picker.viewEpoch()) {
 				notice.textContent = pickPaired;
 				return notice;
 			}
-			notice.textContent = pendingAdd ? withReloadWarning(retryAdd) : "";
+			notice.textContent = submission.attempt ? withReloadWarning(retryAdd) : "";
 			return composer.hidden ? summary : text;
 		});
 	});
 	form.addEventListener("submit", (event) => {
 		event.preventDefault();
 		if (activity || !event.isTrusted || !navigator.userActivation.isActive || add.disabled || !page || picker?.picking()) return;
+		const pendingAdd = submission.attempt;
 		if (pendingAdd?.pin && !picker.visible()) return;
 		if (!pendingAdd && selectedPin && !picker.canSubmit()) return;
-		const attempt = pendingAdd ?? { operation: page.operation, revision: page.revision, comment: text.value, ...(selectedPin ? { pin: selectedPin } : {}) };
-		if (!pendingAdd) keepAdd(attempt);
-		const { pin, ...fields } = attempt;
-		void act("add", { capability: page.capability, ...fields, ...(pin ? { pin: JSON.stringify(pin) } : {}) }, (result) => {
-			if (result?.kind === "page" && result.saved === true) {
-				clearAdd();
-				if (!selectedPin) selectionRequired = false;
-				showPage(result);
-				text.value = "";
-				notice.textContent = "Comment added locally";
-				return text;
+		const fields = submission.begin({ operation: page.operation, revision: page.revision, comment: text.value, ...(selectedPin ? { pin: selectedPin } : {}) });
+		if (!fields) return;
+		void act("add", { capability: page.capability, ...fields }, (result) => {
+			const outcome = submission.finish(result);
+			if (outcome.hadPin && !selectedPin) selectionRequired = true;
+			switch (outcome.kind) {
+				case "saved":
+					if (!selectedPin) selectionRequired = false;
+					showPage(result);
+					text.value = "";
+					notice.textContent = "Comment added locally";
+					return text;
+				case "expired":
+					return endExpiredReview();
+				case "unverifiable":
+					notice.textContent = withReloadWarning("Pi can no longer verify this submission. Check Comments before choosing to use a new submission.");
+					return newSubmission;
+				case "stale":
+					notice.textContent = "Comments changed before your comment was saved. Refresh comments to try again.";
+					return refresh;
+				case "invalid":
+					notice.textContent = "This comment was not accepted. Check the text and try again.";
+					return text;
+				case "uncertain":
+					notice.textContent = withReloadWarning("Could not verify that the comment was added. Retry Add comment to check the same submission.");
+					return add;
 			}
-			if (result?.kind === "error" && result.reason === "unavailable") return endExpiredReview();
-			if (result?.kind === "error" && result.reason === "attempt-unavailable") {
-				retryUnavailable = true;
-				notice.textContent = withReloadWarning("Pi can no longer verify this submission. Check Comments before choosing to use a new submission.");
-				return newSubmission;
-			}
-			if (result?.kind === "error" && result.reason === "stale") {
-				if (pin && !selectedPin) selectionRequired = true;
-				clearAdd();
-				refreshRequired = true;
-				notice.textContent = "Comments changed before your comment was saved. Refresh comments to try again.";
-				return refresh;
-			}
-			if (result?.kind === "error" && result.reason === "invalid") {
-				if (pin && !selectedPin) selectionRequired = true;
-				clearAdd();
-				notice.textContent = "This comment was not accepted. Check the text and try again.";
-				return text;
-			}
-			notice.textContent = withReloadWarning("Could not verify that the comment was added. Retry Add comment to check the same submission.");
-			return add;
 		});
 	});
 	newSubmission.addEventListener("click", () => {
-		if (!page || activity || !retryUnavailable) return;
-		if (pendingAdd?.pin && !selectedPin) selectionRequired = true;
-		clearAdd();
-		refreshRequired = true;
+		if (!page || activity) return;
+		const next = submission.startNew();
+		if (!next) return;
+		if (next.hadPin && !selectedPin) selectionRequired = true;
 		notice.textContent = "Refresh comments before adding the text with a new submission.";
 		syncControls();
 		refresh.focus();
@@ -578,7 +554,7 @@ export const viewerCommentsScript = String.raw`(() => {
 	older.addEventListener("click", () => read(page?.cursor, true));
 	function hideReview() {
 		clearReview();
-		composer.hidden = !pendingAdd && text.value.length === 0;
+		composer.hidden = !submission.attempt && text.value.length === 0;
 		details.open = false;
 	}
 	close.addEventListener("click", () => {
@@ -586,7 +562,7 @@ export const viewerCommentsScript = String.raw`(() => {
 			activity.controller.abort();
 			activity = undefined;
 			hideReview();
-			notice.textContent = "Review request cancelled in this tab." + (pendingAdd ? " " + checkPreviousAdd : "");
+			notice.textContent = "Review request cancelled in this tab." + (submission.attempt ? " " + checkPreviousAdd : "");
 			syncControls();
 			open.focus();
 			return;
@@ -597,7 +573,7 @@ export const viewerCommentsScript = String.raw`(() => {
 		notice.textContent = "Closing review…";
 		void act("close", fields, (result) => {
 			if (result?.kind === "error" && result.reason === "unavailable") {
-				composer.hidden = !pendingAdd && text.value.length === 0;
+				composer.hidden = !submission.attempt && text.value.length === 0;
 				details.open = false;
 				return endExpiredReview();
 			}
@@ -607,7 +583,7 @@ export const viewerCommentsScript = String.raw`(() => {
 				return close;
 			}
 			hideReview();
-			notice.textContent = withReloadWarning("Review closed." + (pendingAdd ? " " + checkPreviousAdd : ""));
+			notice.textContent = withReloadWarning("Review closed." + (submission.attempt ? " " + checkPreviousAdd : ""));
 			return open;
 		});
 	});
@@ -616,12 +592,12 @@ export const viewerCommentsScript = String.raw`(() => {
 		activity?.controller.abort();
 		activity = undefined;
 		hideReview();
-		notice.textContent = withReloadWarning("Review dismissed in this tab. Could not confirm that Pi closed review." + (pendingAdd ? " " + checkPreviousAdd : ""));
+		notice.textContent = withReloadWarning("Review dismissed in this tab. Could not confirm that Pi closed review." + (submission.attempt ? " " + checkPreviousAdd : ""));
 		syncControls();
 		open.focus();
 	});
-	if (pendingAdd) {
-		text.value = pendingAdd.comment;
+	if (submission.attempt) {
+		text.value = submission.attempt.comment;
 		notice.textContent = checkPreviousAdd;
 	}
 	syncControls();

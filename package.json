@@ -18,6 +18,7 @@
 	"type": "module",
 	"imports": {
 		"#gallery-stylesheet": "./dist/node/server/gallery-stylesheet.js",
+		"#viewer-add-submission-factory": "./dist/node/server/viewer-add-submission-factory.js",
 		"#viewer-earlier-pins-factory": "./dist/node/server/viewer-earlier-pins-factory.js"
 	},
 	"exports": {
