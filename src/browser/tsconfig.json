@@ -1,0 +1,9 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"lib": ["es2025", "dom"],
+		"types": []
+	},
+	"include": ["*.ts"],
+	"exclude": []
+}

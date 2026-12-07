@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
+import { Script } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
@@ -633,29 +634,47 @@ describe(startInertPreview, () => {
 		});
 	});
 
-	it("applies restrictive document policies and non-executable errors", async () => {
-		const snapshot = publishedPreviewFixture("source");
+	it.each([
+		{ mode: "source", options: {}, earlierPanes: [] },
+		{ mode: "review with Earlier pins", options: { comments() {} }, earlierPanes: ["2"] },
+	])("applies restrictive document policies and non-executable errors in $mode", async ({ options, earlierPanes }) => {
+		const published = publishedPreviewFixture("<p>Opening source</p>");
+		const version = { ...published.version, ref: { ...published.version.ref, version: 2 } };
 		const sockets = listeners();
-		const preview = await startInertPreview(snapshot.version.ref, {
-			readPublished: () => Promise.resolve(snapshot),
+		const preview = await startInertPreview(version.ref, {
+			readPublished: () => Promise.resolve({ ...published, version }),
 			listen: sockets.listen,
 			capability: () => capability,
+			...options,
 		});
 		const shell = sockets.request(0, preview.url);
 		const content = sockets.request(0, sourceFragmentUrl(preview.url));
 		const styles = elements(shell.body, ["style"]);
 		const scripts = elements(shell.body, ["script"]);
-		expect(styles).toHaveLength(1);
-		expect(scripts).toHaveLength(1);
+		const renditionPath = elements(shell.body, ["section"]).find(
+			({ attributes }) => attributes["id"] === "rendition-panel",
+		)?.attributes["data-url"];
+		assert.ok(renditionPath !== undefined);
+		assert.match(renditionPath, /^\/p\/[a-f0-9]{64}\/rendition$/u);
+		expect({
+			styles: styles.length,
+			scripts: scripts.map(({ attributes }) => attributes),
+			earlierPanes: elements(shell.body, ["details"])
+				.filter(({ attributes }) => attributes["id"] === "earlier-pins")
+				.map(({ attributes }) => attributes["data-version"]),
+		}).toStrictEqual({ styles: 1, scripts: [{}], earlierPanes });
+		const [script] = scripts;
+		assert.ok(script);
+		assert.doesNotThrow(() => new Script(script.text));
 		const hash = createHash("sha256").update(styles[0]!.text).digest("base64");
-		const scriptHash = createHash("sha256").update(scripts[0]!.text).digest("base64");
+		const scriptHash = createHash("sha256").update(script.text).digest("base64");
 		expect([shell.headers, content.headers]).toStrictEqual([
 			{
 				"Cache-Control": "no-store",
 				"Referrer-Policy": "no-referrer",
 				"X-Content-Type-Options": "nosniff",
 				"Content-Type": "text/html; charset=utf-8",
-				"Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${hash}'; connect-src 'self'; frame-src http://127.0.0.1:41000/p/${capability}/rendition; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+				"Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${hash}'; connect-src 'self'; frame-src http://127.0.0.1:41000${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 			},
 			{
 				"Cache-Control": "no-store",

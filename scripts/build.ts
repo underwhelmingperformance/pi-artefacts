@@ -3,12 +3,12 @@ import { once } from "node:events";
 import { copyFile, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
-import { buildGalleryStylesheet } from "./build-gallery-stylesheet.ts";
+import { buildShellAssets } from "./build-shell-assets.ts";
 import { buildOfflineLibraries } from "./offline-library-build.ts";
 
 await buildOfflineLibraries();
 await rm(new URL("../dist/node/", import.meta.url), { recursive: true, force: true });
-await buildGalleryStylesheet();
+await buildShellAssets();
 const compiler = spawn(
 	process.execPath,
 	[fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)), "-p", "tsconfig.build.json"],

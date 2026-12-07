@@ -1,0 +1,218 @@
+import { decodeEarlierCapability, decodeEarlierResult } from "./viewer-earlier-pins-input.ts";
+import type { EarlierAuthorityLoss, EarlierCapability, EarlierPin } from "./viewer-earlier-pins-input.ts";
+import {
+	earlierDisclosureClosed,
+	earlierPresentation,
+	initialEarlierState,
+	transitionEarlier,
+} from "./viewer-earlier-pins-state.ts";
+import type { EarlierContext, EarlierEvent, EarlierRead } from "./viewer-earlier-pins-state.ts";
+
+interface EarlierFields {
+	readonly capability: EarlierCapability;
+	readonly view: string;
+	readonly cursor?: string;
+}
+
+type RequestEarlier = (fields: EarlierFields, signal: Readonly<AbortSignal>) => Promise<unknown>;
+
+interface EarlierControls {
+	readonly clear: () => void;
+	readonly sync: () => void;
+	readonly syncDisclosure: () => void;
+}
+
+function freshView(): string {
+	return Array.from(globalThis.crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+		byte.toString(16).padStart(2, "0"),
+	).join("");
+}
+
+function earlierRow(document: Readonly<Pick<Document, "createElement">>, pin: EarlierPin): HTMLLIElement {
+	const item = document.createElement("li");
+	const original = document.createElement("strong");
+	original.textContent = `Original version ${pin.version}`;
+	const comment = document.createElement("p");
+	comment.dir = "auto";
+	comment.textContent = pin.comment;
+	item.append(original, comment);
+	return item;
+}
+
+interface EarlierElements {
+	readonly comments: HTMLDetailsElement;
+	readonly panel: HTMLElement;
+	readonly disclosure: HTMLDetailsElement;
+	readonly version: number;
+	readonly list: HTMLOListElement;
+	readonly status: HTMLParagraphElement;
+	readonly pager: HTMLButtonElement;
+}
+
+function earlierElements(comments: unknown, panel: unknown): EarlierElements | undefined {
+	if (!(comments instanceof HTMLDetailsElement) || !(panel instanceof HTMLElement)) {
+		return undefined;
+	}
+	const disclosure = comments.querySelector("#earlier-pins");
+	if (!(disclosure instanceof HTMLDetailsElement)) {
+		return undefined;
+	}
+	const version = Number(disclosure.dataset["version"]);
+	const list = disclosure.querySelector("ol");
+	const status = disclosure.querySelector("#earlier-pins-status");
+	const pager = disclosure.querySelector("#earlier-pins-pager");
+	if (
+		!Number.isSafeInteger(version) ||
+		version < 1 ||
+		!(list instanceof HTMLOListElement) ||
+		!(status instanceof HTMLParagraphElement) ||
+		!(pager instanceof HTMLButtonElement)
+	) {
+		return undefined;
+	}
+	return { comments, panel, disclosure, version, list, status, pager };
+}
+
+export function createViewerEarlierPins(
+	commentsElement: unknown,
+	panelElement: unknown,
+	request: RequestEarlier,
+	useCapability: () => unknown,
+	selectedIdle: () => boolean,
+	loseAuthority: (reason: EarlierAuthorityLoss) => void,
+): EarlierControls | undefined {
+	const elements = earlierElements(commentsElement, panelElement);
+	if (!elements) {
+		return undefined;
+	}
+	const { comments, panel, disclosure, version, list, status, pager } = elements;
+	let state = initialEarlierState;
+	let renderedPins: readonly EarlierPin[] | undefined = undefined;
+	let transport: { readonly read: EarlierRead; readonly controller: AbortController } | undefined = undefined;
+	const document = comments.ownerDocument;
+	const context = (): EarlierContext => ({
+		visible: panel.hidden === false && comments.open && disclosure.open,
+		capability: decodeEarlierCapability(useCapability()),
+		selectedIdle: selectedIdle(),
+	});
+
+	function render(input: EarlierContext): void {
+		const display = earlierPresentation(state, input);
+		if (display.pins !== renderedPins) {
+			renderedPins = display.pins;
+			list.replaceChildren(...display.pins.map((pin) => earlierRow(document, pin)));
+		}
+		if (status.textContent !== display.status) {
+			status.textContent = display.status;
+		}
+		const label = display.more ? "More earlier pins" : "Newest earlier pins";
+		if (pager.textContent !== label) {
+			pager.textContent = label;
+		}
+		const disabled = String(display.disabled);
+		if (pager.getAttribute("aria-disabled") !== disabled) {
+			pager.setAttribute("aria-disabled", disabled);
+		}
+	}
+
+	function observeCollapse(records: readonly { readonly target: unknown; readonly oldValue: unknown }[]): void {
+		if (
+			earlierDisclosureClosed(
+				{ comments: comments.open, earlier: disclosure.open },
+				records.map(({ target, oldValue }) => ({
+					disclosure: target === comments ? "comments" : "earlier",
+					wasOpen: oldValue !== null,
+				})),
+			)
+		) {
+			dispatch({ kind: "collapse" });
+		}
+	}
+	const disclosureChanges = new MutationObserver(observeCollapse);
+	const openChanges = { attributeFilter: ["open"], attributeOldValue: true };
+	disclosureChanges.observe(comments, openChanges);
+	disclosureChanges.observe(disclosure, openChanges);
+
+	function afterDisclosureChanges(event: EarlierEvent): void {
+		observeCollapse(disclosureChanges.takeRecords());
+		dispatch(event);
+	}
+
+	async function runRead(read: EarlierRead): Promise<void> {
+		const controller = new AbortController();
+		transport = { read, controller };
+		const { capability, page } = read;
+		const fields = { capability, view: page.view, ...(page.kind === "continuation" ? { cursor: page.cursor } : {}) };
+		let payload: unknown = undefined;
+		try {
+			payload = await request(fields, controller.signal);
+		} catch {
+			// A failed exchange cannot establish whether its continuation was consumed.
+		}
+		if (transport?.read === read) {
+			transport = undefined;
+		}
+		afterDisclosureChanges({ kind: "settled", read, result: decodeEarlierResult(payload, version) });
+	}
+
+	function dispatch(event: EarlierEvent): void {
+		const input = context();
+		const { state: next, effect } = transitionEarlier(state, event, input, freshView);
+		state = next;
+		render(input);
+		switch (effect?.kind) {
+			case "read": {
+				void runRead(effect.read);
+				break;
+			}
+			case "abort": {
+				if (transport?.read === effect.read) {
+					transport.controller.abort();
+				}
+				break;
+			}
+			case "resume": {
+				queueMicrotask(() => {
+					afterDisclosureChanges({ kind: "resume" });
+				});
+				break;
+			}
+			case "lose-authority": {
+				loseAuthority(effect.reason);
+				break;
+			}
+			case undefined: {
+				break;
+			}
+		}
+	}
+
+	function updatePreview(): void {
+		disclosure.hidden = panel.hidden;
+		if (panel.hidden !== false) {
+			disclosure.open = false;
+			dispatch({ kind: "hide" });
+		}
+	}
+	function syncDisclosure(): void {
+		afterDisclosureChanges({ kind: "disclosure" });
+	}
+	panel.addEventListener("rendition-mode", updatePreview);
+	updatePreview();
+	disclosure.addEventListener("toggle", syncDisclosure);
+	pager.addEventListener("click", (event) => {
+		if (event.isTrusted) {
+			afterDisclosureChanges({ kind: "page" });
+		}
+	});
+	return {
+		clear() {
+			disclosure.open = false;
+			dispatch({ kind: "clear" });
+		},
+		sync() {
+			afterDisclosureChanges({ kind: "sync" });
+		},
+		syncDisclosure,
+	};
+}

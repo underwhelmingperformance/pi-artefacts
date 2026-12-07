@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { viewerEarlierPinsFactory } from "#viewer-earlier-pins-factory";
+
 import { escapeSource } from "./source-highlighting.ts";
 import { viewerElementPickerScript, viewerElementPickerStylesheet } from "./viewer-element-picker.ts";
 
@@ -47,164 +49,9 @@ const viewerEarlierPinsStylesheet = `#earlier-pins{margin-block-start:.75rem}#ea
 
 export const viewerCommentsStylesheet = `${viewerElementPickerStylesheet}\n${viewerEarlierPinsStylesheet}\n#view-mode[data-preview-first]:not([hidden]){display:flex;flex-wrap:wrap;gap:.5rem}#viewer-comments{max-width:44rem;overflow-wrap:anywhere}#viewer-comments section,#comments{border:1px solid var(--source-comment);padding:.75rem;margin-block:.75rem}#viewer-comments h2,#review-pairing p{margin-block-start:0}#comment-form textarea{display:block;box-sizing:border-box;width:100%;margin-block:.5rem;padding:.5rem;resize:vertical;font:inherit;color:inherit;background:var(--source-bg);border:1px solid var(--source-comment)}#comments summary{cursor:pointer}#submitted-annotations li{white-space:pre-wrap;margin-block:.5rem}#submitted-annotations li[data-marker-group]{border-inline-start:3px solid var(--source-tag);padding-inline-start:.35rem}#viewer-comments :is(summary,textarea,ol):focus-visible{outline:2px solid var(--source-tag);outline-offset:3px}#comment-status:empty{margin:0}@media(min-width:70rem){#review-layout:has(#comment-composer:not([hidden]),#comments[open],#review-pairing:not([hidden])){display:grid;grid-template-columns:minmax(0,1fr) minmax(18rem,26rem);gap:1rem;align-items:start}#viewer-comments{grid-column:2;grid-row:1}#rendition-panel{grid-column:1;grid-row:1;min-width:0}}`;
 
-const viewerEarlierPinsController = String.raw`function createViewerEarlierPins(comments, panel, request, useCapability, foregroundIdle, loseAuthority) {
-	const disclosure = comments.querySelector('#earlier-pins');
-	if (!disclosure || !panel) return;
-	const version = Number(disclosure.dataset.version);
-	const list = disclosure.querySelector('ol');
-	const status = disclosure.querySelector('#earlier-pins-status');
-	const pager = disclosure.querySelector('button');
-	let batch;
-	let reading;
-	let opening = false;
-	const visible = () => !panel.hidden && comments.open && disclosure.open;
-	const owns = (read) => !read.retired && visible() && useCapability() === read.capability;
-	function render(pins) {
-		list.replaceChildren(...pins.map((pin) => {
-			const item = document.createElement('li');
-			const original = document.createElement('strong');
-			original.textContent = 'Original version ' + pin.version;
-			const comment = document.createElement('p');
-			comment.dir = 'auto';
-			comment.textContent = pin.comment;
-			item.append(original, comment);
-			return item;
-		}));
-	}
-	function syncPager() {
-		const label = batch?.cursor ? 'More earlier pins' : 'Newest earlier pins';
-		if (pager.textContent !== label) pager.textContent = label;
-		pager.setAttribute('aria-disabled', String(!visible() || !useCapability() || !foregroundIdle() || opening || !!reading));
-	}
-	function suspend() {
-		if (opening || (reading && !reading.retired)) status.textContent = '';
-		opening = false;
-		if (reading && !reading.retired) {
-			// A retired reply may consume the checked cursor. Keep the transport occupied until it settles.
-			reading.retired = true;
-			if (reading.authorityLoss) reading = undefined;
-			batch = undefined;
-			render([]);
-		}
-	}
-	function retireAfterCollapse(records) {
-		const closed = new Set([comments, disclosure].filter((details) => !details.open));
-		for (const { target, oldValue } of records.reverse()) {
-			if (oldValue === null) closed.add(target);
-			else if (closed.has(target)) {
-				suspend();
-				syncPager();
-				return;
-			}
-		}
-	}
-	const disclosureChanges = new MutationObserver(retireAfterCollapse);
-	const openChanges = { attributeFilter: ['open'], attributeOldValue: true };
-	disclosureChanges.observe(comments, openChanges);
-	disclosureChanges.observe(disclosure, openChanges);
-	function reset() {
-		disclosure.open = false;
-		suspend();
-		batch = undefined;
-		render([]);
-		status.textContent = '';
-		syncPager();
-	}
-	function clear() {
-		reading?.controller.abort();
-		reset();
-	}
-	function resume() {
-		retireAfterCollapse(disclosureChanges.takeRecords());
-		const capability = useCapability();
-		if (!visible() || !capability || !foregroundIdle()) return;
-		if (reading?.authorityLoss && owns(reading)) {
-			loseAuthority(reading.authorityLoss);
-		} else if (opening && !reading) {
-			opening = false;
-			void discover(capability);
-		}
-	}
-	function sync() {
-		if (reading && useCapability() !== reading.capability && !reading.controller.signal.aborted) {
-			reading.controller.abort();
-			suspend();
-		} else if (!visible()) suspend();
-		syncPager();
-		if ((opening && !reading) || reading?.authorityLoss) queueMicrotask(resume);
-	}
-	async function discover(capability, cursor) {
-		const view = cursor ? batch.view : Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, '0')).join('');
-		const read = { capability, controller: new AbortController() };
-		reading = read;
-		status.textContent = 'Reading earlier pins…';
-		syncPager();
-		const result = await request('earlier', { capability, view, ...(cursor ? { cursor } : {}) }, read.controller.signal);
-		retireAfterCollapse(disclosureChanges.takeRecords());
-		if (!owns(read)) {
-			if (!read.retired) suspend();
-			reading = undefined;
-			sync();
-			return;
-		}
-		if (result?.kind === 'error' && (result.reason === 'binding-changed' || result.reason === 'unavailable')) {
-			// Let an already-admitted selected action handle its own outcome first.
-			read.authorityLoss = result.reason;
-			resume();
-			return;
-		}
-		reading = undefined;
-		if (result?.kind === 'earlier') {
-			batch = { view, cursor: result.cursor };
-			render(result.pins);
-			status.textContent = result.pins.length > 0 ? '' : result.cursor || cursor ?
-				'No pins in this part of checked history.' : 'No pins in checked history.';
-		} else if (result?.kind === 'error' && result.reason === 'conflict') {
-			// Slot refusal happens before the request can use the checked cursor.
-			status.textContent = 'An earlier read is still finishing. Try again with ' + pager.textContent + '.';
-		} else {
-			batch = undefined;
-			render([]);
-			status.textContent = 'Could not read checked history. Start again with Newest earlier pins.';
-		}
-		syncPager();
-	}
-	function updatePreview() {
-		disclosure.hidden = panel.hidden;
-		if (panel.hidden) reset();
-	}
-	panel.addEventListener('rendition-mode', updatePreview);
-	updatePreview();
-	function syncDisclosure() {
-		retireAfterCollapse(disclosureChanges.takeRecords());
-		if (visible() && !batch && (!reading || reading.retired)) {
-			opening = true;
-			status.textContent = useCapability() ? 'Reading earlier pins…' : 'Pair with Pi to read earlier pins.';
-		}
-		sync();
-	}
-	disclosure.addEventListener('toggle', syncDisclosure);
-	pager.addEventListener('click', (event) => {
-		const capability = useCapability();
-		if (!event.isTrusted || !visible() || !capability || !foregroundIdle() || opening || reading) return;
-		void discover(capability, batch?.cursor);
-	});
-	return {
-		clear, sync, syncDisclosure,
-		valid(result, annotationId) {
-			return Array.isArray(result.pins) && result.pins.length <= 10 &&
-				(result.cursor === undefined || (typeof result.cursor === 'string' && /^[a-f0-9]{64}$/.test(result.cursor))) &&
-				result.pins.every((pin) => pin && annotationId(pin.annotationId) &&
-					typeof pin.comment === 'string' && pin.comment.length <= 16384 &&
-					Number.isSafeInteger(pin.version) && pin.version > 0 && pin.version < version) &&
-				new Set(result.pins.map((pin) => pin.annotationId)).size === result.pins.length;
-		},
-	};
-}`;
-
 export const viewerCommentsScript = String.raw`(() => {
 	${viewerElementPickerScript}
-	${viewerEarlierPinsController}
+	const createViewerEarlierPins = ${viewerEarlierPinsFactory};
 	const review = document.querySelector("#viewer-comments");
 	const endpoint = review?.dataset.url;
 	const open = document.querySelector("#open-comment");
@@ -271,7 +118,8 @@ export const viewerCommentsScript = String.raw`(() => {
 	let activity;
 	let closeUnverified = false;
 	let changedBinding = false;
-	const earlierPins = createViewerEarlierPins(details, document.querySelector('#rendition-panel'), request,
+	const earlierPins = createViewerEarlierPins(details, document.querySelector('#rendition-panel'),
+		(fields, signal) => request('earlier', fields, signal),
 		() => activity?.action === 'close' || closeUnverified || changedBinding ? undefined : page?.capability,
 		() => activity === undefined,
 		(reason) => {
@@ -397,10 +245,10 @@ export const viewerCommentsScript = String.raw`(() => {
 			const result = await response.json();
 			if (result?.kind === "error" && ["unavailable", "invalid", "conflict", "stale", "unverified", "binding-changed", "attempt-unavailable"].includes(result.reason)) return result;
 			if (!response.ok) return;
+			if (action === 'earlier') return result;
 			if (result?.kind === "prepared" && nonEmptyString(result.ticket)) return result;
 			if (result?.kind === "pair" && nonEmptyString(result.code) && nonEmptyString(result.ticket)) return result;
 			if (result?.kind === "checked" || result?.kind === "closed") return result;
-			if (action === 'earlier' && result?.kind === 'earlier' && earlierPins?.valid(result, annotationId)) return result;
 			if (result?.kind === "page" && nonEmptyString(result.capability) && nonEmptyString(result.operation) &&
 				Number.isSafeInteger(result.revision) && result.revision >= 0 && Array.isArray(result.comments) && result.comments.length <= 10 && result.comments.every((comment) => typeof comment === "string") &&
 				validPins(result.pins, result.comments.length) &&

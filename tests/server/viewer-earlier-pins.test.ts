@@ -1,0 +1,383 @@
+import assert from "node:assert/strict";
+
+import { describe, expect, it } from "vitest";
+
+import { decodeEarlierCapability, decodeEarlierResult } from "../../src/browser/viewer-earlier-pins-input.ts";
+import {
+	earlierDisclosureClosed,
+	earlierPresentation,
+	initialEarlierState,
+	transitionEarlier,
+} from "../../src/browser/viewer-earlier-pins-state.ts";
+import type {
+	EarlierContext,
+	EarlierEffect,
+	EarlierEvent,
+	EarlierRead,
+} from "../../src/browser/viewer-earlier-pins-state.ts";
+
+function capabilityToken(character: string) {
+	const token = decodeEarlierCapability(character.repeat(64));
+	assert.ok(token !== undefined);
+	return token;
+}
+
+const capability = capabilityToken("a");
+const replacement = capabilityToken("b");
+const firstView = "1".repeat(64);
+const nextView = "2".repeat(64);
+const cursor = "3".repeat(64);
+const pin = {
+	annotationId: "annotation_189cabd2-baf7-43c7-bc26-70b9a129b814",
+	version: 2,
+	comment: "<em>Plain text</em>",
+};
+const restart = "Could not read checked history. Start again with Newest earlier pins.";
+const reading = "Reading earlier pins…";
+
+function transitions() {
+	let state = initialEarlierState;
+	let context: EarlierContext = { visible: false, capability, selectedIdle: true };
+	const views = [firstView, nextView];
+	function send(event: EarlierEvent, changes: Partial<EarlierContext> = {}): EarlierEffect | undefined {
+		context = { ...context, ...changes };
+		const { state: next, effect } = transitionEarlier(state, event, context, () => {
+			const view = views.shift();
+			assert.ok(view !== undefined);
+			return view;
+		});
+		state = next;
+		return effect;
+	}
+	function started(event: "resume" | "page" = "resume"): EarlierRead {
+		const effect = send({ kind: event });
+		assert.ok(effect?.kind === "read");
+		return effect.read;
+	}
+	function open(): EarlierRead {
+		expect(send({ kind: "disclosure" }, { visible: true })).toStrictEqual({ kind: "resume" });
+		return started();
+	}
+	return { send, started, open, display: () => earlierPresentation(state, context) };
+}
+
+describe(transitionEarlier, () => {
+	it("queues only explicit disclosure and yields to selected actions before resuming", () => {
+		const owner = transitions();
+		expect([
+			owner.display(),
+			owner.send({ kind: "sync" }, { visible: true }),
+			owner.send({ kind: "resume" }),
+		]).toStrictEqual([{ pins: [], status: "", more: false, disabled: true }, undefined, undefined]);
+		expect([
+			owner.send({ kind: "disclosure" }, { capability: undefined }),
+			owner.display(),
+			owner.send({ kind: "resume" }),
+		]).toStrictEqual([
+			{ kind: "resume" },
+			{ pins: [], status: "Pair with Pi to read earlier pins.", more: false, disabled: true },
+			undefined,
+		]);
+		expect([
+			owner.send({ kind: "sync" }, { capability, selectedIdle: false }),
+			owner.send({ kind: "resume" }),
+			owner.send({ kind: "sync" }, { selectedIdle: true }),
+			owner.started(),
+			owner.display(),
+		]).toStrictEqual([
+			{ kind: "resume" },
+			undefined,
+			{ kind: "resume" },
+			{ capability, page: { kind: "newest", view: firstView } },
+			{ pins: [], status: reading, more: false, disabled: true },
+		]);
+	});
+
+	it.each(["comments", "earlier"] as const)(
+		"retires on a coalesced close of %s and waits for its live drain",
+		(disclosure) => {
+			const owner = transitions();
+			const old = owner.open();
+			const closed = earlierDisclosureClosed({ comments: true, earlier: true }, [
+				{ disclosure, wasOpen: true },
+				{ disclosure, wasOpen: false },
+			]);
+			expect(closed).toBe(true);
+			expect([
+				owner.send({ kind: "collapse" }),
+				owner.send({ kind: "sync" }),
+				owner.send({ kind: "resume" }),
+				owner.display(),
+				owner.send({ kind: "disclosure" }),
+				owner.send({ kind: "page" }),
+			]).toStrictEqual([
+				undefined,
+				undefined,
+				undefined,
+				{ pins: [], status: "", more: false, disabled: true },
+				undefined,
+				undefined,
+			]);
+			const released = owner.send({ kind: "settled", read: old, result: { kind: "unavailable" } });
+			const current = owner.started();
+			expect([
+				released,
+				current,
+				owner.send({ kind: "settled", read: old, result: { kind: "page", pins: [pin], cursor } }),
+				owner.display(),
+			]).toStrictEqual([
+				{ kind: "resume" },
+				{ capability, page: { kind: "newest", view: nextView } },
+				undefined,
+				{ pins: [], status: reading, more: false, disabled: true },
+			]);
+			owner.send({ kind: "settled", read: current, result: { kind: "page", pins: [pin] } });
+			expect(owner.display()).toStrictEqual({ pins: [pin], status: "", more: false, disabled: false });
+		},
+	);
+
+	it("does not mistake a final open or an open attribute value change for a close", () => {
+		expect(
+			earlierDisclosureClosed({ comments: true, earlier: true }, [
+				{ disclosure: "earlier", wasOpen: false },
+				{ disclosure: "earlier", wasOpen: true },
+			]),
+		).toBe(false);
+	});
+
+	it("keeps the same checked continuation on conflict but rejects settlement from the previous same-view request", () => {
+		const owner = transitions();
+		const newest = owner.open();
+		owner.send({ kind: "settled", read: newest, result: { kind: "page", pins: [pin], cursor } });
+		owner.send({ kind: "collapse" }, { visible: false });
+		owner.send({ kind: "disclosure" }, { visible: true });
+		const more = owner.started("page");
+		const continuation = { capability, page: { kind: "continuation", view: firstView, cursor } };
+		expect(more).toStrictEqual(continuation);
+		owner.send({ kind: "settled", read: more, result: { kind: "conflict" } });
+		expect(owner.display()).toStrictEqual({
+			pins: [pin],
+			status: "An earlier read is still finishing. Try again with More earlier pins.",
+			more: true,
+			disabled: false,
+		});
+		const retry = owner.started("page");
+		expect(retry).not.toBe(more);
+		expect([
+			retry,
+			owner.send({ kind: "settled", read: more, result: { kind: "page", pins: [] } }),
+			owner.display(),
+		]).toStrictEqual([continuation, undefined, { pins: [pin], status: reading, more: true, disabled: true }]);
+		owner.send({ kind: "settled", read: retry, result: decodeEarlierResult({ kind: "earlier", pins: [pin, pin] }, 4) });
+		expect([
+			owner.display(),
+			owner.send({ kind: "sync" }),
+			owner.send({ kind: "disclosure" }),
+			owner.started("page"),
+		]).toStrictEqual([
+			{ pins: [], status: restart, more: false, disabled: false },
+			undefined,
+			undefined,
+			{ capability, page: { kind: "newest", view: nextView } },
+		]);
+	});
+
+	it("keeps empty pages paged and distinguishes terminal continuation from terminal newest", () => {
+		const owner = transitions();
+		const newest = owner.open();
+		owner.send({ kind: "settled", read: newest, result: { kind: "page", pins: [], cursor } });
+		const part = "No pins in this part of checked history.";
+		expect(owner.display()).toStrictEqual({ pins: [], status: part, more: true, disabled: false });
+		const more = owner.started("page");
+		owner.send({ kind: "settled", read: more, result: { kind: "page", pins: [] } });
+		expect(owner.display()).toStrictEqual({ pins: [], status: part, more: false, disabled: false });
+		owner.send({ kind: "collapse" }, { visible: false });
+		expect(owner.send({ kind: "disclosure" }, { visible: true })).toBeUndefined();
+		const next = owner.started("page");
+		expect(next).toStrictEqual({ capability, page: { kind: "newest", view: nextView } });
+		owner.send({ kind: "settled", read: next, result: { kind: "page", pins: [] } });
+		expect(owner.display()).toStrictEqual({
+			pins: [],
+			status: "No pins in checked history.",
+			more: false,
+			disabled: false,
+		});
+	});
+
+	it.each(["binding-changed", "unavailable"] as const)(
+		"defers %s for a selected action and emits only once",
+		(reason) => {
+			const owner = transitions();
+			const read = owner.open();
+			expect([
+				owner.send({ kind: "settled", read, result: { kind: reason } }, { selectedIdle: false }),
+				owner.send({ kind: "resume" }),
+				owner.send({ kind: "page" }),
+				owner.send({ kind: "sync" }, { selectedIdle: true }),
+				owner.send({ kind: "resume" }),
+				owner.send({ kind: "clear" }, { visible: false, capability: undefined }),
+				owner.send({ kind: "resume" }),
+			]).toStrictEqual([
+				undefined,
+				undefined,
+				undefined,
+				{ kind: "resume" },
+				{ kind: "lose-authority", reason },
+				undefined,
+				undefined,
+			]);
+		},
+	);
+
+	it.each(["sync", "clear"] as const)("abandons settled authority loss after %s and permits re-pairing", (kind) => {
+		const owner = transitions();
+		const read = owner.open();
+		owner.send({ kind: "settled", read, result: { kind: "unavailable" } }, { selectedIdle: false });
+		expect(owner.send({ kind }, { capability: undefined, visible: kind !== "clear" })).toBeUndefined();
+		expect(owner.send({ kind: "resume" }, { capability: replacement, selectedIdle: true })).toBeUndefined();
+		owner.send({ kind: "collapse" }, { visible: false });
+		expect(owner.send({ kind: "disclosure" }, { visible: true })).toStrictEqual({ kind: "resume" });
+		expect(owner.started()).toStrictEqual({ capability: replacement, page: { kind: "newest", view: nextView } });
+	});
+
+	it("checks live authority again at settlement, even without an intervening control sync", () => {
+		const owner = transitions();
+		const read = owner.open();
+		expect([
+			owner.send({ kind: "settled", read, result: { kind: "page", pins: [pin], cursor } }, { capability: replacement }),
+			owner.display(),
+			owner.send({ kind: "resume" }),
+			owner.started("page"),
+		]).toStrictEqual([
+			undefined,
+			{ pins: [], status: "", more: false, disabled: false },
+			undefined,
+			{ capability: replacement, page: { kind: "newest", view: nextView } },
+		]);
+	});
+
+	it("forgets queued opening and deferred authority loss at collapse even when finally visible", () => {
+		const owner = transitions();
+		expect([
+			owner.send({ kind: "disclosure" }, { visible: true }),
+			owner.send({ kind: "collapse" }),
+			owner.send({ kind: "resume" }),
+		]).toStrictEqual([{ kind: "resume" }, undefined, undefined]);
+		const read = owner.open();
+		expect([
+			owner.send({ kind: "settled", read, result: { kind: "unavailable" } }, { selectedIdle: false }),
+			owner.send({ kind: "collapse" }),
+			owner.send({ kind: "sync" }, { selectedIdle: true }),
+			owner.send({ kind: "resume" }),
+		]).toStrictEqual([undefined, undefined, undefined, undefined]);
+		expect(owner.open()).toStrictEqual({ capability, page: { kind: "newest", view: nextView } });
+	});
+
+	it("resets for hidden Preview without aborting; authority withdrawal aborts without settling", () => {
+		const owner = transitions();
+		const old = owner.open();
+		expect([
+			owner.send({ kind: "hide" }, { visible: false }),
+			owner.display(),
+			owner.send({ kind: "sync" }, { capability: undefined }),
+			owner.send({ kind: "clear" }),
+		]).toStrictEqual([
+			undefined,
+			{ pins: [], status: "", more: false, disabled: true },
+			{ kind: "abort", read: old },
+			undefined,
+		]);
+		expect([
+			owner.send({ kind: "disclosure" }, { visible: true, capability: replacement }),
+			owner.send({ kind: "resume" }),
+			owner.send({ kind: "settled", read: old, result: { kind: "binding-changed" } }),
+			owner.started(),
+		]).toStrictEqual([
+			undefined,
+			undefined,
+			{ kind: "resume" },
+			{ capability: replacement, page: { kind: "newest", view: nextView } },
+		]);
+	});
+
+	it("publishes successful Earlier rows during a selected action, then clears the retained page on hide", () => {
+		const owner = transitions();
+		const read = owner.open();
+		expect([
+			owner.send({ kind: "settled", read, result: { kind: "page", pins: [pin], cursor } }, { selectedIdle: false }),
+			owner.display(),
+			owner.send({ kind: "sync" }, { selectedIdle: true }),
+			owner.display(),
+		]).toStrictEqual([
+			undefined,
+			{ pins: [pin], status: "", more: true, disabled: true },
+			undefined,
+			{ pins: [pin], status: "", more: true, disabled: false },
+		]);
+		expect([
+			owner.send({ kind: "hide" }, { visible: false }),
+			owner.display(),
+			owner.send({ kind: "sync" }),
+			owner.send({ kind: "disclosure" }, { visible: true }),
+			owner.started(),
+		]).toStrictEqual([
+			undefined,
+			{ pins: [], status: "", more: false, disabled: true },
+			undefined,
+			{ kind: "resume" },
+			{ capability, page: { kind: "newest", view: nextView } },
+		]);
+	});
+});
+
+describe(decodeEarlierCapability, () => {
+	it.each([undefined, 123, {}, "", "a".repeat(63), "A".repeat(64), `${"a".repeat(64)}\n`])("rejects %j", (value) => {
+		expect(decodeEarlierCapability(value)).toBeUndefined();
+	});
+
+	it("accepts a lowercase token", () => {
+		expect(decodeEarlierCapability("a".repeat(64))).toBe("a".repeat(64));
+	});
+});
+
+describe(decodeEarlierResult, () => {
+	it("constructs a checked page and keeps the checked cursor", () => {
+		expect(decodeEarlierResult({ kind: "earlier", pins: [{ ...pin, extra: "ignored" }], cursor }, 4)).toStrictEqual({
+			kind: "page",
+			pins: [pin],
+			cursor,
+		});
+	});
+
+	it.each(["conflict", "binding-changed", "unavailable"] as const)("keeps the recognised %s outcome", (reason) => {
+		expect(decodeEarlierResult({ kind: "error", reason }, 4)).toStrictEqual({ kind: reason });
+	});
+
+	/* eslint-disable unicorn/no-null -- Null is an untrusted JSON value the decoder must check. */
+	it.each([
+		undefined,
+		null,
+		{ kind: "page" },
+		{ kind: "error", reason: "stale" },
+		{ kind: "error", reason: "unknown" },
+		{ kind: "earlier", pins: null },
+		{ kind: "earlier", pins: Array.from({ length: 11 }, () => pin) },
+		{ kind: "earlier", pins: [], cursor: null },
+		{ kind: "earlier", pins: [], cursor: "A".repeat(64) },
+		{ kind: "earlier", pins: [pin, pin] },
+		{ kind: "earlier", pins: [null] },
+		...[
+			{ annotationId: "annotation_invalid" },
+			{ version: 0 },
+			{ version: 4 },
+			{ version: 1.5 },
+			{ version: Number.MAX_SAFE_INTEGER + 1 },
+			{ version: "2" },
+			{ comment: 7 },
+			{ comment: "x".repeat(16_385) },
+		].map((change) => ({ kind: "earlier", pins: [{ ...pin, ...change }] })),
+	])("restarts on unchecked result %#", (value) => {
+		expect(decodeEarlierResult(value, 4)).toStrictEqual({ kind: "restart" });
+	});
+	/* eslint-enable unicorn/no-null */
+});

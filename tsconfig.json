@@ -36,5 +36,5 @@
 		"vitest.config.ts",
 		"playwright.config.ts"
 	],
-	"exclude": ["tests/browser"]
+	"exclude": ["src/browser", "tests/browser"]
 }
