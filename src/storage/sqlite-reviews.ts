@@ -3,6 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { OperationId, VersionRef } from "../api/types.ts";
+import { decodeExactReviewDraft } from "../domain/exact-review-draft.ts";
+import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { referenceRef, sameReference } from "../domain/retained-reference.ts";
 import {
@@ -13,7 +15,13 @@ import {
 	reviewDraft,
 	reviewHash,
 } from "../domain/review-journal.ts";
-import type { ReviewCommit, ReviewDraft, ReviewHead, ReviewOperation } from "../domain/review-journal.ts";
+import type {
+	ReviewCommit,
+	ReviewDraft,
+	ReviewHead,
+	ReviewOperation,
+	ReviewReceipt,
+} from "../domain/review-journal.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 
@@ -34,6 +42,10 @@ export interface ReviewCommitEntry {
 }
 
 export const reviewSchema = `
+	CREATE TABLE IF NOT EXISTS exact_review_draft (
+		scope TEXT PRIMARY KEY,
+		record TEXT NOT NULL CHECK (json_valid(record) AND json_extract(record, '$.scope') IS scope)
+	) STRICT;
 	CREATE TABLE IF NOT EXISTS review_commit (
 		id TEXT PRIMARY KEY,
 		record TEXT NOT NULL CHECK (json_valid(record)),
@@ -118,7 +130,7 @@ function decode(key: ReviewJournalKey, row: Row): ReviewCommitEntry {
 	}
 }
 
-function encode(value: ReviewCommit | ReviewDraft): string {
+function encode(value: ReviewCommit | ReviewDraft | ExactReviewDraftRecord): string {
 	const text = JSON.stringify(value);
 	if (Buffer.byteLength(text) > REVIEW_RECORD_MAXIMUM_BYTES) {
 		throw new InputValidationError("Oversized review record");
@@ -131,6 +143,40 @@ export class SqliteReviews {
 
 	constructor(database: Connection) {
 		this.#database = database;
+	}
+
+	exactDraft(id: string): ExactReviewDraftRecord | undefined {
+		const row = this.#database
+			.prepare(`SELECT ${boundedReviewText("record")} FROM exact_review_draft WHERE scope = ?`)
+			.get(reviewHash(id));
+		if (!row) {
+			return undefined;
+		}
+		try {
+			return decodeExactReviewDraft(parse(row["record"]), id);
+		} catch (error) {
+			throw new StorageRecordError(id, errorCause(error));
+		}
+	}
+
+	replaceExactDraft(input: ExactReviewDraftRecord): ReviewReceipt {
+		const record = decodeExactReviewDraft(input, reviewHash(input.scope));
+		const previous = this.exactDraft(record.scope);
+		const receipt = { operationId: record.operationId, revision: record.state.revision };
+		if (previous?.operationId === record.operationId) {
+			if (previous.digest !== record.digest) {
+				throw new ReviewConflictError("operation");
+			}
+			return receipt;
+		}
+		if (record.state.revision !== (previous?.state.revision ?? 0) + 1) {
+			throw new ReviewConflictError("revision");
+		}
+		this.#database
+			.prepare(`INSERT INTO exact_review_draft(scope, record) VALUES (?, ?)
+				ON CONFLICT(scope) DO UPDATE SET record = excluded.record`)
+			.run(record.scope, encode(record));
+		return receipt;
 	}
 
 	#latest(key: ReviewJournalKey): ReviewCommitEntry | undefined {

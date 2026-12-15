@@ -25,8 +25,6 @@ import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import type { PiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import { createNodePrivateReviewFormPresenter } from "../../src/server/node-private-review-form.ts";
 import type { PrivateReviewFormPresenter, PrivateReviewFormRequest } from "../../src/server/private-review-form.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import type { ExactReviewDraftWriteIo } from "../../src/storage/exact-review-drafts.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
@@ -38,7 +36,7 @@ import { captureTerminal } from "./interactive-terminal-fixture.ts";
 type Host = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const hosts: Host[] = [];
 
-async function host(options: Parameters<typeof authoringRuntimeFixture>[0] = {}, draftIo?: ExactReviewDraftWriteIo) {
+async function host(options: Parameters<typeof authoringRuntimeFixture>[0] = {}) {
 	const fixture = await authoringRuntimeFixture({
 		persistent: true,
 		register: (pi, lifecycle) =>
@@ -46,8 +44,7 @@ async function host(options: Parameters<typeof authoringRuntimeFixture>[0] = {},
 				...lifecycle,
 				composition: {
 					...lifecycle.composition,
-					nativeReview:
-						draftIo === undefined ? { pointIo: nodePiSavedPointIo } : { pointIo: nodePiSavedPointIo, draftIo },
+					nativeReview: { pointIo: nodePiSavedPointIo },
 				},
 			}),
 		...options,
@@ -59,13 +56,11 @@ async function host(options: Parameters<typeof authoringRuntimeFixture>[0] = {},
 interface NativeDraftHostOptions extends Pick<NativePiAuthoringOptions, "storeOptions"> {
 	readonly presentPrivateReviewForm?: PrivateReviewFormPresenter;
 	readonly pointIo?: PiSavedPointIo;
-	readonly draftIo?: ExactReviewDraftWriteIo;
 	readonly beforeShutdown?: () => Promise<void>;
 }
 
 async function nativeHost({
 	pointIo = nodePiSavedPointIo,
-	draftIo,
 	beforeShutdown,
 	presentPrivateReviewForm,
 	...options
@@ -81,7 +76,7 @@ async function nativeHost({
 			return registerNativePiAuthoring(pi, {
 				...options,
 				getAgentDir: () => paths.agentDir,
-				composition: { nativeReview: draftIo === undefined ? { pointIo } : { pointIo, draftIo } },
+				composition: { nativeReview: { pointIo } },
 			});
 		},
 	});
@@ -323,27 +318,38 @@ async function browserDraft(
 	return shown.promise;
 }
 
-function holdStagedDraftClose() {
-	const staged = Promise.withResolvers<void>();
+function pauseDraftAdmission() {
+	const kernel = new KernelLocks();
+	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
-	const draftIo: ExactReviewDraftWriteIo = {
-		atomic: {
-			...nodeAtomicFileIo,
-			open: async (...args) => {
-				const handle = await nodeAtomicFileIo.open(...args);
-				return {
-					...handle,
-					close: async () => {
-						await handle.close();
-						staged.resolve();
+	let pause = false;
+	const locks: KernelLockProvider = {
+		probe: (path) => kernel.probe(path),
+		acquire: async (path, options) => {
+			const lock = await kernel.acquire(path, options);
+			if (!pause || !basename(path).startsWith("review-")) {
+				return lock;
+			}
+			pause = false;
+			return {
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						entered.resolve();
 						await release.promise;
-					},
-				};
-			},
+						return use(scope);
+					}, signal),
+				close: () => lock.close(),
+			};
 		},
-		rename: nodeAtomicMetadataIo.rename,
 	};
-	return { staged: staged.promise, release: release.resolve, draftIo };
+	return {
+		locks,
+		pause: () => {
+			pause = true;
+		},
+		entered: entered.promise,
+		release: release.resolve,
+	};
 }
 
 function unexpectedCompletion(message: string): () => never {
@@ -975,13 +981,13 @@ describe("exact-point private draft runtime", () => {
 		}
 	});
 
-	it("revokes a staged browser Save when Pi disposes the status dialog for reload", async () => {
-		const gate = holdStagedDraftClose();
+	it("revokes a pending browser Save when Pi disposes the status dialog for reload", async () => {
+		const gate = pauseDraftAdmission();
 		const browser = captureBrowserForm();
 		const shuttingDown = Promise.withResolvers<void>();
 		const finishShutdown = Promise.withResolvers<void>();
 		const { fixture, session } = await nativeHost({
-			draftIo: gate.draftIo,
+			storeOptions: { locks: gate.locks },
 			presentPrivateReviewForm: browser.present,
 			beforeShutdown: async () => {
 				shuttingDown.resolve();
@@ -1004,10 +1010,11 @@ describe("exact-point private draft runtime", () => {
 					command.then(unexpectedCompletion("Pi did not open the form")),
 				]);
 				const before = await browserDraft(form);
+				gate.pause();
 				const attempt = Promise.allSettled([
 					form.commit({ kind: "save", userComment }, before.revision, browserAuthority),
 				]);
-				await Promise.race([gate.staged, attempt.then(unexpectedCompletion("The draft did not stage"))]);
+				await Promise.race([gate.entered, attempt.then(unexpectedCompletion("Save finished before draft admission"))]);
 				const reload = session.extensionRunner.createCommandContext().reload();
 				try {
 					await Promise.race([shuttingDown.promise, reload.then(unexpectedCompletion("Reload bypassed shutdown"))]);
@@ -1015,7 +1022,7 @@ describe("exact-point private draft runtime", () => {
 					const [result] = await attempt;
 					expect(result).toMatchObject({
 						status: "rejected",
-						reason: { name: "AtomicFileError", cause: { name: "ReviewConflictError" } },
+						reason: { name: "ReviewConflictError" },
 					});
 				} finally {
 					finishShutdown.resolve();
@@ -1124,8 +1131,8 @@ describe("exact-point private draft runtime", () => {
 		}
 	});
 
-	it("rejects a staged Save when the form expires during the final saved-point check", async () => {
-		const gate = holdStagedDraftClose();
+	it("rejects a pending Save when the form expires during the final saved-point check", async () => {
+		const gate = pauseDraftAdmission();
 		const browser = captureBrowserForm();
 		let afterProof = browserAuthority.requireCurrent;
 		const pointIo: PiSavedPointIo = {
@@ -1138,7 +1145,7 @@ describe("exact-point private draft runtime", () => {
 		};
 		const { fixture, session } = await nativeHost({
 			pointIo,
-			draftIo: gate.draftIo,
+			storeOptions: { locks: gate.locks },
 			presentPrivateReviewForm: browser.present,
 		});
 		const { selection } = await publish(fixture);
@@ -1165,8 +1172,9 @@ describe("exact-point private draft runtime", () => {
 						requireCurrent();
 					},
 				};
+				gate.pause();
 				const attempt = Promise.allSettled([form.commit({ kind: "save", userComment }, revision, access)]);
-				await Promise.race([gate.staged, attempt.then(unexpectedCompletion("The draft did not stage"))]);
+				await Promise.race([gate.entered, attempt.then(unexpectedCompletion("Save finished before draft admission"))]);
 				afterProof = () => {
 					requireCurrent = () => {
 						throw expired;
@@ -1174,7 +1182,7 @@ describe("exact-point private draft runtime", () => {
 				};
 				gate.release();
 				const [result] = await attempt;
-				expect(result).toMatchObject({ status: "rejected", reason: { name: "AtomicFileError", cause: expired } });
+				expect(result).toStrictEqual({ status: "rejected", reason: expired });
 				await expect(browserDraft(form)).resolves.toStrictEqual({ status: "empty", revision: 0 });
 			} finally {
 				gate.release();
@@ -1669,44 +1677,25 @@ describe("exact-point private draft runtime", () => {
 		});
 	});
 
-	it("does not install staged private text after the active leaf changes", async () => {
-		const staged = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const original = await host(
-			{},
-			{
-				atomic: {
-					...nodeAtomicFileIo,
-					open: async (...args) => {
-						const handle = await nodeAtomicFileIo.open(...args);
-						staged.resolve();
-						await release.promise;
-						return handle;
-					},
-				},
-				rename: nodeAtomicMetadataIo.rename,
-			},
-		);
+	it("rejects a pending Save after the active leaf changes", async () => {
+		const gate = pauseDraftAdmission();
+		const original = await host({ store: { locks: gate.locks } });
 		const { manager, selection } = await publish(original);
 		const point = manager.getLeafId();
 		assert.ok(point !== null);
 		const review = await admit(original, selection);
+		gate.pause();
 		const attempt = Promise.allSettled([review.mutate(firstSave(selection))]);
 		try {
-			await Promise.race([
-				staged.promise,
-				attempt.then(() => {
-					throw new Error("Save settled before staging");
-				}),
-			]);
+			await Promise.race([gate.entered, attempt.then(unexpectedCompletion("Save finished before draft admission"))]);
 			manager.appendCustomEntry("fixture:other-point");
 		} finally {
-			release.resolve();
+			gate.release();
 		}
 		const [result] = await attempt;
 		expect(result).toMatchObject({
 			status: "rejected",
-			reason: { name: "AtomicFileError", cause: { name: "AuthoringAdmissionError" } },
+			reason: { name: "AuthoringAdmissionError" },
 		});
 		manager.branch(point);
 		const originalPoint = await admit(original, selection);

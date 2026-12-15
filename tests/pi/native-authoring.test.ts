@@ -2113,7 +2113,7 @@ describe("native Pi authoring", () => {
 				prompted,
 				viewerStatus: stillOpen.status,
 				viewerUnchanged: (await stillOpen.text()) === page,
-				reviewJournals: await reviewRecords(root),
+				reviewJournals: reviewRecords(root),
 			}).toStrictEqual({
 				status: scenario.status,
 				reply: scenario.reply,

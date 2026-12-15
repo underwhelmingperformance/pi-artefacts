@@ -609,7 +609,6 @@ describe("admitted store roots", () => {
 		"libraries",
 		"active-uses",
 		"drafts",
-		"reviews",
 		"temporary",
 		"trash",
 		"exports",
@@ -660,7 +659,7 @@ describe("admitted store roots", () => {
 		},
 	);
 
-	it.each(Array.from({ length: 15 }, (_value, index) => index))(
+	it.each(Array.from({ length: 14 }, (_value, index) => index))(
 		"recovers partial directory initialisation after %i managed directories with its installed identity",
 		async (count) => {
 			await temporaryDirectory(async (directory) => {
@@ -671,7 +670,6 @@ describe("admitted store roots", () => {
 					"artefacts",
 					"app-data",
 					"drafts",
-					"reviews",
 					"libraries",
 					"operations",
 					"active-uses",

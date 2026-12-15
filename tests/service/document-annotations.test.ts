@@ -678,7 +678,7 @@ describe(DocumentAnnotations, () => {
 			await prepare(root, service);
 			const entries = async () => {
 				const locks = await readdir(root.paths.locks);
-				return { journal: await reviewRecords(root), locks: locks.toSorted() };
+				return { journal: reviewRecords(root), locks: locks.toSorted() };
 			};
 			const before = await entries();
 			await expect(

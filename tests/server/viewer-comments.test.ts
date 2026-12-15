@@ -344,7 +344,6 @@ function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: Review
 				namespace.withCommittedBindingAdvances(binding, scope, (_advances, locked) => use(locked)),
 		},
 		proof,
-		undefined,
 		journals,
 	);
 }

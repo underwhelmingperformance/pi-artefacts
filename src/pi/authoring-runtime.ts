@@ -46,7 +46,6 @@ import type { StaticPreviewDependencies, StaticViewerOpenMode } from "../service
 import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import { errorCause } from "../storage/errors.ts";
-import type { ExactReviewDraftWriteIo } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
@@ -157,7 +156,7 @@ export type {
 
 export interface PiAuthoringComposition extends PiAppDataOptions {
 	readonly staticPreview?: StaticPreviewDependencies;
-	readonly nativeReview?: { readonly pointIo: PiSavedPointIo; readonly draftIo?: ExactReviewDraftWriteIo };
+	readonly nativeReview?: { readonly pointIo: PiSavedPointIo };
 	readonly createService?: (root: StoreRoot, options: AuthoringOptions) => PiAuthoringService;
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
 }
@@ -839,7 +838,6 @@ export class PiAuthoringRuntime {
 					),
 			},
 			proof,
-			this.#composition.nativeReview?.draftIo,
 		);
 	}
 

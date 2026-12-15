@@ -31,6 +31,7 @@ export type Queries = {
 			| "commitCopy"
 			| "installCaptureCleanup"
 			| "completeCaptureCleanup"
+			| "replaceExactReviewDraft"
 			| "appendReview"
 			| "retain"
 			| "tombstone"

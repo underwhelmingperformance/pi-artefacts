@@ -18,7 +18,6 @@ import type {
 	EarlierDocumentPins,
 } from "../service/document-annotations.ts";
 import { ExactReviewDrafts } from "../storage/exact-review-drafts.ts";
-import type { ExactReviewDraftWriteIo } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { checkedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
@@ -53,11 +52,10 @@ export class ExactReviewSession {
 		selection: ExactReviewSelection,
 		authority: ExactReviewAuthority,
 		proof: ReviewPointProof,
-		io?: ExactReviewDraftWriteIo,
 		journals?: ReviewJournals,
 	) {
 		this.#root = root;
-		this.#drafts = new ExactReviewDrafts(root, io);
+		this.#drafts = new ExactReviewDrafts(root);
 		if (selection.selectedVersion !== undefined && sameReference(selection.selectedVersion, selection.key.ref)) {
 			this.#annotations = new DocumentAnnotations(root, selection, journals);
 		}

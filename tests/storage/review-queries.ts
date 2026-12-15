@@ -1,4 +1,3 @@
-import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -25,11 +24,10 @@ export function reviewQueries(
 	};
 }
 
-export async function reviewRecords(root: StoreRoot) {
-	const drafts = await readdir(root.paths.reviews);
+export function reviewRecords(root: StoreRoot) {
 	using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"), { readOnly: true });
 	return {
 		commits: database.prepare("SELECT id, record, draft FROM review_commit ORDER BY scope, revision").all(),
-		drafts: drafts.toSorted(),
+		drafts: database.prepare("SELECT scope, record FROM exact_review_draft ORDER BY scope").all(),
 	};
 }

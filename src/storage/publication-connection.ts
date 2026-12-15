@@ -227,6 +227,20 @@ class PublicationQueries {
 		this.#limits = { files, versionBytes };
 	}
 
+	exactReviewDraft(...args: Queries["exactReviewDraft"]["args"]): Promise<Result<"exactReviewDraft">> {
+		return this.#send<"exactReviewDraft">(() => ({ query: { method: "exactReviewDraft", args } }));
+	}
+
+	replaceExactReviewDraft(
+		input: Queries["replaceExactReviewDraft"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"replaceExactReviewDraft">> {
+		return this.#send<"replaceExactReviewDraft">(() => ({
+			query: { method: "replaceExactReviewDraft", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
 	reviewHead(...args: Queries["reviewHead"]["args"]): Promise<Result<"reviewHead">> {
 		return this.#send<"reviewHead">(() => ({ query: { method: "reviewHead", args } }));
 	}

@@ -1,12 +1,15 @@
-import { constants } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { ExactReviewDraftKey } from "../../src/domain/exact-review-draft.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { REVIEW_RECORD_MAXIMUM_BYTES, ReviewConflictError } from "../../src/domain/review-journal.ts";
+import type { ReviewReceipt, SaveReviewDraftInput } from "../../src/domain/review-journal.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { StorageIoError } from "../../src/storage/errors.ts";
 import { ExactReviewDrafts } from "../../src/storage/exact-review-drafts.ts";
-import type { ExactReviewDraftWriteIo } from "../../src/storage/exact-review-drafts.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -28,66 +31,124 @@ function mutation() {
 	};
 }
 
-function changedStageEvidence() {
-	let changed = "";
-	const unlinked: string[] = [];
-	const io: ExactReviewDraftWriteIo = {
-		atomic: {
-			...nodeAtomicFileIo,
-			open: async (path, flags, mode) => {
-				const handle = await nodeAtomicFileIo.open(path, flags, mode);
-				return {
-					...handle,
-					close: async () => {
-						await handle.close();
-						if (path.endsWith(".tmp") && (flags & (constants.O_WRONLY | constants.O_RDWR)) === constants.O_RDONLY) {
-							changed = path;
-						}
-					},
-				};
-			},
-			unlink: async (path) => {
-				unlinked.push(path);
-				await nodeAtomicFileIo.unlink(path);
-			},
-		},
-		rename: nodeAtomicMetadataIo.rename,
-		stat: (path) => {
-			const stat = nodeAtomicMetadataIo.lstat(path, { bigint: true });
-			return {
-				dev: stat.dev,
-				ino: path === changed ? stat.ino + 1n : stat.ino,
-				mode: stat.mode,
-				nlink: stat.nlink,
-				isDirectory: () => stat.isDirectory(),
-				isFile: () => stat.isFile(),
-				isSymbolicLink: () => stat.isSymbolicLink(),
-			};
-		},
-	};
-	return { io, unlinked };
-}
-
 describe("exact private review drafts", () => {
-	it("neither installs nor unlinks a stage when its pathname loses descriptor identity", async () => {
+	it("rolls back a failed replacement and keeps the original revision available for retry", async () => {
 		await withReferenceStore(async (root) => {
-			const { io, unlinked } = changedStageEvidence();
-			const store = new ExactReviewDrafts(root, io);
-			const request = { action: "save", input: mutation() } as const;
-			const save = root.run((scope) => store.mutate(key, request, { scope, requireAuthority, committed: () => {} }));
-			await expect(save).rejects.toMatchObject({
-				name: "AtomicFileError",
-				kind: "io",
-				cause: {
-					name: "AggregateError",
-					errors: [
-						{ name: "AtomicFileError", kind: "io", cause: { name: "UnsafeStoreEntryError" } },
-						{ name: "UnsafeStoreEntryError" },
-					],
-				},
-			});
+			const store = new ExactReviewDrafts(root);
+			const receipts: ReviewReceipt[] = [];
+			const save = (input: SaveReviewDraftInput) =>
+				root.run((scope) =>
+					store.mutate(
+						key,
+						{ action: "save", input },
+						{
+							scope,
+							requireAuthority,
+							committed: (receipt) => {
+								receipts.push(receipt);
+							},
+						},
+					),
+				);
+			const original = mutation();
+			const replacement = { ...mutation(), expectedRevision: 1, userComment: "Replacement" };
+			await save(original);
+			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+			database.exec(`CREATE TRIGGER interrupt_draft AFTER UPDATE ON exact_review_draft
+				BEGIN SELECT RAISE(ABORT, 'Interrupted replacement'); END`);
+			await expect(save(replacement)).rejects.toBeInstanceOf(StorageIoError);
 			const state = await root.run((scope) => store.read(key, { scope, requireAuthority }));
-			expect({ state, unlinked }).toStrictEqual({ state: { status: "empty", revision: 0 }, unlinked: [] });
+			database.exec("DROP TRIGGER interrupt_draft");
+			await save(replacement);
+			expect({ state, receipts }).toStrictEqual({
+				state: { status: "saved", revision: 1, userComment: original.userComment },
+				receipts: [
+					{ operationId: original.operationId, revision: 1 },
+					{ operationId: replacement.operationId, revision: 2 },
+				],
+			});
+		});
+	});
+
+	it("prevents a replacement from moving a draft to another saved point", async () => {
+		await withReferenceStore(async (root) => {
+			const store = new ExactReviewDrafts(root);
+			const input = mutation();
+			await root.run((scope) =>
+				store.mutate(key, { action: "save", input }, { scope, requireAuthority, committed: () => {} }),
+			);
+			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+			const move = database.prepare("UPDATE exact_review_draft SET record = json_set(record, '$.scope', ?)");
+			expect(() => move.run("b".repeat(64))).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
+			await expect(root.run((scope) => store.read(key, { scope, requireAuthority }))).resolves.toStrictEqual({
+				status: "saved",
+				revision: 1,
+				userComment: input.userComment,
+			});
+		});
+	});
+
+	it.each([
+		{ damage: "changed text", update: "json_set(record, '$.state.userComment', 'changed')" },
+		{ damage: "oversized record", update: `printf('%*s', ${REVIEW_RECORD_MAXIMUM_BYTES}, '') || record` },
+	])("rejects a draft with $damage on read and before a replacement", async ({ update }) => {
+		await withReferenceStore(async (root) => {
+			const store = new ExactReviewDrafts(root);
+			const save = (expectedRevision: number) =>
+				root.run((scope) =>
+					store.mutate(
+						key,
+						{ action: "save", input: { ...mutation(), expectedRevision } },
+						{ scope, requireAuthority, committed: () => {} },
+					),
+				);
+			await save(0);
+			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+			database.exec(`UPDATE exact_review_draft SET record = ${update}`);
+			await expect(root.run((scope) => store.read(key, { scope, requireAuthority }))).rejects.toBeInstanceOf(
+				StorageRecordError,
+			);
+			await expect(save(1)).rejects.toBeInstanceOf(StorageRecordError);
+		});
+	});
+
+	it.each([
+		{ phase: "replacement", saveInput: () => ({ ...mutation(), expectedRevision: 1, userComment: "New text" }) },
+		{ phase: "replay", saveInput: (original: SaveReviewDraftInput) => original },
+	])("cancels a $phase during final approval without issuing a receipt", async ({ saveInput }) => {
+		await withReferenceStore(async (root) => {
+			const store = new ExactReviewDrafts(root);
+			const controller = new AbortController();
+			const cancelled = new ReviewConflictError("authority");
+			const receipts: ReviewReceipt[] = [];
+			const original = mutation();
+			await root.run((scope) =>
+				store.mutate(key, { action: "save", input: original }, { scope, requireAuthority, committed: () => {} }),
+			);
+			const request = { action: "save", input: saveInput(original) } as const;
+			using reader = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"), { readOnly: true, timeout: 0 });
+			const result = root.run(
+				(scope) =>
+					store.mutate(key, request, {
+						scope,
+						requireAuthority: () => {
+							expect(() => reader.prepare("SELECT count(*) FROM exact_review_draft").get()).toThrow(
+								expect.objectContaining({ errcode: 5 }),
+							);
+							controller.abort(cancelled);
+						},
+						committed: (receipt) => {
+							receipts.push(receipt);
+						},
+					}),
+				controller.signal,
+			);
+			await expect(result).rejects.toBe(cancelled);
+			const state = await root.run((scope) => store.read(key, { scope, requireAuthority }));
+			expect({ state, receipts }).toStrictEqual({
+				state: { status: "saved", revision: 1, userComment: original.userComment },
+				receipts: [],
+			});
 		});
 	});
 
@@ -118,7 +179,13 @@ describe("exact private review drafts", () => {
 			});
 			const discarded = [await write(discardRequest), await write(discardRequest)];
 			await expect(write(saveRequest)).rejects.toMatchObject({ name: "ReviewConflictError", kind: "revision" });
-			expect({ saved, reopened, discarded, cleared: await read() }).toStrictEqual({
+			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"), { readOnly: true });
+			const records = database
+				.prepare("SELECT json_extract(record, '$.state') AS state FROM exact_review_draft")
+				.all()
+				.map((row) => row["state"]);
+			expect({ saved, reopened, discarded, cleared: await read(), records }).toStrictEqual({
+				records: [JSON.stringify({ status: "empty", revision: 2 })],
 				saved: [saveReceipt, saveReceipt],
 				reopened: { status: "saved", revision: 1, userComment: save.userComment },
 				discarded: [discardReceipt, discardReceipt],

@@ -39,6 +39,7 @@ import {
 	decodeCopyAttachmentRecord,
 } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
+import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
@@ -386,6 +387,18 @@ export class SqlitePublications {
 			if (database.prepare("SELECT id FROM store").get()?.["id"] !== this.#storageId) {
 				invalid("The database belongs to another store");
 			}
+		});
+	}
+
+	exactReviewDraft(scope: string) {
+		return this.#transaction("read", () => this.#reviews.exactDraft(scope)?.state);
+	}
+
+	replaceExactReviewDraft(record: ExactReviewDraftRecord, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const receipt = this.#reviews.replaceExactDraft(record);
+			requireAuthority();
+			return receipt;
 		});
 	}
 

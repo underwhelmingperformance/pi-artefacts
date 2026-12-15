@@ -59,6 +59,12 @@ function mutationAuthority(port: Readonly<MessagePort>): () => void {
 
 function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
 	switch (query.method) {
+		case "exactReviewDraft": {
+			return store.exactReviewDraft(...query.args);
+		}
+		case "replaceExactReviewDraft": {
+			return store.replaceExactReviewDraft(query.args[0], mutationAuthority(port));
+		}
 		case "reviewHead": {
 			return store.reviewHead(...query.args);
 		}
