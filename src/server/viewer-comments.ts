@@ -1,26 +1,19 @@
 import { isDeepStrictEqual } from "node:util";
 
-import type { AnnotationId, OperationId } from "../api/types.ts";
-import type { ElementPinPoint, OriginalPinAnchor } from "../domain/annotation-resolution.ts";
+import type { OperationId } from "../api/types.ts";
+import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { DraftRequestAuthority } from "../domain/exact-review-draft.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
+import type { Reply } from "../protocol/viewer-comments.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
-import type {
-	DocumentAnnotationPage,
-	EarlierDocumentPin,
-	EarlierDocumentPins,
-} from "../service/document-annotations.ts";
+import type { DocumentAnnotationPage, EarlierDocumentPins } from "../service/document-annotations.ts";
 import { previewResponse } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
 import type { LocalApprovalExchange, LocalApprovalHost } from "./local-approval.ts";
 import { maxPendingReviewTabs, PrivateReviewPairing } from "./private-review-pairing.ts";
-import type {
-	ConfirmViewerReviewPairing,
-	ReviewPairingOffer,
-	ViewerReviewPairingResult,
-} from "./private-review-pairing.ts";
+import type { ConfirmViewerReviewPairing, ViewerReviewPairingResult } from "./private-review-pairing.ts";
 import { formLength, reviewConflict, revisionConflict } from "./review-form-input.ts";
 import { viewerCommentBodyLimit, viewerCommentInput } from "./viewer-comment-input.ts";
 
@@ -107,33 +100,6 @@ interface WaitingPairedRequest {
 	readonly ready: ViewerCompletion<void>;
 	readonly drained: Readonly<PromiseWithResolvers<void>>;
 }
-
-type Failure =
-	| "unavailable"
-	| "invalid"
-	| "conflict"
-	| "stale"
-	| "unverified"
-	| "binding-changed"
-	| "attempt-unavailable";
-type Reply =
-	| { readonly kind: "earlier"; readonly pins: readonly EarlierDocumentPin[]; readonly cursor?: string }
-	| { readonly kind: "prepared"; readonly ticket: string }
-	| ({ readonly kind: "pair" } & ReviewPairingOffer)
-	| { readonly kind: "checked" }
-	| { readonly kind: "closed" }
-	| { readonly kind: "error"; readonly reason: Failure }
-	| {
-			readonly kind: "page";
-			readonly capability: string;
-			readonly operation: OperationId;
-			readonly revision: number;
-			readonly comments: readonly string[];
-			readonly pins?: readonly (ElementPinPoint & { readonly index: number; readonly annotationId: AnnotationId })[];
-			readonly cursor?: string;
-			readonly saved?: true;
-			readonly newest?: true;
-	  };
 
 const timeoutMs = 2 * 60_000;
 const pageSize = 10;

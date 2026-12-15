@@ -1,32 +1,13 @@
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { OperationId } from "../api/types.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
-import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
 import { exactReviewComment } from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
 import { privateReviewCommentUnits } from "./private-review-form-view.ts";
 import { formValue } from "./review-form-input.ts";
 
 const token = /^[a-f0-9]{64}$/u;
 export const viewerCommentBodyLimit = privateReviewCommentUnits * 9 + 436;
-
-type ViewerCommentInput =
-	| { readonly action: "prepare" }
-	| { readonly action: "start"; readonly ticket: string }
-	| { readonly action: "pair"; readonly ticket: string }
-	| { readonly action: "check"; readonly capability: string }
-	| { readonly action: "read"; readonly capability: string; readonly cursor?: string }
-	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
-	| {
-			readonly action: "add";
-			readonly capability: string;
-			readonly operation: OperationId;
-			readonly revision: number;
-			readonly comment: string;
-			readonly pin?: ElementPinPoint;
-	  }
-	| { readonly action: "close"; readonly capability: string }
-	| { readonly action: "close"; readonly ticket: string };
 
 function parseAddition(fields: ReadonlyMap<string, string>, capability: string): ViewerCommentInput | undefined {
 	const operation = parseIdentifier("operation", fields.get("operation"));
