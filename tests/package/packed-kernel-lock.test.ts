@@ -43,7 +43,7 @@ async function execute(
 	const [status, stdout, stderr] = await Promise.all([exited, text(child.stdout), text(child.stderr), sent]);
 	const [code] = status;
 	if (code !== 0) {
-		const location = /\bpi-(?:extension|private-review)-smoke\.mts:\d{1,4}:\d{1,4}\b/u.exec(stderr)?.[0];
+		const location = /\bpi-(?:extension|private-review|app-data)-smoke\.mts:\d{1,4}:\d{1,4}\b/u.exec(stderr)?.[0];
 		const privateFailure =
 			location === undefined ? "Private smoke output withheld" : `Private smoke failed at ${location}`;
 		const output = privateOutput === true ? `\n${privateFailure}` : `\n${stdout}\n${stderr}`;
@@ -76,6 +76,7 @@ async function installedStore(): Promise<string> {
 }
 
 const extensionFile = "pi-extension-smoke.mts";
+const appDataFile = "pi-app-data-smoke.mts";
 const privateReviewFile = "pi-private-review-smoke.mts";
 const backupRenameFile = "app-data-backup-rename-smoke.mts";
 const gioFixture = "desktop-gio-fixture.mjs";
@@ -177,6 +178,11 @@ function packedExtensionEvidence(
 		packageEntry: true,
 		skill: true,
 		authoring: true,
+		publication: true,
+		search: true,
+		navigation: true,
+		recovery: true,
+		appData: true,
 		gallery: true,
 		configuration: true,
 		workspace: true,
@@ -325,7 +331,7 @@ describe("packed kernel locks", () => {
 				env: environment,
 			});
 			await Promise.all(
-				[extensionFile, privateReviewFile, backupRenameFile, gioFixture].map((file) =>
+				[extensionFile, appDataFile, privateReviewFile, backupRenameFile, gioFixture].map((file) =>
 					copyFile(join(repository, "tests/package", file), join(consumer, file)),
 				),
 			);

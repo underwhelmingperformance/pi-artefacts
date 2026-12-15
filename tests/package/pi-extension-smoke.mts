@@ -25,6 +25,7 @@ import type { JsonObject, ReadonlyDeep } from "type-fest";
 
 import type { startNodeGallery } from "../../src/server/node-inert-preview.ts";
 import type { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import { exercisePackedAppData } from "./pi-app-data-smoke.mts";
 import { exercisePackedPrivateReview } from "./pi-private-review-smoke.mts";
 import type { WithGioHandoff } from "./pi-private-review-smoke.mts";
 
@@ -138,6 +139,7 @@ assert.equal(sdk.getAgentDir(), agentDir);
 assert.notEqual(process.cwd(), cwd);
 await Promise.all([mkdir(cwd, { recursive: true }), mkdir(agentDir, { recursive: true })]);
 type Invoke = (id: string, args: ReadonlyDeep<JsonObject>) => Promise<void>;
+const deniedRead = "packed-unapproved-data";
 const sessionTitle = "Packed artefact";
 const otherSessionTitle = "Packed artefact from another session";
 const galleryCapability = /\/p\/(?<token>[0-9a-f]{64})\/gallery/u;
@@ -172,17 +174,104 @@ type DesktopHandoff =
 	| { readonly status: "dispatched"; readonly urls: readonly string[]; readonly reviewPrivateValues: readonly string[] }
 	| { readonly status: "debug-refused" | "linux-only" };
 
-function authoringReceipt(outcome: unknown, action: "create" | "publish") {
+function toolValue(outcome: unknown, action: string) {
 	assert.ok(typeof outcome === "object" && outcome !== null && "structuredContent" in outcome);
 	const result = outcome.structuredContent;
 	assert.ok(typeof result === "object" && result !== null && "value" in result);
 	assert.ok("ok" in result && result.ok === true && "action" in result && result.action === action);
-	const { value } = result;
+	return result.value;
+}
+
+function authoringReceipt(outcome: unknown, action: "create" | "publish") {
+	const value = toolValue(outcome, action);
 	assert.ok(typeof value === "object" && value !== null && "binding" in value);
 	const { binding } = value;
 	assert.ok(typeof binding === "object" && binding !== null && "id" in binding && "generation" in binding);
 	assert.ok(typeof binding.id === "string" && typeof binding.generation === "string");
-	return { bindingId: binding.id, expectedBindingGeneration: binding.generation, value };
+	assert.ok("artefactId" in binding && typeof binding.artefactId === "string");
+	assert.ok("operationId" in value && typeof value.operationId === "string");
+	return {
+		bindingId: binding.id,
+		expectedBindingGeneration: binding.generation,
+		artefactId: binding.artefactId,
+		operationId: value.operationId,
+		value,
+	};
+}
+
+async function exercisePublication(
+	session: ReadonlyDeep<Pick<AgentSession, "sessionManager" | "navigateTree">>,
+	invoke: Invoke,
+	outcomes: readonly unknown[],
+) {
+	const created = authoringReceipt(outcomes[0], "create");
+	const draftLeaf = session.sessionManager.getLeafId();
+	assert.ok(draftLeaf !== null);
+	const { bindingId, expectedBindingGeneration, artefactId } = created;
+	const publication = {
+		action: "publish",
+		bindingId,
+		expectedBindingGeneration,
+		versionDescription: "Packed review target",
+		app_data: true,
+		source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<p>Kingfisher</p>" } }] },
+	};
+	await invoke("packed-publication", publication);
+	const publishedLeaf = session.sessionManager.getLeafId();
+	assert.ok(publishedLeaf !== null);
+	const published = authoringReceipt(outcomes.at(-1), "publish");
+	const ref = { artefactId, version: 1 };
+	assert.equal(published.bindingId, bindingId);
+	assert.notEqual(published.expectedBindingGeneration, expectedBindingGeneration);
+	const { value } = published;
+	assert.ok("version" in value && typeof value.version === "object" && value.version !== null);
+	assert.ok("ref" in value.version && "appData" in value.version);
+	assert.ok("registry" in value && typeof value.registry === "object" && value.registry !== null);
+	assert.ok("recordId" in value.registry);
+	const { recordId } = value.registry;
+	assert.deepEqual(value.registry, { status: "recorded", recordId, persistence: "session-managed" });
+	assert.deepEqual({ ref: value.version.ref, appData: value.version.appData }, { ref, appData: true });
+
+	const operation = { operation_id: published.operationId };
+	await session.navigateTree(draftLeaf);
+	await invoke("packed-away", { action: "operation", ...operation });
+	const away = toolValue(outcomes.at(-1), "operation");
+	assert.ok(typeof away === "object" && away !== null && "receipt" in away);
+	assert.deepEqual(away.receipt, { ...value, registry: { status: "pending", recordId, reason: "stale-branch" } });
+	await invoke("packed-draft-bindings", { action: "bindings" });
+	assert.deepEqual(toolValue(outcomes.at(-1), "bindings"), { items: [created.value.binding] });
+	await session.navigateTree(publishedLeaf);
+	await invoke("packed-published-bindings", { action: "bindings" });
+	assert.deepEqual(toolValue(outcomes.at(-1), "bindings"), { items: [value.binding] });
+
+	await invoke("packed-recover", { action: "reconcile", ...operation });
+	const recovered = toolValue(outcomes.at(-1), "reconcile");
+	assert.ok(typeof recovered === "object" && recovered !== null && "receipt" in recovered);
+	assert.deepEqual(recovered.receipt, value);
+	await invoke("packed-retry", { ...publication, ...operation });
+	assert.deepEqual(toolValue(outcomes.at(-1), "publish"), value);
+	await invoke("packed-search", { action: "list", scope: "workspace", query: "kingfisher" });
+	assert.deepEqual(toolValue(outcomes.at(-1), "list"), {
+		items: [
+			{
+				id: artefactId,
+				format: "html",
+				title: sessionTitle,
+				description: "Benign HTML fixture",
+				workspaceId: resolve(cwd),
+				sessionId: session.sessionManager.getSessionId(),
+				head: ref,
+				versionCount: 1,
+			},
+		],
+	});
+	await invoke("packed-no-match", { action: "list", scope: "workspace", query: "starling" });
+	assert.deepEqual(toolValue(outcomes.at(-1), "list"), { items: [] });
+	return {
+		selection: { bindingId, expectedBindingGeneration: published.expectedBindingGeneration, ref },
+		operation,
+		recovered,
+	};
 }
 
 type ReceiveDesktopUrl = () => Promise<string>;
@@ -424,6 +513,70 @@ const factory: CreateAgentSessionRuntimeFactory = async (input) => {
 		diagnostics: services.diagnostics,
 	};
 };
+
+function publicationReferences(records: ReadonlyDeep<ReturnType<SessionManager["getEntries"]>>) {
+	return records.flatMap((entry) =>
+		entry.type === "custom" && entry.customType === "pi-artefacts.publication-reference" ? [entry] : [],
+	);
+}
+
+const exerciseRestart = async (
+	sessionFile: string,
+	reconcile: AgentSession["agent"]["streamFunction"],
+	expected: unknown,
+) => {
+	const open = () => sdk.SessionManager.open(sessionFile, join(directory, "sessions"));
+	const saved = open();
+	const header = saved.getHeader();
+	assert.ok(header !== null);
+	const entries = saved.getEntries();
+	const original = publicationReferences(entries);
+	const [reference] = original;
+	assert.ok(reference?.data !== undefined);
+	assert.deepEqual(original, [reference]);
+	const index = entries.findIndex(({ id }) => id === reference.id);
+	assert.ok(index > 0);
+	// A crash after SQLite commits can leave the transcript at the parent of the publication reference.
+	const prefix = [header, ...entries.slice(0, index)].map((entry) => JSON.stringify(entry)).join("\n");
+	await writeFile(sessionFile, `${prefix}\n`);
+	const interrupted = open();
+	assert.equal(interrupted.getSessionId(), saved.getSessionId());
+	assert.equal(interrupted.getLeafId(), reference.parentId);
+	assert.deepEqual(publicationReferences(interrupted.getEntries()), []);
+
+	const restarted = await sdk.createAgentSessionRuntime(factory, { cwd, agentDir, sessionManager: interrupted });
+	try {
+		const { session: resumed } = restarted;
+		await resumed.bindExtensions({
+			mode: "json",
+			onError: (error) => {
+				errors.push(error);
+			},
+		});
+		const outcomes: unknown[] = [];
+		resumed.subscribe((event) => {
+			if (event.type === "tool_execution_end") {
+				outcomes.push(event.result);
+			}
+		});
+		resumed.agent.streamFunction = reconcile;
+		await resumed.prompt("Recover the interrupted publication");
+		assert.deepEqual(
+			outcomes.map((outcome) => toolValue(outcome, "reconcile")),
+			[expected],
+		);
+	} finally {
+		await restarted.dispose();
+	}
+	const persisted = open();
+	const restored = publicationReferences(persisted.getEntries());
+	assert.deepEqual(
+		restored.map((entry) => entry.data),
+		[reference.data],
+	);
+	assert.deepEqual(publicationReferences(persisted.getBranch()), restored);
+};
+
 const runtime = await sdk.createAgentSessionRuntime(factory, {
 	cwd: join(cwd, "child", ".."),
 	agentDir,
@@ -451,6 +604,7 @@ const locks: unknown = await import(lockSource.href);
 assert.ok(isLockModule(locks));
 let leaseFile: string | undefined = void 0;
 let desktopHandoff: DesktopHandoff | undefined = void 0;
+let restart: (() => Promise<void>) | undefined = void 0;
 try {
 	session.subscribe((event) => {
 		if (event.type === "message_end" && event.message.role === "custom") {
@@ -467,11 +621,15 @@ try {
 	const outcomes: unknown[] = [];
 	session.subscribe((event) => {
 		if (event.type === "tool_execution_end") {
-			assert.equal(event.isError, false, JSON.stringify(event.result));
+			assert.equal(event.isError, event.toolCallId === deniedRead, JSON.stringify(event.result));
 			outcomes.push(event.result);
 		}
 	});
-	const toolStream = (id: string, args: ReadonlyDeep<JsonObject>): AgentSession["agent"]["streamFunction"] => {
+	const toolStream = (
+		id: string,
+		args: ReadonlyDeep<JsonObject>,
+		name: "artefact" | "artefact_data" = "artefact",
+	): AgentSession["agent"]["streamFunction"] => {
 		let called = false;
 		return (model) => {
 			const stream = ai.createAssistantMessageEventStream();
@@ -484,9 +642,7 @@ try {
 					api: model.api,
 					provider: model.provider,
 					model: model.id,
-					content: called
-						? [{ type: "text", text: "Finished" }]
-						: [{ type: "toolCall", id, name: "artefact", arguments: args }],
+					content: called ? [{ type: "text", text: "Finished" }] : [{ type: "toolCall", id, name, arguments: args }],
 					stopReason: reason,
 					timestamp: 1,
 					usage: {
@@ -504,8 +660,10 @@ try {
 		};
 	};
 	const invoke: Invoke = async (id, args) => {
+		const before = outcomes.length;
 		session.agent.streamFunction = toolStream(id, args);
 		await session.prompt("Exercise the packed artefact tool");
+		assert.equal(outcomes.length, before + 1);
 	};
 	await invoke("packed-create", {
 		action: "create",
@@ -585,6 +743,7 @@ try {
 	} finally {
 		await otherRuntime.dispose();
 	}
+	const { selection, operation, recovered } = await exercisePublication(session, invoke, outcomes);
 	const notices: string[] = [];
 	await session.bindExtensions({
 		mode: "tui",
@@ -595,6 +754,22 @@ try {
 			},
 		},
 	});
+	const privateData = await exercisePackedAppData(session, storageRoot, selection, notices);
+	notices.length = 0;
+	session.agent.streamFunction = toolStream(deniedRead, { action: "list", limit: 1, selection }, "artefact_data");
+	await session.prompt("List application documents without a grant");
+	const denied = outcomes.at(-1);
+	assert.ok(typeof denied === "object" && denied !== null && "structuredContent" in denied);
+	assert.deepEqual(denied.structuredContent, {
+		schemaVersion: 1,
+		ok: false,
+		error: {
+			code: "not_authorised",
+			message: "Application data is not authorised for the exact version and binding.",
+			retryable: false,
+		},
+	});
+	assert.deepEqual(notices, []);
 	const spawnStart = channel("tracing:child_process.spawn:start");
 	const spawnOptions: string[] = [];
 	const recordSpawnOptions = (message: unknown): void => {
@@ -615,27 +790,10 @@ try {
 					target: { kind: "gallery", scope: "workspace" },
 				});
 				assert.equal(spawnOptions.length, 0, "Omitted launch spawned a child process");
-				assertGalleryOutcome(outcomes.at(2), "not-requested", "workspace");
+				assertGalleryOutcome(outcomes.at(-1), "not-requested", "workspace");
 				assert.deepEqual(notices, []);
 			},
 			async (withGioHandoff) => {
-				const { bindingId, expectedBindingGeneration } = authoringReceipt(outcomes[0], "create");
-				await invoke("packed-review-publication", {
-					action: "publish",
-					bindingId,
-					expectedBindingGeneration,
-					versionDescription: "Packed review target",
-					source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<p>Fixture</p>" } }] },
-				});
-				const published = authoringReceipt(outcomes.at(-1), "publish");
-				assert.equal(published.bindingId, bindingId);
-				const { value: publication } = published;
-				assert.ok("version" in publication);
-				const { version } = publication;
-				assert.ok(typeof version === "object" && version !== null && "ref" in version);
-				const { ref } = version;
-				assert.ok(typeof ref === "object" && ref !== null && "artefactId" in ref && typeof ref.artefactId === "string");
-				assert.ok("version" in ref && ref.version === 1);
 				const unsubscribe = session.extensionRunner.onError((error) => {
 					errors.push(error);
 				});
@@ -644,11 +802,7 @@ try {
 						(terminal) =>
 							new sdk.InteractiveMode(runtime, { terminal, tuiMode: "fullscreen", initialThemeSetting: "dark" }),
 						session,
-						{
-							bindingId,
-							expectedBindingGeneration: published.expectedBindingGeneration,
-							ref: { artefactId: ref.artefactId, version: ref.version },
-						},
+						selection,
 						withGioHandoff,
 					);
 				} finally {
@@ -666,7 +820,13 @@ try {
 	assert.equal(galleryCapability.test(visible), false);
 	const sessionFile = session.sessionManager.getSessionFile();
 	assert.ok(sessionFile !== undefined);
+	restart = () =>
+		exerciseRestart(sessionFile, toolStream("packed-restart", { action: "reconcile", ...operation }), recovered);
 	const entries = await readFile(sessionFile, "utf8");
+	for (const privateValue of privateData) {
+		assert.equal(visible.includes(privateValue), false, "Private application data reached Pi output");
+		assert.equal(entries.includes(privateValue), false, "Private application data reached the transcript");
+	}
 	assert.equal(entries.includes('"toolCallId":"packed-gallery"'), true);
 	assert.equal(entries.includes('"toolCallId":"packed-handoff"'), process.platform === "linux");
 	assert.equal(galleryCapability.test(entries), false);
@@ -684,20 +844,21 @@ try {
 	}
 	await exercisePackedGalleryStylesheet();
 	const leases = await readdir(runtimeLeases);
-	assert.equal(leases.length, 2);
+	assert.equal(leases.length, 3);
 	assert.equal(leases.includes(leaseFile), true);
-	const otherLease = leases.find((lease) => lease !== leaseFile);
-	assert.ok(otherLease !== undefined);
+	const otherLeases = leases.filter((lease) => lease !== leaseFile);
 	const kernelLocks = new locks.KernelLocks();
 	assert.deepEqual(
-		await Promise.all([leaseFile, otherLease].map((lease) => kernelLocks.probe(join(runtimeLeases, lease)))),
-		["held", "free"],
+		await Promise.all([leaseFile, ...otherLeases].map((lease) => kernelLocks.probe(join(runtimeLeases, lease)))),
+		["held", "free", "free"],
 	);
 } finally {
 	await runtime.dispose();
 }
 assert.ok(leaseFile !== undefined);
 assert.equal(await new locks.KernelLocks().probe(join(runtimeLeases, leaseFile)), "free");
+assert.ok(restart !== undefined);
+await restart();
 assert.equal(errors.length, 0, "Pi reported an extension error");
 assert.ok(desktopHandoff !== undefined);
 if (desktopHandoff.status === "dispatched") {
@@ -708,6 +869,11 @@ console.log(
 		packageEntry: true,
 		skill: true,
 		authoring: true,
+		publication: true,
+		search: true,
+		navigation: true,
+		recovery: true,
+		appData: true,
 		gallery: true,
 		configuration: true,
 		workspace: true,
