@@ -1,18 +1,17 @@
-import { copyFile, open, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { copyFile, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import type { VersionInfo } from "../../src/api/types.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
 import type { ActiveUseRecord } from "../../src/storage/active-uses.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { errorCause, ExistingLockIdentityMismatchError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { ExistingLockProbe, ExistingLockState, KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { probeExistingRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { inspectPins } from "./active-use-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 vi.mock(import("node:fs/promises"), { spy: true });
@@ -32,24 +31,34 @@ async function failure(pending: Promise<unknown>): Promise<Error> {
 	return result.reason;
 }
 
-function failingFenceClose(error: Readonly<Error>, phase: number): KernelLockProvider {
+function referenceLocks(options: {
+	readonly beforeRemoval?: () => Promise<void>;
+	readonly close?: { readonly error: Readonly<Error>; readonly phase: number };
+}): KernelLockProvider {
 	const locks = new KernelLocks();
 	let closed = 0;
 	return {
 		probe: (path) => locks.probe(path),
-		acquire: async (path, options) => {
-			const lock = await locks.acquire(path, options);
+		acquire: async (path, request) => {
+			const lock = await locks.acquire(path, request);
+			if (!path.endsWith("/references.lock")) {
+				return lock;
+			}
 			const { ownedFileIdentity } = lock;
 			return {
 				...(ownedFileIdentity ? { ownedFileIdentity } : {}),
-				run: (use, signal) => lock.run(use, signal),
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						if (closed === 1) {
+							await options.beforeRemoval?.();
+						}
+						return use(scope);
+					}, signal),
 				close: async () => {
 					await lock.close();
-					if (path.endsWith("/references.lock")) {
-						closed += 1;
-						if (closed === phase) {
-							throw errorCause(error);
-						}
+					closed += 1;
+					if (closed === options.close?.phase) {
+						throw errorCause(options.close.error);
 					}
 				},
 			};
@@ -57,42 +66,19 @@ function failingFenceClose(error: Readonly<Error>, phase: number): KernelLockPro
 	};
 }
 
-function removalFailureIo(cleanup: Readonly<Error>): AtomicFileIo {
-	let replacements = 0;
-	return {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			replacements += 1;
-			if (replacements === 2) {
-				throw errorCause(cleanup);
-			}
-			await nodeAtomicFileIo.rename(source, destination);
-		},
-	};
-}
-
-function removalGate() {
-	const entered = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	let replacements = 0;
-	const io: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			replacements += 1;
-			if (replacements === 2) {
-				entered.resolve();
-				await release.promise;
-			}
-			await nodeAtomicFileIo.rename(source, destination);
-		},
-	};
-	return {
-		entered: entered.promise,
-		release: () => {
-			release.resolve();
-		},
-		io,
-	};
+async function withPublication(
+	locks: KernelLockProvider,
+	use: (root: StoreRoot, version: VersionInfo) => Promise<void>,
+) {
+	await withReferenceStore(async (base) => {
+		const { version } = await seedReferenceVersion(base);
+		const root = await StoreRoot.open(base.path, { locks });
+		try {
+			await use(root, version);
+		} finally {
+			await root.close();
+		}
+	});
 }
 
 function expectedCloseFailure(phase: number, callback: Readonly<Error>, nativeClose: Readonly<Error>): Error {
@@ -156,7 +142,7 @@ describe("active-use lifetime and failure cleanup", () => {
 			const receipt = await root.run((scope) =>
 				uses.fenced(scope, (fence) => fence.acquire(uses.prepare(version.ref))),
 			);
-			const before = await readFile(join(root.paths.activeUses, "pins.json"), "utf8");
+			const before = inspectPins(root);
 			const secondary = new Error("Replacement descriptor close failed");
 			const mismatch = Promise.withResolvers<ExistingLockIdentityMismatchError>();
 			const descriptor = Promise.withResolvers<number>();
@@ -198,7 +184,7 @@ describe("active-use lifetime and failure cleanup", () => {
 				secondary: errorCause(error.errors[1]).cause === secondary,
 				descriptor: await descriptor.promise,
 			}).toStrictEqual({ cause: true, secondary: true, descriptor: -1 });
-			await expect(readFile(join(root.paths.activeUses, "pins.json"), "utf8")).resolves.toBe(before);
+			expect(inspectPins(root)).toStrictEqual(before);
 			await expect(probeExistingRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
 		});
 	});
@@ -232,7 +218,7 @@ describe("active-use lifetime and failure cleanup", () => {
 			await entered.promise;
 			const closing = root.close();
 			await expect(probeExistingRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
-			const snapshot: unknown = JSON.parse(await readFile(join(root.paths.activeUses, "pins.json"), "utf8"));
+			const snapshot = inspectPins(root);
 			expect(snapshot).toStrictEqual({
 				schemaVersion: 1,
 				storageId: root.identity.storageId,
@@ -243,7 +229,7 @@ describe("active-use lifetime and failure cleanup", () => {
 			await expect(read.promise).resolves.toBe("complete");
 			await expect(rejected).resolves.toBe(primary);
 			await closing;
-			const finalSnapshot: unknown = JSON.parse(await readFile(join(root.paths.activeUses, "pins.json"), "utf8"));
+			const finalSnapshot = inspectPins(root);
 			expect({
 				lease: await probeExistingRuntimeLease(root.paths.leases, root.leaseId),
 				snapshot: finalSnapshot,
@@ -281,46 +267,51 @@ describe("active-use lifetime and failure cleanup", () => {
 	});
 
 	it("keeps the runtime lease acquired through late pin-removal I/O on a closing incoming admission", async () => {
-		await withReferenceStore(async (root) => {
-			const { version } = await seedReferenceVersion(root);
-			const gate = removalGate();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const locks = referenceLocks({
+			beforeRemoval: () => {
+				entered.resolve();
+				return release.promise;
+			},
+		});
+		await withPublication(locks, async (root, version) => {
 			const pending = root.run((scope) => {
-				void new ActiveUses(root, { io: gate.io }).use(scope, version.ref, () => Promise.resolve());
+				void new ActiveUses(root).use(scope, version.ref, () => Promise.resolve());
 				return Promise.resolve("early");
 			});
 			try {
-				await Promise.race([gate.entered, pending]);
+				await Promise.race([entered.promise, pending]);
 				const closing = root.close();
 				expect({
 					lease: await probeExistingRuntimeLease(root.paths.leases, root.leaseId),
 					fence: await new KernelLocks().probe(join(root.paths.locks, "references.lock")),
 				}).toStrictEqual({ lease: "held", fence: "held" });
-				gate.release();
+				release.resolve();
 				await expect(pending).resolves.toBe("early");
 				await closing;
-				const snapshot: unknown = JSON.parse(await readFile(join(root.paths.activeUses, "pins.json"), "utf8"));
+				const snapshot = inspectPins(root);
 				expect({ lease: await probeExistingRuntimeLease(root.paths.leases, root.leaseId), snapshot }).toStrictEqual({
 					lease: "free",
 					snapshot: { schemaVersion: 1, storageId: root.identity.storageId, revision: 2, records: [] },
 				});
 			} finally {
-				gate.release();
+				release.resolve();
 				await Promise.allSettled([pending]);
 			}
 		});
 	});
 
 	it("preserves callback, late child I/O and cleanup Error instances in order and retains failed-release evidence", async () => {
-		await withReferenceStore(async (root) => {
-			const { version } = await seedReferenceVersion(root);
+		const cleanup = new Error("Pin removal failed");
+		const locks = referenceLocks({ beforeRemoval: () => Promise.reject(cleanup) });
+		await withPublication(locks, async (root, version) => {
 			const primary = new Error("Use callback failed");
 			const late = new Error("Late registered I/O failed");
-			const cleanup = new Error("Pin removal rename failed");
-			const io = removalFailureIo(cleanup);
 			const error = aggregate(
 				await failure(
 					root.run((scope) =>
-						new ActiveUses(root, { io }).use(scope, version.ref, (_record, child) => {
+						new ActiveUses(root).use(scope, version.ref, (_record, child) => {
 							void child.track(() => Promise.reject(late));
 							return Promise.reject(primary);
 						}),
@@ -334,14 +325,14 @@ describe("active-use lifetime and failure cleanup", () => {
 				inner.errors[1] === late,
 				inner.cause === primary,
 				error.cause === inner,
-				Object.getOwnPropertyDescriptor(error.errors[1], "cause")?.value === cleanup,
+				error.errors[1] === cleanup,
 			]).toStrictEqual([true, true, true, true, true]);
 			const inspected = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
 			expect({ revision: inspected.revision, count: inspected.records.length }).toStrictEqual({
 				revision: 1,
 				count: 1,
 			});
-			await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual(["pins.json"]);
+			expect(inspectPins(root)).toStrictEqual(inspected);
 		});
 	});
 
@@ -351,13 +342,18 @@ describe("active-use lifetime and failure cleanup", () => {
 			const primary = new Error("Use failed");
 			const removal = new Error("Pin removal failed");
 			const nativeClose = new Error("Native close failed");
-			const root = await StoreRoot.open(base.path, { locks: failingFenceClose(nativeClose, 2) });
+			const root = await StoreRoot.open(base.path, {
+				locks: referenceLocks({
+					close: { error: nativeClose, phase: 2 },
+					beforeRemoval: () => Promise.reject(removal),
+				}),
+			});
 			const captured = Promise.withResolvers<ActiveUseRecord>();
 			try {
 				const outer = aggregate(
 					await failure(
 						root.run((scope) =>
-							new ActiveUses(root, { io: removalFailureIo(removal) }).use(scope, version.ref, (record) => {
+							new ActiveUses(root).use(scope, version.ref, (record) => {
 								captured.resolve(record);
 								return Promise.reject(primary);
 							}),
@@ -367,14 +363,14 @@ describe("active-use lifetime and failure cleanup", () => {
 				const inner = aggregate(outer.errors[1]);
 				expect({ outer: outer.errors, inner: inner.errors }).toStrictEqual({
 					outer: [primary, inner],
-					inner: [new AtomicFileError("io", join(root.paths.activeUses, "pins.json"), { cause: removal }), nativeClose],
+					inner: [removal, nativeClose],
 				});
 				expect([
 					outer.errors[0] === primary,
 					outer.cause === primary,
 					inner.errors[1] === nativeClose,
 					inner.cause === inner.errors[0],
-					errorCause(inner.errors[0]).cause === removal,
+					inner.errors[0] === removal,
 				]).toStrictEqual([true, true, true, true, true]);
 				await expect(new KernelLocks().probe(join(root.paths.locks, "references.lock"))).resolves.toBe("free");
 				await expect(
@@ -396,7 +392,7 @@ describe("active-use lifetime and failure cleanup", () => {
 			const { version } = await seedReferenceVersion(base);
 			const nativeClose = new Error("Native phase close failed");
 			const callback = new Error("Use failed");
-			const root = await StoreRoot.open(base.path, { locks: failingFenceClose(nativeClose, phase) });
+			const root = await StoreRoot.open(base.path, { locks: referenceLocks({ close: { error: nativeClose, phase } }) });
 			try {
 				const invoked = vi.fn<() => Promise<never>>(() => Promise.reject(callback));
 				const error = await failure(root.run((scope) => new ActiveUses(root).use(scope, version.ref, invoked)));
@@ -435,7 +431,7 @@ describe("active-use lifetime and failure cleanup", () => {
 					return strict.probeExisting(candidate);
 				},
 			};
-			const before = await readFile(join(root.paths.activeUses, "pins.json"), "utf8");
+			const before = inspectPins(root);
 			try {
 				const error = aggregate(
 					await failure(root.run((scope) => new ActiveUses(root, { probe }).fenced(scope, (fence) => fence.reap()))),
@@ -447,7 +443,7 @@ describe("active-use lifetime and failure cleanup", () => {
 					cause: error.cause === error.errors[0],
 					descriptor: handle.fd,
 				}).toStrictEqual({ primary: true, secondary: true, cause: true, descriptor: -1 });
-				await expect(readFile(join(root.paths.activeUses, "pins.json"), "utf8")).resolves.toBe(before);
+				expect(inspectPins(root)).toStrictEqual(before);
 			} finally {
 				stat.mockRestore();
 				closing.mockRestore();

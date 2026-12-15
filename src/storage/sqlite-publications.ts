@@ -16,6 +16,7 @@ import type {
 	VersionRef,
 	VersionsInput,
 } from "../api/types.ts";
+import type { ActiveUseRecord } from "../domain/active-use.ts";
 import {
 	BindingCheckoutConflictError,
 	checkoutOwner,
@@ -91,6 +92,7 @@ import { publicationListingDigest, PublicationPage } from "./publication-pages.t
 import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
+import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
 import type { ReviewJournalKey, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
@@ -160,6 +162,7 @@ const schema = `
 	CREATE TABLE IF NOT EXISTS store (
 		id TEXT PRIMARY KEY,
 		singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1),
+		pin_revision INTEGER NOT NULL DEFAULT 0 CHECK (pin_revision BETWEEN 0 AND 9007199254740991),
 		catalogue_revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(32))))
 	) STRICT;
 	CREATE TABLE IF NOT EXISTS operation (
@@ -426,6 +429,30 @@ export class SqlitePublications {
 		});
 	}
 
+	activeUses(after: number, limit: number) {
+		return this.#transaction("read", () => this.#retention.activeUses(after, limit));
+	}
+
+	pinned(ref: VersionRef) {
+		return this.#transaction("read", () => this.#retention.pinned(ref));
+	}
+
+	pin(record: ActiveUseRecord, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const receipt = this.#retention.pin(record);
+			requireAuthority();
+			return receipt;
+		});
+	}
+
+	unpin(input: PinRemoval, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const receipt = this.#retention.unpin(input);
+			requireAuthority();
+			return receipt;
+		});
+	}
+
 	reference(id: string) {
 		return this.#transaction("read", () => this.#retention.reference(id));
 	}
@@ -452,6 +479,9 @@ export class SqlitePublications {
 
 	tombstone(ref: VersionRef, requireAuthority: () => void) {
 		return this.#transaction("publish", () => {
+			if (this.#retention.pinned(ref)) {
+				throw new ReferenceProtectionError("active-use", ref);
+			}
 			if (this.#committedVersion(ref)) {
 				throw new ReferenceProtectionError("published", ref);
 			}

@@ -80,6 +80,18 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 		case "appendReview": {
 			return store.appendReview(query.args[0], mutationAuthority(port));
 		}
+		case "activeUses": {
+			return store.activeUses(...query.args);
+		}
+		case "pinned": {
+			return store.pinned(...query.args);
+		}
+		case "pin": {
+			return store.pin(query.args[0], mutationAuthority(port));
+		}
+		case "unpin": {
+			return store.unpin(query.args[0], mutationAuthority(port));
+		}
 		case "reference": {
 			return store.reference(...query.args);
 		}

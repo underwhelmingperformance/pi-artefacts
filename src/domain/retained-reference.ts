@@ -4,7 +4,7 @@ import { Buffer } from "node:buffer";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BatchId, BindingId, DraftId, Generation, IdentifierTypes, VersionRef } from "../api/types.ts";
-import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
+import { fixedDataFields, InputValidationError } from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
 import { reviewOwner } from "./review-owner.ts";
 import type { ReviewOwner } from "./review-owner.ts";
@@ -52,15 +52,9 @@ export interface DurableReference {
 	readonly target: ReferenceTarget;
 }
 
-export interface RetainedReferenceLimits {
-	readonly records: number;
-	readonly snapshotBytes: number;
-	readonly namespaceEntries: number;
-}
-
 export class ReferenceLimitError extends Error {
 	override readonly name = "ReferenceLimitError";
-	readonly limit: keyof RetainedReferenceLimits | "revision";
+	readonly limit: "revision";
 	readonly maximum: number;
 	constructor(limit: ReferenceLimitError["limit"], maximum: number) {
 		super("Retained reference capacity is exhausted");
@@ -111,24 +105,6 @@ export function referenceRef(value: unknown): VersionRef {
 
 export function sameReference(left: VersionRef, right: VersionRef): boolean {
 	return left.artefactId === right.artefactId && left.version === right.version;
-}
-
-export function parseReferenceLimits(value: unknown): RetainedReferenceLimits {
-	return validateInput(() => {
-		const fields = fixedDataFields(value, [["records", "snapshotBytes", "namespaceEntries"]]);
-		const positive = (name: string): number => {
-			const limit = fields.get(name);
-			if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) {
-				throw new InputValidationError("Reference limits must be positive safe integers");
-			}
-			return limit;
-		};
-		return {
-			records: positive("records"),
-			snapshotBytes: positive("snapshotBytes"),
-			namespaceEntries: positive("namespaceEntries"),
-		};
-	});
 }
 
 export function parseReferenceOwner(value: unknown, storageId: string): ReferenceOwner {

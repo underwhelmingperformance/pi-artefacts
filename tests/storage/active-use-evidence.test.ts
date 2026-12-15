@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, cp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,6 +12,7 @@ import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReferenceConflictError } from "../../src/domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
+import type { ActiveUseRecord } from "../../src/storage/active-uses.ts";
 import { StorageIoError } from "../../src/storage/errors.ts";
 import { probeFilesystem } from "../../src/storage/filesystem.ts";
 import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
@@ -25,6 +27,7 @@ import {
 } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelope-evidence.ts";
+import { inspectPins, replacePins } from "./active-use-fixtures.ts";
 import {
 	allocateReference,
 	referenceOperation,
@@ -52,7 +55,7 @@ describe("active-use ownership and admission evidence", () => {
 			);
 			const record = { ...receipt.record, ownerNonce: randomUUID() };
 			const snapshot = { schemaVersion: 1, storageId: root.identity.storageId, revision: 1, records: [record] };
-			await writeFile(join(root.paths.activeUses, "pins.json"), JSON.stringify(snapshot), { mode: 0o600 });
+			replacePins(root, snapshot.records);
 			const names = await readdir(root.paths.leases);
 			await expect(root.run((scope) => uses.fenced(scope, (fence) => fence.reap()))).resolves.toStrictEqual({
 				revision: 1,
@@ -145,15 +148,15 @@ describe("active-use ownership and admission evidence", () => {
 					},
 				},
 			];
-			const snapshot = { schemaVersion: 1, storageId: root.identity.storageId, revision: 1, records };
-			await writeFile(join(root.paths.activeUses, "pins.json"), JSON.stringify(snapshot), { mode: 0o600 });
+			const snapshot = { schemaVersion: 1, storageId: root.identity.storageId, revision: 2, records };
+			replacePins(root, snapshot.records);
 			await root.close();
 			const restarted = await StoreRoot.open(root.path);
 			try {
 				await expect(probeExistingRuntimeLease(restarted.paths.leases, root.leaseId)).resolves.toBe("free");
 				await expect(
-					restarted.run((scope) => new ActiveUses(restarted).fenced(scope, (fence) => fence.reap())),
-				).resolves.toStrictEqual({ revision: 1, removed: [] });
+					restarted.run((scope) => new ActiveUses(restarted).fenced(scope, (fence) => fence.reap(0, 1))),
+				).resolves.toStrictEqual({ revision: 2, removed: [], next: 1 });
 				await expect(
 					restarted.run((scope) => new ActiveUses(restarted).fenced(scope, (fence) => fence.inspect())),
 				).resolves.toStrictEqual(snapshot);
@@ -186,6 +189,59 @@ describe("active-use ownership and admission evidence", () => {
 		});
 	});
 
+	it.each([
+		{ kind: "release", request: (record: ActiveUseRecord) => ({ kind: "release", id: record.id, record }) },
+		{ kind: "reap", request: (record: ActiveUseRecord) => ({ kind: "reap", records: [record] }) },
+	])("rejects a detached $kind request from another live runtime", async ({ request }) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const owner = new ActiveUses(root);
+			const other = await StoreRoot.open(root.path);
+			try {
+				await root.run((admission) =>
+					owner.use(admission, version.ref, async (record) => {
+						const before = await other.run((scope) => new ActiveUses(other).fenced(scope, (fence) => fence.inspect()));
+						const [copy] = before.records;
+						assert.ok(copy);
+						expect(copy).toStrictEqual(record);
+						const detached = request(copy);
+						await expect(
+							other.run(async (scope) => {
+								const store = other.publications(scope);
+								await Reflect.apply(store.unpin.bind(store), undefined, [detached]);
+							}),
+						).rejects.toStrictEqual(new InputValidationError("Expected an authorised pin mutation."));
+						expect(inspectPins(root)).toStrictEqual(before);
+					}),
+				);
+			} finally {
+				await other.close();
+			}
+		});
+	});
+
+	it.each(["$.ref.artefactId", "$.ref.version", "$.id", "$.ownerNonce"])(
+		"rejects changes to a pin's %s",
+		async (field) => {
+			await withReferenceStore(async (root) => {
+				const { version } = await seedReferenceVersion(root);
+				const uses = new ActiveUses(root);
+				await root.run((scope) =>
+					uses.use(scope, version.ref, async () => {
+						const before = inspectPins(root);
+						using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+						const update = database.prepare("UPDATE active_use SET record = json_set(record, ?, ?)");
+						expect(() => update.run(field, 123)).toThrow("Active-use pins are immutable");
+						await expect(
+							root.run((child) => uses.fenced(child, (fence) => fence.assertUnpinned(version.ref))),
+						).rejects.toStrictEqual(new ReferenceProtectionError("active-use", version.ref));
+						expect(inspectPins(root)).toStrictEqual(before);
+					}),
+				);
+			});
+		},
+	);
+
 	it("refuses release when the same pin identity contains another runtime's ownership", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
@@ -200,7 +256,7 @@ describe("active-use ownership and admission evidence", () => {
 					revision: 1,
 					records: [{ ...receipt.record, ownerNonce: other.leaseId }],
 				};
-				await writeFile(join(root.paths.activeUses, "pins.json"), JSON.stringify(snapshot), { mode: 0o600 });
+				replacePins(root, snapshot.records);
 				await expect(root.run((scope) => uses.fenced(scope, (fence) => fence.release(pin)))).rejects.toStrictEqual(
 					new ReferenceConflictError(pin.id),
 				);
@@ -231,18 +287,21 @@ describe("active-use ownership and admission evidence", () => {
 				ref: version.ref,
 				libraryBundleId: version.libraryBundleId,
 			};
-			const before = JSON.stringify({
-				schemaVersion: 1,
-				storageId: root.identity.storageId,
-				revision: 1,
-				records: [record],
+			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+			const before = JSON.stringify(record);
+			const uses = new ActiveUses(root);
+			await root.run((scope) => uses.fenced(scope, (fence) => fence.acquire(uses.prepare(version.ref))));
+			const checksum = createHash("sha256")
+				.update(JSON.stringify([root.identity.storageId, "active_use", 1, before]))
+				.digest("hex");
+			database.exec("DELETE FROM active_use");
+			database.prepare("INSERT INTO active_use(revision, record, checksum) VALUES (1, ?, ?)").run(before, checksum);
+			await expect(root.run((scope) => uses.fenced(scope, (fence) => fence.reap()))).rejects.toMatchObject({
+				name: "StorageRecordError",
+				record: "retained references",
+				cause: { cause: { cause: { message: cause } } },
 			});
-			const path = join(root.paths.activeUses, "pins.json");
-			await writeFile(path, before, { mode: 0o600 });
-			await expect(
-				root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.reap())),
-			).rejects.toStrictEqual(new StorageRecordError("active uses", new InputValidationError(cause)));
-			await expect(readFile(path, "utf8")).resolves.toBe(before);
+			expect(database.prepare("SELECT record FROM active_use").get()?.["record"]).toBe(before);
 		});
 	});
 
@@ -275,7 +334,12 @@ describe("active-use ownership and admission evidence", () => {
 				),
 			);
 			await expect(readdir(root.versionPath(version.ref))).resolves.toStrictEqual(names);
-			await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+			expect(inspectPins(root)).toStrictEqual({
+				schemaVersion: 1,
+				storageId: root.identity.storageId,
+				revision: 0,
+				records: [],
+			});
 		});
 	});
 
@@ -318,7 +382,12 @@ describe("active-use ownership and admission evidence", () => {
 			await expect(root.run((scope) => new ActiveUses(root).use(scope, ref, async () => {}))).rejects.toStrictEqual(
 				new PublishedReferenceMissingError(ref),
 			);
-			await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+			expect(inspectPins(root)).toStrictEqual({
+				schemaVersion: 1,
+				storageId: root.identity.storageId,
+				revision: 0,
+				records: [],
+			});
 		});
 	});
 
@@ -355,7 +424,12 @@ describe("active-use ownership and admission evidence", () => {
 				await expect(
 					root.run((scope) => new ActiveUses(root).use(scope, version.ref, async () => {})),
 				).rejects.toStrictEqual(expected);
-				await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+				expect(inspectPins(root)).toStrictEqual({
+					schemaVersion: 1,
+					storageId: root.identity.storageId,
+					revision: 0,
+					records: [],
+				});
 			});
 		},
 	);
@@ -371,18 +445,13 @@ describe("active-use ownership and admission evidence", () => {
 			try {
 				await Promise.all(leases.map((lease) => lease.close()));
 				const records = await Promise.all(
-					leases.map(async (lease) => ({
-						...receipt.record,
-						id: randomUUID(),
-						ownerNonce: lease.id,
-						ownerFile: await readExistingRuntimeLeaseIdentity(root.paths.leases, lease.id),
-					})),
+					leases.map(async (lease) => {
+						const ownerFile = await readExistingRuntimeLeaseIdentity(root.paths.leases, lease.id);
+						assert.ok(ownerFile);
+						return { ...receipt.record, id: randomUUID(), ownerNonce: lease.id, ownerFile };
+					}),
 				);
-				await writeFile(
-					join(root.paths.activeUses, "pins.json"),
-					JSON.stringify({ schemaVersion: 1, storageId: root.identity.storageId, revision: 1, records }),
-					{ mode: 0o600 },
-				);
+				replacePins(root, records);
 				const names = await readdir(root.paths.leases);
 				let attempts = 0;
 				const probe = new KernelLocks(probeFilesystem, {
@@ -395,7 +464,7 @@ describe("active-use ownership and admission evidence", () => {
 					new ActiveUses(root, { probe }).fenced(scope, (fence) => fence.reap()),
 				);
 				expect({ reaped, attempts, names: await readdir(root.paths.leases) }).toStrictEqual({
-					reaped: { revision: 2, removed: records },
+					reaped: { revision: 65, removed: records },
 					attempts: 64,
 					names,
 				});

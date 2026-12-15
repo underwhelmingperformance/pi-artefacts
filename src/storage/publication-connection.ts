@@ -17,6 +17,8 @@ import { ReviewConflictError } from "../domain/review-journal.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, parseOperationKey } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
+import { consumePinDecision } from "./active-uses.ts";
+import type { PinDecision } from "./active-uses.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause, PublicationFailurePersistenceError, StorageIoError } from "./errors.ts";
@@ -264,6 +266,28 @@ class PublicationQueries {
 		return this.#send<"appendReview">(() => ({
 			query: { method: "appendReview", args: [input] },
 			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
+	activeUses(...args: Queries["activeUses"]["args"]): Promise<Result<"activeUses">> {
+		return this.#send<"activeUses">(() => ({ query: { method: "activeUses", args } }));
+	}
+
+	pinned(...args: Queries["pinned"]["args"]): Promise<Result<"pinned">> {
+		return this.#send<"pinned">(() => ({ query: { method: "pinned", args } }));
+	}
+
+	pin(decision: PinDecision<Queries["pin"]["args"][0]>): Promise<Result<"pin">> {
+		return this.#send<"pin">(() => ({
+			query: { method: "pin", args: [consumePinDecision(decision)] },
+			handler: { kind: "mutation", requireAuthority: undefined },
+		}));
+	}
+
+	unpin(decision: PinDecision<Queries["unpin"]["args"][0]>): Promise<Result<"unpin">> {
+		return this.#send<"unpin">(() => ({
+			query: { method: "unpin", args: [consumePinDecision(decision)] },
+			handler: { kind: "mutation", requireAuthority: undefined },
 		}));
 	}
 

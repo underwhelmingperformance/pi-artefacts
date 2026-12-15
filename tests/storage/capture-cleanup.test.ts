@@ -1281,7 +1281,7 @@ describe("retired COPY capture cleanup", () => {
 			const view = async () => ({
 				artefacts: await draftTree(root.paths.artefacts),
 				references: await root.run((admission) => references.run(admission, (fence) => fence.inspect())),
-				active: await draftTree(root.paths.activeUses),
+				active: await root.run((admission) => new ActiveUses(root).fenced(admission, (fence) => fence.inspect())),
 				drafts: await draftTree(root.paths.drafts),
 				catalogue: await viewCatalogue(root),
 			});

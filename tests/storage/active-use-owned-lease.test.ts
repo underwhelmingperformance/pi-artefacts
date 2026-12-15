@@ -1,4 +1,4 @@
-import { open, readdir } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { probeExistingRuntimeLease, readExistingRuntimeLeaseIdentity } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { inspectPins } from "./active-use-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 class OwnDescriptorFaultError extends Error {
@@ -123,7 +124,12 @@ describe("active-use original native lease evidence", () => {
 						root.run((scope) => pinAttempt(new ActiveUses(root), scope, version.ref, kind)),
 					).rejects.toStrictEqual(new RuntimeLeaseEvidenceUnavailableError());
 					await expect(root.run(() => Promise.resolve("generic admission"))).resolves.toBe("generic admission");
-					await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+					expect(inspectPins(root)).toStrictEqual({
+						schemaVersion: 1,
+						storageId: root.identity.storageId,
+						revision: 0,
+						records: [],
+					});
 				} finally {
 					await root.close();
 				}

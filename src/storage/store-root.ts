@@ -70,7 +70,6 @@ export interface StorePaths {
 	readonly drafts: string;
 	readonly libraries: string;
 	readonly operations: string;
-	readonly activeUses: string;
 	readonly exports: string;
 	readonly caches: string;
 	readonly temporary: string;
@@ -107,7 +106,6 @@ function storePaths(root: string): StorePaths {
 		drafts: join(root, "drafts"),
 		libraries: join(root, "libraries"),
 		operations: join(root, "operations"),
-		activeUses: join(root, "active-uses"),
 		exports: join(root, "exports"),
 		caches: join(root, "caches"),
 		temporary: join(root, "temporary"),

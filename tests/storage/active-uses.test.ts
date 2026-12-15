@@ -56,6 +56,54 @@ describe("lease-owned active uses", () => {
 		});
 	});
 
+	it("checks active use inside the database tombstone transaction", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			await root.run((scope) =>
+				new ActiveUses(root).use(scope, version.ref, async () => {
+					await expect(root.run((child) => root.publications(child).tombstone(version.ref))).rejects.toStrictEqual(
+						new ReferenceProtectionError("active-use", version.ref),
+					);
+				}),
+			);
+		});
+	});
+
+	it("pages inspection and reaping by acquisition revision across released pins", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const uses = new ActiveUses(root);
+			const [firstRecord, lastRecord] = await root.run((scope) =>
+				uses.fenced(scope, async (fence) => {
+					const first = await fence.acquire(uses.prepare(version.ref));
+					const middle = uses.prepare(version.ref);
+					await fence.acquire(middle);
+					await fence.release(middle);
+					const last = await fence.acquire(uses.prepare(version.ref));
+					const page = await fence.inspect(0, 1);
+					const identity = { schemaVersion: 1, storageId: root.identity.storageId, revision: 4 };
+					expect(page).toStrictEqual({ ...identity, records: [first.record], next: 1 });
+					await expect(fence.inspect(page.next, 1)).resolves.toStrictEqual({ ...identity, records: [last.record] });
+					return [first.record, last.record] as const;
+				}),
+			);
+			await root.close();
+			const restarted = await StoreRoot.open(root.path);
+			try {
+				await restarted.run((scope) =>
+					new ActiveUses(restarted).fenced(scope, async (fence) => {
+						const page = await fence.reap(0, 1);
+						expect(page).toStrictEqual({ revision: 5, removed: [firstRecord], next: 1 });
+						await expect(fence.reap(page.next, 1)).resolves.toStrictEqual({ revision: 6, removed: [lastRecord] });
+						await fence.assertUnpinned(version.ref);
+					}),
+				);
+			} finally {
+				await restarted.close();
+			}
+		});
+	});
+
 	it("skips uncommitted versions when the reader requests a predecessor", async () => {
 		await withReferenceStore(async (root) => {
 			const first = await seedReferenceVersion(root, "first");

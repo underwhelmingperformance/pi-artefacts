@@ -607,7 +607,6 @@ describe("admitted store roots", () => {
 		"operations",
 		"leases",
 		"libraries",
-		"active-uses",
 		"drafts",
 		"temporary",
 		"trash",
@@ -659,7 +658,7 @@ describe("admitted store roots", () => {
 		},
 	);
 
-	it.each(Array.from({ length: 14 }, (_value, index) => index))(
+	it.each(Array.from({ length: 13 }, (_value, index) => index))(
 		"recovers partial directory initialisation after %i managed directories with its installed identity",
 		async (count) => {
 			await temporaryDirectory(async (directory) => {
@@ -672,7 +671,6 @@ describe("admitted store roots", () => {
 					"drafts",
 					"libraries",
 					"operations",
-					"active-uses",
 					"exports",
 					"caches",
 					"temporary",
@@ -690,38 +688,6 @@ describe("admitted store roots", () => {
 			});
 		},
 	);
-
-	it("adds the private active-use namespace to an existing identified store without replacing identity", async () => {
-		await temporaryDirectory(async (directory) => {
-			const root = await StoreRoot.open(directory);
-			const { identity } = root;
-			await root.close();
-			await rm(root.paths.activeUses, { recursive: true });
-			const restarted = await StoreRoot.open(directory);
-			try {
-				const info = await stat(restarted.paths.activeUses);
-				expect({
-					identity: restarted.identity,
-					mode: info.mode & 0o777,
-					files: await readdir(restarted.paths.activeUses),
-				}).toStrictEqual({ identity, mode: 0o700, files: [] });
-			} finally {
-				await restarted.close();
-			}
-		});
-	});
-
-	it("rejects active-use data without an identity instead of adopting a partial store", async () => {
-		await temporaryDirectory(async (directory) => {
-			await mkdir(join(directory, "active-uses"), { mode: 0o700 });
-			await writeFile(join(directory, "active-uses", "pins.json"), "preserve", { mode: 0o600 });
-			const canonical = await realpath(directory);
-			await expect(StoreRoot.open(directory)).rejects.toStrictEqual(
-				new UnsafeStoreEntryError(join(canonical, "active-uses")),
-			);
-			await expect(readFile(join(directory, "active-uses", "pins.json"), "utf8")).resolves.toBe("preserve");
-		});
-	});
 
 	it("retries a failed identity installation without replacing its bootstrap lock inode", async () => {
 		await temporaryDirectory(async (directory) => {

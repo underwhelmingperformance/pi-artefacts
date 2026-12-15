@@ -11,6 +11,7 @@ import type { ArtefactSummary, BindingReceipt } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
+import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
 import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import { LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
@@ -503,7 +504,7 @@ async function verifyTextSearchRace(change: "head" | "metadata" | "cancel") {
 	const [result] = await observed;
 	assert.ok(result?.status === "rejected");
 	expect(result.reason).toBeInstanceOf(change === "cancel" ? LockCancelledError : CatalogueCursorError);
-	const pins: unknown = JSON.parse(await readFile(join(root.paths.activeUses, "pins.json"), "utf8"));
+	const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
 	expect(pins).toStrictEqual({ schemaVersion: 1, storageId: root.identity.storageId, revision: 2, records: [] });
 	await expect(
 		client.list({ scope: "global", query: change === "head" ? "replacement" : "content" }),

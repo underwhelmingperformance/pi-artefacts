@@ -2592,7 +2592,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 	});
 
 	it("classifies retained-reference exhaustion as a non-retryable limit with the operation identity", async () => {
-		const exhausted = new ReferenceLimitError("records", 1);
+		const exhausted = new ReferenceLimitError("revision", Number.MAX_SAFE_INTEGER);
 		const value = await fixture({ client: (client) => ({ ...client, attach: () => Promise.reject(exhausted) }) });
 		const output = await value.dispatch({
 			id: "retention-limit",

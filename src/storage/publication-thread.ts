@@ -33,6 +33,8 @@ export type Queries = {
 			| "completeCaptureCleanup"
 			| "replaceExactReviewDraft"
 			| "appendReview"
+			| "pin"
+			| "unpin"
 			| "retain"
 			| "tombstone"
 			? readonly [Parameters<SqlitePublications[Method]>[0]]

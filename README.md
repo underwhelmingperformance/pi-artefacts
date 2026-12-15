@@ -320,8 +320,8 @@ value to `inspect` under the same lock to read another page.
 ## Lease-owned active uses
 
 `ActiveUses` in `src/storage/active-uses.ts` protects an exact published version and its recorded library bundle
-dependency, including non-head versions. It records temporary pins in `active-uses/pins.json`. Each record includes the
-checked storage identity, a stable unique pin ID and the raw runtime process-instance nonce. It also records the
+dependency, including non-head versions. SQLite indexes temporary pins by ID, version and owner. Each record includes
+the checked storage identity, a stable unique pin ID and the raw runtime process-instance nonce. It also records the
 original lease device/inode as checked decimal strings, preserving native integer precision. Native acquisition captures
 that identity from the descriptor that actually acquired the lock; RuntimeLease retains a detached immutable copy. Pin
 acquisition compares the current pathname with that original evidence and rejects replacement, including replacement
@@ -355,7 +355,7 @@ preserves pin evidence; failures preserve actual error causes.
 
 For storage protocol integration, `prepare(ref)` creates a private-branded runtime/store-bound capability, and
 `fenced(admission, callback)` exposes sequential scoped `acquire`, `release`, `inspect`, `reap` and `assertUnpinned`
-methods. Exact acquisition and release replay without consuming capacity. Capabilities cannot be reconstructed from
+methods. Repeating an acquisition or release leaves the revision unchanged. Capabilities cannot be reconstructed from
 detached inspection records; release checks the entire original record and removes only that pin. Low-level callers must
 keep their lifetime admission active through use and release. Do not reacquire the fence or enter lifetime admission
 from a closing callback. Deletion guards authorise only the remainder of that same native fence acquisition, never later
@@ -372,18 +372,10 @@ evidence is point-in-time, not permanent ownership: inspection, probes and atomi
 every new runtime uses a fresh nonce. No PID, age, heartbeat or timeout establishes owner death. Paused processes retain
 their native locks. Production never unlinks or replaces native lock files, and reaping never mutates durable history.
 
-The active pin file defaults to 4096 records and 8 MiB of UTF-8 JSON. Its directory permits 64 entries by default.
-Configure the same limits for pin writers and deletion checks.
-
-```ts
-const pins = { records: 4097, snapshotBytes: 9_437_184, namespaceEntries: 66 };
-const active = new ActiveUses(root, { limits: pins });
-const references = new RetainedReferences(root, { activeUseLimits: pins });
-```
-
-Replacing the pin file needs space for a temporary file in the same directory. If a limit prevents a write, the existing
-pins remain in force. A deletion check can observe the release of an abandoned pin only after an atomic replacement of
-the file.
+Both `inspect(after, limit)` and `reap(after, limit)` read up to 128 pins in acquisition order. Omit both arguments to
+start at the first pin. Pass `next` as `after` under the same fence until the result omits `next`. Reaping checks for
+conflicting lease identities across all pages and removes each page of abandoned pins in a single transaction. A
+deletion check sees the release only after that transaction commits.
 
 ## Publication operation inspection
 

@@ -1,25 +1,16 @@
 import { randomUUID } from "node:crypto";
 
 import type { VersionRef } from "../api/types.ts";
-import type { ActiveUseRecord, ActiveUseSnapshot } from "../domain/active-use.ts";
-import { validateInput } from "../domain/input-errors.ts";
-import {
-	parseReferenceLimits,
-	ReferenceConflictError,
-	ReferenceLimitError,
-	referenceRef,
-	sameReference,
-} from "../domain/retained-reference.ts";
-import type { RetainedReferenceLimits } from "../domain/retained-reference.ts";
+import type { ActiveUseRecord, ActiveUsePage } from "../domain/active-use.ts";
+import { InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { ReferenceConflictError, referenceRef } from "../domain/retained-reference.ts";
 import { sameRuntimeLeaseFile } from "../domain/runtime-lease.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
-import { ActiveUseRecords, assertNotTombstoned, DEFAULT_ACTIVE_USE_LIMITS } from "./active-use-records.ts";
-import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { errorCause, ExistingLockIdentityMismatchError } from "./errors.ts";
 import { KernelLocks, runIoScope } from "./kernel-lock.ts";
 import type { ExistingLockProbe, LockOptions, LockScope } from "./kernel-lock.ts";
 import { referenceFailure, referenceOptions, runReferenceFence, withReferenceMethods } from "./reference-fence.ts";
-import { ReferenceProtectionError } from "./reference-protection.ts";
+import { assertUnpinned, assertNotTombstoned } from "./reference-protection.ts";
 import { checkedSelectedPublishedReferenceEvidence } from "./retained-reference-metadata.ts";
 import {
 	probeExistingRuntimeLease,
@@ -27,10 +18,11 @@ import {
 	verifyRuntimeLeaseIdentity,
 } from "./runtime-lease.ts";
 import { mapDrained } from "./sealed-tree-io.ts";
+import { REFERENCE_PAGE_SIZE } from "./sqlite-references.ts";
+import type { PinRemoval } from "./sqlite-references.ts";
 import type { StoreRoot } from "./store-root.ts";
 
-export { DEFAULT_ACTIVE_USE_LIMITS } from "./active-use-records.ts";
-export type { ActiveUseRecord, ActiveUseSnapshot } from "../domain/active-use.ts";
+export type { ActiveUseRecord, ActiveUsePage } from "../domain/active-use.ts";
 
 const pinBrand: unique symbol = Symbol("active-use");
 export interface ActiveUsePin {
@@ -45,6 +37,28 @@ interface PinState {
 }
 const pins = new WeakMap<ActiveUsePin, PinState>();
 
+const decisionBrand: unique symbol = Symbol("pin-decision");
+
+export interface PinDecision<Request> {
+	readonly [decisionBrand]: true;
+	readonly request: Request;
+}
+
+const decisions = new WeakSet<PinDecision<unknown>>();
+
+function authorise<Request>(request: Request): PinDecision<Request> {
+	const decision = Object.freeze({ [decisionBrand]: true as const, request });
+	decisions.add(decision);
+	return decision;
+}
+
+export function consumePinDecision<Request>(decision: PinDecision<Request>): Request {
+	if (!decisions.delete(decision)) {
+		throw new InputValidationError("Expected an authorised pin mutation.");
+	}
+	return decision.request;
+}
+
 export interface ActiveUseReceipt {
 	readonly revision: number;
 	readonly record: ActiveUseRecord;
@@ -55,17 +69,21 @@ interface ActiveUseAdmission {
 	readonly previousRef: VersionRef | undefined;
 }
 
+interface ReapedPins {
+	readonly revision: number;
+	readonly removed: readonly ActiveUseRecord[];
+	readonly next?: number;
+}
+
 export interface ActiveUseFence {
 	readonly acquire: (pin: ActiveUsePin) => Promise<ActiveUseReceipt>;
 	readonly release: (pin: ActiveUsePin) => Promise<{ readonly revision: number }>;
-	readonly inspect: () => Promise<ActiveUseSnapshot>;
+	readonly inspect: (after?: number, limit?: number) => Promise<ActiveUsePage>;
 	readonly assertUnpinned: (ref: unknown) => Promise<void>;
-	readonly reap: () => Promise<{ readonly revision: number; readonly removed: readonly ActiveUseRecord[] }>;
+	readonly reap: (after?: number, limit?: number) => Promise<ReapedPins>;
 }
 
 export interface ActiveUseOptions {
-	readonly limits?: RetainedReferenceLimits;
-	readonly io?: AtomicFileIo;
 	readonly probe?: ExistingLockProbe;
 }
 
@@ -77,14 +95,10 @@ export interface ActiveUseOptions {
  */
 export class ActiveUses {
 	readonly #root: StoreRoot;
-	readonly #limits: RetainedReferenceLimits;
-	readonly #records: ActiveUseRecords;
 	readonly #probe: ExistingLockProbe;
 
 	constructor(root: StoreRoot, options: ActiveUseOptions = {}) {
 		this.#root = root;
-		this.#limits = parseReferenceLimits(options.limits ?? DEFAULT_ACTIVE_USE_LIMITS);
-		this.#records = new ActiveUseRecords(root, this.#limits, options.io);
 		this.#probe = options.probe ?? new KernelLocks();
 	}
 
@@ -162,9 +176,11 @@ export class ActiveUses {
 									return receipt;
 								}),
 							release: (pin: ActiveUsePin) => invoke((methodScope) => this.#release(pin, methodScope)),
-							inspect: () => invoke((methodScope) => this.#records.read(methodScope)),
+							inspect: (after = 0, limit = REFERENCE_PAGE_SIZE) =>
+								invoke((methodScope) => this.#root.publications(methodScope).activeUses(after, limit)),
 							assertUnpinned: (ref: unknown) => invoke((methodScope) => this.#assertUnpinned(ref, methodScope)),
-							reap: () => invoke((methodScope) => this.#reap(methodScope)),
+							reap: (after = 0, limit = REFERENCE_PAGE_SIZE) =>
+								invoke((methodScope) => this.#reap(methodScope, after, limit)),
 						}),
 					use,
 				),
@@ -180,18 +196,10 @@ export class ActiveUses {
 		return state;
 	}
 
-	#next(revision: number): number {
-		if (revision === Number.MAX_SAFE_INTEGER) {
-			throw new ReferenceLimitError("revision", Number.MAX_SAFE_INTEGER);
-		}
-		return revision + 1;
-	}
-
 	async #acquire(pin: ActiveUsePin, scope: LockScope): Promise<ActiveUseAdmission> {
 		const own = this.#pin(pin);
 		const ownerFile = this.#root.leaseFileIdentity;
 		await verifyRuntimeLeaseIdentity(this.#root.paths.leases, this.#root.leaseId, ownerFile);
-		const snapshot = await this.#records.read(scope);
 		await assertNotTombstoned(this.#root, own.ref, scope);
 		const { version, previousRef } = await checkedSelectedPublishedReferenceEvidence(this.#root, own.ref, scope);
 		const record: ActiveUseRecord = {
@@ -205,47 +213,22 @@ export class ActiveUses {
 		if (own.record && JSON.stringify(own.record) !== JSON.stringify(record)) {
 			throw new ReferenceConflictError(pin.id);
 		}
-		const existing = snapshot.records.find((entry) => entry.id === pin.id);
-		if (existing) {
-			if (JSON.stringify(existing) !== JSON.stringify(record)) {
-				throw new ReferenceConflictError(pin.id);
-			}
-			own.record = record;
-			return { receipt: { revision: snapshot.revision, record: existing }, previousRef };
-		}
-		if (snapshot.records.length >= this.#limits.records) {
-			throw new ReferenceLimitError("records", this.#limits.records);
-		}
-		const revision = this.#next(snapshot.revision);
 		own.record = record;
-		await this.#records.write({ ...snapshot, revision, records: [...snapshot.records, record] }, scope);
-		return { receipt: { revision, record: structuredClone(record) }, previousRef };
+		const receipt = await this.#root.publications(scope).pin(authorise(record));
+		return { receipt, previousRef };
 	}
 
 	async #release(pin: ActiveUsePin, scope: LockScope): Promise<{ readonly revision: number }> {
-		const own = this.#pin(pin);
-		const snapshot = await this.#records.read(scope);
-		const existing = snapshot.records.find((entry) => entry.id === pin.id);
-		if (!existing) {
-			return { revision: snapshot.revision };
-		}
-		if (!own.record || JSON.stringify(existing) !== JSON.stringify(own.record)) {
-			throw new ReferenceConflictError(pin.id);
-		}
-		const revision = this.#next(snapshot.revision);
-		await this.#records.write(
-			{ ...snapshot, revision, records: snapshot.records.filter((entry) => entry.id !== pin.id) },
-			scope,
-		);
+		const { record } = this.#pin(pin);
+		const { revision } = await this.#root
+			.publications(scope)
+			.unpin(authorise<PinRemoval>({ kind: "release", id: pin.id, record }));
 		return { revision };
 	}
 
 	async #assertUnpinned(input: unknown, scope: LockScope): Promise<void> {
 		const ref = validateInput(() => referenceRef(input));
-		const snapshot = await this.#records.read(scope);
-		if (snapshot.records.some((record) => sameReference(record.ref, ref))) {
-			throw new ReferenceProtectionError("active-use", ref);
-		}
+		await assertUnpinned(this.#root, ref, scope);
 	}
 
 	async #freeOwner(nonce: string, expected: RuntimeLeaseFileIdentity | undefined): Promise<readonly string[]> {
@@ -271,12 +254,13 @@ export class ActiveUses {
 		return after && sameRuntimeLeaseFile(after, expected) ? [nonce] : [];
 	}
 
-	async #reap(scope: LockScope): Promise<{ readonly revision: number; readonly removed: readonly ActiveUseRecord[] }> {
-		const snapshot = await this.#records.read(scope);
+	async #reap(scope: LockScope, after: number, limit: number): Promise<ReapedPins> {
+		const database = this.#root.publications(scope);
+		const page = await database.activeUses(after, limit);
 		// Strict acquisition is point-in-time evidence. The fence excludes concurrent pin admission and deletion,
 		// and runtime nonces are never reused; no result is cached across fence acquisitions.
 		const owners = new Map<string, RuntimeLeaseFileIdentity | undefined>();
-		for (const record of snapshot.records) {
+		for (const record of page.records) {
 			const prior = owners.get(record.ownerNonce);
 			if (!owners.has(record.ownerNonce)) {
 				owners.set(record.ownerNonce, record.ownerFile);
@@ -286,15 +270,11 @@ export class ActiveUses {
 		}
 		const results = await mapDrained([...owners], ([nonce, expected]) => this.#freeOwner(nonce, expected));
 		const free = new Set(results.flat());
-		const removed = snapshot.records.filter((record) => free.has(record.ownerNonce));
-		if (removed.length === 0) {
-			return { revision: snapshot.revision, removed };
-		}
-		const revision = this.#next(snapshot.revision);
-		await this.#records.write(
-			{ ...snapshot, revision, records: snapshot.records.filter((record) => !free.has(record.ownerNonce)) },
-			scope,
-		);
-		return { revision, removed };
+		const records = page.records.filter((record) => free.has(record.ownerNonce));
+		const receipt =
+			records.length === 0
+				? { revision: page.revision, removed: [] }
+				: await database.unpin(authorise<PinRemoval>({ kind: "reap", records }));
+		return page.next === undefined ? receipt : { ...receipt, next: page.next };
 	}
 }

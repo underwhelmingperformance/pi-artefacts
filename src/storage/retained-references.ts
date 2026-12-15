@@ -1,17 +1,10 @@
 import { fixedDataFields, validateInput } from "../domain/input-errors.ts";
 import { parseLibraryBundleId } from "../domain/library-bundle.ts";
-import {
-	parseReferenceLimits,
-	parseReferenceOwner,
-	referenceRef,
-	referenceText,
-} from "../domain/retained-reference.ts";
-import type { RetainedReferenceLimits } from "../domain/retained-reference.ts";
+import { parseReferenceOwner, referenceRef, referenceText } from "../domain/retained-reference.ts";
 import { parseOperationKey } from "../domain/storage-model.ts";
-import { assertNoActiveUses, assertNotTombstoned, DEFAULT_ACTIVE_USE_LIMITS } from "./active-use-records.ts";
 import type { LockOptions, LockScope } from "./kernel-lock.ts";
 import { referenceOptions, runReferenceFence, withReferenceMethods } from "./reference-fence.ts";
-import { ReferenceProtectionError } from "./reference-protection.ts";
+import { ReferenceProtectionError, assertUnpinned, assertNotTombstoned } from "./reference-protection.ts";
 import {
 	checkedPublishedReference,
 	checkPermanentReferenceClaim,
@@ -23,7 +16,7 @@ import type { ReferencePage, ReferenceReceipt, TombstonePage, TombstoneReceipt }
 import type { StoreRoot } from "./store-root.ts";
 
 export { ReferenceConflictError, ReferenceLimitError } from "../domain/retained-reference.ts";
-export type { DurableReference, ReferenceOwner, RetainedReferenceLimits } from "../domain/retained-reference.ts";
+export type { DurableReference, ReferenceOwner } from "../domain/retained-reference.ts";
 
 export { ReferenceProtectionError } from "./reference-protection.ts";
 
@@ -44,10 +37,6 @@ export interface ReferenceFence {
 	readonly tombstoneUnretained: (ref: unknown) => Promise<TombstoneReceipt>;
 }
 
-export interface RetainedReferencesOptions {
-	readonly activeUseLimits?: RetainedReferenceLimits;
-}
-
 /**
  * Acquire operation, reference fence, binding and artefact locks in that order, omitting unused locks. Supply the existing
  * store admission; never reacquire this fence or an already-owned artefact lock. Methods are sequential within
@@ -57,11 +46,9 @@ export interface RetainedReferencesOptions {
  */
 export class RetainedReferences {
 	readonly #root: StoreRoot;
-	readonly #activeUseLimits: RetainedReferenceLimits;
 
-	constructor(root: StoreRoot, options: RetainedReferencesOptions = {}) {
+	constructor(root: StoreRoot) {
 		this.#root = root;
-		this.#activeUseLimits = parseReferenceLimits(options.activeUseLimits ?? DEFAULT_ACTIVE_USE_LIMITS);
 	}
 
 	run<Value>(
@@ -170,7 +157,7 @@ export class RetainedReferences {
 		if (existing) {
 			return existing;
 		}
-		await assertNoActiveUses(this.#root, ref, scope, this.#activeUseLimits);
+		await assertUnpinned(this.#root, ref, scope);
 		const claim = await readPermanentReferenceClaim(this.#root, ref, scope);
 		if (await store.publishedReference(ref)) {
 			throw new ReferenceProtectionError("published", ref);

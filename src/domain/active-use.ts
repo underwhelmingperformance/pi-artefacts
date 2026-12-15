@@ -1,13 +1,12 @@
 /// <reference lib="esnext.error" />
 
 import type { VersionRef } from "../api/types.ts";
-import { arrayValues, fixedDataFields, InputValidationError } from "./input-errors.ts";
+import { fixedDataFields, InputValidationError } from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
 import { ReferenceLimitError, referenceRef } from "./retained-reference.ts";
 import { parseRuntimeLeaseFileIdentity } from "./runtime-lease.ts";
 import type { RuntimeLeaseFileIdentity } from "./runtime-lease.ts";
 import { StorageRecordError } from "./storage-errors.ts";
-import { decodeStorageIdentity } from "./storage-model.ts";
 
 export interface ActiveUseRecord {
 	readonly id: string;
@@ -18,11 +17,12 @@ export interface ActiveUseRecord {
 	readonly libraryBundleId: string;
 }
 
-export interface ActiveUseSnapshot {
+export interface ActiveUsePage {
 	readonly schemaVersion: 1;
 	readonly storageId: string;
 	readonly revision: number;
 	readonly records: readonly ActiveUseRecord[];
+	readonly next?: number;
 }
 
 export function activeUseNonce(value: unknown): string {
@@ -32,44 +32,20 @@ export function activeUseNonce(value: unknown): string {
 	return value;
 }
 
-export function decodeActiveUses(value: unknown, storageId: string, maximum: number): ActiveUseSnapshot {
+export function decodeActiveUse(value: unknown, storageId: string): ActiveUseRecord {
 	try {
-		const fields = fixedDataFields(value, [["schemaVersion", "storageId", "revision", "records"]]);
-		const identity = decodeStorageIdentity({
-			schemaVersion: fields.get("schemaVersion"),
-			storageId: fields.get("storageId"),
-		});
-		const revision = fields.get("revision");
-		if (
-			identity.storageId !== storageId ||
-			typeof revision !== "number" ||
-			!Number.isSafeInteger(revision) ||
-			revision < 0
-		) {
-			throw new InputValidationError("Invalid active-use snapshot identity or revision");
+		const record = fixedDataFields(value, [["id", "storageId", "ownerNonce", "ownerFile", "ref", "libraryBundleId"]]);
+		if (record.get("storageId") !== storageId) {
+			throw new InputValidationError("Pin belongs to another store");
 		}
-		const records = arrayValues(fields.get("records"), Number.MAX_SAFE_INTEGER, (length) => {
-			if (length > maximum) {
-				throw new ReferenceLimitError("records", maximum);
-			}
-		}).map((entry): ActiveUseRecord => {
-			const record = fixedDataFields(entry, [["id", "storageId", "ownerNonce", "ownerFile", "ref", "libraryBundleId"]]);
-			if (record.get("storageId") !== storageId) {
-				throw new InputValidationError("Pin belongs to another store");
-			}
-			return {
-				id: activeUseNonce(record.get("id")),
-				storageId,
-				ownerNonce: activeUseNonce(record.get("ownerNonce")),
-				ownerFile: parseRuntimeLeaseFileIdentity(record.get("ownerFile")),
-				ref: referenceRef(record.get("ref")),
-				libraryBundleId: parseLibraryBundleId(record.get("libraryBundleId")),
-			};
-		});
-		if (new Set(records.map((record) => record.id)).size !== records.length) {
-			throw new InputValidationError("Duplicate active-use identities");
-		}
-		return { ...identity, revision, records };
+		return {
+			id: activeUseNonce(record.get("id")),
+			storageId,
+			ownerNonce: activeUseNonce(record.get("ownerNonce")),
+			ownerFile: parseRuntimeLeaseFileIdentity(record.get("ownerFile")),
+			ref: referenceRef(record.get("ref")),
+			libraryBundleId: parseLibraryBundleId(record.get("libraryBundleId")),
+		};
 	} catch (error) {
 		if (Error.isError(error)) {
 			let passthrough = false;
@@ -85,7 +61,7 @@ export function decodeActiveUses(value: unknown, storageId: string, maximum: num
 		}
 		throw new StorageRecordError(
 			"active uses",
-			new InputValidationError("Invalid active-use snapshot", { cause: error }),
+			new InputValidationError("Invalid active-use record", { cause: error }),
 		);
 	}
 }

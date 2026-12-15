@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import {
 	decodeDurableReference,
-	parseReferenceLimits,
 	parseReferenceOwner,
 	ReferenceLimitError,
 } from "../../src/domain/retained-reference.ts";
@@ -192,7 +191,7 @@ describe("retained reference decoding", () => {
 	});
 
 	it("passes a root reflection ReferenceLimitError through decodeDurableReference unchanged", () => {
-		const thrown = new ReferenceLimitError("snapshotBytes", 128);
+		const thrown = new ReferenceLimitError("revision", 128);
 		const input = new Proxy(
 			{},
 			{
@@ -203,11 +202,11 @@ describe("retained reference decoding", () => {
 		);
 		const result = failure(() => decodeDurableReference(input, identity.storageId));
 		expect(result).toBe(thrown);
-		expect(result).toStrictEqual(new ReferenceLimitError("snapshotBytes", 128));
+		expect(result).toStrictEqual(new ReferenceLimitError("revision", 128));
 		expect({ name: thrown.name, message: thrown.message, limit: thrown.limit, maximum: thrown.maximum }).toStrictEqual({
 			name: "ReferenceLimitError",
 			message: "Retained reference capacity is exhausted",
-			limit: "snapshotBytes",
+			limit: "revision",
 			maximum: 128,
 		});
 	});
@@ -266,12 +265,6 @@ describe("retained reference decoding", () => {
 	it.each(["id", "viewerId", "promotionId"])("bounds %s owner evidence in UTF-8 bytes", (field) => {
 		expect(failure(() => decodeDurableReference(oversizedIdentity(field), identity.storageId))).toStrictEqual(
 			recordFailure("Expected bounded reference identity"),
-		);
-	});
-
-	it.each([0, -1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1])("rejects unsafe configurable limits %s", (records) => {
-		expect(failure(() => parseReferenceLimits({ records, snapshotBytes: 100, namespaceEntries: 2 }))).toStrictEqual(
-			new InputValidationError("Reference limits must be positive safe integers"),
 		);
 	});
 });

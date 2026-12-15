@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open, readFile, rm, writeFile } from "node:fs/promises";
+import { open, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -12,6 +12,7 @@ import { Publications } from "../../src/storage/publications.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { inspectPins } from "./active-use-fixtures.ts";
 import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -44,7 +45,7 @@ describe("capture-independent historical reads", () => {
 			await expect(root.run((scope) => reads.read({ ref: published.version.ref }, scope))).resolves.toStrictEqual(
 				expected,
 			);
-			const raw: unknown = JSON.parse(await readFile(join(root.paths.activeUses, "pins.json"), "utf8"));
+			const raw = inspectPins(root);
 			expect(raw).toStrictEqual({ schemaVersion: 1, storageId: root.identity.storageId, revision: 4, records: [] });
 		});
 	});
@@ -157,15 +158,15 @@ describe("capture-independent historical reads", () => {
 			const pending = root.run((scope) => reads.read({ ref: result.version.ref }, scope));
 			void Promise.allSettled([pending]);
 			await entered.promise;
-			const pins = await readFile(join(root.paths.activeUses, "pins.json"), "utf8");
+			const pins = inspectPins(root);
 			let closed = false;
 			const closing = root.close().finally(() => {
 				closed = true;
 			});
 			await expect(root.run(() => Promise.resolve())).rejects.toBeInstanceOf(LeaseClosedError);
-			expect({ closed, pinned: pins.includes(result.version.libraryBundleId) }).toStrictEqual({
+			expect({ closed, pinned: pins.records.map((record) => record.libraryBundleId) }).toStrictEqual({
 				closed: false,
-				pinned: true,
+				pinned: [result.version.libraryBundleId],
 			});
 			release.resolve();
 			const snapshot = await pending;
@@ -180,7 +181,7 @@ describe("capture-independent historical reads", () => {
 				],
 				truncated: false,
 			});
-			const raw: unknown = JSON.parse(await readFile(join(root.paths.activeUses, "pins.json"), "utf8"));
+			const raw = inspectPins(root);
 			expect(raw).toStrictEqual({ schemaVersion: 1, storageId: root.identity.storageId, revision: 2, records: [] });
 		});
 	});

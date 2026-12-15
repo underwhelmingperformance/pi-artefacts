@@ -3,6 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
 import type { VersionRef } from "../api/types.ts";
+import { activeUseNonce, decodeActiveUse } from "../domain/active-use.ts";
+import type { ActiveUseRecord, ActiveUsePage } from "../domain/active-use.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import {
 	decodeDurableReference,
@@ -38,7 +40,28 @@ export interface TombstonePage {
 	readonly refs: readonly VersionRef[];
 }
 
+export type PinRemoval =
+	| { readonly kind: "release"; readonly id: string; readonly record: ActiveUseRecord | undefined }
+	| { readonly kind: "reap"; readonly records: readonly ActiveUseRecord[] };
+
 export const referenceSchema = `
+	CREATE TABLE IF NOT EXISTS active_use (
+		revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991),
+		record TEXT NOT NULL CHECK (json_valid(record)),
+		checksum TEXT NOT NULL,
+		id TEXT AS (json_extract(record, '$.id')) NOT NULL UNIQUE,
+		artefact TEXT AS (json_extract(record, '$.ref.artefactId')) NOT NULL,
+		version INTEGER AS (json_extract(record, '$.ref.version')) NOT NULL CHECK (version > 0),
+		owner TEXT AS (json_extract(record, '$.ownerNonce')) NOT NULL,
+		device TEXT AS (json_extract(record, '$.ownerFile.device')) NOT NULL,
+		inode TEXT AS (json_extract(record, '$.ownerFile.inode')) NOT NULL
+	) STRICT;
+	CREATE TRIGGER IF NOT EXISTS immutable_pin BEFORE UPDATE ON active_use
+	BEGIN
+		SELECT RAISE(ABORT, 'Active-use pins are immutable');
+	END;
+	CREATE INDEX IF NOT EXISTS active_version ON active_use(artefact, version);
+	CREATE INDEX IF NOT EXISTS active_owner ON active_use(owner, device, inode);
 	CREATE TABLE IF NOT EXISTS retained_reference (
 		revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991),
 		record TEXT NOT NULL CHECK (json_valid(record)),
@@ -58,12 +81,25 @@ export const referenceSchema = `
 	) STRICT;
 `;
 
-type Table = "retained_reference" | "version_tombstone";
+type PermanentTable = "retained_reference" | "version_tombstone";
+type Table = PermanentTable | "active_use";
 type Row = Readonly<Record<string, unknown>>;
 type Connection = Readonly<Pick<DatabaseSync, "prepare">>;
 
 function invalid(message: string): never {
 	throw new StorageRecordError("retained references", new InputValidationError(message));
+}
+
+function validatePage(after: number, limit: number): void {
+	if (
+		!Number.isSafeInteger(after) ||
+		after < 0 ||
+		!Number.isSafeInteger(limit) ||
+		limit < 1 ||
+		limit > REFERENCE_PAGE_SIZE
+	) {
+		throw new InputValidationError("Invalid retention page");
+	}
 }
 
 export class SqliteReferences {
@@ -88,7 +124,7 @@ export class SqliteReferences {
 			typeof text !== "string" ||
 			this.#checksum(table, revision, text) !== checksum
 		) {
-			return invalid("The retained reference or version tombstone has changed");
+			return invalid("The stored reference has changed");
 		}
 		try {
 			return decode(JSON.parse(text));
@@ -98,21 +134,27 @@ export class SqliteReferences {
 	}
 
 	#revision(table: Table): number {
-		const revision = this.#database.prepare(`SELECT coalesce(max(revision), 0) AS revision FROM ${table}`).get()?.[
-			"revision"
-		];
+		const query =
+			table === "active_use"
+				? "SELECT pin_revision AS revision FROM store"
+				: `SELECT coalesce(max(revision), 0) AS revision FROM ${table}`;
+		const revision = this.#database.prepare(query).get()?.["revision"];
 		if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
 			return invalid("Invalid retention revision");
 		}
 		return revision;
 	}
 
-	#append(table: Table, value: DurableReference | VersionRef, requireAuthority?: () => void): number {
+	#nextRevision(table: Table): number {
 		const current = this.#revision(table);
 		if (current === Number.MAX_SAFE_INTEGER) {
 			throw new ReferenceLimitError("revision", current);
 		}
-		const revision = current + 1;
+		return current + 1;
+	}
+
+	#append(table: PermanentTable, value: DurableReference | VersionRef, requireAuthority?: () => void): number {
+		const revision = this.#nextRevision(table);
 		const text = JSON.stringify(value);
 		const checksum = this.#checksum(table, revision, text);
 		requireAuthority?.();
@@ -120,6 +162,116 @@ export class SqliteReferences {
 			.prepare(`INSERT INTO ${table}(revision, record, checksum) VALUES (?, ?, ?)`)
 			.run(revision, text, checksum);
 		return revision;
+	}
+
+	#pin(row: Row): ActiveUseRecord {
+		return this.#decode("active_use", row, (value) => decodeActiveUse(value, this.#storageId));
+	}
+
+	#existingPin(id: string): ActiveUseRecord | undefined {
+		const row = this.#database
+			.prepare("SELECT revision, record, checksum FROM active_use WHERE id = ?")
+			.get(activeUseNonce(id));
+		return row && this.#pin(row);
+	}
+
+	pinned(input: VersionRef): boolean {
+		const ref = referenceRef(input);
+		const row = this.#database
+			.prepare("SELECT revision, record, checksum FROM active_use WHERE artefact = ? AND version = ? LIMIT 1")
+			.get(ref.artefactId, ref.version);
+		if (!row) {
+			return false;
+		}
+		this.#pin(row);
+		return true;
+	}
+
+	activeUses(after: number, limit: number): ActiveUsePage {
+		validatePage(after, limit);
+		const revision = this.#revision("active_use");
+		const rows = this.#database
+			.prepare("SELECT revision, record, checksum FROM active_use WHERE revision > ? ORDER BY revision LIMIT ?")
+			.all(after, limit + 1);
+		const records = rows.slice(0, limit).map((row) => this.#pin(row));
+		const last = rows.at(records.length - 1)?.["revision"];
+		if (records.length > 0 && (typeof last !== "number" || last > revision)) {
+			return invalid("Invalid active-use revision");
+		}
+		return {
+			schemaVersion: 1,
+			storageId: this.#storageId,
+			revision,
+			records,
+			...(rows.length > limit && typeof last === "number" ? { next: last } : {}),
+		};
+	}
+
+	#advancePins(): number {
+		const revision = this.#nextRevision("active_use");
+		this.#database.prepare("UPDATE store SET pin_revision = ?").run(revision);
+		return revision;
+	}
+
+	pin(input: ActiveUseRecord) {
+		const record = decodeActiveUse(input, this.#storageId);
+		if (this.tombstoned(record.ref)) {
+			throw new ReferenceProtectionError("tombstoned", record.ref);
+		}
+		const existing = this.#existingPin(record.id);
+		if (existing) {
+			if (!isDeepStrictEqual(existing, record)) {
+				throw new ReferenceConflictError(record.id);
+			}
+			return { revision: this.#revision("active_use"), record };
+		}
+		const revision = this.#advancePins();
+		const text = JSON.stringify(record);
+		this.#database
+			.prepare("INSERT INTO active_use(revision, record, checksum) VALUES (?, ?, ?)")
+			.run(revision, text, this.#checksum("active_use", revision, text));
+		return { revision, record };
+	}
+
+	#ambiguousOwner({ ownerNonce, ownerFile }: ActiveUseRecord): boolean {
+		// A conflicting lease identity can appear outside the page under inspection.
+		return ["<", ">"].some((comparison) =>
+			this.#database
+				.prepare(`SELECT 1 FROM active_use WHERE owner = ? AND (device, inode) ${comparison} (?, ?) LIMIT 1`)
+				.get(ownerNonce, ownerFile.device, ownerFile.inode),
+		);
+	}
+
+	unpin(input: PinRemoval) {
+		const candidates = input.kind === "release" ? [input] : input.records.map((record) => ({ id: record.id, record }));
+		if (candidates.length > REFERENCE_PAGE_SIZE) {
+			throw new InputValidationError("Invalid active-use removal page");
+		}
+		const removed: ActiveUseRecord[] = [];
+		for (const { id, record } of candidates) {
+			const existing = this.#existingPin(id);
+			if (!existing && input.kind === "release") {
+				continue;
+			}
+			if (!existing || !record || !isDeepStrictEqual(existing, record)) {
+				throw new ReferenceConflictError(id);
+			}
+			if (input.kind === "reap" && this.#ambiguousOwner(existing)) {
+				continue;
+			}
+			removed.push(existing);
+		}
+		if (removed.length === 0) {
+			return { revision: this.#revision("active_use"), removed };
+		}
+		const revision = this.#advancePins();
+		const remove = this.#database.prepare("DELETE FROM active_use WHERE id = ?");
+		for (const record of removed) {
+			if (remove.run(record.id).changes !== 1) {
+				throw new ReferenceConflictError(record.id);
+			}
+		}
+		return { revision, removed };
 	}
 
 	reference(id: string): DurableReference | undefined {
@@ -179,16 +331,8 @@ export class SqliteReferences {
 		return { revision: this.#append("version_tombstone", ref), ref };
 	}
 
-	#page<Value>(table: Table, after: number, limit: number, decode: (value: unknown) => Value) {
-		if (
-			!Number.isSafeInteger(after) ||
-			after < 0 ||
-			!Number.isSafeInteger(limit) ||
-			limit < 1 ||
-			limit > REFERENCE_PAGE_SIZE
-		) {
-			throw new InputValidationError("Invalid retention page");
-		}
+	#page<Value>(table: PermanentTable, after: number, limit: number, decode: (value: unknown) => Value) {
+		validatePage(after, limit);
 		const revision = this.#revision(table);
 		const rows = this.#database
 			.prepare(`SELECT revision, record, checksum FROM ${table} WHERE revision > ? ORDER BY revision LIMIT ?`)

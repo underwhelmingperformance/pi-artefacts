@@ -1,4 +1,4 @@
-import { copyFile, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { copyFile, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -9,6 +9,7 @@ import { ExistingLockIdentityMismatchError, ForeignRuntimeAdmissionError } from 
 import type { KernelLock, LockScope } from "../../src/storage/kernel-lock.ts";
 import { probeExistingRuntimeLease, readExistingRuntimeLeaseIdentity } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { inspectPins } from "./active-use-fixtures.ts";
 import { referenceOperation, seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 async function identity(root: StoreRoot): Promise<RuntimeLeaseFileIdentity> {
@@ -69,7 +70,12 @@ describe("active-use owned descriptor and admission authority", () => {
 							{ status: "rejected", reason: new ExistingLockIdentityMismatchError(path, original, replacement) },
 						],
 					});
-					await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+					expect(inspectPins(root)).toStrictEqual({
+						schemaVersion: 1,
+						storageId: root.identity.storageId,
+						revision: 0,
+						records: [],
+					});
 				} finally {
 					release.resolve();
 					await settled;
@@ -108,7 +114,12 @@ describe("active-use owned descriptor and admission authority", () => {
 						reaped: { revision: 0, removed: [] },
 						result: [{ status: "rejected", reason: new ForeignRuntimeAdmissionError() }],
 					});
-					await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+					expect(inspectPins(root)).toStrictEqual({
+						schemaVersion: 1,
+						storageId: root.identity.storageId,
+						revision: 0,
+						records: [],
+					});
 				} finally {
 					release.resolve();
 					await settled;
@@ -126,7 +137,12 @@ describe("active-use owned descriptor and admission authority", () => {
 				await expect(
 					other.run((scope) => uses.fenced(scope, (fence) => fence.acquire(uses.prepare(version.ref)))),
 				).rejects.toStrictEqual(new ForeignRuntimeAdmissionError());
-				await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+				expect(inspectPins(root)).toStrictEqual({
+					schemaVersion: 1,
+					storageId: root.identity.storageId,
+					revision: 0,
+					records: [],
+				});
 			});
 		});
 	});
@@ -146,7 +162,12 @@ describe("active-use owned descriptor and admission authority", () => {
 				await expect(
 					root.run(() => new ActiveUses(root).use(foreign, version.ref, () => Promise.resolve())),
 				).rejects.toStrictEqual(new ForeignRuntimeAdmissionError());
-				await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+				expect(inspectPins(root)).toStrictEqual({
+					schemaVersion: 1,
+					storageId: root.identity.storageId,
+					revision: 0,
+					records: [],
+				});
 			} finally {
 				release.resolve();
 				await pending;
@@ -187,7 +208,12 @@ describe("active-use owned descriptor and admission authority", () => {
 					return new ActiveUses(root).use(copy, version.ref, () => Promise.resolve());
 				}),
 			).rejects.toStrictEqual(new ForeignRuntimeAdmissionError());
-			await expect(readdir(root.paths.activeUses)).resolves.toStrictEqual([]);
+			expect(inspectPins(root)).toStrictEqual({
+				schemaVersion: 1,
+				storageId: root.identity.storageId,
+				revision: 0,
+				records: [],
+			});
 		});
 	});
 

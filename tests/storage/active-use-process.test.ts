@@ -1,13 +1,11 @@
-import { randomUUID } from "node:crypto";
-import { stat, writeFile } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import type { VersionRef } from "../../src/api/types.ts";
 import type { ReferenceOwner } from "../../src/domain/retained-reference.ts";
-import { ActiveUses, DEFAULT_ACTIVE_USE_LIMITS } from "../../src/storage/active-uses.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { RetainedReferences, ReferenceProtectionError } from "../../src/storage/retained-references.ts";
 import { probeExistingRuntimeLease } from "../../src/storage/runtime-lease.ts";
@@ -21,6 +19,10 @@ import {
 	seedReferenceVersion,
 	withReferenceStore,
 } from "./retained-reference-fixtures.ts";
+
+function byId(left: { readonly id: string }, right: { readonly id: string }): number {
+	return left.id.localeCompare(right.id);
+}
 
 function inspect(root: StoreRoot) {
 	return root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
@@ -96,21 +98,10 @@ describe("active-use native process fencing", () => {
 		});
 	});
 
-	it("admits one of two native different-ID mutations racing for the real default final slot", async () => {
+	it("keeps both pins when two native owners acquire the same version concurrently", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const uses = new ActiveUses(root);
-			const pin = uses.prepare(version.ref);
-			const receipt = await root.run((scope) => uses.fenced(scope, (fence) => fence.acquire(pin)));
-			const records = Array.from({ length: DEFAULT_ACTIVE_USE_LIMITS.records - 1 }, () => ({
-				...receipt.record,
-				id: randomUUID(),
-			}));
-			await writeFile(
-				join(root.paths.activeUses, "pins.json"),
-				JSON.stringify({ schemaVersion: 1, storageId: root.identity.storageId, revision: records.length, records }),
-				{ mode: 0o600 },
-			);
 			const first = startActiveUseOwner(root, version.ref, "pin");
 			const second = startActiveUseOwner(root, version.ref, "pin");
 			try {
@@ -127,18 +118,12 @@ describe("active-use native process fencing", () => {
 				);
 				const results = await Promise.all([first.message(), second.message()]);
 				const snapshot = await inspect(root);
-				const winner = snapshot.records.at(-1);
-				expect({
-					revision: snapshot.revision,
-					records: snapshot.records,
-					results: results.toSorted((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
-				}).toStrictEqual({
-					revision: 4096,
-					records: [...records, winner],
-					results: [
-						{ status: "acquired", record: winner },
-						{ status: "limit", limit: "records", maximum: 4096 },
-					].toSorted((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
+				const records = results.map((message) => acquiredRecord(root, message));
+				expect({ ...snapshot, records: snapshot.records.toSorted(byId) }).toStrictEqual({
+					schemaVersion: 1,
+					storageId: root.identity.storageId,
+					revision: 2,
+					records: records.toSorted(byId),
 				});
 			} finally {
 				await Promise.all([first.stop(), second.stop()]);
@@ -219,13 +204,14 @@ describe("active-use native process fencing", () => {
 			await owner.close();
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
+			const native = new KernelLocks();
 			const uses = new ActiveUses(root, {
-				io: {
-					...nodeAtomicFileIo,
-					rename: async (source, destination) => {
+				probe: {
+					probeExisting: async (path, expected) => {
+						const state = await native.probeExisting(path, expected);
 						entered.resolve();
 						await release.promise;
-						await nodeAtomicFileIo.rename(source, destination);
+						return state;
 					},
 				},
 			});

@@ -2,7 +2,7 @@ import { runInNewContext } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
-import { decodeActiveUses } from "../../src/domain/active-use.ts";
+import { decodeActiveUse } from "../../src/domain/active-use.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReferenceLimitError } from "../../src/domain/retained-reference.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
@@ -16,8 +16,6 @@ const record = {
 	ref: allocation.ref,
 	libraryBundleId: "a".repeat(64),
 };
-const snapshot = { schemaVersion: 1, storageId: record.storageId, revision: 1, records: [record] };
-
 function invalidEvidence(value: unknown, cause: string, location = "active uses") {
 	return { value, expected: new StorageRecordError(location, new InputValidationError(cause)) };
 }
@@ -32,7 +30,7 @@ function reflectionFailure(thrown: unknown): unknown {
 		},
 	);
 	try {
-		decodeActiveUses(value, record.storageId, 4096);
+		decodeActiveUse(value, record.storageId);
 	} catch (error) {
 		return error;
 	}
@@ -70,69 +68,36 @@ function poisonedError(prototype: object): Error {
 const foreignError: unknown = runInNewContext('new Error("Foreign reflection failure")');
 const nullValue: unknown = JSON.parse("null");
 
-describe("active-use snapshot evidence", () => {
+describe("active-use evidence", () => {
 	it("returns detached checked records including raw runtime and bundle identities", () => {
-		const original = structuredClone(snapshot);
-		const decoded = decodeActiveUses(snapshot, record.storageId, 4096);
+		const original = structuredClone(record);
+		const decoded = decodeActiveUse(record, record.storageId);
 		expect(decoded).toStrictEqual(original);
-		decoded.records.forEach((entry) => {
-			Object.assign(entry.ref, { version: 99 });
-			Object.assign(entry.ownerFile, { inode: "99" });
-		});
-		expect(snapshot).toStrictEqual(original);
+		Object.assign(decoded.ref, { version: 99 });
+		Object.assign(decoded.ownerFile, { inode: "99" });
+		expect(record).toStrictEqual(original);
 	});
 
 	it.each([
-		invalidEvidence({ ...snapshot, schemaVersion: 2 }, "Unsupported storage schema version", "storage identity"),
-		invalidEvidence({ ...snapshot, revision: -1 }, "Invalid active-use snapshot identity or revision"),
-		invalidEvidence({ ...snapshot, revision: 1.5 }, "Invalid active-use snapshot identity or revision"),
+		invalidEvidence({ ...record, id: "../bad" }, "Invalid active-use nonce"),
 		invalidEvidence(
-			{ ...snapshot, revision: Number.MAX_SAFE_INTEGER + 1 },
-			"Invalid active-use snapshot identity or revision",
-		),
-		invalidEvidence(
-			{ ...snapshot, storageId: "44444444-4444-4444-8444-444444444444" },
-			"Invalid active-use snapshot identity or revision",
-		),
-		invalidEvidence({ ...snapshot, future: [] }, "Unexpected or missing input fields."),
-		invalidEvidence({ ...snapshot, records: [record, record] }, "Duplicate active-use identities"),
-		invalidEvidence({ ...snapshot, records: [{ ...record, id: "../bad" }] }, "Invalid active-use nonce"),
-		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, ownerNonce: "lease_33333333-3333-4333-8333-333333333333" }] },
+			{ ...record, ownerNonce: "lease_33333333-3333-4333-8333-333333333333" },
 			"Invalid active-use nonce",
 		),
-		invalidEvidence({ ...snapshot, records: [{ ...record, ownerNonce: "" }] }, "Invalid active-use nonce"),
+		invalidEvidence({ ...record, ownerNonce: "" }, "Invalid active-use nonce"),
+		invalidEvidence({ ...record, storageId: "44444444-4444-4444-8444-444444444444" }, "Pin belongs to another store"),
+		invalidEvidence({ ...record, ref: { ...record.ref, version: 0 } }, "Invalid retained version reference"),
+		invalidEvidence({ ...record, libraryBundleId: "bad" }, "Expected a lower-case SHA-256 library bundle identifier."),
+		invalidEvidence({ ...record, unknown: true }, "Unexpected or missing input fields."),
+		invalidEvidence({ ...record, ownerFile: { device: "1", inode: "-1" } }, "Invalid runtime lease file identity"),
 		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, storageId: "44444444-4444-4444-8444-444444444444" }] },
-			"Pin belongs to another store",
-		),
-		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, ref: { ...record.ref, version: 0 } }] },
-			"Invalid retained version reference",
-		),
-		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, libraryBundleId: "bad" }] },
-			"Expected a lower-case SHA-256 library bundle identifier.",
-		),
-		invalidEvidence({ ...snapshot, records: [{ ...record, unknown: true }] }, "Unexpected or missing input fields."),
-		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, ownerFile: { device: "1", inode: "-1" } }] },
+			{ ...record, ownerFile: { device: "1", inode: "18446744073709551616" } },
 			"Invalid runtime lease file identity",
 		),
-		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, ownerFile: { device: "1", inode: "18446744073709551616" } }] },
-			"Invalid runtime lease file identity",
-		),
-		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, ownerFile: { device: "1", inode: 2 } }] },
-			"Invalid runtime lease file identity",
-		),
-		invalidEvidence(
-			{ ...snapshot, records: [{ ...record, ownerFile: { device: "1", inode: "02" } }] },
-			"Invalid runtime lease file identity",
-		),
-	])("rejects unknown, copied or ambiguous snapshot evidence %#", async ({ value, expected }) => {
-		await expect(Promise.try(() => decodeActiveUses(value, record.storageId, 4096))).rejects.toStrictEqual(expected);
+		invalidEvidence({ ...record, ownerFile: { device: "1", inode: 2 } }, "Invalid runtime lease file identity"),
+		invalidEvidence({ ...record, ownerFile: { device: "1", inode: "02" } }, "Invalid runtime lease file identity"),
+	])("rejects unknown, copied or ambiguous record evidence %#", async ({ value, expected }) => {
+		await expect(Promise.try(() => decodeActiveUse(value, record.storageId))).rejects.toStrictEqual(expected);
 	});
 
 	it.each([
@@ -196,7 +161,7 @@ describe("active-use snapshot evidence", () => {
 			cause: {
 				isInputValidationError: true,
 				name: "InputValidationError",
-				message: "Invalid active-use snapshot",
+				message: "Invalid active-use record",
 				causeIsOriginal: true,
 				hasCause: true,
 			},
@@ -237,16 +202,6 @@ describe("active-use snapshot evidence", () => {
 			message: "Retained reference capacity is exhausted",
 			limit: "revision",
 			maximum: 7,
-		});
-	});
-
-	it("enforces the configured count without rejecting safe maximum revisions", async () => {
-		await expect(Promise.try(() => decodeActiveUses(snapshot, record.storageId, 0))).rejects.toStrictEqual(
-			new ReferenceLimitError("records", 0),
-		);
-		expect(decodeActiveUses({ ...snapshot, revision: Number.MAX_SAFE_INTEGER }, record.storageId, 1)).toStrictEqual({
-			...snapshot,
-			revision: Number.MAX_SAFE_INTEGER,
 		});
 	});
 });

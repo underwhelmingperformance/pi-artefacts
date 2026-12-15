@@ -4,7 +4,7 @@ import { once } from "node:events";
 import type { EventEmitter } from "node:events";
 
 import type { VersionRef } from "../../src/api/types.ts";
-import { decodeActiveUses } from "../../src/domain/active-use.ts";
+import { decodeActiveUse } from "../../src/domain/active-use.ts";
 import type { ActiveUseRecord } from "../../src/domain/active-use.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { createTestProcess } from "../harness/process.ts";
@@ -73,13 +73,5 @@ export function acquiredRecord(root: StoreRoot, message: unknown): ActiveUseReco
 	) {
 		throw new Error("Expected acquired pin message");
 	}
-	const [record] = decodeActiveUses(
-		{ schemaVersion: 1, storageId: root.identity.storageId, revision: 0, records: [message.record] },
-		root.identity.storageId,
-		1,
-	).records;
-	if (!record) {
-		throw new Error("Expected checked pin");
-	}
-	return record;
+	return decodeActiveUse(message.record, root.identity.storageId);
 }

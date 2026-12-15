@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { referenceRef } from "../../src/domain/retained-reference.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
-import { ReferenceLimitError, ReferenceProtectionError } from "../../src/storage/retained-references.ts";
+import { ReferenceProtectionError } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 
 const [path, encoded, action] = process.argv.slice(2);
@@ -66,8 +66,6 @@ try {
 	} catch (error) {
 		if (error instanceof ReferenceProtectionError) {
 			send({ status: "protected", kind: error.kind, ref: error.ref });
-		} else if (error instanceof ReferenceLimitError) {
-			send({ status: "limit", limit: error.limit, maximum: error.maximum });
 		} else {
 			throw error;
 		}
