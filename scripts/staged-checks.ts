@@ -30,6 +30,8 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/extension.ts", ["tests/browser/standalone-removal.spec.ts", reviewCommand]],
 	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions]],
 	["src/service/document-annotations.ts", reviewSessions],
+	["src/server/private-review-form.ts", [reviewCommand]],
+	["src/server/node-private-review-form.ts", [reviewCommand]],
 	["src/server/private-review-form-view.ts", reviewSpecs],
 	["src/server/rendition-review-bridge.ts", reviewSpecs],
 	["src/browser/rendition-text.ts", ["tests/browser/rendition-text.spec.ts"]],
@@ -355,7 +357,9 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			if (path === "src/server/darwin-owned-chromium.ts" || path === "src/server/chromium-group-observation.ts") {
 				packed = true;
 			}
-			allBrowser = true;
+			if (specs === undefined) {
+				allBrowser = true;
+			}
 			continue;
 		}
 		if (

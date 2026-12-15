@@ -233,6 +233,11 @@ describe("staged checks", () => {
 				packed: true,
 			},
 		},
+		...["private-review-form", "node-private-review-form"].map((module) => ({
+			change: module,
+			diff: `M\0src/server/${module}.ts\0`,
+			expected: { tests: [`src/server/${module}.ts`], browser: [commandSpec], packed: false },
+		})),
 		{
 			change: "a Vitest case beside the browser specs",
 			diff: "A\0tests/browser/gallery.test.ts\0",
