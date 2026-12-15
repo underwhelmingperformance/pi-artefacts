@@ -13,9 +13,10 @@ features. Each milestone can include several independently testable commits.
    prompts and tool discovery. The commit hook checks the staged files in a temporary checkout and selects local tests.
    The installed package has a separate test. The verification baseline below includes startup and publication timings.
 3. **Domain boundaries and host lifecycle** (in progress). The public extension API has been removed. Effect manages
-   static viewer ownership through startup, handoff, cancellation and failed shutdown. The Pi tool describes publication
-   limits and rechecks arguments after hooks. Split the remaining Pi runtime by responsibility and derive the types for
-   each action and result from their schemas.
+   static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch selection now
+   distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input schemas,
+   describes publication limits and rechecks arguments after hooks. Split the remaining Pi runtime by responsibility and
+   derive result types from the output schemas.
 4. **Storage, review and browser foundations** (in progress). The viewer and document bridge compile from TypeScript.
    Long Pi sessions no longer block private review. A fresh check still reads the whole transcript to detect duplicate
    entry IDs on other branches. Find a way to avoid that scan without losing the check. Replace JSON metadata with
@@ -68,3 +69,8 @@ back through the history and retry the first operation. The retry must return th
 Routine checks use temporary Pi and browser profiles on the local machine. Reserve a separate Linux environment for
 explicit offline and distribution checks. The offline installation test checks package contents and dependencies.
 Testing an exported document without network access is a separate check in milestone 12.
+
+The hook selected 24 Vitest files and 245 browser cases for a branch selection change. An authoring tool change selected
+10 Vitest files and 185 browser cases. The private review tests load the entire extension to register Pi commands.
+Separate the tests for extension registration from the tests for browser interactions so a change to the authoring tool
+need not repeat the private review suite. Keep coverage of the installed extension and its commands.
