@@ -142,6 +142,7 @@ export interface AuthoringContext {
 	readonly checkout: BindingCheckoutGate;
 	readonly publication: PublicationGate;
 	readonly consume: (change: BindingChange) => void;
+	readonly bindingMerge?: () => Pick<AuthoringContext, "eligible" | "consume">;
 	readonly recordedOperations: () => readonly OperationKey[];
 	readonly bindings: (scope: LockScope) => Promise<readonly BindingSnapshot[]>;
 	readonly admitRecording: (operation: OperationKey, signal?: Readonly<AbortSignal>) => void;
@@ -943,6 +944,7 @@ export class AuthoringService {
 			}
 			this.#requireCurrentBranch(context);
 			const bindings = new Map(selected.map((binding) => [binding.id, binding]));
+			const gate = context.bindingMerge?.() ?? context;
 			// Namespace order is not generation order. Advance only exact canonical predecessor links.
 			const remaining = new Set(changes);
 			while (remaining.size > 0) {
@@ -952,11 +954,11 @@ export class AuthoringService {
 						continue;
 					}
 					remaining.delete(change);
-					if (!context.eligible(change)) {
+					if (!gate.eligible(change)) {
 						continue;
 					}
 					bindings.set(change.binding.id, change.binding);
-					context.consume(change);
+					gate.consume(change);
 					advanced = true;
 				}
 				if (!advanced) {

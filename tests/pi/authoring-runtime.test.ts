@@ -6,7 +6,7 @@ import type { ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { BindingReceipt, CreateInput } from "../../src/api/types.ts";
+import type { BindingReceipt, BindingSnapshot, CreateInput } from "../../src/api/types.ts";
 import { BindingCreateConflictError, decodeBindingCreateRecord } from "../../src/domain/binding-create.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
@@ -41,6 +41,10 @@ function referenceEntries(value: ReadonlyDeep<Fixture>) {
 		.getBranch()
 		.filter((entry) => entry.type === "custom")
 		.filter((entry) => entry.customType === BINDING_MUTATION_REFERENCE_TYPE);
+}
+
+function orderedBindings(bindings: readonly BindingSnapshot[]) {
+	return bindings.toSorted((left, right) => left.id.localeCompare(right.id));
 }
 
 function recorded(receipt: Readonly<BindingReceipt>) {
@@ -932,6 +936,37 @@ describe("live Pi CREATE authoring", () => {
 		await expect(client.operation(active.operationId)).resolves.toStrictEqual({
 			...clientInspection(value, active),
 			receipt: recorded(active),
+		});
+	});
+
+	it("scans the session once per binding pass and excludes newly recorded sibling operations", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const value = await fixture();
+		const manager = activeManager(value);
+		const anchor = manager.appendCustomEntry("anchor", {});
+		const client = value.active().connect("companion");
+		value.controls.persistentAppendFailure = new Error("Append unavailable");
+		const first = await client.create(request, { operationId: newOperationId() });
+		const second = await client.create(request, { operationId: newOperationId() });
+		const third = await client.create(request, { operationId: newOperationId() });
+		const entries = vi.spyOn(manager, "getEntries");
+		const read = async () => {
+			entries.mockClear();
+			const bindings = await client.bindings();
+			return { bindings: orderedBindings(bindings), scans: entries.mock.calls.length };
+		};
+		await expect(read()).resolves.toStrictEqual({
+			bindings: orderedBindings([first.binding, second.binding, third.binding]),
+			scans: 1,
+		});
+
+		const [reference] = value.appendCalls;
+		assert.ok(reference);
+		manager.appendCustomEntry(...reference);
+		manager.branch(anchor);
+		await expect(read()).resolves.toStrictEqual({
+			bindings: orderedBindings([second.binding, third.binding]),
+			scans: 2,
 		});
 	});
 

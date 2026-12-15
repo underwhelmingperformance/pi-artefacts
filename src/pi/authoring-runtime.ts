@@ -163,6 +163,8 @@ export interface PiAuthoringComposition extends PiAppDataOptions {
 
 type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on">>;
 
+type BindingAvailability = (record: Pick<BindingChange, "origin" | "operation">, checked?: PiRegistryBranch) => boolean;
+
 interface ActivePrivateReview {
 	readonly selection: ExactReviewDraftSelection;
 	readonly isCurrent: () => boolean;
@@ -1083,19 +1085,34 @@ export class PiAuthoringRuntime {
 			!this.sessionTransitioning &&
 			branchExtends(selectedBranch, branchOf(this.#ctx)) &&
 			this.#eligible(original, branchOf(this.#ctx), checkedBranch);
-		const consume = (change: BindingChange): void => {
-			if (validate(change.origin) && this.#available(change, branchOf(this.#ctx))) {
-				const { expected, binding } = change;
-				this.#consumedBindings.set(binding.generation, structuredClone(change));
-				for (const review of this.#reviewCommands.values()) {
-					if (
-						review.selection.bindingId === expected?.id &&
-						review.selection.expectedBindingGeneration === expected.generation
-					) {
-						review.controller.abort(new ReviewConflictError("binding"));
+		const bindingMerge = (): Pick<AuthoringContext, "eligible" | "consume"> => {
+			let lookup: BindingAvailability | undefined = undefined;
+			const available: BindingAvailability = (change, checked) => {
+				lookup ??= this.#availability(branchOf(this.#ctx));
+				return lookup(change, checked);
+			};
+			return {
+				eligible: (change) => available(change, checkedBranch),
+				consume: (change) => {
+					if (!validate(change.origin) || !available(change)) {
+						return;
 					}
-				}
-			}
+					const { expected, binding } = change;
+					this.#consumedBindings.set(binding.generation, structuredClone(change));
+					for (const review of this.#reviewCommands.values()) {
+						if (
+							review.selection.bindingId === expected?.id &&
+							review.selection.expectedBindingGeneration === expected.generation
+						) {
+							review.controller.abort(new ReviewConflictError("binding"));
+							lookup = undefined;
+						}
+					}
+				},
+			};
+		};
+		const consume = (change: BindingChange): void => {
+			bindingMerge().consume(change);
 		};
 		return {
 			branchRevision: () => this.#selection.revision,
@@ -1145,6 +1162,7 @@ export class PiAuthoringRuntime {
 				consume: () => {},
 			},
 			bindings,
+			bindingMerge,
 			consume,
 			recordedOperations: () =>
 				checkedBranch.entries.flatMap((entry) =>
@@ -1165,11 +1183,12 @@ export class PiAuthoringRuntime {
 		const bindings = new Map(
 			this.#selection.selected?.projection.bindings.map((fact) => [fact.binding.id, fact.binding]),
 		);
+		const available = this.#availability(branch);
 		for (let pass = 0; pass < this.#consumedBindings.size; pass += 1) {
 			let advanced = false;
 			for (const fact of this.#consumedBindings.values()) {
 				const current = bindings.get(fact.binding.id);
-				if (isDeepStrictEqual(current, fact.expected) && this.#available(fact, branch)) {
+				if (isDeepStrictEqual(current, fact.expected) && available(fact)) {
 					bindings.set(fact.binding.id, fact.binding);
 					advanced = true;
 				}
@@ -1221,22 +1240,41 @@ export class PiAuthoringRuntime {
 		branch: PiRegistryBranch,
 		checked = this.#selection.selected?.branch,
 	): boolean {
-		if (!this.#eligible(record.origin, branch, checked)) {
+		return this.#availability(branch)(record, checked);
+	}
+
+	#availability(branch: PiRegistryBranch): BindingAvailability {
+		const pending = this.#inactiveOperations(branch);
+		const inactive = new Set<string>();
+		return (record, checked) => {
+			if (!this.#eligible(record.origin, branch, checked)) {
+				return false;
+			}
+			const key = operationKeyDigest(record.operation);
+			while (!inactive.has(key)) {
+				const next = pending.next();
+				if (next.done === true) {
+					return true;
+				}
+				inactive.add(next.value);
+			}
 			return false;
-		}
-		const key = operationKeyDigest(record.operation);
+		};
+	}
+
+	*#inactiveOperations(branch: PiRegistryBranch) {
 		const active = new Set(branch.entries.map((entry) => entry.id));
-		return !this.#ctx.sessionManager.getEntries().some((entry) => {
+		for (const entry of this.#ctx.sessionManager.getEntries()) {
 			if (
 				entry.type !== "custom" ||
 				(entry.customType !== BINDING_MUTATION_REFERENCE_TYPE && entry.customType !== PUBLICATION_REFERENCE_TYPE) ||
 				active.has(entry.id)
 			) {
-				return false;
+				continue;
 			}
 			const reference = readRegistryReference(entry.customType, entry.data);
-			return operationKeyDigest(reference.operation) === key;
-		});
+			yield operationKeyDigest(reference.operation);
+		}
 	}
 
 	async #diagnose(error: Readonly<Error>): Promise<void> {
