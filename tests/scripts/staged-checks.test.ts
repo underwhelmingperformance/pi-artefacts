@@ -44,10 +44,14 @@ const renditionChecks = {
 	],
 	packed: false,
 };
+const recoveryTests = [
+	"tests/pi/authoring-runtime-recovery-cancellation.test.ts",
+	"tests/pi/authoring-runtime-recovery-pages.test.ts",
+];
 const authoringTests = [
 	"tests/pi/authoring-runtime.test.ts",
 	"tests/pi/authoring-runtime-private-draft.test.ts",
-	"tests/pi/authoring-runtime-recovery-pages.test.ts",
+	...recoveryTests,
 	"tests/pi/artefact-tool.test.ts",
 	"tests/pi/native-authoring.test.ts",
 	"tests/pi/native-catalogue.test.ts",
@@ -348,6 +352,11 @@ describe("staged checks", () => {
 			change: "the shared authoring service",
 			diff: "M\0src/service/authoring-service.ts\0",
 			expected: { tests: serviceTests, browser: [], packed: false },
+		},
+		{
+			change: "the shared recovery cancellation fixture",
+			diff: "M\0tests/pi/authoring-runtime-recovery-cancellation-fixture.ts\0",
+			expected: { tests: recoveryTests, browser: [], packed: false },
 		},
 		{
 			change: "the Pi runtime",

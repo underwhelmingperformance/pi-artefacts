@@ -182,6 +182,10 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/storage/reference-snapshot.ts", protectionTests],
 	["src/storage/reference-protection.ts", protectionTests],
 	["src/pi/authoring-runtime.ts", authoringTests],
+	[
+		"tests/pi/authoring-runtime-recovery-cancellation-fixture.ts",
+		["tests/pi/authoring-runtime-recovery-cancellation.test.ts", "tests/pi/authoring-runtime-recovery-pages.test.ts"],
+	],
 	["src/service/authoring-service.ts", [...authoringTests, "tests/storage/capture-cleanup"]],
 ]);
 
