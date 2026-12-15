@@ -31,29 +31,33 @@ interface ShellFactory {
 	readonly exportName: string;
 }
 
-async function buildShellFactory(asset: ShellFactory): Promise<void> {
+interface ShellScript {
+	readonly entry: string;
+	readonly exportName: string;
+}
+
+async function buildShellScript(asset: ShellFactory | ShellScript): Promise<void> {
 	const { outputFiles } = await build({
 		entryPoints: [fileURLToPath(new URL(`../src/browser/${asset.entry}.ts`, import.meta.url))],
 		bundle: true,
 		write: false,
 		platform: "browser",
 		format: "iife",
-		globalName: asset.moduleName,
+		...("moduleName" in asset ? { globalName: asset.moduleName } : {}),
 		minify: true,
 	});
 	const script = outputFiles[0]?.text;
 	if (outputFiles.length !== 1 || script === undefined || script === "" || /<\/script/iu.test(script)) {
 		throw new Error(`The ${asset.entry} entry must compile to one script-safe asset.`);
 	}
-	const factory = `(() => {\n${script}\nreturn ${asset.moduleName}.${asset.factoryName};\n})()`;
+	const content =
+		"moduleName" in asset ? `(() => {\n${script}\nreturn ${asset.moduleName}.${asset.factoryName};\n})()` : script;
+	const file = "moduleName" in asset ? `${asset.entry}-factory` : `${asset.entry}-script`;
 	const output = new URL("../dist/node/server/", import.meta.url);
 	await mkdir(output, { recursive: true });
 	await Promise.all([
-		writeFile(
-			new URL(`${asset.entry}-factory.js`, output),
-			`export const ${asset.exportName} = ${JSON.stringify(factory)};\n`,
-		),
-		writeFile(new URL(`${asset.entry}-factory.d.ts`, output), `export declare const ${asset.exportName}: string;\n`),
+		writeFile(new URL(`${file}.js`, output), `export const ${asset.exportName} = ${JSON.stringify(content)};\n`),
+		writeFile(new URL(`${file}.d.ts`, output), `export declare const ${asset.exportName}: string;\n`),
 	]);
 }
 
@@ -61,19 +65,20 @@ export async function buildShellAssets(): Promise<void> {
 	await checkBrowserTypes();
 	await Promise.all([
 		buildGalleryStylesheet(),
-		buildShellFactory({
+		buildShellScript({ entry: "source-view", exportName: "sourceViewScript" }),
+		buildShellScript({
 			entry: "viewer-earlier-pins",
 			moduleName: "earlierPinsModule",
 			factoryName: "createViewerEarlierPins",
 			exportName: "viewerEarlierPinsFactory",
 		}),
-		buildShellFactory({
+		buildShellScript({
 			entry: "viewer-add-submission",
 			moduleName: "addSubmissionModule",
 			factoryName: "createViewerAddSubmission",
 			exportName: "viewerAddSubmissionFactory",
 		}),
-		buildShellFactory({
+		buildShellScript({
 			entry: "viewer-pairing",
 			moduleName: "pairingModule",
 			factoryName: "createViewerPairing",

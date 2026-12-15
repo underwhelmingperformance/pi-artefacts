@@ -4,6 +4,8 @@ import { Buffer, isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
+import { sourceViewScript } from "#source-view-script";
+
 import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
@@ -13,7 +15,7 @@ import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "
 import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutline } from "./rendition-review-bridge.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
-import { sourceViewScript, sourceViewStylesheet } from "./source-view.ts";
+import { sourceViewStylesheet } from "./source-view.ts";
 import { viewerCommentsMarkup, viewerCommentsScript, viewerCommentsStylesheet } from "./viewer-comments-view.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
