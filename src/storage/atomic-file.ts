@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
@@ -28,6 +29,12 @@ interface AtomicTextWriteOptions extends AtomicFileOptions {
 	readonly retainStageOnFailure?: boolean;
 }
 
+interface AtomicReadOptions extends AtomicFileOptions {
+	readonly checkOpened?: (handle: AtomicFileHandle) => Promise<void>;
+}
+
+type AtomicByteRead = { readonly status: "missing" } | (AtomicFileData & { readonly status: "found" });
+
 export type AtomicTextRead =
 	| { readonly status: "missing" }
 	| (AtomicFileData & { readonly status: "found"; readonly text: string });
@@ -51,10 +58,6 @@ function checkRegular(path: string, stat: AtomicFileStat): void {
 	if (!stat.isFile() || stat.isSymbolicLink()) {
 		throw new AtomicFileError("unsafe-source", path);
 	}
-}
-
-function fileData(path: string, data: Readonly<Uint8Array>): AtomicFileData {
-	return { path, bytes: data.byteLength, sha256: createHash("sha256").update(data).digest("hex") };
 }
 
 function fileError(path: string, error: unknown): AtomicFileError {
@@ -121,12 +124,15 @@ export function replaceAtomicText(
 	return stageAndReplace(root, name, text, options, io, (temporary, path) => io.rename(temporary, path));
 }
 
-/** Stages and closes asynchronously, then invokes the caller's synchronous validation/rename/consumption sequence. */
+/**
+ * Stages and closes asynchronously before the caller finalises the file synchronously.
+ * Each streamed part must be well-formed on its own because the encoder processes each part separately.
+ */
 export function finaliseAtomicText(
 	root: string,
 	name: string,
-	text: string,
-	finalise: (temporary: string, path: string) => void,
+	text: string | AsyncIterable<string>,
+	finalise: (temporary: string, path: string, data: AtomicFileData) => void,
 	options: AtomicTextWriteOptions = {},
 	io: AtomicFileIo = nodeAtomicFileIo,
 ): Promise<AtomicFileData> {
@@ -175,16 +181,14 @@ export async function finaliseReservedAtomicText(
 async function stageAndReplace(
 	root: string,
 	name: string,
-	text: string,
+	text: string | AsyncIterable<string>,
 	options: AtomicTextWriteOptions,
 	io: AtomicFileIo,
-	commit: (temporary: string, path: string) => void | Promise<void>,
+	commit: (temporary: string, path: string, data: AtomicFileData) => void | Promise<void>,
 ): Promise<AtomicFileData> {
 	const { cleanupStaged, verifyStagedText } = options;
 	const path = filePath(root, name);
 	checkCancellation(path, options);
-	const data = new TextEncoder().encode(text);
-	const receipt = fileData(path, data);
 	let handle: AtomicFileHandle | undefined = undefined;
 	let temporary: string | undefined = undefined;
 	let ownsTemporary: (() => Promise<boolean>) | undefined = undefined;
@@ -210,7 +214,7 @@ async function stageAndReplace(
 		if (options.checkStaged) {
 			ownsTemporary = (await options.checkStaged(handle)) ?? undefined;
 		}
-		await writeAll(path, handle, data, 0, options);
+		const receipt = await writeText(path, handle, text, options);
 		await handle.close();
 		handle = undefined;
 		if (ownsTemporary && !(await ownsTemporary())) {
@@ -218,21 +222,21 @@ async function stageAndReplace(
 		}
 		checkCancellation(path, options);
 		const checkOpened = typeof verifyStagedText === "function" ? verifyStagedText : undefined;
-		if (verifyStagedText === true || checkOpened) {
-			const staged = await readAtomicText(
-				root,
-				basename(temporary),
-				receipt.bytes,
-				checkOpened === undefined ? options : { ...options, checkOpened },
-				io,
-			);
+		const readOptions = checkOpened === undefined ? options : { ...options, checkOpened };
+		if (typeof text !== "string") {
+			const staged = await readRecord(root, basename(temporary), receipt.bytes, readOptions, io);
+			if (staged.status !== "found" || staged.bytes !== receipt.bytes || staged.sha256 !== receipt.sha256) {
+				throw new AtomicFileError("io", path);
+			}
+		} else if (verifyStagedText === true || checkOpened) {
+			const staged = await readAtomicText(root, basename(temporary), receipt.bytes, readOptions, io);
 			// Strict UTF-8 decoding preserves BOMs, so equal text proves equal encoded bytes.
 			if (staged.status !== "found" || staged.text !== text.toWellFormed()) {
 				throw new AtomicFileError("io", path);
 			}
-			checkCancellation(path, options);
 		}
-		await commit(temporary, path);
+		checkCancellation(path, options);
+		await commit(temporary, path, receipt);
 		// Rename is the commit point. No cancellation check or notification follows.
 		return receipt;
 	} catch (error) {
@@ -266,13 +270,49 @@ export async function readAtomicText(
 	root: string,
 	name: string,
 	maxBytes: number,
-	options: AtomicFileOptions & { readonly checkOpened?: (handle: AtomicFileHandle) => Promise<void> } = {},
+	options: AtomicReadOptions = {},
 	io: AtomicFileIo = nodeAtomicFileIo,
 ): Promise<AtomicTextRead> {
-	const path = filePath(root, name);
 	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes === Number.MAX_SAFE_INTEGER) {
-		throw new AtomicFileError("limit", path);
+		throw new AtomicFileError("limit", filePath(root, name));
 	}
+	const chunks: Uint8Array[] = [];
+	const result = await readRecord(root, name, maxBytes, options, io, (chunk) => {
+		chunks.push(chunk);
+	});
+	if (result.status === "missing") {
+		return result;
+	}
+	const { path } = result;
+	const data = Buffer.concat(chunks, result.bytes);
+	try {
+		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+		return { ...result, text };
+	} catch (error) {
+		throw new AtomicFileError("invalid-utf8", path, { cause: error });
+	}
+}
+
+/** Reads a direct child in bounded chunks through EOF, including bytes appended during the read. */
+export function readAtomicBytes(
+	root: string,
+	name: string,
+	consume: (chunk: Readonly<Uint8Array>) => void,
+	options: AtomicReadOptions = {},
+	io: AtomicFileIo = nodeAtomicFileIo,
+): Promise<AtomicByteRead> {
+	return readRecord(root, name, Number.POSITIVE_INFINITY, options, io, consume);
+}
+
+async function readRecord(
+	root: string,
+	name: string,
+	maxBytes: number,
+	options: AtomicReadOptions,
+	io: AtomicFileIo,
+	consume?: (chunk: Readonly<Uint8Array>) => void,
+): Promise<AtomicByteRead> {
+	const path = filePath(root, name);
 	checkCancellation(path, options);
 	let handle: AtomicFileHandle | undefined = undefined;
 	try {
@@ -289,33 +329,41 @@ export async function readAtomicText(
 		if (options.checkOpened) {
 			await options.checkOpened(handle);
 		}
-		const chunks = await readChunks(path, handle, maxBytes, options, {
-			chunk: new Uint8Array(0),
-			previous: undefined,
-			bytes: 0,
-		});
-		const { bytes } = chunks;
+		const hash = createHash("sha256");
+		let bytes = 0;
+		for await (const chunk of readChunks(path, handle, maxBytes, options)) {
+			checkCancellation(path, options);
+			hash.update(chunk);
+			bytes += chunk.byteLength;
+			consume?.(chunk);
+		}
 		await handle.close();
 		handle = undefined;
 		checkCancellation(path, options);
-		const data = new Uint8Array(bytes);
-		let offset = bytes;
-		let cursor: ReadChunks | undefined = chunks;
-		while (cursor !== undefined) {
-			offset -= cursor.chunk.byteLength;
-			data.set(cursor.chunk, offset);
-			cursor = cursor.previous;
-		}
-		let text = "";
-		try {
-			text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
-		} catch (error) {
-			throw new AtomicFileError("invalid-utf8", path, { cause: error });
-		}
-		return { status: "found", ...fileData(path, data), text };
+		return { status: "found", path, bytes, sha256: hash.digest("hex") };
 	} catch (error) {
 		return failWithCleanup(path, error, handle, undefined, io);
 	}
+}
+
+async function writeText(
+	path: string,
+	handle: AtomicFileHandle,
+	text: string | AsyncIterable<string>,
+	options: AtomicFileOptions,
+): Promise<AtomicFileData> {
+	checkCancellation(path, options);
+	const encoder = new TextEncoder();
+	const hash = createHash("sha256");
+	let bytes = 0;
+	for await (const part of typeof text === "string" ? [text] : text) {
+		checkCancellation(path, options);
+		const data = encoder.encode(part);
+		hash.update(data);
+		await writeAll(path, handle, data, bytes, options);
+		bytes += data.byteLength;
+	}
+	return { path, bytes, sha256: hash.digest("hex") };
 }
 
 async function writeAll(
@@ -324,48 +372,42 @@ async function writeAll(
 	data: Readonly<Uint8Array>,
 	position: number,
 	options: AtomicFileOptions,
+	offset = 0,
 ): Promise<void> {
 	checkCancellation(path, options);
-	if (position === data.byteLength) {
+	if (offset === data.byteLength) {
 		return;
 	}
-	const { bytesWritten } = await handle.write(data, position, data.byteLength - position, position);
-	if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > data.byteLength - position) {
+	const { bytesWritten } = await handle.write(data, offset, data.byteLength - offset, position + offset);
+	if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > data.byteLength - offset) {
 		throw new AtomicFileError("io", path);
 	}
-	return writeAll(path, handle, data, position + bytesWritten, options);
+	return writeAll(path, handle, data, position, options, offset + bytesWritten);
 }
 
-interface ReadChunks {
-	readonly chunk: Readonly<Uint8Array>;
-	readonly previous: ReadChunks | undefined;
-	readonly bytes: number;
-}
-
-async function readChunks(
+function readChunks(
 	path: string,
 	handle: AtomicFileHandle,
 	maxBytes: number,
 	options: AtomicFileOptions,
-	state: ReadChunks,
-): Promise<ReadChunks> {
-	checkCancellation(path, options);
-	// Read one byte beyond the budget to detect growth, including empty files.
-	const chunk = new Uint8Array(Math.min(65_536, maxBytes - state.bytes + 1));
-	const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, state.bytes);
-	if (bytesRead === 0) {
-		return state;
+): AsyncIterable<Uint8Array> {
+	let position = 0;
+	async function next(): Promise<IteratorResult<Uint8Array>> {
+		checkCancellation(path, options);
+		// Read one byte beyond the budget to detect growth, including empty files.
+		const chunk = new Uint8Array(Math.min(65_536, maxBytes - position + 1));
+		const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, position);
+		if (bytesRead === 0) {
+			return { done: true, value: undefined };
+		}
+		if (!Number.isInteger(bytesRead) || bytesRead < 0 || bytesRead > chunk.byteLength) {
+			throw new AtomicFileError("io", path);
+		}
+		position += bytesRead;
+		if (position > maxBytes) {
+			throw new AtomicFileError("limit", path);
+		}
+		return { done: false, value: bytesRead === chunk.byteLength ? chunk : chunk.slice(0, bytesRead) };
 	}
-	if (!Number.isInteger(bytesRead) || bytesRead < 0 || bytesRead > chunk.byteLength) {
-		throw new AtomicFileError("io", path);
-	}
-	const bytes = state.bytes + bytesRead;
-	if (bytes > maxBytes) {
-		throw new AtomicFileError("limit", path);
-	}
-	return readChunks(path, handle, maxBytes, options, {
-		chunk: bytesRead === chunk.byteLength ? chunk : chunk.slice(0, bytesRead),
-		previous: state,
-		bytes,
-	});
+	return { [Symbol.asyncIterator]: () => ({ next }) };
 }

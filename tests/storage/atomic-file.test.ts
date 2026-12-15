@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,9 +8,15 @@ import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileHandle, AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { readAtomicText, replaceAtomicText } from "../../src/storage/atomic-file.ts";
+import type { AtomicFileData } from "../../src/storage/atomic-file.ts";
+import {
+	finaliseAtomicText,
+	readAtomicBytes,
+	readAtomicText,
+	replaceAtomicText,
+} from "../../src/storage/atomic-file.ts";
 
 function barrier(): {
 	readonly entered: Promise<void>;
@@ -532,6 +540,143 @@ describe("atomic metadata files", () => {
 				bytes: 3,
 				sha256: newDigest,
 			});
+		});
+	});
+
+	describe(finaliseAtomicText, () => {
+		it("writes each part before requesting the next and verifies the staged bytes across short writes and reads", async () => {
+			const io = decorateHandle((handle) => ({
+				...handle,
+				write: (buffer, offset, length, position) => handle.write(buffer, offset, Math.min(1, length), position),
+				read: (buffer, offset, length, position) => handle.read(buffer, offset, Math.min(1, length), position),
+			}));
+			const path = join(fixture.root, "record");
+			const stage = join(fixture.root, "stage");
+			const text = "\uFEFFé文";
+			const expected = { path, bytes: 8, sha256: createHash("sha256").update(text).digest("hex") };
+			async function* parts(): AsyncIterable<string> {
+				yield "\uFEFF";
+				yield "";
+				yield "é";
+				await expect(readFile(stage, "utf8")).resolves.toBe("\uFEFFé");
+				yield "文";
+			}
+			const commits: AtomicFileData[] = [];
+			const result = await finaliseAtomicText(
+				fixture.root,
+				"record",
+				parts(),
+				(temporary, destination, data) => {
+					commits.push(data);
+					nodeAtomicMetadataIo.rename(temporary, destination);
+				},
+				{ stagingName: "stage", verifyStagedText: true },
+				io,
+			);
+			expect({ result, commits, text: await readFile(path, "utf8") }).toStrictEqual({
+				result: expected,
+				commits: [expected],
+				text,
+			});
+		});
+
+		it.each(["bad", "ne", "news"])("rejects a staged stream changed to %s before finalisation", async (replacement) => {
+			const stage = join(fixture.root, "stage");
+			async function* parts(): AsyncIterable<string> {
+				yield "new";
+				await writeFile(stage, replacement);
+			}
+			await expect(
+				finaliseAtomicText(fixture.root, "record", parts(), nodeAtomicMetadataIo.rename, {
+					stagingName: "stage",
+				}),
+			).rejects.toBeInstanceOf(AtomicFileError);
+			await expect(readFile(join(fixture.root, "record"), "utf8")).resolves.toBe("old");
+			await expect(readdir(fixture.root)).resolves.toStrictEqual(["record"]);
+		});
+
+		it("honours cancellation by the staged descriptor check before committing a stream", async () => {
+			const controller = new AbortController();
+			const reason = new Error("cancel");
+			async function* parts(): AsyncIterable<string> {
+				yield await readFile(join(fixture.root, "record"), "utf8");
+			}
+
+			const error = await atomicFailure(
+				finaliseAtomicText(fixture.root, "record", parts(), nodeAtomicMetadataIo.rename, {
+					signal: controller.signal,
+					verifyStagedText: async (handle) => {
+						await handle.stat();
+						controller.abort(reason);
+					},
+				}),
+			);
+			expect({ kind: error.kind, cause: error.cause }).toStrictEqual({ kind: "cancelled", cause: reason });
+			await expect(readdir(fixture.root)).resolves.toStrictEqual(["record"]);
+		});
+
+		it("preserves a source failure and discards the partially written stream", async () => {
+			const failure = new Error("source");
+			async function* parts(): AsyncIterable<string> {
+				yield "new";
+				await expect(readFile(join(fixture.root, "stage"), "utf8")).resolves.toBe("new");
+				throw failure;
+			}
+			const error = await atomicFailure(
+				finaliseAtomicText(fixture.root, "record", parts(), nodeAtomicMetadataIo.rename, { stagingName: "stage" }),
+			);
+			expect(error.cause).toBe(failure);
+			await expect(readdir(fixture.root)).resolves.toStrictEqual(["record"]);
+			await expect(readFile(join(fixture.root, "record"), "utf8")).resolves.toBe("old");
+		});
+	});
+
+	describe(readAtomicBytes, () => {
+		it("reads bounded chunks in order through EOF even when a file grows after opening", async () => {
+			const path = join(fixture.root, "record");
+			const extra = new Uint8Array(65_536).fill(0xff);
+			const chunks: Uint8Array[] = [];
+			const result = await readAtomicBytes(
+				fixture.root,
+				"record",
+				(chunk) => {
+					chunks.push(chunk);
+				},
+				{ checkOpened: () => appendFile(path, extra) },
+			);
+			expect(result).toStrictEqual({
+				status: "found",
+				path,
+				bytes: 65_539,
+				sha256: createHash("sha256").update("old").update(extra).digest("hex"),
+			});
+			expect(Math.max(...chunks.map((chunk) => chunk.length))).toBeLessThanOrEqual(65_536);
+			expect(Buffer.concat(chunks)).toStrictEqual(await readFile(path));
+		});
+
+		it("closes the descriptor when the consumer fails and retains the cause", async () => {
+			const failure = new Error("consumer");
+			const events: string[] = [];
+			const io = decorateHandle((handle) => ({
+				...handle,
+				close: async () => {
+					await handle.close();
+					events.push("close");
+				},
+			}));
+			const error = await atomicFailure(
+				readAtomicBytes(
+					fixture.root,
+					"record",
+					() => {
+						throw failure;
+					},
+					{},
+					io,
+				),
+			);
+			expect(error.cause).toBe(failure);
+			expect(events).toStrictEqual(["close"]);
 		});
 	});
 
