@@ -432,14 +432,18 @@ const runtime = await sdk.createAgentSessionRuntime(factory, {
 const { session } = runtime;
 const storageRoot = join(agentDir, "artefacts");
 for (const path of [
-	"extension.ts",
-	"pi/private-review-commands.ts",
-	"pi/exact-review-session.ts",
-	"service/document-annotations.ts",
-	"storage/exact-review-drafts.ts",
-	"storage/review-journals.ts",
+	"contract",
+	"offline-libraries",
+	"src/api/identifiers.ts",
+	"src/pi/authoring-runtime.ts",
+	"src/extension.ts",
+	"src/pi/private-review-commands.ts",
+	"src/pi/exact-review-session.ts",
+	"src/service/document-annotations.ts",
+	"src/storage/exact-review-drafts.ts",
+	"src/storage/review-journals.ts",
 ]) {
-	assert.throws(() => import.meta.resolve(`pi-artefacts/src/${path}`), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+	assert.throws(() => import.meta.resolve(`pi-artefacts/${path}`), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
 }
 const runtimeLeases = join(storageRoot, "leases");
 const lockSource = new URL("dist/node/storage/kernel-lock.js", import.meta.resolve("pi-artefacts/package.json"));

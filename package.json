@@ -23,19 +23,7 @@
 		"#viewer-comments-script": "./dist/node/server/viewer-comments-script.js"
 	},
 	"exports": {
-		"./package.json": "./package.json",
-		"./contract": {
-			"types": "./dist/node/api/contract.d.ts",
-			"default": "./dist/node/api/contract.js"
-		},
-		"./offline-libraries": "./dist/node/offline-libraries/catalogue.js",
-		"./src/extension*": null,
-		"./src/pi/exact-review-session*": null,
-		"./src/pi/private-review-commands*": null,
-		"./src/service/document-annotations*": null,
-		"./src/storage/exact-review-drafts*": null,
-		"./src/storage/review-journals*": null,
-		"./src/*": "./src/*"
+		"./package.json": "./package.json"
 	},
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json && tsc -p tests/browser/tsconfig.json",

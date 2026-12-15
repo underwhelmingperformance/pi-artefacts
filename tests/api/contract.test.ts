@@ -7,20 +7,17 @@ import type {
 	BindingSnapshot,
 	BrowserCheckReport,
 	CheckReport,
-	ClientV1,
 	DraftSnapshot,
 	FeedbackAdmission,
 	FeedbackBatch,
 	FileInput,
 	Generation,
-	OfferV1,
 	OperationOrigin,
 	OperationReceipt,
 	PublicationReceipt,
 	PublishInput,
 	ReceiptMap,
 	RegistryStatus,
-	Result,
 	ReviewInput,
 	RoutableFeedbackBatch,
 	ToolCheckReport,
@@ -28,7 +25,7 @@ import type {
 	WireFileInput,
 	WirePublishInput,
 	WireReadSnapshot,
-} from "../../src/api/contract.ts";
+} from "../../src/api/types.ts";
 
 function committedReceipt(operation: Extract<OperationReceipt, { readonly status: "committed" }>): string {
 	switch (operation.kind) {
@@ -81,7 +78,7 @@ function pendingReason(reason: Extract<RegistryStatus, { readonly status: "pendi
 	}
 }
 
-describe("the runtime v1 contract", () => {
+describe("typed artefact operations", () => {
 	it("lets consumers exhaustively handle actual pending reasons including unrecorded inspection", () => {
 		expect([
 			pendingReason("transition"),
@@ -97,11 +94,7 @@ describe("the runtime v1 contract", () => {
 				[Kind in keyof ReceiptMap]: Extract<OperationReceipt, { readonly status: "committed"; readonly kind: Kind }>;
 			}[keyof ReceiptMap]
 		>();
-		expectTypeOf<ClientV1["publish"]>().parameter(0).toEqualTypeOf<PublishInput>();
-		expectTypeOf<ClientV1["publish"]>().returns.toEqualTypeOf<Promise<Result<PublicationReceipt>>>();
-		expectTypeOf<ClientV1["publish"]>().parameter(1).toHaveProperty("operationId");
 		expectTypeOf<PublishInput["expectedBindingGeneration"]>().toEqualTypeOf<Generation>();
-		expectTypeOf<OfferV1["connect"]>().returns.toEqualTypeOf<Result<ClientV1>>();
 	});
 
 	it("represents absent state with optional fields", () => {

@@ -9,7 +9,6 @@ const prefixes: { readonly [Kind in keyof IdentifierTypes]: string } = {
 	annotation: "annotation",
 	batch: "batch",
 	reply: "reply",
-	lease: "lease",
 	attempt: "attempt",
 	cleanupPlan: "cleanup-plan",
 };

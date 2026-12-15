@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { newOperationId, parseIdentifier, parseVersionRef } from "../../src/api/contract.ts";
+import { newOperationId, parseIdentifier, parseVersionRef } from "../../src/api/identifiers.ts";
 
 const nullValue: unknown = JSON.parse("null");
 const uuid = "8a752bc2-d945-4d23-a098-d4f000793cde";
@@ -15,7 +15,6 @@ describe(parseIdentifier, () => {
 		["annotation", "annotation"],
 		["batch", "batch"],
 		["reply", "reply"],
-		["lease", "lease"],
 		["attempt", "attempt"],
 		["cleanupPlan", "cleanup-plan"],
 	] as const)("checks %s identifiers", (kind, prefix) => {

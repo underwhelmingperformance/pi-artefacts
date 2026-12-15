@@ -123,7 +123,6 @@ export interface AdmittedGalleryLaunch {
 	readonly revoke: () => Promise<void>;
 }
 
-/** Internal native client, deliberately not an OfferV1 or a partial public ClientV1. */
 export interface AuthoringClient {
 	readonly signal: Readonly<AbortSignal>;
 	readonly create: (input: unknown, options: unknown) => Promise<BindingReceipt>;

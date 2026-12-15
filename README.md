@@ -326,12 +326,12 @@ cancellation after rename does not conceal it. No fsync, power-loss or privilege
 `ActiveUses` in `src/storage/active-uses.ts` protects an exact published version and its manifest-derived bundle
 dependency, including non-head versions. It uses a separate private `active-uses/pins.json` snapshot, not a sixth
 durable reference kind. Each record includes the checked storage identity, a stable unique pin ID and the raw runtime
-process-instance nonce, not a public feedback lease ID. It also records the original lease device/inode as checked
-decimal strings, preserving native integer precision. Native acquisition captures that identity from the descriptor that
-actually acquired the lock; RuntimeLease retains a detached immutable copy. Pin acquisition compares the current
-pathname with that original evidence and rejects replacement, including replacement before the first pin. Custom lock
-providers must supply the native `ownedFileIdentity` capability for pins; absent evidence never falls back to pathname
-inspection. Legacy providers remain usable for generic root admissions.
+process-instance nonce. It also records the original lease device/inode as checked decimal strings, preserving native
+integer precision. Native acquisition captures that identity from the descriptor that actually acquired the lock;
+RuntimeLease retains a detached immutable copy. Pin acquisition compares the current pathname with that original
+evidence and rejects replacement, including replacement before the first pin. Custom lock providers must supply the
+native `ownedFileIdentity` capability for pins; absent evidence never falls back to pathname inspection. Legacy
+providers remain usable for generic root admissions.
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -710,126 +710,17 @@ The store creates an `app-data/` directory when it opens, even if no artefact us
 this directory as an unknown entry and cannot reopen the same root. Use a separate root if you need to run an earlier
 build. The extension does not migrate existing data between roots.
 
-## Node contract
-
-Import types and discovery helpers from `pi-artefacts/contract` in Node or TypeScript. This import does not require Pi,
-open storage or start a runtime. The packaged Pi extension registers native tools and commands, not a v1 offer. The
-example below needs a host that supplies a v1 offer on the shared event bus (for example, `pi.events` in Pi 1.10.0).
-`discover` returns a promise, but only accepts offers made synchronously during the `DISCOVER` event. It checks offer
-compatibility, not provider identity.
-
-Pass a chosen writable binding for an artefact with no published head. The example omits `base_version` to assert that
-condition. For a later publication, set `base_version` to the expected catalogue head version, not the binding's
-selected version. Supply a `save` callback that persists the exact request, operation ID, session ID and consumer ID
-before publication. Record the host's backing store and use the host's branch information to identify the originating
-branch for recovery.
-
-```ts
-import type { BindingId, EventBusLike, OperationId, PublishInput, Result } from "pi-artefacts/contract";
-import { discover, newOperationId } from "pi-artefacts/contract";
-
-interface SavedPublication {
-  readonly request: PublishInput;
-  readonly operationId: OperationId;
-  readonly sessionId: string;
-  readonly consumerId: string;
-}
-
-function checked<T>(result: Result<T>): T {
-  if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`, { cause: result.error });
-  return result.value;
-}
-
-export async function publishFirstVersion(
-  bus: EventBusLike,
-  bindingId: BindingId,
-  save: (publication: SavedPublication) => Promise<void>,
-) {
-  const offer = checked(await discover(bus));
-  const client = checked(offer.connect({ consumerId: "example-publisher" }));
-  try {
-    const limit = 20;
-    let cursor: string | undefined;
-    do {
-      const page = checked(await client.bindings({ limit, ...(cursor === undefined ? {} : { cursor }) }));
-      cursor = page.nextCursor;
-      const binding = page.items.find((item) => item.id === bindingId);
-      if (binding === undefined) continue;
-
-      const request: PublishInput = {
-        bindingId: binding.id,
-        expectedBindingGeneration: binding.generation,
-        versionDescription: "First publication",
-        source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Hello</h1>" } }] },
-      };
-      const operationId = newOperationId();
-      const { sessionId, consumerId } = client.context;
-      await save({ request, operationId, sessionId, consumerId });
-      const receipt = checked(await client.publish(request, { operationId }));
-      console.log("Committed version", receipt.version.ref);
-      if (receipt.registry.status === "pending") {
-        console.warn("Pi registry pending", receipt.registry.reason, receipt.registry.recordId);
-      }
-      return receipt;
-    } while (cursor !== undefined);
-    throw new Error("The binding is not available on this branch.");
-  } finally {
-    client.dispose();
-  }
-}
-```
-
-`publish` success returns the committed publication receipt even when the Pi registry is pending. For `transition`, wait
-until Pi is idle. For `stale-branch`, return to the originating branch. For `append-failed`, consult the provider's
-diagnostics if available. `unrecorded` means inspection did not observe a matching registry record. None of these
-reasons calls for publishing a new version.
-
-If the outcome is uncertain, reconnect to the same backing store, session and consumer. Inspect
-`client.operation(operationId)` and use the receipt if the publication committed. Before retrying `publish` or calling
-`client.reconcile(operationId)`, verify that the originating branch is active. If the first call never reserved the
-operation ID, a retry can start a new publication on the active branch. For an exact retry, reuse the saved request and
-operation ID. Do not rerun the example to generate a new ID.
-
-Dispose the client on exit. If a longer-lived client's signal aborts or a call returns `stale_runtime`, dispose it and
-rediscover before doing more work. Start paging again without the old cursor when the client or binding snapshot
-changes.
-
 ## Offline library catalogue
 
 `pnpm build` creates ignored browser resources in `dist/offline-libraries/` and ordinary Node ESM/declarations in
 `dist/node/`. Tests and packing build first. The packed allowlist includes both outputs; catalogue loading needs neither
 development dependencies nor Pi. Build scripts are checked alongside application TypeScript.
 
-```ts
-import { loadOfflineLibraries } from "pi-artefacts/offline-libraries";
-
-const packageJson = import.meta.resolve("pi-artefacts/package.json");
-const { StoreRoot } = await import(new URL("dist/node/storage/store-root.js", packageJson).href);
-const { LibraryBundles, libraryBundleInfo } = await import(
-  new URL("dist/node/storage/library-bundles.js", packageJson).href
-);
-const { files, entrypoints } = await loadOfflineLibraries();
-const root = await StoreRoot.open(storageDirectory); // An absolute supported local-filesystem path.
-try {
-  await root.run(async (admission) => {
-    const bundles = new LibraryBundles(root);
-    const installed = libraryBundleInfo(await bundles.ensure(files, admission));
-    await bundles.open(installed.id, admission);
-  });
-} finally {
-  await root.close();
-}
-```
-
-Source hosts use `src/offline-libraries/catalogue.ts` with source storage modules. Ordinary Node consumers resolve the
-matching built `StoreRoot` and `LibraryBundles` through the two package-relative URLs above, using the exported
-`pi-artefacts/package.json` as the base. This narrow route is supported without broad storage subpath exports;
-package-specifier imports of `pi-artefacts/dist/node/...` are not exported. Do not mix source and built module graphs:
-their private `OwnedFiles` brands differ. `files` is an `OwnedFiles` snapshot, directly accepted by
-`LibraryBundles.ensure`; reopen historical bundles with `LibraryBundles.open`, not the current catalogue. Entry points
-are bundle-relative paths with keys `mermaid`, `chartjs`, `d3`, `highlight`, `highlightLightCss`, `highlightDarkCss`,
-`katex` and `katexCss`. The serving caller converts them to version-scoped URLs. This catalogue does not authorise
-script execution or enforce browser network policy.
+The extension installs the catalogue through `LibraryBundles.ensure` and reopens historical bundles with
+`LibraryBundles.open`. The source and compiled modules have distinct private `OwnedFiles` brands. Load the catalogue and
+the storage modules from the same build. Entry points are bundle-relative paths with keys `mermaid`, `chartjs`, `d3`,
+`highlight`, `highlightLightCss`, `highlightDarkCss`, `katex` and `katexCss`. The serving caller converts them to
+version-scoped URLs. This catalogue does not authorise script execution or enforce browser network policy.
 
 The pinned resources are Mermaid 11.17.2, Chart.js 4.6.1, D3 7.9.2, highlight.js/CDN assets 11.11.2 and KaTeX 0.16.47.
 Mermaid, Chart.js and D3 are bundled without module imports; highlight.js includes its upstream common-language browser

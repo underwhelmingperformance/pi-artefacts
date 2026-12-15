@@ -8,7 +8,6 @@ export type OperationId = Id<"operation">;
 export type AnnotationId = Id<"annotation">;
 export type BatchId = Id<"batch">;
 export type ReplyId = Id<"reply">;
-export type LeaseId = Id<"lease">;
 export type AttemptId = Id<"attempt">;
 export type PlanId = Id<"cleanup-plan">;
 export type Format = "html";
@@ -287,7 +286,6 @@ export type DeliveryState =
 	| { readonly status: "pending" }
 	| { readonly status: "submitted" | "uncertain"; readonly attemptId: AttemptId }
 	| { readonly status: "conversation-recorded" | "disk-observed"; readonly entryId: string }
-	| { readonly status: "owner-accepted"; readonly receiptId: string }
 	| { readonly status: "refused"; readonly reason: string };
 export interface ReplyReceipt {
 	readonly operationId: OperationId;
@@ -301,24 +299,6 @@ export type ReviewItem =
 	| { readonly kind: "annotation"; readonly value: AnnotationSnapshot; readonly resolution: AnnotationResolution }
 	| { readonly kind: "batch"; readonly value: FeedbackBatch; readonly delivery: DeliveryState }
 	| { readonly kind: "reply"; readonly value: ReplyReceipt };
-export interface FeedbackAttempt {
-	readonly leaseId: LeaseId;
-	readonly attemptId: AttemptId;
-	readonly number: number;
-	readonly deadline: string;
-	readonly signal: Readonly<AbortSignal>;
-}
-export type FeedbackAcknowledgement =
-	| { readonly status: "accepted"; readonly receiptId: string }
-	| { readonly status: "retry"; readonly reason: string }
-	| { readonly status: "refused"; readonly reason: string };
-export interface Disposable {
-	readonly dispose: () => void;
-}
-export interface FeedbackLease extends Disposable {
-	readonly id: LeaseId;
-	readonly signal: Readonly<AbortSignal>;
-}
 export interface CleanupItem {
 	readonly id: string;
 	readonly kind: "artefact" | "version" | "draft" | "cache" | "export";
@@ -449,20 +429,6 @@ export interface ApplyCleanupInput {
 	readonly digest: string;
 	readonly confirm: (plan: CleanupPlan, signal: Readonly<AbortSignal>) => Promise<CleanupDecision>;
 }
-export type ObserveInput =
-	| { readonly scope: Scope }
-	| { readonly bindingId: BindingId }
-	| { readonly artefactId: ArtefactId };
-export type ChangeEvent =
-	| { readonly type: "published"; readonly version: VersionInfo; readonly bindingId: BindingId }
-	| { readonly type: "review-changed"; readonly bindingId: BindingId; readonly generation: string }
-	| { readonly type: "execution-changed"; readonly viewerId: string; readonly execution: ExecutionState }
-	| { readonly type: "usage-changed"; readonly scope: Scope }
-	| { readonly type: "disposed"; readonly runtimeId: string };
-export interface FeedbackOwnerInput {
-	readonly bindingId: BindingId;
-	readonly deliver: (batch: RoutableFeedbackBatch, attempt: FeedbackAttempt) => Promise<FeedbackAcknowledgement>;
-}
 export interface ReceiptMap {
 	readonly create: BindingReceipt;
 	readonly attach: BindingReceipt;
@@ -499,76 +465,6 @@ export type OperationReceipt = {
 			};
 	  }[OperationKind]
 );
-export interface ClientContext {
-	readonly sessionId: string;
-	readonly workspaceId: string;
-	readonly consumerId: string;
-	readonly runtimeId: string;
-}
-export interface Limits {
-	readonly files: number;
-	readonly versionBytes: number;
-	readonly versions: number;
-	readonly readBytes: number;
-	readonly feedbackBytes: number;
-}
-export interface Capabilities {
-	readonly formats: readonly Format[];
-	readonly exportFormats: readonly ("html-static" | "html-interactive" | "png" | "pdf")[];
-	readonly chromium: "available" | "unavailable";
-	readonly limits: Limits;
-}
-export interface ClientV1 extends Disposable {
-	readonly context: ClientContext;
-	readonly signal: Readonly<AbortSignal>;
-	readonly create: (input: CreateInput, options: MutationOptions) => Promise<Result<BindingReceipt>>;
-	readonly attach: (input: AttachInput, options: MutationOptions) => Promise<Result<BindingReceipt>>;
-	readonly checkout: (input: CheckoutInput, options: MutationOptions) => Promise<Result<BindingReceipt>>;
-	readonly publish: (input: PublishInput, options: MutationOptions) => Promise<Result<PublicationReceipt>>;
-	readonly bindings: (input?: BindingsInput, options?: CallOptions) => Promise<Result<Page<BindingSnapshot>>>;
-	readonly operations: (input?: OperationsInput, options?: CallOptions) => Promise<Result<Page<OperationReceipt>>>;
-	readonly operation: (id: OperationId, options?: CallOptions) => Promise<Result<OperationReceipt>>;
-	readonly reconcile: (id: OperationId, options?: CallOptions) => Promise<Result<OperationReceipt>>;
-	readonly read: (input: ReadInput, options?: CallOptions) => Promise<Result<ReadSnapshot>>;
-	readonly list: (input: ListInput, options?: CallOptions) => Promise<Result<Page<ArtefactSummary>>>;
-	readonly versions: (input: VersionsInput, options?: CallOptions) => Promise<Result<Page<VersionInfo>>>;
-	readonly check: (input: CheckInput, options?: CallOptions) => Promise<Result<CheckReport>>;
-	readonly open: (input: OpenInput, options?: CallOptions) => Promise<Result<OpenReceipt>>;
-	readonly export: (input: ExportInput, options: MutationOptions) => Promise<Result<ExportReceipt>>;
-	readonly usage: (input: { readonly scope: Scope }, options?: CallOptions) => Promise<Result<UsageReport>>;
-	readonly review: (input: ReviewInput, options?: CallOptions) => Promise<Result<Page<ReviewItem>>>;
-	readonly answer: (input: AnswerInput, options: MutationOptions) => Promise<Result<ReplyReceipt>>;
-	readonly planCleanup: (input: CleanupInput, options?: CallOptions) => Promise<Result<CleanupPlan>>;
-	readonly applyCleanup: (input: ApplyCleanupInput, options: MutationOptions) => Promise<Result<CleanupReceipt>>;
-	readonly observe: (input: ObserveInput, listener: (event: ChangeEvent) => void) => Result<Disposable>;
-	readonly ownFeedback: (input: FeedbackOwnerInput) => Result<FeedbackLease>;
-}
-
-export interface EventBusLike {
-	readonly emit: (channel: string, data: unknown) => void;
-	readonly on: (channel: string, handler: (data: unknown) => void) => () => void;
-}
-export interface OfferV1 {
-	readonly service: "pi-artefacts";
-	readonly apiMajor: 1;
-	readonly instanceId: string;
-	readonly runtimeId: string;
-	readonly signal: Readonly<AbortSignal>;
-	readonly capabilities: Capabilities;
-	readonly connect: (input: { readonly consumerId: string }) => Result<ClientV1>;
-}
-export interface DiscoveryRequest {
-	readonly offer: (value: unknown) => void;
-}
-export type RuntimeNotice = {
-	readonly service: "pi-artefacts";
-	readonly apiMajor: 1;
-	readonly instanceId: string;
-	readonly runtimeId: string;
-} & (
-	| { readonly status: "available" }
-	| { readonly status: "disposed"; readonly reason: "tree" | "shutdown" | "reload" }
-);
 export interface IdentifierTypes {
 	readonly artefact: ArtefactId;
 	readonly binding: BindingId;
@@ -578,7 +474,6 @@ export interface IdentifierTypes {
 	readonly annotation: AnnotationId;
 	readonly batch: BatchId;
 	readonly reply: ReplyId;
-	readonly lease: LeaseId;
 	readonly attempt: AttemptId;
 	readonly cleanupPlan: PlanId;
 }

@@ -333,24 +333,6 @@ describe("packed kernel locks", () => {
 				env: environment,
 			});
 			const extensions = await executePackedExtensions(consumer, storage, environment);
-			const contractFile = "contract-import-smoke.mts";
-			await copyFile(join(repository, "tests/package", contractFile), join(consumer, contractFile));
-			await execute(
-				process.execPath,
-				[
-					join(repository, "node_modules/typescript/bin/tsc"),
-					"--noEmit",
-					"--strict",
-					"--exactOptionalPropertyTypes",
-					"--module",
-					"nodenext",
-					"--target",
-					"es2025",
-					contractFile,
-				],
-				{ cwd: consumer, env: environment },
-			);
-			const contract = await execute(process.execPath, [contractFile], { cwd: consumer, env: environment });
 			const capture = await execute(process.execPath, ["tests/package/sealed-captures-smoke.ts", storage], {
 				cwd: packaged,
 				env: environment,
@@ -390,7 +372,6 @@ describe("packed kernel locks", () => {
 				imported,
 				backupRename,
 				extensions,
-				contract,
 				render,
 				corepackCache: await readdir(corepackHome),
 			}).toStrictEqual({
@@ -405,10 +386,6 @@ describe("packed kernel locks", () => {
 					stderr: "",
 				},
 				extensions: expectedExtensions,
-				contract: {
-					stdout: `${JSON.stringify({ operationRoundTrip: true, discovery: { ok: false, error: { code: "unavailable", message: "No artefact runtime is available.", retryable: true } }, channels: ["pi-artefacts:discover:v1", "pi-artefacts:runtime:v1"], registry: "The branch has no matching registry record." })}\n`,
-					stderr: "",
-				},
 				render: {
 					stdout: `${JSON.stringify({ headings: ["Offline"], resources: ["katexCss", "mermaid", "highlightLightCss", "highlightDarkCss"], maths: true, mermaid: true, explicitHtml: true })}\n`,
 					stderr: "",

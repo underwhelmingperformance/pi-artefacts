@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 
-import { loadOfflineLibraries } from "pi-artefacts/offline-libraries";
+/**
+ * @param {unknown} value
+ * @returns {value is typeof import("../../dist/node/offline-libraries/catalogue.js")}
+ */
+function isCatalogueModule(value) {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"loadOfflineLibraries" in value &&
+		typeof value.loadOfflineLibraries === "function"
+	);
+}
 
 /**
  * @param {unknown} value
@@ -27,6 +38,9 @@ function isBundleModule(value) {
 
 const manifest = import.meta.resolve("pi-artefacts/package.json");
 /** @type {unknown} */
+const loader = await import(new URL("dist/node/offline-libraries/catalogue.js", manifest).href);
+assert.ok(isCatalogueModule(loader));
+/** @type {unknown} */
 const store = await import(new URL("dist/node/storage/store-root.js", manifest).href);
 /** @type {unknown} */
 const libraries = await import(new URL("dist/node/storage/library-bundles.js", manifest).href);
@@ -34,7 +48,7 @@ assert.ok(isStoreModule(store));
 assert.ok(isBundleModule(libraries));
 const [directory] = process.argv.slice(2);
 assert.ok(directory !== undefined && directory !== "");
-const catalogue = await loadOfflineLibraries();
+const catalogue = await loader.loadOfflineLibraries();
 assert.equal(catalogue.files.inventory.length, 69);
 assert.equal(Object.keys(catalogue.entrypoints).length, 8);
 assert.ok(catalogue.files.totalBytes < 16 * 1024 * 1024);
