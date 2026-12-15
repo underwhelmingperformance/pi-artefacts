@@ -25,7 +25,6 @@ import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
 import { closeViewerCommand } from "./artefact-viewer-command.ts";
 import { AppDataRemovalAuthorityUnavailableError, AppDataRemovalCancelledError } from "./authoring-runtime.ts";
 import type {
-	AdmittedCaptureCleanup,
 	AppDataBackupPresentation,
 	AppDataGrantPresentation,
 	AppDataInspectionPresentation,
@@ -33,6 +32,7 @@ import type {
 	PiAuthoringRuntime,
 } from "./authoring-runtime.ts";
 import { captureCleanupCommand } from "./capture-cleanup-command.ts";
+import type { AdmittedCaptureCleanup } from "./capture-cleanup.ts";
 import { publishedContentUsageCommand } from "./published-content-usage-command.ts";
 import type { PublishedContentUsageClient, PublishedContentUsageResult } from "./published-content-usage-command.ts";
 

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { clearTimeout, setTimeout } from "node:timers";
 import { isDeepStrictEqual } from "node:util";
 
@@ -11,7 +11,6 @@ import type {
 	BindingSnapshot,
 	CallOptions,
 	OpenReceipt,
-	OperationId,
 	OperationReceipt,
 	Page,
 	PublicationReceipt,
@@ -22,10 +21,9 @@ import type {
 } from "../api/types.ts";
 import type { AppDataGet, AppDataPage } from "../domain/app-data.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
-import type { CaptureCleanupPlan } from "../domain/capture-cleanup.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope } from "../domain/publication.ts";
-import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
+import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { bindingChange } from "../domain/stored-operation.ts";
 import type { BindingChange } from "../domain/stored-operation.ts";
@@ -45,8 +43,6 @@ import type {
 	StaticViewerOpen,
 	StaticViewerOpenMode,
 } from "../service/static-previews.ts";
-import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
-import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS } from "../storage/publication-namespace.ts";
@@ -64,9 +60,10 @@ import type {
 	PiAgentReadOrigin,
 	PiAppDataOptions,
 } from "./app-data.ts";
-import { UNPUBLISHED_INHERITANCE_CONSUMER } from "./binding-inheritance.ts";
 import { branchExtends, PiBranchSelection, registryCurrent } from "./branch-selection.ts";
 import type { PiCommandOrigin } from "./branch-selection.ts";
+import { admitCaptureCleanup } from "./capture-cleanup.ts";
+import type { AdmittedCaptureCleanup } from "./capture-cleanup.ts";
 import { PiOperationRecording } from "./operation-recording.ts";
 import { PiOperationRecovery } from "./operation-recovery.ts";
 import { PiPrivateReview } from "./private-review-commands.ts";
@@ -137,15 +134,6 @@ export type PiAuthoringService = Pick<
 
 export type PiAuthoringProjector = PiCommandOrigin["projector"];
 
-export interface AdmittedCaptureCleanup {
-	readonly signal: AbortSignal;
-	readonly requireOrigin: () => void;
-	readonly run: (
-		copyOperationId: OperationId,
-		confirm: (plan: CaptureCleanupPlan) => Promise<string | false>,
-	) => Promise<CaptureCleanupOutcome | undefined>;
-}
-
 export { AppDataRemovalAuthorityUnavailableError, AppDataRemovalCancelledError } from "./app-data.ts";
 export type {
 	AppDataBackupPresentation,
@@ -194,18 +182,6 @@ function originActive(origin: CreateOrigin, branch: PiRegistryBranch): boolean {
 		origin.sessionId === branch.sessionId &&
 		(origin.anchorEntryId === undefined || branch.entries.some((entry) => entry.id === origin.anchorEntryId))
 	);
-}
-
-function captureCleanupOperationKey(target: OperationKey): OperationKey {
-	const hash = createHash("sha256")
-		.update("pi-artefacts:native-capture-cleanup-operation:v1\0")
-		.update(operationKeyDigest(target))
-		.digest();
-	hash.writeUInt8((hash.readUInt8(6) & 0x0f) | 0x80, 6);
-	hash.writeUInt8((hash.readUInt8(8) & 0x3f) | 0x80, 8);
-	const hex = hash.toString("hex", 0, 16);
-	const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-	return parseOperationKey({ ...target, operationId: `operation_${uuid}` });
 }
 
 /** Owns one SDK runtime lifetime; branch replacements revoke clients, not canonical operations. */
@@ -646,85 +622,13 @@ export class PiAuthoringRuntime {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 		};
-		requireOrigin();
-		return {
+		return admitCaptureCleanup({
+			root: this.#root,
+			limits: this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+			sessionId: origin.sessionId,
 			signal,
 			requireOrigin,
-			run: async (copyOperationId, confirm) => {
-				requireOrigin();
-				const root = await this.#root;
-				requireOrigin();
-				const target = {
-					storageId: root.identity.storageId,
-					sessionId: origin.sessionId,
-					consumerId: UNPUBLISHED_INHERITANCE_CONSUMER,
-					operationId: copyOperationId,
-				};
-				const { operationLimits } = this.#createOptions;
-				const cleanup = new CaptureCleanup(root, operationLimits === undefined ? {} : { operationLimits });
-				const recovered = await cleanup.recover(target, requireOrigin, signal);
-				if (recovered !== undefined) {
-					return recovered;
-				}
-				const recoverConflict = async (
-					conflict: Readonly<CaptureCleanupConflictError>,
-				): Promise<CaptureCleanupOutcome | undefined> => {
-					try {
-						requireOrigin();
-						return await cleanup.recover(target, requireOrigin, signal);
-					} catch (recoveryError) {
-						const cause = errorCause(recoveryError);
-						const combined = new AggregateError(
-							[conflict, cause],
-							"Competing capture cleanup and receipt recovery failed",
-							{
-								cause,
-							},
-						);
-						throw combined;
-					}
-				};
-				requireOrigin();
-				const planned = await cleanup
-					.plan({ operation: captureCleanupOperationKey(target), target }, signal)
-					.catch(async (error: unknown) => {
-						if (!(error instanceof CaptureCleanupConflictError) || error.reason !== "target") {
-							throw error;
-						}
-						const replay = await recoverConflict(error);
-						if (replay === undefined) {
-							throw error;
-						}
-						return replay;
-					});
-				if ("receipt" in planned) {
-					return planned;
-				}
-				requireOrigin();
-				try {
-					return await cleanup.apply(
-						planned,
-						async (proposal) => {
-							requireOrigin();
-							const approval = await confirm(proposal);
-							requireOrigin();
-							return approval;
-						},
-						signal,
-						requireOrigin,
-					);
-				} catch (error) {
-					if (!(error instanceof CaptureCleanupConflictError) || error.reason !== "competing-target") {
-						throw error;
-					}
-					const replay = await recoverConflict(error);
-					if (replay === undefined) {
-						throw error;
-					}
-					return replay;
-				}
-			},
-		};
+		});
 	}
 
 	#nativeCommandOrigin(

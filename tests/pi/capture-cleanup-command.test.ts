@@ -1923,6 +1923,26 @@ describe("native capture cleanup command", () => {
 		]);
 	});
 
+	it("rejects Keep capture when the branch leaf changes during confirmation", async () => {
+		const { root, host, session, seed, tui } = await fixture();
+		const { copy, paths } = await seed();
+		const before = await captureState(paths.capture);
+		const entries = operationKeys(root);
+		await session.bindExtensions({ mode: "tui", uiContext: tui(() => assert.fail("Unexpected prompt")) });
+		const admission = host.active().admitCaptureCleanup(session.extensionRunner.createCommandContext());
+
+		const result = admission.run(copy.operation.operationId, () => {
+			session.sessionManager.appendCustomEntry("fixture change of origin", {});
+			return Promise.resolve(false);
+		});
+
+		await expect(result).rejects.toStrictEqual(new AuthoringAdmissionError("stale_runtime"));
+		expect({ capture: await captureState(paths.capture), entries: operationKeys(root) }).toStrictEqual({
+			capture: before,
+			entries,
+		});
+	});
+
 	it("requires fresh consent after the cleanup transaction rolls back", async () => {
 		const { root, session, seed, notices, tui } = await fixture();
 		const { copy, paths, command } = await seed();

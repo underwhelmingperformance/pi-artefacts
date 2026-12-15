@@ -10,8 +10,8 @@ import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import { CaptureCleanupBirthTimeUnavailableError } from "../storage/capture-cleanup-birth-time.ts";
 import { CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
-import type { AdmittedCaptureCleanup } from "./authoring-runtime.ts";
 import { confirmCaptureCleanup } from "./capture-cleanup-confirmation.ts";
+import type { AdmittedCaptureCleanup } from "./capture-cleanup.ts";
 
 const birthTimePrerequisite = "Capture cleanup requires filesystem birth times for the checked store entries.";
 
