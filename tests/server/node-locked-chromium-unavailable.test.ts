@@ -23,7 +23,21 @@ function unavailableLaunch(platform: NodeJS.Platform) {
 	};
 }
 
-describe("node locked Chromium unavailable ownership", () => {
+describe("owned Chromium launch", () => {
+	it("uses the temporary profile without the desktop password store or Keychain", () => {
+		const stopped = new Error("Stopped before native launch");
+		const spawn = vi.fn<NonNullable<Parameters<typeof launchNodeLockedChromium>[2]>>(() => {
+			throw stopped;
+		});
+		expect(() => launchNodeLockedChromium("chromium", launchInput, spawn, "darwin")).toThrow(stopped);
+		const switches: unknown = expect.arrayContaining([
+			"--user-data-dir=/controlled/profile",
+			"--use-mock-keychain",
+			"--password-store=basic",
+		]);
+		expect(spawn.mock.calls).toStrictEqual([["chromium", switches, { HOME: launchInput.profilePath }]]);
+	});
+
 	it.each(["linux", "win32"] as const)("refuses %s before native acquisition", (platform) => {
 		const fixture = unavailableLaunch(platform);
 		expect(() => fixture.launch(launchInput)).toThrow(new ChromiumOwnershipUnavailableError(platform));

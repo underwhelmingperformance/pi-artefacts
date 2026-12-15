@@ -44,6 +44,8 @@ function lockedChromiumArguments(input: LockedChromiumLaunch): readonly string[]
 		"--disable-component-update",
 		"--disable-sync",
 		"--disable-extensions",
+		"--use-mock-keychain",
+		"--password-store=basic",
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--remote-debugging-pipe",
@@ -279,14 +281,21 @@ export class ChromiumOwnershipUnavailableError extends Error {
 export function launchNodeLockedChromium(
 	executablePath: string,
 	input: LockedChromiumLaunch,
-	spawnProcess: (executablePath: string, args: readonly string[]) => OwnedChromiumProcess = spawnDarwinOwnedChromium,
+	spawnProcess: (
+		executablePath: string,
+		args: readonly string[],
+		environment: Readonly<NodeJS.ProcessEnv>,
+	) => OwnedChromiumProcess = spawnDarwinOwnedChromium,
 	platform: NodeJS.Platform = process.platform,
 ): LockedChromium {
 	if (platform !== "darwin") {
 		throw new ChromiumOwnershipUnavailableError(platform);
 	}
 	try {
-		return startOwnedPipeBrowser(spawnProcess(executablePath, lockedChromiumArguments(input)), input.url);
+		return startOwnedPipeBrowser(
+			spawnProcess(executablePath, lockedChromiumArguments(input), { HOME: input.profilePath }),
+			input.url,
+		);
 	} catch (preparationError) {
 		if (!(preparationError instanceof ChromiumPreparationError)) {
 			throw preparationError;

@@ -48,7 +48,7 @@ function validString(value: string): void {
 export function spawnDarwinOwnedChromium(
 	executable: string,
 	args: readonly string[],
-	environment: Readonly<Record<string, string | undefined>> = process.env,
+	environment: Readonly<Record<string, string | undefined>>,
 ): OwnedChromiumProcess {
 	if (process.platform !== "darwin" || process.arch !== "arm64") {
 		throw new LockedPreviewError("The native Chromium owner requires Darwin ARM64.");

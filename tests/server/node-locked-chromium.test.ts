@@ -51,13 +51,17 @@ async function processFixture(pipes: "held" | "closed", readiness: "held" | "rea
 	const lifecycle = Promise.withResolvers<OwnedChromiumProcess>();
 	function launch(input: LockedChromiumLaunch) {
 		const browser = launchNodeLockedChromium(process.execPath, input, () => {
-			const owned = spawnDarwinOwnedChromium(process.execPath, [
-				fileURLToPath(new URL("locked-chromium-process.ts", import.meta.url)),
-				"leader",
-				pipes,
-				String(port),
-				readiness,
-			]);
+			const owned = spawnDarwinOwnedChromium(
+				process.execPath,
+				[
+					fileURLToPath(new URL("locked-chromium-process.ts", import.meta.url)),
+					"leader",
+					pipes,
+					String(port),
+					readiness,
+				],
+				{},
+			);
 			lifecycle.resolve(owned);
 			return owned;
 		});

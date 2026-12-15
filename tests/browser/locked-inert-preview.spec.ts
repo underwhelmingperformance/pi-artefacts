@@ -118,8 +118,8 @@ test("control-triggered leader exit after installed Chromium readiness drains th
 		createProfile: () => createNodeChromiumProfile(resources.root),
 		startProxy: startNodeLockedPreviewProxy,
 		launch: (input) => {
-			const browser = launchNodeLockedChromium(executable, input, (path, args) => {
-				const owned = spawnDarwinOwnedChromium(path, args);
+			const browser = launchNodeLockedChromium(executable, input, (path, args, environment) => {
+				const owned = spawnDarwinOwnedChromium(path, args, environment);
 				leader.resolve(owned);
 				return owned;
 			});
