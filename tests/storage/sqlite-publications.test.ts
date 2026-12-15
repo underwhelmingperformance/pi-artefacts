@@ -350,6 +350,68 @@ describe("publication history in SQLite", () => {
 		]);
 	});
 
+	it("tracks each recovery status across capture and failure", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const first = store.reserve(input);
+		const second = store.reserve(proposal());
+		const pending = () => store.recoveryReceipts(operationScope, "pending", 1);
+		const failures = () => store.recoveryReceipts(operationScope, "failed", 1);
+		const before = pending();
+		const empty = failures();
+		const captured = store.capture(first, input.version);
+		const changed = pending();
+		expect(changed.generation).not.toBe(before.generation);
+		expect(failures()).toStrictEqual(empty);
+		const failed = store.fail(captured, "source_changed");
+		const current = pending();
+		const failure = failures();
+		expect(current.generation).not.toBe(changed.generation);
+		expect(failure.generation).not.toBe(empty.generation);
+		expect([current, failure]).toStrictEqual([
+			{ generation: current.generation, items: [second] },
+			{ generation: failure.generation, items: [failed] },
+		]);
+	});
+
+	it.each([
+		["pending", "failed"],
+		["failed", "pending"],
+	] as const)("invalidates only the %s listing when deleting a receipt", (status, other) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		store.reserve(proposal());
+		store.fail(store.reserve(proposal()), "source_changed");
+		const before = store.recoveryReceipts(operationScope, status, 1);
+		const unchanged = store.recoveryReceipts(operationScope, other, 1);
+
+		database.prepare("DELETE FROM operation WHERE status = ?").run(status);
+		const after = store.recoveryReceipts(operationScope, status, 1);
+		expect(after.generation).not.toBe(before.generation);
+		expect([after, store.recoveryReceipts(operationScope, other, 1)]).toStrictEqual([
+			{ generation: after.generation, items: [] },
+			unchanged,
+		]);
+	});
+
+	it("pages failed receipts independently of pending work", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const failed = store.fail(store.reserve(proposal()), "source_changed");
+		const other = store.fail(store.reserve(proposal()), "source_changed");
+		const expected = [failed, other].toSorted((left, right) =>
+			operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)),
+		);
+		const page = store.recoveryReceipts(operationScope, "failed", 1);
+		assert.ok(page.nextCursor !== undefined);
+		store.reserve(proposal());
+		expect([page, store.recoveryReceipts(operationScope, "failed", 1, page.nextCursor)]).toStrictEqual([
+			{ generation: page.generation, items: expected.slice(0, 1), nextCursor: page.nextCursor },
+			{ generation: page.generation, items: expected.slice(1) },
+		]);
+	});
+
 	it("validates only the receipts in the requested range and the evidence for a selected reference", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);

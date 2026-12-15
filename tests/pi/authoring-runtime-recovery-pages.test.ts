@@ -10,12 +10,13 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationReceipt } from "../../src/api/types.ts";
 import { DraftSourceChangedError } from "../../src/domain/draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
-import { observeCreates } from "../storage/binding-create-fixtures.ts";
+import { corruptCreateRecord, observeCreates } from "../storage/binding-create-fixtures.ts";
 import { observePublications } from "../storage/publication-evidence.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 import { recoveryPageCloseBarrier } from "./authoring-runtime-recovery-cancellation-fixture.ts";
@@ -40,6 +41,25 @@ function create(client: Readonly<AuthoringClient>) {
 
 function createMany(client: Readonly<AuthoringClient>, count: number) {
 	return pMap(Array.from({ length: count }), () => create(client), { concurrency: 1 });
+}
+
+async function pendingCreates() {
+	const host = await fixture();
+	const [root] = host.roots;
+	assert.ok(root);
+	const interrupted = new Error("Interrupted after reservation");
+	observeCreates(root, {
+		afterReserve: () => {
+			throw interrupted;
+		},
+	});
+	const client = host.active().connect("recovery");
+	const reserve = (target: Readonly<AuthoringClient>) => expect(create(target)).rejects.toBe(interrupted);
+	await reserve(client);
+	await reserve(client);
+	const [first, second] = await client.operations();
+	assert.ok(first?.status === "pending" && second?.status === "pending");
+	return { host, root, client, reserve, first, second };
 }
 
 function sorted(bindings: readonly BindingSnapshot[]) {
@@ -207,6 +227,44 @@ describe("released Pi bounded recovery pages", () => {
 			maxBindings: { items: bindings },
 			maxOperations: { items: operations },
 		});
+	});
+
+	it("keeps the pending cursor valid across another consumer's reservation", async () => {
+		const { host, client, reserve, first, second } = await pendingCreates();
+		const page = await client.operationsPage({ status: "pending", limit: 1 });
+		assert.ok(page.nextCursor !== undefined);
+		const continuation = { status: "pending", limit: 1, cursor: page.nextCursor };
+		await reserve(host.active().connect("other"));
+		expect([page, await client.operationsPage(continuation)]).toStrictEqual([
+			{ items: [first], nextCursor: page.nextCursor },
+			{ items: [second] },
+		]);
+		await expect(host.active().connect("recovery").operationsPage(continuation)).rejects.toBeInstanceOf(
+			InputValidationError,
+		);
+		await expect(client.operationsPage({ ...continuation, limit: 2 })).rejects.toBeInstanceOf(InputValidationError);
+		await expect(client.operationsPage({ ...continuation, status: "failed" })).rejects.toBeInstanceOf(
+			InputValidationError,
+		);
+		await reserve(client);
+		await expect(client.operationsPage(continuation)).rejects.toBeInstanceOf(InputValidationError);
+	});
+
+	it("checks only the requested pending receipts", async () => {
+		const { root, client, first, second } = await pendingCreates();
+		corruptCreateRecord(root, {
+			storageId: root.identity.storageId,
+			sessionId: second.origin.sessionId,
+			consumerId: second.origin.consumerId,
+			operationId: second.operationId,
+		});
+		const input = { status: "pending", limit: 1 } as const;
+		const bounded = await client.operationsPage(input);
+		assert.ok(bounded.nextCursor !== undefined);
+		expect(bounded).toStrictEqual({ items: [first], nextCursor: bounded.nextCursor });
+		await expect(client.operationsPage({ ...input, cursor: bounded.nextCursor })).rejects.toBeInstanceOf(
+			StorageRecordError,
+		);
 	});
 
 	it("filters reserved work and committed pending registry receipts without recording", async () => {

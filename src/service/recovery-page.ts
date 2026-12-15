@@ -40,45 +40,90 @@ export function recoveryPageInput(value: unknown = {}, operations = false): Reco
 	});
 }
 
-/** Retain only one page while fingerprinting the complete bounded canonical scan. */
-export class RecoveryPageScan<Value> {
-	readonly #input: RecoveryPageInput;
+function isPosition(value: unknown): value is string | number {
+	return typeof value === "number"
+		? Number.isSafeInteger(value) && value >= 1
+		: typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+}
+
+export class RecoveryCursor {
 	readonly #key: string;
 	readonly #scope: string;
+	readonly #generation: string | undefined;
+	readonly #position: string | number | undefined;
+
+	constructor(input: RecoveryPageInput, clientId: string, scope: unknown) {
+		this.#key = clientId;
+		this.#scope = JSON.stringify(scope);
+		const token = input.cursor;
+		if (token === undefined) {
+			return;
+		}
+
+		const cursor = validateInput(() => {
+			const decoded: unknown = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
+			if (!Array.isArray(decoded) || decoded.length !== 3) {
+				throw new InputValidationError("Invalid recovery cursor");
+			}
+			const [generation, position, signature] = arrayValues(decoded, 3);
+			if (
+				typeof generation !== "string" ||
+				!/^[a-f0-9]{64}$/u.test(generation) ||
+				!isPosition(position) ||
+				signature !== this.#signature(generation, position)
+			) {
+				throw new InputValidationError("Recovery cursor does not belong to this query or client");
+			}
+			return { generation, position };
+		});
+		this.#position = cursor.position;
+		this.#generation = cursor.generation;
+	}
+
+	get after(): string | undefined {
+		if (typeof this.#position === "number") {
+			throw new InputValidationError("Expected an operation digest");
+		}
+		return this.#position;
+	}
+
+	get offset(): number {
+		if (typeof this.#position === "string") {
+			throw new InputValidationError("Expected a recovery offset");
+		}
+		return this.#position ?? 0;
+	}
+
+	page<Value>(items: readonly Value[], generation: string, next?: number | string): Page<Value> {
+		if (this.#generation !== undefined && this.#generation !== generation) {
+			throw new InputValidationError("Recovery cursor generation is no longer current");
+		}
+		if (next === undefined) {
+			return { items };
+		}
+		const token = JSON.stringify([generation, next, this.#signature(generation, next)]);
+		return { items, nextCursor: Buffer.from(token).toString("base64url") };
+	}
+
+	#signature(generation: string, position: number | string): string {
+		return createHmac("sha256", this.#key)
+			.update(JSON.stringify([this.#scope, generation, position]))
+			.digest("base64url");
+	}
+}
+
+export class RecoveryPageScan<Value> {
+	readonly #input: RecoveryPageInput;
+	readonly #cursor: RecoveryCursor;
 	readonly #hash = createHash("sha256");
 	readonly #items: Value[] = [];
 	readonly #offset: number;
-	readonly #generation: string | undefined;
 	#count = 0;
 
 	constructor(input: RecoveryPageInput, clientId: string, scope: unknown) {
 		this.#input = input;
-		this.#key = clientId;
-		this.#scope = JSON.stringify(scope);
-		const token = input.cursor;
-		const cursor =
-			token === undefined
-				? undefined
-				: validateInput(() => {
-						const decoded: unknown = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
-						if (!Array.isArray(decoded) || decoded.length !== 3) {
-							throw new InputValidationError("Invalid recovery cursor");
-						}
-						const [generation, offset, signature] = arrayValues(decoded, 3);
-						if (
-							typeof generation !== "string" ||
-							!/^[a-f0-9]{64}$/u.test(generation) ||
-							typeof offset !== "number" ||
-							!Number.isSafeInteger(offset) ||
-							offset < 1 ||
-							signature !== this.#signature(generation, offset)
-						) {
-							throw new InputValidationError("Recovery cursor does not belong to this query or client");
-						}
-						return { generation, offset };
-					});
-		this.#offset = cursor?.offset ?? 0;
-		this.#generation = cursor?.generation;
+		this.#cursor = new RecoveryCursor(input, clientId, scope);
+		this.#offset = this.#cursor.offset;
 	}
 
 	add(value: Value, fingerprint: unknown = value): void {
@@ -91,26 +136,10 @@ export class RecoveryPageScan<Value> {
 	}
 
 	finish(): Page<Value> {
-		const generation = this.#hash.digest("hex");
-		if ((this.#generation !== undefined && this.#generation !== generation) || this.#offset > this.#count) {
+		if (this.#offset > this.#count) {
 			throw new InputValidationError("Recovery cursor generation is no longer current");
 		}
 		const offset = this.#offset + this.#items.length;
-		return {
-			items: this.#items,
-			...(offset < this.#count
-				? {
-						nextCursor: Buffer.from(JSON.stringify([generation, offset, this.#signature(generation, offset)])).toString(
-							"base64url",
-						),
-					}
-				: {}),
-		};
-	}
-
-	#signature(generation: string, offset: number): string {
-		return createHmac("sha256", this.#key)
-			.update(JSON.stringify([this.#scope, generation, offset]))
-			.digest("hex");
+		return this.#cursor.page(this.#items, this.#hash.digest("hex"), offset < this.#count ? offset : undefined);
 	}
 }

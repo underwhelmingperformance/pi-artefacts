@@ -97,7 +97,7 @@ import type { StoreRoot } from "../storage/store-root.ts";
 import { VersionPage } from "../storage/version-pages.ts";
 import { readGalleryPage } from "./gallery-reads.ts";
 import type { GalleryPage, GalleryQuery } from "./gallery-reads.ts";
-import { recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
+import { RecoveryCursor, recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
 
 export interface AuthoringOptions extends BindingCreateOptions {
 	readonly loadLibraries?: () => Promise<OfflineLibraryCatalogue>;
@@ -978,7 +978,11 @@ export class AuthoringService {
 		this.#require(context);
 		try {
 			return await this.#root.run(async () => {
-				const scan = this.#pageScan<BindingSnapshot>(context, "bindings", input);
+				const scan = new RecoveryPageScan<BindingSnapshot>(
+					input,
+					context.recoveryClientId,
+					this.#pageScope(context, "bindings", input),
+				);
 				const bindings = await this.bindings(context);
 				this.#requireCurrentBranch(context);
 				for (const binding of bindings.toSorted((left, right) => left.id.localeCompare(right.id))) {
@@ -1000,18 +1004,26 @@ export class AuthoringService {
 		try {
 			return await this.#root.run(async (scope) => {
 				const result = await this.#locked(scope, async () => {
-					const scan = this.#pageScan<OperationReceipt>(context, "operations", input);
-					await this.#namespace.visitAuthoring(
-						scope,
-						{ sessionId: context.sessionId, consumerId: context.consumerId },
-						(record) => {
-							this.#require(context);
-							const inspection = this.#inspection(context, record);
-							if (input.status === undefined || inspection.status === input.status) {
-								scan.add(inspection, [record, inspection]);
-							}
-						},
-					);
+					const query = this.#pageScope(context, "operations", input);
+					const filter = { sessionId: context.sessionId, consumerId: context.consumerId };
+					if (input.status === "pending" || input.status === "failed") {
+						const cursor = new RecoveryCursor(input, context.recoveryClientId, query);
+						const page = await this.#namespace.recoveryReceipts(scope, filter, input.status, input.limit, cursor.after);
+						this.#require(context);
+						return cursor.page(
+							page.items.map((record) => this.#inspection(context, record)),
+							page.generation,
+							page.nextCursor,
+						);
+					}
+					const scan = new RecoveryPageScan<OperationReceipt>(input, context.recoveryClientId, query);
+					await this.#namespace.visitAuthoring(scope, filter, (record) => {
+						this.#require(context);
+						const inspection = this.#inspection(context, record);
+						if (input.status === undefined || inspection.status === input.status) {
+							scan.add(inspection, [record, inspection]);
+						}
+					});
 					this.#require(context);
 					return scan.finish();
 				});
@@ -1031,12 +1043,8 @@ export class AuthoringService {
 		throw errorCause(error);
 	}
 
-	#pageScan<Value>(
-		context: AuthoringContext & { readonly recoveryClientId: string },
-		kind: "bindings" | "operations",
-		input: ReturnType<typeof recoveryPageInput>,
-	): RecoveryPageScan<Value> {
-		return new RecoveryPageScan(input, context.recoveryClientId, {
+	#pageScope(context: AuthoringContext, kind: "bindings" | "operations", input: ReturnType<typeof recoveryPageInput>) {
+		return {
 			storageId: this.#root.identity.storageId,
 			sessionId: context.sessionId,
 			consumerId: context.consumerId,
@@ -1044,7 +1052,7 @@ export class AuthoringService {
 			kind,
 			limit: input.limit,
 			...(input.status === undefined ? {} : { status: input.status }),
-		});
+		};
 	}
 
 	operations(context: AuthoringContext): Promise<readonly OperationReceipt[]> {

@@ -6,11 +6,13 @@ import pMap from "p-map";
 import type { BindingId, BindingSnapshot, DraftSnapshot, OperationOrigin, Page } from "../api/types.ts";
 import type { CaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
+import type { PublicationScope } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { BindingChange, StoredOperation } from "../domain/stored-operation.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
+import type { RecoveryReceipts } from "./sqlite-publications.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface CommittedPredecessor {
@@ -144,6 +146,21 @@ export class PublicationNamespace {
 			},
 		);
 		return changes;
+	}
+
+	async recoveryReceipts(
+		scope: LockScope,
+		filter: PublicationScope,
+		status: "pending" | "failed",
+		limit: number,
+		after?: string,
+	): Promise<RecoveryReceipts> {
+		const page = await this.#root.publications(scope).recoveryReceipts(filter, status, limit, after);
+		scope.signal?.throwIfAborted();
+		for (const record of page.items) {
+			this.#verifyRecord(record);
+		}
+		return page;
 	}
 
 	async visitAuthoring(

@@ -111,6 +111,7 @@ const dispatch: Dispatch = {
 	read: (store, query) => store.read(...query.args),
 	bindingCreation: (store, query) => store.bindingCreation(...query.args),
 	bindingChanges: (store, query) => store.bindingChanges(...query.args),
+	recoveryReceipts: (store, query) => store.recoveryReceipts(...query.args),
 	receipts: (store, query) => store.receipts(...query.args),
 	head: (store, query) => store.head(...query.args),
 	version: (store, query) => store.version(...query.args),

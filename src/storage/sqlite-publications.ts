@@ -64,6 +64,7 @@ import type {
 	PublicationFailure,
 	PublicationOperation,
 	PublicationRecord,
+	PublicationScope,
 	StoredPublicationRecord,
 } from "../domain/publication.ts";
 import {
@@ -140,6 +141,10 @@ type NewBinding = Creation | ReferenceAttachmentRecord;
 interface StoredReceipt {
 	readonly record: StoredOperation;
 	readonly bytes: number;
+}
+
+export interface RecoveryReceipts extends Page<Exclude<StoredOperation, CaptureCleanupRecord>> {
+	readonly generation: string;
 }
 
 interface ReviewChange {
@@ -235,6 +240,34 @@ const schema = `
 		WHERE kind = 'publish' AND state = 'committed';
 	CREATE INDEX IF NOT EXISTS operation_scope ON operation(session_id, consumer_id, operation_key)
 		WHERE kind <> 'capture-cleanup';
+	CREATE INDEX IF NOT EXISTS operation_status ON operation(session_id, consumer_id, status, operation_key)
+		WHERE kind <> 'capture-cleanup';
+	CREATE TABLE IF NOT EXISTS recovery_listing (
+		session_id TEXT NOT NULL,
+		consumer_id TEXT NOT NULL,
+		status TEXT NOT NULL,
+		revision TEXT NOT NULL,
+		PRIMARY KEY (session_id, consumer_id, status)
+	) STRICT;
+	CREATE TRIGGER IF NOT EXISTS recovery_added AFTER INSERT ON operation
+	WHEN NEW.status <> 'committed' BEGIN
+		INSERT INTO recovery_listing VALUES (NEW.session_id, NEW.consumer_id, NEW.status, lower(hex(randomblob(32))))
+		ON CONFLICT DO UPDATE SET revision = excluded.revision;
+	END;
+	CREATE TRIGGER IF NOT EXISTS recovery_changed AFTER UPDATE OF receipt ON operation
+	WHEN OLD.status <> 'committed' AND OLD.receipt <> NEW.receipt BEGIN
+		UPDATE recovery_listing SET revision = lower(hex(randomblob(32)))
+		WHERE session_id = OLD.session_id AND consumer_id = OLD.consumer_id AND status = OLD.status;
+		INSERT INTO recovery_listing
+		SELECT NEW.session_id, NEW.consumer_id, NEW.status, lower(hex(randomblob(32)))
+		WHERE OLD.status <> NEW.status AND NEW.status <> 'committed'
+		ON CONFLICT DO UPDATE SET revision = excluded.revision;
+	END;
+	CREATE TRIGGER IF NOT EXISTS recovery_removed AFTER DELETE ON operation
+	WHEN OLD.status <> 'committed' BEGIN
+		UPDATE recovery_listing SET revision = lower(hex(randomblob(32)))
+		WHERE session_id = OLD.session_id AND consumer_id = OLD.consumer_id AND status = OLD.status;
+	END;
 	CREATE INDEX IF NOT EXISTS operation_session ON operation(session_id, operation_key)
 		WHERE kind <> 'capture-cleanup';
 	CREATE INDEX IF NOT EXISTS committed_session ON operation(session_id, operation_key)
@@ -854,11 +887,35 @@ export class SqlitePublications {
 		return this.#receiptPage(limit, after, scope, "all", (record, bytes) => ({ record, bytes }));
 	}
 
+	recoveryReceipts(
+		scope: PublicationScope,
+		status: "pending" | "failed",
+		limit: number,
+		after?: string,
+	): RecoveryReceipts {
+		const filter = parsePublicationScope(scope);
+		if (status !== "pending" && status !== "failed") {
+			throw new InputValidationError("Expected pending or failed operations");
+		}
+		return this.#transaction("read", () => {
+			const revision = this.#database
+				.prepare("SELECT revision FROM recovery_listing WHERE session_id = ? AND consumer_id = ? AND status = ?")
+				.get(filter.sessionId, filter.consumerId, status)?.["revision"];
+			const page = this.#receiptPage(limit, after, filter, status, (record) => {
+				if (record.kind === "capture-cleanup") {
+					return invalid("Capture cleanup cannot be pending or failed");
+				}
+				return record;
+			});
+			return { ...page, generation: publicationListingDigest(revision ?? {}) };
+		});
+	}
+
 	#receiptPage<Item>(
 		limit: number,
 		after: string | undefined,
 		scope: ReceiptScope | undefined,
-		selection: "all" | "committed",
+		selection: "all" | "committed" | "pending" | "failed",
 		project: (record: StoredOperation, bytes: number) => Item,
 	): Page<Item> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
@@ -880,6 +937,10 @@ export class SqlitePublications {
 		}
 		if (selection === "committed") {
 			conditions.push("state = 'committed'");
+		}
+		if (selection === "pending" || selection === "failed") {
+			conditions.push("status = ?");
+			parameters.push(selection);
 		}
 		const rows = this.#database
 			.prepare(`

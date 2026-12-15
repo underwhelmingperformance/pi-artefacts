@@ -527,6 +527,12 @@ class PublicationQueries {
 		return this.#send<"bindingChanges">(() => ({ query: { method: "bindingChanges", args } }));
 	}
 
+	recoveryReceipts(...[scope, ...page]: Queries["recoveryReceipts"]["args"]): Promise<Result<"recoveryReceipts">> {
+		return this.#send<"recoveryReceipts">(() => ({
+			query: { method: "recoveryReceipts", args: [parsePublicationScope(scope), ...page] },
+		}));
+	}
+
 	receipts(...[limit, after, scope]: Queries["receipts"]["args"]): Promise<Result<"receipts">> {
 		return this.#send<"receipts">(() => ({
 			query: { method: "receipts", args: [limit, after, parseReceiptScope(scope)] },
