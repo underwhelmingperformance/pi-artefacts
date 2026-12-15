@@ -192,14 +192,14 @@ call `.githooks/pre-commit` from your existing hook. Run `pnpm check:staged` to 
 hook checks a temporary copy of the staged files. It installs the staged dependencies offline from the shared pnpm store
 with a frozen lockfile. Run `pnpm install` in each worktree first.
 
-The hook checks formatting and Markdown for documentation changes. Code changes also run the build, both type checks,
-lint and relevant tests. Vitest follows static imports. Explicit rules select browser, native and package tests for
-changes to generated assets, platform code and distribution files. Deletions, renames and unrecognised inputs run all
-suites. Install Chromium before making changes that require browser tests.
+The hook checks formatting and Markdown. For code changes it also builds the project, checks types, runs the linter and
+selects tests. Changes to the shared database worker run the SQLite suites. Storage and domain modules use matching test
+files when available. Vitest follows imports for other modules. The hook also runs changed tests and selects browser,
+native and package checks by path. Deletions, renames and unrecognised inputs run all suites.
 
-`pnpm check` runs typechecking, type-aware linting, Markdown linting, formatting checks, unit tests and integration
-tests. Run `pnpm test:package` to check the installed package and `pnpm test:browser` for the full browser suite.
-`pnpm format` formats project files.
+At feature completion run `pnpm check` for all unit and integration tests and static checks. Exercise the affected
+browser workflows with `pnpm test:browser` and check changes to the installed extension or its build outputs with
+`pnpm test:package`. Install Chromium before running browser tests. Use `pnpm format` to format the project.
 
 These checks run locally. The test harness gives Pi and Chromium temporary profiles and excludes personal settings and
 credentials from the test environment. Chromium uses a mock Keychain on macOS. The browser tests use full Chromium in

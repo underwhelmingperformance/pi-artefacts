@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readdir } from "node:fs/promises";
 import { relative } from "node:path";
 import { text } from "node:stream/consumers";
 
-import { selectChecks, terminalSpecs } from "./staged-checks.ts";
+import { selectChecks } from "./staged-checks.ts";
 
 async function run(command: string, ...args: readonly string[]): Promise<void> {
 	process.stdout.write(`$ ${[command, ...args].join(" ")}\n`);
@@ -21,7 +22,7 @@ async function relatedTests(paths: readonly string[]): Promise<readonly string[]
 	}
 	const { createVitest } = await import("vitest/node");
 	const vitest = await createVitest({
-		include: ["tests/**/*.test.ts", "tests/browser/**/*.spec.ts", ...terminalSpecs.keys()],
+		include: ["tests/**/*.test.ts"],
 		related: [...paths],
 		watch: false,
 	});
@@ -34,31 +35,24 @@ async function relatedTests(paths: readonly string[]): Promise<readonly string[]
 	}
 }
 
-const checks = selectChecks(await text(process.stdin));
+const files = await readdir("tests", { recursive: true });
+const inventory = files
+	.filter((file) => file.endsWith(".test.ts"))
+	.map((file) => `tests/${file}`)
+	.toSorted();
+const checks = selectChecks(await text(process.stdin), inventory);
 await run("pnpm", "format:check");
 await run("pnpm", "lint:markdown");
 if (checks.tests.length > 0 || checks.browser.length > 0 || checks.packed) {
 	await run("pnpm", "typecheck");
 	await run("pnpm", "lint");
 }
-const browser = new Set(checks.browser === "all" ? [] : checks.browser);
 if (checks.tests.length > 0) {
-	const related = checks.tests === "all" ? [] : await relatedTests(checks.tests);
-	const tests = new Set<string>();
-	for (const path of related) {
-		const terminalSpec = terminalSpecs.get(path);
-		if (terminalSpec !== undefined) {
-			browser.add(terminalSpec);
-		} else if (path.endsWith(".spec.ts")) {
-			browser.add(path);
-		} else {
-			tests.add(path);
-		}
-	}
+	const tests = checks.tests === "all" ? [] : await relatedTests(checks.tests);
 	await run("vitest", "run", ...tests);
 }
-if (checks.browser === "all" || browser.size > 0) {
-	const specs = checks.browser === "all" ? [] : [...browser].map((spec) => RegExp.escape(spec));
+if (checks.browser.length > 0) {
+	const specs = checks.browser === "all" ? [] : checks.browser.map((spec) => RegExp.escape(spec));
 	await run("playwright", "test", ...specs);
 }
 if (checks.packed) {

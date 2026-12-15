@@ -21,11 +21,12 @@ A Pi extension for local HTML artefacts. Use the Pi SDK version pinned in `packa
 
 ## Verification
 
-- Run `pnpm check` before commits until the staged hook is available. Then use `pnpm check:staged` through the hook.
-  Check staged contents, including both paths of renames and deletions. Select tests by dependency and by explicit rules
-  for build assets, native code, packaging and browser behaviour. Broaden the selection when uncertain.
-- Run `pnpm check` at feature completion and in CI. Run the relevant browser tests for changes to the viewer and the
-  installed package test for changes to packaging, dependencies or build outputs. Reuse results for unchanged inputs.
+- Use the staged hook for each commit. Check the index, including both paths of renames and deletions. Run the focused
+  tests for the changed modules and tests selected by explicit browser, native and packaging rules. Broaden the
+  selection for unknown inputs. A shared storage dependency alone does not require the browser or package suite.
+- Run `pnpm check` at feature completion and in CI. Exercise the affected workflows in the browser on the combined
+  feature. Run the installed package test for changes to packaging, dependencies or build outputs, including the SQLite
+  worker. Reuse results for unchanged inputs.
 - Run `pnpm test:integration:offline` manually on an isolated Linux runner once export support is available. Check
   offline exports before release. An offline package install tests dependency availability, not export behaviour.
 

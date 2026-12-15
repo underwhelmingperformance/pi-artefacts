@@ -2,6 +2,20 @@ import { describe, expect, it } from "vitest";
 
 import { selectChecks } from "../../scripts/staged-checks.ts";
 
+const sqliteTests = ["tests/storage/sqlite-publications.test.ts", "tests/storage/sqlite-references.test.ts"];
+const inventory = [
+	...sqliteTests,
+	"tests/domain/binding-create.test.ts",
+	"tests/storage/publication-namespace.test.ts",
+	"tests/storage/active-use-process.test.ts",
+	"tests/storage/active-uses.test.ts",
+	"tests/storage/kernel-lock.test.ts",
+	"tests/storage/kernel-lock-failure-traversal.test.ts",
+	"tests/storage/runtime-lease.test.ts",
+	"tests/storage/store-root.test.ts",
+	"tests/pi/native-authoring.test.ts",
+];
+
 describe("staged checks", () => {
 	it.each([
 		{
@@ -36,21 +50,41 @@ describe("staged checks", () => {
 				packed: true,
 			},
 		},
-		...["publication-worker", "publication-thread", "publication-connection", "sqlite-publications"].map((module) => ({
+		...[
+			"publication-worker",
+			"publication-thread",
+			"publication-connection",
+			"sqlite-publications",
+			"sqlite-references",
+		].map((module) => ({
 			change: module,
 			diff: `M\0src/storage/${module}.ts\0`,
-			expected: {
-				tests: [
-					`src/storage/${module}.ts`,
-					"tests/storage/sqlite-publications.test.ts",
-					"tests/storage/kernel-lock.test.ts",
-					"tests/storage/filesystem-native.test.ts",
-					"tests/harness/native-abi.test.ts",
-				],
-				browser: [],
-				packed: true,
-			},
+			expected: { tests: sqliteTests, browser: [], packed: false },
 		})),
+		{
+			change: "attachment storage and a test",
+			diff: "A\0src/domain/stored-operation.ts\0M\0src/storage/publication-connection.ts\0M\0src/storage/publication-namespace.ts\0M\0tests/storage/sqlite-publications.test.ts\0",
+			expected: { tests: [...sqliteTests, "tests/storage/publication-namespace.test.ts"], browser: [], packed: false },
+		},
+		{
+			change: "binding creation and the worker",
+			diff: "M\0src/domain/binding-create.ts\0M\0src/storage/publication-worker.ts\0",
+			expected: { tests: ["tests/domain/binding-create.test.ts", ...sqliteTests], browser: [], packed: false },
+		},
+		{
+			change: "worker and browser behaviour together",
+			diff: "M\0src/storage/publication-worker.ts\0M\0tests/browser/gallery.spec.ts\0",
+			expected: { tests: sqliteTests, browser: ["tests/browser/gallery.spec.ts"], packed: false },
+		},
+		{
+			change: "the staged selector and runner",
+			diff: "M\0scripts/staged-checks.ts\0M\0scripts/check-staged.ts\0",
+			expected: {
+				tests: ["tests/scripts/staged-checks.test.ts", "tests/scripts/staged-files.test.ts"],
+				browser: [],
+				packed: false,
+			},
+		},
 		...["kernel-lock-native.ts", "fs-native-extensions.d.ts", "filesystem.ts"].map((file) => ({
 			change: file,
 			diff: `M\0src/storage/${file}\0`,
@@ -85,6 +119,15 @@ describe("staged checks", () => {
 			},
 		},
 		{
+			change: "the Pi gallery command",
+			diff: "M\0src/pi/artefact-gallery-command.ts\0",
+			expected: {
+				tests: ["src/pi/artefact-gallery-command.ts", "tests/pi/native-authoring.test.ts"],
+				browser: ["gallery.spec.ts"],
+				packed: false,
+			},
+		},
+		{
 			change: "the native session reader",
 			diff: "M\0src/pi/saved-point-io.ts\0",
 			expected: {
@@ -111,6 +154,34 @@ describe("staged checks", () => {
 			change: "a browser spec",
 			diff: "M\0tests/browser/gallery.spec.ts\0",
 			expected: { tests: [], browser: ["tests/browser/gallery.spec.ts"], packed: false },
+		},
+		{
+			change: "a test helper that Vitest can trace",
+			diff: "M\0tests/storage/publication-evidence.ts\0",
+			expected: { tests: ["tests/storage/publication-evidence.ts"], browser: [], packed: false },
+		},
+		{
+			change: "a forked storage owner",
+			diff: "M\0tests/storage/active-use-owner.ts\0",
+			expected: {
+				tests: ["tests/storage/active-use-process.test.ts", "tests/storage/active-uses.test.ts"],
+				browser: [],
+				packed: false,
+			},
+		},
+		{
+			change: "shared Pi and service wiring",
+			diff: "M\0src/pi/authoring-runtime.ts\0M\0src/service/authoring-service.ts\0",
+			expected: {
+				tests: ["src/pi/authoring-runtime.ts", "tests/pi/native-authoring.test.ts", "src/service/authoring-service.ts"],
+				browser: [],
+				packed: false,
+			},
+		},
+		{
+			change: "a module without tests in its own directory",
+			diff: "M\0src/storage/draft-owner-corroboration.ts\0",
+			expected: { tests: ["src/storage/draft-owner-corroboration.ts"], browser: [], packed: false },
 		},
 		{
 			change: "a packed resource",
@@ -157,6 +228,27 @@ describe("staged checks", () => {
 			expected: { tests: "all", browser: "all", packed: true },
 		},
 	])("selects the required suites for $change", ({ diff, expected }) => {
-		expect(selectChecks(diff)).toStrictEqual(expected);
+		expect(selectChecks(diff, inventory)).toStrictEqual(expected);
+	});
+
+	it.each(["copy-attachment", "binding-create", "reference-attachment", "publication"])(
+		"checks the %s tests when the storage module has a plural filename",
+		(module) => {
+			const tests = [`tests/storage/${module}s.test.ts`, `tests/storage/${module}-recovery.test.ts`];
+			const change = `M\0src/storage/${module}s.ts\0`;
+			expect(selectChecks(change, [...tests, "tests/storage/other.test.ts"])).toStrictEqual({
+				tests,
+				browser: [],
+				packed: false,
+			});
+		},
+	);
+
+	it("broadens the checks when the SQLite suite is missing", () => {
+		expect(selectChecks("M\0src/storage/publication-worker.ts\0", [])).toStrictEqual({
+			tests: "all",
+			browser: "all",
+			packed: true,
+		});
 	});
 });

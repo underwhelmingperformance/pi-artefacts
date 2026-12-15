@@ -7,14 +7,22 @@ interface Checks {
 }
 
 // Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
-export const terminalSpecs: ReadonlyMap<string, string> = new Map([
+const terminalSpecs: ReadonlyMap<string, string> = new Map([
 	["tests/browser/private-review-form-terminal.ts", "tests/browser/private-review-form.spec.ts"],
 	["tests/browser/private-review-command-terminal.ts", "tests/browser/private-review-command.spec.ts"],
 ]);
 
 const complete: Checks = { tests: "all", browser: "all", packed: true };
 
-export function selectChecks(diff: string): Checks {
+function matchingTests(inventory: readonly string[], target: string): string[] {
+	const singular = target.replace(/s$/u, "");
+	const prefixes = [singular, `${singular}s`];
+	return inventory.filter((file) =>
+		prefixes.some((prefix) => file === `${prefix}.test.ts` || file.startsWith(`${prefix}-`)),
+	);
+}
+
+export function selectChecks(diff: string, inventory: readonly string[]): Checks {
 	const tests = new Set<string>();
 	const browser = new Set<string>();
 	let allBrowser = false;
@@ -32,6 +40,11 @@ export function selectChecks(diff: string): Checks {
 			return complete;
 		}
 		if (/^(?:[^/]+\.md|docs\/.*\.md)$/u.test(path)) {
+			continue;
+		}
+		if (path === "scripts/check-staged.ts" || path === "scripts/staged-checks.ts") {
+			tests.add("tests/scripts/staged-checks.test.ts");
+			tests.add("tests/scripts/staged-files.test.ts");
 			continue;
 		}
 		if (path.startsWith("tests/package/")) {
@@ -56,6 +69,21 @@ export function selectChecks(diff: string): Checks {
 			} else {
 				allBrowser = true;
 			}
+			continue;
+		}
+		if (/^tests\/storage\/.*-owner\.ts$/u.test(path)) {
+			const prefix = path.replace(/(?:-detached)?-owner\.ts$/u, "");
+			const owners = matchingTests(inventory, prefix);
+			if (owners.length === 0) {
+				return complete;
+			}
+			for (const file of owners) {
+				tests.add(file);
+			}
+			continue;
+		}
+		if (/^tests\/(?:storage|domain|service)\/.*\.ts$/u.test(path)) {
+			tests.add(path);
 			continue;
 		}
 		if (/^src\/browser\/.*\.ts$/u.test(path)) {
@@ -94,27 +122,44 @@ export function selectChecks(diff: string): Checks {
 			allBrowser = true;
 			continue;
 		}
-		if (/^src\/storage\/.*\.ts$/u.test(path)) {
-			tests.add(path);
-			if (/^src\/storage\/(?:publication-(?:worker|thread|connection)|sqlite-publications)\.ts$/u.test(path)) {
-				tests.add("tests/storage/sqlite-publications.test.ts");
-				packed = true;
+		if (
+			/^src\/(?:domain\/stored-operation|storage\/(?:publication-(?:worker|thread|connection)|sqlite-[^/]+))\.ts$/u.test(
+				path,
+			)
+		) {
+			const database = inventory.filter((file) => file.startsWith("tests/storage/sqlite-"));
+			if (database.length === 0) {
+				return complete;
+			}
+			for (const file of database) {
+				tests.add(file);
+			}
+			continue;
+		}
+		if (/^src\/(?:storage|domain)\/.*\.ts$/u.test(path)) {
+			const target = path.replace(/^src\//u, "tests/").replace(/\.ts$/u, "");
+			const direct = matchingTests(inventory, target);
+			for (const file of direct.length > 0 ? direct : [path]) {
+				tests.add(file);
 			}
 			if (
-				/\/(?:app-data-backup-rename|fs-native-extensions\.d|filesystem|kernel-lock.*|native-integer|darwin-filesystem.*|capture-cleanup-birth-time|runtime-lease)\.ts$/u.test(
+				/^src\/storage\/(?:app-data-backup-rename|fs-native-extensions\.d|filesystem|kernel-lock.*|native-integer|darwin-filesystem.*|capture-cleanup-birth-time|runtime-lease)\.ts$/u.test(
 					path,
 				)
 			) {
+				tests.add("tests/storage/kernel-lock.test.ts");
+				tests.add("tests/storage/filesystem-native.test.ts");
+				tests.add("tests/harness/native-abi.test.ts");
 				packed = true;
 			}
-			tests.add("tests/storage/kernel-lock.test.ts");
-			tests.add("tests/storage/filesystem-native.test.ts");
-			tests.add("tests/harness/native-abi.test.ts");
 			continue;
 		}
 		if (/^src\/pi\/.*\.ts$/u.test(path)) {
 			tests.add(path);
 			tests.add("tests/pi/native-authoring.test.ts");
+			if (path === "src/pi/artefact-gallery-command.ts") {
+				browser.add("gallery.spec.ts");
+			}
 			if (path.includes("saved-point")) {
 				tests.add("tests/pi/linux-saved-point-io.test.ts");
 				packed = true;
@@ -122,12 +167,15 @@ export function selectChecks(diff: string): Checks {
 			if (path.startsWith("src/pi/desktop-url-")) {
 				packed = true;
 			}
-			if (/review|catalogue|configuration|native-authoring|authoring-runtime/u.test(path)) {
+			if (/review|catalogue|configuration|native-authoring/u.test(path)) {
 				allBrowser = true;
 			}
 			continue;
 		}
-		if (/^src\/(?:domain|service|config)\/.*\.ts$/u.test(path)) {
+		if (path === "src/service/static-previews.ts") {
+			allBrowser = true;
+		}
+		if (/^src\/(?:service|config)\/.*\.ts$/u.test(path)) {
 			tests.add(path);
 			continue;
 		}

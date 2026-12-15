@@ -70,7 +70,7 @@ Routine checks use temporary Pi and browser profiles on the local machine. Reser
 explicit offline and distribution checks. The offline installation test checks package contents and dependencies.
 Testing an exported document without network access is a separate check in milestone 12.
 
-The hook selected 24 Vitest files and 245 browser cases for a branch selection change. An authoring tool change selected
-10 Vitest files and 185 browser cases. The private review tests load the entire extension to register Pi commands.
-Separate the tests for extension registration from the tests for browser interactions so a change to the authoring tool
-need not repeat the private review suite. Keep coverage of the installed extension and its commands.
+The browser tests now register Pi commands separately from the tests for extension registration. The previous hook
+followed shared storage imports into the browser tests. The attachment change selected 120 Vitest files and 238 browser
+cases. The hook now checks the SQLite worker and the publication namespace directly for this change. The combined
+feature still needs the browser and installation checks.
