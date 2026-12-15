@@ -5,6 +5,7 @@ import type { AnnotationResolution, AnnotationSnapshot, VersionRef } from "../..
 import { resolveAnnotation } from "../../src/domain/annotation-resolution.ts";
 import type { AnnotationDocument, OriginalAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { confirmPinPlacement, placePin } from "../../src/domain/pin-placement.ts";
 
 function identifier<Kind extends "artefact" | "annotation" | "generation">(
 	kind: Kind,
@@ -23,6 +24,15 @@ const generation = identifier("generation");
 const quote: OriginalAnnotationAnchor = { kind: "quote", exact: "hello", start: 0 };
 const nodeId = "a".repeat(64);
 const pin: OriginalAnnotationAnchor = { kind: "pin", nodeId, position: { x: 0.25, y: 0.75 } };
+const first = { nodeId: "b".repeat(64), position: pin.position };
+const second = { nodeId: "c".repeat(64), position: pin.position };
+const pinEvidence = { stableId: "chart", context: "Revenue" };
+const anchored = { ...pin, ...pinEvidence };
+const placementScope = {
+	annotationId: identifier("annotation"),
+	resolvedAgainst: laterRef,
+	bindingGeneration: generation,
+};
 
 function annotation(kind: AnnotationSnapshot["kind"]): AnnotationSnapshot {
 	return {
@@ -240,5 +250,130 @@ describe(resolveAnnotation, () => {
 		});
 		expect(originalResult.resolvedAgainst).not.toBe(original.ref);
 		expect(laterResult.resolvedAgainst).not.toBe(later.ref);
+	});
+});
+
+describe(placePin, () => {
+	it.each([
+		{
+			label: "consistent evidence",
+			targets: [
+				[first.nodeId, pinEvidence],
+				[second.nodeId, { context: "Revenue" }],
+			],
+			match: { kind: "unique", point: first },
+		},
+		{
+			label: "repeated evidence",
+			targets: [
+				[second.nodeId, pinEvidence],
+				[first.nodeId, pinEvidence],
+			],
+			match: { kind: "ambiguous", candidates: [second, first] },
+		},
+		{
+			label: "conflicting evidence",
+			targets: [
+				[first.nodeId, { stableId: "chart" }],
+				[second.nodeId, { context: "Revenue" }],
+			],
+			match: { kind: "ambiguous", candidates: [first, second] },
+		},
+		{
+			label: "an ID reused for different content",
+			targets: [[first.nodeId, { ...pinEvidence, context: "Expenses" }]],
+			match: { kind: "ambiguous", candidates: [first] },
+		},
+		{
+			label: "a reused node key without supporting evidence",
+			targets: [[nodeId, {}]],
+			match: { kind: "missing" },
+		},
+	] as const)("places a pin against $label", ({ targets, match }) => {
+		const target = {
+			ref: laterRef,
+			bindingGeneration: generation,
+			pinTargets: new Map<string, Partial<typeof pinEvidence>>(targets),
+		};
+		const recorded = annotation("pin");
+		expect(placePin(recorded, anchored, target)).toStrictEqual({ ...placementScope, match });
+	});
+
+	it.each([{ stableId: "chart" }, { context: "Revenue" }])("matches the only original evidence %j", (original) => {
+		const target = { ref: laterRef, pinTargets: new Map([[first.nodeId, pinEvidence]]) };
+		const placement = placePin(annotation("pin"), { ...pin, ...original }, target);
+		expect(placement).toStrictEqual({
+			annotationId: identifier("annotation"),
+			resolvedAgainst: laterRef,
+			match: { kind: "unique", point: first },
+		});
+	});
+
+	it("keeps original evidence and each version's placement independent after confirmation and manual placement", () => {
+		const recorded = Object.freeze(annotation("pin"));
+		const anchor = Object.freeze({ ...pin, position: Object.freeze({ ...pin.position }), context: "Revenue" });
+		const target = {
+			ref: laterRef,
+			bindingGeneration: generation,
+			pinTargets: new Map([
+				[first.nodeId, pinEvidence],
+				[second.nodeId, pinEvidence],
+			]),
+		};
+		const later = { ref: { ...laterRef, version: 4 }, pinTargets: new Map([[nodeId, {}]]) };
+		const ambiguous = placePin(recorded, anchor, target);
+		const confirmed = confirmPinPlacement(ambiguous, target, { kind: "candidate", nodeId: second.nodeId });
+		const missing = placePin(recorded, anchor, later);
+		const point = { nodeId, position: { x: 1, y: 0 } };
+		const manual = confirmPinPlacement(missing, later, { kind: "manual", point });
+		const scope = { annotationId: recorded.id, resolvedAgainst: later.ref };
+		expect({ recorded, anchor, ambiguous, confirmed, missing, manual }).toStrictEqual({
+			recorded: annotation("pin"),
+			anchor: { ...pin, context: "Revenue" },
+			ambiguous: { ...placementScope, match: { kind: "ambiguous", candidates: [first, second] } },
+			confirmed: { ...placementScope, match: { kind: "confirmed", source: "candidate", point: second } },
+			missing: { ...scope, match: { kind: "missing" } },
+			manual: { ...scope, match: { kind: "confirmed", source: "manual", point } },
+		});
+	});
+
+	it.each([
+		{ label: "the original version", ref: laterRef },
+		{ label: "a previous version", ref: originalRef },
+		{
+			label: "another artefact",
+			ref: { artefactId: identifier("artefact", "22222222-1111-4111-8111-111111111111"), version: 3 },
+		},
+	])("rejects placement on $label", ({ ref }) => {
+		const recorded = { ...annotation("pin"), ref: laterRef };
+		expect(() => placePin(recorded, anchored, { ref, pinTargets: new Map() })).toThrow(InputValidationError);
+	});
+
+	it.each([
+		{ label: "a non-candidate", changed: {}, choice: { kind: "candidate", nodeId } },
+		{ label: "a missing target", changed: {}, choice: { kind: "manual", point: second } },
+		{
+			label: "an invalid position",
+			changed: {},
+			choice: { kind: "manual", point: { ...first, position: { x: -1, y: 0 } } },
+		},
+		{ label: "another version", choice: { kind: "manual", point: first }, changed: { ref: originalRef } },
+		{
+			label: "a changed binding",
+			choice: { kind: "manual", point: first },
+			changed: { bindingGeneration: identifier("generation", "22222222-1111-4111-8111-111111111111") },
+		},
+	] as const)("rejects confirmation with $label", (row) => {
+		const target = {
+			ref: laterRef,
+			bindingGeneration: generation,
+			pinTargets: new Map([
+				[first.nodeId, { context: "Revenue" }],
+				[nodeId, {}],
+			]),
+		};
+		const placement = placePin(annotation("pin"), anchored, target);
+		const current = { ...target, ...row.changed };
+		expect(() => confirmPinPlacement(placement, current, row.choice)).toThrow(InputValidationError);
 	});
 });
