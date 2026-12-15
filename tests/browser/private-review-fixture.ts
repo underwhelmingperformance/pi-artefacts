@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { on, once } from "node:events";
+import { findPackageJSON } from "node:module";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { expect } from "@playwright/test";
 import type { Page, Request } from "@playwright/test";
@@ -14,8 +17,18 @@ export function launchReviewTerminal(
 	scratch: string,
 	phase: ReviewFixturePhase,
 ) {
-	const child = fork(entry, [tuiMode, scratch, phase], {
-		env: { ...testEnvironment(scratch, process.env), TMPDIR: scratch, TMP: scratch, TEMP: scratch },
+	const directory = process.env["ARTEFACTS_REVIEW_TERMINALS"];
+	const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
+	assert.ok(manifest !== undefined);
+	const script = directory === undefined ? entry : join(directory, `${basename(fileURLToPath(entry), ".ts")}.js`);
+	const child = fork(script, [tuiMode, scratch, phase], {
+		env: {
+			...testEnvironment(scratch, process.env),
+			PI_PACKAGE_DIR: dirname(manifest),
+			TMPDIR: scratch,
+			TMP: scratch,
+			TEMP: scratch,
+		},
 		stdio: ["ignore", "ignore", "pipe", "ipc"],
 	});
 	assert.ok(child.stderr);
