@@ -5,7 +5,7 @@ import type {
 	ExtensionUIContext,
 	SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { decodeKittyPrintable, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { decodePrintableKey, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { OperationId } from "../api/types.ts";
@@ -200,7 +200,7 @@ async function browserReviewDialog(
 				} else if (matchesKey(input, "backspace")) {
 					code = code.slice(0, -1);
 				} else {
-					const character = decodeKittyPrintable(input) ?? input;
+					const character = decodePrintableKey(input) ?? input;
 					if (code.length < reviewPairingCodeLength && /^[a-fA-F0-9]$/u.test(character)) {
 						if (paired) {
 							paired = false;

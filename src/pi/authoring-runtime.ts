@@ -112,6 +112,7 @@ import {
 } from "./registry-reference.ts";
 import { boundedReviewBranch, PiReviewSavedPoints, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import type { PiSavedPointIo } from "./saved-point-io.ts";
+import { PiTreeNavigation } from "./tree-navigation.ts";
 
 export type GalleryLaunchResult = "opened" | "failed" | "unavailable";
 
@@ -463,6 +464,7 @@ export class PiAuthoringRuntime {
 		}
 	>();
 	readonly #onDiagnostic: ((error: Readonly<Error>) => void | Promise<void>) | undefined;
+	readonly #navigation = new PiTreeNavigation();
 	#clients = new AbortController();
 	#uiCommands = new AbortController();
 	#agentAppDataGrant: AgentAppDataGrant | undefined;
@@ -536,13 +538,45 @@ export class PiAuthoringRuntime {
 		}
 	}
 
+	prepareNavigation(origin: string | null, target: string): void {
+		if (this.#navigation.prepare(this.#ctx.sessionManager, origin, target) === "reopen") {
+			this.#revokeClients();
+		}
+	}
+
+	finishNavigation(): Promise<void> {
+		if (this.#navigation.consumeChange(this.#ctx.sessionManager) || !this.#includesProjection(branchOf(this.#ctx))) {
+			return this.rebuild(true);
+		}
+		return Promise.resolve();
+	}
+
+	#includesProjection(branch: PiRegistryBranch): boolean {
+		return (
+			this.#admittedBranch !== undefined &&
+			branchExtends(this.#admittedBranch, branch) &&
+			this.#checkedBranch !== undefined &&
+			branchExtends(this.#checkedBranch, branch)
+		);
+	}
+
+	#revokeClients(): void {
+		this.#agentAppDataGrant = undefined;
+		this.#clients.abort();
+		this.#clients = new AbortController();
+	}
+
+	get sessionTransitioning(): boolean {
+		return (
+			(!this.#ctx.isIdle() && this.#ctx.signal === undefined) || this.#navigation.changed(this.#ctx.sessionManager)
+		);
+	}
+
 	rebuild(replace = false): Promise<void> {
 		this.pinReviewFile();
 		if (replace) {
-			this.#agentAppDataGrant = undefined;
 			this.#consumedBindings.clear();
-			this.#clients.abort();
-			this.#clients = new AbortController();
+			this.#revokeClients();
 		}
 		this.#ready = false;
 		this.#revision += 1;
@@ -808,6 +842,7 @@ export class PiAuthoringRuntime {
 				ctx.ui !== ui ||
 				!ctx.isIdle() ||
 				!this.#ctx.isIdle() ||
+				this.sessionTransitioning ||
 				ctx.signal !== callerSignal ||
 				this.#ctx.signal !== hostSignal ||
 				ctx.sessionManager !== sessionManager ||
@@ -940,7 +975,7 @@ export class PiAuthoringRuntime {
 			if (
 				!ctx.isIdle() ||
 				this.#ctx.signal?.aborted === true ||
-				(!this.#ctx.isIdle() && this.#ctx.signal === undefined) ||
+				this.sessionTransitioning ||
 				(isCurrentUi !== undefined && (!this.#ctx.isIdle() || !isCurrentUi())) ||
 				current.leafId !== origin.leafId ||
 				branch.leafId !== origin.leafId ||
@@ -1390,6 +1425,7 @@ export class PiAuthoringRuntime {
 				!this.#ready ||
 				ctx.signal !== run ||
 				this.#ctx.signal !== run ||
+				this.sessionTransitioning ||
 				ctx.isIdle() ||
 				this.#ctx.isIdle()
 			) {
@@ -1996,7 +2032,7 @@ export class PiAuthoringRuntime {
 		) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
-		if (!this.#ctx.isIdle() && this.#ctx.signal === undefined) {
+		if (this.sessionTransitioning) {
 			throw new AuthoringAdmissionError("session_busy");
 		}
 		this.#admittedBranch = branch;
@@ -2016,16 +2052,13 @@ export class PiAuthoringRuntime {
 			consumerId,
 			...(branch.leafId === null ? {} : { anchorEntryId: branch.leafId }),
 		};
-		const isBranchActive = (): boolean => !signal.aborted && branchExtends(selectedBranch, branchOf(this.#ctx));
+		const isBranchActive = (): boolean =>
+			!signal.aborted && !this.sessionTransitioning && branchExtends(selectedBranch, branchOf(this.#ctx));
 		const requireAdmission = (): void => {
 			if (signal.aborted || admittedSignal?.aborted === true || revision !== this.#revision || !this.#ready) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
-			if (
-				!isBranchActive() ||
-				this.#ctx.signal?.aborted === true ||
-				(!this.#ctx.isIdle() && this.#ctx.signal === undefined)
-			) {
+			if (!isBranchActive() || this.#ctx.signal?.aborted === true) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			if (callerSignal?.aborted === true) {
@@ -2053,7 +2086,7 @@ export class PiAuthoringRuntime {
 			revision === this.#revision &&
 			this.#ready &&
 			this.#ctx.signal?.aborted !== true &&
-			(this.#ctx.isIdle() || this.#ctx.signal !== undefined) &&
+			!this.sessionTransitioning &&
 			branchExtends(selectedBranch, branchOf(this.#ctx)) &&
 			this.#eligible(original, branchOf(this.#ctx), checkedBranch);
 		const consume = (record: AuthoringRecord): void => {
@@ -2201,6 +2234,7 @@ export class PiAuthoringRuntime {
 	#eligible(origin: CreateOrigin, branch: PiRegistryBranch, checked = this.#checkedBranch): boolean {
 		return (
 			!this.#lifetime.signal.aborted &&
+			!this.#navigation.changed(this.#ctx.sessionManager) &&
 			this.#admittedBranch !== undefined &&
 			branchExtends(this.#admittedBranch, branch) &&
 			checked !== undefined &&
@@ -2362,7 +2396,7 @@ export class PiAuthoringRuntime {
 		revision: number,
 		recording: "immediate" | "deferred" = "immediate",
 	): Promise<boolean> {
-		if (!this.#ctx.isIdle() && this.#ctx.signal === undefined) {
+		if (this.sessionTransitioning) {
 			return true;
 		}
 		const sources = this.#projection?.inheritedSources ?? [];
@@ -2434,21 +2468,35 @@ export class PiAuthoringRuntime {
 	}
 
 	async #retry(): Promise<boolean> {
+		const revision = this.#revision;
+		try {
+			return await this.#reconcileBranch();
+		} catch (error) {
+			if (error instanceof AuthoringAdmissionError && (revision !== this.#revision || this.sessionTransitioning)) {
+				return true;
+			}
+			if (
+				this.#lifetime.signal.aborted &&
+				error instanceof LockCancelledError &&
+				error.wasCancelledBy(this.#lifetime.signal.reason)
+			) {
+				return false;
+			}
+			throw error;
+		}
+	}
+
+	async #reconcileBranch(): Promise<boolean> {
 		const service = this.#service;
 		if (!service || this.#lifetime.signal.aborted) {
 			return false;
 		}
-		if (!this.#ctx.isIdle() && this.#ctx.signal === undefined) {
+		if (this.sessionTransitioning) {
 			return true;
 		}
 		const root = await this.#root;
 		const branch = branchOf(this.#ctx);
-		if (
-			this.#admittedBranch === undefined ||
-			!branchExtends(this.#admittedBranch, branch) ||
-			this.#checkedBranch === undefined ||
-			!branchExtends(this.#checkedBranch, branch)
-		) {
+		if (!this.#includesProjection(branch)) {
 			return true;
 		}
 		const selected = await root.run((scope) => this.#project(branch, this.#revision, scope), this.#lifetime.signal);
@@ -2489,7 +2537,10 @@ export function registerPiAuthoringLifecycle(
 		);
 		return current.rebuild();
 	});
-	pi.on("session_tree", () => current?.rebuild(true));
+	pi.on("session_before_tree", ({ preparation }) => {
+		current?.prepareNavigation(preparation.oldLeafId, preparation.targetId);
+	});
+	pi.on("session_tree", () => current?.finishNavigation());
 	pi.on("session_shutdown", () => current?.close());
 	if (options.composition?.nativeReview !== undefined) {
 		const pin = (): void => {

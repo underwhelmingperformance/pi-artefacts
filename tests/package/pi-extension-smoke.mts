@@ -120,7 +120,7 @@ if (spacedNodeExecutable !== undefined) {
 }
 const sdk: unknown = await import(sdkUrl);
 assert.ok(isHostSdk(sdk));
-assert.equal(sdk.VERSION, "1.5.0");
+assert.equal(sdk.VERSION, "1.10.0");
 const aiManifestPath = findPackageJSON("@earendil-works/pi-ai", sdkUrl);
 assert.ok(aiManifestPath !== undefined);
 const aiManifest: unknown = JSON.parse(await readFile(aiManifestPath, "utf8"));

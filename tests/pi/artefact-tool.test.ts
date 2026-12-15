@@ -1057,7 +1057,7 @@ async function seedCatalogue(value: ReadonlyDeep<Awaited<ReturnType<typeof fixtu
 	return { client, items: items.toSorted((first, second) => first.id.localeCompare(second.id)) };
 }
 
-describe("artefact tool registration in Pi 1.5.0", () => {
+describe("artefact tool registration in Pi 1.10.0", () => {
 	beforeEach(() => {
 		assert.equal(vi.isFakeTimers(), false, "Artefact tool cases must start with real timers");
 	});
@@ -1077,6 +1077,23 @@ describe("artefact tool registration in Pi 1.5.0", () => {
 			vi.restoreAllMocks();
 			vi.useRealTimers();
 		}
+	});
+
+	it("describes the artefact tool to Codemode without invoking it", async () => {
+		const value = await fixture();
+		const output = await value.dispatch({
+			id: "describe-artefact",
+			name: "codemode",
+			arguments: { code: 'text(await api("artefact"));' },
+		});
+		assert.ok(Array.isArray(output.result.content));
+		const signature = dataFields(output.result.content.at(-1));
+		expect({ isError: output.isError, type: signature.get("type"), calls: value.calls }).toStrictEqual({
+			isError: false,
+			type: "text",
+			calls: [],
+		});
+		expect(signature.get("text")).toMatch(/artefact[\s\S]*publish[\s\S]*schemaVersion/u);
 	});
 
 	it("gives native gallery instructions without allocating a viewer when launch is false", async () => {

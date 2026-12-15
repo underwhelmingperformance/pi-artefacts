@@ -1356,7 +1356,7 @@ describe("publication reconciliation invocation recovery", () => {
 	);
 
 	it.each([false, true])(
-		"retains an actually observed Pi 1.5 registry receipt after native drainage (detached: %s)",
+		"retains an actually observed Pi 1.10 registry receipt after native drainage (detached: %s)",
 		async (detached) => {
 			await withReferenceStore(async (root) => {
 				const { actual, expected } = await realRegistryDrainEvidence(root, detached);

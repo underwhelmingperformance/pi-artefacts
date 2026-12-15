@@ -696,6 +696,10 @@ describe("native capture cleanup command", () => {
 						released.custom(factory, {
 							...options,
 							onHandle: (handle) => {
+								expect(options?.blocked).toStrictEqual({
+									kind: "permission",
+									message: "Delete retired draft COPY capture?",
+								});
 								options?.onHandle?.(handle);
 								sendEarlyKeys();
 							},

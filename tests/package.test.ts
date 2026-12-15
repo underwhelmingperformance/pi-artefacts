@@ -83,8 +83,8 @@ describe("the package contract", () => {
 			developmentTui: manifest.devDependencies["@earendil-works/pi-tui"],
 		}).toStrictEqual({
 			peers: { "@earendil-works/pi-coding-agent": "*", "@earendil-works/pi-tui": "*" },
-			developmentAgent: "1.5.0",
-			developmentTui: "1.5.0",
+			developmentAgent: "1.10.0",
+			developmentTui: "1.10.0",
 		});
 	});
 

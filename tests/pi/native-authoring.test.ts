@@ -725,7 +725,7 @@ function whenGrantSignalAborts(signal: Readonly<AbortSignal>): Promise<undefined
 }
 
 const waitForGrantDismissal: ExtensionUIContext["select"] = (_title, choices, options) => {
-	expect(choices).toStrictEqual(["Cancel grant"]);
+	expect({ choices, kind: options?.blockedKind }).toStrictEqual({ choices: ["Cancel grant"], kind: "permission" });
 	const signal = options?.signal;
 	assert.ok(signal);
 	return whenGrantSignalAborts(signal);
@@ -1644,6 +1644,25 @@ describe("native Pi agent application data grant", () => {
 
 describe("native Pi authoring", () => {
 	afterEach(closeNativePiFixtures);
+
+	it("makes both tool signatures discoverable through Pi", async () => {
+		const value = await fixture();
+		const { session } = value.host.runtime;
+		const tools = session.getAllTools().filter((tool) => tool.name.startsWith("artefact"));
+		const expected = ["artefact", "artefact_data"].map((name) => {
+			const definition = session.extensionRunner.getToolDefinition(name);
+			assert.ok(definition?.outputSchema);
+			return { name, parameters: definition.parameters, outputSchema: definition.outputSchema };
+		});
+		expect(tools.map(({ name, parameters, outputSchema }) => ({ name, parameters, outputSchema }))).toStrictEqual(
+			expected,
+		);
+		expect(tools.map(({ annotations }) => annotations)).toStrictEqual([
+			undefined,
+			{ readOnlyHint: true, openWorldHint: false },
+		]);
+		value.unsubscribe();
+	});
 
 	it.each([
 		{ standalone: false, expected: (_directory: string) => "embedded:workspace/../unchanged" },
@@ -5056,7 +5075,7 @@ describe("native Pi authoring", () => {
 	it("opens a data removal review only when consent is needed and capacity is available", async () => {
 		const operationId = newOperationId();
 		const reviews: Parameters<AppDataRemovalPresentation["confirm"]>[0]["display"][] = [];
-		const dialogChoices: string[][] = [];
+		const dialogChoices: { choices: string[]; kind: string | undefined }[] = [];
 		const value = await fixture({
 			composition: { appDataRemoval: { newOperationId: () => operationId, store: { stateBytes: 1024 } } },
 			presentAppDataRemoval: async (request) => {
@@ -5070,7 +5089,7 @@ describe("native Pi authoring", () => {
 		const { host, roots } = value;
 		const { session } = host.runtime;
 		const notifications = await observeTui(session, value.ui, (_title, choices, options) => {
-			dialogChoices.push(choices);
+			dialogChoices.push({ choices, kind: options?.blockedKind });
 			const closed = Promise.withResolvers<string>();
 			assert.ok(options?.signal);
 			options.signal.addEventListener(
@@ -5117,7 +5136,7 @@ describe("native Pi authoring", () => {
 			state: recreated,
 			errors: [],
 			messages: [],
-			dialogChoices: [["Cancel removal"]],
+			dialogChoices: [{ choices: ["Cancel removal"], kind: "permission" }],
 			reviews: [
 				{
 					operationId,

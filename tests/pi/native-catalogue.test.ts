@@ -787,7 +787,7 @@ describe("native catalogue command in released Pi", () => {
 				changed: phase === "tree",
 				originPrefix: direction === "descendant",
 				aborted: false,
-				idle: false,
+				idle: phase === "tree",
 				signal: undefined,
 			});
 			const destination = session.sessionManager.getBranch();
@@ -927,7 +927,7 @@ describe("native catalogue command in released Pi", () => {
 			await entered.promise;
 			assert.ok(value.state.context);
 			expect({ idle: value.state.context.isIdle(), signal: value.state.context.signal }).toStrictEqual({
-				idle: false,
+				idle: phase === "tree",
 				signal: undefined,
 			});
 			const branch = session.sessionManager.getBranch();

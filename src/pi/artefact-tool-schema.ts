@@ -7,7 +7,6 @@ import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import { RECOVERY_CURSOR_LIMIT, RECOVERY_PAGE_LIMIT } from "../service/recovery-page.ts";
 import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 
-// This closed JSON Schema subset is also accepted by Pi 1.5's TypeBox-shaped tool contract.
 type Schema =
 	| { readonly description: string }
 	| { readonly type: "string"; readonly maxLength: number; readonly pattern?: string }

@@ -15,7 +15,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { findPackageJSON } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -192,7 +192,7 @@ describe("saved Pi point evidence", () => {
 			const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
 			assert.ok(manifest !== undefined);
 			const sdk: unknown = JSON.parse(await readFile(manifest, "utf8"));
-			expect(sdk).toHaveProperty("version", "1.5.0");
+			expect(sdk).toHaveProperty("version", "1.10.0");
 			const { manager, path, flush } = await fixture();
 			await expect(observePiSavedPoint(() => manager, nodePiSavedPointIo)).resolves.toStrictEqual({
 				status: "missing",
@@ -275,10 +275,11 @@ describe("saved Pi point evidence", () => {
 			await expect(observePiSavedPoint(() => aliased, nodePiSavedPointIo)).rejects.toMatchObject(
 				failure("unsafe-path"),
 			);
-			const forking = SessionManager.open(path);
+			const forking = SessionManager.open(path, directory);
 			const oldIds = forking.getBranch().map((entry) => entry.id);
 			const forkPath = forking.createBranchedSession(leaf);
 			assert.ok(forkPath !== undefined);
+			expect(dirname(forkPath)).toBe(directory);
 			const fork = await observed(forking);
 			expect({
 				ids: forking.getBranch().map((entry) => entry.id),

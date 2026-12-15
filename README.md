@@ -4,7 +4,7 @@ A Pi extension for local HTML artefacts.
 
 The project includes typed contracts, local storage, native Pi authoring, bounded HTML rendering, a read-only browser
 gallery and private inert source preview. The Pi package resource `src/extension.ts` registers the `artefact` authoring
-tool and `/artefacts` command through Pi 1.5.0. The package does not provide active browser preview.
+tool and `/artefacts` command through Pi 1.10.0. The package does not provide active browser preview.
 
 ## Pi package authoring
 
@@ -207,7 +207,7 @@ terminates and drains owned processes when a test finishes. Native interface tes
 `cc`) and platform headers. macOS tests additionally require `nm` (`NM` overrides the executable) for the compile-only
 x64 ABI and symbol check. The x64 object is not executed.
 
-The extension targets [Pi 1.5.0][pi].
+The extension targets [Pi 1.10.0][pi].
 
 [pi]: https://pi.dev
 
@@ -652,6 +652,10 @@ published head. A new head, changed binding generation, branch navigation or rel
 admitted read can still finish after a later publication, but only for its original Pi run, after storage work has
 drained.
 
+If you reopen a user or custom message while its parent is current, Pi can leave the same branch selected even when the
+editor opens. The extension revokes the grant and existing clients when you start that navigation. If another extension
+cancels the navigation, reopen the viewer and grant access again as needed.
+
 Use `/artefacts data-backup` with the same JSON selection to save a consistent point-in-time copy when the originating
 binding is active and idle. The command does not change or publish the artefact or write to its live database. It saves
 an empty database if one exists; a missing database produces no file. A concurrent database write does not change the
@@ -705,7 +709,7 @@ build. The extension does not migrate existing data between roots.
 
 Import types and discovery helpers from `pi-artefacts/contract` in Node or TypeScript. This import does not require Pi,
 open storage or start a runtime. The packaged Pi extension registers native tools and commands, not a v1 offer. The
-example below needs a host that supplies a v1 offer on the shared event bus (for example, `pi.events` in Pi 1.5.0).
+example below needs a host that supplies a v1 offer on the shared event bus (for example, `pi.events` in Pi 1.10.0).
 `discover` returns a promise, but only accepts offers made synchronously during the `DISCOVER` event. It checks offer
 compatibility, not provider identity.
 

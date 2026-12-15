@@ -2,7 +2,7 @@
 
 ## 0.0.0
 
-- Use the `artefact` tool in Pi 1.5.0 to create local HTML drafts, publish immutable versions and inspect versions or
+- Use the `artefact` tool in Pi 1.10.0 to create local HTML drafts, publish immutable versions and inspect versions or
   interrupted operations. Edit drafts with Pi's file tools and use `/skill:artefacts-authoring` for workflow guidance.
 - Use `/artefacts list` to search titles, descriptions and published HTML text by session, workspace or across the
   active store. Open **Details**, then **Version history**, to browse immutable versions.

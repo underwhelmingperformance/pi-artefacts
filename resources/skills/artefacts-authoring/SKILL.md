@@ -7,7 +7,7 @@ description:
 
 # Artefacts authoring
 
-Use the `artefact` tool supplied by this package in Pi 1.5.0. Author HTML, not Markdown: the document entry file is
+Use the `artefact` tool supplied by this package in Pi 1.10.0. Author HTML, not Markdown: the document entry file is
 `index.html` at the draft root. This skill supplies instructions, not another tool or runtime.
 
 ## Create and write

@@ -141,10 +141,6 @@ function selectorItems(state: SelectorState): readonly ArtefactSummary[] {
 	}));
 }
 
-function nextNativeSlice(options: readonly string[]): string {
-	return options.includes("More artefacts") ? "More artefacts" : "Close";
-}
-
 function labelNumber(label: string): number {
 	return Number(label.split(".")[0]);
 }
@@ -440,7 +436,7 @@ describe("artefact catalogue command", () => {
 					} finally {
 						renderer.dispose();
 					}
-					return nextNativeSlice(options);
+					return "Close";
 				},
 				input: () => Promise.reject(new Error("No input expected")),
 				notify: (message) => {
@@ -457,21 +453,10 @@ describe("artefact catalogue command", () => {
 		},
 	);
 
-	it("navigates native subpages without rereading and resolves metadata against the visible slice", async () => {
+	it("lets Pi scroll the full catalogue page and reads again only for the next page", async () => {
 		const items = Array.from({ length: 20 }, (_, index) => ({ ...summary(), title: `Item ${index + 1}` }));
 		const source = client(() => Promise.resolve({ items, nextCursor: "next" }));
-		const ui = dialogs([
-			"More artefacts",
-			"5. Item 5 — unpublished",
-			"Back",
-			"Previous artefacts",
-			"More artefacts",
-			"More artefacts",
-			"More artefacts",
-			"More artefacts",
-			"Next page",
-			"Close",
-		]);
+		const ui = dialogs(["20. Item 20 — unpublished", "Back", "Next page", "Close"]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(source.state).toStrictEqual({
 			disposed: true,
@@ -480,26 +465,16 @@ describe("artefact catalogue command", () => {
 				{ scope: "session", query: "", cursor: "next", limit: 20 },
 			],
 		});
-		expect(
-			ui.calls.map(({ options }) =>
-				options.filter((option) => Number.isInteger(labelNumber(option))).map((label) => labelNumber(label)),
-			),
-		).toStrictEqual([
-			[1, 2, 3, 4],
-			[5, 6, 7, 8],
-			[],
-			[5, 6, 7, 8],
-			[1, 2, 3, 4],
-			[5, 6, 7, 8],
-			[9, 10, 11, 12],
-			[13, 14, 15, 16],
-			[17, 18, 19, 20],
-			[1, 2, 3, 4],
-		]);
+		const options = [
+			...items.map(({ title }, index) => `${index + 1}. ${title} — unpublished`),
+			"Next page",
+			...actions,
+		];
+		expect(ui.calls.map((call) => call.options)).toStrictEqual([options, ["Back", "Close"], options, options]);
 		expect(ui.notifications).toStrictEqual([
 			{
 				type: "info",
-				message: `Item 5\nDescription\nArtefact: ${items[4]?.id}\nFormat: html\nOrigin session: session\nOrigin workspace: workspace\nVersions: 0\nUnpublished; no catalogue head`,
+				message: `Item 20\nDescription\nArtefact: ${items[19]?.id}\nFormat: html\nOrigin session: session\nOrigin workspace: workspace\nVersions: 0\nUnpublished; no catalogue head`,
 			},
 		]);
 	});

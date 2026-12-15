@@ -350,6 +350,7 @@ async function appDataRemovalCommand(
 						try {
 							await ui.select("Review application data removal in your browser", ["Cancel removal"], {
 								signal: dialogSignal,
+								blockedKind: "permission",
 							});
 						} catch (error) {
 							if (dialogSignal.aborted && error === dialogSignal.reason) {
@@ -457,6 +458,7 @@ async function appDataGrantCommand(
 					try {
 						await ui.select("Review application data access in your browser", ["Cancel grant"], {
 							signal: dialogSignal,
+							blockedKind: "permission",
 						});
 					} catch (error) {
 						if (dialogSignal.aborted && error === dialogSignal.reason) {
@@ -507,6 +509,7 @@ export function registerArtefactConfigurationCommand(
 	pi: Readonly<Pick<ExtensionAPI, "registerCommand" | "sendMessage">>,
 	settings: ArtefactSettings,
 	activeStorageRoot: () => string | undefined,
+	sessionTransitioning: () => boolean,
 	resolveCommandClient: (
 		ctx: ReadonlyDeep<ExtensionCommandContext>,
 		consumer: "artefact-catalogue-command" | "artefact-gallery-command",
@@ -595,7 +598,7 @@ export function registerArtefactConfigurationCommand(
 				);
 			}
 			if (list || usage) {
-				if (ctx.signal?.aborted === true || (!ctx.isIdle() && ctx.signal === undefined)) {
+				if (ctx.signal?.aborted === true || sessionTransitioning()) {
 					return;
 				}
 				const present = (result: CatalogueResult | PublishedContentUsageResult): void => {

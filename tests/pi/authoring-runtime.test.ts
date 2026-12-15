@@ -11,7 +11,7 @@ import { BindingCreateConflictError, decodeBindingCreateRecord } from "../../src
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { PiAuthoringRuntime } from "../../src/pi/authoring-runtime.ts";
-import type { PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
+import type { AuthoringClient, PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { bindingMutationRecordId, BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/binding-mutation-registry.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
@@ -476,29 +476,263 @@ describe("live Pi CREATE authoring", () => {
 		expect(receipt).toStrictEqual(recorded(receipt));
 	});
 
-	it("rejects old ancestry while an earlier extension delays delivery of the actual tree event", async () => {
+	it("retries unfinished reconciliation on the new branch without reporting navigation as a failure", async () => {
 		const value = await fixture();
 		const manager = activeManager(value);
-		const common = manager.appendCustomEntry("common", {});
-		const other = manager.appendCustomEntry("other", {});
-		manager.branch(common);
-		manager.appendCustomEntry("original", {});
-		const client = value.active().connect("companion");
+		const target = manager.appendCustomEntry("target", {});
+		manager.appendCustomEntry("tail", {});
 		const entered = Promise.withResolvers<void>();
 		const release = releaseBarrier();
+		const retried = Promise.withResolvers<void>();
+		vi.spyOn(value.service(), "reconcilePending")
+			.mockImplementationOnce(async (context) => {
+				entered.resolve();
+				await release.promise;
+				context.requireAdmission?.();
+				return false;
+			})
+			.mockImplementationOnce(() => {
+				retried.resolve();
+				return Promise.resolve(false);
+			});
+		value.active().requestReconciliation();
+		await entered.promise;
+		await value.runtime.session.navigateTree(target);
+		release.resolve();
+		await retried.promise;
+		expect(value.diagnostics).toStrictEqual([]);
+	});
+
+	it("keeps new appends usable when a later extension cancels descendant navigation", async () => {
+		const value = await fixture();
+		const manager = activeManager(value);
+		const origin = manager.appendCustomEntry("original", {});
+		const descendant = manager.appendCustomEntry("descendant", {});
+		manager.branch(origin);
+		const client = value.active().connect("companion");
+		value.pi().on("session_before_tree", () => ({ cancel: true }));
+		await expect(value.runtime.session.navigateTree(descendant)).resolves.toStrictEqual({ cancelled: true });
+		manager.appendLabelChange(descendant, "bookmark");
+		manager.appendCustomEntry("new entry", {});
+		const receipt = await client.create(request, { operationId: newOperationId() });
+		await expect(client.bindings()).resolves.toStrictEqual([receipt.binding]);
+	});
+
+	it.each([
+		{ kind: "user", options: { label: "edited" } },
+		{ kind: "custom", options: {} },
+	] as const)(
+		"rejects old authority while Pi reopens a direct $kind message in its editor",
+		async ({ kind, options }) => {
+			const value = await fixture();
+			const manager = activeManager(value);
+			const origin = manager.appendCustomEntry("origin", {});
+			const user = manager.appendMessage({ role: "user", content: "Edit me", timestamp: 1 });
+			manager.branch(origin);
+			const custom = manager.appendCustomMessageEntry("example", "Edit me", true);
+			manager.branch(origin);
+			const client = value.active().connect("companion");
+			const entered = Promise.withResolvers<void>();
+			const release = releaseBarrier();
+			value.controls.tree = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const navigation = value.runtime.session.navigateTree({ user, custom }[kind], options);
+			await entered.promise;
+			expect(() => client.create(request, { operationId: newOperationId() })).toThrow(AuthoringAdmissionError);
+			release.resolve();
+			await expect(navigation).resolves.toMatchObject({ cancelled: false, editorText: "Edit me" });
+			manager.appendLabelChange({ user, custom }[kind], "bookmark");
+			await expect(value.active().connect("companion").bindings()).resolves.toStrictEqual([]);
+		},
+	);
+
+	it("allows a fresh client when another extension cancels reopening a message", async () => {
+		const value = await fixture();
+		const manager = activeManager(value);
+		const origin = manager.appendCustomEntry("original", {});
+		const message = manager.appendMessage({ role: "user", content: "Edit me", timestamp: 1 });
+		manager.branch(origin);
+		value.pi().on("session_before_tree", () => ({ cancel: true }));
+		await expect(value.runtime.session.navigateTree(message)).resolves.toStrictEqual({ cancelled: true });
+		const client = value.active().connect("companion");
+		const receipt = await client.create(request, { operationId: newOperationId() });
+		await expect(client.bindings()).resolves.toStrictEqual([receipt.binding]);
+	});
+
+	it.each(["cancelled", "pending"] as const)(
+		"blocks the original client while a nested navigation is %s",
+		async (nested) => {
+			const value = await fixture();
+			const manager = activeManager(value);
+			const origin = manager.appendCustomEntry("original", {});
+			const descendant = manager.appendCustomEntry("descendant", {});
+			manager.branch(origin);
+			const sibling = manager.appendCustomEntry("sibling", {});
+			manager.branch(origin);
+			const client = value.active().connect("companion");
+			const entered = Promise.withResolvers<void>();
+			const second = Promise.withResolvers<void>();
+			const release = releaseBarrier();
+			value.controls.tree = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const { session } = value.runtime;
+			const navigation = session.navigateTree(descendant);
+			await entered.promise;
+			value.controls.tree = async () => {
+				second.resolve();
+				await release.promise;
+			};
+			value.pi().on("session_before_tree", () => ({ cancel: nested === "cancelled" }));
+			const next = session.navigateTree(sibling);
+			await { cancelled: next, pending: second.promise }[nested];
+			expect(() => client.create(request, { operationId: newOperationId() })).toThrow(AuthoringAdmissionError);
+			release.resolve();
+			const [, result] = await Promise.all([navigation, next]);
+			expect(result.cancelled).toBe(nested === "cancelled");
+			expect(client.signal.aborted).toBe(true);
+		},
+	);
+
+	it("keeps the nested client through a cancelled navigation and the return of the outer handler", async () => {
+		const value = await fixture();
+		const manager = activeManager(value);
+		const origin = manager.appendCustomEntry("original", {});
+		const first = manager.appendCustomEntry("first", {});
+		const second = manager.appendCustomEntry("second", {});
+		manager.branch(origin);
+		const { session } = value.runtime;
+		const client = Promise.withResolvers<AuthoringClient>();
+		value.controls.tree = async () => {
+			delete value.controls.tree;
+			await session.navigateTree(second);
+			client.resolve(value.active().connect("companion"));
+			value.pi().on("session_before_tree", () => ({ cancel: true }));
+			await session.navigateTree(origin);
+		};
+		await session.navigateTree(first);
+		const connected = await client.promise;
+		await expect(connected.bindings()).resolves.toStrictEqual([]);
+	});
+
+	it("admits fresh clients when a tree handler starts an agent turn", async () => {
+		const value = await fixture();
+		const manager = activeManager(value);
+		const origin = manager.appendCustomEntry("origin", {});
+		const target = manager.appendCustomEntry("target", {});
+		manager.branch(origin);
+		const { session } = value.runtime;
+		const entered = Promise.withResolvers<void>();
+		const releaseTree = releaseBarrier();
 		value.controls.tree = async () => {
 			entered.resolve();
-			await release.promise;
+			await releaseTree.promise;
 		};
-		const navigation = value.runtime.session.navigateTree(other);
+		const navigating = session.navigateTree(target);
 		await entered.promise;
-		expect(manager.getLeafId()).toBe(other);
-		expect(() => client.create(request, { operationId: newOperationId() })).toThrow(AuthoringAdmissionError);
-		release.resolve();
-		await navigation;
-		expect(client.signal.aborted).toBe(true);
+		const running = Promise.withResolvers<void>();
+		const releaseAgent = releaseBarrier();
+		value.controls.beforeAgent = async () => {
+			running.resolve();
+			await releaseAgent.promise;
+		};
+		const run = Promise.allSettled([session.prompt("Offline authoring admission")]);
+		await running.promise;
+		releaseTree.resolve();
+		await navigating;
+		const stopped = session.abort();
+		releaseAgent.resolve();
+		await Promise.all([run, stopped]);
 		await expect(value.active().connect("companion").bindings()).resolves.toStrictEqual([]);
 	});
+
+	it.each(["descendant", "ancestor", "editor"] as const)(
+		"keeps a pending %s navigation when an earlier tree event arrives",
+		async (direction) => {
+			const value = await fixture();
+			const manager = activeManager(value);
+			const ancestor = manager.appendCustomEntry("ancestor", {});
+			const origin = manager.appendCustomEntry("origin", {});
+			const message = () => manager.appendMessage({ role: "user", content: "Edit me", timestamp: 1 });
+			const reopen = message();
+			manager.branch(origin);
+			const child = manager.appendCustomEntry("first", {});
+			const descendant = manager.appendCustomEntry("second", {});
+			manager.branch(child);
+			const editor = message();
+			const first = { ancestor: reopen, descendant: child, editor: child }[direction];
+			manager.branch(origin);
+			const { session } = value.runtime;
+			const entered = Promise.withResolvers<void>();
+			const finishFirst = releaseBarrier();
+			value.controls.tree = async () => {
+				entered.resolve();
+				await finishFirst.promise;
+			};
+			const navigation = session.navigateTree(first);
+			await entered.promise;
+
+			const prepared = Promise.withResolvers<void>();
+			const proceed = releaseBarrier();
+			value.pi().on("session_before_tree", async () => {
+				value.pi().appendEntry("note", {});
+				prepared.resolve();
+				await proceed.promise;
+			});
+			const moved = Promise.withResolvers<void>();
+			const finishSecond = releaseBarrier();
+			value.controls.tree = async () => {
+				moved.resolve();
+				await finishSecond.promise;
+			};
+			const next = session.navigateTree({ ancestor, descendant, editor }[direction]);
+			await prepared.promise;
+			finishFirst.resolve();
+			await navigation;
+
+			const client = value.active().connect("companion");
+			proceed.resolve();
+			await moved.promise;
+			expect(() => client.create(request, { operationId: newOperationId() })).toThrow(AuthoringAdmissionError);
+			finishSecond.resolve();
+			await next;
+			expect(client.signal.aborted).toBe(true);
+			await expect(value.active().connect("companion").bindings()).resolves.toStrictEqual([]);
+		},
+	);
+
+	it.each(["sibling", "descendant"] as const)(
+		"rejects old authority while an earlier extension delays the tree event for a %s",
+		async (direction) => {
+			const value = await fixture();
+			const manager = activeManager(value);
+			const common = manager.appendCustomEntry("common", {});
+			const other = manager.appendCustomEntry("other", {});
+			manager.branch(common);
+			const original = manager.appendCustomEntry("original", {});
+			const descendant = manager.appendCustomEntry("descendant", {});
+			manager.branch(original);
+			const target = { sibling: other, descendant }[direction];
+			const client = value.active().connect("companion");
+			const entered = Promise.withResolvers<void>();
+			const release = releaseBarrier();
+			value.controls.tree = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const navigation = value.runtime.session.navigateTree(target);
+			await entered.promise;
+			expect(manager.getLeafId()).toBe(target);
+			expect(() => client.create(request, { operationId: newOperationId() })).toThrow(AuthoringAdmissionError);
+			release.resolve();
+			await navigation;
+			expect(client.signal.aborted).toBe(true);
+			await expect(value.active().connect("companion").bindings()).resolves.toStrictEqual([]);
+		},
+	);
 
 	it("does not install an earlier delayed projection after a newer actual tree rebuild", async () => {
 		const value = await fixture();

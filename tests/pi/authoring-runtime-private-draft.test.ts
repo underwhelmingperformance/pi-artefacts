@@ -768,11 +768,17 @@ describe("exact-point private draft runtime", () => {
 						Promise.all([shown, listening.promise]),
 						dialog.then(unexpectedCompletion("Pi did not show viewer pairing")),
 					]);
-					const masked = terminal.frame((text) => text.includes("8 of 8 characters entered"));
-					for (const key of pairingCode) {
+					const renderNow = await render.promise;
+					const masked = terminal.frame(() => true);
+					terminal.input("\u001B[27;2;70~");
+					terminal.input("\u001B[27;5;65~");
+					for (const key of pairingCode.slice(1)) {
 						terminal.input(key);
 					}
-					await expect(masked).resolves.not.toContain(pairingCode);
+					renderNow();
+					const entered = await masked;
+					expect(entered).toContain("8 of 8 characters entered");
+					expect(entered).not.toContain(pairingCode);
 					terminal.input("\r");
 					expect(confirm.mock.calls).toStrictEqual([[pairingCode]]);
 					origin.abort(new ReviewConflictError("authority"));
@@ -781,7 +787,6 @@ describe("exact-point private draft runtime", () => {
 					for (const key of probe) {
 						terminal.input(key);
 					}
-					const renderNow = await render.promise;
 					const frame = terminal.frame(() => true);
 					renderNow();
 					const restored = await frame;

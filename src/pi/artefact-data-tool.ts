@@ -135,6 +135,7 @@ export function registerArtefactDataTool(
 	const definition: ToolDefinition = {
 		name: "artefact_data",
 		label: "Artefact application data",
+		annotations: { readOnlyHint: true, openWorldHint: false },
 		namespace: { name: "pi-artefacts", description: "Local artefact application data" },
 		promptSnippet: "Read local artefact application data after explicit user approval",
 		description:

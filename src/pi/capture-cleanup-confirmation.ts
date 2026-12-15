@@ -84,7 +84,7 @@ function confirmationKeys(
 	const confirmKeys = keys.getKeys(CONFIRM);
 	const reserved = new Set([
 		...FALLBACK_KEYS,
-		// Pi 1.5 handles the global debug chord before dispatching input to the overlay.
+		// Pi handles the global debug chord before dispatching input to the overlay.
 		DEBUG_KEY,
 		...SELECT_RESERVATIONS.flatMap((binding) => keys.getKeys(binding)).map((key) => canonicalKeyId(key)),
 	]);
@@ -212,7 +212,7 @@ function paintedRowsWithoutGraphics(lines: readonly string[], top: number, rows:
 	return lines.slice(top, top + rows);
 }
 
-// Pi 1.5 can paint flashes over the fullscreen overlay or scroll the regular terminal viewport.
+// Pi can paint flashes over the fullscreen overlay or scroll the regular terminal viewport.
 function visiblePaintedRows(tui: ReadonlyDeep<CaptureCleanupTui>, columns: number, rows: number): PaintedRows {
 	const renderer: ReadonlyDeep<CaptureCleanupTui> & {
 		readonly getScreenLines?: () => readonly string[];
@@ -443,7 +443,11 @@ export async function confirmCaptureCleanup(
 				};
 			},
 			// Inline prompts can scroll their evidence out of view; each overlay page fits the viewport.
-			{ overlay: true, overlayOptions: { width: "100%", anchor: "top-left" } },
+			{
+				overlay: true,
+				overlayOptions: { width: "100%", anchor: "top-left" },
+				blocked: { kind: "permission", message: TITLE },
+			},
 		);
 	} finally {
 		if (listener.cancel) {

@@ -377,7 +377,7 @@ function matchesDiskJson(live: unknown, disk: unknown): boolean {
 
 function checkedRow(line: string): Readonly<Record<string, unknown>> {
 	const value: unknown = JSON.parse(line);
-	// Pi 1.5.0 writes exactly one JSON.stringify record per LF, with no omitted or duplicate rows/keys.
+	// Pi session format v3 writes one JSON.stringify record per LF, with no omitted or duplicate rows or keys.
 	if (!object(value) || JSON.stringify(value) !== line) {
 		throw new PiSavedPointError("malformed");
 	}

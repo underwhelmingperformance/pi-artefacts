@@ -142,6 +142,7 @@ export function registerNativePiAuthoring(
 		pi,
 		settings,
 		() => activeStore?.configuredPath,
+		() => lifecycle.current()?.sessionTransitioning === true,
 		(ctx, consumer) => {
 			const runtime = lifecycle.current();
 			if (
@@ -163,14 +164,12 @@ export function registerNativePiAuthoring(
 				publishedContentUsage: client.publishedContentUsage,
 				dispose: client.dispose,
 				isOriginActive: () => {
-					// Descendant navigation can preserve this prefix before lifecycle handlers run.
-					// A busy host without a run signal is transitioning, not an admitted active run.
 					const branch = ctx.sessionManager.getBranch();
 					return (
 						lifecycle.current() === runtime &&
 						signal?.aborted !== true &&
 						ctx.signal?.aborted !== true &&
-						(ctx.isIdle() || ctx.signal !== undefined) &&
+						!runtime.sessionTransitioning &&
 						ctx.sessionManager.getSessionId() === sessionId &&
 						ancestry.every((id, index) => branch[index]?.id === id)
 					);

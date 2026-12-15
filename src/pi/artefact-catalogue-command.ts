@@ -268,7 +268,6 @@ async function browse(
 	initial: Selection,
 	ui: CatalogueUi,
 	currentPage?: Page<ArtefactSummary>,
-	offset = 0,
 ): Promise<void> {
 	let selection = initial;
 	let page = currentPage;
@@ -286,28 +285,16 @@ async function browse(
 			page = await readPage(client, selection);
 		}
 	}
-	// Pi 1.5's native selector renders every option without scrolling. Keep its whole dock within 24 rows.
-	const visible = page.items.slice(offset, offset + 4);
-	const more = offset + visible.length < page.items.length;
-	const labels = visible.map((item, index) =>
+	const labels = page.items.map((item, index) =>
 		terminalPreview(
-			`${offset + index + 1}. ${terminalPreview(item.title, 14)} — ${item.head ? `v${item.head.version}` : "unpublished"}`,
+			`${index + 1}. ${terminalPreview(item.title, 14)} — ${item.head ? `v${item.head.version}` : "unpublished"}`,
 			34,
 		),
 	);
 	const emptyState =
 		selection.query.trim() === "" ? "No artefacts in this origin scope." : "No matching catalogue text.";
-	const state =
-		page.items.length === 0 ? emptyState : `Items ${offset + 1}–${offset + visible.length}: select for metadata`;
-	const navigation: string[] = [];
-	if (offset > 0) {
-		navigation.push("Previous artefacts");
-	}
-	if (more) {
-		navigation.push("More artefacts");
-	} else if (page.nextCursor !== undefined) {
-		navigation.push("Next page");
-	}
+	const state = page.items.length === 0 ? emptyState : `Items 1–${page.items.length}: select for metadata`;
+	const navigation = page.nextCursor === undefined ? [] : ["Next page"];
 	checkOrigin(client);
 	const action = await ui.select(
 		`Artefacts — ${selection.scope} origins\n${selection.query.trim() === "" ? "All artefacts" : `Search: ${terminalPreview(selection.query, 24)}`}\n${state}`,
@@ -319,18 +306,14 @@ async function browse(
 		return;
 	}
 	const index = labels.indexOf(action);
-	const item = visible[index];
+	const item = page.items[index];
 	if (item) {
 		if ((await browseArtefactDetail(client, item, ui)) === "Back") {
-			return browse(client, selection, ui, page, offset);
+			return browse(client, selection, ui, page);
 		}
 		return;
 	}
-	if (action === "More artefacts" && more) {
-		return browse(client, selection, ui, page, offset + 4);
-	} else if (action === "Previous artefacts" && offset > 0) {
-		return browse(client, selection, ui, page, offset - 4);
-	} else if (action === "Next page" && page.nextCursor !== undefined) {
+	if (action === "Next page" && page.nextCursor !== undefined) {
 		return browse(client, { ...selection, cursor: page.nextCursor }, ui);
 	} else if (action === "Refresh / first page") {
 		return browse(client, { scope: selection.scope, query: selection.query }, ui);
@@ -364,7 +347,7 @@ async function browse(
 			return browse(client, { scope, query: selection.query }, ui);
 		}
 	}
-	return browse(client, selection, ui, page, offset);
+	return browse(client, selection, ui, page);
 }
 
 async function readPage(client: CatalogueClient, selection: Selection): Promise<Page<ArtefactSummary>> {
