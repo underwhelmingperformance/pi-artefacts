@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { PublicationReceipt, ReadSnapshot } from "../../src/api/types.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../../src/domain/owned-files.ts";
 import { PublicationConflictError } from "../../src/domain/publication.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
@@ -485,6 +486,25 @@ describe("native static open", () => {
 			newer: source.includes("New global head"),
 			refs: pins.records.map((pin) => pin.ref),
 		}).toStrictEqual({ original: true, newer: false, refs: [published.version.ref] });
+	});
+
+	it.each([false, true])("rejects gallery requests through preview admission with launch %s", async (launch) => {
+		const { client } = await fixture({ startGallery: startNodeGallery });
+		const input = { viewer: "static", target: { kind: "gallery", scope: "session" }, launch };
+		await expect(Promise.try(() => client.admitPreview(input).receipt)).rejects.toBeInstanceOf(InputValidationError);
+	});
+
+	it("rejects an offered preview when the binding advances before acceptance", async () => {
+		const { client, published } = await fixture();
+		const preview = client.admitPreview({
+			target: { kind: "binding", bindingId: published.binding.id },
+			viewer: "static",
+		});
+		const { url } = await preview.receipt;
+		await publishVersion(client, published, "Changed before acceptance");
+		expect(preview.accept).toThrow(new AuthoringAdmissionError("stale_runtime"));
+		await preview.revoke();
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
 	});
 
 	it("rejects a binding generation changed during listener startup and drains that listener", async () => {

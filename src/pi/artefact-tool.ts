@@ -46,7 +46,7 @@ import {
 	validateArtefactToolInput,
 } from "./artefact-tool-schema.ts";
 import type { ArtefactToolOutput } from "./artefact-tool-schema.ts";
-import type { AdmittedGalleryLaunch, AuthoringClient, GalleryLaunchResult } from "./authoring-runtime.ts";
+import type { AuthoringClient, GalleryLaunchResult } from "./authoring-runtime.ts";
 import { resolveToolOperationKey } from "./tool-operation-identity.ts";
 import type { ToolOperationScope } from "./tool-operation-identity.ts";
 
@@ -58,7 +58,7 @@ export type ArtefactToolClient = Pick<
 	| "checkout"
 	| "publish"
 	| "read"
-	| "open"
+	| "admitPreview"
 	| "admitGalleryLaunch"
 	| "bindingsPage"
 	| "operationsPage"
@@ -268,7 +268,7 @@ function invalidAction(_input: never): never {
 
 async function invokeAuthoring(
 	client: Readonly<ArtefactToolClient>,
-	input: ReadonlyDeep<ReturnType<typeof validateArtefactToolInput>>,
+	input: ReadonlyDeep<Exclude<ReturnType<typeof validateArtefactToolInput>, { action: "open" }>>,
 	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
 ): Promise<ClientSuccess> {
 	const options: CallOptions = mutation.signal === undefined ? {} : { signal: mutation.signal };
@@ -301,10 +301,6 @@ async function invokeAuthoring(
 				action,
 				value: await client.publish(Object.hasOwn(input, "app_data") ? { ...request, appData } : request, mutation),
 			};
-		}
-		case "open": {
-			const { action: _action, ...request } = input;
-			return { ...success, action, value: await client.open(request, options) };
 		}
 		case "read": {
 			const { action: _action, ...request } = input;
@@ -356,7 +352,7 @@ export function registerArtefactTool(
 				operationId?: OperationId;
 				scope?: ToolOperationScope;
 				galleryScope?: Scope;
-				gallery?: AdmittedGalleryLaunch;
+				revokeViewer?: () => Promise<void>;
 			} = {};
 			try {
 				// Pi's tool_call hooks may replace arguments after its initial schema validation.
@@ -376,10 +372,18 @@ export function registerArtefactTool(
 						return successResult(galleryOpenOutput(galleryScope, "not-requested"), toolCallId, scope);
 					}
 					const gallery = client.admitGalleryLaunch(galleryScope, signal === undefined ? {} : { signal });
-					recovery.gallery = gallery;
+					recovery.revokeViewer = gallery.revoke;
 					const launch = await gallery.launch();
 					const result = successResult(galleryOpenOutput(galleryScope, launch), toolCallId, scope);
 					gallery.accept(launch);
+					return result;
+				}
+				if (action === "open") {
+					const { action: _action, ...request } = input;
+					const preview = client.admitPreview(request, signal === undefined ? {} : { signal });
+					recovery.revokeViewer = preview.revoke;
+					const result = successResult({ ...success, action, value: await preview.receipt }, toolCallId, scope);
+					preview.accept();
 					return result;
 				}
 				if (
@@ -401,8 +405,8 @@ export function registerArtefactTool(
 				});
 				return successResult(output, toolCallId, scope);
 			} catch (error) {
-				if (recovery.gallery !== undefined) {
-					await recovery.gallery.revoke();
+				if (recovery.revokeViewer !== undefined) {
+					await Promise.allSettled([recovery.revokeViewer()]);
 				}
 				const cause = errorCause(error);
 				try {

@@ -54,7 +54,7 @@ type StaticPreviewLaunchResult = "opened" | "cancelled" | Readonly<Error>;
 
 export type StaticViewerOpenMode = "open" | "handoff";
 
-interface StaticViewerOpen {
+export interface StaticViewerOpen {
 	readonly receipt: Promise<OpenReceipt>;
 	readonly accept: () => void;
 	readonly revoke: () => Promise<void>;
@@ -312,7 +312,7 @@ export class StaticPreviews {
 		// An accepted reader can outlive the originating run and caller.
 		const startupCancellation = new AbortController();
 		const startupSignal = AbortSignal.any([context.signal, startupCancellation.signal]);
-		let phase: "starting" | "offered" | "accepted" = "starting";
+		let phase: "starting" | { readonly requireCurrent: () => void } | "accepted" = "starting";
 		const cancelStartup = (): void => {
 			if (phase !== "accepted") {
 				startupCancellation.abort();
@@ -408,11 +408,11 @@ export class StaticPreviews {
 							execution: preview.execution,
 						};
 						requireCurrent();
-						if (mode !== "open" && launch !== "opened") {
+						if (mode === "handoff" && input.target.kind === "gallery" && launch !== "opened") {
 							unlaunched = receipt;
 						} else {
 							// Handoffs stay pending until the consumer accepts the result under its original authority.
-							phase = "offered";
+							phase = { requireCurrent };
 							if (mode === "open") {
 								completeStartup();
 							}
@@ -599,7 +599,10 @@ export class StaticPreviews {
 		return {
 			receipt: ready.promise,
 			accept: () => {
-				requireStartupAdmission();
+				if (typeof phase === "string") {
+					throw new AuthoringAdmissionError("stale_runtime");
+				}
+				phase.requireCurrent();
 				completeStartup();
 			},
 			revoke: () => {

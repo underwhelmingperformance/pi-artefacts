@@ -38,6 +38,7 @@ import {
 } from "../../src/service/authoring-service.ts";
 import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
+import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
 import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
@@ -95,7 +96,7 @@ function hasStreamFactory(value: unknown): value is { readonly createAssistantMe
 		typeof value.createAssistantMessageEventStream === "function"
 	);
 }
-function fetchGallery(value: string): Promise<Response> {
+function fetchViewer(value: string): Promise<Response> {
 	const url = new URL(value);
 	assert.equal(url.protocol, "http:");
 	assert.equal(url.hostname, "127.0.0.1");
@@ -1091,12 +1092,43 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		expect(signature.get("text")).toMatch(/200 files[\s\S]*16 MiB/u);
 	});
 
+	it("closes an exact preview and releases its pin if Pi cannot return its receipt", async () => {
+		const opened: string[] = [];
+		const value = await fixture({
+			staticPreview: {
+				start: async (ref, reader, previous) => {
+					const preview = await startNodeInertPreview(ref, reader, previous);
+					opened.push(preview.url);
+					return preview;
+				},
+				viewerId: () => "v".repeat(4097),
+			},
+		});
+		const { first } = await publishedVersions(value);
+		const output = await value.dispatch({
+			id: "invalid-viewer-receipt",
+			name: "artefact",
+			arguments: { action: "open", viewer: "static", target: { kind: "version", ref: { ...first.version.ref } } },
+		});
+		const [url] = opened;
+		const [root] = value.host.roots;
+		assert.ok(url !== undefined);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			isError: output.isError,
+			diagnostics: value.diagnostics,
+			pins: pins.records,
+		}).toStrictEqual({ isError: true, diagnostics: [expect.any(ArtefactToolOutputError)], pins: [] });
+		await expect(fetchViewer(url)).rejects.toBeInstanceOf(TypeError);
+	});
+
 	it("gives native gallery instructions without allocating a viewer when launch is false", async () => {
 		const unexpectedOpen = vi.fn<() => never>().mockImplementation(() => {
 			throw new Error("A gallery viewer must not be opened");
 		});
 		const value = await fixture({
-			client: (client) => ({ ...client, open: unexpectedOpen, admitGalleryLaunch: unexpectedOpen }),
+			client: (client) => ({ ...client, admitPreview: unexpectedOpen, admitGalleryLaunch: unexpectedOpen }),
 		});
 		const output = await value.dispatch({
 			id: "gallery-no-launch",
@@ -1197,7 +1229,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			assert.equal(await Promise.race([opened.promise, pending]), "opened");
 			const [url] = launches;
 			assert.ok(url !== undefined);
-			const response = await fetchGallery(url);
+			const response = await fetchViewer(url);
 			assert.equal(response.status, 200);
 			await response.text();
 			change(
@@ -1210,8 +1242,8 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			);
 			resumeTool.resolve();
 			await expect(Promise.race([closing.promise.then(() => "closing"), pending])).resolves.toBe("closing");
-			await assert.rejects(fetchGallery(url), TypeError);
-			const other = await fetchGallery(independent.url);
+			await assert.rejects(fetchViewer(url), TypeError);
+			const other = await fetchViewer(independent.url);
 			assert.equal(other.status, 200);
 			await other.text();
 			expect({ results: value.outputs, closed, aborted: sharedClient.signal.aborted }).toStrictEqual({

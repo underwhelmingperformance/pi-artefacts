@@ -42,7 +42,7 @@ import type { AuthoringContext, AuthoringOptions } from "../service/authoring-se
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
-import type { StaticPreviewDependencies, StaticViewerOpenMode } from "../service/static-previews.ts";
+import type { StaticPreviewDependencies, StaticViewerOpen, StaticViewerOpenMode } from "../service/static-previews.ts";
 import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import { errorCause } from "../storage/errors.ts";
@@ -95,6 +95,7 @@ export interface AuthoringClient {
 	readonly publish: (input: unknown, options: unknown) => Promise<PublicationReceipt>;
 	readonly read: (input: unknown, options?: unknown) => Promise<ReadSnapshot>;
 	readonly open: (input: unknown, options?: unknown) => Promise<OpenReceipt>;
+	readonly admitPreview: (input: unknown, options?: CallOptions) => StaticViewerOpen;
 	readonly admitGalleryLaunch: (
 		scope: Scope,
 		options?: CallOptions,
@@ -494,6 +495,22 @@ export class PiAuthoringRuntime {
 			};
 			return { ...admitted, requireAdmission };
 		};
+		const requestPreview = (openInput: unknown, options: unknown, mode: StaticViewerOpenMode) => {
+			const input = staticOpenInput(openInput);
+			if (mode === "handoff" && input.target.kind === "gallery") {
+				throw new InputValidationError("Use admitGalleryLaunch to open a gallery");
+			}
+			// Capture branch admission before any asynchronous binding lookup or listener startup.
+			const callerSignal = callOptionsSignal(options);
+			const admitted =
+				input.target.kind === "gallery" && input.launch
+					? pendingGalleryLaunchContext(callerSignal)
+					: context(callerSignal);
+			if (dependencies === undefined) {
+				throw new InputValidationError("Static viewing is unavailable in this host");
+			}
+			return openPreview(input, admitted, dependencies, mode);
+		};
 		const admitGalleryLaunch: AuthoringClient["admitGalleryLaunch"] = (scope, options, isOriginActive) => {
 			const input = staticOpenInput({ target: { kind: "gallery", scope }, viewer: "static", launch: true });
 			const admitted = pendingGalleryLaunchContext(callOptionsSignal(options), isOriginActive);
@@ -545,19 +562,8 @@ export class PiAuthoringRuntime {
 					input,
 					options,
 				),
-			open: (openInput, options) => {
-				const input = staticOpenInput(openInput);
-				// Capture branch admission before any asynchronous binding lookup or listener startup.
-				const callerSignal = callOptionsSignal(options);
-				const admitted =
-					input.target.kind === "gallery" && input.launch
-						? pendingGalleryLaunchContext(callerSignal)
-						: context(callerSignal);
-				if (dependencies === undefined) {
-					throw new InputValidationError("Static viewing is unavailable in this host");
-				}
-				return openPreview(input, admitted, dependencies).receipt;
-			},
+			open: (input, options) => requestPreview(input, options, "open").receipt,
+			admitPreview: (input, options) => requestPreview(input, options, "handoff"),
 			admitGalleryLaunch,
 			list: (input, options) =>
 				service.list({ signal, sessionId: connected.sessionId, workspaceId: this.#workspaceId }, input, options),
