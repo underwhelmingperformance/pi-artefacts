@@ -283,7 +283,7 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add(path);
 			continue;
 		}
-		if (path.startsWith("tests/browser/")) {
+		if (path === "tests/harness/browser-setup.ts" || path.startsWith("tests/browser/")) {
 			if (specs !== undefined) {
 				continue;
 			}

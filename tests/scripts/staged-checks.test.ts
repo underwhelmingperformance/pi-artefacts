@@ -340,6 +340,21 @@ describe("staged checks", () => {
 			expected: { tests: [], browser: ["tests/browser/gallery.spec.ts"], packed: false },
 		},
 		{
+			change: "Playwright global setup",
+			diff: "M\0tests/harness/browser-setup.ts\0",
+			expected: { tests: [], browser: "all", packed: false },
+		},
+		{
+			change: "Playwright global setup and an authoring skill",
+			diff: "M\0tests/harness/browser-setup.ts\0M\0resources/skills/artefacts-authoring/SKILL.md\0",
+			expected: { tests: ["tests/package.test.ts"], browser: "all", packed: true },
+		},
+		{
+			change: "the test profile shared by Playwright and Vitest",
+			diff: "M\0tests/harness/test-profile.ts\0",
+			expected: { tests: "all", browser: "all", packed: true },
+		},
+		{
 			change: "a test helper that Vitest can trace",
 			diff: "M\0tests/storage/publication-evidence.ts\0",
 			expected: { tests: ["tests/storage/publication-evidence.ts"], browser: [], packed: false },
