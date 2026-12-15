@@ -1,5 +1,24 @@
 import { isDeepStrictEqual } from "node:util";
 
+import { hasInterruptsOnly, squash } from "effect/Cause";
+import { await as awaitDeferred, doneUnsafe, makeUnsafe } from "effect/Deferred";
+import type { Deferred } from "effect/Deferred";
+import {
+	acquireUseRelease,
+	andThen,
+	as,
+	never,
+	repeat,
+	runPromiseExit,
+	exit as outcome,
+	tryPromise,
+	uninterruptible,
+	void as unit,
+} from "effect/Effect";
+import { isFailure } from "effect/Exit";
+import type { Exit } from "effect/Exit";
+import type { ReadonlyDeep } from "type-fest";
+
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BindingSnapshot, OpenInput, OpenReceipt, Scope, VersionRef } from "../api/types.ts";
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
@@ -15,9 +34,10 @@ import type {
 } from "../server/inert-preview.ts";
 import { ActiveUses } from "../storage/active-uses.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
-import { errorCause, LockCancelledError } from "../storage/errors.ts";
+import { errorCause, LockCancelledError, StorageIoError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { PublishedReads } from "../storage/published-reads.ts";
+import { TreeVerificationError } from "../storage/sealed-tree.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import {
 	AuthoringAdmissionError,
@@ -162,7 +182,93 @@ function requireCanonicalGalleryUrl(url: unknown): void {
 	}
 }
 
-/** Tracks owned listener drainage only; ActiveUses remains the sole retention authority. */
+type StartupError =
+	| AuthoringAdmissionError
+	| AuthoringCallCancelledError
+	| InertPreviewError
+	| LockCancelledError
+	| StorageIoError
+	| TreeVerificationError
+	| AtomicFileError;
+
+function expectedStartupError(error: unknown): StartupError {
+	if (
+		error instanceof AuthoringAdmissionError ||
+		error instanceof AuthoringCallCancelledError ||
+		error instanceof InertPreviewError ||
+		error instanceof LockCancelledError ||
+		error instanceof StorageIoError ||
+		error instanceof TreeVerificationError ||
+		error instanceof AtomicFileError
+	) {
+		return error;
+	}
+	throw errorCause(error);
+}
+
+class ViewerDrain {
+	#failure = Promise.withResolvers<Error>();
+	#retry: Deferred<void> | undefined;
+	#closing: Promise<void> | undefined;
+	#detach: (() => void) | undefined;
+
+	watch(viewer: StaticViewer, signal: Readonly<AbortSignal>): void {
+		// A gallery request can revoke its own listener before it dispatches the response.
+		const revoke = (): void => {
+			this.#closing = Promise.try(viewer.close);
+			void Promise.allSettled([this.#closing]);
+		};
+		signal.addEventListener("abort", revoke, { once: true });
+		this.#detach = () => {
+			signal.removeEventListener("abort", revoke);
+		};
+	}
+
+	release(viewer: StaticViewer, report: (error: Readonly<Error>) => Error) {
+		this.#detach?.();
+		const close = tryPromise({
+			try: () => this.#closing ?? viewer.close(),
+			catch: (error) => {
+				if (error instanceof AggregateError || error instanceof InertPreviewError) {
+					return error;
+				}
+				throw errorCause(error);
+			},
+		});
+		// Even a defective closer must retain the version until a later drain succeeds.
+		return repeat(outcome(close), {
+			while: (result) => {
+				if (!isFailure(result)) {
+					return false;
+				}
+				this.#closing = undefined;
+				const next = makeUnsafe<void>();
+				this.#retry = next;
+				const failure = errorCause(squash(result.cause));
+				this.#failure.resolve(report(failure));
+				return as(awaitDeferred(next), true);
+			},
+		});
+	}
+
+	async wait(completion: Promise<void>): Promise<void> {
+		const failure = await Promise.race([completion, this.#failure.promise]);
+		if (failure !== undefined) {
+			throw failure;
+		}
+	}
+
+	drain(completion: Promise<void>): Promise<void> {
+		if (this.#retry !== undefined) {
+			const next = this.#retry;
+			this.#retry = undefined;
+			this.#failure = Promise.withResolvers<Error>();
+			doneUnsafe(next, unit);
+		}
+		return this.wait(completion);
+	}
+}
+
 export class StaticPreviews {
 	readonly #tasks = new Map<Promise<void>, () => Promise<void>>();
 	readonly #diagnose: (error: Readonly<Error>) => void;
@@ -191,31 +297,18 @@ export class StaticPreviews {
 	): StaticViewerOpen {
 		const ready = Promise.withResolvers<OpenReceipt>();
 		let unlaunched: OpenReceipt | undefined = undefined;
-		const stopped = Promise.withResolvers<void>();
+		const drain = new ViewerDrain();
 		// An accepted reader can outlive the originating run and caller.
 		const startupCancellation = new AbortController();
 		const startupSignal = AbortSignal.any([context.signal, startupCancellation.signal]);
-		let preview: StaticViewer | undefined = undefined;
-		let closing: Promise<void> | undefined = undefined;
-		let closeFailed = false;
-		let cleanupFailure = Promise.withResolvers<Error>();
-		let retry = Promise.withResolvers<void>();
-		let pending = true;
-		const close = (): void => {
-			stopped.resolve();
-			if (preview !== undefined) {
-				closing ??= Promise.try(preview.close);
-				void Promise.allSettled([closing]);
-			}
-		};
+		let phase: "starting" | "offered" | "accepted" = "starting";
 		const cancelStartup = (): void => {
-			if (pending) {
+			if (phase !== "accepted") {
 				startupCancellation.abort();
-				close();
 			}
 		};
 		const completeStartup = (): void => {
-			pending = false;
+			phase = "accepted";
 			context.admissionSignal.removeEventListener("abort", cancelStartup);
 		};
 		const requireStartupAdmission = (): void => {
@@ -227,7 +320,7 @@ export class StaticPreviews {
 		const startupFailure = (failure: unknown): Error => {
 			const cause = errorCause(failure);
 			if (
-				pending &&
+				phase !== "accepted" &&
 				startupSignal.aborted &&
 				(cause instanceof LockCancelledError ||
 					failure === startupSignal.reason ||
@@ -241,7 +334,6 @@ export class StaticPreviews {
 			}
 			return cause;
 		};
-		context.signal.addEventListener("abort", close, { once: true });
 		context.admissionSignal.addEventListener("abort", cancelStartup, { once: true });
 		const task = Promise.try(async () => {
 			context.requireAdmission();
@@ -252,10 +344,10 @@ export class StaticPreviews {
 					start: () => Promise<StaticViewer>,
 					selection?: { readonly refresh: () => Promise<void>; readonly binding: BindingSnapshot },
 				): Promise<void> => {
-					const failures: Error[] = [];
-					try {
-						context.requireAdmission();
-						preview = await start();
+					requireStartupAdmission();
+					const prepare = async (preview: StaticViewer): Promise<void> => {
+						requireStartupAdmission();
+						drain.watch(preview, startupSignal);
 						const { url } = preview;
 						if (input.target.kind === "gallery") {
 							requireCanonicalGalleryUrl(url);
@@ -268,6 +360,7 @@ export class StaticPreviews {
 						};
 						if (selection !== undefined) {
 							await selection.refresh();
+							requireStartupAdmission();
 						}
 						const viewerId = dependencies.viewerId();
 						requireCurrent();
@@ -308,50 +401,64 @@ export class StaticPreviews {
 							unlaunched = receipt;
 						} else {
 							// Handoffs stay pending until the consumer accepts the result under its original authority.
+							phase = "offered";
 							if (mode === "open") {
 								completeStartup();
 							}
 							ready.resolve(receipt);
-							await stopped.promise;
-						}
-					} catch (error) {
-						failures.push(errorCause(error));
-					}
-					if (pending && input.target.kind === "gallery" && input.launch) {
-						// The listener drains catalogue work admitted during the handoff.
-						startupCancellation.abort();
-					}
-					close();
-					let reported = false;
-					const cleanup = async (): Promise<void> => {
-						try {
-							await closing;
-						} catch (error) {
-							const causes = [...failures.map((failure) => startupFailure(failure)), errorCause(error)];
-							const failure =
-								causes.length > 1
-									? new AggregateError(causes, "Static viewer startup and cleanup failed", { cause: causes[0] })
-									: errorCause(error);
-							ready.reject(failure);
-							this.#diagnose(failure);
-							reported = true;
-							closeFailed = true;
-							cleanupFailure.resolve(failure);
-							// Keep ownership and any version pin until a later drain closes the listener.
-							await retry.promise;
-							retry = Promise.withResolvers<void>();
-							closing = undefined;
-							close();
-							await cleanup();
 						}
 					};
-					await cleanup();
-					if (reported) {
-						return;
-					}
-					const [failure] = failures;
-					if (failure !== undefined) {
-						throw failure;
+					const failureOf = (exit: ReadonlyDeep<Exit<void, Error>>): Error | undefined => {
+						if (!isFailure(exit)) {
+							return undefined;
+						}
+						if (!hasInterruptsOnly(exit.cause)) {
+							return errorCause(squash(exit.cause));
+						}
+						if (phase === "starting" && unlaunched === undefined) {
+							try {
+								requireStartupAdmission();
+							} catch (error) {
+								return errorCause(error);
+							}
+						}
+						return undefined;
+					};
+					let reported = false;
+					const owner = acquireUseRelease(
+						tryPromise({ try: start, catch: expectedStartupError }),
+						(viewer) =>
+							andThen(
+								// The storage scope must join binding reads even if the caller has already cancelled.
+								uninterruptible(tryPromise({ try: () => prepare(viewer), catch: expectedStartupError })),
+								() => (unlaunched === undefined ? never : unit),
+							),
+						(viewer, exit) => {
+							const failure = failureOf(exit);
+							const startup = failure === undefined ? undefined : startupFailure(failure);
+							if (phase !== "accepted" && input.target.kind === "gallery" && input.launch) {
+								startupCancellation.abort();
+							}
+							return drain.release(viewer, (cleanup) => {
+								const combined =
+									startup === undefined
+										? cleanup
+										: new AggregateError([startup, cleanup], "Static viewer startup and cleanup failed", {
+												cause: startup,
+											});
+								reported = true;
+								ready.reject(combined);
+								this.#diagnose(combined);
+								return combined;
+							});
+						},
+					);
+					const exit = await runPromiseExit(owner, { signal: startupSignal });
+					if (!reported) {
+						const failure = failureOf(exit);
+						if (failure !== undefined) {
+							throw failure;
+						}
 					}
 				};
 				const { target } = input;
@@ -365,7 +472,7 @@ export class StaticPreviews {
 						return;
 					}
 					const requireRequestAdmission = (): void => {
-						if (!pending) {
+						if (phase === "accepted") {
 							return;
 						}
 						try {
@@ -389,7 +496,11 @@ export class StaticPreviews {
 					};
 					const read: GalleryRead = async (query, setResponseGuard) => {
 						requireRequestAdmission();
-						const result = await context.readGallery(query, setResponseGuard, pending ? startupSignal : undefined);
+						const result = await context.readGallery(
+							query,
+							setResponseGuard,
+							phase === "accepted" ? undefined : startupSignal,
+						);
 						requireRequestAdmission();
 						return result;
 					};
@@ -458,7 +569,7 @@ export class StaticPreviews {
 				const cause = startupFailure(error);
 				ready.reject(cause);
 				if (
-					pending &&
+					phase !== "accepted" &&
 					(cause instanceof AuthoringAdmissionError ||
 						cause instanceof AuthoringCallCancelledError ||
 						cause instanceof LockCancelledError)
@@ -468,23 +579,11 @@ export class StaticPreviews {
 				this.#diagnose(cause);
 				throw cause;
 			} finally {
-				context.signal.removeEventListener("abort", close);
 				context.admissionSignal.removeEventListener("abort", cancelStartup);
 				this.#tasks.delete(completion);
 			}
 		});
-		const waitForCleanupFailure = async (): Promise<never> => {
-			throw await cleanupFailure.promise;
-		};
-		const waitForDrain = (): Promise<void> => Promise.race([completion, waitForCleanupFailure()]);
-		this.#tasks.set(completion, () => {
-			if (closeFailed) {
-				closeFailed = false;
-				cleanupFailure = Promise.withResolvers<Error>();
-				retry.resolve();
-			}
-			return waitForDrain();
-		});
+		this.#tasks.set(completion, () => drain.drain(completion));
 		void Promise.allSettled([completion]);
 		return {
 			receipt: ready.promise,
@@ -494,8 +593,7 @@ export class StaticPreviews {
 			},
 			revoke: () => {
 				startupCancellation.abort();
-				close();
-				return waitForDrain();
+				return drain.wait(completion);
 			},
 		};
 	}

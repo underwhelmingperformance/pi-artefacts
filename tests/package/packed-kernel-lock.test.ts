@@ -296,7 +296,7 @@ describe("packed kernel locks", () => {
 				}),
 				stderr: "",
 				corepackCache: [],
-				productionDependencies: ["fs-native-extensions", "koffi", "p-map", "parse5"],
+				productionDependencies: ["effect", "fs-native-extensions", "koffi", "p-map", "parse5"],
 			});
 			const consumer = join(directory, "consumer");
 			await mkdir(consumer);

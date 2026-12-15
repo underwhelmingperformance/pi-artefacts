@@ -291,6 +291,9 @@ packages:
   bare-semver@1.1.0:
     resolution: {integrity: sha512-1Hw5qJ7hXdVt3uPUqjeFTuxyvBUJauvz5A1I2jk8gzjZMHp04n//6nV9MDbG9CMw78JHY2lGV0w6s//LrASm2w==}
 
+  effect@4.2.1:
+    resolution: {integrity: sha512-8iAVVp7ERkoZ/UnvdLryTMv84qJZTdcBHDJgKuPWsfZNrIvcE+otuWtFeEXvobvCmJqoJ++V18Va7ZjNbF2+xw==}
+
   entities@9.0.0:
     resolution: {integrity: sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==}
     engines: {node: '>=20.19.0'}
@@ -395,6 +398,8 @@ snapshots:
 
   bare-semver@1.1.0: {}
 
+  effect@4.2.1: {}
+
   entities@9.0.0: {}
 
   fs-native-extensions@1.5.3:
@@ -435,6 +440,7 @@ snapshots:
 
   pi-artefacts@file:../unpacked/package:
     dependencies:
+      effect: 4.2.1
       fs-native-extensions: 1.5.3
       koffi: 3.3.7
       p-map: 7.1.1

@@ -139,6 +139,7 @@ describe("the package contract", () => {
 				"CHANGELOG.md",
 			],
 			dependencies: {
+				effect: "4.2.1",
 				"fs-native-extensions": "1.5.3",
 				koffi: "3.3.7",
 				"p-map": "7.1.1",

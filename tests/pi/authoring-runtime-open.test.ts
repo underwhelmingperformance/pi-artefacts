@@ -632,17 +632,33 @@ describe("native static open", () => {
 		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
 	});
 
-	it("preserves startup cancellation and an independent native close failure", async () => {
+	it.each([
+		{
+			mode: "cancellation",
+			interrupt: (controller: Pick<AbortController, "abort">) => {
+				const reason = new Error("Caller stopped startup");
+				controller.abort(reason);
+				return new AuthoringCallCancelledError(reason);
+			},
+		},
+		{
+			mode: "defect",
+			interrupt: (_controller: Pick<AbortController, "abort">, defect: Readonly<Error>) => defect,
+		},
+	])("preserves startup $mode and a failed close", async ({ interrupt }) => {
 		const entered = barrier();
 		const release = barrier();
 		const cleanup = new Error("Native close fixture failure");
-		const reason = new Error("Caller stopped startup");
+		const defect = new TypeError("Viewer ID fixture failure");
 		let allowClose = false;
 		releases.push(() => {
 			allowClose = true;
 		});
 		const listener: { value?: InertPreview } = {};
 		const { client, published, roots, host } = await fixture({
+			viewerId: () => {
+				throw defect;
+			},
 			start: async (ref, reader) => {
 				const preview = await startNodeInertPreview(ref, reader);
 				listener.value = preview;
@@ -661,11 +677,10 @@ describe("native static open", () => {
 		);
 		const outcome = Promise.allSettled([pending]);
 		await entered.promise;
-		controller.abort(reason);
+		const startup = interrupt(controller, defect);
 		release.resolve();
-		const cancelled = new AuthoringCallCancelledError(reason);
-		const failure = new AggregateError([cancelled, cleanup], "Static viewer startup and cleanup failed", {
-			cause: cancelled,
+		const failure = new AggregateError([startup, cleanup], "Static viewer startup and cleanup failed", {
+			cause: startup,
 		});
 		await expect(pending).rejects.toStrictEqual(failure);
 		await outcome;
