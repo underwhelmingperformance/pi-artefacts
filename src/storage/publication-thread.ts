@@ -10,7 +10,10 @@ import type { PublicationConflictError } from "../domain/publication.ts";
 import type { ReferenceLimitError } from "../domain/retained-reference.ts";
 import type { ReviewConflictError } from "../domain/review-journal.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
+import type { BindingCheckoutGate } from "./binding-checkouts.ts";
+import type { BindingCreateGate } from "./binding-creates.ts";
 import type { CommittedPredecessor } from "./publication-namespace.ts";
+import type { PublicationGate } from "./publications.ts";
 import type { ReferenceProtectionError } from "./reference-protection.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
 
@@ -21,27 +24,28 @@ export class MutationDeniedError extends Error {
 	}
 }
 
+type DatabaseMethod = keyof SqlitePublications;
+type BindingApproval = Pick<PublicationGate | BindingCheckoutGate, "eligible" | "validate">;
+
+type Operation<Args extends readonly unknown[]> = Args extends [infer Input, BindingApproval]
+	? { args: readonly [Input]; approval: "binding" }
+	: Args extends [infer Input, Pick<BindingCreateGate, "validate">]
+		? { args: readonly [Input]; approval: "create" }
+		: Args extends [infer Input, () => void]
+			? { args: readonly [Input]; approval: "mutation" }
+			: { args: Readonly<Args>; approval: "none" };
+
+type Operations = {
+	[Method in DatabaseMethod]: Operation<Parameters<SqlitePublications[Method]>>;
+};
+
+export type ApprovalKind<Method extends DatabaseMethod> = Operations[Method]["approval"];
+export type Result<Method extends DatabaseMethod> = ReturnType<SqlitePublications[Method]>;
+
 export type Queries = {
-	[Method in keyof SqlitePublications]: {
+	[Method in DatabaseMethod]: {
 		readonly method: Method;
-		readonly args: Method extends
-			| "commit"
-			| "commitCheckout"
-			| "commitCreate"
-			| "commitReference"
-			| "commitCopy"
-			| "installCaptureCleanup"
-			| "completeCaptureCleanup"
-			| "replaceExactReviewDraft"
-			| "appendReview"
-			| "pin"
-			| "unpin"
-			| "mutateAppData"
-			| "removeAppData"
-			| "retain"
-			| "tombstone"
-			? readonly [Parameters<SqlitePublications[Method]>[0]]
-			: Readonly<Parameters<SqlitePublications[Method]>>;
+		readonly args: Operations[Method]["args"];
 	};
 };
 
@@ -153,7 +157,7 @@ export type DatabaseFailure =
 				| PublicationConflictError["kind"];
 	  };
 
-export type DatabaseResponse<Result> =
-	| { readonly status: "ok"; readonly result: Result }
+export type DatabaseResponse<Value> =
+	| { readonly status: "ok"; readonly result: Value }
 	| DatabaseFailure
 	| (Approval & { readonly decision: Readonly<Int32Array<SharedArrayBuffer>> });

@@ -18,7 +18,14 @@ import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
 import { PublicationCursorError } from "./publication-pages.ts";
 import { MutationDeniedError } from "./publication-thread.ts";
-import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
+import type {
+	Approval,
+	DatabaseFailure,
+	DatabaseRequest,
+	DatabaseResponse,
+	Queries,
+	Result,
+} from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 import { SqlitePublications } from "./sqlite-publications.ts";
@@ -58,185 +65,91 @@ function mutationAuthority(port: Readonly<MessagePort>): () => void {
 	};
 }
 
-function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
-	switch (query.method) {
-		case "appDataInspection": {
-			return store.appDataInspection(...query.args);
-		}
-		case "appDataRead": {
-			return store.appDataRead(...query.args);
-		}
-		case "appDataReceipt": {
-			return store.appDataReceipt(...query.args);
-		}
-		case "appDataPreview": {
-			return store.appDataPreview(...query.args);
-		}
-		case "appDataCandidates": {
-			return store.appDataCandidates(...query.args);
-		}
-		case "appDataUsage": {
-			return store.appDataUsage(...query.args);
-		}
-		case "mutateAppData": {
-			return store.mutateAppData(query.args[0], mutationAuthority(port));
-		}
-		case "removeAppData": {
-			return store.removeAppData(query.args[0], mutationAuthority(port));
-		}
-		case "exactReviewDraft": {
-			return store.exactReviewDraft(...query.args);
-		}
-		case "replaceExactReviewDraft": {
-			return store.replaceExactReviewDraft(query.args[0], mutationAuthority(port));
-		}
-		case "reviewHead": {
-			return store.reviewHead(...query.args);
-		}
-		case "reviewOperation": {
-			return store.reviewOperation(...query.args);
-		}
-		case "reviewDraft": {
-			return store.reviewDraft(...query.args);
-		}
-		case "reviewSubmissions": {
-			return store.reviewSubmissions(...query.args);
-		}
-		case "appendReview": {
-			return store.appendReview(query.args[0], mutationAuthority(port));
-		}
-		case "activeUses": {
-			return store.activeUses(...query.args);
-		}
-		case "pinned": {
-			return store.pinned(...query.args);
-		}
-		case "pin": {
-			return store.pin(query.args[0], mutationAuthority(port));
-		}
-		case "unpin": {
-			return store.unpin(query.args[0], mutationAuthority(port));
-		}
-		case "reference": {
-			return store.reference(...query.args);
-		}
-		case "references": {
-			return store.references(...query.args);
-		}
-		case "tombstones": {
-			return store.tombstones(...query.args);
-		}
-		case "tombstoned": {
-			return store.tombstoned(...query.args);
-		}
-		case "retained": {
-			return store.retained(...query.args);
-		}
-		case "retain": {
-			return store.retain(query.args[0], mutationAuthority(port));
-		}
-		case "tombstone": {
-			return store.tombstone(query.args[0], mutationAuthority(port));
-		}
-		case "cleanupForTarget": {
-			return store.cleanupForTarget(...query.args);
-		}
-		case "installCaptureCleanup": {
-			return store.installCaptureCleanup(query.args[0], mutationAuthority(port));
-		}
-		case "completeCaptureCleanup": {
-			return store.completeCaptureCleanup(query.args[0], mutationAuthority(port));
-		}
-		case "reserve": {
-			return store.reserve(...query.args);
-		}
-		case "capture": {
-			return store.capture(...query.args);
-		}
-		case "fail": {
-			return store.fail(...query.args);
-		}
-		case "recordRegistry": {
-			return store.recordRegistry(...query.args);
-		}
-		case "read": {
-			return store.read(...query.args);
-		}
-		case "bindingCreation": {
-			return store.bindingCreation(...query.args);
-		}
-		case "bindingChanges": {
-			return store.bindingChanges(...query.args);
-		}
-		case "receipts": {
-			return store.receipts(...query.args);
-		}
-		case "head": {
-			return store.head(...query.args);
-		}
-		case "version": {
-			return store.version(...query.args);
-		}
-		case "claim": {
-			return store.claim(...query.args);
-		}
-		case "committedPredecessors": {
-			return store.committedPredecessors(...query.args);
-		}
-		case "publishedReference": {
-			return store.publishedReference(...query.args);
-		}
-		case "earlierReferences": {
-			return store.earlierReferences(...query.args);
-		}
-		case "catalogueGeneration": {
-			return store.catalogueGeneration();
-		}
-		case "catalogue": {
-			return store.catalogue(...query.args);
-		}
-		case "operations": {
-			return store.operations(...query.args);
-		}
-		case "versions": {
-			return store.versions(...query.args);
-		}
-		case "reserveCreate": {
-			return store.reserveCreate(...query.args);
-		}
-		case "reserveReference": {
-			return store.reserveReference(...query.args);
-		}
-		case "reserveCopy": {
-			return store.reserveCopy(...query.args);
-		}
-		case "captureCopy": {
-			return store.captureCopy(...query.args);
-		}
-		case "commitCreate": {
-			return store.commitCreate(query.args[0], createAuthority(port));
-		}
-		case "commitReference": {
-			return store.commitReference(query.args[0], createAuthority(port));
-		}
-		case "commitCopy": {
-			return store.commitCopy(query.args[0], createAuthority(port));
-		}
-		case "reserveCheckout": {
-			return store.reserveCheckout(...query.args);
-		}
-		case "commitCheckout": {
-			const [reservation] = query.args;
-			return store.commitCheckout(reservation, authority(port, reservation.expectedBinding));
-		}
-		case "commit": {
-			const [capture] = query.args;
-			return store.commit(capture, authority(port, capture.binding));
-		}
-		default: {
-			throw new TypeError("Unknown publication database operation", { cause: query satisfies never });
-		}
+type Dispatch = {
+	[Method in keyof Queries]: (
+		store: SqlitePublications,
+		query: Queries[Method],
+		port: Readonly<MessagePort>,
+	) => Result<Method>;
+};
+
+const dispatch: Dispatch = {
+	appDataInspection: (store, query) => store.appDataInspection(...query.args),
+	appDataRead: (store, query) => store.appDataRead(...query.args),
+	appDataReceipt: (store, query) => store.appDataReceipt(...query.args),
+	appDataPreview: (store, query) => store.appDataPreview(...query.args),
+	appDataCandidates: (store, query) => store.appDataCandidates(...query.args),
+	appDataUsage: (store, query) => store.appDataUsage(...query.args),
+	mutateAppData: (store, query, port) => store.mutateAppData(query.args[0], mutationAuthority(port)),
+	removeAppData: (store, query, port) => store.removeAppData(query.args[0], mutationAuthority(port)),
+	exactReviewDraft: (store, query) => store.exactReviewDraft(...query.args),
+	replaceExactReviewDraft: (store, query, port) =>
+		store.replaceExactReviewDraft(query.args[0], mutationAuthority(port)),
+	reviewHead: (store, query) => store.reviewHead(...query.args),
+	reviewOperation: (store, query) => store.reviewOperation(...query.args),
+	reviewDraft: (store, query) => store.reviewDraft(...query.args),
+	reviewSubmissions: (store, query) => store.reviewSubmissions(...query.args),
+	appendReview: (store, query, port) => store.appendReview(query.args[0], mutationAuthority(port)),
+	activeUses: (store, query) => store.activeUses(...query.args),
+	pinned: (store, query) => store.pinned(...query.args),
+	pin: (store, query, port) => store.pin(query.args[0], mutationAuthority(port)),
+	unpin: (store, query, port) => store.unpin(query.args[0], mutationAuthority(port)),
+	reference: (store, query) => store.reference(...query.args),
+	references: (store, query) => store.references(...query.args),
+	tombstones: (store, query) => store.tombstones(...query.args),
+	tombstoned: (store, query) => store.tombstoned(...query.args),
+	retained: (store, query) => store.retained(...query.args),
+	retain: (store, query, port) => store.retain(query.args[0], mutationAuthority(port)),
+	tombstone: (store, query, port) => store.tombstone(query.args[0], mutationAuthority(port)),
+	cleanupForTarget: (store, query) => store.cleanupForTarget(...query.args),
+	installCaptureCleanup: (store, query, port) => store.installCaptureCleanup(query.args[0], mutationAuthority(port)),
+	completeCaptureCleanup: (store, query, port) => store.completeCaptureCleanup(query.args[0], mutationAuthority(port)),
+	reserve: (store, query) => store.reserve(...query.args),
+	capture: (store, query) => store.capture(...query.args),
+	fail: (store, query) => store.fail(...query.args),
+	recordRegistry: (store, query) => store.recordRegistry(...query.args),
+	read: (store, query) => store.read(...query.args),
+	bindingCreation: (store, query) => store.bindingCreation(...query.args),
+	bindingChanges: (store, query) => store.bindingChanges(...query.args),
+	receipts: (store, query) => store.receipts(...query.args),
+	head: (store, query) => store.head(...query.args),
+	version: (store, query) => store.version(...query.args),
+	claim: (store, query) => store.claim(...query.args),
+	committedPredecessors: (store, query) => store.committedPredecessors(...query.args),
+	publishedReference: (store, query) => store.publishedReference(...query.args),
+	earlierReferences: (store, query) => store.earlierReferences(...query.args),
+	catalogueGeneration: (store) => store.catalogueGeneration(),
+	catalogue: (store, query) => store.catalogue(...query.args),
+	operations: (store, query) => store.operations(...query.args),
+	versions: (store, query) => store.versions(...query.args),
+	reserveCreate: (store, query) => store.reserveCreate(...query.args),
+	reserveReference: (store, query) => store.reserveReference(...query.args),
+	reserveCopy: (store, query) => store.reserveCopy(...query.args),
+	captureCopy: (store, query) => store.captureCopy(...query.args),
+	commitCreate: (store, query, port) => store.commitCreate(query.args[0], createAuthority(port)),
+	commitReference: (store, query, port) => store.commitReference(query.args[0], createAuthority(port)),
+	commitCopy: (store, query, port) => store.commitCopy(query.args[0], createAuthority(port)),
+	reserveCheckout: (store, query) => store.reserveCheckout(...query.args),
+	commitCheckout: (store, query, port) => {
+		const [reservation] = query.args;
+		return store.commitCheckout(reservation, authority(port, reservation.expectedBinding));
+	},
+	commit: (store, query, port) => {
+		const [capture] = query.args;
+		return store.commit(capture, authority(port, capture.binding));
+	},
+};
+
+function perform<Method extends keyof Queries>(
+	store: SqlitePublications,
+	query: Queries[Method],
+	port: Readonly<MessagePort>,
+): DatabaseResponse<Result<Method>> {
+	if (typeof query.method !== "string" || !Object.hasOwn(dispatch, query.method)) {
+		throw new TypeError("Unknown publication database operation", { cause: query });
 	}
+	const result = dispatch[query.method](store, query, port);
+	return { status: "ok", result };
 }
 
 function failed(error: Readonly<Error>): DatabaseFailure {
@@ -356,10 +269,7 @@ parentPort?.on("message", (message: DatabaseRequest) => {
 		if (connection.state === "initial") {
 			throw new Error("The publication database is not open");
 		}
-		const result = perform(connection.store, query, port);
-		port.postMessage({ status: "ok", result } satisfies DatabaseResponse<
-			ReturnType<SqlitePublications[keyof SqlitePublications]>
-		>);
+		port.postMessage(perform(connection.store, query, port));
 	} catch (error) {
 		port.postMessage(failed(errorCause(error)));
 	} finally {

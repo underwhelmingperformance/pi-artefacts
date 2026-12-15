@@ -29,12 +29,19 @@ import type { ManagedDirectory } from "./managed-descendants.ts";
 import { acquireDirectoryLock } from "./managed-lock.ts";
 import { PublicationCursorError, PublicationPage } from "./publication-pages.ts";
 import { MutationDeniedError } from "./publication-thread.ts";
-import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
+import type {
+	Approval,
+	ApprovalKind,
+	DatabaseFailure,
+	DatabaseRequest,
+	DatabaseResponse,
+	Queries,
+	Result,
+} from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
 import { decodePendingCleanup, parseReceiptScope } from "./sqlite-publications.ts";
-import type { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError, VersionPage } from "./version-pages.ts";
 
 interface CommitAdmission<Revision = number> {
@@ -95,7 +102,6 @@ function checkBranch(
 }
 
 type Query = Exclude<DatabaseRequest, { readonly close: true }>["query"];
-type Result<Method extends keyof Queries> = ReturnType<SqlitePublications[Method]>;
 
 function failure(reply: DatabaseFailure, path: string): Error {
 	const { error, kind } = reply;
@@ -217,10 +223,13 @@ async function prepareDatabase(directory: ManagedDirectory) {
 	return { path, verify, ready };
 }
 
-type Prepare<Method extends keyof Queries> = () => {
-	readonly query: Queries[Method];
-	readonly handler?: ApprovalHandler;
+type Prepared = {
+	[Method in keyof Queries]: { readonly query: Queries[Method] } & (ApprovalKind<Method> extends "none"
+		? { readonly handler?: never }
+		: { readonly handler: Extract<ApprovalHandler, { kind: ApprovalKind<Method> }> });
 };
+
+type Prepare<Method extends keyof Queries> = () => Prepared[Method];
 
 type Send = <Method extends keyof Queries>(prepare: Prepare<Method>) => Promise<Result<Method>>;
 
