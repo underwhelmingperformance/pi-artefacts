@@ -7,22 +7,28 @@ import { inspect, stripVTControlCharacters } from "node:util";
 
 import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import pMap from "p-map";
 import type { ReadonlyDeep } from "type-fest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { ExactReviewDraftSelection } from "../../src/domain/exact-review-draft.ts";
+import { transformReviewRendition } from "../../src/export/static-html.ts";
 import type { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
+import { nativeReviewCommands } from "../../src/pi/private-review-commands.ts";
 import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
 import { captureTerminal } from "../pi/interactive-terminal-fixture.ts";
+import { earlierNotes, originalComment } from "./earlier-pin-notes.ts";
 
 type ReviewHost = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 export type ReviewFixturePhase =
 	| "initial"
+	| "comments"
 	| "source-only"
 	| "pin-layout"
 	| "long-pick-labels"
 	| "earlier-pins"
+	| "submitted-pins"
 	| "no-targets"
 	| "empty-boxes"
 	| "collapsed-target"
@@ -120,11 +126,13 @@ async function reviewTarget(
 <main>${"<br>".repeat(30)}</main>`;
 	const entries = {
 		initial: html,
+		comments: html,
 		"source-only": html.padEnd(262_145, " "),
 		"pin-layout": pinLayout,
 		"long-pick-labels": `<h2>Market movement matrix: ${"MMMMMMMM ".repeat(4).trimEnd()}</h2>
 <h2>Wholesale week overview: ${"WWWWWWWW ".repeat(4).trimEnd()}</h2>`,
 		"earlier-pins": pathOriginal,
+		"submitted-pins": pathOriginal,
 		"no-targets": "<main><span>Plain preview</span></main>",
 		"empty-boxes": "<main><div></div><section><div></div></section></main>",
 		"collapsed-target": `<details>${"<br>".repeat(60)}<p>Collapsed and below the fold</p></details>`,
@@ -158,6 +166,54 @@ async function reviewTarget(
 		ref: published.version.ref,
 	};
 	sessionManager.appendCustomEntry("fixture-review-point");
+	if (phase === "comments" || phase === "submitted-pins") {
+		const review = await nativeReviewCommands(fixture.active()).admit(
+			fixture.runtime.session.extensionRunner.createCommandContext(),
+			selection,
+		);
+		const authority = {
+			signal: review.signal,
+			requireCurrent: () => {
+				review.requireRecipient();
+			},
+		};
+		if (phase === "submitted-pins") {
+			const snapshot = await client.read({ target: { kind: "version", ref: selection.ref } });
+			const { targets } = await transformReviewRendition(snapshot);
+			assert.ok(targets);
+			await review.submitDocument(
+				{ operationId: newOperationId(), expectedRevision: 0, userComment: originalComment },
+				authority,
+			);
+			await pMap(
+				earlierNotes,
+				([label, userComment], index) => {
+					const target = [...targets].find(([, item]) => item.label === label);
+					assert.ok(target, label);
+					const [nodeId, { stableId, context }] = target;
+					const pin = {
+						kind: "pin",
+						nodeId,
+						position: { x: 0.5, y: 0.5 },
+						...(stableId === undefined ? {} : { stableId }),
+						...(context === undefined ? {} : { context }),
+					};
+					return review.submitDocument(
+						{ operationId: newOperationId(), expectedRevision: index + 1, userComment, pin },
+						authority,
+					);
+				},
+				{ concurrency: 1 },
+			);
+			return selection;
+		}
+		await pMap(
+			Array.from({ length: 20 }, (_, index) => `Comment ${index + 1}`),
+			(userComment, expectedRevision) =>
+				review.submitDocument({ operationId: newOperationId(), expectedRevision, userComment }, authority),
+			{ concurrency: 1 },
+		);
+	}
 	return selection;
 }
 
@@ -176,10 +232,12 @@ async function run(register: ReviewRegistration): Promise<void> {
 	assert.ok(scratch !== undefined);
 	assert.ok(
 		phase === "initial" ||
+			phase === "comments" ||
 			phase === "source-only" ||
 			phase === "pin-layout" ||
 			phase === "long-pick-labels" ||
 			phase === "earlier-pins" ||
+			phase === "submitted-pins" ||
 			phase === "no-targets" ||
 			phase === "empty-boxes" ||
 			phase === "collapsed-target" ||
@@ -340,7 +398,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 		};
 		const publishLaterPreview = async (message: unknown): Promise<void> => {
 			if (
-				phase !== "earlier-pins" ||
+				(phase !== "earlier-pins" && phase !== "submitted-pins") ||
 				selection === undefined ||
 				typeof message !== "object" ||
 				message === null ||

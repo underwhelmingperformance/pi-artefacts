@@ -8,6 +8,7 @@ import { expect, test } from "@playwright/test";
 import type { FrameLocator, JSHandle, Locator, Page, Request, Route } from "@playwright/test";
 import pMap from "p-map";
 
+import { earlierNotes, originalComment } from "./earlier-pin-notes.ts";
 import { closeReview, launchReviewTerminal, openPreview, pairPreview } from "./private-review-fixture.ts";
 
 const launchPi = launchReviewTerminal.bind(undefined, new URL("private-review-form-terminal.ts", import.meta.url));
@@ -169,8 +170,23 @@ async function holdPickSelectionStream(page: Readonly<Pick<Page, "addInitScript"
 	});
 }
 
+async function submitComment(
+	page: Readonly<Pick<Page, "waitForResponse">>,
+	button: Readonly<Pick<Locator, "click">>,
+	comment: string,
+): Promise<void> {
+	const [saved] = await Promise.all([
+		page.waitForResponse((response) => {
+			const fields = new URLSearchParams(response.request().postData() ?? "");
+			return fields.get("action") === "add" && fields.get("comment") === comment;
+		}),
+		button.click(),
+	]);
+	expect(saved.status()).toBe(200);
+}
+
 async function addEarlierPin(
-	page: Readonly<Pick<Page, "getByRole" | "locator">>,
+	page: Readonly<Pick<Page, "getByRole" | "locator" | "waitForResponse">>,
 	preview: Readonly<Pick<FrameLocator, "getByText">>,
 	label: string,
 	comment: string,
@@ -181,7 +197,7 @@ async function addEarlierPin(
 	const composer = page.getByRole("region", { name: "Element pin", exact: true });
 	const editor = composer.getByRole("textbox", { name: "Element comment", exact: true });
 	await editor.fill(comment);
-	await composer.getByRole("button", { name: "Add comment", exact: true }).click();
+	await submitComment(page, composer.getByRole("button", { name: "Add comment", exact: true }), comment);
 	await expect(editor).toHaveValue("");
 	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
 }
@@ -335,22 +351,30 @@ async function withholdOriginalEntry(scratch: string): Promise<AsyncDisposable &
 	return { entry, [Symbol.asyncDispose]: () => rename(withheld, entry) };
 }
 
+async function publishTargetlessPreview(
+	page: Readonly<Pick<Page, "getByTitle" | "getByRole" | "locator" | "waitForResponse" | "goto">>,
+	terminal: Readonly<Pick<ReturnType<typeof launchPi>, "send" | "reply">>,
+) {
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const pick = page.getByRole("button", { name: "Pick element", exact: true, includeHidden: true });
+	const note = "Keep the closed path comment readable.";
+	await openPreview(page, terminal);
+	await pick.click();
+	await pairPreview(page, terminal);
+	await addEarlierPin(page, preview, "Closed path", note);
+	await closeReview(page);
+	await publishLaterPreview(terminal, 2, "targetless");
+	return { preview, pick, note };
+}
+
 for (const tuiMode of ["regular", "fullscreen"] as const) {
-	test(`reads Earlier in targetless Preview without historical payload, but not in Exact source or source-only in ${tuiMode} Pi`, async ({
+	test(`reads Earlier in targetless Preview without historical payload and hides it in Exact source in ${tuiMode} Pi`, async ({
 		page,
 	}) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-pins-targetless-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
-		assert.ok(typeof (await terminal.reply("ready")) === "string");
-		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
-		const pick = page.getByRole("button", { name: "Pick element", exact: true, includeHidden: true });
-		const note = "Keep the closed path comment readable.";
-		await openPreview(page, terminal);
-		await pick.click();
-		await pairPreview(page, terminal);
-		await addEarlierPin(page, preview, "Closed path", note);
-		await closeReview(page);
-		await publishLaterPreview(terminal, 2, "targetless");
+		const { preview, pick, note } = await publishTargetlessPreview(page, terminal);
 		{
 			await using original = await withholdOriginalEntry(scratch.path);
 			await expect(readFile(original.entry)).rejects.toHaveProperty("code", "ENOENT");
@@ -407,6 +431,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			}
 			await closeReview(page);
 		}
+		await terminal.quit();
+	});
+
+	test(`hides Earlier on a source-only version with earlier pins in ${tuiMode} Pi`, async ({ page }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-pins-source-only-"));
+		await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
+		await publishTargetlessPreview(page, terminal);
 		await publishLaterPreview(terminal, 3, "source-only");
 		await openPreview(page, terminal);
 		await expect(page.getByRole("button", { name: "Limited source-derived preview", exact: true })).toBeDisabled();
@@ -423,38 +454,24 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await page.setViewportSize(narrow ? { width: 390, height: 844 } : { width: 1360, height: 850 });
 		await page.emulateMedia({ colorScheme: narrow ? "dark" : "light", reducedMotion: "reduce" });
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-pins-"));
-		await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
+		await using terminal = launchPi(tuiMode, scratch.path, "submitted-pins");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
-		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 		const start = page.getByRole("button", { name: "Whole artefact", exact: true });
-		const notes = [
-			["Field review", "Clarify which route is step-free."],
-			["Step-free access", "Label the accessible route."],
-			["Ferry times", "Add the operator’s name."],
-			["Gate hours", "Check the prior gate hours."],
-			["Closed path", "Explain why the former path is closed."],
-			["Read the harbour safety note", "Point to the short safety note."],
-		] as const;
-		await openPreview(page, terminal);
-		await start.click();
-		await pairPreview(page, terminal);
-		const whole = "Original whole-artefact comment stays on its version.";
-		await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(whole);
-		await page.getByRole("button", { name: "Add comment" }).click();
-		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-		await pMap(notes, ([label, comment]) => addEarlierPin(page, preview, label, comment), { concurrency: 1 });
-		await closeReview(page);
 		await publishLaterPreview(terminal, 2);
 		await openPreview(page, terminal);
 		await start.click();
 		await pairPreview(page, terminal);
 		await page.locator("#comments > summary").click();
 		const pane = page.locator("#earlier-pins");
-		await pane.getByText("Earlier pins", { exact: true }).click();
-		await expect(pane.getByRole("listitem")).toHaveCount(notes.length);
-		await expect(pane.getByText(whole, { exact: true })).toHaveCount(0);
+		const [historical] = await Promise.all([
+			page.waitForResponse((reply) => isEarlierRead(reply.request())),
+			pane.getByText("Earlier pins", { exact: true }).click(),
+		]);
+		expect(historical.status()).toBe(200);
+		await expect(pane.getByRole("listitem")).toHaveCount(earlierNotes.length);
+		await expect(pane.getByText(originalComment, { exact: true })).toHaveCount(0);
 		await pMap(
-			notes,
+			earlierNotes,
 			async ([, comment]) => {
 				const row = pane.getByRole("listitem").filter({ hasText: comment });
 				await expect(row.getByText("Original version 1", { exact: true })).toBeVisible();
@@ -531,6 +548,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await expect(editor).toBeFocused();
 			};
 			await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+			await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 			await summary.click();
 			await expect(page.locator("#comments")).toHaveJSProperty("open", true);
 			expect(earlierRequests, "opening Comments must not fetch history").toBe(0);
@@ -1502,45 +1520,55 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 
-	test(`preserves the displayed Comments continuation through Pick in ${tuiMode} Pi`, async ({ page }) => {
-		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-pick-comment-cursor-"));
-		await using terminal = launchPi(tuiMode, scratch.path, "initial");
-		assert.ok(typeof (await terminal.reply("ready")) === "string");
-		await openPreview(page, terminal);
-		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
-		await pairPreview(page, terminal);
-		const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
-		const add = page.getByRole("button", { name: "Add comment" });
-		await pMap(
-			Array.from({ length: 21 }, (_, index) => `Comment ${index + 1}`),
-			async (comment) => {
-				await editor.fill(comment);
-				await add.click();
-				await expect(editor).toHaveValue("");
-			},
-			{ concurrency: 1 },
-		);
-		await page.getByText("Comments", { exact: true }).click();
-		const older = page.getByRole("button", { name: "Older comments" });
-		const items = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
-		await older.click();
-		const middle = Array.from({ length: 10 }, (_, index) => `Comment ${11 - index}`);
-		await expect(items).toHaveText(middle);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
-		const heading = page
-			.getByTitle("Limited source-derived preview", { exact: true })
-			.contentFrame()
-			.getByRole("heading", { name: "Demo report", exact: true });
-		await pick.click();
-		await expect(heading).toBeFocused();
-		await page.keyboard.press("Enter");
-		await expect(page.getByRole("textbox", { name: "Element comment" })).toHaveAccessibleDescription(/Demo report/u);
-		await expect(items).toHaveText(middle);
-		await older.click();
-		await expect(items).toHaveText(["Comment 1"]);
-		await expect(older).toBeHidden();
-		await closeReview(page);
-		await terminal.quit();
+	test.describe(`Comment history in ${tuiMode} Pi`, () => {
+		const resources = new AsyncDisposableStack();
+		const review: { terminal?: ReturnType<typeof launchPi> } = {};
+
+		test.beforeAll("Prepare two full pages of submitted comments", async () => {
+			const prefix = join(tmpdir(), "artefacts-pick-comment-cursor-");
+			const scratch = resources.use(await mkdtempDisposable(prefix));
+			const terminal = resources.use(launchPi(tuiMode, scratch.path, "comments"));
+			review.terminal = terminal;
+			assert.ok(typeof (await terminal.reply("ready")) === "string");
+		});
+
+		test.afterAll(async () => {
+			await resources.disposeAsync();
+		});
+
+		test("preserves the displayed Comments continuation through Pick", async ({ page }) => {
+			const { terminal } = review;
+			assert.ok(terminal);
+			await openPreview(page, terminal);
+			await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+			await pairPreview(page, terminal);
+			const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+			const add = page.getByRole("button", { name: "Add comment" });
+			await editor.fill("Comment 21");
+			await submitComment(page, add, "Comment 21");
+			await expect(editor).toHaveValue("");
+			await page.getByText("Comments", { exact: true }).click();
+			const older = page.getByRole("button", { name: "Older comments" });
+			const items = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
+			await older.click();
+			const middle = Array.from({ length: 10 }, (_, index) => `Comment ${11 - index}`);
+			await expect(items).toHaveText(middle);
+			const pick = page.getByRole("button", { name: "Pick element", exact: true });
+			const heading = page
+				.getByTitle("Limited source-derived preview", { exact: true })
+				.contentFrame()
+				.getByRole("heading", { name: "Demo report", exact: true });
+			await pick.click();
+			await expect(heading).toBeFocused();
+			await page.keyboard.press("Enter");
+			await expect(page.getByRole("textbox", { name: "Element comment" })).toHaveAccessibleDescription(/Demo report/u);
+			await expect(items).toHaveText(middle);
+			await older.click();
+			await expect(items).toHaveText(["Comment 1"]);
+			await expect(older).toBeHidden();
+			await closeReview(page);
+			await terminal.quit();
+		});
 	});
 
 	test(`keeps an owned selection during a Comments read in ${tuiMode} Pi`, async ({ page }) => {
@@ -4917,8 +4945,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(page.getByRole("button", { name: "Pick element", exact: true })).toHaveCount(0);
 		await expect(frame).toHaveAttribute("sandbox", "");
 		await page.getByRole("button", { name: "Exact source", exact: true }).click();
-		await expect(page.locator("#source code")).toContainText("<span>Plain preview</span>");
-		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+		const source = page.getByRole("region", { name: "Exact source", exact: true });
+		await expect(source).toBeVisible();
+		await expect(source.locator("code")).toContainText("<span>Plain preview</span>");
+		await page.getByRole("button", { name: "Whole artefact", exact: true }).press("Enter");
 		await pairPreview(page, terminal);
 		const composer = page.getByRole("region", { name: "Whole artefact" });
 		await composer.getByRole("textbox", { name: "Whole-artefact comment" }).fill("A whole-artefact note");
@@ -5596,6 +5626,38 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(submitted.locator("b")).toHaveCount(0);
 		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
 		expect(context.pages()).toStrictEqual([page]);
+		const check = terminal.reply("checked");
+		terminal.send({ check: true });
+		expect(await check).toBe(true);
+		await page.reload();
+		await comment.click();
+		await pairPreview(page, terminal);
+		await expect(editor).toBeEditable();
+		await expect(editor).toHaveValue("");
+		await closeReview(page);
+		await terminal.quit();
+	});
+
+	test(`keeps unsent text after review closes or Pi stops responding in ${tuiMode} Pi`, async ({ page }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-viewer-disconnect-"));
+		await using terminal = launchPi(tuiMode, scratch.path, "initial");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await openPreview(page, terminal);
+		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+		const comment = page.getByRole("button", { name: "Whole artefact", exact: true });
+		await comment.click();
+		await pairPreview(page, terminal);
+		const composer = page.getByRole("region", { name: "Whole artefact" });
+		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
+		const add = composer.getByRole("button", { name: "Add comment" });
+		const commentText = "<b>Local annotation</b> 🐿️";
+		await editor.fill(commentText);
+		await submitComment(page, add, commentText);
+		await expect(editor).toHaveValue("");
+		const comments = page.getByText("Comments", { exact: true });
+		const submitted = page.getByRole("list", { name: "Submitted annotations" });
+		await comments.click();
+		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
 		await page.getByRole("button", { name: "Close review" }).click();
 		await expect(page.getByRole("status").filter({ hasText: "Review closed." })).toBeVisible();
 		await comments.click();
