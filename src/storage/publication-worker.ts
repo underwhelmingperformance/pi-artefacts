@@ -4,6 +4,7 @@ import type { MessagePort } from "node:worker_threads";
 
 import type { BindingSnapshot } from "../api/types.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
+import { BindingCreateConflictError } from "../domain/binding-create.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { PublicationConflictError } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -71,6 +72,14 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 		case "versions": {
 			return store.versions(...query.args);
 		}
+		case "reserveCreate": {
+			return store.reserveCreate(...query.args);
+		}
+		case "commitCreate": {
+			return store.commitCreate(query.args[0], {
+				validate: (origin) => approved(port, { status: "create", origin }),
+			});
+		}
 		case "reserveCheckout": {
 			return store.reserveCheckout(...query.args);
 		}
@@ -98,6 +107,9 @@ function failed(error: Readonly<Error>): DatabaseResponse<never> {
 	}
 	if (error instanceof BindingCheckoutConflictError) {
 		return { status: "failed", kind: `checkout-${error.kind}`, error };
+	}
+	if (error instanceof BindingCreateConflictError) {
+		return { status: "failed", kind: `create-${error.kind}`, error };
 	}
 	if (error instanceof PublicationConflictError) {
 		return { status: "failed", kind: error.kind, error };

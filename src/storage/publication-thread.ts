@@ -1,6 +1,7 @@
 import type { MessagePort } from "node:worker_threads";
 
 import type { BindingSnapshot, OperationOrigin } from "../api/types.ts";
+import type { CreateOrigin } from "../domain/binding-create.ts";
 import type { InputLimit } from "../domain/input-errors.ts";
 import type { PublicationConflictError } from "../domain/publication.ts";
 import type { StorageIdentity, StorageModelLimits } from "../domain/storage-model.ts";
@@ -10,7 +11,7 @@ import type { SqlitePublications } from "./sqlite-publications.ts";
 export type Queries = {
 	[Method in keyof SqlitePublications]: {
 		readonly method: Method;
-		readonly args: Method extends "commit" | "commitCheckout"
+		readonly args: Method extends "commit" | "commitCheckout" | "commitCreate"
 			? readonly [Parameters<SqlitePublications[Method]>[0]]
 			: Readonly<Parameters<SqlitePublications[Method]>>;
 	};
@@ -31,6 +32,7 @@ export type DatabaseRequest =
 	| { readonly close: true };
 
 export type Approval =
+	| { readonly status: "create"; readonly origin: CreateOrigin }
 	| { readonly status: "predecessor"; readonly candidate: CommittedPredecessor }
 	| { readonly status: "authorise"; readonly binding: BindingSnapshot; readonly origin: OperationOrigin };
 
@@ -56,6 +58,8 @@ export type DatabaseResponse<Result> =
 			readonly kind:
 				| "checkout-operation"
 				| "checkout-binding"
+				| "create-operation"
+				| "create-origin"
 				| "record"
 				| "cursor"
 				| "publication-cursor"

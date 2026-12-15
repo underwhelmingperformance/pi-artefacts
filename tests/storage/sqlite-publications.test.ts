@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationOrigin, VersionInfo } from "../../src/api/types.ts";
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
+import { BindingCreateConflictError, ownBindingCreate } from "../../src/domain/binding-create.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
@@ -37,6 +38,7 @@ import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { binding, identity as fixture } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
+import { createInput } from "./binding-create-fixtures.ts";
 import { draftId, draftOwner } from "./draft-fixtures.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 
@@ -99,6 +101,33 @@ function proposal(current: BindingSnapshot = binding, base = current.selectedVer
 	} as const;
 }
 
+function createProposal({ id, artefactId }: Pick<BindingSnapshot, "id" | "artefactId"> = binding) {
+	const { operation, origin, requestDigest } = ownBindingCreate(createInput(), identity.storageId);
+	return {
+		schemaVersion: 1,
+		kind: "create",
+		state: "reserved",
+		operation,
+		origin,
+		requestDigest,
+		result: {
+			binding: {
+				...binding,
+				id,
+				artefactId,
+				generation: draftIdentifier("generation", `generation_${crypto.randomUUID()}`),
+				feedback: { ...binding.feedback, bindingId: id },
+				draft: {
+					id: draftIdentifier("draft", `draft_${crypto.randomUUID()}`),
+					directory: "/draft/files",
+					entryFile: "index.html",
+				},
+			},
+			initialArtefact: publicationInput().initialArtefact,
+		},
+	} as const;
+}
+
 function checkoutProposal(expectedBinding: BindingSnapshot, anchorEntryId = "anchor") {
 	const { operationId, origin } = publicationInput();
 	const ref = expectedBinding.selectedVersion;
@@ -106,7 +135,12 @@ function checkoutProposal(expectedBinding: BindingSnapshot, anchorEntryId = "anc
 	const input = ownBindingCheckout(
 		{
 			operationId,
-			origin: { ...origin, anchorEntryId, bindingGeneration: expectedBinding.generation },
+			origin: {
+				...origin,
+				anchorEntryId,
+				bindingId: expectedBinding.id,
+				bindingGeneration: expectedBinding.generation,
+			},
 			workspaceId: "workspace",
 			request: { bindingId: expectedBinding.id, expectedBindingGeneration: expectedBinding.generation, ref },
 		},
@@ -123,7 +157,12 @@ function checkoutProposal(expectedBinding: BindingSnapshot, anchorEntryId = "anc
 				...expectedBinding,
 				selectedVersion: ref,
 				generation: draftIdentifier("generation", `generation_${crypto.randomUUID()}`),
-				draft: { id: draftId, directory: "/draft/files", entryFile: "index.html", sourceVersion: ref },
+				draft: {
+					id: draftIdentifier("draft", `draft_${crypto.randomUUID()}`),
+					directory: "/draft/files",
+					entryFile: "index.html",
+					sourceVersion: ref,
+				},
 			},
 		},
 	} as const;
@@ -819,6 +858,262 @@ function checkoutAuthority(gate: Readonly<Pick<Branch, "revision" | "eligible" |
 			workspaceId === workspace ? gate.validate(origin) : undefined,
 	};
 }
+
+describe("binding creation in SQLite", () => {
+	it("recovers the original reservation and committed result after reopening", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-create-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const input = createProposal();
+		const retry = {
+			...input,
+			origin: { ...input.origin, anchorEntryId: "other" },
+			result: createProposal().result,
+		};
+		const committed = { ...input, state: "committed" };
+		{
+			await using writer = await PublicationConnection.open(directory, identity);
+			await expect(writer.reserveCreate(input)).resolves.toStrictEqual(input);
+		}
+		{
+			await using writer = await PublicationConnection.open(directory, identity);
+			const reserved = await writer.reserveCreate(retry);
+			expect(reserved).toStrictEqual(input);
+			const gate = { revision: 1, signal: undefined, validate: () => false };
+			await expect(writer.commitCreate(retry, gate)).rejects.toStrictEqual(new BindingCreateConflictError("operation"));
+			await expect(writer.commitCreate(reserved, gate)).rejects.toStrictEqual(new BindingCreateConflictError("origin"));
+			await expect(writer.read(input.operation)).resolves.toStrictEqual(input);
+			await expect(
+				writer.commitCreate(reserved, {
+					...gate,
+					validate(origin) {
+						expect(origin).toStrictEqual(input.origin);
+						return true;
+					},
+				}),
+			).resolves.toStrictEqual(committed);
+		}
+		await using reader = await PublicationConnection.open(directory, identity);
+		await expect(
+			reader.commitCreate(input, { revision: 2, signal: undefined, validate: () => false }),
+		).resolves.toStrictEqual(committed);
+		await expect(reader.reserveCreate(retry)).resolves.toStrictEqual(committed);
+		await expect(reader.read(input.operation)).resolves.toStrictEqual(committed);
+	});
+
+	it.each(["artefactId", "id", "draft", "generation"] as const)(
+		"reserves the %s once across writers",
+		async (field) => {
+			await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-create-"));
+			const directory = await ManagedDirectory.admit(scratch.path);
+			await using writer = await PublicationConnection.open(directory, identity);
+			await using other = await PublicationConnection.open(directory, identity);
+			const original = await writer.reserveCreate(createProposal());
+			const next = createProposal({
+				id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+				artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+			});
+			const duplicate = { ...next.result.binding, [field]: original.result.binding[field] };
+			const conflict = {
+				...next,
+				result: {
+					...next.result,
+					binding: { ...duplicate, feedback: { ...duplicate.feedback, bindingId: duplicate.id } },
+				},
+			};
+			await expect(other.reserveCreate(conflict)).rejects.toStrictEqual(new BindingCreateConflictError("operation"));
+			await expect(other.read(conflict.operation)).resolves.toBeUndefined();
+		},
+	);
+
+	it.each(["draft", "generation"] as const)("rejects a publication using another binding's %s", (field) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const { reservation } = draftProposal("/draft/files");
+		const next = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		const result = { ...next.result, binding: { ...next.result.binding, [field]: reservation.binding[field] } };
+		store.reserveCreate({ ...next, result });
+		expect(() => store.reserve(reservation)).toThrow(StorageRecordError);
+		expect(store.read(reservation.operation)).toBeUndefined();
+	});
+
+	it("rejects a checkout from an unpublished binding that claims another artefact", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const { version } = publish(store, proposal()).result;
+		const create = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		store.reserveCreate(create);
+		const checkout = checkoutProposal({
+			...create.result.binding,
+			artefactId: version.ref.artefactId,
+			selectedVersion: version.ref,
+		});
+		expect(() => store.reserveCheckout(checkout)).toThrow(StorageRecordError);
+		expect(store.read(checkout.operation)).toBeUndefined();
+	});
+
+	it("checks the original draft owner on a later publication", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const { reservation } = draftProposal("/draft/files");
+		const next = createProposal();
+		const created = store.reserveCreate({ ...next, result: { ...next.result, binding: reservation.binding } });
+		store.commitCreate(created, { validate: () => true });
+		const first = publish(store, proposal(reservation.binding));
+		const current = first.result.successorBinding;
+		const { request, origin, bundle, operationId } = publicationInput();
+		const draft = ownDraftPublication(
+			{
+				operationId,
+				origin: { ...origin, bindingGeneration: current.generation },
+				bundle,
+				request: {
+					...request,
+					base_version: 1,
+					expectedBindingGeneration: current.generation,
+					source: { kind: "draft", draftId },
+				},
+			},
+			identity.storageId,
+			DEFAULT_STORAGE_MODEL_LIMITS,
+		);
+		const publication = {
+			state: "draft-reserved",
+			operation: draft.operation,
+			origin: draft.origin,
+			requestDigest: draft.requestDigest,
+			base_version: 1,
+			binding: current,
+			version: reservation.version,
+			generation: reservation.generation,
+			draftSource: { request: draft.request, birthOwner: { ...draftOwner, generation: current.generation } },
+		} as const;
+		expect(() => store.reserve(publication)).toThrow(StorageRecordError);
+		const draftSource = { request: draft.request, birthOwner: draftOwner };
+		expect(store.reserve({ ...publication, draftSource }).draftSource).toStrictEqual(draftSource);
+	});
+
+	it("keeps a draft in use by a publication unavailable for creation", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const { reservation } = draftProposal("/draft/files");
+		store.reserve(reservation);
+		const next = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		const result = { ...next.result, binding: { ...next.result.binding, draft: reservation.binding.draft } };
+		expect(() => store.reserveCreate({ ...next, result })).toThrow(new BindingCreateConflictError("operation"));
+		expect(store.read(next.operation)).toBeUndefined();
+	});
+
+	it("rejects a change of workspace on retry", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-create-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const input = await writer.reserveCreate(createProposal());
+		await expect(
+			writer.reserveCreate({
+				...input,
+				result: { ...input.result, initialArtefact: { ...input.result.initialArtefact, workspaceId: "other" } },
+			}),
+		).rejects.toStrictEqual(new BindingCreateConflictError("operation"));
+	});
+
+	it("keeps a reservation pending when Pi navigates during approval", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-create-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const input = await writer.reserveCreate(createProposal());
+		const gate = {
+			revision: 1,
+			signal: undefined,
+			validate() {
+				this.revision += 1;
+				return true;
+			},
+		};
+		await expect(writer.commitCreate(input, gate)).rejects.toStrictEqual(new BindingCreateConflictError("origin"));
+		await expect(writer.read(input.operation)).resolves.toStrictEqual(input);
+	});
+
+	it.each([
+		[
+			"binding",
+			(generation: BindingSnapshot["generation"]) =>
+				proposal({ ...draftProposal("/draft/files").reservation.binding, generation }),
+		],
+		[
+			"draft owner",
+			(generation: BindingSnapshot["generation"]) => {
+				const { reservation } = draftProposal("/draft/files");
+				return {
+					...reservation,
+					draftSource: { ...reservation.draftSource, birthOwner: { ...draftOwner, generation } },
+				};
+			},
+		],
+	])("rejects a first publication from another %s generation", async (_, propose) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-create-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const { reservation } = draftProposal("/draft/files");
+		const create = createProposal();
+		const input = await writer.reserveCreate({
+			...create,
+			result: { ...create.result, binding: reservation.binding },
+		});
+		await writer.commitCreate(input, { revision: 1, signal: undefined, validate: () => true });
+		const publication = propose(create.result.binding.generation);
+		await expect(writer.reserve(publication)).rejects.toThrow(StorageRecordError);
+		await expect(writer.read(publication.operation)).resolves.toBeUndefined();
+	});
+
+	it("publishes from the original generation only after creation with the reserved metadata", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-create-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const input = await writer.reserveCreate(createProposal());
+		const first = proposal(input.result.binding);
+		await expect(writer.reserve({ ...first, operation: input.operation })).rejects.toStrictEqual(
+			new PublicationConflictError("operation"),
+		);
+		await expect(writer.reserve(first)).rejects.toThrow(StorageRecordError);
+		await writer.commitCreate(input, { revision: 1, signal: undefined, validate: () => true });
+		await expect(
+			writer.reserve({ ...first, initialArtefact: { ...input.result.initialArtefact, title: "Other" } }),
+		).rejects.toThrow(StorageRecordError);
+		const gate = new Branch();
+		gate.binding = input.result.binding;
+		const capture = await writer.capture(await writer.reserve(first), first.version);
+		await expect(writer.commit(capture, gate)).resolves.toStrictEqual({ ...capture, state: "committed" });
+		const checkout = checkoutProposal(capture.result.successorBinding);
+		await expect(writer.reserveCheckout({ ...checkout, operation: input.operation })).rejects.toStrictEqual(
+			new BindingCheckoutConflictError("operation"),
+		);
+	});
+
+	it.each([
+		{ kind: "publication", source: "prior" },
+		{ kind: "checkout", source: "checkout" },
+	] as const)("cannot reuse a $kind operation for creation", async ({ source }) => {
+		await using resources = new AsyncDisposableStack();
+		const operations = await competitors(resources);
+		const { operation } = operations[source];
+		const input = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		await expect(operations.writer.reserveCreate({ ...input, operation })).rejects.toStrictEqual(
+			new BindingCreateConflictError("operation"),
+		);
+	});
+});
 
 describe("publication worker", () => {
 	it("returns the first committed reference and rejects invalid history requests", async () => {

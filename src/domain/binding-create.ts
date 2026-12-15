@@ -41,8 +41,8 @@ export interface BindingCreateInput {
 export class BindingCreateConflictError extends Error {
 	override readonly name = "BindingCreateConflictError";
 	readonly kind: "operation" | "origin";
-	constructor(kind: BindingCreateConflictError["kind"]) {
-		super("Binding creation conflicts with the operation or active origin");
+	constructor(kind: BindingCreateConflictError["kind"], options?: Readonly<ErrorOptions>) {
+		super("Binding creation conflicts with the operation or active origin", options);
 		this.kind = kind;
 	}
 }

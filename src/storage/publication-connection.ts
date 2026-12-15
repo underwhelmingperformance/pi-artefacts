@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { MessageChannel, Worker } from "node:worker_threads";
 
 import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
+import { BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { parsePublicationScope, PublicationConflictError } from "../domain/publication.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
@@ -11,6 +12,7 @@ import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-err
 import { decodeBindingSnapshot, DEFAULT_STORAGE_MODEL_LIMITS } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
+import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause, StorageIoError } from "./errors.ts";
 import { KernelLocks } from "./kernel-lock.ts";
 import type { KernelLockProvider } from "./kernel-lock.ts";
@@ -23,19 +25,35 @@ import { withClosedHandle } from "./sealed-tree-io.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError, VersionPage } from "./version-pages.ts";
 
-interface Authority extends Pick<PublicationGate, "eligible" | "validate"> {
+interface CommitAdmission {
 	readonly revision: number;
 	readonly signal: Readonly<AbortSignal> | undefined;
 }
 
-function approve(gate: Authority, request: Approval): boolean {
-	gate.signal?.throwIfAborted();
-	const approved = checkBranch(gate, request);
-	gate.signal?.throwIfAborted();
+type Authority = CommitAdmission & Pick<PublicationGate, "eligible" | "validate">;
+
+type CreateAuthority = CommitAdmission & Pick<BindingCreateGate, "validate">;
+type ApprovalHandler =
+	| { readonly kind: "create"; readonly gate: CreateAuthority }
+	| { readonly kind: "binding"; readonly gate: Authority };
+
+function approve(handler: ApprovalHandler, request: Approval, signal?: Readonly<AbortSignal>): boolean {
+	signal?.throwIfAborted();
+	handler.gate.signal?.throwIfAborted();
+	const approved = checkBranch(handler, request);
+	handler.gate.signal?.throwIfAborted();
+	signal?.throwIfAborted();
 	return approved;
 }
 
-function checkBranch(gate: Authority, request: Approval): boolean {
+function checkBranch(handler: ApprovalHandler, request: Approval): boolean {
+	if (handler.kind === "create") {
+		return request.status === "create" && handler.gate.validate(request.origin);
+	}
+	if (request.status === "create") {
+		return false;
+	}
+	const { gate } = handler;
 	if (request.status === "predecessor") {
 		return !gate.eligible(request.candidate);
 	}
@@ -74,6 +92,12 @@ function failure(reply: Extract<DatabaseResponse<never>, { status: "failed" }>, 
 		}
 		case "database": {
 			return new StorageIoError(path, error);
+		}
+		case "create-operation": {
+			return new BindingCreateConflictError("operation", { cause: error });
+		}
+		case "create-origin": {
+			return new BindingCreateConflictError("origin", { cause: error });
 		}
 		case "checkout-operation": {
 			return new BindingCheckoutConflictError("operation", { cause: error });
@@ -130,14 +154,138 @@ async function prepareDatabase(directory: ManagedDirectory) {
 	return { path, verify };
 }
 
-export class PublicationConnection implements AsyncDisposable {
+type Prepare<Method extends keyof Queries> = () => {
+	readonly query: Queries[Method];
+	readonly handler?: ApprovalHandler;
+};
+
+type Send = <Method extends keyof Queries>(prepare: Prepare<Method>) => Promise<Result<Method>>;
+
+class PublicationQueries {
+	readonly #send: Send;
+
+	constructor(send: Send) {
+		this.#send = send;
+	}
+
+	reserve(...args: Queries["reserve"]["args"]): Promise<Result<"reserve">> {
+		return this.#send<"reserve">(() => ({ query: { method: "reserve", args } }));
+	}
+
+	capture(...args: Queries["capture"]["args"]): Promise<Result<"capture">> {
+		return this.#send<"capture">(() => ({ query: { method: "capture", args } }));
+	}
+
+	fail(...args: Queries["fail"]["args"]): Promise<Result<"fail">> {
+		return this.#send<"fail">(() => ({ query: { method: "fail", args } }));
+	}
+
+	commit(capture: Queries["commit"]["args"][0], gate: Authority): Promise<Result<"commit">> {
+		return this.#send<"commit">(() => ({
+			query: { method: "commit", args: [capture] },
+			handler: { kind: "binding", gate },
+		}));
+	}
+
+	reserveCreate(input: Queries["reserveCreate"]["args"][0]): Promise<Result<"reserveCreate">> {
+		return this.#send<"reserveCreate">(() => ({
+			query: { method: "reserveCreate", args: [decodeBindingCreateRecord(input)] },
+		}));
+	}
+
+	commitCreate(input: Queries["commitCreate"]["args"][0], gate: CreateAuthority): Promise<Result<"commitCreate">> {
+		return this.#send<"commitCreate">(() => ({
+			query: { method: "commitCreate", args: [decodeBindingCreateRecord(input)] },
+			handler: { kind: "create", gate },
+		}));
+	}
+
+	reserveCheckout(input: Queries["reserveCheckout"]["args"][0]): Promise<Result<"reserveCheckout">> {
+		return this.#send<"reserveCheckout">(() => ({
+			query: { method: "reserveCheckout", args: [decodeBindingCheckoutRecord(input)] },
+		}));
+	}
+
+	commitCheckout(
+		input: Queries["commitCheckout"]["args"][0],
+		gate: Omit<Authority, "validate"> & Pick<BindingCheckoutGate, "validate">,
+	): Promise<Result<"commitCheckout">> {
+		return this.#send<"commitCheckout">(() => {
+			const reservation = decodeBindingCheckoutRecord(input);
+			return {
+				query: { method: "commitCheckout", args: [reservation] },
+				handler: {
+					kind: "binding",
+					gate: {
+						get revision() {
+							return gate.revision;
+						},
+						get signal() {
+							return gate.signal;
+						},
+						eligible: (candidate) => gate.eligible(candidate),
+						validate: (origin) => gate.validate(origin, reservation.workspaceId),
+					},
+				},
+			};
+		});
+	}
+
+	recordRegistry(...args: Queries["recordRegistry"]["args"]): Promise<Result<"recordRegistry">> {
+		return this.#send<"recordRegistry">(() => ({ query: { method: "recordRegistry", args } }));
+	}
+
+	read(...args: Queries["read"]["args"]): Promise<Result<"read">> {
+		return this.#send<"read">(() => ({ query: { method: "read", args } }));
+	}
+
+	head(...args: Queries["head"]["args"]): Promise<Result<"head">> {
+		return this.#send<"head">(() => ({ query: { method: "head", args } }));
+	}
+
+	version(...args: Queries["version"]["args"]): Promise<Result<"version">> {
+		return this.#send<"version">(() => ({ query: { method: "version", args } }));
+	}
+
+	publishedReference(ref: Queries["publishedReference"]["args"][0]): Promise<Result<"publishedReference">> {
+		return this.#send<"publishedReference">(() => ({
+			query: { method: "publishedReference", args: [referenceRef(ref)] },
+		}));
+	}
+
+	earlierReferences(...args: Queries["earlierReferences"]["args"]): Promise<Result<"earlierReferences">> {
+		return this.#send<"earlierReferences">(() => ({ query: { method: "earlierReferences", args } }));
+	}
+
+	operations(scope: unknown, filter: unknown): Promise<Result<"operations">> {
+		return this.#send<"operations">(() => ({
+			query: { method: "operations", args: [parsePublicationScope(scope), PublicationPage.input(filter)] },
+		}));
+	}
+
+	versions(input: Queries["versions"]["args"][0]): Promise<Result<"versions">> {
+		return this.#send<"versions">(() => ({ query: { method: "versions", args: [VersionPage.input(input)] } }));
+	}
+}
+
+export class PublicationConnection extends PublicationQueries implements AsyncDisposable {
+	readonly #verify: () => Promise<void>;
 	readonly #worker: Worker;
 	readonly #path: string;
 	readonly #exit: Promise<void>;
 	#closed = false;
 	#failure: Error | undefined;
 
-	private constructor(path: string) {
+	private constructor(path: string, verify: () => Promise<void>) {
+		super(<Method extends keyof Queries>(prepare: Prepare<Method>) => {
+			try {
+				const { query, handler } = prepare();
+				return this.#request<Result<Method>>(query, handler);
+			} catch (error) {
+				return Promise.reject(errorCause(error));
+			}
+		});
+		this.#verify = verify;
 		this.#path = path;
 		const script = new URL("dist/node/storage/publication-worker.js", import.meta.resolve("pi-artefacts/package.json"));
 		this.#worker = new Worker(script, { env: {}, execArgv: [] });
@@ -155,6 +303,27 @@ export class PublicationConnection implements AsyncDisposable {
 		});
 	}
 
+	static scoped(
+		signal: Readonly<AbortSignal> | undefined,
+		track: <Value>(operation: () => Promise<Value>) => Promise<Value>,
+		connection: () => Promise<PublicationConnection>,
+	): PublicationQueries {
+		return new PublicationQueries(<Method extends keyof Queries>(prepare: Prepare<Method>) => {
+			try {
+				const { query, handler } = prepare();
+				const admission = handler === undefined ? undefined : { revision: handler.gate.revision, signal };
+				const request = structuredClone(query);
+				return track(async () => {
+					const database = await connection();
+					await database.#verify();
+					return database.#request<Result<Method>>(request, handler, admission);
+				});
+			} catch (error) {
+				return track(() => Promise.reject(errorCause(error)));
+			}
+		});
+	}
+
 	static async open(
 		directory: ManagedDirectory,
 		identity: StorageIdentity,
@@ -162,7 +331,7 @@ export class PublicationConnection implements AsyncDisposable {
 		locks: KernelLockProvider = new KernelLocks(),
 	): Promise<PublicationConnection> {
 		const { path, verify } = await admitDatabase(directory, locks);
-		const connection = new PublicationConnection(path);
+		const connection = new PublicationConnection(path, verify);
 		try {
 			await connection.#request<void>({ method: "open", path, identity, limits });
 			await verify();
@@ -180,11 +349,11 @@ export class PublicationConnection implements AsyncDisposable {
 		}
 	}
 
-	async #request<Value>(query: Query, gate?: Authority): Promise<Value> {
+	async #request<Value>(query: Query, handler?: ApprovalHandler, admission?: CommitAdmission): Promise<Value> {
 		if (this.#closed || this.#failure) {
 			throw this.#failure ?? new Error("The publication database has closed");
 		}
-		const revision = gate?.revision;
+		const revision = admission?.revision ?? handler?.gate.revision;
 		const { port1, port2 } = new MessageChannel();
 		const response = Promise.withResolvers<Value>();
 		let denied: Error | undefined = undefined;
@@ -192,11 +361,14 @@ export class PublicationConnection implements AsyncDisposable {
 			response.reject(this.#failure ?? new Error("The publication worker closed without replying"));
 		});
 		port1.on("message", (reply: DatabaseResponse<Value>) => {
-			if (reply.status === "authorise" || reply.status === "predecessor") {
+			if (reply.status === "authorise" || reply.status === "predecessor" || reply.status === "create") {
 				let approved = false;
 				try {
 					approved =
-						gate !== undefined && gate.revision === revision && approve(gate, reply) && gate.revision === revision;
+						handler !== undefined &&
+						handler.gate.revision === revision &&
+						approve(handler, reply, admission?.signal) &&
+						handler.gate.revision === revision;
 				} catch (error) {
 					denied = errorCause(error);
 				} finally {
@@ -207,7 +379,12 @@ export class PublicationConnection implements AsyncDisposable {
 			}
 			if (reply.status === "failed") {
 				const cause = failure(reply, this.#path);
-				if (denied && reply.kind !== "generation" && reply.kind !== "checkout-binding") {
+				if (
+					denied &&
+					reply.kind !== "generation" &&
+					reply.kind !== "checkout-binding" &&
+					reply.kind !== "create-origin"
+				) {
 					response.reject(
 						new AggregateError([denied, cause], "Publication authority and rollback failed", { cause: denied }),
 					);
@@ -229,94 +406,6 @@ export class PublicationConnection implements AsyncDisposable {
 		} finally {
 			port1.close();
 		}
-	}
-
-	reserve(...args: Queries["reserve"]["args"]): Promise<Result<"reserve">> {
-		return this.#request<Result<"reserve">>({ method: "reserve", args });
-	}
-
-	capture(...args: Queries["capture"]["args"]): Promise<Result<"capture">> {
-		return this.#request<Result<"capture">>({ method: "capture", args });
-	}
-
-	fail(...args: Queries["fail"]["args"]): Promise<Result<"fail">> {
-		return this.#request<Result<"fail">>({ method: "fail", args });
-	}
-
-	commit(capture: Queries["commit"]["args"][0], gate: Authority): Promise<Result<"commit">> {
-		return this.#request<Result<"commit">>({ method: "commit", args: [capture] }, gate);
-	}
-
-	reserveCheckout(input: Queries["reserveCheckout"]["args"][0]): Promise<Result<"reserveCheckout">> {
-		return Promise.try(() =>
-			this.#request<Result<"reserveCheckout">>({
-				method: "reserveCheckout",
-				args: [decodeBindingCheckoutRecord(input)],
-			}),
-		);
-	}
-
-	commitCheckout(
-		input: Queries["commitCheckout"]["args"][0],
-		gate: Omit<Authority, "validate"> & Pick<BindingCheckoutGate, "validate">,
-	): Promise<Result<"commitCheckout">> {
-		return Promise.try(() => {
-			const reservation = decodeBindingCheckoutRecord(input);
-			return this.#request<Result<"commitCheckout">>(
-				{ method: "commitCheckout", args: [reservation] },
-				{
-					get revision() {
-						return gate.revision;
-					},
-					get signal() {
-						return gate.signal;
-					},
-					eligible: (candidate) => gate.eligible(candidate),
-					validate: (origin) => gate.validate(origin, reservation.workspaceId),
-				},
-			);
-		});
-	}
-
-	recordRegistry(...args: Queries["recordRegistry"]["args"]): Promise<Result<"recordRegistry">> {
-		return this.#request<Result<"recordRegistry">>({ method: "recordRegistry", args });
-	}
-
-	read(...args: Queries["read"]["args"]): Promise<Result<"read">> {
-		return this.#request<Result<"read">>({ method: "read", args });
-	}
-
-	head(...args: Queries["head"]["args"]): Promise<Result<"head">> {
-		return this.#request<Result<"head">>({ method: "head", args });
-	}
-
-	version(...args: Queries["version"]["args"]): Promise<Result<"version">> {
-		return this.#request<Result<"version">>({ method: "version", args });
-	}
-
-	publishedReference(ref: Queries["publishedReference"]["args"][0]): Promise<Result<"publishedReference">> {
-		return Promise.try(() =>
-			this.#request<Result<"publishedReference">>({ method: "publishedReference", args: [referenceRef(ref)] }),
-		);
-	}
-
-	earlierReferences(...args: Queries["earlierReferences"]["args"]): Promise<Result<"earlierReferences">> {
-		return this.#request<Result<"earlierReferences">>({ method: "earlierReferences", args });
-	}
-
-	operations(scope: unknown, filter: unknown): Promise<Result<"operations">> {
-		return Promise.try(() =>
-			this.#request<Result<"operations">>({
-				method: "operations",
-				args: [parsePublicationScope(scope), PublicationPage.input(filter)],
-			}),
-		);
-	}
-
-	versions(input: Queries["versions"]["args"][0]): Promise<Result<"versions">> {
-		return Promise.try(() =>
-			this.#request<Result<"versions">>({ method: "versions", args: [VersionPage.input(input)] }),
-		);
 	}
 
 	async close(): Promise<void> {
