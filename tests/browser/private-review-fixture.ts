@@ -3,7 +3,7 @@ import { fork } from "node:child_process";
 import { on, once } from "node:events";
 
 import { expect } from "@playwright/test";
-import type { Page } from "@playwright/test";
+import type { Page, Request } from "@playwright/test";
 
 import { testEnvironment } from "../harness/test-profile.ts";
 import type { ReviewFixturePhase } from "./private-review-terminal.ts";
@@ -100,4 +100,22 @@ export async function pairPreview(
 export async function closeReview(page: Readonly<Pick<Page, "locator" | "getByRole">>): Promise<void> {
 	await page.getByRole("button", { name: "Close review" }).click();
 	await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+}
+
+export function isEarlierRead(request: Readonly<Pick<Request, "method" | "url" | "postData">>): boolean {
+	return (
+		request.method() === "POST" &&
+		new URL(request.url()).pathname.endsWith("/comments") &&
+		new URLSearchParams(request.postData() ?? "").get("action") === "earlier"
+	);
+}
+
+export async function publishLaterPreview(
+	terminal: Readonly<Pick<ReturnType<typeof launchReviewTerminal>, "reply" | "send">>,
+	version: number,
+	shape: "targetless" | "source-only" | "targets" = "targets",
+): Promise<void> {
+	const published = terminal.reply("published-preview");
+	terminal.send({ publishLaterPreview: shape });
+	expect(await published).toContain(`"version":${version}`);
 }

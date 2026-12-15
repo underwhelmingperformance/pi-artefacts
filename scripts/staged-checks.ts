@@ -7,9 +7,33 @@ interface Checks {
 }
 
 // Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
-const reviewTerminalSpecs: ReadonlyMap<string, string> = new Map([
-	["tests/browser/private-review-form-terminal.ts", "tests/browser/private-review-form.spec.ts"],
-	["tests/browser/private-review-command-terminal.ts", "tests/browser/private-review-command.spec.ts"],
+const reviewCommand = "tests/browser/private-review-command.spec.ts";
+const reviewLifecycle = "tests/browser/private-review-lifecycle.spec.ts";
+const reviewForm = ["tests/browser/private-review-form.spec.ts", reviewLifecycle];
+const reviewSpecs = [...reviewForm, reviewCommand];
+const reviewSessions = [reviewLifecycle, reviewCommand];
+const configurationSpecs = [
+	"tests/browser/gallery.spec.ts",
+	"tests/browser/app-data-grant.spec.ts",
+	"tests/browser/standalone-removal.spec.ts",
+];
+const nativeAuthoringSpecs = [...configurationSpecs, reviewCommand];
+
+const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
+	["src/extension.ts", ["tests/browser/standalone-removal.spec.ts", reviewCommand]],
+	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions]],
+	["src/pi/artefact-gallery-command.ts", ["tests/browser/gallery.spec.ts"]],
+	["src/pi/artefact-configuration-command.ts", configurationSpecs],
+	["src/pi/native-authoring.ts", nativeAuthoringSpecs],
+	["src/pi/native-review-draft-command.ts", reviewSessions],
+	["src/pi/native-viewer-review.ts", reviewSpecs],
+	["src/pi/exact-review-session.ts", reviewSessions],
+	["src/pi/private-review-commands.ts", reviewSessions],
+	["src/pi/review-saved-points.ts", reviewSessions],
+	["tests/browser/private-review-terminal.ts", reviewSpecs],
+	["tests/browser/private-review-fixture.ts", reviewSpecs],
+	["tests/browser/private-review-form-terminal.ts", reviewForm],
+	["tests/browser/private-review-command-terminal.ts", [reviewCommand]],
 ]);
 
 const protectionTests = ["tests/storage/active-use", "tests/storage/retained-reference"];
@@ -65,6 +89,10 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		if (/^(?:[^/]+\.md|docs\/.*\.md)$/u.test(path)) {
 			continue;
 		}
+		const specs = browserSpecs.get(path);
+		for (const spec of specs ?? []) {
+			browser.add(spec);
+		}
 		const groups = sharedModules.get(path);
 		if (groups) {
 			for (const group of groups) {
@@ -100,16 +128,10 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			continue;
 		}
 		if (path.startsWith("tests/browser/")) {
-			if (path === "tests/browser/private-review-terminal.ts" || path === "tests/browser/private-review-fixture.ts") {
-				for (const spec of reviewTerminalSpecs.values()) {
-					browser.add(spec);
-				}
+			if (specs !== undefined) {
 				continue;
 			}
-			const terminalSpec = reviewTerminalSpecs.get(path);
-			if (terminalSpec !== undefined) {
-				browser.add(terminalSpec);
-			} else if (path.endsWith(".spec.ts")) {
+			if (path.endsWith(".spec.ts")) {
 				browser.add(path);
 			} else {
 				allBrowser = true;
@@ -147,7 +169,7 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			browser.add("tests/browser/inert-rendition.spec.ts");
 			browser.add("tests/browser/locked-inert-preview.spec.ts");
 			browser.add("tests/browser/previous-source.spec.ts");
-			for (const spec of reviewTerminalSpecs.values()) {
+			for (const spec of reviewSpecs) {
 				browser.add(spec);
 			}
 			continue;
@@ -157,9 +179,10 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add(path);
 			tests.add("tests/server/inert-preview.test.ts");
 			if (/^src\/browser\/viewer-(?:add-submission|pairing|earlier-pins.*)\.ts$/u.test(path)) {
-				browser.add("private-review-form.spec.ts");
-				browser.add("private-review-command.spec.ts");
-				browser.add("inert-preview.spec.ts");
+				for (const spec of reviewSpecs) {
+					browser.add(spec);
+				}
+				browser.add("tests/browser/inert-preview.spec.ts");
 				continue;
 			}
 			allBrowser = true;
@@ -170,13 +193,13 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 				tests.add(path);
 			}
 			tests.add("tests/server/gallery.test.ts");
-			browser.add("gallery.spec.ts");
+			browser.add("tests/browser/gallery.spec.ts");
 			if (path.endsWith(".css")) {
 				packed = true;
 				tests.add("src/server/local-approval-view.ts");
-				browser.add("app-data-grant.spec.ts");
-				browser.add("removal-approval.spec.ts");
-				browser.add("standalone-removal.spec.ts");
+				browser.add("tests/browser/app-data-grant.spec.ts");
+				browser.add("tests/browser/removal-approval.spec.ts");
+				browser.add("tests/browser/standalone-removal.spec.ts");
 			}
 			continue;
 		}
@@ -219,12 +242,16 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			}
 			continue;
 		}
+		if (path === "src/extension.ts") {
+			tests.add(path);
+			tests.add("tests/package.test.ts");
+			tests.add("tests/pi/native-authoring.test.ts");
+			packed = true;
+			continue;
+		}
 		if (/^src\/pi\/.*\.ts$/u.test(path)) {
 			tests.add(path);
 			tests.add("tests/pi/native-authoring.test.ts");
-			if (path === "src/pi/artefact-gallery-command.ts") {
-				browser.add("gallery.spec.ts");
-			}
 			if (path.includes("saved-point")) {
 				tests.add("tests/pi/linux-saved-point-io.test.ts");
 				packed = true;
@@ -232,13 +259,10 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			if (path.startsWith("src/pi/desktop-url-")) {
 				packed = true;
 			}
-			if (/review|catalogue|configuration|native-authoring/u.test(path)) {
+			if (specs === undefined && /review|catalogue|configuration|native-authoring/u.test(path)) {
 				allBrowser = true;
 			}
 			continue;
-		}
-		if (path === "src/service/static-previews.ts") {
-			allBrowser = true;
 		}
 		if (/^src\/(?:service|config)\/.*\.ts$/u.test(path)) {
 			tests.add(path);

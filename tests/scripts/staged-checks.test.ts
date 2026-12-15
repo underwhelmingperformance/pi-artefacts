@@ -3,7 +3,14 @@ import { describe, expect, it } from "vitest";
 import { selectChecks } from "../../scripts/staged-checks.ts";
 
 const sqliteTests = ["tests/storage/sqlite-publications.test.ts", "tests/storage/sqlite-references.test.ts"];
-const reviewSpecs = ["tests/browser/private-review-form.spec.ts", "tests/browser/private-review-command.spec.ts"];
+const commandSpec = "tests/browser/private-review-command.spec.ts";
+const sessionSpecs = ["tests/browser/private-review-lifecycle.spec.ts", commandSpec];
+const reviewSpecs = ["tests/browser/private-review-form.spec.ts", ...sessionSpecs];
+const configurationSpecs = [
+	"tests/browser/gallery.spec.ts",
+	"tests/browser/app-data-grant.spec.ts",
+	"tests/browser/standalone-removal.spec.ts",
+];
 const renditionChecks = {
 	tests: [
 		"tests/export/inline-style.test.ts",
@@ -75,7 +82,7 @@ describe("staged checks", () => {
 			diff: "M\0src/browser/viewer-pairing.ts\0",
 			expected: {
 				tests: ["src/browser/viewer-pairing.ts", "tests/server/inert-preview.test.ts"],
-				browser: ["private-review-form.spec.ts", "private-review-command.spec.ts", "inert-preview.spec.ts"],
+				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
 				packed: true,
 			},
 		},
@@ -148,10 +155,10 @@ describe("staged checks", () => {
 			expected: {
 				tests: ["tests/server/gallery.test.ts", "src/server/local-approval-view.ts"],
 				browser: [
-					"gallery.spec.ts",
-					"app-data-grant.spec.ts",
-					"removal-approval.spec.ts",
-					"standalone-removal.spec.ts",
+					"tests/browser/gallery.spec.ts",
+					"tests/browser/app-data-grant.spec.ts",
+					"tests/browser/removal-approval.spec.ts",
+					"tests/browser/standalone-removal.spec.ts",
 				],
 				packed: true,
 			},
@@ -161,7 +168,7 @@ describe("staged checks", () => {
 			diff: "M\0src/pi/artefact-gallery-command.ts\0",
 			expected: {
 				tests: ["src/pi/artefact-gallery-command.ts", "tests/pi/native-authoring.test.ts"],
-				browser: ["gallery.spec.ts"],
+				browser: ["tests/browser/gallery.spec.ts"],
 				packed: false,
 			},
 		},
@@ -183,11 +190,73 @@ describe("staged checks", () => {
 			diff: "A\0tests/browser/gallery.test.ts\0",
 			expected: { tests: ["tests/browser/gallery.test.ts"], browser: [], packed: false },
 		},
-		...["private-review-form", "private-review-command"].map((suite) => ({
-			change: `${suite} terminal`,
-			diff: `M\0tests/browser/${suite}-terminal.ts\0`,
-			expected: { tests: [], browser: [`tests/browser/${suite}.spec.ts`], packed: false },
+		{
+			change: "the private review form terminal",
+			diff: "M\0tests/browser/private-review-form-terminal.ts\0",
+			expected: {
+				tests: [],
+				browser: ["tests/browser/private-review-form.spec.ts", "tests/browser/private-review-lifecycle.spec.ts"],
+				packed: false,
+			},
+		},
+		{
+			change: "the private review command terminal",
+			diff: "M\0tests/browser/private-review-command-terminal.ts\0",
+			expected: { tests: [], browser: [commandSpec], packed: false },
+		},
+		...[
+			{ module: "exact-review-session", browser: sessionSpecs },
+			{ module: "private-review-commands", browser: sessionSpecs },
+			{ module: "native-review-draft-command", browser: sessionSpecs },
+			{ module: "native-viewer-review", browser: reviewSpecs },
+			{ module: "artefact-configuration-command", browser: configurationSpecs },
+			{ module: "native-authoring", browser: [...configurationSpecs, commandSpec] },
+			{ module: "unknown-review-bridge", browser: "all" },
+		].map(({ module, browser }) => ({
+			change: module,
+			diff: `M\0src/pi/${module}.ts\0`,
+			expected: { tests: [`src/pi/${module}.ts`, "tests/pi/native-authoring.test.ts"], browser, packed: false },
 		})),
+		{
+			change: "the private review session reader",
+			diff: "M\0src/pi/review-saved-points.ts\0",
+			expected: {
+				tests: [
+					"src/pi/review-saved-points.ts",
+					"tests/pi/native-authoring.test.ts",
+					"tests/pi/linux-saved-point-io.test.ts",
+				],
+				browser: sessionSpecs,
+				packed: true,
+			},
+		},
+		{
+			change: "the extension entry point and a selected browser spec",
+			diff: "M\0src/extension.ts\0M\0tests/browser/standalone-removal.spec.ts\0",
+			expected: {
+				tests: ["src/extension.ts", "tests/package.test.ts", "tests/pi/native-authoring.test.ts"],
+				browser: ["tests/browser/standalone-removal.spec.ts", commandSpec],
+				packed: true,
+			},
+		},
+		{
+			change: "the viewer lifetime",
+			diff: "M\0src/service/static-previews.ts\0",
+			expected: {
+				tests: ["src/service/static-previews.ts"],
+				browser: ["tests/browser/gallery.spec.ts", ...sessionSpecs],
+				packed: false,
+			},
+		},
+		{
+			change: "the review session and its viewer",
+			diff: "M\0src/pi/exact-review-session.ts\0M\0tests/browser/private-review-form.spec.ts\0",
+			expected: {
+				tests: ["src/pi/exact-review-session.ts", "tests/pi/native-authoring.test.ts"],
+				browser: [...sessionSpecs, "tests/browser/private-review-form.spec.ts"],
+				packed: false,
+			},
+		},
 		...["terminal", "fixture"].map((helper) => ({
 			change: `the shared private review ${helper}`,
 			diff: `M\0tests/browser/private-review-${helper}.ts\0`,
