@@ -687,6 +687,31 @@ describe("native Pi authoring CHECKOUT", () => {
 		});
 	});
 
+	it("checks an abandoned checkout only once when another binding advances during recovery", async () => {
+		vi.useFakeTimers();
+		const { host, client, attached, request, source } = await fixture();
+		const other = await client.attach(
+			{ mode: "reference", ref: source.first.version.ref, feedback: "consumer" },
+			{ operationId: newOperationId() },
+		);
+		const manager = host.runtime.session.sessionManager;
+		const common = manager.getLeafId();
+		assert.ok(common !== null);
+
+		host.controls.appendFailure = new Error("Keep the second binding's checkout unrecorded");
+		const pending = await client.checkout(
+			{ ...request, bindingId: other.binding.id, expectedBindingGeneration: other.binding.generation },
+			{ operationId: newOperationId() },
+		);
+		await client.checkout(request, { operationId: newOperationId() });
+		await host.runtime.session.navigateTree(common);
+		const current = host.active().connect("checkout-consumer");
+		const entries = vi.spyOn(manager, "getEntries");
+
+		await expect(current.bindings()).resolves.toStrictEqual([attached.binding, pending.binding]);
+		expect(entries.mock.calls.length).toBeLessThanOrEqual(3);
+	});
+
 	it("excludes a synchronously abandoned append from live authority without a tree rebuild", async () => {
 		const { host, client, attached, request } = await fixture();
 		vi.useFakeTimers();

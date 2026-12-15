@@ -941,24 +941,21 @@ export class AuthoringService {
 			}
 			this.#requireCurrentBranch(context);
 			const bindings = new Map(selected.map((binding) => [binding.id, binding]));
-			const eligible = changes.filter((change) => context.eligible(change));
-			for (const change of eligible) {
-				if (change.expected === undefined && !bindings.has(change.binding.id)) {
+			// Namespace order is not generation order. Advance only exact canonical predecessor links.
+			const remaining = new Set(changes);
+			while (remaining.size > 0) {
+				let advanced = false;
+				for (const change of remaining) {
+					if (!isDeepStrictEqual(bindings.get(change.binding.id), change.expected)) {
+						continue;
+					}
+					remaining.delete(change);
+					if (!context.eligible(change)) {
+						continue;
+					}
 					bindings.set(change.binding.id, change.binding);
 					context.consume(change);
-				}
-			}
-			// Namespace order is not generation order. Advance only exact canonical predecessor links.
-			let remaining = eligible.length;
-			while (remaining > 0) {
-				remaining -= 1;
-				let advanced = false;
-				for (const change of eligible) {
-					if (change.expected !== undefined && isDeepStrictEqual(bindings.get(change.binding.id), change.expected)) {
-						bindings.set(change.binding.id, change.binding);
-						context.consume(change);
-						advanced = true;
-					}
+					advanced = true;
 				}
 				if (!advanced) {
 					break;

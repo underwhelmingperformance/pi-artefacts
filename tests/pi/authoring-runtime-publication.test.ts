@@ -1103,6 +1103,18 @@ describe("native Pi authoring publication", () => {
 		},
 	);
 
+	it("reads the current binding without scanning the whole Pi session for earlier generations", async () => {
+		vi.useFakeTimers();
+		const { host, client, created } = await fixture();
+		const published = await client.publish(filesRequest(created.binding), { operationId: newOperationId() });
+		const entries = vi.spyOn(host.runtime.session.sessionManager, "getEntries");
+
+		expect({ bindings: await client.bindings(), sessionReads: entries.mock.calls.length }).toStrictEqual({
+			bindings: [published.binding],
+			sessionReads: 0,
+		});
+	});
+
 	it("gives an unpublished COPY its own first explicit version", async () => {
 		await expect(verifyUnpublishedCopyPublication()).resolves.toBeUndefined();
 	});

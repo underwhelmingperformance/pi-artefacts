@@ -1125,11 +1125,8 @@ export class PiAuthoringRuntime {
 		for (let pass = 0; pass < this.#consumedBindings.size; pass += 1) {
 			let advanced = false;
 			for (const fact of this.#consumedBindings.values()) {
-				if (!this.#available(fact, branch)) {
-					continue;
-				}
 				const current = bindings.get(fact.binding.id);
-				if (fact.expected === undefined ? current === undefined : isDeepStrictEqual(current, fact.expected)) {
+				if (isDeepStrictEqual(current, fact.expected) && this.#available(fact, branch)) {
 					bindings.set(fact.binding.id, fact.binding);
 					advanced = true;
 				}
