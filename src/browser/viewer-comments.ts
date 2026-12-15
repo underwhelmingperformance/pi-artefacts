@@ -1,6 +1,7 @@
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
 import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
 import { showSource } from "./source-view.ts";
+import { ViewerActions } from "./viewer-actions.ts";
 import { createViewerAddSubmission } from "./viewer-add-submission.ts";
 import { decodeCommentReply, record } from "./viewer-comment-reply.ts";
 import type { CommentPage, SelectedReply } from "./viewer-comment-reply.ts";
@@ -20,22 +21,22 @@ type Selection =
 	| { readonly kind: "document" | "lost"; readonly point?: never }
 	| { readonly kind: "element"; readonly point: ElementPinPoint };
 
-interface Activity {
-	readonly action: SelectedRequest["action"];
-	readonly controller: AbortController;
+type PairingOrigin = { readonly kind: "review" } | { readonly kind: "pick"; readonly view: number };
+interface FocusSnapshot {
+	readonly active: EventTarget | null;
+	readonly epoch: number;
 }
-
-interface Actions {
-	current: Activity | undefined;
-	pairingPickEpoch: number | undefined;
-	checkSelectionAfterRead: (() => void) | undefined;
-}
-
-interface FocusOrigin {
-	readonly unchanged: () => boolean;
-	readonly frameInput: FrameInput | undefined;
-}
-type ConfirmFocus = (signal: Readonly<AbortSignal>) => boolean | Promise<boolean>;
+type PickTarget =
+	| { readonly kind: "start" }
+	| { readonly kind: "select"; readonly point: ElementPinPoint; readonly frameInput: FrameInput };
+type PickCheck = PickTarget &
+	FocusSnapshot & {
+		readonly visit: number;
+		readonly view: number;
+		readonly capability: string;
+	};
+type ControlOrigin = FocusSnapshot & { readonly kind: "control" };
+type FocusOrigin = ControlOrigin | PickCheck;
 type Apply = (result: SelectedReply | undefined) => HTMLElement | undefined;
 
 async function request(endpoint: string, input: Request, signal: Readonly<AbortSignal>): Promise<unknown> {
@@ -101,7 +102,8 @@ function reviewComments() {
 	const close = element("#close-review", HTMLButtonElement);
 	const dismiss = element("#dismiss-review", HTMLButtonElement);
 	const pairingFlow = createViewerPairing();
-	const actions: Actions = { current: undefined, pairingPickEpoch: undefined, checkSelectionAfterRead: undefined };
+	const actions = new ViewerActions<AbortController, Extract<PickCheck, { readonly kind: "select" }>>();
+	let pairingOrigin: PairingOrigin = { kind: "review" };
 	let authority: Authority = { kind: "unpaired" };
 	let selection: Selection = { kind: "document" };
 	let revealingMarker = false;
@@ -128,15 +130,10 @@ function reviewComments() {
 	});
 	const picker = createElementPicker(
 		(point, frameInput) => {
-			checkPick(() => {
-				selection = { kind: "element", point };
-				composer.hidden = false;
-				notice.textContent = "";
-				return text;
-			}, frameInput);
+			requestPick({ kind: "select", point, frameInput });
 		},
 		() => {
-			actions.checkSelectionAfterRead = undefined;
+			actions.clearSelection();
 			if (selection.kind === "element") {
 				selection = { kind: "lost" };
 			}
@@ -206,7 +203,7 @@ function reviewComments() {
 	const pickPaired = "Review paired. Choose Pick element in Preview to select a target.";
 
 	function clearPairingPick() {
-		actions.pairingPickEpoch = undefined;
+		pairingOrigin = { kind: "review" };
 		if (notice.textContent === pickPaired) {
 			notice.textContent = "";
 		}
@@ -262,7 +259,7 @@ function reviewComments() {
 		);
 		const pinsSuspended = closing || authority.kind === "uncertain";
 		if (picker) {
-			if (actions.pairingPickEpoch !== undefined && actions.pairingPickEpoch !== picker.viewEpoch()) {
+			if (pairingOrigin.kind === "pick" && pairingOrigin.view !== picker.viewEpoch()) {
 				clearPairingPick();
 			}
 			picker.setReview(pinsSuspended ? undefined : authority.page?.capability);
@@ -291,57 +288,60 @@ function reviewComments() {
 		earlierPins?.sync();
 	}
 
-	function focusOrigin(checkWindow = false, frameInput?: FrameInput): FocusOrigin {
-		const active = document.activeElement;
-		const epoch = focusEpoch;
-		const visit = pickWindowEpoch;
-		return {
-			frameInput,
-			unchanged: () =>
-				focusEpoch === epoch &&
-				(!checkWindow || (pickWindowEpoch === visit && document.hasFocus())) &&
-				(document.activeElement === active || document.activeElement === document.body),
-		};
+	function focusOrigin(): ControlOrigin {
+		return { kind: "control", active: document.activeElement, epoch: focusEpoch };
 	}
-	async function act(input: SelectedRequest, apply: Apply, origin = focusOrigin(), confirm?: ConfirmFocus) {
-		const { action } = input;
-		if (actions.current && (action !== "close" || actions.current.action === "close")) {
+
+	function unchanged(origin: FocusOrigin) {
+		return (
+			focusEpoch === origin.epoch &&
+			(origin.kind === "control" || (pickWindowEpoch === origin.visit && document.hasFocus())) &&
+			(document.activeElement === origin.active || document.activeElement === document.body)
+		);
+	}
+
+	function ownsPick(check: PickCheck) {
+		return authority.page?.capability === check.capability && picker?.viewEpoch() === check.view && unchanged(check);
+	}
+
+	async function act(input: SelectedRequest, apply: Apply, origin: FocusOrigin = focusOrigin()) {
+		const previous = actions.current;
+		const controller = new AbortController();
+		if (!actions.begin(input.action, controller)) {
 			return;
 		}
-		actions.current?.controller.abort();
-		const current = { action, controller: new AbortController() };
-		actions.current = current;
+		previous?.handle.abort();
 		syncControls();
-		const raw = await request(endpoint, input, current.controller.signal);
+		const raw = await request(endpoint, input, controller.signal);
 		const result = decodeCommentReply(raw, picker?.validPoint);
-		if (actions.current !== current) {
+		if (actions.current?.handle !== controller) {
 			return;
 		}
-		if (result?.kind === "checked" && confirm) {
-			const owned = await confirm(current.controller.signal);
-			if (actions.current !== current) {
-				return;
-			}
-			if (!owned) {
-				actions.current = undefined;
-				syncControls();
-				return;
-			}
+		let owned = true;
+		if (result?.kind === "checked" && origin.kind === "select") {
+			owned = (await (ownsPick(origin) && picker?.confirmFocus(origin.frameInput, controller.signal))) === true;
 		}
-		actions.current = undefined;
+		const completed = actions.finish(controller);
+		if (!completed) {
+			return;
+		}
+		if (!owned) {
+			syncControls();
+			return;
+		}
 		const focus = result?.kind === "error" && result.reason === "binding-changed" ? endChangedBinding() : apply(result);
 		syncControls();
 		if (
 			focus &&
-			origin.unchanged() &&
-			(result?.kind === "checked" || !origin.frameInput || picker?.frameFocusSince(origin.frameInput.inputAt) === true)
+			unchanged(origin) &&
+			(result?.kind === "checked" ||
+				origin.kind !== "select" ||
+				picker?.frameFocusSince(origin.frameInput.inputAt) === true)
 		) {
 			focus.focus();
 		}
-		if (action === "read") {
-			const checkSelection = actions.checkSelectionAfterRead;
-			actions.checkSelectionAfterRead = undefined;
-			checkSelection?.();
+		if (completed.action === "read" && completed.selection) {
+			checkPick(completed.selection);
 		}
 	}
 
@@ -434,7 +434,7 @@ function reviewComments() {
 		return composer.hidden === false ? text : summary;
 	}
 
-	function startPrepared(origin?: FocusOrigin) {
+	function startPrepared(origin?: ControlOrigin) {
 		const { state } = pairingFlow;
 		if (state.kind !== "prepared") {
 			return;
@@ -520,49 +520,57 @@ function reviewComments() {
 		});
 	}
 
-	function checkPick(use: () => HTMLElement | void, frameInput?: FrameInput) {
+	function requestPick(intent: PickTarget) {
 		if (!picker || !authority.page) {
 			return;
 		}
-		const { capability } = authority.page;
-		const view = picker.viewEpoch();
-		const origin = focusOrigin(true, frameInput);
-		const ownsPick = () =>
-			authority.page?.capability === capability && view === picker.viewEpoch() && origin.unchanged();
-		const confirm: ConfirmFocus | undefined =
-			frameInput && ((signal) => ownsPick() && picker.confirmFocus(frameInput, signal));
-		const check = () => {
-			if (!ownsPick()) {
-				return;
+		const check = {
+			...focusOrigin(),
+			...intent,
+			visit: pickWindowEpoch,
+			view: picker.viewEpoch(),
+			capability: authority.page.capability,
+		};
+		if (actions.current) {
+			if (check.kind === "select") {
+				actions.deferSelection(check);
 			}
-			void act(
-				{ action: "check", capability },
-				(result): HTMLElement | undefined => {
-					if (result?.kind === "error" && result.reason === "unavailable") {
-						return endExpiredReview();
-					}
-					if (!ownsPick()) {
+			return;
+		}
+		checkPick(check);
+	}
+
+	function checkPick(check: PickCheck) {
+		if (!picker || !ownsPick(check)) {
+			return;
+		}
+		void act(
+			{ action: "check", capability: check.capability },
+			(result): HTMLElement | undefined => {
+				if (result?.kind === "error" && result.reason === "unavailable") {
+					return endExpiredReview();
+				}
+				if (!ownsPick(check)) {
+					return undefined;
+				}
+				if (result?.kind !== "checked") {
+					if (check.kind === "select" && !picker.frameFocusSince(check.frameInput.inputAt)) {
 						return undefined;
 					}
-					if (result?.kind !== "checked") {
-						if (frameInput && !picker.frameFocusSince(frameInput.inputAt)) {
-							return undefined;
-						}
-						notice.textContent = "Could not check review. Choose Pick element to try again.";
-						return picker.button;
-					}
-					return use() ?? undefined;
-				},
-				origin,
-				confirm,
-			);
-		};
-		// Only an already-active picker can select while a read occupies the request slot.
-		if (actions.current?.action === "read") {
-			actions.checkSelectionAfterRead = check;
-		} else if (!actions.current) {
-			check();
-		}
+					notice.textContent = "Could not check review. Choose Pick element to try again.";
+					return picker.button;
+				}
+				if (check.kind === "start") {
+					picker.start();
+					return undefined;
+				}
+				selection = { kind: "element", point: check.point };
+				composer.hidden = false;
+				notice.textContent = "";
+				return text;
+			},
+			check,
+		);
 	}
 	picker?.button.addEventListener("click", (event) => {
 		if (!event.isTrusted || actions.current || picker.button.disabled || submission.attempt) {
@@ -574,11 +582,11 @@ function reviewComments() {
 				picker.stop(true);
 				syncControls();
 			} else {
-				checkPick(picker.start);
+				requestPick({ kind: "start" });
 			}
 		} else {
 			if (pairingFlow.state.kind === "inactive") {
-				actions.pairingPickEpoch = picker.viewEpoch();
+				pairingOrigin = { kind: "pick", view: picker.viewEpoch() };
 			}
 			start();
 		}
@@ -586,7 +594,7 @@ function reviewComments() {
 	open.addEventListener("click", () => {
 		clearPairingPick();
 		picker?.stop();
-		actions.checkSelectionAfterRead = undefined;
+		actions.clearSelection();
 		if (!submission.attempt) {
 			selection = { kind: "document" };
 		}
@@ -614,7 +622,12 @@ function reviewComments() {
 		void act({ action: "pair", ...fields }, (result) => {
 			if (result?.kind === "page" && pairingFlow.admit()) {
 				showPage(result);
-				if (!submission.attempt && picker?.visible() === true && actions.pairingPickEpoch === picker.viewEpoch()) {
+				if (
+					!submission.attempt &&
+					picker?.visible() === true &&
+					pairingOrigin.kind === "pick" &&
+					pairingOrigin.view === picker.viewEpoch()
+				) {
 					notice.textContent = pickPaired;
 					return notice;
 				}
@@ -760,8 +773,7 @@ function reviewComments() {
 	}
 	close.addEventListener("click", () => {
 		if (actions.current?.action === "prepare") {
-			actions.current.controller.abort();
-			actions.current = undefined;
+			actions.cancel()?.abort();
 			hideReview();
 			notice.textContent = `Review request cancelled in this tab.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`;
 			syncControls();
@@ -796,8 +808,7 @@ function reviewComments() {
 		if (actions.current?.action !== "close" && authority.kind !== "uncertain") {
 			return;
 		}
-		actions.current?.controller.abort();
-		actions.current = undefined;
+		actions.cancel()?.abort();
 		hideReview();
 		notice.textContent = withReloadWarning(
 			`Review dismissed in this tab. Could not confirm that Pi closed review.${

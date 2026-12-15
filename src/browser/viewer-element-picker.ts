@@ -1,9 +1,11 @@
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
-import type { FrameCommand, PickCommand } from "./rendition-messages.ts";
+import type { FrameCommand } from "./rendition-messages.ts";
 import { bounded, checkedRectangle, intersect, visiblePoint } from "./review-pin-geometry.ts";
 import type { Clip, Rectangle } from "./review-pin-geometry.ts";
 import { pinPoint, record } from "./viewer-comment-reply.ts";
 import { element } from "./viewer-dom.ts";
+import { PickSession } from "./viewer-pick-session.ts";
+import type { PickViewport } from "./viewer-pick-session.ts";
 
 export interface FrameInput {
 	readonly pick: number;
@@ -52,19 +54,6 @@ interface Marker extends ElementPinPoint {
 	readonly marker: HTMLButtonElement;
 	readonly number: number;
 	readonly label: string;
-}
-
-interface Viewport {
-	readonly key: string;
-	readonly revision: number;
-}
-
-interface PickerState {
-	pick: number | undefined;
-	departedAt: number;
-	sent: Viewport | undefined;
-	acknowledged: Viewport | undefined;
-	highlight: { readonly keyboard: string | undefined; readonly pointer: string | undefined } | undefined;
 }
 
 interface MarkerState {
@@ -163,13 +152,7 @@ export function createElementPicker(
 	}
 	const status = element("#element-picker-status", HTMLElement);
 	const connection: Channel = { review: undefined, channel: undefined, pending: undefined, frame: undefined };
-	const picking: PickerState = {
-		pick: undefined,
-		departedAt: 0,
-		sent: undefined,
-		acknowledged: undefined,
-		highlight: undefined,
-	};
+	let picking: PickSession | undefined = undefined;
 	const marks: MarkerState = {
 		geometry: undefined,
 		focus: undefined,
@@ -189,7 +172,6 @@ export function createElementPicker(
 	let ready = false;
 	let serial = 0;
 	let frameDepartedAt = 0;
-	let showPickAdvisory = false;
 	let watchedKeys = new Set<string>();
 	let pins: Marker[] = [];
 	let groups = new Map<Marker, Marker[]>();
@@ -209,7 +191,7 @@ export function createElementPicker(
 	const ownsPickFocus = () => document.activeElement === frame && document.hasFocus();
 
 	function retirePickFocus() {
-		if (picking.pick !== undefined) {
+		if (picking !== undefined) {
 			picking.departedAt = Math.ceil(performance.timeOrigin + performance.now());
 		}
 	}
@@ -237,6 +219,7 @@ export function createElementPicker(
 		ownsPickFocus() &&
 		Number.isFinite(inputAt) &&
 		inputAt <= Math.ceil(performance.timeOrigin + performance.now()) &&
+		picking !== undefined &&
 		Math.floor(inputAt) > picking.departedAt &&
 		frameFocusSince(Math.floor(inputAt));
 
@@ -264,15 +247,10 @@ export function createElementPicker(
 
 	function stop(restoreFocus = false) {
 		connection.pending?.finish(false);
-		if (picking.pick === undefined) {
+		if (picking === undefined) {
 			return;
 		}
-		picking.pick = undefined;
-		picking.departedAt = 0;
-		picking.acknowledged = undefined;
-		picking.sent = undefined;
-		showPickAdvisory = false;
-		picking.highlight = undefined;
+		picking = undefined;
 		post({ kind: "stop" });
 		status.textContent = "";
 		button.setAttribute("aria-pressed", "false");
@@ -283,14 +261,14 @@ export function createElementPicker(
 	}
 
 	function outerChanged() {
-		if (connection.frame !== undefined || (picking.pick === undefined && !marks.geometry)) {
+		if (connection.frame !== undefined || (picking === undefined && !marks.geometry)) {
 			return;
 		}
 		connection.frame = requestAnimationFrame(() => {
 			connection.frame = undefined;
 			sendPickViewport();
 			refreshMarks();
-			if (picking.pick !== undefined) {
+			if (picking !== undefined) {
 				positionPickStatus();
 			}
 		});
@@ -370,16 +348,17 @@ export function createElementPicker(
 	}
 
 	function start() {
-		if (!ready || connection.review === undefined || !visible() || picking.pick !== undefined) {
+		if (!ready || connection.review === undefined || !visible() || picking !== undefined) {
 			return;
 		}
-		picking.pick = ++serial;
+		const session = new PickSession(() => ++serial);
+		picking = session;
 		button.setAttribute("aria-pressed", "true");
 		renderPickStatus();
 		markers.hidden = true;
 		frame.scrollIntoView({ block: "nearest" });
 		frame.focus({ preventScroll: true });
-		picking.departedAt = 0;
+		session.departedAt = 0;
 		outerChanged();
 	}
 
@@ -449,14 +428,7 @@ export function createElementPicker(
 		return clip && [clip.left, clip.top, clip.right, clip.bottom].every((value) => bounded(value)) ? clip : undefined;
 	}
 
-	function samplePickViewport():
-		| {
-				readonly key: string;
-				readonly viewport: string;
-				readonly origin: PickCommand["origin"];
-				readonly clip: Exclude<PickCommand["clip"], "outside"> | undefined;
-		  }
-		| undefined {
+	function samplePickViewport(): PickViewport | undefined {
 		const outer = outerViewport();
 		const {
 			origin: { x, y },
@@ -481,26 +453,20 @@ export function createElementPicker(
 
 	function sendPickViewport() {
 		// Sample the latest geometry again after the ordered acknowledgement; never queue intermediate revisions.
-		if (picking.pick === undefined || picking.sent) {
+		if (!picking || picking.awaiting) {
 			return;
 		}
 		const sample = samplePickViewport();
-		if (!sample || sample.key === picking.acknowledged?.key) {
-			return;
+		const command = sample && picking.send(sample);
+		if (command) {
+			post(command);
 		}
-		const { key, viewport, clip, origin } = sample;
-		picking.sent = { key, revision: ++serial };
-		post({
-			kind: picking.acknowledged ? "pick-viewport" : "pick",
-			pick: picking.pick,
-			viewport,
-			clip: clip ?? "outside",
-			origin,
-			revision: picking.sent.revision,
-		});
 	}
 
 	function renderPickStatus() {
+		if (!picking) {
+			return;
+		}
 		const labels: string[] = [];
 		const { keyboard, pointer } = picking.highlight ?? {};
 		if (typeof keyboard === "string") {
@@ -511,7 +477,7 @@ export function createElementPicker(
 		}
 		const content = document.createElement("span");
 		content.className = "pick-status-content";
-		if (showPickAdvisory) {
+		if (picking.advisory) {
 			const advisory = document.createElement("span");
 			advisory.className = "pick-status-advisory";
 			advisory.textContent = pickAdvisory;
@@ -523,7 +489,7 @@ export function createElementPicker(
 		if (labels.length > 0) {
 			const detail = document.createElement("span");
 			detail.className = "pick-status-labels";
-			detail.textContent = (showPickAdvisory ? " · " : "") + labels.join(" · ");
+			detail.textContent = (picking.advisory ? " · " : "") + labels.join(" · ");
 			content.append(detail);
 		}
 		if (!content.hasChildNodes()) {
@@ -537,7 +503,10 @@ export function createElementPicker(
 	}
 
 	function advisePick(current: ReturnType<typeof samplePickViewport>) {
-		showPickAdvisory = true;
+		if (!picking) {
+			return;
+		}
+		picking.advisory = true;
 		renderPickStatus();
 		if (!current || current.key !== picking.acknowledged?.key) {
 			outerChanged();
@@ -547,11 +516,7 @@ export function createElementPicker(
 	function admitSelection(data: FrameInput & { readonly revision: number }, point: ElementPinPoint) {
 		// Layout can already have changed before the browser delivers a scroll or resize notification.
 		const current = samplePickViewport();
-		if (
-			!current?.clip ||
-			current.key !== picking.acknowledged?.key ||
-			data.revision !== picking.acknowledged.revision
-		) {
+		if (!current?.clip || !picking || !picking.matches(current.key, data.revision)) {
 			advisePick(current);
 			return;
 		}
@@ -828,18 +793,14 @@ export function createElementPicker(
 			receiveGeometry(data["viewport"], data["boxes"]);
 			return;
 		}
-		if (picking.pick === undefined || data["pick"] !== picking.pick) {
+		if (!picking) {
 			return;
 		}
-		if (
-			data["kind"] === "pick-viewport-ack" &&
-			size === 6 &&
-			picking.sent &&
-			data["revision"] === picking.sent.revision
-		) {
-			picking.acknowledged = picking.sent;
-			picking.sent = undefined;
+		if (data["kind"] === "pick-viewport-ack" && size === 6 && picking.acknowledge(data["pick"], data["revision"])) {
 			outerChanged();
+			return;
+		}
+		if (data["pick"] !== picking.pick) {
 			return;
 		}
 		if (
@@ -903,7 +864,7 @@ export function createElementPicker(
 		}
 	});
 	document.addEventListener("keydown", (event) => {
-		if (!event.isTrusted || event.key !== "Escape" || picking.pick === undefined) {
+		if (!event.isTrusted || event.key !== "Escape" || picking === undefined) {
 			return;
 		}
 		if (event.target === button && document.activeElement === button) {
@@ -920,11 +881,11 @@ export function createElementPicker(
 		validPoint,
 		confirmFocus,
 		frameFocusSince,
-		picking: () => picking.pick !== undefined,
+		picking: () => picking !== undefined,
 		label: (point) => target(point.nodeId).label,
 		ordinal: (point) => target(point.nodeId).ordinal,
 		available: () => loaded && visible() && (connection.review === undefined || ready),
-		canSubmit: () => ready && Boolean(connection.review) && visible() && picking.pick === undefined,
+		canSubmit: () => ready && Boolean(connection.review) && visible() && picking === undefined,
 		visible,
 		viewEpoch: () => viewEpoch,
 		setPins(next, replaceEntries, reveal, restoreFocus = true) {

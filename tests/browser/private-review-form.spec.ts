@@ -5638,7 +5638,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 
-	test(`keeps unsent text after review closes or Pi stops responding in ${tuiMode} Pi`, async ({ page }) => {
+	test(`keeps unsent text after closing and reopening review in ${tuiMode} Pi`, async ({ page }) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-viewer-disconnect-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -5724,6 +5724,29 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await pairPreview(page, terminal);
 		await expect(editor).toBeEditable();
 		await expect(editor).toHaveValue(unsaved);
+
+		const check = terminal.reply("checked");
+		terminal.send({ check: true });
+		expect(await check).toBe(true);
+		await closeReview(page);
+		await terminal.quit();
+	});
+
+	test(`recovers an interrupted submission after Pi stops responding in ${tuiMode} Pi`, async ({ page }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-viewer-interrupted-"));
+		await using terminal = launchPi(tuiMode, scratch.path, "initial");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await openPreview(page, terminal);
+		const comment = page.getByRole("button", { name: "Whole artefact", exact: true });
+		await comment.click();
+		await pairPreview(page, terminal);
+		const composer = page.getByRole("region", { name: "Whole artefact" });
+		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
+		const add = composer.getByRole("button", { name: "Add comment" });
+		const close = page.getByRole("button", { name: "Close review" });
+		const status = page.locator("#comment-status");
+		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+		const comments = page.getByText("Comments", { exact: true });
 		const interruptedText = "Keep this text when Pi cannot be reached";
 		await editor.fill(interruptedText);
 		const addResponded = Promise.withResolvers<void>();
