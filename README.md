@@ -888,6 +888,11 @@ shutdown drains startup and listener work before releasing the runtime lease. Ca
 startup only, not a successfully returned viewer. If a listener starts after cancellation or revocation, the runtime
 closes it without returning a URL.
 
+To release a preview or gallery, run `/artefacts close` in the Pi TUI. Match the port in the browser address bar to the
+entry in the list. Pi shows ten viewers per page. Choose **Close viewer** to revoke the URL for every tab that uses it.
+Save or copy unfinished comments first. **Keep open** cancels the request. Closing a browser tab or choosing **Close
+review** leaves the viewer available for other tabs.
+
 Omitting `launch` or setting it to `false` does not invoke an opener. With `launch: true`, the standalone Pi package
 uses `/usr/bin/open -u` on macOS or `gio open` on Linux with GIO and a working desktop URL handler. On Linux, absolute
 `PATH` directories supplied by the Pi host outside the workspace are trusted. Lookup ignores empty and relative entries,

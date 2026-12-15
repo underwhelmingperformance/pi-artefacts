@@ -42,7 +42,12 @@ import type { AuthoringContext, AuthoringOptions } from "../service/authoring-se
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
-import type { StaticPreviewDependencies, StaticViewerOpen, StaticViewerOpenMode } from "../service/static-previews.ts";
+import type {
+	OpenViewer,
+	StaticPreviewDependencies,
+	StaticViewerOpen,
+	StaticViewerOpenMode,
+} from "../service/static-previews.ts";
 import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import { errorCause } from "../storage/errors.ts";
@@ -440,9 +445,9 @@ export class PiAuthoringRuntime {
 						current.requireAdmission();
 						return result;
 					},
-					readGallery: async (query, setResponseGuard, startupSignal) => {
+					readGallery: async (query, setResponseGuard, viewerSignal) => {
 						// Each navigation has its own run admission, bounded by the original client and branch.
-						const current = context(startupSignal);
+						const current = context(viewerSignal);
 						current.requireAdmission();
 						// Dispatch can follow run completion, but the client and navigation branch must still be active.
 						setResponseGuard(current.isBranchActive);
@@ -584,6 +589,25 @@ export class PiAuthoringRuntime {
 			reconcile: (id, options) => service.reconcile(context(callOptionsSignal(options)), id),
 			dispose: () => {
 				disposed.abort();
+			},
+		};
+	}
+
+	admitViewerClose(ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>) {
+		const { ui, signal: caller } = ctx;
+		const host = this.#ctx.signal;
+		const { requireOrigin, signal } = this.#nativeCommandOrigin(
+			ctx,
+			() => ctx.mode === "tui" && ctx.hasUI && ctx.ui === ui && ctx.signal === caller && this.#ctx.signal === host,
+		);
+		requireOrigin();
+		return {
+			signal,
+			requireOrigin,
+			viewers: () => this.#previews.viewers(),
+			close: (viewer: OpenViewer) => {
+				requireOrigin();
+				return this.#previews.close(viewer);
 			},
 		};
 	}

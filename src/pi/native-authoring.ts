@@ -150,6 +150,13 @@ export function registerNativePiAuthoring(
 			}
 			return runtime.admitCaptureCleanup(ctx);
 		},
+		(ctx) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.admitViewerClose(ctx);
+		},
 	);
 	const staticPreview = options.composition?.staticPreview;
 	const presentPrivateReviewForm = privateReviewPresenter(pi);

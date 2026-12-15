@@ -207,11 +207,50 @@ function expectedStartupError(error: unknown): StartupError {
 	throw errorCause(error);
 }
 
+export interface OpenViewer {
+	readonly port: string;
+	readonly target: Scope | VersionRef;
+}
+
+export class ViewerCloseError extends Error {
+	override readonly name = "ViewerCloseError";
+	readonly retryable: boolean;
+
+	constructor(retryable: boolean, cause: Readonly<Error>) {
+		super(retryable ? "Viewer listener failed to close" : "Viewer cleanup failed after the listener closed", { cause });
+		this.retryable = retryable;
+	}
+}
+
 class ViewerDrain {
+	#accepted:
+		| {
+				readonly viewer: OpenViewer;
+				readonly cancellation: ReadonlyDeep<AbortController>;
+				readonly owner: Readonly<AbortSignal>;
+		  }
+		| undefined;
 	#attempt = Promise.withResolvers<Error | undefined>();
 	#retry: Deferred<void> | undefined;
 	#closing: Promise<void> | undefined;
 	#detach: (() => void) | undefined;
+
+	accept(viewer: OpenViewer, cancellation: ReadonlyDeep<AbortController>, owner: Readonly<AbortSignal>): void {
+		this.#accepted = { viewer, cancellation, owner };
+	}
+
+	get viewer(): OpenViewer | undefined {
+		if (this.#accepted === undefined || this.#accepted.owner.aborted) {
+			return undefined;
+		}
+		const { cancellation, viewer } = this.#accepted;
+		return cancellation.signal.aborted && !this.awaitingRetry ? undefined : viewer;
+	}
+
+	close(): Promise<void> {
+		this.#accepted?.cancellation.abort();
+		return this.drain();
+	}
 
 	watch(viewer: StaticViewer, signal: Readonly<AbortSignal>): void {
 		// A gallery request can revoke its own listener before it dispatches the response.
@@ -300,7 +339,7 @@ export class StaticPreviews {
 			readonly readGallery: (
 				query: GalleryQuery,
 				setResponseGuard: SetGalleryResponseGuard,
-				startupSignal?: Readonly<AbortSignal>,
+				viewerSignal: Readonly<AbortSignal>,
 			) => Promise<GalleryPage>;
 		},
 		dependencies: StaticPreviewDependencies,
@@ -312,13 +351,15 @@ export class StaticPreviews {
 		// An accepted reader can outlive the originating run and caller.
 		const startupCancellation = new AbortController();
 		const startupSignal = AbortSignal.any([context.signal, startupCancellation.signal]);
-		let phase: "starting" | { readonly requireCurrent: () => void } | "accepted" = "starting";
+		let phase: "starting" | { readonly requireCurrent: () => void; readonly viewer: OpenViewer } | "accepted" =
+			"starting";
 		const cancelStartup = (): void => {
 			if (phase !== "accepted") {
 				startupCancellation.abort();
 			}
 		};
-		const completeStartup = (): void => {
+		const completeStartup = (viewer: OpenViewer): void => {
+			drain.accept(viewer, startupCancellation, context.signal);
 			phase = "accepted";
 			context.admissionSignal.removeEventListener("abort", cancelStartup);
 		};
@@ -353,6 +394,7 @@ export class StaticPreviews {
 				context.requireAdmission();
 				const usePreview = async (
 					start: () => Promise<StaticViewer>,
+					viewerTarget: Scope | VersionRef,
 					selection?: { readonly refresh: () => Promise<void>; readonly binding: BindingSnapshot },
 				): Promise<void> => {
 					requireStartupAdmission();
@@ -412,9 +454,9 @@ export class StaticPreviews {
 							unlaunched = receipt;
 						} else {
 							// Handoffs stay pending until the consumer accepts the result under its original authority.
-							phase = { requireCurrent };
+							phase = { requireCurrent, viewer: { port: URL.parse(url)?.port ?? "", target: viewerTarget } };
 							if (mode === "open") {
-								completeStartup();
+								completeStartup(phase.viewer);
 							}
 							ready.resolve(receipt);
 						}
@@ -478,8 +520,9 @@ export class StaticPreviews {
 					if (startGallery === undefined) {
 						throw new InputValidationError("Static gallery viewing is unavailable in this host");
 					}
+					const readGallery: GalleryRead = (query, guard) => context.readGallery(query, guard, startupSignal);
 					if (!input.launch) {
-						await usePreview(() => startGallery(target.scope, context.readGallery));
+						await usePreview(() => startGallery(target.scope, readGallery), target.scope);
 						return;
 					}
 					const requireRequestAdmission = (): void => {
@@ -507,15 +550,11 @@ export class StaticPreviews {
 					};
 					const read: GalleryRead = async (query, setResponseGuard) => {
 						requireRequestAdmission();
-						const result = await context.readGallery(
-							query,
-							setResponseGuard,
-							phase === "accepted" ? undefined : startupSignal,
-						);
+						const result = await readGallery(query, setResponseGuard);
 						requireRequestAdmission();
 						return result;
 					};
-					await usePreview(() => startGallery(target.scope, read, isRequestActive));
+					await usePreview(() => startGallery(target.scope, read, isRequestActive), target.scope);
 					return;
 				}
 				const bindings = target.kind === "binding" ? await context.bindings(admission) : [];
@@ -551,9 +590,9 @@ export class StaticPreviews {
 							});
 						};
 						if (selected === undefined) {
-							return usePreview(start);
+							return usePreview(start, ref);
 						}
-						return usePreview(start, {
+						return usePreview(start, ref, {
 							binding: selected,
 							refresh: async () => {
 								const currentBindings = await context.bindings(scope);
@@ -603,13 +642,33 @@ export class StaticPreviews {
 					throw new AuthoringAdmissionError("stale_runtime");
 				}
 				phase.requireCurrent();
-				completeStartup();
+				completeStartup(phase.viewer);
 			},
 			revoke: () => {
 				startupCancellation.abort();
 				return drain.wait();
 			},
 		};
+	}
+
+	viewers() {
+		return this.#tasks
+			.values()
+			.map((task) => task.viewer)
+			.filter((viewer) => viewer !== undefined);
+	}
+
+	async close(viewer: OpenViewer): Promise<boolean> {
+		const task = this.#tasks.values().find((candidate) => candidate.viewer === viewer);
+		if (task === undefined) {
+			return false;
+		}
+		try {
+			await task.close();
+			return true;
+		} catch (error) {
+			throw new ViewerCloseError(task.awaitingRetry, errorCause(error));
+		}
 	}
 
 	get awaitingRetry(): boolean {

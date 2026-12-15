@@ -46,6 +46,7 @@ import { startNodeGallery, startNodeInertPreview } from "../../src/server/node-i
 import { presentRemovalApproval } from "../../src/server/removal-approval.ts";
 import { AppDataAuthorityError } from "../../src/service/app-data-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
+import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { nodeAppDataBackupRename } from "../../src/storage/app-data-backup-rename.ts";
 import type { AppDataBackupRename } from "../../src/storage/app-data-backup-rename.ts";
 import { AppDataStore } from "../../src/storage/app-data-store.ts";
@@ -475,8 +476,8 @@ async function pendingGalleryStartupFixture() {
 		catalogue: catalogue.promise,
 		closing: closing.promise,
 		closed: () => closed,
-		replaceTui: () => {
-			session.extensionRunner.setUIContext({ ...origin }, "tui");
+		replaceTui: (select?: ExtensionUIContext["select"]) => {
+			session.extensionRunner.setUIContext({ ...origin, ...(select === undefined ? {} : { select }) }, "tui");
 		},
 		unsubscribe,
 	};
@@ -870,6 +871,53 @@ const inspectionDataStates = [
 		},
 	},
 ];
+
+function viewerCleanupFailures() {
+	const native = new KernelLocks();
+	let failPinRemoval = false;
+	const locks: KernelLockProvider = {
+		acquire: (path, options) => {
+			if (failPinRemoval && path.endsWith("/references.lock")) {
+				failPinRemoval = false;
+				return Promise.reject(new Error("Pin removal failed"));
+			}
+			return native.acquire(path, options);
+		},
+		probe: (path) => native.probe(path),
+	};
+	const start: typeof startNodeInertPreview = async (ref, reader, previous) => {
+		const viewer = await startNodeInertPreview(ref, reader, previous);
+		let failed = false;
+		return {
+			...viewer,
+			close: async () => {
+				if (!failed) {
+					failed = true;
+					throw new InertPreviewError("Listener close failed");
+				}
+				await viewer.close();
+				failPinRemoval = true;
+			},
+		};
+	};
+	return { storeOptions: { locks }, composition: { staticPreview: { start } } };
+}
+
+function viewerPicker(onConfirm: () => string) {
+	const prompts: { readonly title: string; readonly options: readonly string[] }[] = [];
+	const select: ExtensionUIContext["select"] = (title, options) => {
+		prompts.push({ title, options });
+		return Promise.resolve(options[0] === "Keep open" ? onConfirm() : options[0]);
+	};
+	return { prompts, select };
+}
+
+function viewerConfirmation(label: string) {
+	return {
+		title: `Close this viewer?\n${label}\nAll tabs using this URL will lose access. Save or copy any unfinished comments first.`,
+		options: ["Keep open", "Close viewer"],
+	};
+}
 
 async function observeTui(
 	session: Readonly<Pick<AgentSession, "bindExtensions">>,
@@ -2140,6 +2188,252 @@ describe("native Pi authoring", () => {
 				unsubscribe();
 			}
 		}
+	});
+
+	it("closes only the selected viewer and releases its pin without showing private URLs", async () => {
+		const { host, roots, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const { prompts, select } = viewerPicker(() => "Close viewer");
+		const notices = await observeTui(session, ui, select);
+		const client = host.active().connect("artefact-tool");
+		const created = await client.create(
+			{ format: "html", title: "Open viewers", description: "", feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const published = await publishGalleryDispatch(client, created.binding, "First version");
+		const preview = await client.open({
+			viewer: "static",
+			target: { kind: "binding", bindingId: published.binding.id },
+		});
+		const gallery = await client.open({ viewer: "static", target: { kind: "gallery", scope: "session" } });
+		const previewLabel = `1. Port ${new URL(preview.url).port} · Version 1`;
+		const galleryLabel = `Port ${new URL(gallery.url).port} · Gallery (session)`;
+		const entries = session.sessionManager.getEntries();
+		await session.prompt("/artefacts close");
+		const root = lastRoot(roots);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect(pins.records).toStrictEqual([]);
+		await expect(fetchLoopback(preview.url)).rejects.toBeInstanceOf(TypeError);
+		const response = await fetchLoopback(gallery.url);
+		expect(response.status).toBe(200);
+		await response.text();
+		await session.prompt("/artefacts close");
+		await expect(fetchLoopback(gallery.url)).rejects.toBeInstanceOf(TypeError);
+		await session.prompt("/artefacts close");
+		expect({ prompts, notices, entries: session.sessionManager.getEntries() }).toStrictEqual({
+			prompts: [
+				{ title: "Choose a viewer to close", options: [previewLabel, `2. ${galleryLabel}`] },
+				viewerConfirmation(previewLabel),
+				{ title: "Choose a viewer to close", options: [`1. ${galleryLabel}`] },
+				viewerConfirmation(`1. ${galleryLabel}`),
+			],
+			notices: [
+				{ message: "Viewer closed.", type: "info" },
+				{ message: "Viewer closed.", type: "info" },
+				{ message: "No viewers available to close.", type: "info" },
+			],
+			entries,
+		});
+		unsubscribe();
+	});
+
+	it("reports a shutdown retry if the viewer owner disconnects while Close fails", async () => {
+		const closing = Promise.withResolvers<void>();
+		const attempt = Promise.withResolvers<void>();
+		const { host, ui, unsubscribe } = await fixture({
+			composition: {
+				staticPreview: {
+					startGallery: async (...args) => {
+						const gallery = await startNodeGallery(...args);
+						const close = vi.fn<typeof gallery.close>(gallery.close).mockImplementationOnce(() => {
+							closing.resolve();
+							return attempt.promise;
+						});
+						return { ...gallery, close };
+					},
+				},
+			},
+		});
+		const { session } = host.runtime;
+		const { select } = viewerPicker(() => "Close viewer");
+		const notices = await observeTui(session, ui, select);
+		const client = host.active().connect("artefact-tool");
+		const { url } = await client.open({ viewer: "static", target: { kind: "gallery", scope: "session" } });
+		const pending = session.prompt("/artefacts close");
+		await expect(Promise.race([closing.promise.then(() => "closing"), pending])).resolves.toBe("closing");
+		client.dispose();
+		attempt.reject(new InertPreviewError("Listener close failed"));
+		await pending;
+		await session.prompt("/artefacts close");
+		expect(notices).toStrictEqual([
+			{ message: "Could not close the viewer. Pi will retry during shutdown.", type: "error" },
+			{ message: "No viewers available to close.", type: "info" },
+		]);
+		await host.runtime.newSession();
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
+		unsubscribe();
+	});
+
+	it("offers Close again for a failed listener and reports failed pin removal after the retry", async () => {
+		const { host, roots, ui, unsubscribe } = await fixture(viewerCleanupFailures());
+		const { session } = host.runtime;
+		const { select } = viewerPicker(() => "Close viewer");
+		const notices = await observeTui(session, ui, select);
+		const client = host.active().connect("artefact-tool");
+		const draft = await client.create(
+			{ format: "html", title: "Viewer cleanup", description: "", feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const { version } = await publishGalleryDispatch(client, draft.binding, "First version");
+		const { url } = await client.open({ viewer: "static", target: { kind: "version", ref: version.ref } });
+		await session.prompt("/artefacts close");
+		const response = await fetchLoopback(url);
+		await response.text();
+		expect({ status: response.status, notices }).toStrictEqual({
+			status: 200,
+			notices: [{ message: "Could not close the viewer. Retry /artefacts close.", type: "error" }],
+		});
+		await session.prompt("/artefacts close");
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
+		await session.prompt("/artefacts close");
+		const root = lastRoot(roots);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({ notices, refs: pins.records.map((pin) => pin.ref) }).toStrictEqual({
+			notices: [
+				{ message: "Could not close the viewer. Retry /artefacts close.", type: "error" },
+				{
+					message:
+						"Viewer closed, but cleanup failed. Restart Pi to release the store lease. Any remaining version pins need separate cleanup.",
+					type: "error",
+				},
+				{ message: "No viewers available to close.", type: "info" },
+			],
+			refs: [version.ref],
+		});
+		await host.runtime.newSession();
+		const next = lastRoot(roots);
+		const reaped = await next.run((scope) => new ActiveUses(next).fenced(scope, (fence) => fence.reap()));
+		expect(reaped.removed).toStrictEqual(pins.records);
+		unsubscribe();
+	});
+
+	it.each([false, true])("cancels and drains the accepted gallery search on Close with launch %s", async (launch) => {
+		const startup = await pendingGalleryStartupFixture();
+		const { client, session, payload } = startup;
+		const { select } = viewerPicker(() => "Close viewer");
+		startup.replaceTui(select);
+		startup.finishOpener.resolve();
+		const { url } = await client.open({ viewer: "static", target: { kind: "gallery", scope: "session" }, launch });
+		const request = Promise.allSettled([fetchLoopback(`${url}?query=Quokka`)]);
+		try {
+			await expect(Promise.race([payload.entered.then(() => "reading"), request])).resolves.toBe("reading");
+			const closing = session.prompt("/artefacts close");
+			await expect(Promise.race([startup.closing.then(() => "closing"), closing])).resolves.toBe("closing");
+			expect({ closed: startup.closed(), notices: startup.notices }).toStrictEqual({ closed: false, notices: [] });
+			payload.resume();
+			await closing;
+			const [read] = await startup.catalogue;
+			assert.ok(read?.status === "rejected");
+			expect(read.reason).toBeInstanceOf(LockCancelledError);
+			expect({
+				payloadReads: payload.payloadReads(),
+				closed: startup.closed(),
+				notices: startup.notices,
+				clientAborted: client.signal.aborted,
+			}).toStrictEqual({
+				payloadReads: 1,
+				closed: true,
+				notices: [{ message: "Viewer closed.", type: "info" }],
+				clientAborted: false,
+			});
+		} finally {
+			payload.resume();
+			await request;
+			startup.unsubscribe();
+		}
+	});
+
+	it("keeps a gallery open if the Pi branch changes during confirmation", async () => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const { prompts, select } = viewerPicker(() => {
+			session.sessionManager.appendMessage({ role: "user", content: "Advance the branch", timestamp: 2 });
+			return "Close viewer";
+		});
+		const notices = await observeTui(session, ui, select);
+		const client = host.active().connect("artefact-tool");
+		const { url } = await client.open({ viewer: "static", target: { kind: "gallery", scope: "global" } });
+		await session.prompt("/artefacts close");
+		const response = await fetchLoopback(url);
+		await response.text();
+		const label = `1. Port ${new URL(url).port} · Gallery (global)`;
+		expect({ prompts, notices, status: response.status }).toStrictEqual({
+			prompts: [{ title: "Choose a viewer to close", options: [label] }, viewerConfirmation(label)],
+			notices: [],
+			status: 200,
+		});
+		unsubscribe();
+	});
+
+	it("paginates open viewers and keeps the selected gallery on cancellation", async () => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const pages: string[][] = [];
+		const selections = [
+			() => "Next page",
+			() => "Previous page",
+			() => "Next page",
+			(options: readonly string[]) => options[0],
+			() => "Keep open",
+		];
+		const notices = await observeTui(session, ui, (_title, options) => {
+			pages.push(options);
+			const select = selections.shift();
+			assert.ok(select);
+			return Promise.resolve(select(options));
+		});
+		const client = host.active().connect("artefact-tool");
+		const galleries = await pMap(
+			Array.from({ length: 11 }, (_, index) => index),
+			() => client.open({ viewer: "static", target: { kind: "gallery", scope: "session" } }),
+			{ concurrency: 1 },
+		);
+		await session.prompt("/artefacts close");
+		const labels = galleries.map(({ url }, index) => `${index + 1}. Port ${new URL(url).port} · Gallery (session)`);
+		const first = [...labels.slice(0, 10), "Next page"];
+		const second = [...labels.slice(10), "Previous page"];
+		const last = galleries.at(-1);
+		assert.ok(last);
+		const response = await fetchLoopback(last.url);
+		await response.text();
+		expect({ pages, notices, status: response.status }).toStrictEqual({
+			pages: [first, second, first, second, ["Keep open", "Close viewer"]],
+			notices: [],
+			status: 200,
+		});
+		unsubscribe();
+	});
+
+	it("does not close the next viewer when the selected client disconnects during confirmation", async () => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const selected = host.active().connect("first-client");
+		const { select } = viewerPicker(() => {
+			selected.dispose();
+			return "Close viewer";
+		});
+		const notices = await observeTui(session, ui, select);
+		const request = { viewer: "static", target: { kind: "gallery", scope: "session" } };
+		await selected.open(request);
+		const { url } = await host.active().connect("second-client").open(request);
+		await session.prompt("/artefacts close");
+		const response = await fetchLoopback(url);
+		await response.text();
+		expect({ notices, status: response.status }).toStrictEqual({
+			notices: [{ message: "This viewer is no longer open.", type: "info" }],
+			status: 200,
+		});
+		unsubscribe();
 	});
 
 	it("hands off a gallery through the released Pi slash command without persisting a bearer", async () => {
