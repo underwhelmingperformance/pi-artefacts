@@ -12,16 +12,34 @@ const reviewLifecycle = "tests/browser/private-review-lifecycle.spec.ts";
 const reviewForm = ["tests/browser/private-review-form.spec.ts", reviewLifecycle];
 const reviewSpecs = [...reviewForm, reviewCommand];
 const reviewSessions = [reviewLifecycle, reviewCommand];
-const configurationSpecs = [
-	"tests/browser/gallery.spec.ts",
-	"tests/browser/app-data-grant.spec.ts",
-	"tests/browser/standalone-removal.spec.ts",
+const previewSpecs = [
+	...reviewSpecs,
+	"tests/browser/inert-preview.spec.ts",
+	"tests/browser/inert-rendition.spec.ts",
+	"tests/browser/locked-inert-preview.spec.ts",
+	"tests/browser/previous-source.spec.ts",
+	"tests/browser/source-highlighting.spec.ts",
+	"tests/browser/source-position.spec.ts",
+	"tests/browser/source-position-relocation.spec.ts",
 ];
+const appDataSpecs = ["tests/browser/app-data-grant.spec.ts", "tests/browser/standalone-removal.spec.ts"];
+const configurationSpecs = ["tests/browser/gallery.spec.ts", ...appDataSpecs];
 const nativeAuthoringSpecs = [...configurationSpecs, reviewCommand];
 
 const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/extension.ts", ["tests/browser/standalone-removal.spec.ts", reviewCommand]],
 	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions]],
+	["src/service/document-annotations.ts", reviewSessions],
+	["src/server/private-review-form-view.ts", reviewSpecs],
+	["src/server/rendition-review-bridge.ts", reviewSpecs],
+	["src/browser/rendition-text.ts", ["tests/browser/rendition-text.spec.ts"]],
+	["src/domain/review-text.ts", ["tests/browser/rendition-text.spec.ts"]],
+	["src/server/viewer-comments.ts", reviewSpecs],
+	["src/server/viewer-comment-input.ts", reviewSpecs],
+	["src/server/original-pin.ts", reviewForm],
+	["src/server/inert-preview.ts", [...previewSpecs, "tests/browser/gallery.spec.ts"]],
+	["src/server/node-inert-preview.ts", [...previewSpecs, "tests/browser/gallery.spec.ts"]],
+	["src/pi/app-data.ts", appDataSpecs],
 	["src/pi/artefact-gallery-command.ts", ["tests/browser/gallery.spec.ts"]],
 	["src/pi/artefact-configuration-command.ts", configurationSpecs],
 	["src/pi/native-authoring.ts", nativeAuthoringSpecs],
@@ -36,6 +54,63 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["tests/browser/private-review-command-terminal.ts", [reviewCommand]],
 ]);
 
+const pickingTests = [
+	"tests/server/rendition-messages",
+	"tests/server/viewer-frame-connection",
+	"tests/server/viewer-pick-session",
+];
+const earlierPinTests = ["tests/server/viewer-earlier-pins"];
+const reviewScriptTests = ["tests/server/rendition-messages", "tests/server/viewer"];
+const reviewScripts: ReadonlyMap<string, readonly string[]> = new Map([
+	["src/protocol/viewer-comments.ts", reviewScriptTests],
+	["src/browser/rendition-messages.ts", pickingTests],
+	["src/browser/rendition-text.ts", ["tests/server/rendition-messages"]],
+	["src/domain/review-text.ts", ["tests/export/static-html", "tests/server/viewer-comments.test.ts"]],
+	["src/browser/viewer-quote.ts", reviewScriptTests],
+	["src/browser/rendition-review-bridge.ts", pickingTests],
+	["src/browser/rendition-spotlight.ts", pickingTests],
+	["src/browser/review-pin-geometry.ts", pickingTests],
+	["src/browser/viewer-actions.ts", ["tests/server/viewer-actions"]],
+	["src/browser/viewer-add-submission.ts", ["tests/server/viewer-add-submission"]],
+	["src/browser/viewer-comment-reply.ts", ["tests/server/viewer-comment-reply", ...earlierPinTests]],
+	["src/browser/viewer-comments.ts", reviewScriptTests],
+	["src/browser/viewer-earlier-pins.ts", earlierPinTests],
+	["src/browser/viewer-earlier-pins-input.ts", earlierPinTests],
+	["src/browser/viewer-earlier-pins-state.ts", earlierPinTests],
+	["src/browser/viewer-element-picker.ts", pickingTests],
+	["src/browser/viewer-frame-connection.ts", pickingTests],
+	["src/browser/viewer-original-pin.ts", earlierPinTests],
+	["src/browser/viewer-pairing.ts", ["tests/server/viewer-pairing"]],
+	["src/browser/viewer-pick-session.ts", pickingTests],
+	["src/browser/viewer-pin-chooser.ts", pickingTests],
+	["src/browser/viewer-pin-pages.ts", pickingTests],
+]);
+const reviewSessionTests = [
+	"tests/pi/authoring-runtime-private-draft",
+	"tests/pi/native-authoring",
+	"tests/server/viewer-comments.test.ts",
+];
+const previewTests = [
+	"tests/server/inert-preview",
+	"tests/server/locked-inert-preview",
+	"tests/server/node-inert-preview",
+	"tests/server/published-inert-preview",
+	"tests/server/node-locked-preview-proxy",
+	"tests/server/node-locked-chromium-unavailable",
+	"tests/server/gallery",
+	"tests/server/viewer-comments.test.ts",
+	"tests/service/static-previews",
+	"tests/pi/authoring-runtime-open",
+	"tests/pi/native-authoring",
+	"tests/pi/artefact-tool",
+];
+const backupTests = ["tests/pi/native-authoring", "tests/service/app-data-service", "tests/storage/sqlite-app-data"];
+const appDataTests = [
+	...backupTests,
+	"tests/pi/artefact-data-tool",
+	"tests/pi/authoring-runtime-app-data-removal",
+	"tests/pi/authoring-runtime-published-content-usage",
+];
 const protectionTests = ["tests/storage/active-use", "tests/storage/retained-reference"];
 const authoringTests = [
 	"tests/pi/authoring-runtime",
@@ -48,6 +123,61 @@ const authoringTests = [
 	"tests/service/binding-operation-read",
 ];
 const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
+	["src/domain/app-data.ts", appDataTests],
+	["src/domain/app-data-backup.ts", backupTests],
+	["src/storage/app-data-backup.ts", backupTests],
+	["src/storage/app-data-store.ts", appDataTests],
+	["src/service/app-data-service.ts", appDataTests],
+	["src/pi/app-data.ts", appDataTests],
+	[
+		"src/pi/artefact-configuration-command.ts",
+		[
+			"tests/pi/native-authoring",
+			"tests/pi/native-catalogue",
+			"tests/pi/artefact-catalogue-command",
+			"tests/pi/capture-cleanup-command",
+			"tests/pi/published-content-usage-command",
+		],
+	],
+	[
+		"src/domain/pin-placement.ts",
+		[
+			"tests/domain/annotation-resolution",
+			"tests/export/rendition-targets",
+			"tests/service/document-annotations",
+			"tests/storage/sqlite-reviews",
+		],
+	],
+	["src/pi/exact-review-session.ts", reviewSessionTests],
+	[
+		"src/service/document-annotations.ts",
+		[...reviewSessionTests, "tests/server/private-review-form", "tests/service/document-annotations"],
+	],
+	[
+		"src/server/private-review-form-view.ts",
+		[
+			"tests/server/private-review-form",
+			"tests/server/node-private-review-form",
+			"tests/server/viewer-comment-input",
+			...reviewSessionTests,
+		],
+	],
+	["src/server/viewer-comments.ts", ["tests/server/viewer-comments.test.ts", "tests/server/node-inert-preview"]],
+	["src/server/viewer-comment-input.ts", ["tests/server/viewer-comment-input", "tests/server/viewer-comments.test.ts"]],
+	["src/server/original-pin.ts", ["tests/server/viewer-comments.test.ts", "tests/export/static-html"]],
+	["src/server/rendition-review-bridge.ts", ["tests/server/inert-preview", "tests/server/rendition-messages"]],
+	["src/server/inert-preview.ts", previewTests],
+	["src/server/node-inert-preview.ts", previewTests],
+	[
+		"tests/storage/review-queries.ts",
+		[
+			"tests/pi/native-authoring",
+			"tests/server/viewer-comments.test.ts",
+			"tests/service/document-annotations",
+			"tests/service/review-service",
+			"tests/storage/review-journals",
+		],
+	],
 	["src/storage/active-use-records.ts", protectionTests],
 	["src/storage/reference-snapshot.ts", protectionTests],
 	["src/storage/reference-protection.ts", protectionTests],
@@ -62,6 +192,9 @@ function moduleTests(inventory: readonly string[], path: string): string[] {
 }
 
 function matchingTests(inventory: readonly string[], target: string): string[] {
+	if (target.endsWith(".test.ts")) {
+		return inventory.filter((file) => file === target);
+	}
 	const singular = target.replace(/s$/u, "");
 	const prefixes = [singular, `${singular}s`];
 	return inventory.filter((file) =>
@@ -93,7 +226,24 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		for (const spec of specs ?? []) {
 			browser.add(spec);
 		}
-		const groups = sharedModules.get(path);
+		if (/^src\/server\/(?:viewer-view|viewer-theme|review-view)\.css$/u.test(path)) {
+			packed = true;
+			tests.add("tests/server/inert-preview.test.ts");
+			for (const spec of path === "src/server/review-view.css" ? reviewSpecs : previewSpecs) {
+				browser.add(spec);
+			}
+			continue;
+		}
+		const reviewScript = reviewScripts.get(path);
+		if (reviewScript) {
+			packed = true;
+			tests.add("tests/server/inert-preview.test.ts");
+			for (const spec of reviewSpecs) {
+				browser.add(spec);
+			}
+			browser.add("tests/browser/inert-preview.spec.ts");
+		}
+		const groups = reviewScript ?? sharedModules.get(path);
 		if (groups) {
 			for (const group of groups) {
 				const owners = matchingTests(inventory, group);
@@ -178,13 +328,6 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			packed = true;
 			tests.add(path);
 			tests.add("tests/server/inert-preview.test.ts");
-			if (/^src\/browser\/viewer-(?:add-submission|pairing|earlier-pins.*)\.ts$/u.test(path)) {
-				for (const spec of reviewSpecs) {
-					browser.add(spec);
-				}
-				browser.add("tests/browser/inert-preview.spec.ts");
-				continue;
-			}
 			allBrowser = true;
 			continue;
 		}

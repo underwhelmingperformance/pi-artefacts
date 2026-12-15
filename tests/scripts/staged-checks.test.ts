@@ -6,6 +6,16 @@ const sqliteTests = ["tests/storage/sqlite-publications.test.ts", "tests/storage
 const commandSpec = "tests/browser/private-review-command.spec.ts";
 const sessionSpecs = ["tests/browser/private-review-lifecycle.spec.ts", commandSpec];
 const reviewSpecs = ["tests/browser/private-review-form.spec.ts", ...sessionSpecs];
+const previewSpecs = [
+	...reviewSpecs,
+	"tests/browser/inert-preview.spec.ts",
+	"tests/browser/inert-rendition.spec.ts",
+	"tests/browser/locked-inert-preview.spec.ts",
+	"tests/browser/previous-source.spec.ts",
+	"tests/browser/source-highlighting.spec.ts",
+	"tests/browser/source-position.spec.ts",
+	"tests/browser/source-position-relocation.spec.ts",
+];
 const configurationSpecs = [
 	"tests/browser/gallery.spec.ts",
 	"tests/browser/app-data-grant.spec.ts",
@@ -36,6 +46,7 @@ const renditionChecks = {
 };
 const authoringTests = [
 	"tests/pi/authoring-runtime.test.ts",
+	"tests/pi/authoring-runtime-private-draft.test.ts",
 	"tests/pi/authoring-runtime-recovery-pages.test.ts",
 	"tests/pi/artefact-tool.test.ts",
 	"tests/pi/native-authoring.test.ts",
@@ -47,8 +58,50 @@ const authoringTests = [
 	"tests/service/binding-operation-read-rebuild.test.ts",
 ];
 const serviceTests = [...authoringTests, "tests/storage/capture-cleanup.test.ts"];
+const sessionTests = [
+	"tests/pi/authoring-runtime-private-draft.test.ts",
+	"tests/pi/native-authoring.test.ts",
+	"tests/server/viewer-comments.test.ts",
+];
+const configurationTests = [
+	"tests/pi/native-authoring.test.ts",
+	"tests/pi/native-catalogue.test.ts",
+	"tests/pi/artefact-catalogue-command.test.ts",
+	"tests/pi/capture-cleanup-command.test.ts",
+	"tests/pi/published-content-usage-command.test.ts",
+];
+const backupTests = [
+	"tests/pi/native-authoring.test.ts",
+	"tests/service/app-data-service.test.ts",
+	"tests/storage/sqlite-app-data.test.ts",
+];
+const appDataTests = [
+	...backupTests,
+	"tests/pi/artefact-data-tool.test.ts",
+	"tests/pi/authoring-runtime-app-data-removal.test.ts",
+	"tests/pi/authoring-runtime-published-content-usage.test.ts",
+];
+const viewerTests = [
+	"tests/server/inert-preview.test.ts",
+	"tests/server/rendition-messages.test.ts",
+	"tests/server/viewer-add-submission.test.ts",
+	"tests/server/viewer-comment-input.test.ts",
+	"tests/server/viewer-comment-reply.test.ts",
+	"tests/server/viewer-comments.test.ts",
+	"tests/server/viewer-earlier-pins.test.ts",
+	"tests/server/viewer-frame-connection.test.ts",
+	"tests/server/viewer-pairing.test.ts",
+	"tests/server/viewer-pick-session.test.ts",
+];
+const placementTests = [
+	"tests/domain/annotation-resolution.test.ts",
+	"tests/export/rendition-targets.test.ts",
+	"tests/service/document-annotations.test.ts",
+	"tests/storage/sqlite-reviews.test.ts",
+];
 const inventory = [
 	...serviceTests,
+	"tests/server/viewer-comments.test.ts",
 	"tests/storage/retained-references.test.ts",
 	...sqliteTests,
 	"tests/domain/binding-create.test.ts",
@@ -75,15 +128,6 @@ describe("staged checks", () => {
 				tests: ["src/domain/publication.ts", "tests/domain/publication.test.ts"],
 				browser: [],
 				packed: false,
-			},
-		},
-		{
-			change: "a compiled browser module",
-			diff: "M\0src/browser/viewer-pairing.ts\0",
-			expected: {
-				tests: ["src/browser/viewer-pairing.ts", "tests/server/inert-preview.test.ts"],
-				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
-				packed: true,
 			},
 		},
 		{
@@ -205,11 +249,9 @@ describe("staged checks", () => {
 			expected: { tests: [], browser: [commandSpec], packed: false },
 		},
 		...[
-			{ module: "exact-review-session", browser: sessionSpecs },
 			{ module: "private-review-commands", browser: sessionSpecs },
 			{ module: "native-review-draft-command", browser: sessionSpecs },
 			{ module: "native-viewer-review", browser: reviewSpecs },
-			{ module: "artefact-configuration-command", browser: configurationSpecs },
 			{ module: "native-authoring", browser: [...configurationSpecs, commandSpec] },
 			{ module: "unknown-review-bridge", browser: "all" },
 		].map(({ module, browser }) => ({
@@ -252,7 +294,7 @@ describe("staged checks", () => {
 			change: "the review session and its viewer",
 			diff: "M\0src/pi/exact-review-session.ts\0M\0tests/browser/private-review-form.spec.ts\0",
 			expected: {
-				tests: ["src/pi/exact-review-session.ts", "tests/pi/native-authoring.test.ts"],
+				tests: sessionTests,
 				browser: [...sessionSpecs, "tests/browser/private-review-form.spec.ts"],
 				packed: false,
 			},
@@ -380,6 +422,196 @@ describe("staged checks", () => {
 		},
 	])("selects the required suites for $change", ({ diff, expected }) => {
 		expect(selectChecks(diff, inventory)).toStrictEqual(expected);
+	});
+
+	it.each([
+		{
+			change: "the Pi configuration command",
+			diff: "M\0src/pi/artefact-configuration-command.ts\0",
+			expected: { tests: configurationTests, browser: configurationSpecs, packed: false },
+		},
+		{
+			change: "the application data backup and its storage",
+			diff: "M\0src/domain/app-data-backup.ts\0M\0src/storage/app-data-backup.ts\0",
+			expected: { tests: backupTests, browser: [], packed: false },
+		},
+		{
+			change: "shared application data",
+			diff: "M\0src/domain/app-data.ts\0M\0src/storage/app-data-store.ts\0M\0src/service/app-data-service.ts\0",
+			expected: { tests: appDataTests, browser: [], packed: false },
+		},
+		{
+			change: "the Pi application data workflows",
+			diff: "M\0src/pi/app-data.ts\0",
+			expected: { tests: appDataTests, browser: configurationSpecs.slice(1), packed: false },
+		},
+		{
+			change: "the exact review session",
+			diff: "M\0src/pi/exact-review-session.ts\0",
+			expected: { tests: sessionTests, browser: sessionSpecs, packed: false },
+		},
+		{
+			change: "pin placement",
+			diff: "M\0src/domain/pin-placement.ts\0",
+			expected: { tests: placementTests, browser: [], packed: false },
+		},
+		{
+			change: "the annotation service",
+			diff: "M\0src/service/document-annotations.ts\0",
+			expected: {
+				tests: [
+					...sessionTests,
+					"tests/server/private-review-form.test.ts",
+					"tests/service/document-annotations.test.ts",
+				],
+				browser: sessionSpecs,
+				packed: false,
+			},
+		},
+		{
+			change: "review queries",
+			diff: "M\0tests/storage/review-queries.ts\0",
+			expected: {
+				tests: [
+					"tests/pi/native-authoring.test.ts",
+					"tests/server/viewer-comments.test.ts",
+					"tests/service/document-annotations.test.ts",
+					"tests/service/review-service.test.ts",
+					"tests/storage/review-journals.test.ts",
+				],
+				browser: [],
+				packed: false,
+			},
+		},
+		...["src/browser/viewer-comments.ts", "src/browser/viewer-quote.ts", "src/protocol/viewer-comments.ts"].map(
+			(path) => ({
+				change: path,
+				diff: `A\0${path}\0`,
+				expected: {
+					tests: viewerTests,
+					browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+					packed: true,
+				},
+			}),
+		),
+		{
+			change: "the rendition bridge before text selection",
+			diff: "M\0src/server/rendition-review-bridge.ts\0",
+			expected: {
+				tests: ["tests/server/inert-preview.test.ts", "tests/server/rendition-messages.test.ts"],
+				browser: reviewSpecs,
+				packed: false,
+			},
+		},
+		{
+			change: "text selection in the rendition",
+			diff: "A\0src/browser/rendition-text.ts\0A\0src/domain/review-text.ts\0",
+			expected: {
+				tests: [
+					"tests/server/inert-preview.test.ts",
+					"tests/server/rendition-messages.test.ts",
+					"tests/export/static-html.test.ts",
+					"tests/server/viewer-comments.test.ts",
+					"tests/domain/review-text.test.ts",
+				],
+				browser: ["tests/browser/rendition-text.spec.ts", ...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				packed: true,
+			},
+		},
+		...["viewer-add-submission", "viewer-pairing", "viewer-earlier-pins"].map((module) => ({
+			change: module,
+			diff: `M\0src/browser/${module}.ts\0`,
+			expected: {
+				tests: ["tests/server/inert-preview.test.ts", `tests/server/${module}.test.ts`],
+				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				packed: true,
+			},
+		})),
+		...["rendition-messages", "viewer-element-picker", "viewer-pin-chooser", "viewer-pin-pages"].map((module) => ({
+			change: module,
+			diff: `A\0src/browser/${module}.ts\0`,
+			expected: {
+				tests: [
+					"tests/server/inert-preview.test.ts",
+					"tests/server/rendition-messages.test.ts",
+					"tests/server/viewer-frame-connection.test.ts",
+					"tests/server/viewer-pick-session.test.ts",
+				],
+				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				packed: true,
+			},
+		})),
+		...[
+			{ sheet: "viewer-view", browser: previewSpecs },
+			{ sheet: "viewer-theme", browser: previewSpecs },
+			{ sheet: "review-view", browser: reviewSpecs },
+		].map(({ sheet, browser }) => ({
+			change: sheet,
+			diff: `A\0src/server/${sheet}.css\0`,
+			expected: {
+				tests: ["tests/server/inert-preview.test.ts"],
+				browser,
+				packed: true,
+			},
+		})),
+		{
+			change: "the original pin viewer and route",
+			diff: "A\0src/browser/viewer-original-pin.ts\0A\0src/server/original-pin.ts\0",
+			expected: {
+				tests: [
+					"tests/server/inert-preview.test.ts",
+					"tests/server/viewer-earlier-pins.test.ts",
+					"tests/server/viewer-comments.test.ts",
+					"tests/export/static-html.test.ts",
+				],
+				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				packed: true,
+			},
+		},
+		...["src/protocol/unrecognised.ts", "src/server/unrecognised.css", "package.json"].map((path) => ({
+			change: path,
+			diff: `M\0${path}\0`,
+			expected: { tests: "all", browser: "all", packed: true },
+		})),
+	])("checks the affected workflows for $change", ({ diff, expected }) => {
+		const available = [
+			...new Set([
+				...configurationTests,
+				...appDataTests,
+				...sessionTests,
+				...placementTests,
+				...viewerTests,
+				"tests/domain/review-text.test.ts",
+				"tests/export/static-html.test.ts",
+				"tests/server/private-review-form.test.ts",
+				"tests/service/review-service.test.ts",
+				"tests/storage/review-journals.test.ts",
+				"tests/storage/unrelated.test.ts",
+			]),
+		].toSorted();
+		expect(selectChecks(diff, available)).toStrictEqual(expected);
+	});
+
+	it("checks ordinary preview after a failed Chromium launch when the viewer changes", () => {
+		const tests = [
+			"tests/server/inert-preview.test.ts",
+			"tests/server/locked-inert-preview.test.ts",
+			"tests/server/node-inert-preview.test.ts",
+			"tests/server/published-inert-preview.test.ts",
+			"tests/server/node-locked-preview-proxy.test.ts",
+			"tests/server/node-locked-chromium-unavailable.test.ts",
+			"tests/server/gallery.test.ts",
+			"tests/server/viewer-comments.test.ts",
+			"tests/service/static-previews.test.ts",
+			"tests/pi/authoring-runtime-open.test.ts",
+			"tests/pi/native-authoring.test.ts",
+			"tests/pi/artefact-tool.test.ts",
+		];
+		expect(selectChecks("M\0src/server/inert-preview.ts\0", tests)).toStrictEqual({
+			tests,
+			browser: [...previewSpecs, "tests/browser/gallery.spec.ts"],
+			packed: false,
+		});
 	});
 
 	it("adds direct coverage to the tests for both callers of a shared reference module", () => {
