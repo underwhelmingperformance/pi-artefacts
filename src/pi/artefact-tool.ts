@@ -7,7 +7,6 @@ import type {
 import type { ReadonlyDeep } from "type-fest";
 
 import type { CallOptions, Failure, OperationId, ReadSnapshot, Scope } from "../api/types.ts";
-import { decodeWireFiles } from "../api/wire-files.ts";
 import { encodeWireReadSnapshot } from "../api/wire-read.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError } from "../domain/binding-create.ts";
@@ -38,6 +37,7 @@ import {
 	validateArtefactToolInput,
 	validateArtefactToolOutput,
 } from "./artefact-tool-schema.ts";
+import type { ArtefactToolInput } from "./artefact-tool-schema.ts";
 import type { AdmittedGalleryLaunch, AuthoringClient, GalleryLaunchResult } from "./authoring-runtime.ts";
 import { resolveToolOperationKey } from "./tool-operation-identity.ts";
 import type { ToolOperationScope } from "./tool-operation-identity.ts";
@@ -202,7 +202,12 @@ function resultOf(value: unknown, toolCallId: string, scope?: ToolOperationScope
 	};
 }
 
-function successResult(action: unknown, value: unknown, toolCallId: string, scope: ToolOperationScope): ToolResult {
+function successResult(
+	action: ArtefactToolInput["action"],
+	value: unknown,
+	toolCallId: string,
+	scope: ToolOperationScope,
+): ToolResult {
 	try {
 		return resultOf({ schemaVersion: 1, ok: true, action, value }, toolCallId, scope);
 	} catch (error) {
@@ -214,21 +219,6 @@ function galleryOpenValue(scope: Scope, launch: GalleryLaunchResult | "not-reque
 	return launch === "opened"
 		? { kind: "gallery", launch }
 		: { kind: "gallery", launch, instruction: galleryLaunchInstruction(scope) };
-}
-
-function requestedGalleryScope(fields: ReadonlyMap<string, unknown>): Scope | undefined {
-	if (fields.get("action") !== "open") {
-		return undefined;
-	}
-	const target = dataFields(fields.get("target"));
-	if (target.get("kind") !== "gallery") {
-		return undefined;
-	}
-	const scope = target.get("scope");
-	if (scope !== "session" && scope !== "workspace" && scope !== "global") {
-		throw new InputValidationError("Invalid gallery scope");
-	}
-	return scope;
 }
 
 function encodeBoundedRead(snapshot: ReadonlyDeep<ReadSnapshot>) {
@@ -252,112 +242,56 @@ function encodeBoundedRead(snapshot: ReadonlyDeep<ReadSnapshot>) {
 	});
 }
 
+function invalidAction(_input: never): never {
+	throw new InputValidationError("Invalid artefact action");
+}
+
 async function invokeAuthoring(
 	client: Readonly<ArtefactToolClient>,
-	fields: ReadonlyMap<string, unknown>,
+	input: ReadonlyDeep<ReturnType<typeof validateArtefactToolInput>>,
 	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
 ): Promise<unknown> {
 	const options: CallOptions = mutation.signal === undefined ? {} : { signal: mutation.signal };
-	switch (fields.get("action")) {
+	switch (input.action) {
 		case "create": {
-			return client.create(
-				{
-					format: fields.get("format"),
-					title: fields.get("title"),
-					description: fields.get("description"),
-					feedback: "pi",
-				},
-				mutation,
-			);
+			const { action: _action, operation_id: _operationId, ...request } = input;
+			return client.create({ ...request, feedback: "pi" }, mutation);
 		}
 		case "attach": {
-			return client.attach({ ref: fields.get("ref"), mode: fields.get("mode"), feedback: "pi" }, mutation);
+			const { action: _action, operation_id: _operationId, ...request } = input;
+			return client.attach({ ...request, feedback: "pi" }, mutation);
 		}
 		case "checkout": {
-			return client.checkout(
-				{
-					bindingId: fields.get("bindingId"),
-					expectedBindingGeneration: fields.get("expectedBindingGeneration"),
-					ref: fields.get("ref"),
-				},
-				mutation,
-			);
+			const { action: _action, operation_id: _operationId, ...request } = input;
+			return client.checkout(request, mutation);
 		}
 		case "versions": {
-			return client.versions(
-				{
-					artefactId: fields.get("artefactId"),
-					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
-					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
-				},
-				options,
-			);
+			const { action: _action, ...request } = input;
+			return client.versions(request, options);
 		}
 		case "list": {
-			return client.list(
-				{
-					scope: fields.get("scope"),
-					...(fields.has("query") ? { query: fields.get("query") } : {}),
-					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
-					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
-				},
-				options,
-			);
+			const { action: _action, ...request } = input;
+			return client.list(request, options);
 		}
 		case "publish": {
-			return client.publish(
-				{
-					bindingId: fields.get("bindingId"),
-					expectedBindingGeneration: fields.get("expectedBindingGeneration"),
-					versionDescription: fields.get("versionDescription"),
-					source: fields.get("source"),
-					...(fields.has("base_version") ? { base_version: fields.get("base_version") } : {}),
-					...(fields.has("app_data") ? { appData: fields.get("app_data") } : {}),
-					...(fields.has("title") ? { title: fields.get("title") } : {}),
-				},
-				mutation,
-			);
+			const { action: _action, operation_id: _operationId, app_data: appData, ...request } = input;
+			return client.publish(Object.hasOwn(input, "app_data") ? { ...request, appData } : request, mutation);
 		}
 		case "open": {
-			return client.open(
-				{
-					target: fields.get("target"),
-					viewer: fields.get("viewer"),
-					...(fields.has("launch") ? { launch: fields.get("launch") } : {}),
-				},
-				options,
-			);
+			const { action: _action, ...request } = input;
+			return client.open(request, options);
 		}
 		case "read": {
-			return encodeBoundedRead(
-				await client.read(
-					{
-						target: fields.get("target"),
-						...(fields.has("paths") ? { paths: fields.get("paths") } : {}),
-						...(fields.has("limitBytes") ? { limitBytes: fields.get("limitBytes") } : {}),
-					},
-					options,
-				),
-			);
+			const { action: _action, ...request } = input;
+			return encodeBoundedRead(await client.read(request, options));
 		}
 		case "bindings": {
-			return client.bindingsPage(
-				{
-					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
-					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
-				},
-				options,
-			);
+			const { action: _action, ...request } = input;
+			return client.bindingsPage(request, options);
 		}
 		case "operations": {
-			return client.operationsPage(
-				{
-					...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
-					...(fields.has("limit") ? { limit: fields.get("limit") } : {}),
-					...(fields.has("status") ? { status: fields.get("status") } : {}),
-				},
-				options,
-			);
+			const { action: _action, ...request } = input;
+			return client.operationsPage(request, options);
 		}
 		case "operation": {
 			return client.operation(mutation.operationId, options);
@@ -366,7 +300,7 @@ async function invokeAuthoring(
 			return client.reconcile(mutation.operationId, options);
 		}
 		default: {
-			throw new InputValidationError("Invalid artefact action");
+			return invalidAction(input);
 		}
 	}
 }
@@ -401,26 +335,19 @@ export function registerArtefactTool(
 			} = {};
 			try {
 				// Pi's tool_call hooks may replace arguments after its initial schema validation.
-				validateArtefactToolInput(params);
-				const fields = new Map(dataFields(params));
-				const galleryScope = requestedGalleryScope(fields);
-				if (galleryScope !== undefined) {
-					recovery.galleryScope = galleryScope;
-				}
-				if (fields.get("action") === "publish") {
-					const source = dataFields(fields.get("source"));
-					if (source.get("kind") === "files") {
-						fields.set("source", { kind: "files", files: decodeWireFiles(source.get("files")) });
-					}
+				const input = validateArtefactToolInput(params);
+				const { action } = input;
+				if (action === "open" && input.target.kind === "gallery") {
+					recovery.galleryScope = input.target.scope;
 				}
 				if (signal?.aborted === true) {
 					throw new ArtefactToolCancelledError();
 				}
 				const { scope, client } = options.resolve(ctx);
 				recovery.scope = scope;
-				const action = fields.get("action");
-				if (galleryScope !== undefined) {
-					if (fields.get("launch") !== true) {
+				const { galleryScope } = recovery;
+				if (action === "open" && galleryScope !== undefined) {
+					if (!Object.hasOwn(input, "launch") || input.launch !== true) {
 						return successResult(action, galleryOpenValue(galleryScope, "not-requested"), toolCallId, scope);
 					}
 					const gallery = client.admitGalleryLaunch(galleryScope, signal === undefined ? {} : { signal });
@@ -430,18 +357,20 @@ export function registerArtefactTool(
 					gallery.accept(launch);
 					return result;
 				}
-				if (action === "create" || action === "attach" || action === "checkout" || action === "publish") {
+				if (
+					action === "create" ||
+					action === "attach" ||
+					action === "checkout" ||
+					action === "publish" ||
+					action === "operation" ||
+					action === "reconcile"
+				) {
 					({ operationId: recovery.operationId } = resolveToolOperationKey(scope, {
 						toolCallId,
-						...(fields.has("operation_id") ? { operation_id: fields.get("operation_id") } : {}),
-					}));
-				} else if (action === "operation" || action === "reconcile") {
-					({ operationId: recovery.operationId } = resolveToolOperationKey(scope, {
-						toolCallId,
-						operation_id: fields.get("operation_id"),
+						...(Object.hasOwn(input, "operation_id") ? { operation_id: input.operation_id } : {}),
 					}));
 				}
-				const value = await invokeAuthoring(client, fields, {
+				const value = await invokeAuthoring(client, input, {
 					...(recovery.operationId === undefined ? {} : { operationId: recovery.operationId }),
 					...(signal === undefined ? {} : { signal }),
 				});

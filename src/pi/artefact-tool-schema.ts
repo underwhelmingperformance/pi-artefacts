@@ -1,3 +1,5 @@
+import { types } from "node:util";
+
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 
 import { decodeWireFiles } from "../api/wire-files.ts";
@@ -21,22 +23,61 @@ type Schema =
 			readonly additionalProperties: false;
 	  };
 
+type ObjectSchema = Extract<Schema, { type: "object" }>;
+
+type Fields<Value> = { [Key in keyof Value]: Value[Key] };
+
+type ObjectValue<Definition extends ObjectSchema> = {
+	readonly [Key in Definition["required"][number]]: SchemaValue<Definition["properties"][Key]>;
+} & {
+	readonly [Key in Exclude<keyof Definition["properties"], Definition["required"][number]>]?: SchemaValue<
+		Definition["properties"][Key]
+	>;
+};
+
+type SchemaValue<Definition extends Schema> = Definition extends {
+	readonly anyOf: readonly (infer Branch extends Schema)[];
+}
+	? SchemaValue<Branch>
+	: Definition extends { readonly enum: readonly (infer Value)[] }
+		? Value
+		: Definition extends { readonly type: "string" }
+			? string
+			: Definition extends { readonly type: "integer" }
+				? number
+				: Definition extends { readonly type: "array"; readonly items: infer Item extends Schema }
+					? readonly SchemaValue<Item>[]
+					: Definition extends ObjectSchema
+						? Fields<ObjectValue<Definition>>
+						: unknown;
+
 const text: Schema = { type: "string", maxLength: 65_536 };
 const label: Schema = { type: "string", maxLength: 4096 };
-export const literal = (...values: readonly (string | number | boolean)[]): Schema => ({ enum: values });
-export const union = (...schemas: readonly Schema[]): Schema => ({ anyOf: schemas });
+export const literal = <const Value extends string | number | boolean>(...values: readonly Value[]) => ({
+	enum: values,
+});
+export const union = <const Branches extends readonly Schema[]>(...schemas: Branches) => ({ anyOf: schemas });
 const array = (items: Schema): Schema => ({ type: "array", items, maxItems: 10_000 });
-export const object = (properties: Readonly<Record<string, Schema>>, optional: readonly string[] = []): Schema => ({
-	type: "object",
-	properties,
-	required: Object.keys(properties).filter((key) => !optional.includes(key)),
-	additionalProperties: false,
-});
-export const id = (kind: string): Schema => ({
-	type: "string",
-	maxLength: 64,
-	pattern: `^${kind}_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
-});
+export function object<
+	const Properties extends Readonly<Record<string, Schema>>,
+	Optional extends keyof Properties & string = never,
+>(properties: Properties, optional: readonly Optional[] = []) {
+	const excluded: ReadonlySet<string> = new Set(optional);
+	return {
+		type: "object",
+		properties,
+		required: Object.keys(properties).filter(
+			(key): key is Exclude<keyof Properties & string, Optional> => !excluded.has(key),
+		),
+		additionalProperties: false,
+	} as const;
+}
+export const id = (kind: string) =>
+	({
+		type: "string",
+		maxLength: 64,
+		pattern: `^${kind}_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
+	}) as const;
 const operationId = id("operation");
 const catalogueText: Schema = { type: "string", maxLength: 1024 };
 const catalogueScopes = ["session", "workspace", "global"] as const;
@@ -82,12 +123,13 @@ const fileInfo = object({
 	bytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
 	sha256,
 });
-const fileArray = (items: Schema, minItems = 0): Schema => ({
-	type: "array",
-	items,
-	minItems,
-	maxItems: DEFAULT_FILE_INPUT_LIMITS.files,
-});
+const fileArray = <const Item extends Schema>(items: Item, minItems = 0) =>
+	({
+		type: "array",
+		items,
+		minItems,
+		maxItems: DEFAULT_FILE_INPUT_LIMITS.files,
+	}) as const;
 const wireContent = union(
 	object({ kind: literal("utf8"), text: { type: "string", maxLength: DEFAULT_FILE_INPUT_LIMITS.versionBytes } }),
 	object({
@@ -316,6 +358,8 @@ export const artefactToolParameters = {
 		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
 	),
 };
+export type ArtefactToolInput = SchemaValue<typeof artefactToolParameters>;
+
 const bindingItems = object(
 	{ items: { type: "array", items: binding, maxItems: RECOVERY_PAGE_LIMIT }, nextCursor: cursor },
 	["nextCursor"],
@@ -413,9 +457,12 @@ function codePointLengthWithin(value: string, maximum: number, minimum = 0): boo
 	return length >= minimum;
 }
 
-export function matches(schema: Schema, value: unknown): boolean {
+function matchesSchema(schema: Schema, value: unknown, rejectProxies: boolean): boolean {
+	if (rejectProxies && types.isProxy(value)) {
+		return false;
+	}
 	if ("anyOf" in schema) {
-		return schema.anyOf.some((branch) => matches(branch, value));
+		return schema.anyOf.some((branch) => matchesSchema(branch, value, rejectProxies));
 	}
 	if ("enum" in schema) {
 		return schema.enum.some((entry) => entry === value);
@@ -444,7 +491,10 @@ export function matches(schema: Schema, value: unknown): boolean {
 				return false;
 			}
 			const items = arrayValues(value, schema.maxItems);
-			return items.length >= (schema.minItems ?? 0) && items.every((item) => matches(schema.items, item));
+			return (
+				items.length >= (schema.minItems ?? 0) &&
+				items.every((item) => matchesSchema(schema.items, item, rejectProxies))
+			);
 		}
 		case "object": {
 			if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -455,7 +505,7 @@ export function matches(schema: Schema, value: unknown): boolean {
 				schema.required.every((key) => fields.has(key)) &&
 				[...fields].every(([key, field]) => {
 					const property = Object.hasOwn(schema.properties, key) ? schema.properties[key] : undefined;
-					return property !== undefined && matches(property, field);
+					return property !== undefined && matchesSchema(property, field, rejectProxies);
 				})
 			);
 		}
@@ -465,10 +515,60 @@ export function matches(schema: Schema, value: unknown): boolean {
 	}
 }
 
-export function validateArtefactToolInput(value: unknown): void {
-	validateInput(() => {
-		if (!matches(artefactToolParameters, value)) {
+export function matches(schema: Schema, value: unknown): boolean {
+	return matchesSchema(schema, value, false);
+}
+
+function isArtefactToolInput(value: unknown): value is ArtefactToolInput {
+	return matchesSchema(artefactToolParameters, value, true);
+}
+
+export function validateArtefactToolInput(value: unknown) {
+	return validateInput(() => {
+		if (!isArtefactToolInput(value)) {
 			throw new InputValidationError("Invalid artefact tool arguments");
+		}
+		switch (value.action) {
+			case "attach":
+			case "checkout": {
+				return { ...value, ref: { ...value.ref } };
+			}
+			case "open": {
+				const { target } = value;
+				return { ...value, target: target.kind === "version" ? { ...target, ref: { ...target.ref } } : { ...target } };
+			}
+			case "read": {
+				const { target } = value;
+				const input = {
+					...value,
+					target: target.kind === "version" ? { ...target, ref: { ...target.ref } } : { ...target },
+				};
+				return Object.hasOwn(value, "paths") && value.paths !== undefined
+					? { ...input, paths: [...value.paths] }
+					: input;
+			}
+			case "publish": {
+				const { source: publicationSource } = value;
+				return {
+					...value,
+					source:
+						publicationSource.kind === "draft"
+							? { ...publicationSource }
+							: { kind: publicationSource.kind, files: decodeWireFiles(publicationSource.files) },
+				};
+			}
+			case "bindings":
+			case "create":
+			case "list":
+			case "operation":
+			case "operations":
+			case "reconcile":
+			case "versions": {
+				return { ...value };
+			}
+			default: {
+				throw new InputValidationError("Invalid artefact action");
+			}
 		}
 	});
 }

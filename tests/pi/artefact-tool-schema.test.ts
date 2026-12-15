@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, expectTypeOf, it } from "vitest";
 
+import type { WireFileInput } from "../../src/api/types.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import {
 	artefactToolOutputSchema,
@@ -9,6 +10,7 @@ import {
 	validateArtefactToolInput,
 	validateArtefactToolOutput,
 } from "../../src/pi/artefact-tool-schema.ts";
+import type { ArtefactToolInput } from "../../src/pi/artefact-tool-schema.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 
 const operationId = "operation_11800000-0000-8000-8000-000000000001";
@@ -87,6 +89,54 @@ describe("artefact tool portable schemas", () => {
 		const value = await loadSdkPublicExport("typebox", "./value");
 		assert.ok(hasCheck(value));
 		state.check = value.Check;
+	});
+
+	it("distinguishes publication sources and optional fields in the wire input", () => {
+		expectTypeOf<{
+			readonly action: "publish";
+			readonly bindingId: string;
+			readonly expectedBindingGeneration: string;
+			readonly versionDescription: string;
+			readonly source:
+				| { readonly kind: "draft"; readonly draftId: string }
+				| { readonly kind: "files"; readonly files: readonly WireFileInput[] };
+			readonly base_version?: number;
+			readonly title?: string;
+			readonly app_data?: boolean;
+			readonly operation_id?: string;
+		}>().toEqualTypeOf<Extract<ArtefactToolInput, { action: "publish" }>>();
+	});
+
+	it("detaches the validated version from the caller's input", () => {
+		const ref = { artefactId, version: 1 };
+		const input = validateArtefactToolInput({ action: "read", target: { kind: "version", ref } });
+		ref.version = 2;
+		expect(input).toStrictEqual({ action: "read", target: { kind: "version", ref: { artefactId, version: 1 } } });
+	});
+
+	it("captures gallery fields even when the caller supplies a disguised Map", () => {
+		const target = { kind: "gallery", scope: "session" };
+		const disguised = Object.assign(new Map(), target);
+		Object.setPrototypeOf(disguised, Object.prototype);
+		expect(validateArtefactToolInput({ action: "open", target: disguised, viewer: "static" })).toStrictEqual({
+			action: "open",
+			target,
+			viewer: "static",
+		});
+	});
+
+	it("rejects nested proxies before dispatch can read different values", () => {
+		const ref = new Proxy(
+			{ artefactId, version: 1 },
+			{
+				get(): never {
+					throw new Error("Unexpected property read");
+				},
+			},
+		);
+		expect(() => {
+			validateArtefactToolInput({ action: "read", target: { kind: "version", ref } });
+		}).toThrow(InputValidationError);
 	});
 
 	it.each([
