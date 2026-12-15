@@ -27,7 +27,22 @@ const renditionChecks = {
 	],
 	packed: false,
 };
+const authoringTests = [
+	"tests/pi/authoring-runtime.test.ts",
+	"tests/pi/authoring-runtime-recovery-pages.test.ts",
+	"tests/pi/artefact-tool.test.ts",
+	"tests/pi/native-authoring.test.ts",
+	"tests/pi/native-catalogue.test.ts",
+	"tests/pi/capture-cleanup-command.test.ts",
+	"tests/pi/artefact-data-tool.test.ts",
+	"tests/pi/artefact-catalogue-command.test.ts",
+	"tests/service/binding-operation-reads.test.ts",
+	"tests/service/binding-operation-read-rebuild.test.ts",
+];
+const serviceTests = [...authoringTests, "tests/storage/capture-cleanup.test.ts"];
 const inventory = [
+	...serviceTests,
+	"tests/storage/retained-references.test.ts",
 	...sqliteTests,
 	"tests/domain/binding-create.test.ts",
 	"tests/storage/publication-namespace.test.ts",
@@ -37,7 +52,6 @@ const inventory = [
 	"tests/storage/kernel-lock-failure-traversal.test.ts",
 	"tests/storage/runtime-lease.test.ts",
 	"tests/storage/store-root.test.ts",
-	"tests/pi/native-authoring.test.ts",
 ];
 
 describe("staged checks", () => {
@@ -220,14 +234,32 @@ describe("staged checks", () => {
 			},
 		},
 		{
-			change: "shared Pi and service wiring",
-			diff: "M\0src/pi/authoring-runtime.ts\0M\0src/service/authoring-service.ts\0",
+			change: "the shared authoring service",
+			diff: "M\0src/service/authoring-service.ts\0",
+			expected: { tests: serviceTests, browser: [], packed: false },
+		},
+		{
+			change: "the Pi runtime",
+			diff: "M\0src/pi/authoring-runtime.ts\0",
 			expected: {
-				tests: ["src/pi/authoring-runtime.ts", "tests/pi/native-authoring.test.ts", "src/service/authoring-service.ts"],
+				tests: authoringTests,
 				browser: [],
 				packed: false,
 			},
 		},
+		...["active-use-records", "reference-snapshot", "reference-protection"].map((module) => ({
+			change: `shared version protection in ${module}`,
+			diff: `M\0src/storage/${module}.ts\0`,
+			expected: {
+				tests: [
+					"tests/storage/active-use-process.test.ts",
+					"tests/storage/active-uses.test.ts",
+					"tests/storage/retained-references.test.ts",
+				],
+				browser: [],
+				packed: false,
+			},
+		})),
 		{
 			change: "a module without tests in its own directory",
 			diff: "M\0src/storage/draft-owner-corroboration.ts\0",
@@ -279,6 +311,26 @@ describe("staged checks", () => {
 		},
 	])("selects the required suites for $change", ({ diff, expected }) => {
 		expect(selectChecks(diff, inventory)).toStrictEqual(expected);
+	});
+
+	it("adds direct coverage to the tests for both callers of a shared reference module", () => {
+		const direct = "tests/storage/reference-snapshot.test.ts";
+		expect(selectChecks("M\0src/storage/reference-snapshot.ts\0", [...inventory, direct])).toStrictEqual({
+			tests: [
+				"tests/storage/active-use-process.test.ts",
+				"tests/storage/active-uses.test.ts",
+				"tests/storage/retained-references.test.ts",
+				direct,
+			],
+			browser: [],
+			packed: false,
+		});
+	});
+
+	it("runs all suites if the tests for a shared module are missing", () => {
+		expect(selectChecks("M\0src/storage/reference-snapshot.ts\0", ["tests/storage/active-uses.test.ts"])).toStrictEqual(
+			{ tests: "all", browser: "all", packed: true },
+		);
 	});
 
 	it.each(["copy-attachment", "binding-create", "reference-attachment", "publication"])(

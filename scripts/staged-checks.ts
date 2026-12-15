@@ -12,7 +12,30 @@ const reviewTerminalSpecs: ReadonlyMap<string, string> = new Map([
 	["tests/browser/private-review-command-terminal.ts", "tests/browser/private-review-command.spec.ts"],
 ]);
 
+const protectionTests = ["tests/storage/active-use", "tests/storage/retained-reference"];
+const authoringTests = [
+	"tests/pi/authoring-runtime",
+	"tests/pi/artefact-tool",
+	"tests/pi/native-authoring",
+	"tests/pi/native-catalogue",
+	"tests/pi/capture-cleanup-command",
+	"tests/pi/artefact-data-tool",
+	"tests/pi/artefact-catalogue-command",
+	"tests/service/binding-operation-read",
+];
+const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
+	["src/storage/active-use-records.ts", protectionTests],
+	["src/storage/reference-snapshot.ts", protectionTests],
+	["src/storage/reference-protection.ts", protectionTests],
+	["src/pi/authoring-runtime.ts", authoringTests],
+	["src/service/authoring-service.ts", [...authoringTests, "tests/storage/capture-cleanup"]],
+]);
+
 const complete: Checks = { tests: "all", browser: "all", packed: true };
+
+function moduleTests(inventory: readonly string[], path: string): string[] {
+	return matchingTests(inventory, path.replace(/^src\//u, "tests/").replace(/\.ts$/u, ""));
+}
 
 function matchingTests(inventory: readonly string[], target: string): string[] {
 	const singular = target.replace(/s$/u, "");
@@ -40,6 +63,22 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			return complete;
 		}
 		if (/^(?:[^/]+\.md|docs\/.*\.md)$/u.test(path)) {
+			continue;
+		}
+		const groups = sharedModules.get(path);
+		if (groups) {
+			for (const group of groups) {
+				const owners = matchingTests(inventory, group);
+				if (owners.length === 0) {
+					return complete;
+				}
+				for (const file of owners) {
+					tests.add(file);
+				}
+			}
+			for (const file of moduleTests(inventory, path)) {
+				tests.add(file);
+			}
 			continue;
 		}
 		if (path === "scripts/check-staged.ts" || path === "scripts/staged-checks.ts") {
@@ -164,8 +203,7 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			continue;
 		}
 		if (/^src\/(?:storage|domain)\/.*\.ts$/u.test(path)) {
-			const target = path.replace(/^src\//u, "tests/").replace(/\.ts$/u, "");
-			const direct = matchingTests(inventory, target);
+			const direct = moduleTests(inventory, path);
 			for (const file of direct.length > 0 ? direct : [path]) {
 				tests.add(file);
 			}

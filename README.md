@@ -190,8 +190,10 @@ with a frozen lockfile. Run `pnpm install` in each worktree first.
 
 The hook checks formatting and Markdown. For code changes it also builds the project, checks types, runs the linter and
 selects tests. Changes to the shared database worker run the SQLite suites. Storage and domain modules use matching test
-files when available. Vitest follows imports for other modules. The hook also runs changed tests and selects browser,
-native and package checks by path. Deletions, renames and unrecognised inputs run all suites.
+files when available. The Pi runtime, authoring service and shared reference modules also run the suites for their
+direct callers. The hook selects preview and review tests for HTML renderer changes. Vitest follows imports when no more
+specific rule applies. The hook runs changed tests and selects browser, native and package checks by path. Deletions,
+renames and unrecognised inputs run all suites.
 
 At feature completion run `pnpm check` for all unit and integration tests and static checks. Exercise the affected
 browser workflows with `pnpm test:browser` and check changes to the installed extension or its build outputs with
