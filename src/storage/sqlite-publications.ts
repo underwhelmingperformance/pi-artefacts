@@ -751,11 +751,28 @@ export class SqlitePublications {
 		}
 	}
 
+	#operationLookup() {
+		return this.#database.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ?");
+	}
+
 	read(operation: OperationKey): StoredOperation | undefined {
-		const row = this.#database
-			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ?")
-			.get(this.#key(operation));
+		const row = this.#operationLookup().get(this.#key(operation));
 		return row && this.#checkedReceipt(row);
+	}
+
+	readBatch(operations: readonly OperationKey[]): readonly StoredOperation[] {
+		return this.#transaction("read", () => {
+			const lookup = this.#operationLookup();
+			const records: StoredOperation[] = [];
+			for (const operation of operations) {
+				const row = lookup.get(this.#key(operation));
+				if (!row) {
+					break;
+				}
+				records.push(this.#checkedReceipt(row));
+			}
+			return records;
+		});
 	}
 
 	#checkedReceipt(row: Row): StoredOperation {

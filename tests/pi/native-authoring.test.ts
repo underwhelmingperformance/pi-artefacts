@@ -60,7 +60,6 @@ import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { appDataEvidence } from "../storage/app-data-evidence.ts";
-import { observePublications } from "../storage/publication-evidence.ts";
 import { reviewRecords } from "../storage/review-queries.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { pauseVersionPage } from "./authoring-read-failure-fixture.ts";
@@ -1228,6 +1227,7 @@ function mismatchedBackupStageRead(field: "dev" | "ino") {
 function observeAuthorityQueries(
 	root: StoreRoot,
 	hooks: {
+		readonly projection?: (scope: LockScope, kinds: readonly string[]) => Promise<void> | void;
 		readonly selected?: () => Promise<void> | void;
 		readonly advances?: (scope: LockScope) => Promise<void> | void;
 	},
@@ -1235,8 +1235,17 @@ function observeAuthorityQueries(
 	const publications = root.publications.bind(root);
 	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
 		const database = publications(scope);
+		const projection = database.readBatch.bind(database);
 		const selected = database.publishedReference.bind(database);
 		const advances = database.committedPredecessors.bind(database);
+		database.readBatch = async (...args) => {
+			const result = await projection(...args);
+			await hooks.projection?.(
+				scope,
+				result.map((record) => record.kind),
+			);
+			return result;
+		};
 		database.publishedReference = async (...args) => {
 			const result = await selected(...args);
 			await hooks.selected?.();
@@ -1301,35 +1310,41 @@ function pauseBindingDirectoryAdmission() {
 	return { inspection, paused, resume, reads, drained: () => drained, artefactDirectoryIo };
 }
 
-function pauseBindingRead(root: StoreRoot, kind: "projection" | "advances", skip = 0) {
+function pauseBindingRead(root: StoreRoot, kind: "projection" | "advances") {
 	const inspection = new AsyncLocalStorage<boolean>();
 	const reading = Promise.withResolvers<void>();
 	const resumeRead = Promise.withResolvers<void>();
 	const closing = Promise.withResolvers<void>();
 	const resumeClose = Promise.withResolvers<void>();
-	const reads: number[] = [];
-	const drained: number[] = [];
-	const pause = async (scope: LockScope) => {
+	type Query = "selected" | "advances" | readonly string[];
+	const reads: Query[] = [];
+	const drained: Query[] = [];
+	const pause = async (scope: LockScope, query: Query) => {
 		if (inspection.getStore() !== true) {
 			return;
 		}
-		const index = reads.length;
-		reads.push(index);
-		if (index < skip) {
-			return;
-		}
+		reads.push(query);
 		reading.resolve();
 		await resumeRead.promise;
 		void root.track(scope, async () => {
 			closing.resolve();
 			await resumeClose.promise;
-			drained.push(index);
+			drained.push(query);
 		});
 	};
 	if (kind === "projection") {
-		observePublications(root, { afterRead: pause });
+		const record = (query: "selected" | "advances") => () => {
+			if (inspection.getStore() === true) {
+				reads.push(query);
+			}
+		};
+		observeAuthorityQueries(root, {
+			projection: pause,
+			selected: record("selected"),
+			advances: record("advances"),
+		});
 	} else {
-		observeAuthorityQueries(root, { advances: pause });
+		observeAuthorityQueries(root, { advances: (scope) => pause(scope, "advances") });
 	}
 	return { inspection, reading, resumeRead, closing, resumeClose, reads, drained };
 }
@@ -5175,7 +5190,7 @@ describe("native Pi authoring", () => {
 			resumeClose.resolve();
 			await Promise.all([running, rebuilt]);
 		}
-		expect({ reads, drained }).toStrictEqual({ reads: [0], drained: [0] });
+		expect({ reads, drained }).toStrictEqual({ reads: ["advances"], drained: ["advances"] });
 		await expect(root.locks.probe(fence)).resolves.toBe("free");
 		expect({ notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
 			notifications: [],
@@ -5218,10 +5233,7 @@ describe("native Pi authoring", () => {
 		value.unsubscribe();
 	});
 
-	it.each([
-		{ record: "create", skip: 0 },
-		{ record: "publish", skip: 1 },
-	])("drains the initial projection $record receipt on app data inspection revocation", async ({ skip }) => {
+	it("drains the initial projection receipt batch on app data inspection revocation", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		const value = await fixture();
 		const { host, roots } = value;
@@ -5232,15 +5244,14 @@ describe("native Pi authoring", () => {
 		const { inspection, reading, resumeRead, closing, resumeClose, reads, drained } = pauseBindingRead(
 			root,
 			"projection",
-			skip,
 		);
+		const fence = join(root.paths.locks, "operations.lock");
 		const running = inspection.run(true, () => session.prompt(inspectionCommand(binding)));
 		let rebuilt = Promise.resolve();
 		try {
 			await expect(Promise.race([reading.promise.then(() => "reading"), running.then(() => "finished")])).resolves.toBe(
 				"reading",
 			);
-			const fence = join(root.paths.locks, "operations.lock");
 			rebuilt = host.active().rebuild();
 			expect(client.signal.aborted).toBe(false);
 			await expect(root.locks.probe(fence)).resolves.toBe("held");
@@ -5254,9 +5265,10 @@ describe("native Pi authoring", () => {
 			resumeClose.resolve();
 			await Promise.all([running, rebuilt]);
 		}
+		await expect(root.locks.probe(fence)).resolves.toBe("free");
 		expect({ reads, drained, notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
-			reads: Array.from({ length: skip + 1 }, (_, index) => index),
-			drained: [skip],
+			reads: [["create", "publish"]],
+			drained: [["create", "publish"]],
 			notifications: [],
 			messages: [],
 			errors: [],

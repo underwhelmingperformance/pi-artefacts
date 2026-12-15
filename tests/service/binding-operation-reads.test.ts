@@ -51,15 +51,15 @@ describe("committed binding operation reads", () => {
 			const primary = new Error("Instance-local operation read failure");
 			const calls: string[] = [];
 			const controlled = new BindingOperationReads(root, publications, undefined, {
-				read: () => {
+				readBatch: () => {
 					calls.push("controlled");
 					return Promise.reject(primary);
 				},
 			});
 			const other = new BindingOperationReads(root, publications, undefined, {
-				read: (operation, scope) => {
+				readBatch: (operations, scope) => {
 					calls.push("other");
-					return namespace.read(operation, scope);
+					return namespace.readBatch(operations, scope);
 				},
 			});
 			const native = new BindingOperationReads(root, publications);
@@ -79,8 +79,8 @@ describe("committed binding operation reads", () => {
 				const publications = new Publications(root, new PublicationProtocol());
 				const calls: OperationKey[] = [];
 				const reader = {
-					read: (operation: OperationKey) => {
-						calls.push(operation);
+					readBatch: (operations: readonly OperationKey[]) => {
+						calls.push(...operations);
 						return Promise.reject(new Error("Unexpected operation read with invalid limits"));
 					},
 				};
@@ -168,7 +168,7 @@ describe("committed binding operation reads", () => {
 			const record = await storedRecord(root, operation);
 			assert.ok(record.kind === "publish");
 			const reader = new BindingOperationReads(root, new Publications(root, new PublicationProtocol()), undefined, {
-				read: () => Promise.resolve({ ...record, requestDigest: "d".repeat(64) }),
+				readBatch: () => Promise.resolve([{ ...record, requestDigest: "d".repeat(64) }]),
 			});
 			const selection = { bindingId: record.binding.id, signal: new AbortController().signal };
 			await expect(

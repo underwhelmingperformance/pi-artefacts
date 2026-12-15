@@ -523,6 +523,10 @@ class PublicationQueries {
 		return this.#send<"read">(() => ({ query: { method: "read", args } }));
 	}
 
+	readBatch(...args: Queries["readBatch"]["args"]): Promise<Result<"readBatch">> {
+		return this.#send<"readBatch">(() => ({ query: { method: "readBatch", args } }));
+	}
+
 	bindingCreation(...args: Queries["bindingCreation"]["args"]): Promise<Result<"bindingCreation">> {
 		return this.#send<"bindingCreation">(() => ({ query: { method: "bindingCreation", args } }));
 	}

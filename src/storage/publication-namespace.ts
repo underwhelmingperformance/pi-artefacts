@@ -106,6 +106,15 @@ export class PublicationNamespace {
 		return receipt;
 	}
 
+	/** Returns the prefix before the first missing receipt so the caller can report earlier failures first. */
+	async readBatch(operations: readonly OperationKey[], scope: LockScope): Promise<readonly StoredOperation[]> {
+		const records = await this.#root.publications(scope).readBatch(operations);
+		for (const record of records) {
+			this.#verifyRecord(record);
+		}
+		return records;
+	}
+
 	#verifyRecord(record: StoredOperation): void {
 		if (record.kind === "capture-cleanup" && Buffer.byteLength(JSON.stringify(record)) > this.#limits.recordBytes) {
 			throw new CaptureCleanupRecordLimitError(this.#limits.recordBytes);

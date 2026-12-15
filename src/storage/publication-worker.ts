@@ -110,6 +110,7 @@ const dispatch: Dispatch = {
 	fail: (store, query) => store.fail(...query.args),
 	recordRegistry: (store, query) => store.recordRegistry(...query.args),
 	read: (store, query) => store.read(...query.args),
+	readBatch: (store, query) => store.readBatch(...query.args),
 	bindingCreation: (store, query) => store.bindingCreation(...query.args),
 	bindingChanges: (store, query) => store.bindingChanges(...query.args),
 	recoveryReceipts: (store, query) => store.recoveryReceipts(...query.args),

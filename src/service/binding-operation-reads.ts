@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import pMap from "p-map";
+
 import type { BindingSnapshot, Generation, OperationOrigin } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { PublicationConflictError, PublicationFailedError } from "../domain/publication.ts";
@@ -31,6 +33,8 @@ export interface CommittedBindingOperation {
 	readonly initialArtefact?: InitialArtefact;
 }
 
+type BindingOperationInput = Pick<CommittedBindingOperation, "operation" | "kind">;
+
 interface CommittedPublicationEvidence {
 	readonly origin: OperationOrigin;
 	readonly requestDigest: string;
@@ -55,13 +59,13 @@ export class BindingOperationUncommittedError extends Error {
 export class BindingOperationReads {
 	readonly #root: StoreRoot;
 	readonly #publications: Readonly<Pick<Publications, "operation">>;
-	readonly #namespace: Readonly<Pick<PublicationNamespace, "read">>;
+	readonly #namespace: Readonly<Pick<PublicationNamespace, "readBatch">>;
 
 	constructor(
 		root: StoreRoot,
 		publications: Readonly<Pick<Publications, "operation">>,
 		limits: PublicationOperationLimits = DEFAULT_PUBLICATION_OPERATION_LIMITS,
-		namespace?: Readonly<Pick<PublicationNamespace, "read">>,
+		namespace?: Readonly<Pick<PublicationNamespace, "readBatch">>,
 	) {
 		const parsedLimits = parsePublicationOperationLimits(limits);
 		this.#root = root;
@@ -80,7 +84,62 @@ export class BindingOperationReads {
 		admission: LockScope,
 		consumer?: BindingProjectionSelection | Pick<LockScope, "signal">,
 	): Promise<CommittedBindingOperation | undefined> {
-		const input = validateInput((): { operation: OperationKey; kind: CommittedBindingOperation["kind"] } => {
+		const input = this.#input(value);
+		return this.#root.track(admission, async () => {
+			const [fact] = await this.#read([input], admission, consumer);
+			return fact;
+		});
+	}
+
+	readBatch(
+		values: readonly unknown[],
+		admission: LockScope,
+		consumer?: BindingProjectionSelection | Pick<LockScope, "signal">,
+	): Promise<readonly (CommittedBindingOperation | undefined)[]> {
+		const inputs = values.map((value) => this.#input(value));
+		return this.#root.track(admission, () => this.#read(inputs, admission, consumer));
+	}
+
+	#read(
+		inputs: readonly BindingOperationInput[],
+		admission: LockScope,
+		consumer: BindingProjectionSelection | Pick<LockScope, "signal"> | undefined,
+	): Promise<readonly (CommittedBindingOperation | undefined)[]> {
+		const operations = inputs.map((input) => input.operation);
+		const selection = consumer !== undefined && "bindingId" in consumer ? consumer : undefined;
+		return runIoScope(async (scope) => {
+			const facts = (records: readonly StoredOperation[]) =>
+				pMap(
+					inputs,
+					(input, index) => {
+						scope.signal?.throwIfAborted();
+						consumer?.signal?.throwIfAborted();
+						const record = records[index];
+						if (!record) {
+							throw new PublicationOperationMissingError();
+						}
+						return this.#fact(
+							record,
+							input.kind,
+							(publication) =>
+								selection === undefined
+									? this.#publication(input.operation, scope, consumer)
+									: this.#selectedPublication(publication, scope, selection.signal),
+							selection?.bindingId,
+						);
+					},
+					{ concurrency: 1 },
+				);
+			if (selection !== undefined) {
+				return this.#withRecords(operations, scope, selection.signal, facts);
+			}
+			const records = await this.#withRecords(operations, scope, consumer?.signal, (stored) => stored);
+			return facts(records);
+		}, admission.signal);
+	}
+
+	#input(value: unknown): BindingOperationInput {
+		return validateInput((): BindingOperationInput => {
 			const fields = fixedDataFields(value, [["operation", "kind"]]);
 			const operation = parseOperationKey(fields.get("operation"));
 			const kind = fields.get("kind");
@@ -92,23 +151,6 @@ export class BindingOperationReads {
 			}
 			return { operation, kind };
 		});
-		const selection = consumer !== undefined && "bindingId" in consumer ? consumer : undefined;
-		return this.#root.track(admission, () =>
-			runIoScope(async (scope): Promise<CommittedBindingOperation | undefined> => {
-				if (selection !== undefined) {
-					return this.#withRecord(input.operation, scope, selection.signal, (record) =>
-						this.#fact(
-							record,
-							input.kind,
-							(publication) => this.#selectedPublication(publication, scope, selection.signal),
-							selection.bindingId,
-						),
-					);
-				}
-				const record = await this.#withRecord(input.operation, scope, consumer?.signal, (stored) => stored);
-				return this.#fact(record, input.kind, () => this.#publication(input.operation, scope, consumer));
-			}, admission.signal),
-		);
 	}
 
 	async #fact(
@@ -196,25 +238,11 @@ export class BindingOperationReads {
 		return { origin, requestDigest, result };
 	}
 
-	async #requireRecord(
-		operation: OperationKey,
-		scope: LockScope,
-		signal?: Readonly<AbortSignal>,
-	): Promise<StoredOperation> {
-		signal?.throwIfAborted();
-		const record = await this.#namespace.read(operation, scope);
-		signal?.throwIfAborted();
-		if (!record) {
-			throw new PublicationOperationMissingError();
-		}
-		return record;
-	}
-
-	async #withRecord<Output>(
-		operation: OperationKey,
+	async #withRecords<Output>(
+		operations: readonly OperationKey[],
 		admission: LockScope,
 		signal: Readonly<AbortSignal> | undefined,
-		use: (record: StoredOperation) => Output | Promise<Output>,
+		use: (records: readonly StoredOperation[]) => Output | Promise<Output>,
 	): Promise<Output> {
 		const lock = await this.#root.locks.acquire(
 			join(this.#root.paths.locks, "operations.lock"),
@@ -222,7 +250,12 @@ export class BindingOperationReads {
 		);
 		const [result] = await Promise.allSettled([
 			Promise.try(() =>
-				lock.run(async (child) => use(await this.#requireRecord(operation, child, signal)), admission.signal),
+				lock.run(async (child) => {
+					signal?.throwIfAborted();
+					const records = await this.#namespace.readBatch(operations, child);
+					signal?.throwIfAborted();
+					return use(records);
+				}, admission.signal),
 			),
 		]);
 		const [closed] = await Promise.allSettled([Promise.try(() => lock.close())]);

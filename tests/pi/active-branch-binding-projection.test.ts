@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import pMap from "p-map";
 import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
@@ -16,6 +17,7 @@ import type { PiRegistryReference } from "../../src/pi/registry-reference.ts";
 import { BindingOperationReads, BindingOperationUncommittedError } from "../../src/service/binding-operation-reads.ts";
 import type { CommittedBindingOperation } from "../../src/service/binding-operation-reads.ts";
 import { errorCause, ForeignRuntimeAdmissionError, LeaseClosedError } from "../../src/storage/errors.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { PublicationOperationMissingError } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
@@ -69,17 +71,22 @@ function readSequence(
 	steps: readonly ((
 		fact: CommittedBindingOperation,
 	) => CommittedBindingOperation | Promise<CommittedBindingOperation>)[],
-): Readonly<Pick<BindingOperationReads, "read">> {
+): Readonly<Pick<BindingOperationReads, "readBatch">> {
 	let index = 0;
 	return {
-		read: async (input, scope) => {
-			const fact = await reads.read(input, scope);
-			const step = steps[index++];
-			if (step === undefined) {
-				throw new Error("Unexpected canonical read");
-			}
-			return step(fact);
-		},
+		readBatch: (inputs, scope) =>
+			pMap(
+				inputs,
+				async (input) => {
+					const fact = await reads.read(input, scope);
+					const step = steps[index++];
+					if (step === undefined) {
+						throw new Error("Unexpected canonical read");
+					}
+					return step(fact);
+				},
+				{ concurrency: 1 },
+			),
 	};
 }
 
@@ -195,6 +202,71 @@ describe("pi active-branch binding projection", () => {
 				bindings: [projectedFact(checked), projectedFact(attached), projectedFact(copied)],
 				inheritedSources: [],
 			});
+		});
+	});
+
+	it.each(["selected", "all"] as const)(
+		"projects %s bindings under one operations lock for a short branch",
+		async (mode) => {
+			const native = new KernelLocks();
+			const acquired: string[] = [];
+			await withReferenceStore(
+				async (root) => {
+					const fixture = projectionFixture(root);
+					const first = await fixture.create();
+					const other = await fixture.create();
+					const published = await fixture.publish(first.facts.successorBinding);
+					const selection = {
+						selected: { bindingId: first.facts.successorBinding.id, signal: new AbortController().signal },
+						all: undefined,
+					};
+					const bindings = {
+						selected: [projectedFact(published)],
+						all: [projectedFact(published), projectedFact(other)],
+					};
+					const branch = captureBranch(fixture.manager);
+					acquired.length = 0;
+					const projection = await root.run((scope) => fixture.projector.project(branch, scope, selection[mode]));
+					const locks = acquired.filter((path) => path.endsWith("/operations.lock"));
+					expect({ locks, projection }).toStrictEqual({
+						locks: [join(root.paths.locks, "operations.lock")],
+						projection: {
+							sessionId: branch.sessionId,
+							leafId: branch.leafId,
+							bindings: bindings[mode],
+							inheritedSources: [],
+						},
+					});
+				},
+				{
+					locks: {
+						probe: (path) => native.probe(path),
+						acquire: (path, options) => {
+							acquired.push(path);
+							return native.acquire(path, options);
+						},
+					},
+				},
+			);
+		},
+	);
+
+	it("checks duplicate references across batches before applying a publication", async () => {
+		await withReferenceStore(async (root) => {
+			const fixture = projectionFixture(root);
+			const created = await fixture.create();
+			for (let repeat = 0; repeat < 64; repeat += 1) {
+				fixture.manager.appendCustomEntry(referenceType(created.reference), created.reference);
+			}
+			const published = await fixture.publish(created.facts.successorBinding);
+			await expect(fixture.project()).resolves.toStrictEqual({
+				sessionId: fixture.manager.getSessionId(),
+				leafId: fixture.manager.getLeafId(),
+				bindings: [projectedFact(published)],
+				inheritedSources: [],
+			});
+			removeAttachment(root, published.facts.operation);
+			await expect(fixture.project()).rejects.toStrictEqual(new PublicationOperationMissingError());
 		});
 	});
 
@@ -494,6 +566,17 @@ describe("pi active-branch binding projection", () => {
 		});
 	});
 
+	it("reports a reserved operation before a missing receipt later in the branch", async () => {
+		await withReferenceStore(async (root) => {
+			const fixture = projectionFixture(root);
+			const reserved = await fixture.create();
+			const missing = await fixture.create();
+			await reserveOperation(root, reserved.facts);
+			removeAttachment(root, missing.facts.operation);
+			await expect(fixture.project()).rejects.toStrictEqual(new BindingOperationUncommittedError("pending"));
+		});
+	});
+
 	it("rejects a reserved allocation as noncommitted", async () => {
 		await withReferenceStore(async (root) => {
 			const fixture = projectionFixture(root);
@@ -507,9 +590,7 @@ describe("pi active-branch binding projection", () => {
 		await withReferenceStore(async (root) => {
 			const fixture = projectionFixture(root);
 			await fixture.create();
-			const projector = new PiActiveBranchBindingProjection(root, {
-				read: async (input, scope) => change(await fixture.reads.read(input, scope)),
-			});
+			const projector = new PiActiveBranchBindingProjection(root, readSequence(fixture.reads, [change]));
 			await expect(root.run((scope) => projector.project(captureBranch(fixture.manager), scope))).rejects.toStrictEqual(
 				new PiBindingProjectionError("fact"),
 			);
@@ -520,12 +601,12 @@ describe("pi active-branch binding projection", () => {
 		await withReferenceStore(async (root) => {
 			const fixture = projectionFixture(root);
 			const created = await fixture.create();
-			const projector = new PiActiveBranchBindingProjection(root, {
-				read: async (input, scope) => {
-					const fact = await fixture.reads.read(input, scope);
-					return { ...fact, origin: { ...fact.origin, anchorEntryId: created.entryId } };
-				},
-			});
+			const projector = new PiActiveBranchBindingProjection(
+				root,
+				readSequence(fixture.reads, [
+					(fact) => ({ ...fact, origin: { ...fact.origin, anchorEntryId: created.entryId } }),
+				]),
+			);
 			await expect(root.run((scope) => projector.project(captureBranch(fixture.manager), scope))).rejects.toStrictEqual(
 				new PiBindingProjectionError("fact"),
 			);

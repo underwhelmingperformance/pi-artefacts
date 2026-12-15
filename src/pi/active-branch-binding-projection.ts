@@ -93,9 +93,9 @@ function checkedFact(
 /** A read of captured getBranch() ancestry, not a grant of authority after any asynchronous branch change. */
 export class PiActiveBranchBindingProjection {
 	readonly #root: StoreRoot;
-	readonly #reads: Readonly<Pick<BindingOperationReads, "read">>;
+	readonly #reads: Readonly<Pick<BindingOperationReads, "readBatch">>;
 
-	constructor(root: StoreRoot, reads: Readonly<Pick<BindingOperationReads, "read">>) {
+	constructor(root: StoreRoot, reads: Readonly<Pick<BindingOperationReads, "readBatch">>) {
 		this.#root = root;
 		this.#reads = reads;
 	}
@@ -105,10 +105,6 @@ export class PiActiveBranchBindingProjection {
 		admission: LockScope,
 		selection?: BindingProjectionSelection,
 	): Promise<PiBranchBindingProjection> {
-		const read = (reference: PiRegistryReference, scope: LockScope) => {
-			const input = { kind: reference.kind, operation: reference.operation };
-			return selection === undefined ? this.#reads.read(input, scope) : this.#reads.read(input, scope, selection);
-		};
 		const { sessionId, leafId } = branch;
 		const entries = branch.entries.map((entry) => ({
 			id: entry.id,
@@ -119,6 +115,9 @@ export class PiActiveBranchBindingProjection {
 					? readRegistryReference(entry.customType, entry.data)
 					: undefined,
 		}));
+		const inputs = entries.flatMap(({ reference }) =>
+			reference ? [{ kind: reference.kind, operation: reference.operation }] : [],
+		);
 		return this.#root.track(admission, () =>
 			runIoScope(async (scope) => {
 				scope.signal?.throwIfAborted();
@@ -133,6 +132,22 @@ export class PiActiveBranchBindingProjection {
 				if (parentId !== undefined) {
 					throw new PiBindingProjectionError("ancestry");
 				}
+				const batchSize = 32;
+				let offset = 0;
+				let batch: readonly (CommittedBindingOperation | undefined)[] = [];
+				const read = async () => {
+					const index = offset % batchSize;
+					if (index === 0) {
+						const next = inputs.slice(offset, offset + batchSize);
+						batch = await this.#reads.readBatch(next, scope, selection);
+						if (batch.length !== next.length) {
+							throw new PiBindingProjectionError("fact");
+						}
+					}
+					selection?.signal.throwIfAborted();
+					offset += 1;
+					return batch[index];
+				};
 				await pMap(
 					entries,
 					async (entry) => {
@@ -141,7 +156,7 @@ export class PiActiveBranchBindingProjection {
 							throw new PiBindingProjectionError("ancestry");
 						}
 						const { reference } = entry;
-						const fact = reference && (await read(reference, scope));
+						const fact = reference && (await read());
 						scope.signal?.throwIfAborted();
 						if (reference !== undefined && fact !== undefined) {
 							checkedFact(reference, fact, earlier, sessionId);
