@@ -201,6 +201,11 @@ suites. Install Chromium before making changes that require browser tests.
 tests. Run `pnpm test:package` to check the installed package and `pnpm test:browser` for the full browser suite.
 `pnpm format` formats project files.
 
+These checks run locally. The test harness gives Pi and Chromium temporary profiles and excludes personal settings and
+credentials from the test environment. Chromium uses a mock Keychain on macOS. The browser tests use full Chromium in
+headless mode because the headless shell keeps the background tab focused when a test switches tabs. Reserve isolated
+Linux environments for explicit offline and distribution checks.
+
 Vitest uses one shared 120-second test timeout. Individual tests use controlled clocks and readiness barriers, with no
 elapsed-time assertions or timeout overrides. Child-process fixtures register cleanup with Vitest so the harness
 terminates and drains owned processes when a test finishes. Native interface tests also require a C11 compiler (`CC`, or

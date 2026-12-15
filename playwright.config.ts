@@ -17,6 +17,6 @@ export default defineConfig({
 		headless: true,
 		serviceWorkers: "block",
 		viewport: { width: 800, height: 600 },
-		launchOptions: executablePath === undefined ? {} : { executablePath },
+		launchOptions: executablePath === undefined ? { channel: "chromium" } : { executablePath },
 	},
 });
