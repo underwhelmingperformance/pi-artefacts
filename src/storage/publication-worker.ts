@@ -2,12 +2,15 @@ import { DatabaseSync } from "node:sqlite";
 import { parentPort } from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 
+import type { BindingSnapshot } from "../api/types.ts";
+import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { PublicationConflictError } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import { PublicationCursorError } from "./publication-pages.ts";
 import type { Approval, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
+import type { PublicationGate } from "./publications.ts";
 import { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError } from "./version-pages.ts";
 
@@ -17,6 +20,20 @@ function approved(port: Readonly<MessagePort>, request: Approval): boolean {
 	// Only the database thread waits. No other request may run inside this transaction.
 	Atomics.wait(decision, 0, 0);
 	return Atomics.load(decision, 0) === 1;
+}
+
+function authority(
+	port: Readonly<MessagePort>,
+	binding: BindingSnapshot,
+): Pick<PublicationGate, "eligible" | "validate"> {
+	return {
+		eligible(candidate) {
+			return !approved(port, { status: "predecessor", candidate });
+		},
+		validate(origin) {
+			return approved(port, { status: "authorise", origin, binding }) ? binding : undefined;
+		},
+	};
 }
 
 function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
@@ -48,17 +65,16 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 		case "versions": {
 			return store.versions(...query.args);
 		}
+		case "reserveCheckout": {
+			return store.reserveCheckout(...query.args);
+		}
+		case "commitCheckout": {
+			const [reservation] = query.args;
+			return store.commitCheckout(reservation, authority(port, reservation.expectedBinding));
+		}
 		case "commit": {
 			const [capture] = query.args;
-			return store.commit(capture, {
-				eligible(candidate) {
-					return !approved(port, { status: "predecessor", candidate });
-				},
-				validate(origin) {
-					const { binding } = capture;
-					return approved(port, { status: "authorise", origin, binding }) ? binding : undefined;
-				},
-			});
+			return store.commit(capture, authority(port, capture.binding));
 		}
 		default: {
 			throw new TypeError("Unknown publication database operation", { cause: query satisfies never });
@@ -73,6 +89,9 @@ function failed(error: Readonly<Error>): DatabaseResponse<never> {
 	if (error instanceof InputLimitError) {
 		const { limit, maximum, actual } = error;
 		return { status: "failed", kind: "limit", limit, maximum, actual, error };
+	}
+	if (error instanceof BindingCheckoutConflictError) {
+		return { status: "failed", kind: `checkout-${error.kind}`, error };
 	}
 	if (error instanceof PublicationConflictError) {
 		return { status: "failed", kind: error.kind, error };

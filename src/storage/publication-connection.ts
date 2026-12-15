@@ -3,11 +3,13 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { MessageChannel, Worker } from "node:worker_threads";
 
+import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { parsePublicationScope, PublicationConflictError } from "../domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, DEFAULT_STORAGE_MODEL_LIMITS } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
+import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import { errorCause, StorageIoError } from "./errors.ts";
 import { KernelLocks } from "./kernel-lock.ts";
 import type { KernelLockProvider } from "./kernel-lock.ts";
@@ -71,6 +73,12 @@ function failure(reply: Extract<DatabaseResponse<never>, { status: "failed" }>, 
 		}
 		case "database": {
 			return new StorageIoError(path, error);
+		}
+		case "checkout-operation": {
+			return new BindingCheckoutConflictError("operation", { cause: error });
+		}
+		case "checkout-binding": {
+			return new BindingCheckoutConflictError("binding", { cause: error });
 		}
 		case "generation":
 		case "head":
@@ -198,7 +206,7 @@ export class PublicationConnection implements AsyncDisposable {
 			}
 			if (reply.status === "failed") {
 				const cause = failure(reply, this.#path);
-				if (denied && reply.kind !== "generation") {
+				if (denied && reply.kind !== "generation" && reply.kind !== "checkout-binding") {
 					response.reject(
 						new AggregateError([denied, cause], "Publication authority and rollback failed", { cause: denied }),
 					);
@@ -236,6 +244,37 @@ export class PublicationConnection implements AsyncDisposable {
 
 	commit(capture: Queries["commit"]["args"][0], gate: Authority): Promise<Result<"commit">> {
 		return this.#request<Result<"commit">>({ method: "commit", args: [capture] }, gate);
+	}
+
+	reserveCheckout(input: Queries["reserveCheckout"]["args"][0]): Promise<Result<"reserveCheckout">> {
+		return Promise.try(() =>
+			this.#request<Result<"reserveCheckout">>({
+				method: "reserveCheckout",
+				args: [decodeBindingCheckoutRecord(input)],
+			}),
+		);
+	}
+
+	commitCheckout(
+		input: Queries["commitCheckout"]["args"][0],
+		gate: Omit<Authority, "validate"> & Pick<BindingCheckoutGate, "validate">,
+	): Promise<Result<"commitCheckout">> {
+		return Promise.try(() => {
+			const reservation = decodeBindingCheckoutRecord(input);
+			return this.#request<Result<"commitCheckout">>(
+				{ method: "commitCheckout", args: [reservation] },
+				{
+					get revision() {
+						return gate.revision;
+					},
+					get signal() {
+						return gate.signal;
+					},
+					eligible: (candidate) => gate.eligible(candidate),
+					validate: (origin) => gate.validate(origin, reservation.workspaceId),
+				},
+			);
+		});
 	}
 
 	recordRegistry(...args: Queries["recordRegistry"]["args"]): Promise<Result<"recordRegistry">> {

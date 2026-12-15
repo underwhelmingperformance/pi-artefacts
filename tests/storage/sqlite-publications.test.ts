@@ -11,8 +11,10 @@ import type { ReadonlyDeep } from "type-fest";
 import { describe, expect, it } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
-import type { BindingSnapshot, VersionInfo } from "../../src/api/types.ts";
+import type { BindingSnapshot, OperationOrigin, VersionInfo } from "../../src/api/types.ts";
+import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
@@ -29,6 +31,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
 import { PublicationConnection } from "../../src/storage/publication-connection.ts";
+import type { CommittedPredecessor } from "../../src/storage/publication-namespace.ts";
 import { PublicationCursorError } from "../../src/storage/publication-pages.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
@@ -92,6 +95,36 @@ function proposal(current: BindingSnapshot = binding, base = current.selectedVer
 			libraryBundleId: owned.bundleDigest,
 			sha256: inventory.digest,
 			files: inventory.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256, mediaType: "text/html" })),
+		},
+	} as const;
+}
+
+function checkoutProposal(expectedBinding: BindingSnapshot, anchorEntryId = "anchor") {
+	const { operationId, origin } = publicationInput();
+	const ref = expectedBinding.selectedVersion;
+	assert.ok(ref);
+	const input = ownBindingCheckout(
+		{
+			operationId,
+			origin: { ...origin, anchorEntryId, bindingGeneration: expectedBinding.generation },
+			workspaceId: "workspace",
+			request: { bindingId: expectedBinding.id, expectedBindingGeneration: expectedBinding.generation, ref },
+		},
+		identity.storageId,
+	);
+	return {
+		...input,
+		schemaVersion: 1,
+		kind: "checkout",
+		state: "reserved",
+		expectedBinding,
+		result: {
+			binding: {
+				...expectedBinding,
+				selectedVersion: ref,
+				generation: draftIdentifier("generation", `generation_${crypto.randomUUID()}`),
+				draft: { id: draftId, directory: "/draft/files", entryFile: "index.html", sourceVersion: ref },
+			},
 		},
 	} as const;
 }
@@ -479,7 +512,7 @@ describe("publication history in SQLite", () => {
 			result: { ...capture.result, version: { ...capture.result.version, [field]: value } },
 		});
 		database
-			.prepare("UPDATE publication SET receipt = ?, checksum = ?")
+			.prepare("UPDATE operation SET receipt = ?, checksum = ?")
 			.run(changed, createHash("sha256").update(changed).digest("hex"));
 		expect(() => store.reserve(input)).toThrow(StorageRecordError);
 	});
@@ -496,7 +529,7 @@ describe("publication history in SQLite", () => {
 			...receipt,
 			result: { ...receipt.result, version: { ...receipt.result.version, [field]: value } },
 		};
-		database.prepare("UPDATE publication SET receipt = ?").run(JSON.stringify(changed));
+		database.prepare("UPDATE operation SET receipt = ?").run(JSON.stringify(changed));
 		expect(() => store.head(binding.artefactId)).toThrow(StorageRecordError);
 		expect(() => store.reserve(input)).toThrow(StorageRecordError);
 	});
@@ -504,13 +537,13 @@ describe("publication history in SQLite", () => {
 	it.each([
 		["$.state", "capturing"],
 		["$.result.version.ref.version", 2],
-		["$.binding.generation", "other"],
+		["$.origin.bindingGeneration", "other"],
 		["$.operation.consumerId", "other"],
 	] as const)("prevents changes to %s from hiding a committed publication", (path, value) => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);
 		const receipt = publish(store, proposal());
-		const change = database.prepare("UPDATE publication SET receipt = json_set(receipt, ?, ?)");
+		const change = database.prepare("UPDATE operation SET receipt = json_set(receipt, ?, ?)");
 		expect(() => change.run(path, value)).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
 		expect(store.head(binding.artefactId)).toStrictEqual(receipt.result.version);
 		expect(store.read(receipt.operation)).toStrictEqual(receipt);
@@ -635,13 +668,166 @@ describe("publication history in SQLite", () => {
 	});
 });
 
+describe("checkout reservations in SQLite", () => {
+	it("reserves only a committed version and preserves the original draft across retries", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const first = proposal();
+		const pending = store.reserve(first);
+		const checkout = checkoutProposal(pending.result.successorBinding);
+		expect(() => store.reserveCheckout(checkout)).toThrow(StorageRecordError);
+		expect(store.read(checkout.operation)).toBeUndefined();
+		publish(store, first);
+		const reservation = store.reserveCheckout(checkout);
+		const retry = { ...checkoutProposal(checkout.expectedBinding), operation: checkout.operation };
+		expect([reservation, store.reserveCheckout(retry)]).toStrictEqual([checkout, checkout]);
+		expect(() => store.reserveCheckout({ ...retry, workspaceId: "other" })).toThrow(
+			new BindingCheckoutConflictError("operation"),
+		);
+		expect(() => store.commitCheckout(retry, new PublicationProtocol())).toThrow(
+			new BindingCheckoutConflictError("operation"),
+		);
+	});
+
+	it("shares operation ownership and successor generations with publications", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const first = publish(store, proposal());
+		const current = first.result.successorBinding;
+		const checkout = checkoutProposal(current);
+		expect(() => store.reserveCheckout({ ...checkout, operation: first.operation })).toThrow(
+			new BindingCheckoutConflictError("operation"),
+		);
+		const again = { ...checkout.result.binding, generation: binding.generation };
+		expect(() => store.reserveCheckout({ ...checkout, result: { binding: again } })).toThrow(
+			new BindingCheckoutConflictError("binding"),
+		);
+		store.reserveCheckout(checkout);
+		const next = proposal(current);
+		expect(() => store.reserve({ ...next, operation: checkout.operation })).toThrow(
+			new PublicationConflictError("operation"),
+		);
+		expect(() => store.reserve({ ...next, generation: checkout.result.binding.generation })).toThrow(
+			new PublicationConflictError("generation"),
+		);
+		expect(store.read(checkout.operation)).toStrictEqual(checkout);
+	});
+});
+
 class Branch extends PublicationProtocol {
 	revision = 1;
 	readonly controller = new AbortController();
 	readonly signal = this.controller.signal;
 }
 
+async function competitors(resources: AsyncDisposableStack, anchor = "anchor") {
+	const prefix = join(tmpdir(), "artefacts-worker-");
+	const scratch = resources.use(await mkdtempDisposable(prefix));
+	const directory = await ManagedDirectory.admit(scratch.path);
+	const writer = resources.use(await PublicationConnection.open(directory, identity));
+	const competitor = resources.use(await PublicationConnection.open(directory, identity));
+	const gate = new Branch();
+	const first = proposal();
+	const prior = await writer.commit(await writer.capture(await writer.reserve(first), first.version), gate);
+	gate.binding = prior.result.successorBinding;
+	const next = proposal(gate.binding);
+	const capture = await writer.capture(await writer.reserve(next), next.version);
+	const checkout = await competitor.reserveCheckout(checkoutProposal(gate.binding, anchor));
+	return { writer, competitor, gate, prior, capture, checkout };
+}
+
+function checkoutAuthority(gate: Readonly<Pick<Branch, "revision" | "eligible" | "validate">>, workspace: string) {
+	return {
+		signal: undefined,
+		revision: gate.revision,
+		eligible: gate.eligible.bind(gate),
+		validate: (origin: OperationOrigin, workspaceId: string) =>
+			workspaceId === workspace ? gate.validate(origin) : undefined,
+	};
+}
+
 describe("publication worker", () => {
+	it("refuses a hidden branch anchor before sending a checkout to the worker", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { competitor, gate, checkout } = await competitors(resources);
+		const input = checkoutProposal(checkout.expectedBinding);
+		const origin = Object.defineProperty({ ...input.origin }, "anchorEntryId", { enumerable: false });
+		const hidden = { ...input, origin };
+		await expect(competitor.reserveCheckout(hidden)).rejects.toThrow(StorageRecordError);
+		await expect(competitor.commitCheckout(hidden, gate)).rejects.toThrow(StorageRecordError);
+		await expect(competitor.read(input.operation)).resolves.toBeUndefined();
+	});
+
+	it("refuses a checkout after a publication commits before Pi records it", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor, gate, capture, checkout } = await competitors(resources);
+		await writer.commit(capture, gate);
+		await expect(competitor.commitCheckout(checkout, gate)).rejects.toStrictEqual(
+			new BindingCheckoutConflictError("binding"),
+		);
+		await expect(competitor.read(checkout.operation)).resolves.toStrictEqual(checkout);
+	});
+
+	it("refuses a publication after a checkout commits before Pi records it", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor, gate, prior, capture, checkout } = await competitors(resources);
+		const before = await writer.operations(operationScope, { limit: 1 });
+		assert.ok(before.nextCursor !== undefined);
+		const after = { limit: 1, cursor: before.nextCursor };
+		const rest = await writer.operations(operationScope, after);
+		const result = await competitor.commitCheckout(checkout, gate);
+		await competitor.close();
+		await expect(writer.commit(capture, gate)).rejects.toStrictEqual(new PublicationConflictError("generation"));
+		expect([
+			await writer.read(capture.operation),
+			await writer.head(binding.artefactId),
+			await writer.versions({ artefactId: binding.artefactId }),
+			await writer.operations(operationScope, after),
+		]).toStrictEqual([capture, prior.result.version, { items: [prior.result.version] }, rest]);
+		gate.active = false;
+		await expect(writer.commitCheckout(checkout, gate)).resolves.toStrictEqual({ ...checkout, state: "committed" });
+		await expect(writer.reserveCheckout(checkout)).resolves.toStrictEqual(result);
+	});
+
+	it("checks the checkout workspace and allows an advance on a sibling branch", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor, gate, capture, checkout } = await competitors(resources, "sibling");
+		const second = await writer.commit(capture, gate);
+		gate.anchor = "sibling";
+		await expect(competitor.commitCheckout(checkout, checkoutAuthority(gate, "other"))).rejects.toStrictEqual(
+			new BindingCheckoutConflictError("binding"),
+		);
+		await expect(competitor.commitCheckout(checkout, checkoutAuthority(gate, "workspace"))).resolves.toStrictEqual({
+			...checkout,
+			state: "committed",
+		});
+		await expect(writer.head(binding.artefactId)).resolves.toStrictEqual(second.result.version);
+	});
+
+	it("stops checking committed siblings at the first eligible predecessor", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor, gate, capture, checkout } = await competitors(resources, "sibling");
+		gate.anchor = "sibling";
+		const first = await competitor.commitCheckout(checkout, gate);
+		gate.anchor = "anchor";
+		const second = await writer.commit(capture, gate);
+		const current = await writer.reserveCheckout(checkoutProposal(gate.binding));
+		const observed: CommittedPredecessor[] = [];
+		await expect(
+			writer.commitCheckout(current, {
+				...checkoutAuthority(gate, "workspace"),
+				eligible(candidate) {
+					observed.push(candidate);
+					return true;
+				},
+			}),
+		).rejects.toStrictEqual(new BindingCheckoutConflictError("binding"));
+		expect(observed).toStrictEqual(
+			expect.toBeOneOf([first, second].map(({ operation, origin }) => [{ operation, origin }])),
+		);
+		await expect(writer.read(current.operation)).resolves.toStrictEqual(current);
+	});
+
 	it("recovers pending registry attempts and preserves the recorded receipt on replay", async () => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
 		const directory = await ManagedDirectory.admit(scratch.path);

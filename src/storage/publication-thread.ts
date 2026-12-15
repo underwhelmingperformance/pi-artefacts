@@ -10,8 +10,8 @@ import type { SqlitePublications } from "./sqlite-publications.ts";
 export type Queries = {
 	[Method in keyof SqlitePublications]: {
 		readonly method: Method;
-		readonly args: Method extends "commit"
-			? readonly [Parameters<SqlitePublications["commit"]>[0]]
+		readonly args: Method extends "commit" | "commitCheckout"
+			? readonly [Parameters<SqlitePublications[Method]>[0]]
 			: Readonly<Parameters<SqlitePublications[Method]>>;
 	};
 };
@@ -54,6 +54,8 @@ export type DatabaseResponse<Result> =
 			readonly status: "failed";
 			readonly error: Readonly<Error>;
 			readonly kind:
+				| "checkout-operation"
+				| "checkout-binding"
 				| "record"
 				| "cursor"
 				| "publication-cursor"

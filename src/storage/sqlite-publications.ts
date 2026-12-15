@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import type {
 	ArtefactId,
+	BindingSnapshot,
 	Generation,
 	Page,
 	RegistryStatus,
@@ -11,6 +12,8 @@ import type {
 	VersionRef,
 	VersionsInput,
 } from "../api/types.ts";
+import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
+import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { compareCapturePaths, parseCaptureInventory } from "../domain/capture-inventory.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import {
@@ -40,6 +43,7 @@ import {
 	operationKeyDigest,
 } from "../domain/storage-model.ts";
 import type { OperationKey, StorageIdentity, StorageModelLimits } from "../domain/storage-model.ts";
+import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import { errorCause } from "./errors.ts";
 import { publicationListingDigest, PublicationPage } from "./publication-pages.ts";
 import type { PublicationGate } from "./publications.ts";
@@ -63,6 +67,7 @@ type ProposedPublication = Pick<
 		  }
 	);
 
+type Receipt = StoredPublicationRecord | BindingCheckoutRecord;
 type Captured = PublicationRecord & { readonly state: "capturing" };
 type Committed = PublicationRecord & { readonly state: "committed" };
 type Row = Readonly<Record<string, unknown>>;
@@ -74,18 +79,22 @@ const schema = `
 		id TEXT PRIMARY KEY,
 		singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1)
 	) STRICT;
-	CREATE TABLE IF NOT EXISTS publication (
+	CREATE TABLE IF NOT EXISTS operation (
 		operation_key TEXT PRIMARY KEY,
 		receipt TEXT NOT NULL CHECK (json_valid(receipt)),
 		checksum TEXT NOT NULL,
 		store_id TEXT AS (json_extract(receipt, '$.operation.storageId')) NOT NULL REFERENCES store(id),
 		session_id TEXT AS (json_extract(receipt, '$.operation.sessionId')) NOT NULL,
 		consumer_id TEXT AS (json_extract(receipt, '$.operation.consumerId')) NOT NULL,
-		artefact TEXT AS (json_extract(receipt, '$.result.version.ref.artefactId')) NOT NULL,
-		version INTEGER AS (json_extract(receipt, '$.result.version.ref.version')) NOT NULL CHECK (version > 0),
-		binding TEXT AS (json_extract(receipt, '$.binding.id')) NOT NULL,
-		generation TEXT AS (json_extract(receipt, '$.binding.generation')) NOT NULL,
-		successor TEXT AS (json_extract(receipt, '$.result.successorBinding.generation')) NOT NULL,
+		kind TEXT AS (json_extract(receipt, '$.kind')) NOT NULL CHECK (kind IN ('publish', 'checkout')),
+		artefact TEXT AS (json_extract(receipt, '$.result.version.ref.artefactId')),
+		version INTEGER AS (json_extract(receipt, '$.result.version.ref.version')) CHECK (version > 0),
+		binding TEXT AS (json_extract(receipt, '$.origin.bindingId')) NOT NULL,
+		generation TEXT AS (json_extract(receipt, '$.origin.bindingGeneration')) NOT NULL,
+		successor TEXT AS (CASE kind
+			WHEN 'publish' THEN json_extract(receipt, '$.result.successorBinding.generation')
+			WHEN 'checkout' THEN json_extract(receipt, '$.result.binding.generation')
+		END) NOT NULL,
 		state TEXT AS (json_extract(receipt, '$.state')) NOT NULL
 			CHECK (state IN ('draft-reserved', 'reserved', 'capturing', 'failed', 'draft-failed', 'committed')),
 		status TEXT AS (CASE
@@ -93,33 +102,42 @@ const schema = `
 			WHEN state IN ('failed', 'draft-failed') THEN 'failed'
 			ELSE 'pending'
 		END) NOT NULL,
-		UNIQUE (artefact, version),
+		CHECK (CASE kind
+			WHEN 'publish' THEN artefact IS NOT NULL AND version IS NOT NULL
+			WHEN 'checkout' THEN artefact IS NULL AND version IS NULL AND state IN ('reserved', 'committed')
+		END),
 		UNIQUE (binding, successor)
 	) STRICT;
-	CREATE INDEX IF NOT EXISTS published_version ON publication(artefact, version) WHERE state = 'committed';
-	CREATE INDEX IF NOT EXISTS publication_scope ON publication(session_id, consumer_id, operation_key);
-	CREATE INDEX IF NOT EXISTS publication_status ON publication(session_id, consumer_id, status, operation_key);
+	CREATE VIEW IF NOT EXISTS publication AS SELECT * FROM operation WHERE kind = 'publish';
+	CREATE UNIQUE INDEX IF NOT EXISTS reserved_version ON operation(artefact, version) WHERE kind = 'publish';
+	CREATE INDEX IF NOT EXISTS published_version ON operation(artefact, version)
+		WHERE kind = 'publish' AND state = 'committed';
+	CREATE INDEX IF NOT EXISTS publication_scope ON operation(session_id, consumer_id, operation_key)
+		WHERE kind = 'publish';
+	CREATE INDEX IF NOT EXISTS publication_status ON operation(session_id, consumer_id, status, operation_key)
+		WHERE kind = 'publish';
 	CREATE TABLE IF NOT EXISTS publication_listing (
 		session_id TEXT NOT NULL,
 		consumer_id TEXT NOT NULL,
 		revision TEXT NOT NULL,
 		PRIMARY KEY (session_id, consumer_id)
 	) STRICT;
-	CREATE TRIGGER IF NOT EXISTS publication_added AFTER INSERT ON publication BEGIN
+	CREATE TRIGGER IF NOT EXISTS publication_added AFTER INSERT ON operation
+	WHEN NEW.kind = 'publish' BEGIN
 		INSERT INTO publication_listing VALUES (NEW.session_id, NEW.consumer_id, lower(hex(randomblob(32))))
 		ON CONFLICT(session_id, consumer_id) DO UPDATE SET revision = excluded.revision;
 	END;
-	CREATE TRIGGER IF NOT EXISTS publication_changed AFTER UPDATE OF receipt ON publication
-	WHEN NEW.receipt <> OLD.receipt BEGIN
+	CREATE TRIGGER IF NOT EXISTS publication_changed AFTER UPDATE OF receipt ON operation
+	WHEN NEW.kind = 'publish' AND NEW.receipt <> OLD.receipt BEGIN
 		UPDATE publication_listing SET revision = lower(hex(randomblob(32)))
 		WHERE session_id = NEW.session_id AND consumer_id = NEW.consumer_id;
 	END;
-	CREATE INDEX IF NOT EXISTS publication_binding ON publication(binding, generation, state);
-	CREATE TRIGGER IF NOT EXISTS preserve_reservation BEFORE UPDATE ON publication
-	WHEN (OLD.operation_key, OLD.session_id, OLD.consumer_id, OLD.artefact, OLD.version,
+	CREATE INDEX IF NOT EXISTS operation_binding ON operation(binding, generation, state);
+	CREATE TRIGGER IF NOT EXISTS preserve_reservation BEFORE UPDATE ON operation
+	WHEN (OLD.operation_key, OLD.kind, OLD.session_id, OLD.consumer_id, OLD.artefact, OLD.version,
 	      OLD.binding, OLD.generation, OLD.successor)
 	     IS NOT
-	     (NEW.operation_key, NEW.session_id, NEW.consumer_id, NEW.artefact, NEW.version,
+	     (NEW.operation_key, NEW.kind, NEW.session_id, NEW.consumer_id, NEW.artefact, NEW.version,
 	      NEW.binding, NEW.generation, NEW.successor)
 	     OR (OLD.status <> 'pending' AND OLD.state <> NEW.state)
 	BEGIN
@@ -234,20 +252,33 @@ export class SqlitePublications {
 		return operationKeyDigest(operation);
 	}
 
-	#decode(row: Row): StoredPublicationRecord {
+	#decode(row: Row): Receipt {
 		const text = row["receipt"];
 		if (typeof text !== "string") {
-			return invalid("Missing publication receipt");
+			return invalid("Missing operation receipt");
 		}
 		if (checksum(text) !== row["checksum"]) {
-			return invalid("The publication receipt has changed");
+			return invalid("The operation receipt has changed");
 		}
 		const value: unknown = JSON.parse(text);
-		const record = decodeStoredPublicationRecord(value, undefined, this.#limits);
+		const record =
+			typeof value === "object" && value !== null && "kind" in value && value.kind === "checkout"
+				? decodeBindingCheckoutRecord(value)
+				: decodeStoredPublicationRecord(value, undefined, this.#limits);
 		if (this.#key(record.operation) !== row["operation_key"]) {
-			return invalid("Publication operation identity changed");
+			return invalid("Operation identity changed");
 		}
-		this.#validate(record);
+		if (record.kind === "publish") {
+			this.#validate(record);
+		}
+		return record;
+	}
+
+	#publication(row: Row): StoredPublicationRecord {
+		const record = this.#decode(row);
+		if (record.kind !== "publish") {
+			return invalid("Expected a publication");
+		}
 		return record;
 	}
 
@@ -264,9 +295,9 @@ export class SqlitePublications {
 		}
 	}
 
-	read(operation: OperationKey): StoredPublicationRecord | undefined {
+	read(operation: OperationKey): Receipt | undefined {
 		const row = this.#database
-			.prepare("SELECT operation_key, receipt, checksum FROM publication WHERE operation_key = ?")
+			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ?")
 			.get(this.#key(operation));
 		return row && this.#decode(row);
 	}
@@ -278,19 +309,14 @@ export class SqlitePublications {
 			}
 			const existing = this.read(input.operation);
 			if (existing) {
-				if (existing.requestDigest !== input.requestDigest) {
+				if (existing.kind !== "publish" || existing.requestDigest !== input.requestDigest) {
 					throw new PublicationConflictError("operation");
 				}
 				return existing;
 			}
 			const { generation, version, ...request } = input;
 			const { artefactId, id } = request.binding;
-			const reused = this.#database
-				.prepare(
-					"SELECT 1 FROM publication WHERE (binding = ? AND generation = ?) OR (binding = ? AND successor = ?) LIMIT 1",
-				)
-				.get(id, generation, id, generation);
-			if (reused) {
+			if (this.#generationUsed(id, generation)) {
 				throw new PublicationConflictError("generation");
 			}
 			if (Object.hasOwn(version, "appData")) {
@@ -331,17 +357,60 @@ export class SqlitePublications {
 			}
 			this.#validate(record);
 			const outcome = publicationFollowsHead(record, head?.ref.version) ? record : failed(record, "conflict");
-			const text = JSON.stringify(outcome);
-			this.#database
-				.prepare("INSERT INTO publication(operation_key, receipt, checksum) VALUES (?, ?, ?)")
-				.run(this.#key(record.operation), text, checksum(text));
+			this.#insert(outcome);
 			return outcome;
+		});
+	}
+
+	#generationUsed(id: BindingSnapshot["id"], generation: Generation): boolean {
+		return (
+			this.#database
+				.prepare(
+					"SELECT 1 FROM operation WHERE (binding = ? AND generation = ?) OR (binding = ? AND successor = ?) LIMIT 1",
+				)
+				.get(id, generation, id, generation) !== undefined
+		);
+	}
+
+	#insert(record: Receipt): void {
+		const text = JSON.stringify(record);
+		this.#database
+			.prepare("INSERT INTO operation(operation_key, receipt, checksum) VALUES (?, ?, ?)")
+			.run(this.#key(record.operation), text, checksum(text));
+	}
+
+	reserveCheckout(input: BindingCheckoutRecord): BindingCheckoutRecord {
+		return this.#transaction("write", () => {
+			const record = decodeBindingCheckoutRecord(input);
+			if (record.state !== "reserved") {
+				return invalid("A checkout must begin with a reservation");
+			}
+			const existing = this.read(record.operation);
+			if (existing) {
+				if (
+					existing.kind !== "checkout" ||
+					existing.requestDigest !== record.requestDigest ||
+					existing.workspaceId !== record.workspaceId
+				) {
+					throw new BindingCheckoutConflictError("operation");
+				}
+				return existing;
+			}
+			const { id, generation } = record.result.binding;
+			if (this.#generationUsed(id, generation)) {
+				throw new BindingCheckoutConflictError("binding");
+			}
+			if (!this.version(record.request.ref)) {
+				return invalid("Checkout requires a committed source version");
+			}
+			this.#insert(record);
+			return record;
 		});
 	}
 
 	#current(expected: StoredPublicationRecord): StoredPublicationRecord {
 		const stored = this.read(expected.operation);
-		if (!stored || !publicationRecordContinues(expected, stored)) {
+		if (stored?.kind !== "publish" || !publicationRecordContinues(expected, stored)) {
 			throw new PublicationConflictError("operation");
 		}
 		return stored;
@@ -349,17 +418,23 @@ export class SqlitePublications {
 
 	#replace(current: StoredPublicationRecord, record: StoredPublicationRecord): StoredPublicationRecord {
 		const next = decodeStoredPublicationRecord(record, current.operation, this.#limits);
+		this.#update(current, next);
+		return next;
+	}
+
+	#update(current: Receipt, next: Receipt): void {
 		const text = JSON.stringify(next);
 		const result = this.#database
 			.prepare(`
-				UPDATE publication SET receipt = ?, checksum = ?
+				UPDATE operation SET receipt = ?, checksum = ?
 				WHERE operation_key = ? AND state = ?
 			`)
 			.run(text, checksum(text), this.#key(current.operation), current.state);
 		if (result.changes !== 1) {
-			throw new PublicationConflictError("operation");
+			throw current.kind === "checkout"
+				? new BindingCheckoutConflictError("operation")
+				: new PublicationConflictError("operation");
 		}
-		return next;
 	}
 
 	#requireInventory(inventory: Pick<VersionInfo, "files" | "sha256">): void {
@@ -426,17 +501,8 @@ export class SqlitePublications {
 			if (record.result.version.appData !== expectedAppData) {
 				return invalid("Reserved application data access disagrees with the request or its base version");
 			}
-			const advances = this.#database
-				.prepare(`
-				SELECT operation_key, receipt, checksum FROM publication
-				WHERE binding = ? AND generation = ? AND state = 'committed'
-			`)
-				.iterate(record.binding.id, record.binding.generation);
-			for (const row of advances) {
-				const { operation, origin } = committed(this.#decode(row));
-				if (authority.eligible({ operation, origin })) {
-					throw new PublicationConflictError("generation");
-				}
+			if (this.#advanced(record.binding, authority)) {
+				throw new PublicationConflictError("generation");
 			}
 			const current = authority.validate(record.origin);
 			if (!current || !isDeepStrictEqual(record.binding, decodeBindingSnapshot(current))) {
@@ -448,6 +514,52 @@ export class SqlitePublications {
 			throw result;
 		}
 		return result;
+	}
+
+	#advanced(binding: BindingSnapshot, authority: Pick<PublicationGate, "eligible">): boolean {
+		const advances = this.#database
+			.prepare(`
+				SELECT operation_key, receipt, checksum FROM operation
+				WHERE binding = ? AND generation = ? AND state = 'committed'
+			`)
+			.iterate(binding.id, binding.generation);
+		for (const row of advances) {
+			const { operation, origin } = this.#decode(row);
+			if (authority.eligible({ operation, origin })) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	commitCheckout(
+		reservation: BindingCheckoutRecord,
+		authority: Pick<BindingCheckoutGate, "eligible" | "validate">,
+	): BindingCheckoutRecord {
+		return this.#transaction("publish", () => {
+			const expected = decodeBindingCheckoutRecord(reservation);
+			const record = this.read(expected.operation);
+			if (
+				record?.kind !== "checkout" ||
+				(record.state === "reserved" && expected.state === "committed") ||
+				!isDeepStrictEqual(record, { ...expected, state: record.state })
+			) {
+				throw new BindingCheckoutConflictError("operation");
+			}
+			if (record.state === "committed") {
+				return record;
+			}
+			if (this.#advanced(record.expectedBinding, authority)) {
+				throw new BindingCheckoutConflictError("binding");
+			}
+			const current = authority.validate(structuredClone(record.origin), record.workspaceId);
+			if (!current || !isDeepStrictEqual(record.expectedBinding, decodeBindingSnapshot(current))) {
+				throw new BindingCheckoutConflictError("binding");
+			}
+			const next = { ...record, state: "committed" } as const;
+			this.#update(record, next);
+			return next;
+		});
 	}
 
 	recordRegistry(expected: Committed, outcome: RegistryStatus): Committed {
@@ -470,7 +582,7 @@ export class SqlitePublications {
 				"SELECT operation_key, receipt, checksum FROM publication WHERE artefact = ? AND state = 'committed' ORDER BY version DESC LIMIT 1",
 			)
 			.get(id);
-		return row && committed(this.#decode(row)).result.version;
+		return row && committed(this.#publication(row)).result.version;
 	}
 
 	version(ref: VersionRef): VersionInfo | undefined {
@@ -479,7 +591,7 @@ export class SqlitePublications {
 				"SELECT operation_key, receipt, checksum FROM publication WHERE artefact = ? AND version = ? AND state = 'committed'",
 			)
 			.get(ref.artefactId, ref.version);
-		return row && committed(this.#decode(row)).result.version;
+		return row && committed(this.#publication(row)).result.version;
 	}
 
 	operations(scopeValue: unknown, filter: unknown): Page<PublicationOperation> {
@@ -507,7 +619,7 @@ export class SqlitePublications {
 				`)
 						.all(...parameters, after, count)
 						.map((row) => {
-							const record = this.#decode(row);
+							const record = this.#publication(row);
 							const operation =
 								record.state === "committed" ? committedOperation(record, record.result) : uncommittedOperation(record);
 							return { key: operationKeyDigest(record.operation), operation };
@@ -530,7 +642,7 @@ export class SqlitePublications {
 				ORDER BY version LIMIT ?
 			`)
 						.all(page.artefactId, after, count)
-						.map((row) => committed(this.#decode(row)).result.version),
+						.map((row) => committed(this.#publication(row)).result.version),
 			),
 		);
 	}
