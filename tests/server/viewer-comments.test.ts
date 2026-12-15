@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, readdir, unlink } from "node:fs/promises";
+import { readdir, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
@@ -8,12 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
-import {
-	REVIEW_RECORD_MAXIMUM_BYTES,
-	reviewAnnotationId,
-	ReviewConflictError,
-} from "../../src/domain/review-journal.ts";
-import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import { reviewAnnotationId, ReviewConflictError } from "../../src/domain/review-journal.ts";
 import type { RenditionTarget } from "../../src/export/rendition-targets.ts";
 import { ExactReviewSession } from "../../src/pi/exact-review-session.ts";
 import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
@@ -23,14 +18,15 @@ import type { ConfirmViewerReviewPairing } from "../../src/server/private-review
 import { ViewerComments } from "../../src/server/viewer-comments.ts";
 import type { RunViewerComments } from "../../src/server/viewer-comments.ts";
 import { DocumentAnnotationSubmissionUnverifiedError } from "../../src/service/document-annotations.ts";
-import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.ts";
 import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
+import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
+import { reviewQueries } from "../storage/review-queries.ts";
 
 const origin = new URL("http://127.0.0.1:4321");
 const capability = "a".repeat(64);
@@ -65,8 +61,11 @@ function transport() {
 	return { deliver, responses };
 }
 
-function nativeHistoricalHeadBarrier(historical: string): {
-	readonly reader: Pick<CheckedJsonRecordReader, "read">;
+function nativeHistoricalHeadBarrier(
+	root: StoreRoot,
+	historical: string,
+): {
+	readonly options: ReviewJournalOptions;
 	readonly arm: () => void;
 	readonly entered: Promise<Readonly<AbortSignal>>;
 	readonly release: () => void;
@@ -74,41 +73,22 @@ function nativeHistoricalHeadBarrier(historical: string): {
 } {
 	const entered = Promise.withResolvers<Readonly<AbortSignal>>();
 	const release = Promise.withResolvers<void>();
-	const pending: { signal?: Readonly<AbortSignal> } = {};
 	let armed = false;
 	let drained = false;
-	const reader = new CheckedJsonRecordReader(
-		{
-			maximumBytes: REVIEW_RECORD_MAXIMUM_BYTES,
-			failure: (_kind, path, cause) => new StorageRecordError(path, cause ?? new Error("Unreadable review record")),
-		},
-		undefined,
-		{
-			lstat,
-			stat: async (handle) => {
-				const metadata = await handle.stat();
-				const { signal } = pending;
-				if (signal !== undefined) {
-					delete pending.signal;
-					entered.resolve(signal);
+	return {
+		options: reviewQueries(root, (store, scope) => ({
+			reviewHead: async (key) => {
+				const head = await store.reviewHead(key);
+				if (armed && `review-${key.scopeId}.lock` === historical) {
+					armed = false;
+					assert.ok(scope.signal instanceof AbortSignal);
+					entered.resolve(scope.signal);
 					await release.promise;
 					drained = true;
 				}
-				return metadata;
+				return head;
 			},
-		},
-	);
-	return {
-		reader: {
-			read: (directory, name, options) => {
-				if (armed && directory.path === historical && name === "head.json") {
-					assert.ok(options?.signal instanceof AbortSignal);
-					pending.signal = options.signal;
-					armed = false;
-				}
-				return reader.read(directory, name, options);
-			},
-		},
+		})),
 		arm: () => {
 			armed = true;
 		},
@@ -2763,14 +2743,14 @@ describe("viewer comments", () => {
 			const { version: original } = await seedReferenceVersion(root);
 			const { version: selected } = await seedReferenceVersion(root, "Later review");
 			const pin = await seedNativeEarlierPin(root, original.ref, "Keep this original pin in checked history");
-			const [owner] = await readdir(root.paths.reviews);
+			const locks = await readdir(root.paths.locks);
+			const owner = locks.find((path) => path.startsWith("review-"));
 			assert.ok(owner !== undefined);
-			const historical = join(root.paths.reviews, owner);
-			const ownerLock = join(root.paths.locks, `review-${owner}.lock`);
+			const ownerLock = join(root.paths.locks, owner);
 			await unlink(join(root.versionPath(original.ref), "files", "index.html"));
 
-			const io = nativeHistoricalHeadBarrier(historical);
-			const journals = new ReviewJournals(root, { reader: io.reader });
+			const io = nativeHistoricalHeadBarrier(root, owner);
+			const journals = new ReviewJournals(root, io.options);
 			const connections = pairedDrainTransport(io.drained);
 			const { deliveries } = connections;
 			const review = fixture(

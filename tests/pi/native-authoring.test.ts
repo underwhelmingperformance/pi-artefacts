@@ -58,6 +58,7 @@ import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { observePublications } from "../storage/publication-evidence.ts";
+import { reviewRecords } from "../storage/review-queries.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { pauseVersionPage } from "./authoring-read-failure-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
@@ -2112,7 +2113,7 @@ describe("native Pi authoring", () => {
 				prompted,
 				viewerStatus: stillOpen.status,
 				viewerUnchanged: (await stillOpen.text()) === page,
-				reviewJournals: await readdir(root.paths.reviews),
+				reviewJournals: await reviewRecords(root),
 			}).toStrictEqual({
 				status: scenario.status,
 				reply: scenario.reply,
@@ -2120,7 +2121,7 @@ describe("native Pi authoring", () => {
 				prompted: scenario.prompted,
 				viewerStatus: 200,
 				viewerUnchanged: true,
-				reviewJournals: [],
+				reviewJournals: { commits: [], drafts: [] },
 			});
 		} finally {
 			try {

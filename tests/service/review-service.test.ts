@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { ReadonlyDeep } from "type-fest";
@@ -10,8 +10,6 @@ import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import {
 	decodeReviewCommit,
-	decodeReviewHead,
-	REVIEW_RECORD_MAXIMUM_BYTES,
 	ReviewConflictError,
 	reviewAnnotationId,
 	reviewDigest,
@@ -24,16 +22,14 @@ import type { ReviewOwner } from "../../src/domain/review-owner.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { ReviewService } from "../../src/service/review-service.ts";
 import type { ReviewAdmission } from "../../src/service/review-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
-import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.ts";
 import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation, binding } from "../domain/storage-model-fixtures.ts";
 import { CheckoutProtocol, checkoutSource } from "../storage/binding-checkout-fixtures.ts";
 import { removePublication, seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
+import { reviewQueries } from "../storage/review-queries.ts";
 import {
 	expectedReview,
 	reviewFixture,
@@ -139,23 +135,44 @@ function replayMutation(
 	};
 }
 
+interface ReviewWriteHooks {
+	readonly beforeAppend?: () => Promise<void>;
+	readonly beforeApproval?: () => void;
+	readonly afterCommit?: () => void;
+}
+
+function observeWrites(root: StoreRoot, hooks: ReviewWriteHooks) {
+	return new ReviewService(
+		root,
+		reviewQueries(root, (queries) => ({
+			appendReview: async (input, requireAuthority) => {
+				await hooks.beforeAppend?.();
+				const operation = await queries.appendReview(input, () => {
+					hooks.beforeApproval?.();
+					requireAuthority();
+				});
+				hooks.afterCommit?.();
+				return operation;
+			},
+		})),
+	);
+}
+
 const discardFailureCases = [
 	{
-		phase: "before",
-		rename: () => {},
-		expectedResult: () => ({ status: "rejected", reason: expect.any(AtomicFileError) as unknown }),
+		phase: "beforeApproval",
+		expectedResult: () => ({ status: "rejected", reason: new Error("Discard interrupted") }),
 		expectedDraft: (fixture: ReadonlyDeep<ReviewFixture>) => ({
 			revision: 3,
 			draft: { ...fixture.draft, userComment: "Private replacement" },
 		}),
 	},
 	{
-		phase: "after",
-		rename: nodeAtomicMetadataIo.rename,
+		phase: "afterCommit",
 		expectedResult: (receipt: ReadonlyDeep<ReviewReceipt>) => ({ status: "fulfilled", value: receipt }),
 		expectedDraft: () => ({ revision: 4 }),
 	},
-];
+] as const;
 
 const unpublishedActions = [
 	{
@@ -218,48 +235,42 @@ async function seedReviewSaveHistory(
 	throughRevision: number,
 ): Promise<void> {
 	const scope = reviewScope(root.identity.storageId, fixture.admission.owner);
-	const directory = join(root.paths.reviews, scope);
-	const headPath = join(directory, "head.json");
-	const first = decodeReviewHead(JSON.parse(await readFile(headPath, "utf8")), scope);
-	assert.ok(first.revision === 1 && first.commit !== undefined);
-	const commit = await Array.from({ length: throughRevision - first.revision }).reduce(async (before, _, index) => {
-		const previous = await before;
-		const expectedRevision = first.revision + index;
-		const input = saveReviewInput(reviewHistorySave(fixture, expectedRevision));
-		const draft = reviewDraft({
-			ref: input.ref,
-			bindingGeneration: input.expectedBindingGeneration,
-			userComment: input.userComment,
-		});
-		const revision = expectedRevision + 1;
-		const saved = decodeReviewCommit(
-			{
-				schemaVersion: 1,
-				scope,
-				previous,
-				operation: {
-					operationId: input.operationId,
-					revision,
-					action: "save",
-					digest: reviewDigest({ scope, action: "save", input }),
+	const key = { kind: "draft-review", scopeId: scope } as const;
+	await root.run(async (admission) => {
+		const queries = root.publications(admission);
+		const first = await queries.reviewHead(key);
+		assert.ok(first.revision === 1 && first.commit !== undefined);
+		await Array.from({ length: throughRevision - first.revision }).reduce(async (before, _, index) => {
+			const previous = await before;
+			const expectedRevision = first.revision + index;
+			const input = saveReviewInput(reviewHistorySave(fixture, expectedRevision));
+			const draft = reviewDraft({
+				ref: input.ref,
+				bindingGeneration: input.expectedBindingGeneration,
+				userComment: input.userComment,
+			});
+			const revision = expectedRevision + 1;
+			const saved = decodeReviewCommit(
+				{
+					schemaVersion: 1,
+					scope,
+					previous,
+					operation: {
+						operationId: input.operationId,
+						revision,
+						action: "save",
+						digest: reviewDigest({ scope, action: "save", input }),
+					},
+					ref: draft.ref,
+					bindingGeneration: draft.bindingGeneration,
+					payloadDigest: reviewDigest(draft),
 				},
-				ref: draft.ref,
-				bindingGeneration: draft.bindingGeneration,
-				payloadDigest: reviewDigest(draft),
-			},
-			scope,
-		);
-		const id = reviewDigest(saved);
-		await writeFile(join(directory, "records", `${id}.json`), JSON.stringify(saved), { flag: "wx", mode: 0o600 });
-		// Only the latest save retains a draft body.
-		if (revision === throughRevision) {
-			await writeFile(join(directory, "drafts", `${id}.json`), JSON.stringify(draft), { flag: "wx", mode: 0o600 });
-		}
-		return id;
-	}, Promise.resolve(first.commit));
-	const head = decodeReviewHead({ schemaVersion: 1, scope, revision: throughRevision, commit }, scope);
-	await writeFile(headPath, JSON.stringify(head));
-	await rm(join(directory, "drafts", `${first.commit}.json`));
+				scope,
+			);
+			await queries.appendReview({ key, next: saved, draft }, () => {});
+			return reviewDigest(saved);
+		}, Promise.resolve(first.commit));
+	});
 }
 
 describe("private whole-document review service", () => {
@@ -680,9 +691,12 @@ describe("private whole-document review service", () => {
 				await fixture.service.saveDraft(fixture.save, fixture.admission);
 				const mutation = replayMutation(fixture, root.identity.storageId, action);
 				await expect(mutation.execute(fixture.service)).resolves.toStrictEqual(mutation.receipt);
-				const directory = join(root.paths.reviews, reviewScope(root.identity.storageId, fixture.admission.owner));
+				const key = {
+					kind: "draft-review",
+					scopeId: reviewScope(root.identity.storageId, fixture.admission.owner),
+				} as const;
 				const inspect = async () => ({
-					head: await readFile(join(directory, "head.json"), "utf8"),
+					head: await root.run((scope) => root.publications(scope).reviewHead(key)),
 					draft: await fixture.service.readDraft(fixture.admission),
 					review: await fixture.service.review({ ref: fixture.version.ref }, fixture.admission),
 					retained: await root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.inspect())),
@@ -690,25 +704,17 @@ describe("private whole-document review service", () => {
 				const before = await inspect();
 				const reading = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
-				const afterRead: Readonly<Record<string, () => Promise<void>>> = {
-					[join(directory, "records")]: () => {
-						reading.resolve();
-						return release.promise;
-					},
-				};
-				const reader = new CheckedJsonRecordReader({
-					maximumBytes: REVIEW_RECORD_MAXIMUM_BYTES,
-					failure: (_kind, path) => new StorageRecordError(path, new InputValidationError("bad record")),
-				});
-				const service = new ReviewService(root, {
-					reader: {
-						read: async (...args) => {
-							const record = await reader.read(...args);
-							await afterRead[args[0].path]?.();
-							return record;
+				const service = new ReviewService(
+					root,
+					reviewQueries(root, (queries) => ({
+						reviewOperation: async (...args) => {
+							const operation = await queries.reviewOperation(...args);
+							reading.resolve();
+							await release.promise;
+							return operation;
 						},
-					},
-				});
+					})),
+				);
 				const outcome = Promise.allSettled([mutation.execute(service)]);
 				await reading.promise;
 				fixture.navigate();
@@ -749,17 +755,16 @@ describe("private whole-document review service", () => {
 	);
 
 	it.each(["save", "submit", "discard"] as const)(
-		"recovers the exact in-flight %s receipt after committed rename invalidates membership",
+		"recovers the exact %s receipt when membership expires after commit and the reply is lost",
 		async (action) => {
 			await withReferenceStore(async (root) => {
 				const fixture = await reviewFixture(root);
 				await fixture.service.saveDraft(fixture.save, fixture.admission);
 				const mutation = replayMutation(fixture, root.identity.storageId, action);
-				const service = new ReviewService(root, {
-					rename: (source, destination) => {
-						nodeAtomicMetadataIo.rename(source, destination);
+				const service = observeWrites(root, {
+					afterCommit: () => {
 						fixture.navigate();
-						throw new Error("post-rename membership loss");
+						throw new Error("Lost commit reply");
 					},
 				});
 				await expect(mutation.execute(service)).resolves.toStrictEqual(mutation.receipt);
@@ -834,15 +839,10 @@ describe("private whole-document review service", () => {
 			const fixture = await reviewFixture(root);
 			const staged = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const first = new ReviewService(root, {
-				io: {
-					...nodeAtomicFileIo,
-					open: async (...args) => {
-						const handle = await nodeAtomicFileIo.open(...args);
-						staged.resolve();
-						await release.promise;
-						return handle;
-					},
+			const first = observeWrites(root, {
+				beforeAppend: () => {
+					staged.resolve();
+					return release.promise;
 				},
 			}).saveDraft(fixture.save, fixture.admission);
 			await staged.promise;
@@ -913,14 +913,9 @@ describe("private whole-document review service", () => {
 			const fixture = await reviewFixture(root);
 			await fixture.service.saveDraft(fixture.save, fixture.admission);
 			let approved = true;
-			const service = new ReviewService(root, {
-				io: {
-					...nodeAtomicFileIo,
-					open: async (...args) => {
-						const handle = await nodeAtomicFileIo.open(...args);
-						approved = false;
-						return handle;
-					},
+			const service = observeWrites(root, {
+				beforeApproval: () => {
+					approved = false;
 				},
 			});
 			await expect(
@@ -928,7 +923,7 @@ describe("private whole-document review service", () => {
 					{ operationId: newOperationId(), expectedRevision: 1 },
 					{ ...fixture.admission, authoriseSubmit: () => approved },
 				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			).rejects.toStrictEqual(new ReviewConflictError("authority"));
 			await expect(fixture.service.readDraft(fixture.admission)).resolves.toStrictEqual({
 				revision: 1,
 				draft: fixture.draft,
@@ -936,21 +931,16 @@ describe("private whole-document review service", () => {
 		});
 	});
 
-	it.each(mutations)("revalidates $name after asynchronous staging before synchronous rename", async ({ execute }) => {
+	it.each(mutations)("revalidates $name before the SQLite transaction commits", async ({ execute }) => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
 			await fixture.service.saveDraft(fixture.save, fixture.admission);
-			const racing = new ReviewService(root, {
-				io: {
-					...nodeAtomicFileIo,
-					open: async (...args) => {
-						const handle = await nodeAtomicFileIo.open(...args);
-						fixture.navigate();
-						return handle;
-					},
+			const racing = observeWrites(root, {
+				beforeApproval: () => {
+					fixture.navigate();
 				},
 			});
-			await expect(execute(racing, fixture)).rejects.toBeInstanceOf(AtomicFileError);
+			await expect(execute(racing, fixture)).rejects.toStrictEqual(new ReviewConflictError("authority"));
 			fixture.navigate({ ...binding, selectedVersion: fixture.version.ref });
 			await expect(fixture.service.readDraft(fixture.admission)).resolves.toStrictEqual({
 				revision: 1,
@@ -959,34 +949,56 @@ describe("private whole-document review service", () => {
 		});
 	});
 
+	it.each(["draft", "submissions", "save replay"] as const)(
+		"withholds %s when cancellation arrives during the read",
+		async (kind) => {
+			await withReferenceStore(async (root) => {
+				const fixture = await reviewFixture(root);
+				await submitFixture(fixture);
+				await fixture.service.saveDraft(
+					{ ...fixture.save, operationId: newOperationId(), expectedRevision: 2 },
+					fixture.admission,
+				);
+				const controller = new AbortController();
+				const cancelled = new Error("Review closed during read");
+				const cancel = <Value>(pending: Promise<Value>) => {
+					controller.abort(cancelled);
+					return pending;
+				};
+				const service = new ReviewService(
+					root,
+					reviewQueries(root, (queries) => ({
+						reviewOperation: (...args) => cancel(queries.reviewOperation(...args)),
+						reviewDraft: (...args) => cancel(queries.reviewDraft(...args)),
+						reviewSubmissions: (...args) => cancel(queries.reviewSubmissions(...args)),
+					})),
+				);
+				const { signal } = controller;
+				const read = {
+					"save replay": () => service.saveDraft(fixture.save, fixture.admission, { signal }),
+					draft: () => service.readDraft(fixture.admission, { signal }),
+					submissions: () => service.review({ ref: fixture.version.ref }, fixture.admission, { signal }),
+				};
+				await expect(read[kind]()).rejects.toBe(cancelled);
+			});
+		},
+	);
+
 	it("rejects a selected-draft read when checkout races its asynchronous payload read", async () => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
 			await fixture.service.saveDraft(fixture.save, fixture.admission);
 			const next = await seedReferenceVersion(root, "next");
-			const draftsDirectory = join(
-				root.paths.reviews,
-				reviewScope(root.identity.storageId, fixture.admission.owner),
-				"drafts",
-			);
-			const afterRead: Readonly<Record<string, () => void>> = {
-				[draftsDirectory]: () => {
-					fixture.navigate({ ...binding, selectedVersion: next.version.ref });
-				},
-			};
-			const reader = new CheckedJsonRecordReader({
-				maximumBytes: REVIEW_RECORD_MAXIMUM_BYTES,
-				failure: (_kind, path) => new StorageRecordError(path, new InputValidationError("bad record")),
-			});
-			const service = new ReviewService(root, {
-				reader: {
-					read: async (...args) => {
-						const record = await reader.read(...args);
-						afterRead[args[0].path]?.();
-						return record;
+			const service = new ReviewService(
+				root,
+				reviewQueries(root, (queries) => ({
+					reviewDraft: async (...args) => {
+						const draft = await queries.reviewDraft(...args);
+						fixture.navigate({ ...binding, selectedVersion: next.version.ref });
+						return draft;
 					},
-				},
-			});
+				})),
+			);
 			await expect(service.readDraft(fixture.admission)).rejects.toStrictEqual(new ReviewConflictError("authority"));
 			fixture.navigate({ ...binding, selectedVersion: fixture.version.ref });
 			await expect(fixture.service.readDraft(fixture.admission)).resolves.toStrictEqual({
@@ -996,27 +1008,23 @@ describe("private whole-document review service", () => {
 		});
 	});
 
-	it("drains staged filesystem work before disposal releases the runtime and owner locks", async () => {
+	it("drains pending review writes before releasing the runtime and owner locks", async () => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
 			await fixture.service.readDraft(fixture.admission);
 			const staged = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const service = new ReviewService(root, {
-				io: {
-					...nodeAtomicFileIo,
-					open: async (...args) => {
-						const handle = await nodeAtomicFileIo.open(...args);
-						staged.resolve();
-						await release.promise;
-						return handle;
-					},
+			const service = observeWrites(root, {
+				beforeAppend: () => {
+					staged.resolve();
+					return release.promise;
 				},
 			});
 			const pending = service.saveDraft(fixture.save, fixture.admission);
 			await staged.promise;
 			const closing = root.close();
 			const locks = [
+				join(root.paths.locks, `review-${reviewScope(root.identity.storageId, fixture.admission.owner)}.lock`),
 				root.artefactPaths(fixture.version.ref.artefactId).lock,
 				join(root.paths.locks, "operations.lock"),
 			];
@@ -1025,7 +1033,10 @@ describe("private whole-document review service", () => {
 			release.resolve();
 			await expect(pending).resolves.toStrictEqual({ operationId: fixture.save.operationId, revision: 1 });
 			await closing;
-			expect({ staging, closed: await probe() }).toStrictEqual({ staging: ["held", "held"], closed: ["free", "free"] });
+			expect({ staging, closed: await probe() }).toStrictEqual({
+				staging: ["held", "held", "held"],
+				closed: ["free", "free", "free"],
+			});
 			const reopened = await StoreRoot.open(root.path);
 			try {
 				await expect(new ReviewService(reopened).readDraft(fixture.admission)).resolves.toStrictEqual({
@@ -1054,16 +1065,33 @@ describe("private whole-document review service", () => {
 		});
 	});
 
-	it("recovers a post-rename submit error and cancellation as the actual committed receipt", async () => {
+	it("rolls back a cancelled save before commit and releases the kernel locks", async () => {
+		await withReferenceStore(async (root) => {
+			const fixture = await reviewFixture(root);
+			const controller = new AbortController();
+			const cancelled = new Error("Save cancelled");
+			const service = observeWrites(root, {
+				beforeApproval: () => {
+					controller.abort(cancelled);
+				},
+			});
+			await expect(service.saveDraft(fixture.save, fixture.admission, { signal: controller.signal })).rejects.toBe(
+				cancelled,
+			);
+			await expect(fixture.service.readDraft(fixture.admission)).resolves.toStrictEqual({ revision: 0 });
+			await expect(root.locks.probe(root.artefactPaths(fixture.version.ref.artefactId).lock)).resolves.toBe("free");
+		});
+	});
+
+	it("returns the committed submit receipt after cancellation and a lost reply", async () => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
 			await fixture.service.saveDraft(fixture.save, fixture.admission);
 			const controller = new AbortController();
-			const service = new ReviewService(root, {
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
+			const service = observeWrites(root, {
+				afterCommit: () => {
 					controller.abort();
-					throw new Error("post-rename failure");
+					throw new Error("Lost commit reply");
 				},
 			});
 			const input = { operationId: newOperationId(), expectedRevision: 1 };
@@ -1076,8 +1104,8 @@ describe("private whole-document review service", () => {
 	});
 
 	it.each(discardFailureCases)(
-		"keeps discard atomic on $phase-rename failure and cancellation",
-		async ({ rename, expectedResult, expectedDraft }) => {
+		"keeps discard atomic on failure and cancellation at $phase",
+		async ({ phase, expectedResult, expectedDraft }) => {
 			await withReferenceStore(async (root) => {
 				const fixture = await reviewFixture(root);
 				const submitted = await submitFixture(fixture);
@@ -1095,11 +1123,10 @@ describe("private whole-document review service", () => {
 					ref: fixture.version.ref,
 					expectedBindingGeneration: binding.generation,
 				};
-				const service = new ReviewService(root, {
-					rename: (source, destination) => {
-						rename(source, destination);
+				const service = observeWrites(root, {
+					[phase]: () => {
 						controller.abort();
-						throw new Error("discard rename failure");
+						throw new Error("Discard interrupted");
 					},
 				});
 				const receipt = { operationId: discard.operationId, revision: 4 };
@@ -1119,12 +1146,13 @@ describe("private whole-document review service", () => {
 	it("retains conservatively before failed commit and reconciles stable retention on retry", async () => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
-			const failing = new ReviewService(root, {
-				rename: () => {
-					throw new Error("pre-rename failure");
+			const failure = new Error("Review commit failed");
+			const failing = observeWrites(root, {
+				beforeApproval: () => {
+					throw failure;
 				},
 			});
-			await expect(failing.saveDraft(fixture.save, fixture.admission)).rejects.toThrow("Atomic metadata file io");
+			await expect(failing.saveDraft(fixture.save, fixture.admission)).rejects.toBe(failure);
 			await expect(fixture.service.readDraft(fixture.admission)).resolves.toStrictEqual({ revision: 0 });
 			const inspect = () => root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.inspect()));
 			const before = await inspect();

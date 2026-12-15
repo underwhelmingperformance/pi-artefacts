@@ -9,6 +9,7 @@ import type {
 	BindingSnapshot,
 	DraftId,
 	Generation,
+	OperationId,
 	Page,
 	RegistryStatus,
 	VersionInfo,
@@ -70,6 +71,7 @@ import {
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { DurableReference } from "../domain/retained-reference.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
+import type { ReviewCommit, ReviewDraft } from "../domain/review-journal.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import {
 	decodeBindingSnapshot,
@@ -88,6 +90,8 @@ import { publicationListingDigest, PublicationPage } from "./publication-pages.t
 import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
+import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
+import type { ReviewJournalKey, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
 
 type CatalogueEntry = {
@@ -132,6 +136,12 @@ interface StoredReceipt {
 	readonly bytes: number;
 }
 
+interface ReviewChange {
+	readonly key: ReviewJournalKey;
+	readonly next: ReviewCommit;
+	readonly draft: ReviewDraft | undefined;
+}
+
 interface ReceiptScope {
 	readonly sessionId: string;
 	readonly consumerId?: string;
@@ -145,6 +155,7 @@ type Connection = Readonly<Pick<DatabaseSync, "isTransaction" | "exec" | "prepar
 // A reservation already owns its number. Only the committed index contributes to the visible history.
 const schema = `
 	${referenceSchema}
+	${reviewSchema}
 	CREATE TABLE IF NOT EXISTS store (
 		id TEXT PRIMARY KEY,
 		singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1),
@@ -353,6 +364,7 @@ export class SqlitePublications {
 		return this.#session.database;
 	}
 	readonly #retention: SqliteReferences;
+	readonly #reviews: SqliteReviews;
 	readonly #storageId: string;
 	readonly #limits: FileInputLimits;
 
@@ -360,6 +372,8 @@ export class SqlitePublications {
 		this.#session = { state: "active", database };
 		this.#storageId = decodeStorageIdentity(identity).storageId;
 		this.#retention = new SqliteReferences(database, this.#storageId);
+		this.#reviews = new SqliteReviews(database);
+		database.exec("PRAGMA secure_delete = ON");
 		this.#limits = limits;
 		this.#transaction("write", () => {
 			if (!database.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
@@ -372,6 +386,30 @@ export class SqlitePublications {
 			if (database.prepare("SELECT id FROM store").get()?.["id"] !== this.#storageId) {
 				invalid("The database belongs to another store");
 			}
+		});
+	}
+
+	reviewHead(key: ReviewJournalKey) {
+		return this.#transaction("read", () => this.#reviews.head(key));
+	}
+
+	reviewOperation(key: ReviewJournalKey, operationId: OperationId, ref?: VersionRef) {
+		return this.#transaction("read", () => this.#reviews.operation(key, operationId, ref));
+	}
+
+	reviewDraft(key: ReviewJournalKey, ref: VersionRef) {
+		return this.#transaction("read", () => this.#reviews.draft(key, ref));
+	}
+
+	reviewSubmissions(key: ReviewJournalKey, request: ReviewSubmissionRequest) {
+		return this.#transaction("read", () => this.#reviews.submitted(key, request));
+	}
+
+	appendReview({ key, next, draft }: ReviewChange, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const operation = this.#reviews.append(key, next, draft);
+			requireAuthority();
+			return operation;
 		});
 	}
 

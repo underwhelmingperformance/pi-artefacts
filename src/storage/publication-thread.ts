@@ -7,6 +7,7 @@ import type { InputLimit } from "../domain/input-errors.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
 import type { PublicationConflictError } from "../domain/publication.ts";
 import type { ReferenceLimitError } from "../domain/retained-reference.ts";
+import type { ReviewConflictError } from "../domain/review-journal.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
 import type { CommittedPredecessor } from "./publication-namespace.ts";
 import type { ReferenceProtectionError } from "./reference-protection.ts";
@@ -30,6 +31,7 @@ export type Queries = {
 			| "commitCopy"
 			| "installCaptureCleanup"
 			| "completeCaptureCleanup"
+			| "appendReview"
 			| "retain"
 			| "tombstone"
 			? readonly [Parameters<SqlitePublications[Method]>[0]]
@@ -63,6 +65,12 @@ export type DatabaseFailure =
 			readonly status: "failed";
 			readonly kind: "cleanup-conflict";
 			readonly reason: CaptureCleanupConflictError["reason"];
+			readonly error: Readonly<Error>;
+	  }
+	| {
+			readonly status: "failed";
+			readonly kind: "review-conflict";
+			readonly reason: ReviewConflictError["kind"];
 			readonly error: Readonly<Error>;
 	  }
 	| {

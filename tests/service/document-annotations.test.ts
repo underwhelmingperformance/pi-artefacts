@@ -1,18 +1,14 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { chmod, mkdir, readdir, rename, unlink } from "node:fs/promises";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import pMap from "p-map";
 import { describe, expect, it } from "vitest";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
-import {
-	REVIEW_RECORD_MAXIMUM_BYTES,
-	ReviewConflictError,
-	reviewAnnotationId,
-	reviewDigest,
-} from "../../src/domain/review-journal.ts";
+import { ReviewConflictError, reviewAnnotationId, reviewDigest } from "../../src/domain/review-journal.ts";
 import type { ReviewCommit } from "../../src/domain/review-journal.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import {
@@ -21,50 +17,50 @@ import {
 	DocumentAnnotationSubmissionUnverifiedError,
 } from "../../src/service/document-annotations.ts";
 import type { AnnotationBindingAuthority, DocumentAnnotationPage } from "../../src/service/document-annotations.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.ts";
-import { StorageIoError } from "../../src/storage/errors.ts";
-import { probeFilesystem } from "../../src/storage/filesystem.ts";
-import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
-import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
-import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
-import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation, binding } from "../domain/storage-model-fixtures.ts";
 import { observePublications } from "../storage/publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "../storage/publication-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
+import { reviewRecords, reviewQueries } from "../storage/review-queries.ts";
 
 function requireCurrent(): void {}
 
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-	return typeof value === "object" && value !== null;
+async function reviewLocks(root: StoreRoot) {
+	const locks = await readdir(root.paths.locks);
+	return locks.filter((entry) => entry.startsWith("review-"));
 }
 
-function observeSubmissionReads(
-	onRead: (submissionPoint: unknown) => void | Promise<void>,
-): Pick<CheckedJsonRecordReader, "read"> {
-	const reader = new CheckedJsonRecordReader({
-		maximumBytes: REVIEW_RECORD_MAXIMUM_BYTES,
-		failure: (_kind, path, cause) => new StorageRecordError(path, cause ?? new Error("Unreadable fixture record")),
-	});
-	return {
-		read: async (...args) => {
-			const record = await reader.read(...args);
-			const { value } = record;
-			if (isRecord(value) && isRecord(value["submitted"])) {
-				await onRead(value["submitted"]["submissionPoint"]);
-			}
-			return record;
-		},
-	};
+function afterOperation(root: StoreRoot, observe: () => Promise<void>) {
+	return new ReviewJournals(
+		root,
+		reviewQueries(root, (store) => ({
+			reviewOperation: async (...args) => {
+				const receipt = await store.reviewOperation(...args);
+				await observe();
+				return receipt;
+			},
+		})),
+	);
+}
+
+function beforeApproval(root: StoreRoot, observe: () => void) {
+	return new ReviewJournals(
+		root,
+		reviewQueries(root, (store) => ({
+			appendReview: (change, approve) =>
+				store.appendReview(change, () => {
+					observe();
+					approve();
+				}),
+		})),
+	);
 }
 
 function annotationSelection(ref: VersionRef) {
@@ -147,325 +143,6 @@ function addNumberedComments(root: StoreRoot, service: DocumentAnnotations, coun
 	);
 }
 
-function onStageClosed(notify: () => void | Promise<void>, directory?: string): AtomicFileIo {
-	return {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			return {
-				...handle,
-				close: async () => {
-					await handle.close();
-					if (directory === undefined || dirname(path) === directory) {
-						await notify();
-					}
-				},
-			};
-		},
-	};
-}
-
-const interruptedInitialisation = [
-	{ checkpoint: "namespace", entries: [] },
-	{ checkpoint: "records", entries: [""] },
-	{ checkpoint: "drafts", entries: ["", "/records"] },
-	{ checkpoint: "head", entries: ["", "/drafts", "/records"] },
-	{
-		checkpoint: "head rename with retained temporaries",
-		entries: [
-			"",
-			"/.atomic-<temporary>.tmp",
-			"/.atomic-<temporary>.tmp",
-			"/.atomic-<temporary>.tmp",
-			"/drafts",
-			"/records",
-		],
-	},
-] as const;
-
-type InitialisationCheckpoint = (typeof interruptedInitialisation)[number]["checkpoint"];
-
-async function interruptInitialJournal(
-	root: StoreRoot,
-	selection: ConstructorParameters<typeof DocumentAnnotations>[1],
-	checkpoint: InitialisationCheckpoint,
-): Promise<string> {
-	const failure = new Error("Interrupted first document journal");
-	const admission = Promise.withResolvers<string>();
-	const journals = new ReviewJournals(root, {
-		directoryIo: {
-			...nodeManagedDirectoryIo,
-			mkdir: async (path, options) => {
-				const child = dirname(path) === root.paths.reviews ? "namespace" : basename(path);
-				if (child === "namespace") {
-					const namespace = basename(path);
-					const lock = join(root.paths.locks, `review-${namespace}.lock`);
-					assert.equal(await root.locks.probe(lock), "held");
-					admission.resolve(namespace);
-				}
-				if (checkpoint === child) {
-					throw failure;
-				}
-				return nodeManagedDirectoryIo.mkdir(path, options);
-			},
-		},
-		stageRename: () => {
-			throw failure;
-		},
-		...(checkpoint === "head rename with retained temporaries"
-			? { io: { ...nodeAtomicFileIo, unlink: async () => {} } }
-			: {}),
-	});
-	await expect(readPage(root, new DocumentAnnotations(root, selection, journals), {})).rejects.toHaveProperty(
-		"cause",
-		failure,
-	);
-	const namespace = await admission.promise;
-	if (checkpoint === "head rename with retained temporaries") {
-		const directory = join(root.paths.reviews, namespace);
-		const names = await readdir(directory);
-		const staged = names.find((name) => name.startsWith(".atomic-"));
-		assert.ok(staged !== undefined);
-		const bytes = await readFile(join(directory, staged));
-		await writeFile(join(directory, ".atomic-00000000-0000-4000-8000-000000000001.tmp"), bytes.subarray(0, 19), {
-			mode: 0o600,
-		});
-		await writeFile(join(directory, ".atomic-00000000-0000-4000-8000-000000000002.tmp"), "", { mode: 0o600 });
-	}
-	return namespace;
-}
-
-async function reviewEntries(root: StoreRoot) {
-	const journals = await readdir(root.paths.reviews, { recursive: true });
-	const locks = await readdir(root.paths.locks);
-	return { journals: journals.toSorted(), locks: locks.toSorted() };
-}
-
-type DamageJournal = (directory: string, lock: string) => Promise<ReviewJournalOptions | void>;
-
-interface DiscoveryRefusal {
-	readonly damage: string;
-	readonly error: typeof StorageRecordError | typeof UnsafeStoreEntryError | typeof StorageIoError;
-	readonly checkedRecords?: true;
-	readonly damageJournal: DamageJournal;
-}
-
-const discoveryRefusals: readonly DiscoveryRefusal[] = [
-	{
-		damage: "committed records without a head",
-		error: StorageRecordError,
-		checkedRecords: true,
-		damageJournal: (directory) => unlink(join(directory, "head.json")),
-	},
-	{
-		damage: "an operation temporary without a head",
-		error: StorageRecordError,
-		async damageJournal(directory) {
-			await unlink(join(directory, "head.json"));
-			const temporary = join(directory, "drafts", ".atomic-00000000-0000-4000-8000-000000000000.tmp");
-			await writeFile(temporary, "{}", { mode: 0o600 });
-		},
-	},
-	{
-		damage: "an owner lock missing from an existing journal",
-		error: StorageRecordError,
-		damageJournal: (_directory, lock) => unlink(lock),
-	},
-	{
-		damage: "drafts but no records or head",
-		error: StorageRecordError,
-		async damageJournal(directory) {
-			await unlink(join(directory, "head.json"));
-			await rm(join(directory, "records"), { recursive: true });
-		},
-	},
-	{
-		damage: "a root head temporary but no drafts or head",
-		error: StorageRecordError,
-		async damageJournal(directory) {
-			const head = join(directory, "head.json");
-			await rename(head, join(directory, ".atomic-00000000-0000-4000-8000-000000000000.tmp"));
-			await rm(join(directory, "drafts"), { recursive: true });
-		},
-	},
-	{
-		damage: "a non-zero head temporary with empty children",
-		error: StorageRecordError,
-		checkedRecords: true,
-		async damageJournal(directory) {
-			await rename(join(directory, "head.json"), join(directory, ".atomic-00000000-0000-4000-8000-000000000000.tmp"));
-			const records = join(directory, "records");
-			await rm(records, { recursive: true });
-			await mkdir(records, { mode: 0o700 });
-		},
-	},
-	{
-		damage: "an arbitrary short head temporary",
-		error: StorageRecordError,
-		async damageJournal(directory) {
-			await unlink(join(directory, "head.json"));
-			await writeFile(join(directory, ".atomic-00000000-0000-4000-8000-000000000000.tmp"), '{"no"', { mode: 0o600 });
-		},
-	},
-	{
-		damage: "an unreadable initial-head temporary",
-		error: StorageRecordError,
-		async damageJournal(directory) {
-			const path = join(directory, ".atomic-00000000-0000-4000-8000-000000000000.tmp");
-			await rename(join(directory, "head.json"), path);
-			return {
-				io: {
-					...nodeAtomicFileIo,
-					open: (...args) =>
-						args[0] === path
-							? Promise.reject(Object.assign(new Error("Unavailable temporary"), { code: "EIO" }))
-							: nodeAtomicFileIo.open(...args),
-				},
-			};
-		},
-	},
-	{
-		damage: "a corrupt head",
-		error: StorageRecordError,
-		damageJournal: (directory) => writeFile(join(directory, "head.json"), "{"),
-	},
-	{
-		damage: "an unknown root entry",
-		error: UnsafeStoreEntryError,
-		async damageJournal(directory) {
-			await unlink(join(directory, "head.json"));
-			await mkdir(join(directory, "unknown"), { mode: 0o700 });
-		},
-	},
-	{
-		damage: "a symlink child",
-		error: UnsafeStoreEntryError,
-		async damageJournal(directory) {
-			const records = join(directory, "records");
-			await unlink(join(directory, "head.json"));
-			await rm(records, { recursive: true });
-			await symlink(join(directory, "drafts"), records);
-		},
-	},
-	{
-		damage: "a head with a missing child directory",
-		error: StorageIoError,
-		damageJournal: (directory) => rm(join(directory, "records"), { recursive: true }),
-	},
-	{
-		damage: "an unreadable empty records directory",
-		error: StorageIoError,
-		async damageJournal(directory) {
-			await unlink(join(directory, "head.json"));
-			const records = join(directory, "records");
-			return {
-				directoryIo: {
-					...nodeManagedDirectoryIo,
-					opendir: (path, options) => {
-						if (path === records) {
-							return Promise.reject(Object.assign(new Error("Unavailable directory"), { code: "EIO" }));
-						}
-						return nodeManagedDirectoryIo.opendir(path, options);
-					},
-				},
-			};
-		},
-	},
-];
-
-function historicalRootCheckBarrier(root: StoreRoot, lock: string, refused: string, sibling: string) {
-	const opened = Promise.withResolvers<void>();
-	const refuse = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	const probed = Promise.withResolvers<Awaited<ReturnType<StoreRoot["locks"]["probe"]>>>();
-	const io = {
-		...nodeManagedDirectoryIo,
-		async lstat(path: string) {
-			const stat = await nodeManagedDirectoryIo.lstat(path);
-			if (path === refused) {
-				await opened.promise;
-				refuse.resolve();
-			} else if (path === sibling) {
-				opened.resolve();
-				await release.promise;
-				const observed = root.locks.probe(lock);
-				probed.resolve(observed);
-				await observed;
-			}
-			return stat;
-		},
-	};
-	return { io, refusing: refuse.promise, release: release.resolve, probed: probed.promise };
-}
-
-function refusedRootPaths(outcome: unknown): readonly string[] {
-	assert.ok(outcome instanceof AggregateError, "the refusal must include both historical root checks");
-	const errors: readonly unknown[] = outcome.errors;
-	return errors
-		.map((error) => {
-			assert.ok(error instanceof UnsafeStoreEntryError);
-			return error.path;
-		})
-		.toSorted();
-}
-
-function firstWriterDuringHistoricalAdmission(root: StoreRoot, checked: readonly string[]) {
-	const foundNamespace = Promise.withResolvers<string>();
-	const continueAdmission = Promise.withResolvers<void>();
-	const reader = new ReviewJournals(root, {
-		directoryIo: {
-			...nodeManagedDirectoryIo,
-			lstat: async (path) => {
-				if (dirname(path) === root.paths.reviews && !checked.includes(basename(path))) {
-					foundNamespace.resolve(path);
-					await continueAdmission.promise;
-				}
-				return nodeManagedDirectoryIo.lstat(path);
-			},
-		},
-	});
-	return { foundNamespace: foundNamespace.promise, continueAdmission: continueAdmission.resolve, reader };
-}
-
-function historicalOwnerContention() {
-	const owner = new KernelLocks();
-	const attempted = Promise.withResolvers<void>();
-	const retry = Promise.withResolvers<void>();
-	const target: { path?: string } = {};
-	let contended = false;
-	const reader = new KernelLocks(
-		probeFilesystem,
-		{
-			tryLock: (descriptor) => {
-				const acquired = nativeLocks.tryLock(descriptor);
-				if (!acquired) {
-					contended = true;
-					attempted.resolve();
-				}
-				return acquired;
-			},
-		},
-		{
-			...nodeKernelLockIo,
-			now: () => 0,
-			delay: (milliseconds, signal) => (contended ? retry.promise : nodeKernelLockIo.delay(milliseconds, signal)),
-		},
-	);
-	const locks: KernelLockProvider = {
-		acquire: (path, options) =>
-			(path === target.path && options?.existingOnly === true ? reader : owner).acquire(path, options),
-		probe: (path) => owner.probe(path),
-	};
-	return {
-		locks,
-		attempted: attempted.promise,
-		retry: retry.resolve,
-		observe: (path: string) => {
-			target.path = path;
-		},
-	};
-}
-
 type OwnerLockRefusal = "different inode" | "missing identity" | "non-private mode";
 
 function reviewOwnerIdentity(disagreement: OwnerLockRefusal) {
@@ -509,26 +186,6 @@ function selectedOwnerModeRefusal(path: string, acquisition: number, disagreemen
 	const afterAdmissions = acquisition === 1 ? 0 : 2;
 	return (admissions: number) =>
 		disagreement === "non-private mode" && admissions === afterAdmissions ? chmod(path, 0o644) : Promise.resolve();
-}
-
-function initialJournalEntries(journals: readonly string[], namespace: string): readonly string[] {
-	return journals
-		.filter((entry) => entry === namespace || entry.startsWith(`${namespace}/`))
-		.map((entry) => {
-			const suffix = entry.slice(namespace.length);
-			return suffix.startsWith("/.atomic-") && suffix.endsWith(".tmp") ? "/.atomic-<temporary>.tmp" : suffix;
-		});
-}
-
-async function damageEarlierJournal(root: StoreRoot, damageJournal: DamageJournal, checkedRecords?: true) {
-	const { version } = await seedReferenceVersion(root);
-	const service = new DocumentAnnotations(root, annotationSelection(version.ref));
-	await (checkedRecords === true ? addNumberedComments(root, service, 1, 0, true) : readPage(root, service, {}));
-	const [namespace] = await readdir(root.paths.reviews);
-	assert.ok(namespace !== undefined);
-	const directory = join(root.paths.reviews, namespace);
-	const lock = join(root.paths.locks, `review-${namespace}.lock`);
-	return new ReviewJournals(root, (await damageJournal(directory, lock)) ?? {});
 }
 
 describe(DocumentAnnotations, () => {
@@ -616,111 +273,91 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it.each(interruptedInitialisation)(
-		"discovers older pins past a first journal interrupted at $checkpoint",
-		async ({ checkpoint, entries }) => {
-			await withReferenceStore(async (root) => {
-				const { version: original } = await seedReferenceVersion(root);
-				const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
-				await addNumberedComments(root, origin, 1, 0, true);
-				const originalPage = await readPage(root, origin, {});
-				const [old] = originalPage.items;
-				assert.ok(old?.pin);
-				const pin = { annotationId: old.id, comment: old.userComment, version: old.ref.version };
-				const { version: interrupted } = await seedReferenceVersion(root, "Interrupted review");
-				const { version: selected } = await seedReferenceVersion(root, "Selected review");
-				const selection = annotationSelection(interrupted.ref);
-				const namespace = await interruptInitialJournal(root, selection, checkpoint);
-				const target = new DocumentAnnotations(root, annotationSelection(selected.ref));
-				await readPage(root, target, {});
-				const before = await reviewEntries(root);
-				expect(before.locks).toContain(`review-${namespace}.lock`);
-				expect(initialJournalEntries(before.journals, namespace)).toStrictEqual(entries);
-				await expect(earlier(root, target)).resolves.toStrictEqual({ items: [pin] });
-				await expect(reviewEntries(root)).resolves.toStrictEqual(before);
-				await expect(readPage(root, new DocumentAnnotations(root, selection), {})).resolves.toStrictEqual({
-					items: [],
-					revision: 0,
-				});
-			});
-		},
-	);
+	it("reads document and earlier pins up to the page containing a damaged comment", async () => {
+		await withReferenceStore(async (root) => {
+			const { version: original } = await seedReferenceVersion(root);
+			const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
+			await addNumberedComments(root, origin, 11, 0, true);
+			const { version } = await seedReferenceVersion(root, "Next version");
+			const target = new DocumentAnnotations(root, annotationSelection(version.ref));
+			await readPage(root, target, {});
+
+			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+			database.exec(
+				"UPDATE review_commit SET record = json_set(record, '$.submitted.annotation.userComment', 'damaged') WHERE revision = 1",
+			);
+
+			const expected = Array.from({ length: 10 }, (_, index) => `Comment ${11 - index}`);
+			const selected = await readPage(root, origin, { limit: 10 });
+			expect(selected.items.map(({ userComment }) => userComment)).toStrictEqual(expected);
+			assert.ok(selected.nextCursor !== undefined);
+			await expect(readPage(root, origin, { limit: 10, cursor: selected.nextCursor })).rejects.toBeInstanceOf(
+				StorageRecordError,
+			);
+
+			const first = await earlier(root, target);
+			expect(first.items.map(({ comment }) => comment)).toStrictEqual(expected);
+			assert.ok(first.nextCursor !== undefined);
+			await expect(earlier(root, target, first.nextCursor)).rejects.toBeInstanceOf(StorageRecordError);
+		});
+	});
 
 	it("joins a live first owner created during earlier-history admission and returns its committed pin", async () => {
-		const contention = historicalOwnerContention();
-		await withReferenceStore(
-			async (root) => {
-				const { version: original } = await seedReferenceVersion(root);
-				const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
-				await addNumberedComments(root, origin, 1, 0, true);
-				const page = await readPage(root, origin, {});
-				const [old] = page.items;
-				assert.ok(old?.pin);
-				const pin = { annotationId: old.id, comment: old.userComment, version: old.ref.version };
-				const { version: firstReview } = await seedReferenceVersion(root, "Concurrent first review");
-				const { version: selected } = await seedReferenceVersion(root, "Selected review");
-				const selection = annotationSelection(selected.ref);
-				await readPage(root, new DocumentAnnotations(root, selection), {});
-				const existing = await readdir(root.paths.reviews);
-				const admission = firstWriterDuringHistoricalAdmission(root, existing);
-				const discovery = earlier(root, new DocumentAnnotations(root, selection, admission.reader));
-				void Promise.allSettled([discovery]);
-				const directory = await Promise.race([
-					admission.foundNamespace,
-					discovery.then(() => assert.fail("Earlier did not observe a missing first owner")),
-				]);
-				const lock = join(root.paths.locks, `review-${basename(directory)}.lock`);
-				const staged = Promise.withResolvers<void>();
-				const commit = Promise.withResolvers<void>();
-				const journals = new ReviewJournals(root, {
-					io: onStageClosed(
-						async () => {
-							staged.resolve();
-							await commit.promise;
-						},
-						join(directory, "records"),
-					),
-				});
-				const writer = new DocumentAnnotations(root, annotationSelection(firstReview.ref), journals);
-				const userComment = "Pin from the live first writer";
-				const writerWork: { pending?: ReturnType<typeof submit> } = {};
-				try {
-					await expect(nodeManagedDirectoryIo.lstat(lock)).rejects.toHaveProperty("code", "ENOENT");
-					const writing = submit(root, writer, {
-						operationId: newOperationId(),
-						expectedRevision: 0,
-						userComment,
-						pin: oldAnchor,
-					});
-					writerWork.pending = writing;
-					await Promise.race([
-						staged.promise,
-						writing.then(() => assert.fail("First writer finished without staging")),
-					]);
-					contention.observe(lock);
-					admission.continueAdmission();
-					await Promise.race([
-						contention.attempted,
-						discovery.then(() => assert.fail("Earlier bypassed the live owner")),
-					]);
-					await expect(root.locks.probe(lock)).resolves.toBe("held");
-					commit.resolve();
-					const { annotationId } = await writing;
-					assert.ok(annotationId !== undefined);
-					contention.retry();
-					await expect(discovery).resolves.toStrictEqual({
-						items: [{ annotationId, comment: userComment, version: firstReview.ref.version }, pin],
-					});
-					await expect(root.locks.probe(lock)).resolves.toBe("free");
-				} finally {
-					admission.continueAdmission();
-					commit.resolve();
-					contention.retry();
-					await Promise.allSettled([writerWork.pending, discovery]);
-				}
-			},
-			{ locks: contention.locks },
-		);
+		await withReferenceStore(async (root) => {
+			const { version: original } = await seedReferenceVersion(root);
+			const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
+			await addNumberedComments(root, origin, 1, 0, true);
+			const page = await readPage(root, origin, {});
+			const [old] = page.items;
+			assert.ok(old?.pin);
+			const pin = { annotationId: old.id, comment: old.userComment, version: old.ref.version };
+			const { version: firstReview } = await seedReferenceVersion(root, "Concurrent first review");
+			const { version: selected } = await seedReferenceVersion(root, "Selected review");
+			const selection = annotationSelection(selected.ref);
+			await readPage(root, new DocumentAnnotations(root, selection), {});
+
+			const reviewing = new DocumentAnnotations(root, annotationSelection(firstReview.ref));
+			const userComment = "New pin";
+			const reader = new ReviewJournals(
+				root,
+				reviewQueries(root, (store) => ({
+					reviewHead: async (key) => {
+						await (writing.pending ??= submit(root, reviewing, {
+							operationId: newOperationId(),
+							expectedRevision: 0,
+							userComment,
+							pin: oldAnchor,
+						}));
+						return store.reviewHead(key);
+					},
+				})),
+			);
+			const writing: { pending?: ReturnType<typeof submit> } = {};
+			const result = await earlier(root, new DocumentAnnotations(root, selection, reader));
+			assert.ok(writing.pending);
+			const { annotationId } = await writing.pending;
+			expect(result).toStrictEqual({
+				items: [{ annotationId, comment: userComment, version: firstReview.ref.version }, pin],
+			});
+		});
+	});
+
+	it("refuses a historical journal with a missing lock without creating a replacement", async () => {
+		await withReferenceStore(async (root) => {
+			const { version: first } = await seedReferenceVersion(root);
+			const origin = new DocumentAnnotations(root, annotationSelection(first.ref));
+			await addNumberedComments(root, origin, 1, 0, true);
+			const [lock] = await reviewLocks(root);
+			assert.ok(lock !== undefined);
+			const { version: later } = await seedReferenceVersion(root, "Later");
+			const reader = new DocumentAnnotations(root, annotationSelection(later.ref));
+			await readPage(root, reader, {});
+			const path = join(root.paths.locks, lock);
+			await unlink(path);
+			const existing = await reviewLocks(root);
+			await expect(earlier(root, reader)).rejects.toStrictEqual(new UnsafeStoreEntryError(path));
+			await expect(reviewLocks(root)).resolves.toStrictEqual(existing);
+		});
 	});
 
 	it.each(["different inode", "missing identity"] as const)(
@@ -732,9 +369,9 @@ describe(DocumentAnnotations, () => {
 				async (root) => {
 					const { version: original } = await seedReferenceVersion(root);
 					await readPage(root, new DocumentAnnotations(root, annotationSelection(original.ref)), {});
-					const [owner] = await readdir(root.paths.reviews);
+					const [owner] = await reviewLocks(root);
 					assert.ok(owner !== undefined);
-					const path = join(root.paths.locks, `review-${owner}.lock`);
+					const path = join(root.paths.locks, owner);
 					fixture.observe(path);
 					const { version: selected } = await seedReferenceVersion(root, "Selected review");
 					const target = new DocumentAnnotations(root, annotationSelection(selected.ref));
@@ -765,15 +402,15 @@ describe(DocumentAnnotations, () => {
 				const { version: original } = await seedReferenceVersion(root);
 				const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
 				await addNumberedComments(root, origin, 1, 0, true);
-				const [historicalOwner] = await readdir(root.paths.reviews);
+				const [historicalOwner] = await reviewLocks(root);
 				assert.ok(historicalOwner !== undefined);
 				const { version: selected } = await seedReferenceVersion(root, "Selected review");
 				const target = new DocumentAnnotations(root, annotationSelection(selected.ref));
 				await readPage(root, target, {});
-				const owners = await readdir(root.paths.reviews);
+				const owners = await reviewLocks(root);
 				const owner = owners.find((directory) => directory !== historicalOwner);
 				assert.ok(owner !== undefined);
-				const path = join(root.paths.locks, `review-${owner}.lock`);
+				const path = join(root.paths.locks, owner);
 				fixture.observe(path, refuseAt);
 				let admissions = 0;
 				const delivered: unknown[] = [];
@@ -803,51 +440,6 @@ describe(DocumentAnnotations, () => {
 			},
 			{ locks: fixture.locks },
 		);
-	});
-
-	it("joins both refused historical root checks under the owner lock", async () => {
-		await withReferenceStore(async (root) => {
-			const { version: original } = await seedReferenceVersion(root);
-			await readPage(root, new DocumentAnnotations(root, annotationSelection(original.ref)), {});
-			const [owner] = await readdir(root.paths.reviews);
-			assert.ok(owner !== undefined);
-			const directory = join(root.paths.reviews, owner);
-			const lock = join(root.paths.locks, `review-${owner}.lock`);
-			const refused = join(directory, ".atomic-00000000-0000-4000-8000-000000000001.tmp");
-			const sibling = join(directory, ".atomic-00000000-0000-4000-8000-000000000002.tmp");
-			await symlink(join(directory, "head.json"), refused);
-			await symlink(join(directory, "head.json"), sibling);
-			const barrier = historicalRootCheckBarrier(root, lock, refused, sibling);
-			const journals = new ReviewJournals(root, { directoryIo: barrier.io });
-			const { version: selected } = await seedReferenceVersion(root, "Selected review");
-			const target = new DocumentAnnotations(root, annotationSelection(selected.ref), journals);
-			await readPage(root, target, {});
-			const settled = earlier(root, target).catch((error: unknown) => error);
-			try {
-				const entered = await Promise.race([barrier.refusing.then(() => true), settled.then(() => false)]);
-				assert.ok(entered, "both historical root checks must be admitted");
-			} finally {
-				barrier.release();
-			}
-			const [outcome, during] = await Promise.all([settled, barrier.probed]);
-			expect({ paths: refusedRootPaths(outcome), during, after: await root.locks.probe(lock) }).toStrictEqual({
-				paths: [refused, sibling],
-				during: "held",
-				after: "free",
-			});
-		});
-	});
-
-	it.each(discoveryRefusals)("refuses earlier discovery with $damage", async (fixture) => {
-		await withReferenceStore(async (root) => {
-			const journals = await damageEarlierJournal(root, fixture.damageJournal, fixture.checkedRecords);
-			const { version: selected } = await seedReferenceVersion(root, "Selected review");
-			const target = new DocumentAnnotations(root, annotationSelection(selected.ref), journals);
-			await readPage(root, target, {});
-			const before = await reviewEntries(root);
-			await expect(earlier(root, target)).rejects.toBeInstanceOf(fixture.error);
-			await expect(reviewEntries(root)).resolves.toStrictEqual(before);
-		});
 	});
 
 	it("does not deliver earlier pins if a selected Add commits before final binding admission", async () => {
@@ -939,20 +531,17 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it("retains the version without adding an annotation when authority expires during head staging", async () => {
+	it("retains the version without adding an annotation when authority expires during approval", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const { ref, libraryBundleId } = version;
 			const selection = annotationSelection(ref);
 			const pageBefore = await readPage(root, new DocumentAnnotations(root, selection), {});
-			const [collection] = await readdir(root.paths.reviews);
-			assert.ok(collection !== undefined);
-			const headDirectory = join(root.paths.reviews, collection);
 			const available = new AbortController();
-			const io = onStageClosed(() => {
+			const journal = beforeApproval(root, () => {
 				available.abort(new ReviewConflictError("authority"));
-			}, headDirectory);
-			const service = new DocumentAnnotations(root, selection, new ReviewJournals(root, { io }));
+			});
+			const service = new DocumentAnnotations(root, selection, journal);
 			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Cancelled before head" };
 			const pending = root.run((scope) =>
 				service.submit(input, {
@@ -962,10 +551,7 @@ describe(DocumentAnnotations, () => {
 					},
 				}),
 			);
-			await expect(pending).rejects.toMatchObject({
-				name: "AtomicFileError",
-				cause: new ReviewConflictError("authority"),
-			});
+			await expect(pending).rejects.toStrictEqual(new ReviewConflictError("authority"));
 			const { records } = await root.run((scope) =>
 				new RetainedReferences(root).run(scope, (fence) => fence.inspect()),
 			);
@@ -974,25 +560,6 @@ describe(DocumentAnnotations, () => {
 				retained: [{ kind: "published", ref, libraryBundleId }],
 				page: pageBefore,
 			});
-		});
-	});
-
-	it("rejects a review directory that changed before journal admission", async () => {
-		await withReferenceStore(async (root) => {
-			const owner = { sessionId: "session", workspaceId: "workspace", branchId: "point", bindingId: binding.id };
-			const displaced = join(root.path, "displaced-reviews");
-			const replacement = join(root.path, "replacement-reviews");
-			const opened = root.run(async (scope) => {
-				await rename(root.paths.reviews, displaced);
-				await mkdir(root.paths.reviews, { mode: 0o700 });
-				try {
-					await new ReviewJournals(root).inspectDocumentPage(owner, scope, { limit: 1, continuation: undefined });
-				} finally {
-					await rename(root.paths.reviews, replacement);
-					await rename(displaced, root.paths.reviews);
-				}
-			});
-			await expect(opened).rejects.toBeInstanceOf(UnsafeStoreEntryError);
 		});
 	});
 
@@ -1067,10 +634,8 @@ describe(DocumentAnnotations, () => {
 					stages.push("retention");
 				},
 			});
-			const journals = new ReviewJournals(root, {
-				io: onStageClosed(() => {
-					stages.push("journal");
-				}),
+			const journals = beforeApproval(root, () => {
+				stages.push("journal");
 			});
 			const reader = new DocumentAnnotations(root, selection, journals, retained);
 			const inspect = () => root.run((scope) => retained.run(scope, (fence) => fence.inspect()));
@@ -1094,27 +659,7 @@ describe(DocumentAnnotations, () => {
 	});
 
 	it.each([
-		{ missing: "journal and owner lock", prepare: () => {}, error: StorageIoError },
-		{
-			missing: "journal directory",
-			prepare: async (root: StoreRoot, service: DocumentAnnotations) => {
-				await readPage(root, service, {});
-				const [collection] = await readdir(root.paths.reviews);
-				assert.ok(collection !== undefined);
-				await rename(join(root.paths.reviews, collection), join(root.path, "displaced-journal"));
-			},
-			error: StorageIoError,
-		},
-		{
-			missing: "head",
-			prepare: async (root: StoreRoot, service: DocumentAnnotations) => {
-				await readPage(root, service, {});
-				const [collection] = await readdir(root.paths.reviews);
-				assert.ok(collection !== undefined);
-				await unlink(join(root.paths.reviews, collection, "head.json"));
-			},
-			error: StorageRecordError,
-		},
+		{ missing: "journal and owner lock", prepare: () => {}, error: UnsafeStoreEntryError },
 		{
 			missing: "owner lock",
 			prepare: async (root: StoreRoot, service: DocumentAnnotations) => {
@@ -1124,7 +669,7 @@ describe(DocumentAnnotations, () => {
 				assert.ok(lock !== undefined);
 				await unlink(join(root.paths.locks, lock));
 			},
-			error: StorageIoError,
+			error: UnsafeStoreEntryError,
 		},
 	])("does not initialise or report definite absence with a missing $missing", async ({ prepare, error }) => {
 		await withReferenceStore(async (root) => {
@@ -1132,9 +677,8 @@ describe(DocumentAnnotations, () => {
 			const service = new DocumentAnnotations(root, annotationSelection(version.ref));
 			await prepare(root, service);
 			const entries = async () => {
-				const journal = await readdir(root.paths.reviews, { recursive: true });
 				const locks = await readdir(root.paths.locks);
-				return { journal: journal.toSorted(), locks: locks.toSorted() };
+				return { journal: await reviewRecords(root), locks: locks.toSorted() };
 			};
 			const before = await entries();
 			await expect(
@@ -1191,11 +735,16 @@ describe(DocumentAnnotations, () => {
 			const selection = annotationSelection(version.ref);
 			const writer = new DocumentAnnotations(root, selection);
 			await submit(root, writer, { expectedRevision: 0, operationId: newOperationId(), userComment: "First" });
-			const reader = observeSubmissionReads(async () => {
-				assert.equal(await root.locks.probe(join(root.paths.locks, "operations.lock")), "free");
-				await submit(root, writer, { expectedRevision: 1, operationId: newOperationId(), userComment: "New head" });
-			});
-			const service = new DocumentAnnotations(root, selection, new ReviewJournals(root, { reader }));
+			const reader = reviewQueries(root, (store) => ({
+				reviewSubmissions: async (...args) => {
+					const batch = await store.reviewSubmissions(...args);
+					assert.equal(await root.locks.probe(join(root.paths.locks, "operations.lock")), "free");
+					await submit(root, writer, { expectedRevision: 1, operationId: newOperationId(), userComment: "New head" });
+
+					return batch;
+				},
+			}));
+			const service = new DocumentAnnotations(root, selection, new ReviewJournals(root, reader));
 			const pages: DocumentAnnotationPage[] = [];
 			const reading = readPage(root, service, {}, (page) => {
 				pages.push(page);
@@ -1206,17 +755,14 @@ describe(DocumentAnnotations, () => {
 	});
 
 	it.each(["page", "replay", "submit receipt", "append"] as const)(
-		"rejects %s when the inspected records directory changes",
+		"rejects %s when the database directory changes",
 		async (action) => {
 			await withReferenceStore(async (root) => {
 				const { version } = await seedReferenceVersion(root);
 				const service = new DocumentAnnotations(root, annotationSelection(version.ref));
 				const first = { expectedRevision: 0, operationId: newOperationId(), userComment: "Original comment" };
 				const receipt = await submit(root, service, first);
-				const [collection] = await readdir(root.paths.reviews);
-				assert.ok(collection !== undefined);
-				const directory = join(root.paths.reviews, collection);
-				const records = join(directory, "records");
+				const records = root.paths.database;
 				const displaced = join(root.path, "displaced-records");
 				const replacement = join(root.path, "replacement-records");
 				const replaceBeforeBinding = async () => {
@@ -1285,11 +831,9 @@ describe(DocumentAnnotations, () => {
 				return result.version.ref;
 			};
 			const observed: { publication?: ReturnType<typeof publish> } = {};
-			const journals = new ReviewJournals(root, {
-				reader: observeSubmissionReads(async () => {
-					assert.equal(await root.locks.probe(join(root.paths.locks, "operations.lock")), "free");
-					await (observed.publication ??= publish());
-				}),
+			const journals = afterOperation(root, async () => {
+				assert.equal(await root.locks.probe(join(root.paths.locks, "operations.lock")), "free");
+				await (observed.publication ??= publish());
 			});
 			const service = new DocumentAnnotations(root, selection, journals);
 			const operationId = newOperationId();
@@ -1308,28 +852,23 @@ describe(DocumentAnnotations, () => {
 			const competing = new DocumentAnnotations(root, selection);
 			await submit(root, competing, { expectedRevision: 0, operationId: newOperationId(), userComment: "First" });
 			const input = { expectedRevision: 1, operationId: newOperationId(), userComment: "Interrupted" };
-			const failure = new Error("Fixture stopped before the head rename");
+			const failure = new Error("Fixture stopped before approval");
 			const interrupted = new DocumentAnnotations(
 				root,
 				selection,
-				new ReviewJournals(root, {
-					rename: () => {
-						throw failure;
-					},
+				beforeApproval(root, () => {
+					throw failure;
 				}),
 			);
 			const advance = async () => {
-				await expect(submit(root, interrupted, input)).rejects.toMatchObject({
-					name: "AtomicFileError",
-					cause: failure,
-				});
+				await expect(submit(root, interrupted, input)).rejects.toBe(failure);
 				await submit(root, competing, { expectedRevision: 1, operationId: newOperationId(), userComment: "Competing" });
 			};
 			const observed: { advance?: Promise<void> } = {};
-			const reader = observeSubmissionReads(async () => {
+			const reader = afterOperation(root, async () => {
 				await (observed.advance ??= advance());
 			});
-			const service = new DocumentAnnotations(root, selection, new ReviewJournals(root, { reader }));
+			const service = new DocumentAnnotations(root, selection, reader);
 			await expect(submit(root, service, input)).rejects.toStrictEqual(new ReviewConflictError("revision"));
 			await expect(submit(root, competing, input)).rejects.toStrictEqual(new ReviewConflictError("revision"));
 			await expect(replay(root, service, input)).resolves.toBeUndefined();
@@ -1374,16 +913,19 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it("recovers the exact receipt if head replacement reports an error after committing", async () => {
+	it("recovers the exact receipt if confirmation fails after commit", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const selection = annotationSelection(version.ref);
-			const journal = new ReviewJournals(root, {
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
-					throw new Error("Fixture reported a failure after head replacement");
-				},
-			});
+			const journal = new ReviewJournals(
+				root,
+				reviewQueries(root, (store) => ({
+					appendReview: async (...args) => {
+						await store.appendReview(...args);
+						throw new Error("Lost confirmation of the annotation");
+					},
+				})),
+			);
 			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Committed once" };
 			const receipt = await submit(root, new DocumentAnnotations(root, selection, journal), input);
 			const reopened = new DocumentAnnotations(root, selection);
@@ -1405,77 +947,75 @@ describe(DocumentAnnotations, () => {
 
 	it("reads only committed annotations, and only in the annotation journal for the same owner", async () => {
 		await withReferenceStore(async (root) => {
-			const failure = new Error("Fixture stopped before the head rename");
+			const failure = new Error("Fixture stopped before approval");
 			const owner = {
 				sessionId: "session",
 				workspaceId: "workspace",
 				branchId: "annotation-scope",
 				bindingId: binding.id,
 			};
-			const blocked = new ReviewJournals(root, {
-				rename: () => {
-					throw failure;
-				},
+			const blocked = beforeApproval(root, () => {
+				throw failure;
 			});
 			const operationId = newOperationId();
 			const request = { limit: 1, continuation: undefined };
-			const stored = await root.run(async (scope) => {
-				const { snapshot } = await blocked.inspectDocumentPage(owner, scope, request);
-				return snapshot.run(scope, async (journal) => {
-					const { scope: id } = journal.head;
-					const annotationId = reviewAnnotationId(id, operationId);
-					const { ref } = allocation;
-					const commit: ReviewCommit = {
-						schemaVersion: 1,
-						scope: id,
-						operation: { operationId, revision: 1, digest: "1".repeat(64), action: "submit", annotationId },
+			const { snapshot: initial } = await root.run((scope) => blocked.inspectDocumentPage(owner, scope, request));
+			const { scope: id } = initial.head;
+			const annotationId = reviewAnnotationId(id, operationId);
+			const { ref } = allocation;
+			const commit: ReviewCommit = {
+				schemaVersion: 1,
+				scope: id,
+				operation: { operationId, revision: 1, digest: "1".repeat(64), action: "submit", annotationId },
+				ref,
+				bindingGeneration: binding.generation,
+				submitted: {
+					bindingGeneration: binding.generation,
+					anchor: { kind: "document" },
+					submissionPoint: { leafDigest: "3".repeat(64), ancestryDigest: "2".repeat(64) },
+					annotation: {
+						id: annotationId,
 						ref,
-						bindingGeneration: binding.generation,
-						submitted: {
-							bindingGeneration: binding.generation,
-							anchor: { kind: "document" },
-							submissionPoint: { leafDigest: "3".repeat(64), ancestryDigest: "2".repeat(64) },
-							annotation: {
-								id: annotationId,
-								ref,
-								userComment: "Only committed text is visible",
-								kind: "document",
-								submittedFrom: "trusted-shell",
-							},
-						},
-					};
-					await expect(journal.append(commit, requireCurrent, requireCurrent)).rejects.toMatchObject({
-						name: "AtomicFileError",
-						cause: failure,
-					});
-					return commit;
-				});
-			});
+						userComment: "Only committed text is visible",
+						kind: "document",
+						submittedFrom: "trusted-shell",
+					},
+				},
+			};
+			const pending = root.run((scope) =>
+				initial.run(scope, (opened) => opened.append(commit, requireCurrent, requireCurrent)),
+			);
+			await expect(pending).rejects.toBe(failure);
 			const journal = new ReviewJournals(root);
-			const idOfStagedRecord = reviewDigest(stored);
+			const idOfStagedRecord = reviewDigest(commit);
 			const unissued = { token: idOfStagedRecord, id: idOfStagedRecord, revision: 1 };
 			await expect(
 				root.run((scope) => journal.inspectDocumentPage(owner, scope, { limit: 1, continuation: unissued })),
 			).rejects.toMatchObject({ name: "InputValidationError" });
 			await root.run(async (scope) => {
 				const { snapshot } = await journal.inspectDocumentPage(owner, scope, request);
-				await snapshot.run(scope, (opened) => opened.append(stored, requireCurrent, requireCurrent));
+				await snapshot.run(scope, (opened) => opened.append(commit, requireCurrent, requireCurrent));
 			});
 			const { page } = await root.run((scope) => journal.inspectDocumentPage(owner, scope, request));
 			const legacy = await root.run((scope) => journal.run(owner, scope, (opened) => opened.submitted("fixture", 1)));
-			expect({ page, legacy }).toStrictEqual({ page: { items: [stored.submitted] }, legacy: { items: [] } });
+			expect({ page, legacy }).toStrictEqual({ page: { items: [commit.submitted] }, legacy: { items: [] } });
 		});
 	});
 
-	it("continues from the checked position with one lookahead and retains the original version", async () => {
+	it("reads only the requested comments and retains the original version", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const reads: unknown[] = [];
-			const journals = new ReviewJournals(root, {
-				reader: observeSubmissionReads((point) => {
-					reads.push(point);
-				}),
-			});
+			const journals = new ReviewJournals(
+				root,
+				reviewQueries(root, (store) => ({
+					reviewSubmissions: async (...args) => {
+						const entries = await store.reviewSubmissions(...args);
+						reads.push(...entries.map(({ value }) => value.submitted?.submissionPoint));
+						return entries;
+					},
+				})),
+			);
 			const selection = annotationSelection(version.ref);
 			const { leafId, ancestryDigest } = selection.key.point;
 			const submissionPoint = { leafDigest: reviewDigest(["pi-artefacts:annotation-leaf:v1", leafId]), ancestryDigest };
@@ -1509,11 +1049,13 @@ describe(DocumentAnnotations, () => {
 				comments: third.items.map(({ userComment }) => userComment),
 				repeated,
 				originals: checked,
+				repeatedReads: reads,
 				retained: claim?.target,
 			}).toStrictEqual({
 				comments: ["Comment 3"],
 				repeated: third,
-				originals: [submissionPoint, submissionPoint],
+				originals: [submissionPoint],
+				repeatedReads: [submissionPoint],
 				retained: { kind: "published", ref: version.ref, libraryBundleId: version.libraryBundleId },
 			});
 		});

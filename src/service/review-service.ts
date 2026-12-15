@@ -43,7 +43,7 @@ export interface ReviewAdmission {
 }
 
 export interface TrustedReviewAdmission extends ReviewAdmission {
-	/** Trusted shell capability, never decoded from a document proposal or serialisable request. Rechecked at rename. */
+	/** The trusted shell must still authorise submission when the worker requests approval to commit. */
 	readonly authoriseSubmit: (draft: ReviewDraft) => boolean;
 }
 
@@ -135,6 +135,7 @@ export class ReviewService {
 				}),
 			options.signal,
 		);
+		options.signal?.throwIfAborted();
 		return result;
 	}
 
@@ -209,6 +210,7 @@ export class ReviewService {
 				),
 			options.signal,
 		);
+		options.signal?.throwIfAborted();
 		return result;
 	}
 
@@ -237,6 +239,7 @@ export class ReviewService {
 					this.#journals.run(captured.owner, admission, async (journal, operationScope) => {
 						const binding = captured.binding();
 						const previous = await match(journal);
+						operationScope.signal?.throwIfAborted();
 						if (previous) {
 							captured.binding();
 							committed.receipt = previous;
@@ -321,8 +324,7 @@ export class ReviewService {
 										return structuredClone(committed.receipt);
 									}
 									try {
-										const recovered = await this.#journals.read(captured.owner, { signal: undefined });
-										committed.receipt = await match(recovered);
+										committed.receipt = await match(journal);
 									} catch (recoveryError) {
 										throw new ReviewRecoveryError(error, recoveryError);
 									}

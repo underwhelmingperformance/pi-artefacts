@@ -11,6 +11,7 @@ import { InputLimitError, InputValidationError } from "../domain/input-errors.ts
 import { PublicationConflictError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { ReferenceConflictError, ReferenceLimitError } from "../domain/retained-reference.ts";
+import { ReviewConflictError } from "../domain/review-journal.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
@@ -58,6 +59,21 @@ function mutationAuthority(port: Readonly<MessagePort>): () => void {
 
 function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
 	switch (query.method) {
+		case "reviewHead": {
+			return store.reviewHead(...query.args);
+		}
+		case "reviewOperation": {
+			return store.reviewOperation(...query.args);
+		}
+		case "reviewDraft": {
+			return store.reviewDraft(...query.args);
+		}
+		case "reviewSubmissions": {
+			return store.reviewSubmissions(...query.args);
+		}
+		case "appendReview": {
+			return store.appendReview(query.args[0], mutationAuthority(port));
+		}
 		case "reference": {
 			return store.reference(...query.args);
 		}
@@ -186,6 +202,9 @@ function failed(error: Readonly<Error>): DatabaseFailure {
 	}
 	if (error instanceof MutationDeniedError) {
 		return { status: "failed", kind: "mutation-denied", error };
+	}
+	if (error instanceof ReviewConflictError) {
+		return { status: "failed", kind: "review-conflict", reason: error.kind, error };
 	}
 	if (error instanceof ReferenceConflictError) {
 		return { status: "failed", kind: "reference-conflict", id: error.id, error };

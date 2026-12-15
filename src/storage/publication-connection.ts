@@ -13,6 +13,7 @@ import type { FileInputLimits } from "../domain/owned-files.ts";
 import { parsePublicationScope, PublicationConflictError } from "../domain/publication.ts";
 import { decodeReferenceAttachmentRecord, ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { ReferenceConflictError, ReferenceLimitError, referenceRef } from "../domain/retained-reference.ts";
+import { ReviewConflictError } from "../domain/review-journal.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, parseOperationKey } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
@@ -104,6 +105,9 @@ function failure(reply: DatabaseFailure, path: string): Error {
 		}
 		case "reference-limit": {
 			return new ReferenceLimitError(reply.limit, reply.maximum);
+		}
+		case "review-conflict": {
+			return new ReviewConflictError(reply.reason);
 		}
 		case "reference-conflict": {
 			return new ReferenceConflictError(reply.id);
@@ -221,6 +225,32 @@ class PublicationQueries {
 	constructor(send: Send, { files, versionBytes }: FileInputLimits) {
 		this.#send = send;
 		this.#limits = { files, versionBytes };
+	}
+
+	reviewHead(...args: Queries["reviewHead"]["args"]): Promise<Result<"reviewHead">> {
+		return this.#send<"reviewHead">(() => ({ query: { method: "reviewHead", args } }));
+	}
+
+	reviewOperation(...args: Queries["reviewOperation"]["args"]): Promise<Result<"reviewOperation">> {
+		return this.#send<"reviewOperation">(() => ({ query: { method: "reviewOperation", args } }));
+	}
+
+	reviewDraft(...args: Queries["reviewDraft"]["args"]): Promise<Result<"reviewDraft">> {
+		return this.#send<"reviewDraft">(() => ({ query: { method: "reviewDraft", args } }));
+	}
+
+	reviewSubmissions(...args: Queries["reviewSubmissions"]["args"]): Promise<Result<"reviewSubmissions">> {
+		return this.#send<"reviewSubmissions">(() => ({ query: { method: "reviewSubmissions", args } }));
+	}
+
+	appendReview(
+		input: Queries["appendReview"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"appendReview">> {
+		return this.#send<"appendReview">(() => ({
+			query: { method: "appendReview", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
 	}
 
 	reference(...args: Queries["reference"]["args"]): Promise<Result<"reference">> {
