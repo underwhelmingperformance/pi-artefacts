@@ -4,17 +4,7 @@ import { InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationFields } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { CatalogueOrigin } from "./artefact-catalogue.ts";
-import { mapDrained } from "./sealed-tree-io.ts";
 import { checkTreeCancellation } from "./sealed-tree.ts";
-
-const MAX_USAGE_LIBRARY_BUNDLES = 32;
-
-export class PublishedContentUsageLimitError extends Error {
-	override readonly name = "PublishedContentUsageLimitError";
-	constructor() {
-		super(`Published content usage exceeds ${MAX_USAGE_LIBRARY_BUNDLES} distinct library bundles`);
-	}
-}
 
 export class PublishedContentUsageScan {
 	readonly #scope: Scope;
@@ -77,9 +67,6 @@ export class PublishedContentUsageScan {
 		}
 		this.#versionCount = checkedSum(this.#versionCount, entry.versions.length);
 		for (const version of entry.versions) {
-			if (this.#bundleIds.size === MAX_USAGE_LIBRARY_BUNDLES && !this.#bundleIds.has(version.libraryBundleId)) {
-				throw new PublishedContentUsageLimitError();
-			}
 			this.#bundleIds.add(version.libraryBundleId);
 			for (const file of version.files) {
 				this.#declaredPayloadBytes = checkedSum(this.#declaredPayloadBytes, file.bytes);
@@ -91,14 +78,10 @@ export class PublishedContentUsageScan {
 		readBundleBytes: (id: string) => Promise<number>,
 		signal?: Readonly<AbortSignal>,
 	): Promise<Omit<PublishedContentUsage, "draftCount" | "checkedDraftPayloadBytes">> {
-		const sizes = await mapDrained(
-			[...this.#bundleIds],
-			(id) => {
-				checkTreeCancellation("published content usage", signal);
-				return readBundleBytes(id);
-			},
-			1,
-		);
+		let checkedLibraryBundleBytes = 0;
+		for await (const bytes of this.#bundleSizes(readBundleBytes, signal)) {
+			checkedLibraryBundleBytes = checkedSum(checkedLibraryBundleBytes, bytes);
+		}
 		checkTreeCancellation("published content usage", signal);
 		return {
 			label: "Artefact content usage",
@@ -106,11 +89,18 @@ export class PublishedContentUsageScan {
 			origin: { ...this.#origin },
 			versionCount: this.#versionCount,
 			declaredPayloadBytes: this.#declaredPayloadBytes,
-			checkedLibraryBundleBytes: sizes.reduce((total, bytes) => checkedSum(total, bytes), 0),
+			checkedLibraryBundleBytes,
 			checkedOperationJournalBytes: this.#checkedOperationJournalBytes,
 			unassignedOperationJournalBytes: this.#unassignedOperationJournalBytes,
 			checkedAppDataStateBytes: this.#checkedAppDataStateBytes,
 		};
+	}
+
+	async *#bundleSizes(readBundleBytes: (id: string) => Promise<number>, signal?: Readonly<AbortSignal>) {
+		for (const id of this.#bundleIds) {
+			checkTreeCancellation("published content usage", signal);
+			yield readBundleBytes(id);
+		}
 	}
 }
 

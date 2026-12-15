@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import pMap from "p-map";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
@@ -40,7 +41,6 @@ import { LeaseClosedError, LockCancelledError, StorageIoError } from "../../src/
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_LIBRARY_BUNDLE_LIMITS, LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
-import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
@@ -48,6 +48,7 @@ import { StoreRoot } from "../../src/storage/store-root.ts";
 import { appDataEvidence } from "../storage/app-data-evidence.ts";
 import { CreateProtocol } from "../storage/binding-create-fixtures.ts";
 import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
+import { draftOwner } from "../storage/draft-fixtures.ts";
 import { publicationInput, PublicationProtocol } from "../storage/publication-fixtures.ts";
 import { withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
@@ -930,17 +931,19 @@ describe("released Pi published content usage", () => {
 		await expect(checked.publishedContentUsage(other, { scope: "session" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
-	it("caps draft generation admission before inspecting or creating any draft lock", async () => {
-		const { client, root, create } = await fixture();
-		await create();
-		const before = await readdir(root.paths.locks);
-		await Promise.all(
-			Array.from({ length: 128 }, (_, index) => {
-				const id = draftIdentifier("draft", `draft_00000000-0000-4000-8000-${index.toString().padStart(12, "0")}`);
-				return mkdir(join(root.paths.drafts, id), { mode: 0o700 });
+	it("counts 129 drafts without changing the installed locks", async () => {
+		const { client, root, create, expected, journalBytes } = await fixture();
+		const created = await create();
+		const drafts = new Drafts(root);
+		await root.run((scope) =>
+			pMap(Array.from({ length: 128 }), () => drafts.create({ owner: draftOwner, format: "html" }, scope), {
+				concurrency: 2,
 			}),
 		);
-		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(ManagedEntryLimitError);
+		const before = await readdir(root.paths.locks);
+		await expect(client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
+			expected("global", 0, 0, 0, 129, 0, journalBytes(created)),
+		);
 		await expect(readdir(root.paths.locks)).resolves.toStrictEqual(before);
 	});
 

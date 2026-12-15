@@ -1,5 +1,6 @@
+import { Buffer } from "node:buffer";
 import { mkdir, readdir, rm, symlink, truncate, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -11,7 +12,7 @@ import { Drafts } from "../../src/storage/drafts.ts";
 import { StorageIoError } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { withDraft } from "./draft-fixtures.ts";
+import { draftOwner, withDraft } from "./draft-fixtures.ts";
 
 const includeAll = () => true;
 
@@ -35,6 +36,25 @@ function maximumSizeAt(entry: string): DraftSourceIo {
 		lstat: async (path) => {
 			const stat = await nodeDraftSourceIo.lstat(path);
 			return path === entry ? Object.assign(stat, { size: Number.MAX_SAFE_INTEGER }) : stat;
+		},
+	};
+}
+
+async function oneByteFiles(directory: string, count: number): Promise<DraftSourceIo> {
+	const folder = await nodeDraftSourceIo.lstat(directory);
+	const file = Object.assign(await nodeDraftSourceIo.lstat(join(directory, "index.html")), { size: 1 });
+	const names = Array.from({ length: count }, (_, index) => Buffer.from(index === 0 ? "index.html" : String(index)));
+	return {
+		...nodeDraftSourceIo,
+		lstat: (path) => {
+			if (basename(path) === "drafts") {
+				return nodeDraftSourceIo.lstat(path);
+			}
+			return Promise.resolve(basename(path) === "files" ? folder : file);
+		},
+		openDirectory: () => {
+			const entries = names.values();
+			return Promise.resolve({ readName: () => Promise.resolve(entries.next().value), close: () => Promise.resolve() });
 		},
 	};
 }
@@ -74,6 +94,20 @@ describe("checked draft payload usage", () => {
 			await expect(
 				root.run((scope) => new Drafts(root, { sourceIo }).payloadUsage(includeAll, scope)),
 			).rejects.toBeInstanceOf(DraftSourceChangedError);
+		});
+	});
+
+	it("applies the entry budget to each draft independently", async () => {
+		await withDraft(async (root, draft) => {
+			const drafts = new Drafts(root);
+			await root.run((scope) => drafts.create({ owner: draftOwner, format: "html" }, scope));
+			await root.run((scope) => drafts.create({ owner: draftOwner, format: "html" }, scope));
+			const sourceIo = await oneByteFiles(draft.directory, 3000);
+			const measured = new Drafts(root, { sourceIo });
+			await expect(root.run((scope) => measured.payloadUsage(includeAll, scope))).resolves.toStrictEqual({
+				draftCount: 3,
+				checkedDraftPayloadBytes: 9000,
+			});
 		});
 	});
 

@@ -342,7 +342,7 @@ export async function measureDraftDirectory(
 	limits: DraftDirectoryLimits,
 	io: DraftSourceIo,
 	signal?: Readonly<AbortSignal>,
-): Promise<{ readonly bytes: number; readonly entries: number }> {
+): Promise<number> {
 	const before = new DraftInventory(root, limits, io, signal);
 	await before.collect();
 	const after = new DraftInventory(root, limits, io, signal);
@@ -353,7 +353,7 @@ export async function measureDraftDirectory(
 		format,
 	);
 	checkTreeCancellation(root.path, signal);
-	return { bytes: before.totalBytes, entries: before.entries.length - 1 };
+	return before.totalBytes;
 }
 
 function compareInventories(path: string, before: readonly Entry[], after: readonly Entry[]): void {

@@ -141,21 +141,20 @@ message with `triggerTurn: false`. On success, its `details` and JSON `content` 
 `origin: { sessionId, workspaceId }` and the measurements above. `origin` identifies the caller's context. Global scope
 includes all origins in the active store. Plain print mode is unsupported.
 
-The draft scan checks up to 128 draft records across the store, even for a narrower scope, because unreadable identity
-cannot be attributed. It checks matching file trees with up to 4,096 entries and 32 directory levels per draft and up to
-8,192 entries across matching drafts. It checks membership, identity and file sizes under one draft lock at a time
-without reading draft file contents. The scan compares PUBLISH and captured draft COPY source owners with committed
-CREATE, COPY, CHECKOUT or reference ATTACH evidence and with installed draft metadata for the exact draft ID. An absent
-draft alone is not a contradiction. Draft evidence does not assign journal bytes. Outside editors do not take draft
-locks, and detected changes fail the report.
+The scan checks every installed draft record, even for a narrower scope, because the record identifies the draft's
+owner. It checks the file tree of each matching draft under a separate lock. Each tree can contain up to 4,096 entries
+and 32 directory levels. Two passes check file membership, identity and sizes without reading draft file contents. The
+scan compares PUBLISH and captured draft COPY source owners with committed CREATE, COPY, CHECKOUT or reference ATTACH
+evidence and with installed draft metadata for the exact draft ID. An absent draft alone is not a contradiction. Draft
+evidence does not assign journal bytes. Outside editors do not take draft locks, and detected changes fail the report.
 
 The command reads the published inventory and canonical journal bytes together under the operations fence. It reads
 SQLite receipts in pages and checks each cleanup record against the configured byte limit (1 MiB by default). The usage
 scan looks up artefacts with application data in pages of 128. It checks the current documents and the receipts for
 writes and removals against the artefact's publication history. The scan reads application data, drafts and library
-bundles after releasing the operations lock, so the totals can reflect changes between phases. Each request checks up to
-32 distinct sealed library bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their bounded
-descriptors. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result. The
+bundles after releasing the operations lock, so the totals can reflect changes between phases. The scan checks one
+sealed library bundle at a time. Each bundle can contain up to 200 files and 16 MiB of file bytes, plus a descriptor of
+up to 1 MiB. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result. The
 command does not write usage data or start a model turn.
 
 This is not disk usage, published payload verification or a deletion estimate. Reviews, caches, exports, metadata

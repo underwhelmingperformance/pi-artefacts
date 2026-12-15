@@ -47,9 +47,6 @@ import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts
 import { checkTreeCancellation, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
-const MAX_USAGE_DRAFT_GENERATIONS = 128;
-const MAX_USAGE_DRAFT_ENTRIES = 8192;
-
 export interface DraftInspection {
 	readonly draft: DraftSnapshot;
 	readonly birthOwner: DraftOwner;
@@ -438,19 +435,21 @@ export class Drafts {
 			checkTreeCancellation(this.#root.paths.drafts, admission.signal);
 			const ancestor = await ManagedDirectory.admit(this.#root.path);
 			const drafts = await ancestor.child("drafts");
-			const ids = async (): Promise<readonly DraftId[]> => {
+			const checkCancellation = () => {
 				checkTreeCancellation(drafts.path, admission.signal);
-				const seen = new Set<DraftId>();
-				await drafts.inspectEntries(MAX_USAGE_DRAFT_GENERATIONS, (name) => {
-					checkTreeCancellation(drafts.path, admission.signal);
-					const id = parseIdentifier("draft", name);
-					if (!id.ok || seen.has(id.value)) {
-						throw new UnsafeStoreEntryError(drafts.path);
-					}
-					seen.add(id.value);
-				});
-				return [...seen].toSorted();
 			};
+			const visitDrafts = (visit: (id: DraftId) => void | Promise<void>) =>
+				drafts.inspectEntries(
+					Number.MAX_SAFE_INTEGER,
+					(name) => {
+						const id = parseIdentifier("draft", name);
+						if (!id.ok) {
+							throw new UnsafeStoreEntryError(drafts.path);
+						}
+						return visit(id.value);
+					},
+					checkCancellation,
+				);
 			const readNamespaceStat = async () => {
 				try {
 					return await this.#sourceIo.lstat(drafts.path);
@@ -459,35 +458,36 @@ export class Drafts {
 				}
 			};
 			const before = await readNamespaceStat();
-			const inventory = await ids();
-			let remaining = MAX_USAGE_DRAFT_ENTRIES;
+			const inventory = new Set<DraftId>();
 			let draftCount = 0;
 			let checkedDraftPayloadBytes = 0;
-			await mapDrained(
-				inventory,
-				async (id) => {
-					checkTreeCancellation(drafts.path, admission.signal);
-					const generation = await drafts.child(id);
-					const measured = await this.#measurePayload(id, generation, includesDraft, remaining, admission);
-					if (!measured) {
-						return;
-					}
-					remaining -= measured.entries;
-					draftCount += 1;
-					checkedDraftPayloadBytes += measured.bytes;
-					if (!Number.isSafeInteger(checkedDraftPayloadBytes)) {
-						throw new StorageRecordError("draft payload", new InputValidationError("Usage exceeds safe integer range"));
-					}
-				},
-				1,
-			);
-			const current = await ids();
-			if (inventory.length !== current.length || inventory.some((id, index) => current[index] !== id)) {
+			await visitDrafts(async (id) => {
+				if (inventory.has(id)) {
+					throw new UnsafeStoreEntryError(drafts.path);
+				}
+				inventory.add(id);
+				const generation = await drafts.child(id);
+				const bytes = await this.#measurePayload(id, generation, includesDraft, admission);
+				if (bytes === undefined) {
+					return;
+				}
+				draftCount += 1;
+				checkedDraftPayloadBytes += bytes;
+				if (!Number.isSafeInteger(checkedDraftPayloadBytes)) {
+					throw new StorageRecordError("draft payload", new InputValidationError("Usage exceeds safe integer range"));
+				}
+			});
+			await visitDrafts((id) => {
+				if (!inventory.delete(id)) {
+					throw new DraftSourceChangedError(drafts.path);
+				}
+			});
+			if (inventory.size > 0) {
 				throw new DraftSourceChangedError(drafts.path);
 			}
 			requireSameFile(drafts.path, before, await readNamespaceStat());
 			await drafts.verify();
-			checkTreeCancellation(drafts.path, admission.signal);
+			checkCancellation();
 			return { draftCount, checkedDraftPayloadBytes };
 		});
 	}
@@ -496,7 +496,6 @@ export class Drafts {
 		id: DraftId,
 		generation: ManagedDirectory,
 		includesDraft: (draft: Pick<DraftRecord, "id" | "owner">) => boolean,
-		remaining: number,
 		admission: LockScope,
 	) {
 		return this.#locked(
@@ -509,7 +508,7 @@ export class Drafts {
 						? await measureDraftDirectory(
 								checked.files,
 								checked.record.format,
-								{ entries: Math.min(this.#limits.entries, remaining), depth: this.#limits.depth },
+								this.#limits,
 								this.#sourceIo,
 								scope.signal,
 							)
