@@ -22,6 +22,57 @@ test("reports a Pi terminal fixture exit before ready", async () => {
 	});
 });
 
+test("locates an annotated data point inside a collapsed chart", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-chart-"));
+	await using terminal = launchPi("regular", scratch.path, "chart");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const bars = preview.getByRole("meter", { name: /^(?:Canal|Station) journeys$/u });
+	await expect(bars).toHaveCount(2);
+	expect(
+		await bars.evaluateAll((meters) =>
+			meters.map((bar) => {
+				if (!(bar instanceof HTMLMeterElement)) {
+					throw new TypeError("Expected a native meter");
+				}
+				return bar.value / bar.max;
+			}),
+		),
+	).toStrictEqual([0.6, 0.9]);
+	const summary = preview.getByText("Station 90", { exact: true });
+	const target = preview.getByText("Station inbound 55", { exact: true });
+	await expect(target).toBeHidden();
+	await summary.press("Enter");
+	await expect(target).toBeVisible();
+	await page.getByRole("button", { name: "Pick element", exact: true }).click();
+	await pairPreview(page, terminal);
+	const note = "Check the morning count.";
+	await addElementPin(page, preview, "Station inbound 55", note);
+	await target.scrollIntoViewIfNeeded();
+	await expect(target).toBeInViewport();
+	const marker = page.getByRole("button", { name: /^Show comment on Station inbound 55/u });
+	await expect(marker).toBeVisible();
+	await marker.click();
+	const locate = page
+		.getByRole("listitem")
+		.filter({ hasText: note })
+		.getByRole("button", { name: "Locate Station inbound 55" });
+	await expect(locate).toBeFocused();
+	await summary.press("Enter");
+	await expect(target).toBeHidden();
+	await expect(marker).toBeHidden();
+	await locate.click();
+	await expect(target).toBeInViewport();
+	await expect(marker).toBeFocused();
+	await expect(marker).toBeInViewport();
+	const other = preview.getByText("Canal eastbound 38");
+	await expect(other).toBeAttached();
+	await expect(other).toBeHidden();
+	await closeReview(page);
+	await terminal.quit();
+});
+
 function isEarlierRead(request: Readonly<Pick<Request, "method" | "url" | "postData">>): boolean {
 	return (
 		request.method() === "POST" &&
@@ -185,7 +236,7 @@ async function submitComment(
 	expect(saved.status()).toBe(200);
 }
 
-async function addEarlierPin(
+async function addElementPin(
 	page: Readonly<Pick<Page, "getByRole" | "locator" | "waitForResponse">>,
 	preview: Readonly<Pick<FrameLocator, "getByText">>,
 	label: string,
@@ -362,7 +413,7 @@ async function publishTargetlessPreview(
 	await openPreview(page, terminal);
 	await pick.click();
 	await pairPreview(page, terminal);
-	await addEarlierPin(page, preview, "Closed path", note);
+	await addElementPin(page, preview, "Closed path", note);
 	await closeReview(page);
 	await publishLaterPreview(terminal, 2, "targetless");
 	return { preview, pick, note };
@@ -1060,7 +1111,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await page.getByRole("button", { name: "Pick element", exact: true }).click();
 				await pairPreview(page, terminal);
 				const selectedNote = "Keep this selected pin until review ends.";
-				await addEarlierPin(page, preview.contentFrame(), "Harbour walking routes", selectedNote);
+				await addElementPin(page, preview.contentFrame(), "Harbour walking routes", selectedNote);
 				const summary = page.locator("#comments > summary");
 				await Promise.all([
 					page.waitForResponse(
@@ -1127,14 +1178,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await page.getByRole("button", { name: "Pick element", exact: true }).click();
 		await pairPreview(page, terminal);
 		const earlierNote = "Keep the earlier access pin.";
-		await addEarlierPin(page, preview, "Step-free access", earlierNote);
+		await addElementPin(page, preview, "Step-free access", earlierNote);
 		await closeReview(page);
 		await publishLaterPreview(terminal, 2);
 		await openPreview(page, terminal);
 		await page.getByRole("button", { name: "Pick element", exact: true }).click();
 		await pairPreview(page, terminal);
 		const selectedNote = "Keep this selected comment text.";
-		await addEarlierPin(page, preview, "Harbour walking routes", selectedNote);
+		await addElementPin(page, preview, "Harbour walking routes", selectedNote);
 		await Promise.all([
 			page.waitForResponse((response) => {
 				const fields = new URLSearchParams(response.request().postData() ?? "");

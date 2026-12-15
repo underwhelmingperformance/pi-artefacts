@@ -61,6 +61,7 @@ const SEMANTIC = new Set([
 	"tr",
 	"th",
 	"td",
+	"meter",
 	"figure",
 	"figcaption",
 	"time",
@@ -381,6 +382,13 @@ async function transform(
 						attrs.push({ name: key, value: attr(key) });
 					}
 				}
+				if (name === "meter") {
+					for (const { name: key, value } of node.attrs) {
+						if (["min", "max", "low", "high", "optimum", "value", "aria-label"].includes(key)) {
+							attrs.push({ name: key, value });
+						}
+					}
+				}
 				if (name === "ol" || name === "li") {
 					const numberingKey = name === "ol" ? "start" : "value";
 					const numbering = node.attrs.find((entry) => entry.name === numberingKey);
@@ -400,6 +408,9 @@ async function transform(
 				}
 				target = add(parent, name, attrs);
 				markTarget(target, node);
+				if (review && name === "meter") {
+					continue;
+				}
 			} else if (name === "canvas") {
 				warnings.add(WARNINGS.canvas);
 				placeholder(parent, "Canvas visual omitted; authored fallback follows.");

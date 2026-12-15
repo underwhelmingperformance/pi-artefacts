@@ -23,6 +23,7 @@ import { earlierNotes, originalComment } from "./earlier-pin-notes.ts";
 type ReviewHost = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 export type ReviewFixturePhase =
 	| "initial"
+	| "chart"
 	| "comments"
 	| "source-only"
 	| "pin-layout"
@@ -126,6 +127,12 @@ async function reviewTarget(
 <main>${"<br>".repeat(30)}</main>`;
 	const entries = {
 		initial: html,
+		chart: `<h1>Cycle journeys</h1>
+			<figure><figcaption>Journeys per day by route</figcaption>
+			<details><summary>Canal <meter aria-label="Canal journeys" max="100" value="60"></meter> 60</summary>
+				<p>Canal eastbound 38</p><p>Canal westbound 22</p></details>
+			<details><summary>Station <meter aria-label="Station journeys" max="100" value="90"></meter> 90</summary>
+				<p id="station-in">Station inbound 55</p><p>Station outbound 35</p></details></figure>`,
 		comments: html,
 		"source-only": html.padEnd(262_145, " "),
 		"pin-layout": pinLayout,
@@ -232,6 +239,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 	assert.ok(scratch !== undefined);
 	assert.ok(
 		phase === "initial" ||
+			phase === "chart" ||
 			phase === "comments" ||
 			phase === "source-only" ||
 			phase === "pin-layout" ||

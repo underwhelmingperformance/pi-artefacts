@@ -9,6 +9,15 @@ import { transformReviewRendition } from "../../src/export/static-html.ts";
 import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
 
 describe(transformReviewRendition, () => {
+	it("omits hidden meter fallback content from pin targets and context", async () => {
+		const snapshot = publishedPreviewFixture(
+			'<p>Station <meter value="0.9">90<strong> trips</strong></meter>90</p><meter value="0.6"><blockquote>Fallback</blockquote></meter>',
+		);
+		const { targets } = await transformReviewRendition(snapshot);
+		const key = reviewDigest(["pi-artefacts:rendition-node:v1", snapshot.version.ref, 3, "p"]);
+		expect(targets).toStrictEqual(new Map([[key, { label: "Station 90", context: "Station 90" }]]));
+	});
+
 	it("takes trusted text only from within the marked element after HTML tree repair", async () => {
 		const snapshot = publishedPreviewFixture(
 			'<p id="example">Retained text <kbd>Displaced key</kbd> Trailing text</p><p>Next paragraph</p>',

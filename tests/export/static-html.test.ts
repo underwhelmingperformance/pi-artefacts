@@ -69,6 +69,33 @@ function text(node: ReadonlyDeep<DefaultTreeAdapterTypes.Node>): string {
 }
 
 describe("source-derived static HTML", () => {
+	it("preserves native meters without event handlers or form links", async () => {
+		const input =
+			snapshot(`<meter id="q2" aria-label="Q2 volume" form="report" onclick="alert(1)" min="-2" max="10" value="7.5"
+			low="1" high="9" optimum="8">7.5 tonnes</meter>`);
+		const result = await transformStaticHtml(input);
+		const meters = elements(result.html).filter((node) => node.tagName === "meter");
+		expect(
+			meters.map((node) => ({
+				attributes: Object.fromEntries(node.attrs.map(({ name, value }) => [name, value])),
+				fallback: text(node),
+			})),
+		).toStrictEqual([
+			{
+				attributes: {
+					"aria-label": "Q2 volume",
+					min: "-2",
+					max: "10",
+					value: "7.5",
+					low: "1",
+					high: "9",
+					optimum: "8",
+				},
+				fallback: "7.5 tonnes",
+			},
+		]);
+	});
+
 	it("renders semantic content, simple styling and a local image, with exact source identity", async () => {
 		const input = snapshot(
 			`<h1 style="color: #123456; text-align: center">Sales &amp; growth</h1>
