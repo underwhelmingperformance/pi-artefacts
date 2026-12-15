@@ -1,6 +1,7 @@
 import type { MessagePort } from "node:worker_threads";
 
 import type { BindingSnapshot, OperationOrigin, VersionRef } from "../api/types.ts";
+import type { AppDataConflictError } from "../domain/app-data.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import type { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
 import type { InputLimit } from "../domain/input-errors.ts";
@@ -35,6 +36,8 @@ export type Queries = {
 			| "appendReview"
 			| "pin"
 			| "unpin"
+			| "mutateAppData"
+			| "removeAppData"
 			| "retain"
 			| "tombstone"
 			? readonly [Parameters<SqlitePublications[Method]>[0]]
@@ -64,6 +67,12 @@ export type Approval =
 	| { readonly status: "authorise"; readonly binding: BindingSnapshot; readonly origin: OperationOrigin };
 
 export type DatabaseFailure =
+	| {
+			readonly status: "failed";
+			readonly kind: "app-data-conflict";
+			readonly reason: AppDataConflictError["kind"];
+			readonly error: Readonly<Error>;
+	  }
 	| {
 			readonly status: "failed";
 			readonly kind: "cleanup-conflict";

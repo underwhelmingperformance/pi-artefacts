@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 
@@ -16,6 +15,7 @@ import { AppDataStore } from "../../src/storage/app-data-store.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
 import { captureTerminal } from "../pi/interactive-terminal-fixture.ts";
+import { appDataEvidence } from "../storage/app-data-evidence.ts";
 
 interface StandaloneRemoval {
 	readonly host: Awaited<ReturnType<typeof authoringRuntimeFixture>>;
@@ -190,7 +190,7 @@ async function prepareRemoval(root: StoreRoot, host: Readonly<Pick<StandaloneRem
 			() => {},
 		);
 	const { incarnation, revision } = await seed("private-value");
-	const readState = () => readFile(join(root.paths.appData, `${binding.artefactId}.json`), "utf8");
+	const readState = appDataEvidence(root, binding.artefactId).read;
 	const operationId = newOperationId();
 	const command = `/artefacts data-remove ${JSON.stringify({ bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref, operationId })}`;
 	return { binding, version, store, seed, readState, operationId, command, incarnation, revision };
@@ -205,7 +205,7 @@ for (const [button, outcome] of [
 		const { session } = host.runtime;
 		const { binding, version, store, seed, readState, operationId, command, incarnation, revision } =
 			await prepareRemoval(removal.root, host);
-		const initialState = await readState();
+		const initialState = readState();
 		const entries = structuredClone(session.sessionManager.getEntries());
 		const pending = run(command);
 		const review = await Promise.race([
@@ -224,7 +224,7 @@ for (const [button, outcome] of [
 			operationId,
 		]);
 		await expect(page.locator("main")).not.toContainText("private-value");
-		await expect(readState()).resolves.toBe(initialState);
+		expect(readState()).toBe(initialState);
 
 		await page.getByRole("button", { name: button, exact: true }).focus();
 		const { origin } = new URL(page.url());
@@ -247,7 +247,7 @@ for (const [button, outcome] of [
 						{ message: `Application data removal already committed for this operation.\n${metadata}`, type: "info" },
 					];
 		if (button === "Cancel") {
-			await expect(readState()).resolves.toBe(initialState);
+			expect(readState()).toBe(initialState);
 		} else {
 			await expect(
 				store.read(
@@ -257,9 +257,9 @@ for (const [button, outcome] of [
 				),
 			).resolves.toBeUndefined();
 			await seed("recreated-value");
-			const recreatedState = await readState();
+			const recreatedState = readState();
 			await run(command);
-			await expect(readState()).resolves.toBe(recreatedState);
+			expect(readState()).toBe(recreatedState);
 		}
 		expect({
 			handoffs: removal.handoffs(),
@@ -288,7 +288,7 @@ test.describe("released Pi terminal removal review", () => {
 			const { screen, host, run } = removal;
 			assert.ok(screen);
 			const { binding, store, readState, command } = await prepareRemoval(removal.root, host);
-			const initial = await readState();
+			const initial = readState();
 			const dialog = screen.frame((text) => text.includes("Cancel removal"));
 			const pending = run(command);
 			const [frame, response] = await Promise.race([
@@ -299,7 +299,7 @@ test.describe("released Pi terminal removal review", () => {
 			expect(response?.status()).toBe(200);
 			const approve = page.getByRole("button", { name: "Remove application data", exact: true });
 			await expect(approve).toBeVisible();
-			await expect(readState()).resolves.toBe(initial);
+			expect(readState()).toBe(initial);
 
 			if (approveInBrowser) {
 				const notice = screen.frame((text) => text.includes("Application data removed."));
@@ -317,7 +317,7 @@ test.describe("released Pi terminal removal review", () => {
 			} else {
 				screen.input("\r");
 				await pending;
-				await expect(readState()).resolves.toBe(initial);
+				expect(readState()).toBe(initial);
 			}
 			const editor = screen.frame((text) => text.includes("editor-ready"));
 			screen.input("editor-ready");

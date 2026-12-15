@@ -341,8 +341,8 @@ function pauseOperationsRelease(
 	};
 }
 
-function prepareArguments(input: unknown): unknown {
-	const state: { definition?: Pick<ToolDefinition, "prepareArguments"> } = {};
+function dataTool() {
+	const state: { definition?: Pick<ToolDefinition, "prepareArguments" | "description"> } = {};
 	registerArtefactDataTool(
 		{
 			registerTool: (definition) => {
@@ -351,7 +351,12 @@ function prepareArguments(input: unknown): unknown {
 		},
 		() => assert.fail("Preparing arguments must not resolve the runtime"),
 	);
-	const prepare = state.definition?.prepareArguments;
+	assert.ok(state.definition);
+	return state.definition;
+}
+
+function prepareArguments(input: unknown): unknown {
+	const prepare = dataTool().prepareArguments;
 	assert.ok(prepare);
 	return prepare(input);
 }
@@ -560,6 +565,13 @@ describe("artefact_data in released Pi", () => {
 });
 
 describe("artefact_data list", () => {
+	it("tells Pi when to request another page", () => {
+		const { description } = dataTool();
+		expect(description).toContain(`1 to ${APP_DATA_LIMITS.pageItems}`);
+		expect(description).toContain(`${APP_DATA_LIMITS.pageBytes / 1024} KiB`);
+		expect(description).toContain("nextCursor");
+	});
+
 	it("keeps a grant on refresh and revokes it when Pi replaces the branch", async () => {
 		await fixture(async ({ list, seed, refresh, revoke }) => {
 			const incarnation = await seed(["Row_A"]);

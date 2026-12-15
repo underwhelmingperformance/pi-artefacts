@@ -3,7 +3,6 @@ import { Buffer } from "node:buffer";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import pMap from "p-map";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
@@ -46,6 +45,7 @@ import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { appDataEvidence } from "../storage/app-data-evidence.ts";
 import { CreateProtocol } from "../storage/binding-create-fixtures.ts";
 import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { publicationInput, PublicationProtocol } from "../storage/publication-fixtures.ts";
@@ -170,7 +170,7 @@ async function jsonObject(path: string): Promise<object> {
 	return value;
 }
 
-async function seedAppData(root: StoreRoot, artefactId: ArtefactId, deleteDocument = false): Promise<string> {
+async function seedAppData(root: StoreRoot, artefactId: ArtefactId, deleteDocument = false) {
 	const store = new AppDataStore(root);
 	const created = await store.mutate(
 		artefactId,
@@ -191,7 +191,7 @@ async function seedAppData(root: StoreRoot, artefactId: ArtefactId, deleteDocume
 			() => {},
 		);
 	}
-	return join(root.paths.appData, `${artefactId}.json`);
+	return appDataEvidence(root, artefactId);
 }
 
 function pauseUsageLock(entered: () => void, release: Promise<void>, stage: "acquired" | "released" = "acquired") {
@@ -286,13 +286,10 @@ describe("released Pi published content usage", () => {
 		const publishedCopy = await target.publish(copy, "<h1>£</h1>");
 		const targetBytes = target.journalBytes(reference, copy, publishedCopy);
 		const sourceState = await seedAppData(source.root, first.binding.artefactId, true);
-		const whitespace = `\n${await readFile(sourceState, "utf8")}  \n`;
-		await writeFile(sourceState, whitespace);
+		const beforeState = sourceState.read();
 		const targetState = await seedAppData(target.root, copy.binding.artefactId);
-		const [{ byteLength: sourceDataBytes }, { byteLength: targetDataBytes }] = await Promise.all([
-			readFile(sourceState),
-			readFile(targetState),
-		]);
+		const sourceDataBytes = Buffer.byteLength(beforeState);
+		const targetDataBytes = Buffer.byteLength(targetState.read());
 		const stage = join(source.root.paths.appData, `.${first.binding.artefactId}.json.stage`);
 		await writeFile(stage, "not canonical state", { mode: 0o600 });
 		const entries = () =>
@@ -315,7 +312,7 @@ describe("released Pi published content usage", () => {
 			global: await target.client.publishedContentUsage({ scope: "global" }),
 			appends: target.host.appendCalls,
 			operations: await target.client.operations(),
-			state: await readFile(sourceState, "utf8"),
+			state: sourceState.read(),
 			stage: await readFile(stage, "utf8"),
 			entries: await entries(),
 		}).toStrictEqual({
@@ -345,7 +342,7 @@ describe("released Pi published content usage", () => {
 			),
 			appends,
 			operations,
-			state: whitespace,
+			state: beforeState,
 			stage: "not canonical state",
 			entries: before,
 		});
@@ -384,7 +381,7 @@ describe("released Pi published content usage", () => {
 		const copyBytes = target.journalBytes(copy);
 		const unassignedBytes = target.journalBytes(notCreated);
 		const path = await seedAppData(target.root, laterDraft.binding.artefactId);
-		const { byteLength: dataBytes } = await readFile(path);
+		const dataBytes = Buffer.byteLength(path.read());
 		expect({
 			workspaceA: await source.client.publishedContentUsage({ scope: "workspace" }),
 			workspaceB: await target.client.publishedContentUsage({ scope: "workspace" }),
@@ -1252,7 +1249,7 @@ describe("released Pi published content usage", () => {
 		const created = await create();
 		const published = await publish(created, "first");
 		const state = await seedAppData(root, published.binding.artefactId);
-		const { byteLength } = await readFile(state);
+		const byteLength = Buffer.byteLength(state.read());
 		const report = expected("global", 1, 5, 2, 1, 0, journalBytes(created, published), 0, byteLength);
 		const { signal } = new AbortController();
 		pause(join(root.paths.locks, "operations.lock"));
@@ -1325,25 +1322,36 @@ describe("released Pi published content usage", () => {
 	});
 
 	it.each([
-		{ kind: "corrupt", state: "{}" },
-		{ kind: "oversized", state: " ".repeat(APP_DATA_LIMITS.stateBytes + 1) },
-	])("fails on $kind application data even outside the requested origin", async ({ state }) => {
+		{
+			kind: "corrupt",
+			damage: (evidence: Readonly<ReturnType<typeof appDataEvidence>>) => {
+				evidence.damage();
+			},
+		},
+		{
+			kind: "oversized",
+			damage: (evidence: Readonly<ReturnType<typeof appDataEvidence>>) => {
+				evidence.replaceValue("x".repeat(APP_DATA_LIMITS.stringBytes + 1));
+			},
+		},
+	])("fails on $kind application data even outside the requested origin", async ({ damage }) => {
 		const { root, create, publish } = await fixture();
 		const published = await publish(await create(), "first");
 		const path = await seedAppData(root, published.binding.artefactId);
-		await writeFile(path, state);
+		damage(path);
+		const state = path.read();
 		const other = await fixture(root.path, undefined, "other-workspace");
 		await expect(other.client.publishedContentUsage({ scope: "workspace" })).rejects.toBeInstanceOf(StorageRecordError);
-		await expect(readFile(path, "utf8")).resolves.toBe(state);
+		expect(path.read()).toBe(state);
 	});
 
 	it("does not attribute draft-only application data, even globally", async () => {
 		const { root, client, create } = await fixture();
 		const draft = await create();
 		const path = await seedAppData(root, draft.binding.artefactId);
-		const state = await readFile(path);
+		const state = path.read();
 		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		await expect(readFile(path)).resolves.toStrictEqual(state);
+		expect(path.read()).toStrictEqual(state);
 	});
 
 	it("does not repair a missing application-data fence or retire its scratch file", async () => {
@@ -1352,68 +1360,28 @@ describe("released Pi published content usage", () => {
 			binding: { artefactId },
 		} = await publish(await create(), "first");
 		const path = await seedAppData(root, artefactId);
-		const state = await readFile(path);
+		const state = path.read();
 		const stage = join(root.paths.appData, `.${artefactId}.json.stage`);
 		const lock = `app-data-${artefactId}.lock`;
 		await writeFile(stage, "scratch", { mode: 0o600 });
 		await rm(join(root.paths.locks, lock));
 		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(UnsafeStoreEntryError);
 		await expect(readdir(root.paths.locks)).resolves.not.toContain(lock);
-		await expect(readFile(path)).resolves.toStrictEqual(state);
+		expect(path.read()).toStrictEqual(state);
 		await expect(readFile(stage, "utf8")).resolves.toBe("scratch");
 	});
 
-	it.each([
-		{ kind: "fence", failure: StorageIoError, select: (fence: string, _state: string) => fence },
-		{ kind: "state", failure: StorageRecordError, select: (_fence: string, state: string) => state },
-	])(
-		"fails if the discovered application data $kind disappears before the fenced read",
-		async ({ failure, select }) => {
-			const { locks, removals } = removeOnUsageAcquire();
-			const { root, client, create, publish } = await fixture(undefined, locks);
-			const {
-				binding: { artefactId },
-			} = await publish(await create(), "first");
-			const state = await seedAppData(root, artefactId);
-			const fence = join(root.paths.locks, `app-data-${artefactId}.lock`);
-			const path = select(fence, state);
-			removals.set(fence, path);
-			await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(failure);
-			await expect(readFile(path)).rejects.toHaveProperty("code", "ENOENT");
-		},
-	);
-
-	it.each([
-		{
-			limit: 128,
-			candidatesAtLimit: 128,
-			kind: "canonical states",
-			name: (index: number) => `artefact_00000000-0000-4000-8000-${String(index).padStart(12, "0")}.json`,
-		},
-		{
-			limit: 4096,
-			candidatesAtLimit: 0,
-			kind: "entries including ignored scratch names",
-			name: (index: number) => `.${index}.stage`,
-		},
-	])("bounds application-data discovery across the store by $kind", async ({ limit, candidatesAtLimit, name }) => {
-		await withReferenceStore(async (root) => {
-			const service = new AuthoringService(root);
-			const context = { sessionId: "session", workspaceId: "workspace", signal: new AbortController().signal };
-			await pMap(
-				Array.from({ length: limit }, (_, index) => name(index)),
-				(entry) => writeFile(join(root.paths.appData, entry), "", { mode: 0o600 }),
-				{ concurrency: 8 },
-			);
-			await expect(root.run((scope) => new AppDataStore(root).usageCandidates(scope))).resolves.toHaveLength(
-				candidatesAtLimit,
-			);
-			await writeFile(join(root.paths.appData, name(limit)), "", { mode: 0o600 });
-			await expect(service.publishedContentUsage(context, { scope: "session" })).rejects.toBeInstanceOf(
-				ManagedEntryLimitError,
-			);
-			await expect(readdir(root.paths.locks)).resolves.toStrictEqual([]);
-		});
+	it("fails if the discovered application data fence disappears before the fenced read", async () => {
+		const { locks, removals } = removeOnUsageAcquire();
+		const { root, client, create, publish } = await fixture(undefined, locks);
+		const {
+			binding: { artefactId },
+		} = await publish(await create(), "first");
+		await seedAppData(root, artefactId);
+		const fence = join(root.paths.locks, `app-data-${artefactId}.lock`);
+		removals.set(fence, fence);
+		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageIoError);
+		await expect(readFile(fence)).rejects.toHaveProperty("code", "ENOENT");
 	});
 
 	it("does not count a canonical journal without its operations fence even when nothing is published", async () => {

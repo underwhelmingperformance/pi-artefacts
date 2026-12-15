@@ -3,6 +3,7 @@ import { parentPort } from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 
 import type { BindingSnapshot } from "../api/types.ts";
+import { AppDataConflictError } from "../domain/app-data.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError } from "../domain/binding-create.ts";
 import { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
@@ -59,6 +60,30 @@ function mutationAuthority(port: Readonly<MessagePort>): () => void {
 
 function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
 	switch (query.method) {
+		case "appDataInspection": {
+			return store.appDataInspection(...query.args);
+		}
+		case "appDataRead": {
+			return store.appDataRead(...query.args);
+		}
+		case "appDataReceipt": {
+			return store.appDataReceipt(...query.args);
+		}
+		case "appDataPreview": {
+			return store.appDataPreview(...query.args);
+		}
+		case "appDataCandidates": {
+			return store.appDataCandidates(...query.args);
+		}
+		case "appDataUsage": {
+			return store.appDataUsage(...query.args);
+		}
+		case "mutateAppData": {
+			return store.mutateAppData(query.args[0], mutationAuthority(port));
+		}
+		case "removeAppData": {
+			return store.removeAppData(query.args[0], mutationAuthority(port));
+		}
 		case "exactReviewDraft": {
 			return store.exactReviewDraft(...query.args);
 		}
@@ -220,6 +245,9 @@ function failed(error: Readonly<Error>): DatabaseFailure {
 	}
 	if (error instanceof MutationDeniedError) {
 		return { status: "failed", kind: "mutation-denied", error };
+	}
+	if (error instanceof AppDataConflictError) {
+		return { status: "failed", kind: "app-data-conflict", reason: error.kind, error };
 	}
 	if (error instanceof ReviewConflictError) {
 		return { status: "failed", kind: "review-conflict", reason: error.kind, error };

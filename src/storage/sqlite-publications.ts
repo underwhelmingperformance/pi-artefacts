@@ -17,6 +17,7 @@ import type {
 	VersionsInput,
 } from "../api/types.ts";
 import type { ActiveUseRecord } from "../domain/active-use.ts";
+import type { AppDataList, AppDataRemovalOperation } from "../domain/app-data.ts";
 import {
 	BindingCheckoutConflictError,
 	checkoutOwner,
@@ -91,6 +92,8 @@ import type { CommittedPredecessor } from "./publication-namespace.ts";
 import { publicationListingDigest, PublicationPage } from "./publication-pages.ts";
 import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
+import { SqliteAppData, appDataSchema } from "./sqlite-app-data.ts";
+import type { AppDataChange, AppDataRemoval } from "./sqlite-app-data.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
 import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
@@ -159,6 +162,7 @@ type Connection = Readonly<Pick<DatabaseSync, "isTransaction" | "exec" | "prepar
 const schema = `
 	${referenceSchema}
 	${reviewSchema}
+	${appDataSchema}
 	CREATE TABLE IF NOT EXISTS store (
 		id TEXT PRIMARY KEY,
 		singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1),
@@ -368,6 +372,7 @@ export class SqlitePublications {
 		return this.#session.database;
 	}
 	readonly #retention: SqliteReferences;
+	readonly #appData: SqliteAppData;
 	readonly #reviews: SqliteReviews;
 	readonly #storageId: string;
 	readonly #limits: FileInputLimits;
@@ -376,6 +381,7 @@ export class SqlitePublications {
 		this.#session = { state: "active", database };
 		this.#storageId = decodeStorageIdentity(identity).storageId;
 		this.#retention = new SqliteReferences(database, this.#storageId);
+		this.#appData = new SqliteAppData(database, this.#storageId);
 		this.#reviews = new SqliteReviews(database);
 		database.exec("PRAGMA secure_delete = ON");
 		this.#limits = limits;
@@ -390,6 +396,46 @@ export class SqlitePublications {
 			if (database.prepare("SELECT id FROM store").get()?.["id"] !== this.#storageId) {
 				invalid("The database belongs to another store");
 			}
+		});
+	}
+
+	appDataInspection(id: ArtefactId) {
+		return this.#transaction("read", () => this.#appData.inspect(id));
+	}
+
+	appDataRead(id: ArtefactId, request?: string | AppDataList) {
+		return this.#transaction("read", () => this.#appData.read(id, request));
+	}
+
+	appDataReceipt(change: AppDataChange) {
+		return this.#transaction("read", () => this.#appData.receipt(change));
+	}
+
+	appDataPreview(id: ArtefactId, operation: AppDataRemovalOperation, receiptOnly: boolean, approvedDigest?: string) {
+		return this.#transaction("read", () => this.#appData.preview(id, operation, receiptOnly, approvedDigest));
+	}
+
+	appDataCandidates(after: string) {
+		return this.#transaction("read", () => this.#appData.candidates(after));
+	}
+
+	appDataUsage(id: ArtefactId) {
+		return this.#transaction("read", () => this.#appData.usage(id));
+	}
+
+	mutateAppData(input: AppDataChange, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const receipt = this.#appData.mutate(input);
+			requireAuthority();
+			return receipt;
+		});
+	}
+
+	removeAppData(input: AppDataRemoval, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const receipt = this.#appData.remove(input);
+			requireAuthority();
+			return receipt;
 		});
 	}
 

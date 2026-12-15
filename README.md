@@ -150,15 +150,11 @@ draft alone is not a contradiction. Draft evidence does not assign journal bytes
 locks, and detected changes fail the report.
 
 The command reads the published inventory and canonical journal bytes together under the operations fence. It reads
-SQLite receipts in pages and checks each cleanup record against the configured byte limit (1 MiB by default).
-Application data discovery admits up to 4,096 directory entries, including scratch and unrelated names, and up to 128
-canonical states across all origins. Each state is at most 256 KiB, plus up to 234 bytes for a first retirement with no
-live incarnation. Each discovered state needs a checked published head and an existing application data lock, including
-outside a narrower scope. Only canonical state contributes bytes. The scan creates no state or locks and leaves scratch
-untouched. Discovery checks the directory pathname before and after enumeration. Supported writers do not replace the
-app-data directory, and the scan does not authenticate the enumeration handle. State reads, draft scans and bundle scans
-run after releasing the operations fence, so the report is not an atomic snapshot across phases. Each request checks up
-to 32 distinct sealed library bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their bounded
+SQLite receipts in pages and checks each cleanup record against the configured byte limit (1 MiB by default). The usage
+scan looks up artefacts with application data in pages of 128. It checks the current documents and the receipts for
+writes and removals against the artefact's publication history. The scan reads application data, drafts and library
+bundles after releasing the operations lock, so the totals can reflect changes between phases. Each request checks up to
+32 distinct sealed library bundles with up to 200 files and 16 MiB of file bytes per bundle, plus their bounded
 descriptors. Missing, corrupt or over-budget evidence fails the whole report. Cancellation discards the result. The
 command does not write usage data or start a model turn.
 
@@ -609,8 +605,9 @@ two minutes.
 Once approved, the `artefact_data` tool can `get` one document by key or `list` a bounded page with that exact
 `selection`. For `list`, supply a `limit` from 1 to 16 and optionally a literal, case-sensitive `keyPrefix`. A prefix
 uses the document key rules: 1–64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit.
-Results are in key order. Pass `nextCursor` as `cursor` with the same prefix (or still omit the prefix for an unfiltered
-list). Restart without the cursor if the prefix or database changes.
+Results are in key order. A page can contain fewer items to keep its compact JSON within 32 KiB. The tool adds metadata
+and formatting to this page. Pass `nextCursor` as `cursor` with the same prefix (or still omit the prefix for an
+unfiltered list). Restart without the cursor if the prefix or database changes.
 
 There is no agent write access, and authored pages do not gain any database capability. Only one grant is active at a
 time. The grant remains in memory and applies only to the original session, branch, binding generation and enabled
@@ -637,9 +634,9 @@ By default each invocation has a new operation ID. To retry, include the same `o
 the `operation_` identifier shown in the receipt or one you supplied before the first attempt. The exact checked
 selection must still be authorised. An installed backup reserves its ID for its exact selection: retrying that selection
 returns the original receipt without rereading the database, while using that ID for a different selection fails. An
-attempt that does not install a backup does not reserve the ID. There are at most 32 entries, including any stranded
-stages, with no eviction. Installation requires a native atomic no-replace rename on the admitted local filesystem. It
-does not promise power-loss durability. There is no restore command.
+attempt that does not install a backup does not reserve the ID. Each backup must fit in 16 MiB including metadata. The
+extension never evicts earlier backups. Installation requires a native atomic rename that cannot replace an existing
+file. There is no guarantee of durability after power loss. There is no restore command.
 
 Use `/artefacts data-remove` with the same JSON selection to remove the entire live application database for an
 artefact. A fresh removal works only in the local native TUI while Pi is idle, from the originating binding for the
@@ -648,13 +645,13 @@ operation metadata for safe retries; it is not a secure erase.
 
 Pi needs a desktop browser opener to launch the short-lived review. Check the artefact, version and binding before
 choosing **Remove application data** there. There is no terminal approval. Choose **Cancel** in the browser or **Cancel
-removal** in Pi to keep the data. After browser approval, you can still cancel in Pi until the final rename that
-replaces the database file. Cancellation cannot undo a committed removal. Closing the browser tab without a decision
-does not cancel the request immediately; the review expires after two minutes. If the review expires, Pi reports that
-nothing was removed in the originating TUI if it is still current. If the data or the checked selection changes while
-you review, the old approval cannot remove the new state. Read the outcome in the same Pi TUI, not in the browser
-acknowledgement. The review does not expose document keys or values, and the extension does not write the approval URL
-to the terminal or conversation.
+removal** in Pi to keep the data. After browser approval, Pi can still cancel the removal until the database worker asks
+Pi for its final check and Pi approves the transaction. After that point, retry with the same operation ID to check the
+outcome. Closing the browser tab leaves the request open until the two-minute review expires. If the review expires, Pi
+reports the cancellation in the original terminal if the session is still current. If the data or the checked selection
+changes while you review, the old approval cannot remove the new state. Read the outcome in the same Pi TUI, not in the
+browser acknowledgement. The review does not expose document keys or values, and the extension does not write the
+approval URL to the terminal or conversation.
 
 The review shows the retry operation ID. To check an uncertain result, rerun the exact selection with that
 `operationId`, or with the ID you supplied on the first attempt. A committed removal shows the same operation ID,
@@ -663,13 +660,10 @@ receipt while the original selection is still current in the binding, even if an
 The receipt does not show keys or values, grant live access, or affect recreated data. If no receipt matches, removal
 still requires the exact current published version and fresh browser approval for any live data.
 
-The live state and its retained receipts must fit within 256 KiB. After recreation, a write must also leave the next
-retirement within that bound. That size includes the new removal receipt and excludes the discarded documents. Only the
-first retirement may exceed 256 KiB, by up to 234 bytes. The store does not evict receipts to make room.
-
-The store creates an `app-data/` directory when it opens, even if no artefact uses the database. Earlier builds reject
-this directory as an unknown entry and cannot reopen the same root. Use a separate root if you need to run an earlier
-build. The extension does not migrate existing data between roots.
+SQLite stores the current documents and the receipts for changes and removals separately. A write checks the document
+revision and records the new revision and receipt in the same transaction. A removal deletes the documents and records a
+receipt. Recreating the database starts a new sequence of document revisions. The extension keeps the earlier receipts
+so a repeated operation cannot change the new data.
 
 ## Offline library catalogue
 

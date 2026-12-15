@@ -8,7 +8,7 @@ import { appDataBackupName, decodeAppDataBackup } from "../domain/app-data-backu
 import type { AppDataBackupRecord } from "../domain/app-data-backup.ts";
 import type { AppDataSelection } from "../domain/app-data-selection.ts";
 import { APP_DATA_LIMITS, AppDataConflictError } from "../domain/app-data.ts";
-import { InputValidationError } from "../domain/input-errors.ts";
+import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import type { AppDataBackupRename } from "./app-data-backup-rename.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
@@ -18,12 +18,10 @@ import { finaliseAtomicText, readAtomicText } from "./atomic-file.ts";
 import type { AtomicFileData, AtomicTextRead } from "./atomic-file.ts";
 import { errorCause, StorageIoError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
-import { ManagedEntryLimitError } from "./managed-descendants.ts";
 import type { ManagedDirectory, ManagedDirectoryIo } from "./managed-descendants.ts";
 import type { StoreRoot } from "./store-root.ts";
 
-const MAX_BACKUP_ENTRIES = 32;
-const MAX_BACKUP_BYTES = APP_DATA_LIMITS.stateBytes + 1024;
+const MAX_BACKUP_BYTES = APP_DATA_LIMITS.backupBytes;
 
 export interface AppDataBackupReceipt extends AtomicFileData {
 	readonly operationId: OperationId;
@@ -120,8 +118,9 @@ export class AppDataBackups {
 		};
 		const text = JSON.stringify(snapshot);
 		const name = appDataBackupName(snapshot.storageId, snapshot.operationId);
-		if (Buffer.byteLength(text, "utf8") > MAX_BACKUP_BYTES) {
-			throw new StorageRecordError(name, new InputValidationError("Application data backup exceeds its byte limit"));
+		const bytes = Buffer.byteLength(text, "utf8");
+		if (bytes > MAX_BACKUP_BYTES) {
+			throw new InputLimitError("canonicalBytes", MAX_BACKUP_BYTES, bytes);
 		}
 		const directory = await this.#directory(true, beforeIo);
 		const admittedDirectory = this.#directoryIdentity(directory.path);
@@ -131,10 +130,6 @@ export class AppDataBackups {
 			}
 		};
 		const destination = join(directory.path, name);
-		const entries = await directory.names(MAX_BACKUP_ENTRIES, beforeIo);
-		if (entries.length >= MAX_BACKUP_ENTRIES) {
-			throw new ManagedEntryLimitError(directory.path);
-		}
 		beforeIo();
 		const commit: { staged?: FileIdentity; attempted?: true } = {};
 		try {

@@ -799,8 +799,10 @@ export class AuthoringService {
 		}
 		return this.#root.run(async (scope) => {
 			const appData = new AppDataStore(this.#root);
-			const candidates = await appData.usageCandidates(scope);
-			const dataOrigins = new Map<ArtefactId, CatalogueOrigin | undefined>(candidates.map((id) => [id, undefined]));
+			const dataOrigins = new Map<ArtefactId, CatalogueOrigin | undefined>();
+			await appData.visitUsageCandidates(scope, (id) => {
+				dataOrigins.set(id, undefined);
+			});
 			const draftOwners = await this.#usageInventory(scope, usage, dataOrigins);
 			// The inventory must finish and release the operations fence before any data fence is acquired.
 			await mapDrained(

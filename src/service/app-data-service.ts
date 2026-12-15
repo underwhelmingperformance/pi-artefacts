@@ -15,7 +15,6 @@ import type { AppDataAction, AppDataGet, AppDataPage, AppDataReceipt } from "../
 import { validateInput } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import type { AppDataStore } from "../storage/app-data-store.ts";
-import { AtomicFileError } from "../storage/atomic-errors.ts";
 
 export type AppDataAccess = "read" | "write";
 
@@ -57,10 +56,10 @@ interface CheckedAdmission {
 }
 
 export class AppDataService {
-	readonly #store: Pick<AppDataStore, "read" | "mutate">;
+	readonly #store: Pick<AppDataStore, "inspect" | "read" | "mutate">;
 	readonly #admission: AppDataAdmissionPort;
 
-	constructor(store: Pick<AppDataStore, "read" | "mutate">, admission: AppDataAdmissionPort) {
+	constructor(store: Pick<AppDataStore, "inspect" | "read" | "mutate">, admission: AppDataAdmissionPort) {
 		this.#store = store;
 		this.#admission = admission;
 	}
@@ -68,23 +67,10 @@ export class AppDataService {
 	async inspect(input: unknown, signal?: Readonly<AbortSignal>): Promise<AppDataInspection> {
 		const selection = appDataInspectionSelection(input);
 		const { artefactId, recheck } = await this.#admit("read", signal, selection);
-		const result = await this.#store.read(
-			artefactId,
-			recheck,
-			(state): AppDataInspection =>
-				state === undefined
-					? { status: "missing" }
-					: {
-							status: "present",
-							incarnation: state.incarnation,
-							revision: state.receipts.length,
-							documentCount: state.documents.length,
-						},
-			signal,
-		);
+		const result = await this.#store.inspect(artefactId, recheck, signal);
 		recheck();
 		signal?.throwIfAborted();
-		return result;
+		return result === undefined ? { status: "missing" } : { status: "present", ...result };
 	}
 
 	async get(input: unknown, signal?: Readonly<AbortSignal>): Promise<AppDataGet> {
@@ -102,6 +88,7 @@ export class AppDataService {
 				return document ? { incarnation, document } : { incarnation };
 			},
 			signal,
+			key,
 		);
 		recheck();
 		signal?.throwIfAborted();
@@ -111,7 +98,7 @@ export class AppDataService {
 	async list(input: unknown, signal?: Readonly<AbortSignal>): Promise<AppDataPage> {
 		const request = validateInput(() => parseAppDataList(input));
 		const { artefactId, recheck } = await this.#admit("read", signal);
-		const result = await this.#store.read(artefactId, recheck, (state) => appDataPage(state, request), signal);
+		const result = await this.#store.read(artefactId, recheck, (state) => appDataPage(state, request), signal, request);
 		recheck();
 		signal?.throwIfAborted();
 		return result;
@@ -132,14 +119,7 @@ export class AppDataService {
 	async #mutate(action: AppDataAction, input: unknown, signal?: Readonly<AbortSignal>): Promise<AppDataReceipt> {
 		const mutation = validateInput(() => parseAppDataMutation(action, input));
 		const { artefactId, authorityScope, recheck } = await this.#admit("write", signal);
-		try {
-			return await this.#store.mutate(artefactId, authorityScope, mutation, recheck, signal);
-		} catch (error) {
-			if (error instanceof AtomicFileError && error.cause instanceof AppDataAuthorityError) {
-				throw error.cause;
-			}
-			throw error;
-		}
+		return this.#store.mutate(artefactId, authorityScope, mutation, recheck, signal);
 	}
 
 	async #admit(

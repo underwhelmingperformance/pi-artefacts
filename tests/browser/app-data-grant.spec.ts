@@ -1,5 +1,4 @@
 import { addAbortListener } from "node:events";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -22,6 +21,7 @@ import { AppDataStore } from "../../src/storage/app-data-store.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { loadSdkPublicExport } from "../pi/artefact-tool-fixture.ts";
 import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
+import { appDataEvidence } from "../storage/app-data-evidence.ts";
 
 const test = base.extend({
 	launchOptions: ({ launchOptions }, use) => use({ ...launchOptions, chromiumSandbox: true }),
@@ -497,9 +497,9 @@ for (const [decision, expectedOutcome] of [
 				await create(caseMismatch, receipt.incarnation);
 				await create(firstMatch, receipt.incarnation);
 			}
-			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
-			const readState = () => readFile(dataPath, "utf8");
-			const initialState = await readState();
+
+			const readState = appDataEvidence(root, binding.artefactId).read;
+			const initialState = readState();
 			const anchor = session.sessionManager.getLeafId();
 			if (typeof anchor !== "string") {
 				throw new TypeError("The published binding has no branch anchor");
@@ -524,7 +524,7 @@ for (const [decision, expectedOutcome] of [
 					selection.expectedBindingGeneration,
 				]),
 			).toStrictEqual({ heading: true, warning: true, selection: true, controls: true });
-			expect((await readState()) === initialState, "review must not modify application data").toBe(true);
+			expect(readState() === initialState, "review must not modify application data").toBe(true);
 			if (decision === "expire") {
 				const expire = await scheduled.promise;
 				expire();
@@ -599,7 +599,7 @@ for (const [decision, expectedOutcome] of [
 				expiryDisposals: 1,
 				outcomes: [expectedOutcome],
 			});
-			expect((await readState()) === initialState, "grant and reads must not modify application data").toBe(true);
+			expect(readState() === initialState, "grant and reads must not modify application data").toBe(true);
 		} finally {
 			cleanup.abort();
 			release.resolve();

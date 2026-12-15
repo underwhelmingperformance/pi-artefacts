@@ -2,7 +2,7 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import type { OperationId } from "../api/types.ts";
 import { appDataInspectionSelection } from "./app-data-selection.ts";
 import type { AppDataSelection } from "./app-data-selection.ts";
-import { APP_DATA_LIMITS, appDataDigest, appDataIncarnation, parseAppDataDocument } from "./app-data.ts";
+import { appDataDigest, appDataIncarnation, parseAppDataDocument } from "./app-data.ts";
 import type { ActiveAppData, AppDataDocument } from "./app-data.ts";
 import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 
@@ -56,7 +56,7 @@ export function appDataBackupSnapshot(
 		operationId,
 		selection,
 		incarnation: state.incarnation,
-		revision: state.receipts.length,
+		revision: state.revision,
 		documents: state.documents.toSorted((first, second) =>
 			first.key < second.key ? -1 : Number(first.key > second.key),
 		),
@@ -73,14 +73,11 @@ export function decodeAppDataBackup(value: unknown, storageId: string): AppDataB
 		fields.get("storageId") !== storageId ||
 		typeof revision !== "number" ||
 		!Number.isSafeInteger(revision) ||
-		revision < 1 ||
-		revision > APP_DATA_LIMITS.stateBytes
+		revision < 1
 	) {
 		throw new InputValidationError("Invalid application data backup schema, owner or revision");
 	}
-	const documents = arrayValues(fields.get("documents"), APP_DATA_LIMITS.records).map((entry) =>
-		parseAppDataDocument(entry),
-	);
+	const documents = arrayValues(fields.get("documents")).map((entry) => parseAppDataDocument(entry));
 	let previous = "";
 	const revisions = new Set<number>();
 	for (const document of documents) {

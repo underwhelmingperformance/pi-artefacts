@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { MessageChannel, Worker } from "node:worker_threads";
 
+import { AppDataConflictError } from "../domain/app-data.ts";
 import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
@@ -107,6 +108,9 @@ function failure(reply: DatabaseFailure, path: string): Error {
 		}
 		case "reference-limit": {
 			return new ReferenceLimitError(reply.limit, reply.maximum);
+		}
+		case "app-data-conflict": {
+			return new AppDataConflictError(reply.reason);
 		}
 		case "review-conflict": {
 			return new ReviewConflictError(reply.reason);
@@ -227,6 +231,50 @@ class PublicationQueries {
 	constructor(send: Send, { files, versionBytes }: FileInputLimits) {
 		this.#send = send;
 		this.#limits = { files, versionBytes };
+	}
+
+	appDataInspection(...args: Queries["appDataInspection"]["args"]): Promise<Result<"appDataInspection">> {
+		return this.#send<"appDataInspection">(() => ({ query: { method: "appDataInspection", args } }));
+	}
+
+	appDataRead(...args: Queries["appDataRead"]["args"]): Promise<Result<"appDataRead">> {
+		return this.#send<"appDataRead">(() => ({ query: { method: "appDataRead", args } }));
+	}
+
+	appDataReceipt(...args: Queries["appDataReceipt"]["args"]): Promise<Result<"appDataReceipt">> {
+		return this.#send<"appDataReceipt">(() => ({ query: { method: "appDataReceipt", args } }));
+	}
+
+	appDataPreview(...args: Queries["appDataPreview"]["args"]): Promise<Result<"appDataPreview">> {
+		return this.#send<"appDataPreview">(() => ({ query: { method: "appDataPreview", args } }));
+	}
+
+	appDataCandidates(...args: Queries["appDataCandidates"]["args"]): Promise<Result<"appDataCandidates">> {
+		return this.#send<"appDataCandidates">(() => ({ query: { method: "appDataCandidates", args } }));
+	}
+
+	appDataUsage(...args: Queries["appDataUsage"]["args"]): Promise<Result<"appDataUsage">> {
+		return this.#send<"appDataUsage">(() => ({ query: { method: "appDataUsage", args } }));
+	}
+
+	mutateAppData(
+		input: Queries["mutateAppData"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"mutateAppData">> {
+		return this.#send<"mutateAppData">(() => ({
+			query: { method: "mutateAppData", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
+	removeAppData(
+		input: Queries["removeAppData"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"removeAppData">> {
+		return this.#send<"removeAppData">(() => ({
+			query: { method: "removeAppData", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
 	}
 
 	exactReviewDraft(...args: Queries["exactReviewDraft"]["args"]): Promise<Result<"exactReviewDraft">> {

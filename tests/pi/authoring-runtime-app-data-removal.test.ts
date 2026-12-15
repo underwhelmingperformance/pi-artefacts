@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -26,14 +26,12 @@ import {
 	AppDataStore,
 } from "../../src/storage/app-data-store.ts";
 import type { AppDataStoreOptions } from "../../src/storage/app-data-store.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.ts";
 import { errorCause, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLock, KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { appDataEvidence } from "../storage/app-data-evidence.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
 type RuntimeFixtureOptions = NonNullable<Parameters<typeof authoringRuntimeFixture>[0]>;
@@ -152,23 +150,10 @@ function pauseRemovalLockAcquisition(acquire: (native: () => Promise<KernelLock>
 	return { locks, entered: entered.promise, resume: resume.resolve };
 }
 
-function failingRemovalStage() {
-	const failure = new Error("Could not write private staged data");
-	let renames = 0;
-	const store: AppDataStoreOptions = {
-		io: {
-			...nodeAtomicFileIo,
-			open: async (path, flags, mode) => {
-				const handle = await nodeAtomicFileIo.open(path, flags, mode);
-				return path.endsWith(".stage") ? { ...handle, write: () => Promise.reject(failure) } : handle;
-			},
-		},
-		rename: (temporary, destination) => {
-			renames += 1;
-			nodeAtomicMetadataIo.rename(temporary, destination);
-		},
-	};
-	return { failure, store, renames: () => renames };
+function failingRemovalCommit() {
+	const failure = new StorageIoError("application data", new Error("Could not commit the removal"));
+	const store: AppDataStoreOptions = { queries: () => ({ removeAppData: () => Promise.reject(failure) }) };
+	return { failure, store };
 }
 
 function pauseFailingRemovalProjection() {
@@ -207,22 +192,19 @@ function pauseFailingRemovalProjection() {
 }
 
 function uncertainRemovalIo() {
-	const renameFailure = new Error("Rename reported failure after installation");
-	const proofFailure = new Error("Reading installed bytes failed");
+	const commitFailure = new Error("Lost the commit response");
+	const proofFailure = new Error("Reading the removal receipt failed");
 	const dataReleaseFailure = new Error("Data fence failed after unlocking");
-	const state: { installedPath?: string; failRelease?: true } = {};
+	const state: { failRelease?: true } = {};
 	const store: AppDataStoreOptions = {
-		io: {
-			...nodeAtomicFileIo,
-			open: (path, flags, mode) =>
-				path === state.installedPath ? Promise.reject(proofFailure) : nodeAtomicFileIo.open(path, flags, mode),
-		},
-		rename: (temporary, destination) => {
-			nodeAtomicMetadataIo.rename(temporary, destination);
-			state.installedPath = destination;
-			state.failRelease = true;
-			throw renameFailure;
-		},
+		queries: (db) => ({
+			removeAppData: async (change, approve) => {
+				await db.removeAppData(change, approve);
+				state.failRelease = true;
+				throw commitFailure;
+			},
+			appDataPreview: (...args) => (state.failRelease ? Promise.reject(proofFailure) : db.appDataPreview(...args)),
+		}),
 	};
 	const fence = pauseOperationsRelease(() => {
 		if (state.failRelease === true) {
@@ -230,7 +212,7 @@ function uncertainRemovalIo() {
 			throw dataReleaseFailure;
 		}
 	});
-	return { store, fence, renameFailure, proofFailure, dataReleaseFailure };
+	return { store, fence, commitFailure, proofFailure, dataReleaseFailure };
 }
 
 function unavailableRemovalAuthorityScan() {
@@ -302,7 +284,7 @@ async function fixture(options: RuntimeFixtureOptions = {}) {
 	const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref };
 	const { artefactId } = version.ref;
 	const store = new AppDataStore(root);
-	const path = join(root.paths.appData, `${artefactId}.json`);
+	const evidence = appDataEvidence(root, artefactId);
 	return {
 		host,
 		runtime,
@@ -313,7 +295,7 @@ async function fixture(options: RuntimeFixtureOptions = {}) {
 		operationId,
 		store,
 		artefactId,
-		path,
+		evidence,
 		seed: (key = "private-key") =>
 			store.mutate(
 				artefactId,
@@ -451,7 +433,7 @@ describe("authoring runtime removeAppData", () => {
 		const fence = pauseOperationsRelease();
 		const value = await fixture({ store: { locks: fence.locks } });
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const done = value.remove(presenter.presentation);
 		const form = await presenter.entered(done);
@@ -475,7 +457,7 @@ describe("authoring runtime removeAppData", () => {
 			admitted = true;
 		})();
 		await Promise.race([fence.entered, endedEarly(admission, "Form admission did not own a fence")]);
-		expect({ admitted, received: presenter.received, state: await readFile(value.path, "utf8") }).toStrictEqual({
+		expect({ admitted, received: presenter.received, state: value.evidence.read() }).toStrictEqual({
 			admitted: false,
 			received: [],
 			state: before,
@@ -483,13 +465,13 @@ describe("authoring runtime removeAppData", () => {
 		fence.resume();
 		await admission;
 		await expectFencesFree(value);
-		const pending = await readFile(value.path, "utf8");
+		const pending = value.evidence.read();
 		presenter.decision.resolve("cancelled");
 		await done;
 		expect({
 			admitted,
 			pending,
-			after: await readFile(value.path, "utf8"),
+			after: value.evidence.read(),
 			received: presenter.received,
 		}).toStrictEqual({
 			admitted: true,
@@ -505,7 +487,7 @@ describe("authoring runtime removeAppData", () => {
 		const fence = pauseOperationsRelease();
 		const value = await fixture({ store: { locks: fence.locks } });
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const done = value.remove(presenter.presentation);
 		const form = await presenter.entered(done);
@@ -523,14 +505,14 @@ describe("authoring runtime removeAppData", () => {
 		);
 		presenter.decision.resolve("approved");
 		await revoked.promise;
-		await expect(readFile(value.path, "utf8")).resolves.toBe(before);
+		expect(value.evidence.read()).toBe(before);
 		fence.resume();
 		await expect(admission).resolves.toStrictEqual([
 			{ status: "rejected", reason: new AuthoringAdmissionError("stale_runtime") },
 		]);
 		await done;
 		expect(presenter.received).toStrictEqual([new AppDataAuthorityError()]);
-		await expect(readFile(value.path, "utf8")).resolves.toBe(before);
+		expect(value.evidence.read()).toBe(before);
 	});
 
 	it("removes live data after approval, preserves the publication and replays only a receipt after recreation", async () => {
@@ -550,7 +532,7 @@ describe("authoring runtime removeAppData", () => {
 			(state) => state,
 		);
 		await value.seed();
-		const recreated = await readFile(value.path, "utf8");
+		const recreated = value.evidence.read();
 		await value.remove(withoutForm(presenter.presentation), {
 			...value.selection,
 			operationId: form.display.operationId,
@@ -558,7 +540,7 @@ describe("authoring runtime removeAppData", () => {
 		const receipt = { incarnation, revision, operationId: form.display.operationId, documentCount: 1 };
 		expect({
 			removed,
-			replayedState: await readFile(value.path, "utf8"),
+			replayedState: value.evidence.read(),
 			received: presenter.received,
 			receipts: presenter.receipts,
 		}).toStrictEqual({
@@ -576,7 +558,7 @@ describe("authoring runtime removeAppData", () => {
 		const fence = pauseOperationsRelease();
 		const value = await fixture({ store: { locks: fence.locks } });
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const cancellation = new AbortController();
 		const presenter = controlledPresentation();
 		const done = value.remove({ ...presenter.presentation, cancellation: cancellation.signal });
@@ -602,7 +584,7 @@ describe("authoring runtime removeAppData", () => {
 		expect({
 			received: presenter.received,
 			diagnostics: value.host.diagnostics,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({ received: [], diagnostics: [failure], state: before });
 	});
 
@@ -651,10 +633,13 @@ describe("authoring runtime removeAppData", () => {
 					appDataRemoval: {
 						newOperationId: () => operationId,
 						store: {
-							rename: (temporary, destination) => {
-								nodeAtomicMetadataIo.rename(temporary, destination);
-								installed.push(destination);
-							},
+							queries: (db) => ({
+								removeAppData: async (change, approve) => {
+									const result = await db.removeAppData(change, approve);
+									installed.push(result.receipt.operationId);
+									return result;
+								},
+							}),
 						},
 						onDiagnostic: () => {
 							redacted.push("internal removal diagnostic");
@@ -664,11 +649,8 @@ describe("authoring runtime removeAppData", () => {
 			});
 			await prepare(value, operationId);
 			installed.length = 0;
-			const readState = async () => {
-				const entries = await readdir(value.root.paths.appData);
-				return Promise.all(entries.map((name) => readFile(join(value.root.paths.appData, name), "utf8")));
-			};
-			const before = await readState();
+			const readState = value.evidence.read;
+			const before = readState();
 			const presenter = controlledPresentation();
 			fence.arm();
 			const done = value.remove(withoutForm(presenter.presentation), { ...value.selection, operationId });
@@ -687,7 +669,7 @@ describe("authoring runtime removeAppData", () => {
 				typed: value.host.diagnostics,
 				redacted,
 				installed,
-				state: await readState(),
+				state: readState(),
 			}).toStrictEqual({ ...expected, installed: [], state: before });
 			await expectFencesFree(value);
 		},
@@ -706,11 +688,11 @@ describe("authoring runtime removeAppData", () => {
 			parseAppDataMutation("update", { key, incarnation, revision, value: "changed", operationId: newOperationId() }),
 			() => {},
 		);
-		const changed = await readFile(value.path, "utf8");
+		const changed = value.evidence.read();
 		presenter.decision.resolve("approved");
 		await done;
 		expect(presenter.received).toStrictEqual([new AppDataConflictError("state")]);
-		await expect(readFile(value.path, "utf8")).resolves.toBe(changed);
+		expect(value.evidence.read()).toBe(changed);
 		const retry = controlledPresentation();
 		const retried = value.remove(retry.presentation, { ...value.selection, operationId: form.display.operationId });
 		const retryForm = await retry.entered(retried);
@@ -809,7 +791,7 @@ describe("authoring runtime removeAppData", () => {
 		const fence = pauseOperationsRelease();
 		const value = await fixture({ store: { locks: fence.locks } });
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const cancellation = new AbortController();
 		const cancel = () => {
@@ -879,7 +861,7 @@ describe("authoring runtime removeAppData", () => {
 			responses,
 			received: presenter.received,
 			diagnostics: value.host.diagnostics,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({
 			responses: [404],
 			received,
@@ -903,7 +885,7 @@ describe("authoring runtime removeAppData", () => {
 			parseAppDataMutation("update", { key, incarnation, revision, value: "changed", operationId: newOperationId() }),
 			() => {},
 		);
-		const changed = await readFile(value.path, "utf8");
+		const changed = value.evidence.read();
 		const releaseFailure = new Error("Operations fence release failed");
 		fence.arm(() => {
 			throw releaseFailure;
@@ -916,7 +898,7 @@ describe("authoring runtime removeAppData", () => {
 		expect({
 			received: presenter.received,
 			diagnostics: value.host.diagnostics,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({ received: [new AppDataConflictError("state")], diagnostics: [releaseFailure], state: changed });
 	});
 
@@ -937,7 +919,7 @@ describe("authoring runtime removeAppData", () => {
 		const { locks, entered, resume } = pauseRemovalLockAcquisition(acquire);
 		const value = await fixture({ store: { locks } });
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const cancellation = new AbortController();
 		const done = value.remove({ ...presenter.presentation, cancellation: cancellation.signal });
@@ -950,7 +932,7 @@ describe("authoring runtime removeAppData", () => {
 		await done;
 		expect({
 			received: presenter.received,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 			diagnostics: value.host.diagnostics,
 		}).toStrictEqual({ received, state: before, diagnostics: [] });
 	});
@@ -962,7 +944,7 @@ describe("authoring runtime removeAppData", () => {
 			const other = await secondRuntime(value.root.path, value.host.runtime.session.sessionManager);
 			const presenter = controlledPresentation();
 			await value.seed();
-			const before = await readFile(value.path, "utf8");
+			const before = value.evidence.read();
 			const done = value.remove(presenter.presentation);
 			const form = await presenter.entered(done);
 			await prepare(form);
@@ -970,7 +952,7 @@ describe("authoring runtime removeAppData", () => {
 			expect(registry).toStrictEqual({ status: "pending", recordId: registry.recordId, reason: "append-failed" });
 			await approve(form, presenter.decision.resolve);
 			await done;
-			expect({ received: presenter.received, state: await readFile(value.path, "utf8") }).toStrictEqual({
+			expect({ received: presenter.received, state: value.evidence.read() }).toStrictEqual({
 				received: [new AppDataAuthorityError()],
 				state: before,
 			});
@@ -996,7 +978,7 @@ describe("authoring runtime removeAppData", () => {
 		const value = await fixture();
 		const presenter = controlledPresentation();
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const done = value.remove(presenter.presentation);
 		const form = await presenter.entered(done);
 		await admitForm(form);
@@ -1008,33 +990,29 @@ describe("authoring runtime removeAppData", () => {
 		expect({
 			received: presenter.received,
 			diagnostics: value.host.diagnostics,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({ received: [], diagnostics: [], state: before });
 	});
 
 	it("does not read application data or issue a form for a checked historical version", async () => {
-		const reader = new CheckedJsonRecordReader({
-			maximumBytes: 1024,
-			failure: () => new Error("Invalid fixture state"),
-		});
 		const reads: string[] = [];
 		const value = await fixture({
 			composition: {
 				appDataRemoval: {
 					newOperationId,
 					store: {
-						reader: {
-							read: (directory, name, options) => {
-								reads.push(name);
-								return reader.read(directory, name, options);
+						queries: (db) => ({
+							appDataPreview: (...args) => {
+								reads.push(args[0]);
+								return db.appDataPreview(...args);
 							},
-						},
+						}),
 					},
 				},
 			},
 		});
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const { bindingId, expectedBindingGeneration } = value.selection;
 		const newer = await value.client.publish(
 			{ bindingId, expectedBindingGeneration, base_version: value.version.ref.version, ...files("Second") },
@@ -1049,7 +1027,7 @@ describe("authoring runtime removeAppData", () => {
 			...value.selection,
 			expectedBindingGeneration: binding.generation,
 		});
-		expect({ reads, received: presenter.received, state: await readFile(value.path, "utf8") }).toStrictEqual({
+		expect({ reads, received: presenter.received, state: value.evidence.read() }).toStrictEqual({
 			reads: [],
 			received: [new AppDataAuthorityError()],
 			state: before,
@@ -1060,7 +1038,7 @@ describe("authoring runtime removeAppData", () => {
 		const fence = pauseOperationsRelease();
 		const value = await fixture({ store: { locks: fence.locks } });
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const done = value.remove(presenter.presentation);
 		const form = await presenter.entered(done);
@@ -1074,7 +1052,7 @@ describe("authoring runtime removeAppData", () => {
 		await expect(admission).rejects.toBe(reason);
 		presenter.decision.resolve("expired");
 		await done;
-		expect({ received: presenter.received, state: await readFile(value.path, "utf8") }).toStrictEqual({
+		expect({ received: presenter.received, state: value.evidence.read() }).toStrictEqual({
 			received: ["expired"],
 			state: before,
 		});
@@ -1083,7 +1061,7 @@ describe("authoring runtime removeAppData", () => {
 	it("does not reroute review expiry after the original UI is replaced during terminal drainage", async () => {
 		const value = await fixture();
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const draining = Promise.withResolvers<void>();
 		const terminal = barrier();
@@ -1101,15 +1079,15 @@ describe("authoring runtime removeAppData", () => {
 		presenter.replaceUi();
 		terminal.resolve();
 		await done;
-		expect({ received: presenter.received, state: await readFile(value.path, "utf8") }).toStrictEqual({
+		expect({ received: presenter.received, state: value.evidence.read() }).toStrictEqual({
 			received: [],
 			state: before,
 		});
 	});
 
-	it("diagnoses pre-rename I/O when the UI is replaced during fence drainage", async () => {
+	it("diagnoses pre-commit I/O when the UI is replaced during fence drainage", async () => {
 		const fence = pauseOperationsRelease();
-		const { store, failure, renames } = failingRemovalStage();
+		const { store, failure } = failingRemovalCommit();
 		const operationId = newOperationId();
 		const redacted: (readonly unknown[])[] = [];
 		const value = await fixture({
@@ -1125,7 +1103,7 @@ describe("authoring runtime removeAppData", () => {
 			},
 		});
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const entries = await readdir(value.root.paths.appData);
 		const presenter = controlledPresentation();
 		const done = value.remove(presenter.presentation);
@@ -1142,14 +1120,14 @@ describe("authoring runtime removeAppData", () => {
 			received: presenter.received,
 			diagnostics: value.host.diagnostics,
 			redacted,
-			renames: renames(),
+
 			entries: await readdir(value.root.paths.appData),
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({
 			received: [],
-			diagnostics: [new AtomicFileError("io", value.path, { cause: failure })],
+			diagnostics: [failure],
 			redacted: [[]],
-			renames: 0,
+
 			entries,
 			state: before,
 		});
@@ -1159,7 +1137,7 @@ describe("authoring runtime removeAppData", () => {
 		const projection = pauseFailingRemovalProjection();
 		const value = await fixture({ register: projection.register });
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const done = value.remove(withoutForm(presenter.presentation));
 		await Promise.race([projection.entered, endedEarly(done, "Removal did not reach selection projection")]);
@@ -1170,7 +1148,7 @@ describe("authoring runtime removeAppData", () => {
 		expect({
 			received: presenter.received,
 			diagnostics: value.host.diagnostics,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({ received: [], diagnostics: [projection.failure], state: before });
 	});
 
@@ -1226,7 +1204,7 @@ describe("authoring runtime removeAppData", () => {
 		"keeps typed uncertain removal evidence separate from both fence release failures for the $recipient",
 		async ({ transition, outcome, observed }) => {
 			const operationId = newOperationId();
-			const { store, fence, renameFailure, proofFailure, dataReleaseFailure } = uncertainRemovalIo();
+			const { store, fence, commitFailure, proofFailure, dataReleaseFailure } = uncertainRemovalIo();
 			const operationsReleaseFailure = new Error("Operations fence failed after unlocking");
 			const value = await fixture({
 				store: { locks: fence.locks },
@@ -1247,11 +1225,7 @@ describe("authoring runtime removeAppData", () => {
 				cancellation.abort(new AppDataRemovalCancelledError());
 			});
 			fence.resume();
-			const expected = new AppDataRemovalUncertainError(
-				operationId,
-				new AtomicFileError("io", value.path, { cause: renameFailure }),
-				new AtomicFileError("io", value.path, { cause: proofFailure }),
-			);
+			const expected = new AppDataRemovalUncertainError(operationId, commitFailure, proofFailure);
 			const { received, masked } = observed(expected);
 			expect({
 				outcomes: await Promise.allSettled([done]),
@@ -1269,7 +1243,7 @@ describe("authoring runtime removeAppData", () => {
 	);
 
 	it("delivers the typed uncertain removal and its retry ID after an unrelated publication advances the head", async () => {
-		const { store, fence, renameFailure, proofFailure, dataReleaseFailure } = uncertainRemovalIo();
+		const { store, fence, commitFailure, proofFailure, dataReleaseFailure } = uncertainRemovalIo();
 		const value = await fixture({
 			store: { locks: fence.locks },
 			composition: { appDataRemoval: { newOperationId, store } },
@@ -1303,20 +1277,14 @@ describe("authoring runtime removeAppData", () => {
 		fence.resume();
 		await done;
 		expect({ received: presenter.received, diagnostics: value.host.diagnostics }).toStrictEqual({
-			received: [
-				new AppDataRemovalUncertainError(
-					operationId,
-					new AtomicFileError("io", value.path, { cause: renameFailure }),
-					new AtomicFileError("io", value.path, { cause: proofFailure }),
-				),
-			],
+			received: [new AppDataRemovalUncertainError(operationId, commitFailure, proofFailure)],
 			diagnostics: [dataReleaseFailure],
 		});
 		const [outcome] = presenter.received;
 		assert.ok(outcome instanceof AppDataRemovalUncertainError);
 		expect(outcome.operationId).toBe(operationId);
 		await value.seed("recreated-key");
-		const recreated = await readFile(value.path, "utf8");
+		const recreated = value.evidence.read();
 		const retry = controlledPresentation();
 		await value.remove(withoutForm(retry.presentation), { ...value.selection, operationId: outcome.operationId });
 		const fresh = controlledPresentation();
@@ -1324,7 +1292,7 @@ describe("authoring runtime removeAppData", () => {
 		expect({
 			retry: retry.received,
 			fresh: fresh.received,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({ retry: ["replayed"], fresh: [new AppDataAuthorityError()], state: recreated });
 	});
 
@@ -1347,7 +1315,7 @@ describe("authoring runtime removeAppData", () => {
 		"keeps typed uncertainty internal when the final removal scan fails for the $recipient",
 		async ({ transition, outcome, notices }) => {
 			const operationId = newOperationId();
-			const { store, fence, renameFailure, proofFailure, dataReleaseFailure } = uncertainRemovalIo();
+			const { store, fence, commitFailure, proofFailure, dataReleaseFailure } = uncertainRemovalIo();
 			const scan = unavailableRemovalAuthorityScan();
 			const value = await fixture({
 				register: scan.register,
@@ -1369,11 +1337,7 @@ describe("authoring runtime removeAppData", () => {
 			expect(removalNotices(presenter.received)).toStrictEqual(notices);
 			expect(value.host.diagnostics).toStrictEqual([
 				dataReleaseFailure,
-				new AppDataRemovalUncertainError(
-					operationId,
-					new AtomicFileError("io", value.path, { cause: renameFailure }),
-					new AtomicFileError("io", value.path, { cause: proofFailure }),
-				),
+				new AppDataRemovalUncertainError(operationId, commitFailure, proofFailure),
 				new StorageIoError(value.root.paths.artefacts, scan.failure),
 			]);
 			const retry = controlledPresentation();
@@ -1410,7 +1374,7 @@ describe("authoring runtime removeAppData", () => {
 	it("drains an admitted removal presenter in Pi shutdown without waiting for the desktop opener", async () => {
 		const value = await fixture();
 		await value.seed();
-		const before = await readFile(value.path, "utf8");
+		const before = value.evidence.read();
 		const presenter = controlledPresentation();
 		const opening = Promise.withResolvers<Readonly<AbortSignal>>();
 		const opener = barrier();
@@ -1464,7 +1428,7 @@ describe("authoring runtime removeAppData", () => {
 			openerFinished,
 			invalidations,
 			received: presenter.received,
-			state: await readFile(value.path, "utf8"),
+			state: value.evidence.read(),
 		}).toStrictEqual({
 			expiryReleased: true,
 			openerFinished: false,
@@ -1542,6 +1506,6 @@ describe("authoring runtime removeAppData", () => {
 		assert.ok(failure instanceof AppDataRemovalBusyError);
 		expect(presenter.received).toStrictEqual([failure]);
 		expect(value.host.diagnostics).toStrictEqual([releaseFailure]);
-		await expect(readFile(value.path, "utf8")).resolves.toContain("private-value");
+		expect(value.evidence.read()).toContain("private-value");
 	});
 });

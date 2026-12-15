@@ -19,10 +19,11 @@ import { afterEach, describe, expect, expectTypeOf, it, onTestFinished, vi } fro
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationId, VersionRef } from "../../src/api/types.ts";
+import { appDataBackupName } from "../../src/domain/app-data-backup.ts";
 import { parseAppDataMutation } from "../../src/domain/app-data.ts";
 import type { AppDataReceipt, AppDataRemovalReceipt } from "../../src/domain/app-data.ts";
 import { dataFields } from "../../src/domain/input-errors.ts";
-import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { createStandaloneArtefacts } from "../../src/extension.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { galleryCommand } from "../../src/pi/artefact-gallery-command.ts";
@@ -57,6 +58,7 @@ import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts
 import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { appDataEvidence } from "../storage/app-data-evidence.ts";
 import { observePublications } from "../storage/publication-evidence.ts";
 import { reviewRecords } from "../storage/review-queries.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
@@ -857,8 +859,10 @@ const inspectionDataStates = [
 	{ data: "present", prepare: seedInspectionData },
 	{
 		data: "corrupt",
-		prepare: (root: StoreRoot, binding: BindingSnapshot) =>
-			writeFile(join(root.paths.appData, `${binding.artefactId}.json`), "{ corrupted private state"),
+		prepare: async (root: StoreRoot, binding: BindingSnapshot) => {
+			await seedInspectionData(root, binding);
+			appDataEvidence(root, binding.artefactId).damage();
+		},
 	},
 ];
 
@@ -881,7 +885,7 @@ async function observeTui(
 	return notifications;
 }
 
-function controlStandaloneRemovalFence(pause?: "before rename" | "after commit") {
+function controlStandaloneRemovalFence(pause?: "before commit" | "after commit") {
 	const native = new KernelLocks();
 	const entered = Promise.withResolvers<Readonly<AbortSignal>>();
 	const resume = Promise.withResolvers<void>();
@@ -903,7 +907,7 @@ function controlStandaloneRemovalFence(pause?: "before rename" | "after commit")
 				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
 				run: (use, signal) =>
 					lock.run(async (scope) => {
-						if (pause === "before rename") {
+						if (pause === "before commit") {
 							await hold(scope.signal);
 						}
 						return use(scope);
@@ -971,8 +975,8 @@ const standaloneRemovalReviewOutcomes = [
 		expected: { stateUnchanged: true, active: true, diagnostics: [], notifications: [] },
 	},
 	{
-		name: "Pi cancellation after browser approval, before rename",
-		pause: "before rename",
+		name: "Pi cancellation after browser approval, before commit",
+		pause: "before commit",
 		dismissSelector: dismissRemovalSelector,
 		decide: async ({ approve, cancelAtFence }: StandaloneRemovalReview) => {
 			await approve();
@@ -981,8 +985,8 @@ const standaloneRemovalReviewOutcomes = [
 		expected: { stateUnchanged: true, active: true, diagnostics: [], notifications: [] },
 	},
 	{
-		name: "Pi cancellation before rename with independent release failure",
-		pause: "before rename",
+		name: "Pi cancellation before commit with independent release failure",
+		pause: "before commit",
 		dismissSelector: dismissRemovalSelector,
 		decide: async ({ approve, cancelAtFence, failRelease }: StandaloneRemovalReview) => {
 			failRelease();
@@ -3925,9 +3929,9 @@ describe("native Pi authoring", () => {
 		const notifications = await observeTui(session, value.ui);
 		const { client, binding, draft, version } = await publishForInspection(host);
 		const root = lastRoot(roots);
-		const dataFile = join(root.paths.appData, `${binding.artefactId}.json`);
+		const dataFile = appDataEvidence(root, binding.artefactId);
 		await session.prompt(inspectionCommand(binding));
-		await expect(access(dataFile)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(dataFile.read()).toBe("");
 		const { incarnation } = await seedInspectionData(root, binding);
 		const { binding: reference } = await client.attach(
 			{ mode: "reference", ref: version.ref, feedback: "pi" },
@@ -3936,7 +3940,7 @@ describe("native Pi authoring", () => {
 		const before = {
 			branch: structuredClone(session.sessionManager.getBranch()),
 			appends: structuredClone(host.appendCalls),
-			state: await readFile(dataFile),
+			state: dataFile.read(),
 		};
 		await session.prompt(inspectionCommand(binding));
 		await session.prompt(inspectionCommand({ ...binding, generation: draft.generation }));
@@ -3956,11 +3960,11 @@ describe("native Pi authoring", () => {
 		expect({
 			branch: session.sessionManager.getBranch(),
 			appends: host.appendCalls,
-			state: await readFile(dataFile),
+			state: dataFile.read(),
 			messages: value.messages,
 			errors: host.errors,
 		}).toStrictEqual({ ...before, messages: [], errors: [] });
-		await writeFile(dataFile, "{ corrupted private state");
+		dataFile.damage();
 		await session.prompt(inspectionCommand(binding));
 		expect({ notification: notifications.at(-1), messages: value.messages }).toStrictEqual({
 			notification: { message: "Application data could not be inspected.", type: "error" },
@@ -3997,9 +4001,9 @@ describe("native Pi authoring", () => {
 			{ mode: "reference", ref: version.ref, feedback: "pi" },
 			{ operationId: newOperationId() },
 		);
-		const sourcePath = join(root.paths.appData, `${binding.artefactId}.json`);
+		const source = appDataEvidence(root, binding.artefactId);
 		const before = {
-			state: await readFile(sourcePath),
+			state: source.read(),
 			branch: structuredClone(session.sessionManager.getBranch()),
 			appends: structuredClone(host.appendCalls),
 		};
@@ -4042,7 +4046,7 @@ describe("native Pi authoring", () => {
 		const directoryStat = await stat(directory);
 		const backupStat = await stat(path);
 		expect({
-			state: await readFile(sourcePath),
+			state: source.read(),
 			branch: session.sessionManager.getBranch(),
 			appends: host.appendCalls,
 			modes: [directoryStat.mode & 0o777, backupStat.mode & 0o777],
@@ -4050,7 +4054,7 @@ describe("native Pi authoring", () => {
 			errors: host.errors,
 		}).toStrictEqual({ ...before, modes: [0o700, 0o600], messages: [], errors: [] });
 		// A checked receipt is sufficient even when the live state cannot be decoded.
-		await writeFile(sourcePath, "invalid data");
+		source.damage();
 		await session.prompt(backupCommand(binding, operationId));
 		expect({
 			notification: notifications.at(-1),
@@ -4100,7 +4104,7 @@ describe("native Pi authoring", () => {
 		const [name] = await readdir(directory);
 		assert.ok(name !== undefined);
 		const record: unknown = JSON.parse(await readFile(join(directory, name), "utf8"));
-		const sourceStat = await stat(join(root.paths.appData, `${binding.artefactId}.json`));
+		const sourceBytes = Buffer.byteLength(appDataEvidence(root, binding.artefactId).read());
 		const usage = await client.publishedContentUsage({ scope: "global" });
 		expect({
 			backup: Object.fromEntries(dataFields(record)),
@@ -4120,7 +4124,7 @@ describe("native Pi authoring", () => {
 				revision,
 				documents: [{ key, revision, value: "private-value" }],
 			},
-			usageBytes: sourceStat.size,
+			usageBytes: sourceBytes,
 			messages: [],
 		});
 		expect(notifications.at(-1)?.type).toBe("info");
@@ -4287,7 +4291,7 @@ describe("native Pi authoring", () => {
 		value.unsubscribe();
 	});
 
-	it("reserves an ID for the installed backup's exact selection and counts stranded stages towards capacity", async () => {
+	it("reserves an ID for the installed backup's exact selection even with stranded stages", async () => {
 		const value = await fixture();
 		const { host, roots } = value;
 		const { session } = host.runtime;
@@ -4321,18 +4325,25 @@ describe("native Pi authoring", () => {
 			}),
 		);
 		const entries = await readdir(directory);
+		const nextOperation = newOperationId();
 		await session.prompt(backupCommand(other, operationId));
-		await session.prompt(backupCommand(binding, newOperationId()));
+		await session.prompt(backupCommand(binding, nextOperation));
 		await session.prompt(backupCommand(binding, operationId));
 		const after = await readdir(directory);
+		const nextBackup = join(directory, appDataBackupName(root.identity.storageId, nextOperation));
+		const nextBytes = await readFile(nextBackup);
+		const digest = createHash("sha256").update(nextBytes).digest("hex");
 		expect({ entries: after.toSorted(), notices: notifications.slice(2), messages: value.messages }).toStrictEqual({
-			entries: entries.toSorted(),
+			entries: [...entries, appDataBackupName(root.identity.storageId, nextOperation)].toSorted(),
 			notices: [
 				{
 					message: "An installed application data backup already uses this operation ID for a different selection.",
 					type: "error",
 				},
-				{ message: "Application data backup capacity is full.", type: "error" },
+				{
+					message: `Application data backup: ${nextBackup}\nOperation: ${nextOperation}\nDocuments: 0\nIncarnation: ${incarnation}\nRevision: 2\nBytes: ${nextBytes.byteLength}\nSHA-256: ${digest}`,
+					type: "info",
+				},
 				notice,
 			],
 			messages: [],
@@ -4490,9 +4501,12 @@ describe("native Pi authoring", () => {
 			const anchor = session.sessionManager.appendCustomEntry("Before application data authoring", {});
 			const { binding } = await publishForInspection(host);
 			const root = lastRoot(roots);
-			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
 			await seedInspectionData(root, binding);
-			await chmod(dataPath, 0o644);
+			appDataEvidence(root, binding.artefactId).damage();
+			const [failed] = await Promise.allSettled([new AppDataStore(root).inspect(binding.artefactId, () => {})]);
+			assert.equal(failed.status, "rejected");
+			assert.ok(failed.reason instanceof StorageRecordError);
+			const readFailure: StorageRecordError = failed.reason;
 			watchInspection(root);
 			const running = session.prompt(inspectionCommand(binding));
 
@@ -4504,7 +4518,6 @@ describe("native Pi authoring", () => {
 				fail(scanIoFailure);
 				await running;
 			}
-			const readFailure = new UnsafeStoreEntryError(dataPath);
 
 			expect({
 				notifications,
@@ -4591,8 +4604,8 @@ describe("native Pi authoring", () => {
 				{ operationId: newOperationId() },
 			);
 			const branch = structuredClone(session.sessionManager.getBranch());
-			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
-			const before = await readFile(dataPath);
+			const data = appDataEvidence(root, binding.artefactId);
+			const before = data.read();
 			const selection = pauseSelectionProof(root, proof);
 			fence.pause(join(root.paths.locks, `app-data-${binding.artefactId}.lock`));
 			const running = session.prompt(inspectionCommand(binding));
@@ -4629,7 +4642,7 @@ describe("native Pi authoring", () => {
 				...observed,
 				notifications,
 				branch: session.sessionManager.getBranch(),
-				state: await readFile(dataPath),
+				state: data.read(),
 				messages: value.messages,
 				errors: host.errors,
 			}).toStrictEqual({
@@ -5025,12 +5038,12 @@ describe("native Pi authoring", () => {
 		value.unsubscribe();
 	});
 
-	it("opens a data removal review only when consent is needed and capacity is available", async () => {
+	it("opens a data removal review only when consent is needed", async () => {
 		const operationId = newOperationId();
 		const reviews: Parameters<AppDataRemovalPresentation["confirm"]>[0]["display"][] = [];
 		const dialogChoices: { choices: string[]; kind: string | undefined }[] = [];
 		const value = await fixture({
-			composition: { appDataRemoval: { newOperationId: () => operationId, store: { stateBytes: 1024 } } },
+			composition: { appDataRemoval: { newOperationId: () => operationId } },
 			presentAppDataRemoval: async (request) => {
 				request.requireCurrent();
 				await request.admitForm(() => {
@@ -5056,27 +5069,30 @@ describe("native Pi authoring", () => {
 		});
 		const { binding, draft, version } = await publishForInspection(host);
 		const root = lastRoot(roots);
-		const path = join(root.paths.appData, `${binding.artefactId}.json`);
+		const evidence = appDataEvidence(root, binding.artefactId);
 		await session.prompt(removalCommand(binding));
 		const { incarnation, revision } = await seedInspectionData(root, binding);
 		const receipt = { operationId, incarnation, revision, documentCount: 1 };
 		const before = {
-			state: await readFile(path, "utf8"),
+			state: evidence.read(),
 			branch: structuredClone(session.sessionManager.getBranch()),
 			appends: structuredClone(host.appendCalls),
 		};
 		await session.prompt(removalCommand(binding, "invalid"));
 		await session.prompt(removalCommand({ ...binding, generation: draft.generation }, operationId));
-		await expect(readFile(path, "utf8")).resolves.toBe(before.state);
+		expect(evidence.read()).toBe(before.state);
 		expect({ reviews, dialogChoices }).toStrictEqual({ reviews: [], dialogChoices: [] });
 		await session.prompt(removalCommand(binding));
-		await seedInspectionData(root, binding);
-		const recreated = await readFile(path, "utf8");
+		const next = await seedInspectionData(root, binding);
+		const secondId = newOperationId();
+		const recreated = evidence.read();
 		expect(recreated).not.toBe(before.state);
 		await session.prompt(removalCommand(binding, operationId));
-		await session.prompt(removalCommand(binding, newOperationId()));
+		expect(evidence.read()).toBe(recreated);
+		await session.prompt(removalCommand(binding, secondId));
 		expect({
-			state: await readFile(path, "utf8"),
+			retainedValue: evidence.read().includes("private-value"),
+			state: await new AppDataStore(root).inspect(binding.artefactId, () => {}),
 			branch: session.sessionManager.getBranch(),
 			appends: host.appendCalls,
 			errors: host.errors,
@@ -5086,16 +5102,15 @@ describe("native Pi authoring", () => {
 			notifications,
 		}).toStrictEqual({
 			...before,
-			state: recreated,
+			state: undefined,
+			retainedValue: false,
 			errors: [],
 			messages: [],
-			dialogChoices: [{ choices: ["Cancel removal"], kind: "permission" }],
-			reviews: [
-				{
-					operationId,
-					selection: { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
-				},
-			],
+			dialogChoices: [operationId, secondId].map(() => ({ choices: ["Cancel removal"], kind: "permission" })),
+			reviews: [operationId, secondId].map((id) => ({
+				operationId: id,
+				selection: { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
+			})),
 			notifications: [
 				{ message: "Application data: missing; nothing removed", type: "info" },
 				{
@@ -5106,11 +5121,12 @@ describe("native Pi authoring", () => {
 				{ message: "Application data is not authorised for the exact version and binding", type: "error" },
 				removalReceiptNotice("Application data removed.", receipt),
 				removalReceiptNotice("Application data removal already committed for this operation.", receipt),
-				{
-					message:
-						"Application data cannot be removed because there is not enough capacity to retain its operation history.",
-					type: "error",
-				},
+				removalReceiptNotice("Application data removed.", {
+					operationId: secondId,
+					incarnation: next.incarnation,
+					revision: next.revision,
+					documentCount: 1,
+				}),
 			],
 		});
 		value.unsubscribe();
@@ -5165,8 +5181,8 @@ describe("native Pi authoring", () => {
 			const { binding } = await publishForInspection(host);
 			const root = lastRoot(roots);
 			await seedInspectionData(root, binding);
-			const path = join(root.paths.appData, `${binding.artefactId}.json`);
-			const before = await readFile(path, "utf8");
+			const evidence = appDataEvidence(root, binding.artefactId);
+			const before = evidence.read();
 			const pending = session.prompt(removalCommand(binding));
 			try {
 				const ended = (async () => {
@@ -5188,7 +5204,7 @@ describe("native Pi authoring", () => {
 				await Promise.race([closing.promise, ended]);
 				release.resolve();
 				await pending;
-				expect({ notifications, state: await readFile(path, "utf8"), errors: host.errors }).toStrictEqual({
+				expect({ notifications, state: evidence.read(), errors: host.errors }).toStrictEqual({
 					notifications: [{ message: failure.message, type: "error" }],
 					state: before,
 					errors: [],
@@ -5243,8 +5259,8 @@ describe("native Pi authoring", () => {
 		const { binding } = await publishForInspection(host);
 		const root = lastRoot(roots);
 		await seedInspectionData(root, binding);
-		const path = join(root.paths.appData, `${binding.artefactId}.json`);
-		const before = await readFile(path, "utf8");
+		const evidence = appDataEvidence(root, binding.artefactId);
+		const before = evidence.read();
 		const pending = session.prompt(removalCommand(binding));
 		try {
 			const ended = (async () => {
@@ -5276,7 +5292,7 @@ describe("native Pi authoring", () => {
 				replacement,
 				diagnostics: host.diagnostics,
 				errors: host.errors,
-				state: await readFile(path, "utf8"),
+				state: evidence.read(),
 			}).toStrictEqual({
 				notices: [{ message: "Application data removal review expired; nothing removed.", type: "info" }],
 				replacement: [],
@@ -5355,8 +5371,8 @@ describe("native Pi authoring", () => {
 		const { binding } = await publishForInspection(host);
 		const root = lastRoot(roots);
 		await seedInspectionData(root, binding);
-		const path = join(root.paths.appData, `${binding.artefactId}.json`);
-		const before = await readFile(path, "utf8");
+		const evidence = appDataEvidence(root, binding.artefactId);
+		const before = evidence.read();
 		const pending = session.prompt(removalCommand(binding));
 		try {
 			await Promise.race([closing.promise, pending.then(() => assert.fail("Removal ended before listener disposal"))]);
@@ -5387,7 +5403,7 @@ describe("native Pi authoring", () => {
 				cause: aggregate.cause,
 				redactedDiagnostics,
 				errors: host.errors,
-				state: await readFile(path, "utf8"),
+				state: evidence.read(),
 			}).toStrictEqual({
 				original: notices,
 				replacement: [],
@@ -5449,8 +5465,8 @@ describe("native Pi authoring", () => {
 			const { binding } = await publishForInspection(host);
 			const root = lastRoot(roots);
 			await seedInspectionData(root, binding);
-			const path = join(root.paths.appData, `${binding.artefactId}.json`);
-			const before = await readFile(path, "utf8");
+			const evidence = appDataEvidence(root, binding.artefactId);
+			const before = evidence.read();
 			const pending = session.prompt(removalCommand(binding));
 			try {
 				const ended = (async () => {
@@ -5475,7 +5491,7 @@ describe("native Pi authoring", () => {
 					notices,
 					typed: host.diagnostics,
 					redactedDiagnostics,
-					state: await readFile(path, "utf8"),
+					state: evidence.read(),
 					errors: host.errors,
 				}).toStrictEqual({
 					notices: expectedNotices,
@@ -5548,8 +5564,8 @@ describe("native Pi authoring", () => {
 			const { incarnation, revision } = await seedInspectionData(root, binding);
 			const operationId = newOperationId();
 			const receipt = { operationId, incarnation, revision, documentCount: 1 };
-			const path = join(root.paths.appData, `${binding.artefactId}.json`);
-			const state = await readFile(path, "utf8");
+			const evidence = appDataEvidence(root, binding.artefactId);
+			const state = evidence.read();
 			const plan = removalCommand(binding, operationId);
 			const pending = session.prompt(plan);
 			try {
@@ -5558,7 +5574,7 @@ describe("native Pi authoring", () => {
 					assert.fail("Removal did not reach the controlled phase");
 				})();
 				const signal = await Promise.race([advance(reviewing.promise, approve.resolve, fence.entered), ended]);
-				expect((await readFile(path, "utf8")) === state).toBe(!committed);
+				expect(evidence.read() === state).toBe(!committed);
 				const replacement: { readonly message: string; readonly type: string | undefined }[] = [];
 				session.extensionRunner.setUIContext(
 					{
@@ -5599,7 +5615,7 @@ describe("native Pi authoring", () => {
 				});
 				await retry(() => session.prompt(plan));
 				expect(replacement).toStrictEqual(retryNotices.map(({ message }) => removalReceiptNotice(message, receipt)));
-				expect((await readFile(path, "utf8")) === state).toBe(!committed);
+				expect(evidence.read() === state).toBe(!committed);
 			} finally {
 				selector.resolve("Cancel removal");
 				approve.resolve();
@@ -5662,7 +5678,7 @@ describe("native Pi authoring", () => {
 			{ operationId: newOperationId() },
 		);
 		const { incarnation, revision } = await seedInspectionData(root, binding);
-		const path = join(root.paths.appData, `${binding.artefactId}.json`);
+		const evidence = appDataEvidence(root, binding.artefactId);
 		const operationId = newOperationId();
 		const plan = removalCommand(binding, operationId);
 		const releaseFailure = new Error("Data fence close failed after committed removal");
@@ -5687,7 +5703,7 @@ describe("native Pi authoring", () => {
 				publisherDiagnostics: [new PiRegistryAttemptError("append", appendFailure)],
 			});
 			await seedInspectionData(root, binding);
-			const recreated = await readFile(path, "utf8");
+			const recreated = evidence.read();
 			selector.resolve("dialog dismissed");
 			await pending;
 			await session.prompt(plan);
@@ -5708,7 +5724,7 @@ describe("native Pi authoring", () => {
 				reviewIds,
 				inheritedNotices,
 				foreignNotices,
-				state: await readFile(path, "utf8"),
+				state: evidence.read(),
 				messages: value.messages,
 				errors: host.errors,
 			}).toStrictEqual({
@@ -5843,8 +5859,8 @@ describe("native Pi authoring", () => {
 			const operationId = newOperationId();
 			const receipt = { operationId, incarnation, revision, documentCount: 1 };
 			const plan = removalCommand(binding, operationId);
-			const path = join(root.paths.appData, `${binding.artefactId}.json`);
-			const state = await readFile(path, "utf8");
+			const evidence = appDataEvidence(root, binding.artefactId);
+			const state = evidence.read();
 			const entries = structuredClone(session.sessionManager.getEntries());
 			const pending = session.prompt(plan);
 			try {
@@ -5881,7 +5897,7 @@ describe("native Pi authoring", () => {
 							dismissed: false,
 							cancelled: false,
 						});
-						expect((await readFile(path, "utf8")) === state).toBe(pause === "before rename");
+						expect(evidence.read() === state).toBe(pause === "before commit");
 						const cancelled = Promise.withResolvers<void>();
 						const listener = addAbortListener(signal, () => {
 							cancelled.resolve();
@@ -5907,7 +5923,7 @@ describe("native Pi authoring", () => {
 					(current) => current !== undefined,
 				);
 				expect({
-					stateUnchanged: (await readFile(path, "utf8")) === state,
+					stateUnchanged: evidence.read() === state,
 					active,
 					entries: session.sessionManager.getEntries(),
 					errors: host.errors,

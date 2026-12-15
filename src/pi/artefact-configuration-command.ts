@@ -12,14 +12,13 @@ import type {
 } from "../config/artefact-settings.ts";
 import { appDataBackupRequest } from "../domain/app-data-backup.ts";
 import { appDataInspectionSelection, appDataOperationRequest } from "../domain/app-data-selection.ts";
-import { AppDataConflictError, AppDataQuotaError } from "../domain/app-data.ts";
-import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
+import { APP_DATA_LIMITS, AppDataConflictError } from "../domain/app-data.ts";
+import { InputLimitError, InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import type { AppDataGrantApprovalPresenter } from "../server/app-data-grant-approval.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import { AppDataRemovalBusyError, AppDataRemovalUncertainError } from "../storage/app-data-store.ts";
 import { errorCause } from "../storage/errors.ts";
-import { ManagedEntryLimitError } from "../storage/managed-descendants.ts";
 import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
@@ -234,8 +233,12 @@ async function appDataBackupCommand(
 						({ message } = error);
 					} else if (error instanceof AppDataConflictError) {
 						message = "An installed application data backup already uses this operation ID for a different selection.";
-					} else if (error instanceof ManagedEntryLimitError) {
-						message = "Application data backup capacity is full.";
+					} else if (
+						error instanceof InputLimitError &&
+						error.limit === "canonicalBytes" &&
+						error.maximum === APP_DATA_LIMITS.backupBytes
+					) {
+						message = `The application data backup exceeds the ${APP_DATA_LIMITS.backupBytes / (1024 * 1024)} MiB limit for one backup file.`;
 					}
 					ui.notify(message, "error");
 				},
@@ -273,9 +276,6 @@ function appDataRemovalFailure(error: unknown): string {
 	}
 	if (error instanceof AppDataRemovalBusyError) {
 		return "Application data is busy. Retry removal when it is idle.";
-	}
-	if (error instanceof AppDataQuotaError) {
-		return "Application data cannot be removed because there is not enough capacity to retain its operation history.";
 	}
 	if (error instanceof AppDataRemovalUncertainError) {
 		return `Application data removal could not be verified. Retry the exact selection with operation ID ${error.operationId}.`;
