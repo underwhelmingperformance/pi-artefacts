@@ -1069,6 +1069,7 @@ describe("native static open", () => {
 			const release = barrier();
 			const urls: string[] = [];
 			const { client, published, roots } = await fixture({
+				scheduleLaunchTimeout: launchDeadline().schedule,
 				launch: async (url) => {
 					urls.push(url);
 					entered.resolve();
