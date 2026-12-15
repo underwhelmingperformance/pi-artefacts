@@ -1,11 +1,16 @@
 import { defineConfig } from "vitest/config";
 
+export const testDefaults = {
+	setupFiles: ["./tests/harness/setup.ts"],
+	environment: "node",
+	testTimeout: 120_000,
+};
+
 export default defineConfig({
 	envDir: false,
 	test: {
-		setupFiles: ["./tests/harness/setup.ts"],
+		...testDefaults,
 		include: ["tests/**/*.test.ts"],
-		environment: "node",
-		testTimeout: 120_000,
+		exclude: ["tests/package/**"],
 	},
 });

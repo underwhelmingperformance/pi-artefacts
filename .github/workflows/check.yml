@@ -37,10 +37,10 @@ jobs:
         run: pnpm exec playwright install chromium
       - name: Check the viewer in Chromium
         if: runner.os == 'macOS'
-        run: pnpm test:browser
+        run: pnpm exec playwright test
       - name: Check private review in Chromium on Linux
         if: matrix.runner == 'ubuntu-latest'
-        run: pnpm test:browser private-review-form.spec.ts
+        run: pnpm exec playwright test private-review-form.spec.ts
 
   packed-package:
     name: Sandboxed package (${{ matrix.system }})

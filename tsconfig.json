@@ -34,6 +34,7 @@
 		"tests/**/*.mts",
 		"tests/**/*.mjs",
 		"vitest.config.ts",
+		"vitest.package.config.ts",
 		"playwright.config.ts"
 	],
 	"exclude": ["src/browser", "tests/browser"]

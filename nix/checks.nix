@@ -30,8 +30,7 @@ stdenvNoCC.mkDerivation {
 	pnpmDeps = dependencies;
 	buildPhase = ''
 		runHook preBuild
-		pnpm build
-		pnpm exec vitest run tests/package/packed-kernel-lock.test.ts
+		pnpm test:package
 		runHook postBuild
 	'';
 	installPhase = ''

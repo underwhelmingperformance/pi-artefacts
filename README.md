@@ -183,11 +183,23 @@ the development version of Node.
 
 ```sh
 corepack pnpm install
+pnpm setup:hooks
 pnpm check
 ```
 
-`pnpm check` runs typechecking, type-aware linting, Markdown linting, formatting checks and unit tests. `pnpm format`
-formats project files.
+`pnpm setup:hooks` sets the repository's Git hooks directory to `.githooks` for all worktrees. If you use custom hooks,
+call `.githooks/pre-commit` from your existing hook. Run `pnpm check:staged` to check the index before committing. The
+hook checks a temporary copy of the staged files. It installs the staged dependencies offline from the shared pnpm store
+with a frozen lockfile. Run `pnpm install` in each worktree first.
+
+The hook checks formatting and Markdown for documentation changes. Code changes also run the build, both type checks,
+lint and relevant tests. Vitest follows static imports. Explicit rules select browser, native and package tests for
+changes to generated assets, platform code and distribution files. Deletions, renames and unrecognised inputs run all
+suites. Install Chromium before making changes that require browser tests.
+
+`pnpm check` runs typechecking, type-aware linting, Markdown linting, formatting checks, unit tests and integration
+tests. Run `pnpm test:package` to check the installed package and `pnpm test:browser` for the full browser suite.
+`pnpm format` formats project files.
 
 Vitest uses one shared 120-second test timeout. Individual tests use controlled clocks and readiness barriers, with no
 elapsed-time assertions or timeout overrides. Child-process fixtures register cleanup with Vitest so the harness

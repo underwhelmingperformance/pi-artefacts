@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+temporary=$(mktemp -d "${TMPDIR:-/tmp}/pi-artefacts-staged.XXXXXXXX")
+trap 'rm -rf "$temporary"' EXIT
+git diff --cached --no-renames --name-status -z >"$temporary/changes"
+test -s "$temporary/changes" || exit 0
+
+git checkout-index --all --prefix="$temporary/project/"
+cd "$temporary/project"
+export pnpm_config_enable_global_virtual_store=true
+export pnpm_config_offline=true
+pnpm install --offline --ignore-scripts --frozen-lockfile
+export UPDATE_SNAPSHOT=none
+pnpm exec node scripts/check-staged.ts <"$temporary/changes"
