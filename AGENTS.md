@@ -1,18 +1,47 @@
 # pi-artefacts
 
-A Pi extension for local HTML artefacts. Target Pi 1.5.0.
+A Pi extension for local HTML artefacts. Use the Pi SDK version pinned in `package.json`.
 
 ## Development
 
 - Use Node 24.15 or later in the 24.x series, or Node 26 or newer, and the pnpm version pinned in `package.json`.
 - Add or change dependencies with pnpm. Keep host-provided Pi packages and TypeBox as wildcard peers, with pinned
   development dependencies when needed.
-- Run `pnpm check` before every commit, plus the integration, browser and package tests that apply to the change.
-- Commit verified work in logical slices. After each commit, request a fresh context-blind review and fix every valid
-  finding. Repeat until no medium-or-higher findings remain.
-- Put later fixes into the introducing commit with `--fixup` and autosquash. Keep the final commit series independently
-  valid.
-- Stage explicit paths. Do not commit research checkouts, generated output or local runtime state.
+- The main session coordinates parallel subagents on independent changes, reviews the combined work and integrates it.
+  Use separate worktrees with a shared pnpm store and separate build outputs. Preserve unrelated work.
+- Commit verified work in small, signed, independently valid changes. Stage explicit paths. Keep history linear. Use
+  `--fixup=<commit>` or `--fixup=amend:<commit>` and autosquash corrections into the introducing commit. Recheck the
+  final diff and signatures after rewriting history.
+- At each completed feature, request a fresh context-blind review of the complete change against its requirements. Give
+  reviewers the scope and requirements without prior findings or preferred solutions. Verify and correct valid findings.
+  Repeat with fresh reviewers until none find a medium or higher severity problem introduced by the feature. Report
+  unrelated defects separately. If findings recur, reconsider the design or split the feature.
+- Keep user instructions in `README.md`, design decisions in `docs/architecture.md` and progress in `docs/roadmap.md`.
+- Do not commit research checkouts, generated output or local runtime state.
+
+## Verification
+
+- Run `pnpm check` before commits until the staged hook is available. Then use `pnpm check:staged` through the hook.
+  Check staged contents, including both paths of renames and deletions. Select tests by dependency and by explicit rules
+  for build assets, native code, packaging and browser behaviour. Broaden the selection when uncertain.
+- Run `pnpm check` at feature completion and in CI. Run the relevant browser tests for changes to the viewer and the
+  installed package test for changes to packaging, dependencies or build outputs. Reuse results for unchanged inputs.
+- Run `pnpm test:integration:offline` manually on an isolated Linux runner once export support is available. Check
+  offline exports before release. An offline package install tests dependency availability, not export behaviour.
+
+## Architecture
+
+- Keep a single extension with modules organised by product responsibility. Model valid states and transitions in pure
+  TypeScript. Keep Pi, the DOM, SQL and Effect out of domain decisions. Give each module control of its own data.
+- Use Effect for host resource ownership, cancellation and typed failures. Wait for actual shutdown before releasing
+  resources. Compile browser code from TypeScript. Decode requests and responses at each trust boundary.
+- Use SQLite for structured local state and files for editable drafts, immutable payloads, libraries and exports. The
+  on-disk format can change freely before release. Do not add migration or dual-write code.
+- Paginate growing collections. Document and expose per-request limits in the tool schema and guidance. Do not cap
+  lifetime history, operation counts or aggregate store size.
+- Use the user's normal browser for viewing. Reserve managed headless browsers for checks, tests and exports. Keep
+  unsent review text private. Only an explicit Send shares feedback with Pi.
+- Build for the Pi authoring tool and user commands. Defer a public extension API until another client needs it.
 
 ## Code
 
@@ -36,6 +65,9 @@ A Pi extension for local HTML artefacts. Target Pi 1.5.0.
 ## Tests
 
 - Use Vitest and red/green TDD wherever behaviour permits.
+- Isolate every test from real user state. Use temporary homes, Pi settings, sessions, stores and browser profiles. Do
+  not read or change the user's configuration, credentials or Keychain. Give child processes only the environment they
+  need. Run ordinary checks locally. Reserve isolated Linux environments for explicit verification.
 - Assert complete structured results with `toStrictEqual`. Use parameterised tests for repeated cases.
 - Test observable behaviour and typed errors. Do not test source text, implementation spelling or private structure.
 - Fix flaky tests at their cause before accepting the affected work. A successful retry is not a fix. Do not skip,
