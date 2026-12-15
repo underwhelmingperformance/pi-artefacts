@@ -12,8 +12,9 @@ import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../..
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { bindingMutationRecordId } from "../../src/pi/binding-mutation-registry.ts";
-import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
+import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
+import { LockCancelledError } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
@@ -23,6 +24,7 @@ import { blockedDraftClose } from "../storage/binding-create-fixtures.ts";
 import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
+import { afterBindingQuery } from "./authoring-runtime-recovery-cancellation-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
@@ -73,6 +75,20 @@ async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = 
 		ref: source.second.version.ref,
 	};
 	return { host, root, source, client, attached, request };
+}
+
+async function reserveCheckout() {
+	const { host, root, client, request } = await fixture();
+	const interrupted = new Error("Checkout reservation interrupted");
+	const restore = observeCheckouts(root, {
+		afterReserve: () => {
+			throw interrupted;
+		},
+	});
+	const operationId = newOperationId();
+	await expect(client.checkout(request, { operationId })).rejects.toBe(interrupted);
+	restore();
+	return { host, root, client, operationId };
 }
 
 async function navigatePending(host: ReadonlyDeep<Fixture>, mode: string) {
@@ -288,16 +304,94 @@ describe("native Pi authoring CHECKOUT", () => {
 		},
 	);
 
-	it("inspects and explicitly recovers the original reserved checkout without appending on inspection", async () => {
-		const { host, root, client, request } = await fixture();
-		const interrupted = new Error("Checkout reservation interrupted");
-		observeCheckouts(root, {
-			afterReserve: () => {
-				throw interrupted;
-			},
+	it.each(["reconcile", "bindingsPage"] as const)(
+		"%s preserves an independent error with an unreadable prototype when the caller aborts",
+		async (method) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const { root, client, operationId } = await reserveCheckout();
+			const caller = new AbortController();
+			const independent = new Error("Independent operation failed");
+			Object.setPrototypeOf(
+				independent,
+				new Proxy(
+					{},
+					{
+						getPrototypeOf: () => {
+							throw new Error("External prototype cannot be inspected");
+						},
+					},
+				),
+			);
+			afterBindingQuery(root, () => {
+				caller.abort("cancel");
+				throw independent;
+			});
+			const options = { signal: caller.signal };
+			const requests = {
+				reconcile: () => client.reconcile(operationId, options),
+				bindingsPage: () => client.bindingsPage({}, options),
+			};
+			const [result] = await Promise.allSettled([requests[method]()]);
+			assert.ok(result.status === "rejected");
+			expect(Object.is(result.reason, independent)).toBe(true);
+		},
+	);
+
+	it.each(["create", "attach"] as const)(
+		"%s preserves the caller's primitive abort reason during projection",
+		async (method) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const { host, client, source } = await fixture();
+			const caller = new AbortController();
+			const projector = host.projector();
+			const project = projector.project.bind(projector);
+			vi.spyOn(projector, "project").mockImplementationOnce((...args) => {
+				caller.abort("cancel");
+				return project(...args);
+			});
+			const options = { operationId: newOperationId(), signal: caller.signal };
+			const requests = {
+				create: () =>
+					client.create({ format: "html", title: "New", description: "Description", feedback: "consumer" }, options),
+				attach: () =>
+					client.attach({ mode: "reference", ref: source.second.version.ref, feedback: "consumer" }, options),
+			};
+			const [result] = await Promise.allSettled([requests[method]()]);
+			assert.ok(result.status === "rejected");
+			expect(result.reason).toBeInstanceOf(AuthoringCallCancelledError);
+			assert.ok(result.reason instanceof AuthoringCallCancelledError);
+			expect(result.reason.cause.cause).toBe("cancel");
+		},
+	);
+
+	it("preserves an independent lock failure when the caller aborts with the same reason", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { root, client, operationId } = await reserveCheckout();
+		const caller = new AbortController();
+		const independent = new LockCancelledError("Independent operation", AbortSignal.abort("cancel"));
+		afterBindingQuery(root, () => {
+			caller.abort("cancel");
+			throw independent;
 		});
-		const operationId = newOperationId();
-		await expect(client.checkout(request, { operationId })).rejects.toBe(interrupted);
+		await expect(client.reconcile(operationId, { signal: caller.signal })).rejects.toBe(independent);
+	});
+
+	it("preserves caller cancellation during binding recovery for a reserved checkout", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { root, client, operationId } = await reserveCheckout();
+		const caller = new AbortController();
+		afterBindingQuery(root, () => {
+			caller.abort("cancel");
+		});
+		const [result] = await Promise.allSettled([client.reconcile(operationId, { signal: caller.signal })]);
+		assert.ok(result.status === "rejected");
+		expect(result.reason).toBeInstanceOf(AuthoringCallCancelledError);
+		assert.ok(result.reason instanceof AuthoringCallCancelledError);
+		expect(result.reason.cause.cause).toBe("cancel");
+	});
+
+	it("inspects and explicitly recovers the original reserved checkout without appending on inspection", async () => {
+		const { host, root, client, operationId } = await reserveCheckout();
 		const key = {
 			storageId: root.identity.storageId,
 			sessionId: host.runtime.session.sessionManager.getSessionId(),

@@ -19,7 +19,10 @@ import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { corruptCreateRecord, observeCreates } from "../storage/binding-create-fixtures.ts";
 import { observePublications } from "../storage/publication-evidence.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
-import { recoveryPageCloseBarrier } from "./authoring-runtime-recovery-cancellation-fixture.ts";
+import {
+	publicationEvidenceCancellation,
+	recoveryPageCloseBarrier,
+} from "./authoring-runtime-recovery-cancellation-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
@@ -60,6 +63,17 @@ async function pendingCreates() {
 	const [first, second] = await client.operations();
 	assert.ok(first?.status === "pending" && second?.status === "pending");
 	return { host, root, client, reserve, first, second };
+}
+
+async function committedCreates() {
+	const host = await fixture();
+	const [root] = host.roots;
+	assert.ok(root);
+	const client = host.active().connect("recovery");
+	await createMany(client, 2);
+	const [first, second] = await client.operations();
+	assert.ok(first?.status === "committed" && second?.status === "committed");
+	return { host, root, client, first, second };
 }
 
 function sorted(bindings: readonly BindingSnapshot[]) {
@@ -143,6 +157,24 @@ describe("released Pi bounded recovery pages", () => {
 				page: { items: sorted([recorded.binding, pending.binding]) },
 				recovered: [pending.binding],
 			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("reads an empty operation history without scanning Pi references", async () => {
+		const host = await fixture();
+		const client = host.active().connect("recovery");
+		const service = host.service();
+		const read = service.operationsPage.bind(service);
+		const spy = vi
+			.spyOn(service, "operationsPage")
+			.mockImplementation((context, input) =>
+				read({ ...context, registrySnapshot: () => assert.fail("Unexpected Pi reference scan") }, input),
+			);
+		try {
+			await expect(client.operationsPage()).resolves.toStrictEqual({ items: [] });
+			await expect(client.operationsPage({ status: "committed" })).resolves.toStrictEqual({ items: [] });
 		} finally {
 			spy.mockRestore();
 		}
@@ -282,15 +314,18 @@ describe("released Pi bounded recovery pages", () => {
 		await expect(client.operationsPage(continuation)).rejects.toBeInstanceOf(InputValidationError);
 	});
 
-	it("checks only the requested pending receipts", async () => {
-		const { root, client, first, second } = await pendingCreates();
+	it.each([
+		{ input: { status: "pending", limit: 1 }, setup: pendingCreates },
+		{ input: { status: "committed", limit: 1 }, setup: committedCreates },
+		{ input: { limit: 1 }, setup: committedCreates },
+	])("checks only the requested receipts for $input", async ({ input, setup }) => {
+		const { root, client, first, second } = await setup();
 		corruptCreateRecord(root, {
 			storageId: root.identity.storageId,
 			sessionId: second.origin.sessionId,
 			consumerId: second.origin.consumerId,
 			operationId: second.operationId,
 		});
-		const input = { status: "pending", limit: 1 } as const;
 		const bounded = await client.operationsPage(input);
 		assert.ok(bounded.nextCursor !== undefined);
 		expect(bounded).toStrictEqual({ items: [first], nextCursor: bounded.nextCursor });
@@ -298,6 +333,175 @@ describe("released Pi bounded recovery pages", () => {
 			StorageRecordError,
 		);
 	});
+
+	it.each([{ status: "committed", limit: 1 }, { limit: 1 }])(
+		"rejects the cursor for %o when the consumer's registry changes",
+		async (input) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const host = await fixture();
+			const client = host.active().connect("recovery");
+			host.controls.persistentAppendFailure = new Error("Defer registry recording");
+			await createMany(client, 2);
+			const [first, second] = await client.operations();
+			assert.ok(first?.status === "committed");
+			assert.ok(first.kind === "create");
+			assert.ok(second);
+			const page = await client.operationsPage(input);
+			assert.ok(page.nextCursor !== undefined);
+			const continuation = { ...input, cursor: page.nextCursor };
+			host.runtime.session.sessionManager.appendCustomEntry("Unrelated entry", {});
+			delete host.controls.persistentAppendFailure;
+			await create(host.active().connect("other"));
+			expect([page, await client.operationsPage(continuation)]).toStrictEqual([
+				{ items: [first], nextCursor: page.nextCursor },
+				{ items: [second] },
+			]);
+			const recorded = await client.reconcile(first.operationId);
+			expect(recorded).toStrictEqual({
+				...first,
+				receipt: {
+					...first.receipt,
+					registry: { status: "recorded", recordId: first.receipt.registry.recordId, persistence: "session-managed" },
+				},
+			});
+			await expect(client.operationsPage(continuation)).rejects.toBeInstanceOf(InputValidationError);
+		},
+	);
+
+	it("finishes the captured page when chat grows during every anchor query", async () => {
+		const { host, root, client, second } = await committedCreates();
+		const page = await client.operationsPage({ limit: 1 });
+		assert.ok(page.nextCursor !== undefined);
+		const manager = host.runtime.session.sessionManager;
+		for (let index = 0; index < 101; index++) {
+			manager.appendCustomEntry("Unrelated entry", {});
+		}
+		const publications = root.publications.bind(root);
+		let batches = 0;
+		const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+			const queries = publications(scope);
+			const anchors = queries.recoveryAnchors.bind(queries);
+			queries.recoveryAnchors = async (...args) => {
+				batches++;
+				assert.ok(batches <= 2, "Anchor query restarted after unrelated chat");
+				const matches = await anchors(...args);
+				manager.appendCustomEntry("Chat during query", {});
+				return matches;
+			};
+			return queries;
+		});
+		try {
+			const result = await client.operationsPage({ limit: 1, cursor: page.nextCursor });
+			expect({ result, batches }).toStrictEqual({ result: { items: [second] }, batches: 2 });
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it.each([
+		["bindingsPage", "receipts"],
+		["bindingsPage", "projection"],
+		["operationsPage", "receipts"],
+		["operationsPage", "anchors"],
+	] as const)("%s preserves a non-Error abort reason while querying %s", async (method, phase) => {
+		const barrier = publicationEvidenceCancellation();
+		releases.push(() => {
+			barrier.release.resolve();
+		});
+		const host = await fixture({ composition: barrier.composition });
+		const [root] = host.roots;
+		assert.ok(root);
+		const writer = host.active().connect("recovery");
+		await createMany(writer, 2);
+		const client = host.active().connect("recovery");
+		for (let index = 0; index < 101; index++) {
+			host.runtime.session.sessionManager.appendCustomEntry("Unrelated entry", {});
+		}
+		const caller = new AbortController();
+		barrier.arm(root, phase);
+		const pending = Promise.allSettled([client[method]({ limit: 1 }, { signal: caller.signal })]);
+		await expect(Promise.race([barrier.entered.promise.then(() => "entered"), pending])).resolves.toBe("entered");
+		caller.abort("cancel");
+		barrier.release.resolve();
+		const [outcome] = await pending;
+		assert.ok(outcome.status === "rejected");
+		expect(outcome.reason).toBeInstanceOf(AuthoringCallCancelledError);
+		assert.ok(outcome.reason instanceof AuthoringCallCancelledError);
+		expect(outcome.reason.cause.cause).toBe("cancel");
+	});
+
+	it.each(["receipts", "anchors"] as const)("checks the branch again after querying %s", async (phase) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const barrier = publicationEvidenceCancellation();
+		releases.push(() => {
+			barrier.release.resolve();
+		});
+		const host = await fixture({ composition: barrier.composition });
+		const [root] = host.roots;
+		assert.ok(root);
+		const client = host.active().connect("recovery");
+		host.controls.persistentAppendFailure = new Error("Defer registry recording");
+		await createMany(client, 2);
+		const [reference] = host.appendCalls;
+		assert.ok(reference);
+		const page = await client.operationsPage({ limit: 1 });
+		assert.ok(page.nextCursor !== undefined);
+		host.runtime.session.sessionManager.appendCustomEntry("Unrelated entry", {});
+		barrier.arm(root, phase);
+		const continuation = client.operationsPage({ limit: 1, cursor: page.nextCursor });
+		await expect(Promise.race([barrier.entered.promise.then(() => "entered"), continuation])).resolves.toBe("entered");
+		host.runtime.session.sessionManager.appendCustomEntry(...reference);
+		barrier.release.resolve();
+		await expect(continuation).rejects.toBeInstanceOf(InputValidationError);
+	});
+
+	it("reports an unrecorded operation as stale after leaving its origin branch", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const host = await fixture();
+		const manager = host.runtime.session.sessionManager;
+		const ancestor = manager.appendCustomEntry("Common ancestor", {});
+		manager.appendCustomEntry("Operation origin", {});
+		host.controls.persistentAppendFailure = new Error("Defer registry recording");
+		const client = host.active().connect("recovery");
+		const created = await create(client);
+		const operation = await client.operation(created.operationId);
+		expect(operation).toStrictEqual(pendingRegistry(operation, "unrecorded"));
+		await host.runtime.session.navigateTree(ancestor, { summarize: false });
+		await expect(Promise.try(() => client.operationsPage())).rejects.toBeInstanceOf(AuthoringAdmissionError);
+		const active = host.active().connect("recovery");
+		const stale = pendingRegistry(operation, "stale-branch");
+		expect([
+			await active.operation(created.operationId),
+			await active.operationsPage({ status: "committed" }),
+		]).toStrictEqual([stale, { items: [stale] }]);
+	});
+
+	it.each([{ status: "committed", limit: 1 }, { limit: 1 }])(
+		"rejects the cursor for %o when the branch regains an unrecorded operation's anchor",
+		async (input) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const host = await fixture();
+			const manager = host.runtime.session.sessionManager;
+			const ancestor = manager.appendCustomEntry("Common ancestor", {});
+			const origin = manager.appendCustomEntry("Operation origin", {});
+			host.controls.persistentAppendFailure = new Error("Defer registry recording");
+			const client = host.active().connect("recovery");
+			await createMany(client, 2);
+			const [first, second] = await client.operations();
+			assert.ok(first);
+			assert.ok(second);
+			await host.runtime.session.navigateTree(ancestor, { summarize: false });
+			const active = host.active().connect("recovery");
+			const stale = await active.operationsPage(input);
+			assert.ok(stale.nextCursor !== undefined);
+			expect(stale).toStrictEqual({ items: [pendingRegistry(first, "stale-branch")], nextCursor: stale.nextCursor });
+			manager.branch(origin);
+			await expect(active.operationsPage()).resolves.toStrictEqual({ items: [first, second] });
+			await expect(active.operationsPage({ ...input, cursor: stale.nextCursor })).rejects.toBeInstanceOf(
+				InputValidationError,
+			);
+		},
+	);
 
 	it("filters reserved work and committed pending registry receipts without recording", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

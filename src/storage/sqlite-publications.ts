@@ -10,6 +10,7 @@ import type {
 	DraftId,
 	Generation,
 	OperationId,
+	OperationsInput,
 	Page,
 	RegistryStatus,
 	VersionInfo,
@@ -42,7 +43,7 @@ import {
 } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
-import { InputValidationError } from "../domain/input-errors.ts";
+import { arrayValues, InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
 import {
@@ -200,6 +201,7 @@ const schema = `
 			WHEN kind IN ('create', 'attach') THEN json_extract(receipt, '$.result.binding.id')
 			ELSE json_extract(receipt, '$.origin.bindingId')
 		END) CHECK ((binding IS NULL) = (kind = 'capture-cleanup')),
+		anchor_entry TEXT AS (json_extract(receipt, '$.origin.anchorEntryId')),
 		generation TEXT AS (json_extract(receipt, '$.origin.bindingGeneration'))
 			CHECK ((generation IS NULL) = (kind IN ('create', 'attach', 'capture-cleanup'))),
 		successor TEXT AS (CASE kind
@@ -247,6 +249,8 @@ const schema = `
 		WHERE kind <> 'capture-cleanup';
 	CREATE INDEX IF NOT EXISTS operation_status ON operation(session_id, consumer_id, status, operation_key)
 		WHERE kind <> 'capture-cleanup';
+	CREATE INDEX IF NOT EXISTS recovery_anchor ON operation(session_id, consumer_id, anchor_entry)
+		WHERE state = 'committed' AND kind <> 'capture-cleanup' AND anchor_entry IS NOT NULL;
 	CREATE TABLE IF NOT EXISTS recovery_listing (
 		session_id TEXT NOT NULL,
 		consumer_id TEXT NOT NULL,
@@ -255,21 +259,21 @@ const schema = `
 		PRIMARY KEY (session_id, consumer_id, status)
 	) STRICT;
 	CREATE TRIGGER IF NOT EXISTS recovery_added AFTER INSERT ON operation
-	WHEN NEW.status <> 'committed' BEGIN
+	WHEN NEW.kind <> 'capture-cleanup' BEGIN
 		INSERT INTO recovery_listing VALUES (NEW.session_id, NEW.consumer_id, NEW.status, lower(hex(randomblob(32))))
 		ON CONFLICT DO UPDATE SET revision = excluded.revision;
 	END;
 	CREATE TRIGGER IF NOT EXISTS recovery_changed AFTER UPDATE OF receipt ON operation
-	WHEN OLD.status <> 'committed' AND OLD.receipt <> NEW.receipt BEGIN
+	WHEN OLD.kind <> 'capture-cleanup' AND OLD.receipt <> NEW.receipt BEGIN
 		UPDATE recovery_listing SET revision = lower(hex(randomblob(32)))
 		WHERE session_id = OLD.session_id AND consumer_id = OLD.consumer_id AND status = OLD.status;
 		INSERT INTO recovery_listing
 		SELECT NEW.session_id, NEW.consumer_id, NEW.status, lower(hex(randomblob(32)))
-		WHERE OLD.status <> NEW.status AND NEW.status <> 'committed'
+		WHERE OLD.status <> NEW.status
 		ON CONFLICT DO UPDATE SET revision = excluded.revision;
 	END;
 	CREATE TRIGGER IF NOT EXISTS recovery_removed AFTER DELETE ON operation
-	WHEN OLD.status <> 'committed' BEGIN
+	WHEN OLD.kind <> 'capture-cleanup' BEGIN
 		UPDATE recovery_listing SET revision = lower(hex(randomblob(32)))
 		WHERE session_id = OLD.session_id AND consumer_id = OLD.consumer_id AND status = OLD.status;
 	END;
@@ -913,27 +917,54 @@ export class SqlitePublications {
 		return this.#receiptPage(limit, after, scope, "all", (record, bytes) => ({ record, bytes }));
 	}
 
+	recoveryAnchors(scope: PublicationScope, entries: readonly string[]): readonly string[] {
+		const { sessionId, consumerId } = parsePublicationScope(scope);
+		const ids = arrayValues(entries).map((entry) => requireWellFormedText(entry));
+		if (ids.length === 0 || ids.length > 100) {
+			throw new InputValidationError("Expected between 1 and 100 branch entries");
+		}
+		const rows = this.#database
+			.prepare(`
+				WITH requested(id) AS (VALUES ${ids.map(() => "(?)").join(", ")})
+				SELECT DISTINCT id AS anchor_entry FROM requested
+				WHERE EXISTS (
+					SELECT 1 FROM operation
+					WHERE session_id = ? AND consumer_id = ? AND state = 'committed'
+						AND kind <> 'capture-cleanup' AND anchor_entry IS NOT NULL
+						AND anchor_entry = requested.id
+				)
+				ORDER BY id
+			`)
+			.all(...ids, sessionId, consumerId);
+		return rows.map(({ anchor_entry: anchor }) => requireWellFormedText(anchor));
+	}
+
 	recoveryReceipts(
 		scope: PublicationScope,
-		status: "pending" | "failed",
+		status: OperationsInput["status"],
 		limit: number,
 		after?: string,
 	): RecoveryReceipts {
 		const filter = parsePublicationScope(scope);
-		if (status !== "pending" && status !== "failed") {
-			throw new InputValidationError("Expected pending or failed operations");
+		if (status !== undefined && status !== "pending" && status !== "failed" && status !== "committed") {
+			throw new InputValidationError("Invalid recovery status");
 		}
 		return this.#transaction("read", () => {
-			const revision = this.#database
-				.prepare("SELECT revision FROM recovery_listing WHERE session_id = ? AND consumer_id = ? AND status = ?")
-				.get(filter.sessionId, filter.consumerId, status)?.["revision"];
-			const page = this.#receiptPage(limit, after, filter, status, (record) => {
+			const selection = status ?? "all";
+			const revisions = this.#database
+				.prepare(`
+					SELECT status, revision FROM recovery_listing
+					WHERE session_id = ? AND consumer_id = ? AND (? = 'all' OR status = ?)
+					ORDER BY status
+				`)
+				.all(filter.sessionId, filter.consumerId, selection, selection);
+			const page = this.#receiptPage(limit, after, filter, selection, (record) => {
 				if (record.kind === "capture-cleanup") {
-					return invalid("Capture cleanup cannot be pending or failed");
+					return invalid("Unexpected cleanup receipt in authoring history");
 				}
 				return record;
 			});
-			return { ...page, generation: publicationListingDigest(revision ?? {}) };
+			return { ...page, generation: publicationListingDigest(revisions) };
 		});
 	}
 
@@ -941,7 +972,7 @@ export class SqlitePublications {
 		limit: number,
 		after: string | undefined,
 		scope: ReceiptScope | undefined,
-		selection: "all" | BindingChangeRange | "pending" | "failed",
+		selection: "all" | BindingChangeRange | PublicationOperation["status"],
 		project: (record: StoredOperation, bytes: number) => Item,
 	): Page<Item> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
@@ -972,7 +1003,7 @@ export class SqlitePublications {
 				parameters.push(...selection.exclude);
 			}
 		}
-		if (selection === "pending" || selection === "failed") {
+		if (typeof selection === "string" && selection !== "all") {
 			conditions.push("status = ?");
 			parameters.push(selection);
 		}

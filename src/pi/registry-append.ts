@@ -75,12 +75,7 @@ function pending(
 	return { status: "pending", recordId, reason };
 }
 
-function observe(
-	branch: PiRegistryBranch,
-	reference: PiRegistryReference,
-	onObservation?: (observation: PiRegistryObservation) => void,
-): PiRegistryObservation | undefined {
-	let observation: PiRegistryObservation | undefined = undefined;
+export function* registryReferences(branch: PiRegistryBranch) {
 	for (const entry of branch.entries) {
 		if (
 			entry.type !== "custom" ||
@@ -92,6 +87,17 @@ function observe(
 		if (candidate.operation.sessionId !== branch.sessionId) {
 			continue;
 		}
+		yield { entry, reference: candidate };
+	}
+}
+
+function observe(
+	branch: PiRegistryBranch,
+	reference: PiRegistryReference,
+	onObservation?: (observation: PiRegistryObservation) => void,
+): PiRegistryObservation | undefined {
+	let observation: PiRegistryObservation | undefined = undefined;
+	for (const { entry, reference: candidate } of registryReferences(branch)) {
 		if (
 			observation === undefined &&
 			candidate.kind === reference.kind &&
@@ -108,14 +114,73 @@ function observe(
 	return observation;
 }
 
-/** Shared synchronous gate, append and independent observation for the concrete mutation adapters. */
-export class PiRegistryAppend<Result> {
-	readonly #pi: Readonly<Pick<ExtensionAPI, "appendEntry">>;
+function recorded(recordId: string): RegistryStatus {
+	return { status: "recorded", recordId, persistence: "session-managed" };
+}
+
+export class PiRegistryInspection {
 	readonly #ctx: PiRegistryContext;
 	readonly #lifetime: Readonly<AbortSignal>;
 	readonly #signal: Readonly<AbortSignal> | undefined;
 	readonly #admittedSignal: Readonly<AbortSignal> | undefined;
-	readonly #sessionId: string;
+	readonly sessionId: string;
+
+	constructor(ctx: PiRegistryContext, lifetime: Readonly<AbortSignal>, admittedSignal?: Readonly<AbortSignal>) {
+		this.#ctx = ctx;
+		this.#lifetime = lifetime;
+		this.#signal = ctx.signal;
+		this.#admittedSignal = admittedSignal;
+		this.sessionId = ctx.sessionManager.getSessionId();
+	}
+
+	status(
+		recordId: string,
+		observed: boolean | undefined,
+		origin: OperationOrigin,
+		branch: PiRegistryBranch,
+		anchors?: ReadonlySet<string>,
+	): RegistryStatus {
+		if (branch.sessionId !== this.sessionId || origin.sessionId !== this.sessionId) {
+			return pending(recordId, "stale-branch");
+		}
+		if (observed === undefined) {
+			return pending(recordId, "unrecorded");
+		}
+		if (observed) {
+			return recorded(recordId);
+		}
+		return pending(recordId, this.unsafe(origin, branch, anchors) ?? "unrecorded");
+	}
+
+	unsafe(
+		origin: OperationOrigin,
+		branch: PiRegistryBranch,
+		anchors?: ReadonlySet<string>,
+	): "transition" | "stale-branch" | undefined {
+		const anchor = origin.anchorEntryId;
+		if (
+			this.#lifetime.aborted ||
+			this.#signal?.aborted === true ||
+			this.#admittedSignal?.aborted === true ||
+			this.#ctx.signal?.aborted === true ||
+			branch.sessionId !== this.sessionId ||
+			origin.sessionId !== this.sessionId ||
+			(anchor !== undefined && !(anchors?.has(anchor) ?? branch.entries.some((entry) => entry.id === anchor)))
+		) {
+			return "stale-branch";
+		}
+		if (!this.#ctx.isIdle() && this.#ctx.signal === undefined) {
+			return "transition";
+		}
+		return undefined;
+	}
+}
+
+/** Shared synchronous gate, append and independent observation for the concrete mutation adapters. */
+export class PiRegistryAppend<Result> {
+	readonly #pi: Readonly<Pick<ExtensionAPI, "appendEntry">>;
+	readonly #ctx: PiRegistryContext;
+	readonly #inspection: PiRegistryInspection;
 	readonly #authority: PiRegistryAuthority<Result>;
 
 	constructor(
@@ -127,33 +192,12 @@ export class PiRegistryAppend<Result> {
 	) {
 		this.#pi = pi;
 		this.#ctx = ctx;
-		this.#lifetime = lifetime;
-		this.#signal = ctx.signal;
-		this.#admittedSignal = admission?.signal;
-		this.#sessionId = ctx.sessionManager.getSessionId();
+		this.#inspection = new PiRegistryInspection(ctx, lifetime, admission?.signal);
 		this.#authority = authority;
 	}
 
 	#branch(manager = this.#ctx.sessionManager): PiRegistryBranch {
 		return { sessionId: manager.getSessionId(), leafId: manager.getLeafId(), entries: manager.getBranch() };
-	}
-
-	#unsafe(origin: OperationOrigin, branch: PiRegistryBranch): "transition" | "stale-branch" | undefined {
-		if (
-			this.#lifetime.aborted ||
-			this.#signal?.aborted === true ||
-			this.#admittedSignal?.aborted === true ||
-			this.#ctx.signal?.aborted === true ||
-			branch.sessionId !== this.#sessionId ||
-			origin.sessionId !== this.#sessionId ||
-			(origin.anchorEntryId !== undefined && !branch.entries.some((entry) => entry.id === origin.anchorEntryId))
-		) {
-			return "stale-branch";
-		}
-		if (!this.#ctx.isIdle() && this.#ctx.signal === undefined) {
-			return "transition";
-		}
-		return undefined;
 	}
 
 	record(reference: PiRegistryReference, origin: OperationOrigin, result: Result): PiRegistryAttempt {
@@ -183,20 +227,18 @@ export class PiRegistryAppend<Result> {
 		let previousEntryIds: ReadonlySet<string> = new Set();
 		try {
 			branch = this.#branch();
-			if (branch.sessionId !== reference.operation.sessionId || branch.sessionId !== this.#sessionId) {
+			if (branch.sessionId !== reference.operation.sessionId || branch.sessionId !== this.#inspection.sessionId) {
 				return { registry: pending(recordId, "stale-branch") };
 			}
 			// Replaying an accepted reference is a read, not a new mutation requiring current write authority.
 			const existing = observe(branch, reference);
-			if (existing) {
-				return { registry: { status: "recorded", recordId, persistence: "session-managed" }, observation: existing };
+			if (existing || !append) {
+				const registry = this.#inspection.status(recordId, existing !== undefined, origin, branch);
+				return existing ? { registry, observation: existing } : { registry };
 			}
-			const unsafe = this.#unsafe(origin, branch);
+			const unsafe = this.#inspection.unsafe(origin, branch);
 			if (unsafe) {
 				return { registry: pending(recordId, unsafe) };
-			}
-			if (!append) {
-				return { registry: pending(recordId, "unrecorded") };
 			}
 			if (!this.#authority(origin, result, branch)) {
 				return { registry: pending(recordId, "stale-branch") };
@@ -204,7 +246,7 @@ export class PiRegistryAppend<Result> {
 			manager = this.#ctx.sessionManager;
 			previousEntryIds = new Set(manager.getEntries().map((entry) => entry.id));
 			const finalBranch = this.#branch(manager);
-			const finalUnsafe = this.#unsafe(origin, finalBranch);
+			const finalUnsafe = this.#inspection.unsafe(origin, finalBranch);
 			if (finalUnsafe || finalBranch.leafId !== branch.leafId || finalBranch.sessionId !== branch.sessionId) {
 				return { registry: pending(recordId, finalUnsafe ?? "stale-branch") };
 			}
@@ -242,7 +284,7 @@ export class PiRegistryAppend<Result> {
 			const active = current.sessionId === branch.sessionId && observe(current, reference) !== undefined;
 			return {
 				registry: active
-					? { status: "recorded", recordId, persistence: "session-managed" }
+					? recorded(recordId)
 					: pending(
 							recordId,
 							observation === undefined && current.sessionId === branch.sessionId && current.leafId === branch.leafId

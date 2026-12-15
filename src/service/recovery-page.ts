@@ -126,8 +126,8 @@ export class RecoveryPageScan<Value> {
 		this.#offset = this.#cursor.offset;
 	}
 
-	add(value: Value, fingerprint: unknown = value): void {
-		this.#hash.update(JSON.stringify(fingerprint));
+	add(value: Value): void {
+		this.#hash.update(JSON.stringify(value));
 		this.#hash.update("\n");
 		if (this.#count >= this.#offset && this.#items.length < this.#input.limit) {
 			this.#items.push(structuredClone(value));

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
-import { LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
+import { errorCause, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 import {
@@ -99,11 +99,13 @@ async function verifyDisposed(client: Readonly<AuthoringClient>) {
 	);
 }
 
-function independentFailure(failure: "io" | "wrapped" | "aggregate" | "release") {
+function independentFailure(failure: "io" | "wrapped" | "aggregate" | "release" | "lock" | "cause") {
 	const cancellation = new LockCancelledError("publication evidence");
 	const independent = new StorageIoError("unrelated I/O", new Error("Native read failed"));
 	const primaryFailures = {
 		io: independent,
+		cause: errorCause("cancel"),
+		lock: new LockCancelledError("Other operation", AbortSignal.abort("cancel")),
 		wrapped: new StorageIoError("wrapped", cancellation),
 		aggregate: new AggregateError([cancellation, independent], "Independent failures", { cause: cancellation }),
 		release: cancellation,
@@ -113,7 +115,12 @@ function independentFailure(failure: "io" | "wrapped" | "aggregate" | "release")
 	const expected = cleanup
 		? new AggregateError([primary, cleanup], "Authoring read and release failed", { cause: primary })
 		: primary;
-	return { primary, cleanup, expected };
+	return {
+		primary,
+		cleanup,
+		expected,
+		reason: failure === "cause" || failure === "lock" ? "cancel" : new Error("Concurrent caller abort"),
+	};
 }
 
 function failureMembers(error: unknown): readonly unknown[] {
@@ -198,10 +205,10 @@ describe("released Pi recovery page cancellation provenance", () => {
 
 	it.each(
 		actions.flatMap((action) =>
-			(["io", "wrapped", "aggregate", "release"] as const).map((failure) => ({ action, failure })),
+			(["io", "wrapped", "aggregate", "release", "lock", "cause"] as const).map((failure) => ({ action, failure })),
 		),
 	)("does not relabel $failure failures in $action when the caller also aborts", async ({ action, failure }) => {
-		const { primary, cleanup, expected } = independentFailure(failure);
+		const { primary, cleanup, expected, reason } = independentFailure(failure);
 		const barrier = namespaceFailureBarrier(primary, cleanup);
 		releases.push(() => {
 			barrier.release.resolve();
@@ -211,7 +218,7 @@ describe("released Pi recovery page cancellation provenance", () => {
 		barrier.arm();
 		const pending = Promise.allSettled([inspectPage(client, action, caller.signal)]);
 		await barrier.entered.promise;
-		caller.abort(new Error("Concurrent caller abort"));
+		caller.abort(reason);
 		barrier.release.resolve();
 		const [outcome] = await pending;
 		assert.ok(outcome?.status === "rejected");

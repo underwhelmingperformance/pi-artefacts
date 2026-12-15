@@ -14,6 +14,7 @@ import { PUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { errorCause } from "../../src/storage/errors.ts";
+import type { KernelLock } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { attachmentEvidence } from "../storage/attachment-evidence.ts";
@@ -654,6 +655,35 @@ describe("live Pi published-binding inheritance", () => {
 			entry: "Dirty failed inheritance destination",
 		});
 	});
+
+	const unrelated = new AuthoringAdmissionError("stale_runtime", { cause: new Error("Independent revocation") });
+
+	it.each([
+		{ cancellation: "runtime", acquire: (resume: () => Promise<KernelLock>) => resume(), reports: [] },
+		{ cancellation: "unrelated", acquire: () => Promise.reject(unrelated), reports: [unrelated] },
+	])(
+		"diagnoses only independent failures during scheduled attachment shutdown ($cancellation)",
+		async ({ acquire, reports }) => {
+			const { host } = await pendingAdoption("reserved");
+			const root = host.roots.at(-1);
+			assert.ok(root);
+			const diagnostics = [...host.diagnostics];
+			const service = host.service();
+			const attach = service.attach.bind(service);
+			const native = root.locks.acquire.bind(root.locks);
+			const closing = Promise.withResolvers<void>();
+			vi.spyOn(service, "attach").mockImplementationOnce((...request) => {
+				vi.spyOn(root.locks, "acquire").mockImplementationOnce((...args) => {
+					closing.resolve(host.active().close());
+					return acquire(() => native(...args));
+				});
+				return attach(...request);
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			await closing.promise;
+			expect(host.diagnostics).toStrictEqual([...diagnostics, ...reports]);
+		},
+	);
 
 	it("revokes a failing inherited pass on actual labelled tree navigation", async () => {
 		const { host, leaf, diagnose } = await failingAdoption();

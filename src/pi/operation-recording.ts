@@ -8,10 +8,16 @@ import { isDraftReservation, publicationRecordId } from "../domain/publication.t
 import type { PublicationRecord } from "../domain/publication.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import { authoringBinding } from "../service/authoring-service.ts";
-import type { AuthoringContext, AuthoringRecord, AuthoringRecordingMode } from "../service/authoring-service.ts";
+import type {
+	AuthoringContext,
+	AuthoringRecord,
+	AuthoringRecordingMode,
+	OperationRegistrySnapshot,
+} from "../service/authoring-service.ts";
 import { errorCause } from "../storage/errors.ts";
 import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
 import { PiPublicationRegistryAppend } from "./publication-registry.ts";
+import { PiRegistryInspection, registryReferences } from "./registry-append.ts";
 import type { PiRegistryAttempt, PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import { bindingMutationRecordId } from "./registry-reference.ts";
 
@@ -40,6 +46,39 @@ export class PiOperationRecording {
 
 	constructor(host: RecordingHost) {
 		this.#host = host;
+	}
+
+	snapshot(
+		storageId: string,
+		consumerId: string,
+		signal: Readonly<AbortSignal>,
+		connected: PiRegistryBranch,
+	): OperationRegistrySnapshot {
+		const inspection = new PiRegistryInspection(this.#host.ctx, this.#host.lifetime, signal);
+		const branch = this.#host.branch();
+		const entries = branch.entries.map((entry) => entry.id);
+		const anchors = new Set(entries);
+		const recorded = new Set<string>();
+		let valid = true;
+		try {
+			for (const { reference } of registryReferences(branch)) {
+				const { operation, recordId } = reference;
+				if (operation.storageId === storageId && operation.consumerId === consumerId) {
+					recorded.add(recordId);
+				}
+			}
+		} catch (error) {
+			valid = false;
+			void this.#host.diagnose(new PiRegistryAttemptError("validate", errorCause(error)));
+		}
+		return {
+			references: valid ? [...recorded].toSorted() : undefined,
+			addedEntries: entries.slice(connected.entries.length),
+			inspect: ({ kind, operation, origin }) => {
+				const recordId = kind === "publish" ? publicationRecordId(operation) : bindingMutationRecordId(kind, operation);
+				return inspection.status(recordId, valid ? recorded.has(recordId) : undefined, origin, branch, anchors);
+			},
+		};
 	}
 
 	admit(signal: Readonly<AbortSignal>, active: (origin: CreateOrigin) => boolean): Recording {

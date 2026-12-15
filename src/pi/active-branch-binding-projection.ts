@@ -5,6 +5,7 @@ import pMap from "p-map";
 import type { BindingSnapshot } from "../api/types.ts";
 import type { InitialArtefact } from "../domain/publication.ts";
 import { decodeBindingSnapshot, operationKeyDigest } from "../domain/storage-model.ts";
+import { BindingReadCancelledError } from "../service/binding-operation-reads.ts";
 import type {
 	BindingOperationReads,
 	BindingProjectionSelection,
@@ -120,7 +121,7 @@ export class PiActiveBranchBindingProjection {
 		);
 		return this.#root.track(admission, () =>
 			runIoScope(async (scope) => {
-				scope.signal?.throwIfAborted();
+				BindingReadCancelledError.check(scope.signal);
 				const earlier = new Set<string>();
 				const bindings = new Map<string, PiProjectedBinding>();
 				const origins = new Set<BindingSnapshot["id"]>();
@@ -144,20 +145,20 @@ export class PiActiveBranchBindingProjection {
 							throw new PiBindingProjectionError("fact");
 						}
 					}
-					selection?.signal.throwIfAborted();
+					BindingReadCancelledError.check(selection?.signal);
 					offset += 1;
 					return batch[index];
 				};
 				await pMap(
 					entries,
 					async (entry) => {
-						scope.signal?.throwIfAborted();
+						BindingReadCancelledError.check(scope.signal);
 						if ((entry.parentId ?? undefined) !== parentId || earlier.has(entry.id)) {
 							throw new PiBindingProjectionError("ancestry");
 						}
 						const { reference } = entry;
 						const fact = reference && (await read());
-						scope.signal?.throwIfAborted();
+						BindingReadCancelledError.check(scope.signal);
 						if (reference !== undefined && fact !== undefined) {
 							checkedFact(reference, fact, earlier, sessionId);
 							const key = operationKeyDigest(reference.operation);
@@ -214,7 +215,7 @@ export class PiActiveBranchBindingProjection {
 					},
 					{ concurrency: 1 },
 				);
-				scope.signal?.throwIfAborted();
+				BindingReadCancelledError.check(scope.signal);
 				if (parentId !== (leafId ?? undefined)) {
 					throw new PiBindingProjectionError("ancestry");
 				}

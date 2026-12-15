@@ -85,6 +85,7 @@ import {
 	PublicationOperationMissingError,
 } from "../storage/publication-namespace.ts";
 import type { StoredOperation } from "../storage/publication-namespace.ts";
+import { publicationListingDigest } from "../storage/publication-pages.ts";
 import { Publications } from "../storage/publications.ts";
 import type { PublicationOptions, PublicationGate } from "../storage/publications.ts";
 import { PublishedContentUsageScan } from "../storage/published-content-usage.ts";
@@ -95,6 +96,7 @@ import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { TreeReadIo } from "../storage/sealed-tree.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { VersionPage } from "../storage/version-pages.ts";
+import { BindingReadCancelledError } from "./binding-operation-reads.ts";
 import { readGalleryPage } from "./gallery-reads.ts";
 import type { GalleryPage, GalleryQuery } from "./gallery-reads.ts";
 import { RecoveryCursor, recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
@@ -154,6 +156,17 @@ export interface AuthoringContext {
 	readonly eligible: (record: Pick<BindingChange, "operation" | "origin">) => boolean;
 	readonly canRetryRecording: (record: AuthoringRecord) => boolean;
 	readonly requestReconciliation: () => void;
+}
+
+export interface OperationRegistrySnapshot {
+	readonly references: readonly string[] | undefined;
+	readonly addedEntries: readonly string[];
+	readonly inspect: (record: AuthoringRecord) => RegistryStatus;
+}
+
+export interface OperationPageContext extends AuthoringContext {
+	readonly recoveryClientId: string;
+	readonly registrySnapshot: (storageId: string, signal: Readonly<AbortSignal>) => OperationRegistrySnapshot;
 }
 
 export class AuthoringAdmissionError extends Error {
@@ -278,10 +291,19 @@ export class AuthoringService {
 		try {
 			return await this.#root.run(operation, signal);
 		} catch (error) {
-			if (!isAbortReason(signal, error)) {
+			const readSignal = BindingReadCancelledError.signalOf(error);
+			if (readSignal !== undefined && readSignal !== signal && readSignal !== context.signal) {
 				throw error;
 			}
-			const cause = errorCause(error);
+			const cancelledAdmission =
+				context.signal.aborted &&
+				(LockCancelledError.wasCancelledBySignal(error, context.signal) ||
+					(LockCancelledError.wasCancelledBySignal(error, signal) && Object.is(signal.reason, context.signal.reason)));
+			const cancelled = cancelledAdmission ? context.signal : readSignal;
+			if (!cancelled && !isAbortReason(signal, error)) {
+				throw error;
+			}
+			const cause = errorCause(cancelled ? cancelled.reason : error);
 			try {
 				this.#require(context);
 			} catch (admissionError) {
@@ -996,37 +1018,43 @@ export class AuthoringService {
 		}
 	}
 
-	async operationsPage(
-		context: AuthoringContext & { readonly recoveryClientId: string },
-		value: unknown = {},
-	): Promise<Page<OperationReceipt>> {
+	async operationsPage(context: OperationPageContext, value: unknown = {}): Promise<Page<OperationReceipt>> {
 		const input = recoveryPageInput(value, true);
 		this.#require(context);
 		try {
 			return await this.#root.run(async (scope) => {
+				const query = this.#pageScope(context, "operations", input);
+				const cursor = new RecoveryCursor(input, context.recoveryClientId, query);
+				const filter = { sessionId: context.sessionId, consumerId: context.consumerId };
 				const result = await this.#locked(scope, async () => {
-					const query = this.#pageScope(context, "operations", input);
-					const filter = { sessionId: context.sessionId, consumerId: context.consumerId };
-					if (input.status === "pending" || input.status === "failed") {
-						const cursor = new RecoveryCursor(input, context.recoveryClientId, query);
-						const page = await this.#namespace.recoveryReceipts(scope, filter, input.status, input.limit, cursor.after);
-						this.#require(context);
+					const page = await this.#namespace.recoveryReceipts(scope, filter, input.status, input.limit, cursor.after);
+					this.#require(context);
+					const paged = cursor.after !== undefined || page.nextCursor !== undefined;
+					if (
+						input.status === "pending" ||
+						input.status === "failed" ||
+						(!paged && !page.items.some((record) => record.state === "committed"))
+					) {
 						return cursor.page(
 							page.items.map((record) => this.#inspection(context, record)),
 							page.generation,
 							page.nextCursor,
 						);
 					}
-					const scan = new RecoveryPageScan<OperationReceipt>(input, context.recoveryClientId, query);
-					await this.#namespace.visitAuthoring(scope, filter, (record) => {
+					const snapshot = () => context.registrySnapshot(this.#root.identity.storageId, context.signal);
+					const registry = snapshot();
+					const inspection = { ...context, record: registry.inspect };
+					const items = page.items.map((record) => this.#inspection(inspection, record));
+					let anchors: readonly string[] = [];
+					if (paged && registry.addedEntries.length > 0) {
+						anchors = await this.#namespace.recoveryAnchors(scope, filter, registry.addedEntries);
 						this.#require(context);
-						const inspection = this.#inspection(context, record);
-						if (input.status === undefined || inspection.status === input.status) {
-							scan.add(inspection, [record, inspection]);
+						if (cursor.after !== undefined) {
+							this.#requireRecording(registry, snapshot(), page.items);
 						}
-					});
-					this.#require(context);
-					return scan.finish();
+					}
+					const generation = publicationListingDigest([page.generation, registry.references, anchors]);
+					return cursor.page(items, generation, page.nextCursor);
 				});
 				this.#require(context);
 				return result;
@@ -1036,9 +1064,31 @@ export class AuthoringService {
 		}
 	}
 
+	#requireRecording(
+		captured: OperationRegistrySnapshot,
+		active: OperationRegistrySnapshot,
+		records: readonly AuthoringRecord[],
+	): void {
+		if (
+			!isDeepStrictEqual(captured.references, active.references) ||
+			records.some(
+				(record) =>
+					record.state === "committed" && !isDeepStrictEqual(captured.inspect(record), active.inspect(record)),
+			)
+		) {
+			throw new InputValidationError("Recovery cursor generation is no longer current");
+		}
+	}
+
 	#recoveryPageFailure(context: AuthoringContext, error: unknown): never {
 		// Only classify signal-only rejection after the admitted native scope has drained, never wrappers or aggregates.
-		if (context.signal.aborted && (error instanceof LockCancelledError || error === context.signal.reason)) {
+		const { signal } = context;
+		if (
+			signal.aborted &&
+			(error === signal.reason ||
+				LockCancelledError.wasCancelledBySignal(error, signal) ||
+				BindingReadCancelledError.signalOf(error) === signal)
+		) {
 			this.#require(context);
 		}
 		throw errorCause(error);

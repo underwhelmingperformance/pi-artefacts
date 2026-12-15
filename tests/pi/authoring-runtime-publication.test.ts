@@ -34,6 +34,7 @@ import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { observePublications } from "../storage/publication-evidence.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
+import { afterBindingQuery } from "./authoring-runtime-recovery-cancellation-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
@@ -1204,6 +1205,19 @@ describe("native Pi authoring publication", () => {
 		["draft", "matching"],
 	] as const)("keeps unavailable original %s resources truthful with a %s catalogue", async (kind, catalogue) => {
 		await expect(verifyUnavailableOriginalBundle(kind, catalogue)).resolves.toBeUndefined();
+	});
+
+	it("reports stale admission when the client is disposed during publication binding recovery", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { client, created, root } = await fixture();
+		afterBindingQuery(root, () => {
+			client.dispose();
+		});
+		const [result] = await Promise.allSettled([
+			client.publish(filesRequest(created.binding), { operationId: newOperationId() }),
+		]);
+		assert.ok(result.status === "rejected");
+		expect(result.reason).toStrictEqual(new AuthoringAdmissionError("stale_runtime", { cause: client.signal.reason }));
 	});
 
 	it("keeps the typed cancellation for an already-aborted publication call", async () => {

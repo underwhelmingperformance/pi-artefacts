@@ -172,10 +172,13 @@ export class PiOperationRecovery {
 			) {
 				return true;
 			}
+			const { lifetime } = this.#host;
 			if (
-				this.#host.lifetime.aborted &&
-				error instanceof LockCancelledError &&
-				error.wasCancelledBy(this.#host.lifetime.reason)
+				lifetime.aborted &&
+				((error instanceof LockCancelledError && error.wasCancelledBy(lifetime.reason)) ||
+					(error instanceof AuthoringAdmissionError &&
+						error.reason === "stale_runtime" &&
+						error.cause === lifetime.reason))
 			) {
 				return false;
 			}

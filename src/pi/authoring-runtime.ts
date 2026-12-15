@@ -566,7 +566,14 @@ export class PiAuthoringRuntime {
 			bindingsPage: (input, options) =>
 				service.bindingsPage({ ...context(callOptionsSignal(options)), recoveryClientId }, input),
 			operationsPage: (input, options) =>
-				service.operationsPage({ ...context(callOptionsSignal(options)), recoveryClientId }, input),
+				service.operationsPage(
+					{
+						...context(callOptionsSignal(options)),
+						recoveryClientId,
+						registrySnapshot: (storageId, caller) => this.#recording.snapshot(storageId, consumerId, caller, connected),
+					},
+					input,
+				),
 			operation: (id, options) => service.operation(context(callOptionsSignal(options)), id),
 			reconcile: (id, options) => service.reconcile(context(callOptionsSignal(options)), id),
 			dispose: () => {

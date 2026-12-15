@@ -5,7 +5,7 @@ import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import type { PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
-import type { AuthoringContext } from "../../src/service/authoring-service.ts";
+import type { AuthoringContext, OperationPageContext } from "../../src/service/authoring-service.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -25,7 +25,7 @@ function recoveryPageAdmission() {
 					return super.bindingsPage(context, input);
 				}
 
-				override operationsPage(context: AuthoringContext & { readonly recoveryClientId: string }, input?: unknown) {
+				override operationsPage(context: OperationPageContext, input?: unknown) {
 					({ signal: admission.signal } = context);
 					return super.operationsPage(context, input);
 				}
@@ -74,6 +74,21 @@ export function namespaceAdmissionBarrier() {
 	return { ...barrier, locks, composition: admission.composition };
 }
 
+export function afterBindingQuery(root: StoreRoot, action: () => void) {
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const changes = queries.bindingChanges.bind(queries);
+		queries.bindingChanges = async (...args) => {
+			spy.mockRestore();
+			const page = await changes(...args);
+			action();
+			return page;
+		};
+		return queries;
+	});
+}
+
 export function publicationEvidenceCancellation() {
 	const admission = recoveryPageAdmission();
 	const barrier = recoveryBarrier();
@@ -82,18 +97,40 @@ export function publicationEvidenceCancellation() {
 		...barrier,
 		composition: admission.composition,
 		inspected,
-		arm: (root: StoreRoot) => {
+		arm: (root: StoreRoot, phase: "receipts" | "anchors" | "projection" = "receipts") => {
 			const publications = root.publications.bind(root);
 			const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
 				const queries = publications(scope);
 				if (!admission.includes(scope.signal)) {
 					return queries;
 				}
-				const receipts = queries.receipts.bind(queries);
-				queries.receipts = async (...args) => {
+				if (phase === "projection") {
+					const records = queries.readBatch.bind(queries);
+					queries.readBatch = async (...args) => {
+						spy.mockRestore();
+						const batch = await records(...args);
+						barrier.entered.resolve();
+						await barrier.release.promise;
+						return batch;
+					};
+					return queries;
+				}
+				if (phase === "anchors") {
+					const anchors = queries.recoveryAnchors.bind(queries);
+					queries.recoveryAnchors = async (...args) => {
+						spy.mockRestore();
+						const matches = await anchors(...args);
+						barrier.entered.resolve();
+						await barrier.release.promise;
+						return matches;
+					};
+					return queries;
+				}
+				const receipts = queries.recoveryReceipts.bind(queries);
+				queries.recoveryReceipts = async (...args) => {
 					spy.mockRestore();
 					const page = await receipts(...args);
-					for (const { record } of page.items) {
+					for (const record of page.items) {
 						if (record.kind === "publish" && record.state === "committed") {
 							inspected.push(record.result);
 						}

@@ -46,6 +46,27 @@ export interface BindingProjectionSelection {
 	readonly signal: Readonly<AbortSignal>;
 }
 
+export class BindingReadCancelledError extends Error {
+	override readonly name = "BindingReadCancelledError";
+	readonly #signal: Readonly<AbortSignal>;
+
+	private constructor(signal: Readonly<AbortSignal>) {
+		super("Binding read was cancelled", { cause: signal.reason });
+		this.#signal = signal;
+	}
+
+	static check(signal: Readonly<AbortSignal> | undefined): void {
+		if (signal?.aborted === true && !Error.isError(signal.reason)) {
+			throw new BindingReadCancelledError(signal);
+		}
+		signal?.throwIfAborted();
+	}
+
+	static signalOf(error: unknown): Readonly<AbortSignal> | undefined {
+		return typeof error === "object" && error !== null && #signal in error ? error.#signal : undefined;
+	}
+}
+
 export class BindingOperationUncommittedError extends Error {
 	override readonly name = "BindingOperationUncommittedError";
 	readonly status: "pending" | "failed";
@@ -112,8 +133,8 @@ export class BindingOperationReads {
 				pMap(
 					inputs,
 					(input, index) => {
-						scope.signal?.throwIfAborted();
-						consumer?.signal?.throwIfAborted();
+						BindingReadCancelledError.check(scope.signal);
+						BindingReadCancelledError.check(consumer?.signal);
 						const record = records[index];
 						if (!record) {
 							throw new PublicationOperationMissingError();
@@ -222,9 +243,9 @@ export class BindingOperationReads {
 			throw new BindingOperationUncommittedError("pending");
 		}
 		const { operation, origin, requestDigest, result } = record;
-		signal.throwIfAborted();
+		BindingReadCancelledError.check(signal);
 		const evidence = await this.#root.publications(scope).publishedReference(result.version.ref);
-		signal.throwIfAborted();
+		BindingReadCancelledError.check(signal);
 		if (
 			!evidence ||
 			!isDeepStrictEqual(evidence.version, result.version) ||
@@ -251,9 +272,9 @@ export class BindingOperationReads {
 		const [result] = await Promise.allSettled([
 			Promise.try(() =>
 				lock.run(async (child) => {
-					signal?.throwIfAborted();
+					BindingReadCancelledError.check(signal);
 					const records = await this.#namespace.readBatch(operations, child);
-					signal?.throwIfAborted();
+					BindingReadCancelledError.check(signal);
 					return use(records);
 				}, admission.signal),
 			),

@@ -123,9 +123,11 @@ export function observeCheckouts(root: StoreRoot, hooks: CheckoutHooks) {
 		};
 		return queries;
 	});
-	onTestFinished(() => {
+	const restore = () => {
 		spy.mockRestore();
-	});
+	};
+	onTestFinished(restore);
+	return restore;
 }
 
 export function pauseCheckoutCommit(root: StoreRoot) {

@@ -378,20 +378,70 @@ describe("publication history in SQLite", () => {
 	it.each([
 		["pending", "failed"],
 		["failed", "pending"],
+		["committed", "pending"],
 	] as const)("invalidates only the %s listing when deleting a receipt", (status, other) => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);
 		store.reserve(proposal());
 		store.fail(store.reserve(proposal()), "source_changed");
+		publish(store, proposal());
+		const all = store.recoveryReceipts(operationScope, undefined, 1);
 		const before = store.recoveryReceipts(operationScope, status, 1);
 		const unchanged = store.recoveryReceipts(operationScope, other, 1);
 
 		database.prepare("DELETE FROM operation WHERE status = ?").run(status);
 		const after = store.recoveryReceipts(operationScope, status, 1);
 		expect(after.generation).not.toBe(before.generation);
+		expect(store.recoveryReceipts(operationScope, undefined, 1).generation).not.toBe(all.generation);
 		expect([after, store.recoveryReceipts(operationScope, other, 1)]).toStrictEqual([
 			{ generation: after.generation, items: [] },
 			unchanged,
+		]);
+	});
+
+	it("matches branch entries only to committed anchors in the requested scope", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const entries = ["unrelated", "anchor", "anchor"];
+		store.reserve(input);
+		expect(store.recoveryAnchors(operationScope, entries)).toStrictEqual([]);
+		const first = publish(store, input);
+		publish(store, proposal(first.result.successorBinding));
+		expect([
+			store.recoveryAnchors(operationScope, entries),
+			store.recoveryAnchors(operationScope, ["unrelated"]),
+			store.recoveryAnchors({ ...operationScope, consumerId: "other" }, entries),
+			store.recoveryAnchors({ ...operationScope, sessionId: "other" }, entries),
+		]).toStrictEqual([["anchor"], [], [], []]);
+	});
+
+	it("tracks committed and unfiltered history across reservation and commit", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const committed = () => store.recoveryReceipts(operationScope, "committed", 2);
+		const all = () => store.recoveryReceipts(operationScope, undefined, 2);
+		const first = publish(store, proposal());
+		const before = committed();
+		const original = all();
+		const input = proposal(first.result.successorBinding);
+		const pending = store.reserve(input);
+		const reserved = all();
+		expect(committed()).toStrictEqual(before);
+		expect(reserved.generation).not.toBe(original.generation);
+		const second = publish(store, input);
+		const after = committed();
+		const current = all();
+		expect(after.generation).not.toBe(before.generation);
+		expect(current.generation).not.toBe(reserved.generation);
+		const ordered = (record: StoredPublicationRecord) =>
+			[first, record].toSorted((left, right) =>
+				operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)),
+			);
+		expect([reserved, after, current]).toStrictEqual([
+			{ generation: reserved.generation, items: ordered(pending) },
+			{ generation: after.generation, items: ordered(second) },
+			{ generation: current.generation, items: ordered(second) },
 		]);
 	});
 

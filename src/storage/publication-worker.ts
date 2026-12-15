@@ -113,6 +113,7 @@ const dispatch: Dispatch = {
 	readBatch: (store, query) => store.readBatch(...query.args),
 	bindingCreation: (store, query) => store.bindingCreation(...query.args),
 	bindingChanges: (store, query) => store.bindingChanges(...query.args),
+	recoveryAnchors: (store, query) => store.recoveryAnchors(...query.args),
 	recoveryReceipts: (store, query) => store.recoveryReceipts(...query.args),
 	receipts: (store, query) => store.receipts(...query.args),
 	head: (store, query) => store.head(...query.args),

@@ -3,7 +3,14 @@ import { basename, join } from "node:path";
 
 import pMap from "p-map";
 
-import type { BindingId, BindingSnapshot, DraftSnapshot, OperationOrigin, Page } from "../api/types.ts";
+import type {
+	BindingId,
+	BindingSnapshot,
+	DraftSnapshot,
+	OperationOrigin,
+	OperationsInput,
+	Page,
+} from "../api/types.ts";
 import type { CaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import type { PublicationScope } from "../domain/publication.ts";
@@ -11,7 +18,7 @@ import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { BindingChange, StoredOperation } from "../domain/stored-operation.ts";
-import { errorCause } from "./errors.ts";
+import { errorCause, LockCancelledError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import type { RecoveryReceipts } from "./sqlite-publications.ts";
 import type { StoreRoot } from "./store-root.ts";
@@ -157,11 +164,11 @@ export class PublicationNamespace {
 		let offset = 0;
 		await visitPages(
 			async (cursor) => {
-				scope.signal?.throwIfAborted();
+				this.#checkRecovery(scope);
 				const exclude = known.slice(offset, offset + limit);
 				const through = offset + limit < known.length ? exclude.at(-1) : undefined;
 				const page = await db.bindingChanges(sessionId, limit, cursor, { exclude, through });
-				scope.signal?.throwIfAborted();
+				this.#checkRecovery(scope);
 				if (page.nextCursor !== undefined || through === undefined) {
 					return page;
 				}
@@ -169,7 +176,7 @@ export class PublicationNamespace {
 				return { items: page.items, nextCursor: through };
 			},
 			(change) => {
-				scope.signal?.throwIfAborted();
+				this.#checkRecovery(scope);
 				if (change.kind !== "publish") {
 					this.#verifyDraftDirectory(change.binding.draft);
 				}
@@ -179,15 +186,40 @@ export class PublicationNamespace {
 		return changes;
 	}
 
+	#checkRecovery(scope: LockScope): void {
+		if (scope.signal?.aborted === true) {
+			throw new LockCancelledError(join(this.#root.paths.locks, "operations.lock"), scope.signal);
+		}
+	}
+
+	async recoveryAnchors(
+		scope: LockScope,
+		filter: PublicationScope,
+		entries: readonly string[],
+	): Promise<readonly string[]> {
+		const db = this.#root.publications(scope);
+		const limit = 100;
+		const batches = Array.from({ length: Math.ceil(entries.length / limit) }, (_, index) => index * limit);
+		const matches = await pMap(
+			batches,
+			(offset) => {
+				this.#checkRecovery(scope);
+				return db.recoveryAnchors(filter, entries.slice(offset, offset + limit));
+			},
+			{ concurrency: 1 },
+		);
+		return matches.flat();
+	}
+
 	async recoveryReceipts(
 		scope: LockScope,
 		filter: PublicationScope,
-		status: "pending" | "failed",
+		status: OperationsInput["status"],
 		limit: number,
 		after?: string,
 	): Promise<RecoveryReceipts> {
 		const page = await this.#root.publications(scope).recoveryReceipts(filter, status, limit, after);
-		scope.signal?.throwIfAborted();
+		this.#checkRecovery(scope);
 		for (const record of page.items) {
 			this.#verifyRecord(record);
 		}

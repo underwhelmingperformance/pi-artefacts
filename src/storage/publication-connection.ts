@@ -535,6 +535,10 @@ class PublicationQueries {
 		return this.#send<"bindingChanges">(() => ({ query: { method: "bindingChanges", args } }));
 	}
 
+	recoveryAnchors(...args: Queries["recoveryAnchors"]["args"]): Promise<Result<"recoveryAnchors">> {
+		return this.#send<"recoveryAnchors">(() => ({ query: { method: "recoveryAnchors", args } }));
+	}
+
 	recoveryReceipts(...[scope, ...page]: Queries["recoveryReceipts"]["args"]): Promise<Result<"recoveryReceipts">> {
 		return this.#send<"recoveryReceipts">(() => ({
 			query: { method: "recoveryReceipts", args: [parsePublicationScope(scope), ...page] },
