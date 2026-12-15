@@ -6,6 +6,7 @@ import { MessageChannel, Worker } from "node:worker_threads";
 import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { parsePublicationScope, PublicationConflictError } from "../domain/publication.ts";
+import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, DEFAULT_STORAGE_MODEL_LIMITS } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
@@ -291,6 +292,16 @@ export class PublicationConnection implements AsyncDisposable {
 
 	version(...args: Queries["version"]["args"]): Promise<Result<"version">> {
 		return this.#request<Result<"version">>({ method: "version", args });
+	}
+
+	publishedReference(ref: Queries["publishedReference"]["args"][0]): Promise<Result<"publishedReference">> {
+		return Promise.try(() =>
+			this.#request<Result<"publishedReference">>({ method: "publishedReference", args: [referenceRef(ref)] }),
+		);
+	}
+
+	earlierReferences(...args: Queries["earlierReferences"]["args"]): Promise<Result<"earlierReferences">> {
+		return this.#request<Result<"earlierReferences">>({ method: "earlierReferences", args });
 	}
 
 	operations(scope: unknown, filter: unknown): Promise<Result<"operations">> {

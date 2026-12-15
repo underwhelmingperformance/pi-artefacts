@@ -30,11 +30,13 @@ import {
 } from "../domain/publication.ts";
 import type {
 	DraftPublicationReservation,
+	InitialArtefact,
 	PublicationFailure,
 	PublicationOperation,
 	PublicationRecord,
 	StoredPublicationRecord,
 } from "../domain/publication.ts";
+import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import {
 	decodeBindingSnapshot,
@@ -42,12 +44,25 @@ import {
 	DEFAULT_STORAGE_MODEL_LIMITS,
 	operationKeyDigest,
 } from "../domain/storage-model.ts";
-import type { OperationKey, StorageIdentity, StorageModelLimits } from "../domain/storage-model.ts";
+import type {
+	OperationKey,
+	PublicationEvidence,
+	StorageIdentity,
+	StorageModelLimits,
+} from "../domain/storage-model.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import { errorCause } from "./errors.ts";
 import { publicationListingDigest, PublicationPage } from "./publication-pages.ts";
 import type { PublicationGate } from "./publications.ts";
 import { VersionPage } from "./version-pages.ts";
+
+export interface PublishedReference {
+	readonly version: VersionInfo;
+	readonly publication: PublicationEvidence;
+	readonly initialArtefact: InitialArtefact;
+	readonly head: VersionRef;
+	readonly previousRef: VersionRef | undefined;
+}
 
 type ProposedPublication = Pick<
 	PublicationRecord,
@@ -576,22 +591,73 @@ export class SqlitePublications {
 		});
 	}
 
-	head(id: ArtefactId): VersionInfo | undefined {
+	#firstInOrder(id: ArtefactId, order: "ASC" | "DESC"): Committed | undefined {
 		const row = this.#database
-			.prepare(
-				"SELECT operation_key, receipt, checksum FROM publication WHERE artefact = ? AND state = 'committed' ORDER BY version DESC LIMIT 1",
-			)
+			.prepare(`
+				SELECT operation_key, receipt, checksum FROM publication
+				WHERE artefact = ? AND state = 'committed'
+				ORDER BY version ${order} LIMIT 1
+			`)
 			.get(id);
-		return row && committed(this.#publication(row)).result.version;
+		return row && committed(this.#publication(row));
 	}
 
-	version(ref: VersionRef): VersionInfo | undefined {
+	#committedVersion(ref: VersionRef): Committed | undefined {
 		const row = this.#database
 			.prepare(
 				"SELECT operation_key, receipt, checksum FROM publication WHERE artefact = ? AND version = ? AND state = 'committed'",
 			)
 			.get(ref.artefactId, ref.version);
-		return row && committed(this.#publication(row)).result.version;
+		return row && committed(this.#publication(row));
+	}
+
+	head(id: ArtefactId): VersionInfo | undefined {
+		return this.#firstInOrder(id, "DESC")?.result.version;
+	}
+
+	version(ref: VersionRef): VersionInfo | undefined {
+		return this.#committedVersion(ref)?.result.version;
+	}
+
+	publishedReference(input: VersionRef): PublishedReference | undefined {
+		const ref = referenceRef(input);
+		return this.#transaction("read", (): PublishedReference | undefined => {
+			const record = this.#committedVersion(ref);
+			if (!record) {
+				return undefined;
+			}
+			const [previousRef] = this.earlierReferences(ref.artefactId, ref.version - 1, 1);
+			if (!publicationFollowsHead(record, previousRef?.version)) {
+				return invalid("The publication base disagrees with its preceding committed version");
+			}
+			const first = previousRef ? this.#firstInOrder(ref.artefactId, "ASC") : record;
+			const head = this.head(ref.artefactId)?.ref;
+			if (!first?.initialArtefact || first.base_version !== undefined || !head) {
+				return invalid("The publication history requires a creation record and a head");
+			}
+			return {
+				version: record.result.version,
+				publication: { operation: record.operation, requestDigest: record.requestDigest, ref },
+				initialArtefact: first.initialArtefact,
+				head,
+				previousRef,
+			};
+		});
+	}
+
+	earlierReferences(artefactId: ArtefactId, throughVersion: number, limit: number): readonly VersionRef[] {
+		VersionPage.input({ artefactId, limit });
+		if (!Number.isSafeInteger(throughVersion) || throughVersion < 0) {
+			throw new InputValidationError("Expected a non-negative upper version bound");
+		}
+		const rows = this.#database
+			.prepare(`
+				SELECT operation_key, receipt, checksum FROM publication
+				WHERE artefact = ? AND state = 'committed' AND version <= ?
+				ORDER BY version DESC LIMIT ?
+			`)
+			.iterate(artefactId, throughVersion, limit);
+		return Array.from(rows, (row) => committed(this.#publication(row)).result.version.ref);
 	}
 
 	operations(scopeValue: unknown, filter: unknown): Page<PublicationOperation> {

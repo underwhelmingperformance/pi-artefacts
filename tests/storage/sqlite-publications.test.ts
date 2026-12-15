@@ -242,6 +242,80 @@ describe("publication history in SQLite", () => {
 		expect(second.result.version.ref).toStrictEqual({ artefactId: binding.artefactId, version: 2 });
 	});
 
+	it("reads the publication, creation metadata and neighbours across gaps in committed history", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const initialArtefact = { ...publicationInput().initialArtefact, description: "Failed description" };
+		const failed = store.fail(store.reserve({ ...proposal(), initialArtefact }), "source_changed");
+		const first = publish(store, proposal());
+		const pending = store.reserve(proposal(first.result.successorBinding));
+		const selected = publish(store, proposal(first.result.successorBinding));
+		const latest = publish(store, proposal(selected.result.successorBinding));
+		const head = latest.result.version.ref;
+		const {
+			operation,
+			requestDigest,
+			result: { version },
+		} = selected;
+		expect([
+			store.publishedReference(failed.result.version.ref),
+			store.publishedReference(pending.result.version.ref),
+			store.publishedReference(version.ref),
+			store.earlierReferences(head.artefactId, head.version, 2),
+			store.earlierReferences(head.artefactId, pending.result.version.ref.version, 2),
+			store.earlierReferences(head.artefactId, 0, 2),
+		]).toStrictEqual([
+			undefined,
+			undefined,
+			{
+				version,
+				publication: { operation, requestDigest, ref: version.ref },
+				initialArtefact: first.initialArtefact,
+				head,
+				previousRef: first.result.version.ref,
+			},
+			[head, version.ref],
+			[first.result.version.ref],
+			[],
+		]);
+	});
+
+	it("validates only the receipts in the requested range and the evidence for a selected reference", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const first = publish(store, proposal());
+		const middle = publish(store, proposal(first.result.successorBinding));
+		const last = publish(store, proposal(middle.result.successorBinding));
+		const { ref } = last.result.version;
+		database.prepare("UPDATE operation SET receipt = receipt || ' ' WHERE version = 1").run();
+		expect(store.earlierReferences(ref.artefactId, ref.version, 2)).toStrictEqual([ref, middle.result.version.ref]);
+		expect(() => store.earlierReferences(ref.artefactId, ref.version, 3)).toThrow(StorageRecordError);
+		expect(() => store.publishedReference(ref)).toThrow(StorageRecordError);
+	});
+
+	it("rejects a reference whose committed base disappeared", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const first = publish(store, proposal());
+		const middle = publish(store, proposal(first.result.successorBinding));
+		const last = publish(store, proposal(middle.result.successorBinding));
+		database.prepare("DELETE FROM operation WHERE version = 2").run();
+		expect(() => store.publishedReference(last.result.version.ref)).toThrow(StorageRecordError);
+	});
+
+	it.each([
+		[-1, 10],
+		[1.5, 10],
+		[Number.MAX_SAFE_INTEGER + 1, 10],
+		[1, -1],
+		[1, 0],
+		[1, 101],
+	] as const)("rejects invalid history bounds through %s with a limit of %s", (through, limit) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		expect(() => store.earlierReferences(binding.artefactId, through, limit)).toThrow(InputValidationError);
+	});
+
 	it("checks authority at commit, rolls back a rejection and rejects stale writers", async () => {
 		await using directory = await mkdtempDisposable(join(tmpdir(), "artefacts-writers-"));
 		const path = join(directory.path, "store.sqlite");
@@ -747,6 +821,24 @@ function checkoutAuthority(gate: Readonly<Pick<Branch, "revision" | "eligible" |
 }
 
 describe("publication worker", () => {
+	it("returns the first committed reference and rejects invalid history requests", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, prior } = await competitors(resources);
+		const { version } = prior.result;
+		const { ref } = version;
+		await expect(writer.publishedReference(ref)).resolves.toStrictEqual({
+			version,
+			publication: { operation: prior.operation, requestDigest: prior.requestDigest, ref },
+			initialArtefact: prior.initialArtefact,
+			head: ref,
+			previousRef: undefined,
+		});
+		await expect(writer.earlierReferences(ref.artefactId, ref.version, 1)).resolves.toStrictEqual([ref]);
+		await expect(writer.earlierReferences(ref.artefactId, ref.version, -1)).rejects.toThrow(InputValidationError);
+		const hidden = Object.defineProperty({ ...ref }, "extra", { value: true });
+		await expect(writer.publishedReference(hidden)).rejects.toThrow(InputValidationError);
+	});
+
 	it("refuses a hidden branch anchor before sending a checkout to the worker", async () => {
 		await using resources = new AsyncDisposableStack();
 		const { competitor, gate, checkout } = await competitors(resources);
