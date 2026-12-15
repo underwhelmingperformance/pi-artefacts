@@ -3,6 +3,30 @@ import { describe, expect, it } from "vitest";
 import { selectChecks } from "../../scripts/staged-checks.ts";
 
 const sqliteTests = ["tests/storage/sqlite-publications.test.ts", "tests/storage/sqlite-references.test.ts"];
+const reviewSpecs = ["tests/browser/private-review-form.spec.ts", "tests/browser/private-review-command.spec.ts"];
+const renditionChecks = {
+	tests: [
+		"tests/export/inline-style.test.ts",
+		"tests/export/rendition-targets.test.ts",
+		"tests/export/static-html.test.ts",
+		"tests/server/inert-preview.test.ts",
+		"tests/server/locked-inert-preview.test.ts",
+		"tests/server/node-inert-preview.test.ts",
+		"tests/server/published-inert-preview.test.ts",
+		"tests/server/viewer-comments.test.ts",
+		"tests/service/static-previews.test.ts",
+		"tests/pi/authoring-runtime-open.test.ts",
+		"tests/pi/native-authoring.test.ts",
+	],
+	browser: [
+		"tests/browser/inert-preview.spec.ts",
+		"tests/browser/inert-rendition.spec.ts",
+		"tests/browser/locked-inert-preview.spec.ts",
+		"tests/browser/previous-source.spec.ts",
+		...reviewSpecs,
+	],
+	packed: false,
+};
 const inventory = [
 	...sqliteTests,
 	"tests/domain/binding-create.test.ts",
@@ -150,6 +174,32 @@ describe("staged checks", () => {
 			diff: `M\0tests/browser/${suite}-terminal.ts\0`,
 			expected: { tests: [], browser: [`tests/browser/${suite}.spec.ts`], packed: false },
 		})),
+		...["terminal", "fixture"].map((helper) => ({
+			change: `the shared private review ${helper}`,
+			diff: `M\0tests/browser/private-review-${helper}.ts\0`,
+			expected: { tests: [], browser: reviewSpecs, packed: false },
+		})),
+		...["inline-style", "png", "rendition-targets", "static-html", "static-html-types"].map((module) => ({
+			change: `the ${module} rendition module`,
+			diff: `M\0src/export/${module}.ts\0`,
+			expected: renditionChecks,
+		})),
+		{
+			change: "a chart in the rendition and private review",
+			diff: [
+				"M\0src/export/static-html.ts\0",
+				"M\0tests/browser/private-review-form.spec.ts\0",
+				"M\0tests/browser/private-review-terminal.ts\0",
+				"M\0tests/export/rendition-targets.test.ts\0",
+				"M\0tests/export/static-html.test.ts\0",
+			].join(""),
+			expected: renditionChecks,
+		},
+		{
+			change: "an unknown export",
+			diff: "A\0src/export/new-format.ts\0",
+			expected: { tests: "all", browser: "all", packed: true },
+		},
 		{
 			change: "a browser spec",
 			diff: "M\0tests/browser/gallery.spec.ts\0",

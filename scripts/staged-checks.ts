@@ -7,7 +7,7 @@ interface Checks {
 }
 
 // Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
-const terminalSpecs: ReadonlyMap<string, string> = new Map([
+const reviewTerminalSpecs: ReadonlyMap<string, string> = new Map([
 	["tests/browser/private-review-form-terminal.ts", "tests/browser/private-review-form.spec.ts"],
 	["tests/browser/private-review-command-terminal.ts", "tests/browser/private-review-command.spec.ts"],
 ]);
@@ -61,7 +61,13 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			continue;
 		}
 		if (path.startsWith("tests/browser/")) {
-			const terminalSpec = terminalSpecs.get(path);
+			if (path === "tests/browser/private-review-terminal.ts" || path === "tests/browser/private-review-fixture.ts") {
+				for (const spec of reviewTerminalSpecs.values()) {
+					browser.add(spec);
+				}
+				continue;
+			}
+			const terminalSpec = reviewTerminalSpecs.get(path);
 			if (terminalSpec !== undefined) {
 				browser.add(terminalSpec);
 			} else if (path.endsWith(".spec.ts")) {
@@ -84,6 +90,27 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		}
 		if (/^tests\/(?:storage|domain|service)\/.*\.ts$/u.test(path)) {
 			tests.add(path);
+			continue;
+		}
+		if (/^src\/export\/(?:inline-style|png|rendition-targets|static-html(?:-types)?)\.ts$/u.test(path)) {
+			tests.add("tests/export/inline-style.test.ts");
+			tests.add("tests/export/rendition-targets.test.ts");
+			tests.add("tests/export/static-html.test.ts");
+			tests.add("tests/server/inert-preview.test.ts");
+			tests.add("tests/server/locked-inert-preview.test.ts");
+			tests.add("tests/server/node-inert-preview.test.ts");
+			tests.add("tests/server/published-inert-preview.test.ts");
+			tests.add("tests/server/viewer-comments.test.ts");
+			tests.add("tests/service/static-previews.test.ts");
+			tests.add("tests/pi/authoring-runtime-open.test.ts");
+			tests.add("tests/pi/native-authoring.test.ts");
+			browser.add("tests/browser/inert-preview.spec.ts");
+			browser.add("tests/browser/inert-rendition.spec.ts");
+			browser.add("tests/browser/locked-inert-preview.spec.ts");
+			browser.add("tests/browser/previous-source.spec.ts");
+			for (const spec of reviewTerminalSpecs.values()) {
+				browser.add(spec);
+			}
 			continue;
 		}
 		if (/^src\/browser\/.*\.ts$/u.test(path)) {
