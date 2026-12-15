@@ -7,14 +7,7 @@ import { InputValidationError } from "../domain/input-errors.ts";
 import { privateReviewCommentUnits } from "./private-review-form-view.ts";
 import { formValue } from "./review-form-input.ts";
 
-const token = "[a-f0-9]{64}";
-const decision = new RegExp(
-	`^action=(?<action>read|add|check|close|earlier)&capability=(?<capability>${token})(?=&|$)`,
-	"u",
-);
-const earlierPage = new RegExp(`^&view=(?<view>${token})(?:&cursor=(?<cursor>${token}))?$`, "u");
-const pairing = new RegExp(`^action=(?<action>start|pair|close)&ticket=(?<ticket>${token})$`, "u");
-const addition = /^&operation=(?<operation>[a-z0-9_-]{1,64})&revision=(?<revision>0|[1-9][0-9]{0,15})&comment=/u;
+const token = /^[a-f0-9]{64}$/u;
 export const viewerCommentBodyLimit = privateReviewCommentUnits * 9 + 436;
 
 type ViewerCommentInput =
@@ -35,19 +28,23 @@ type ViewerCommentInput =
 	| { readonly action: "close"; readonly capability: string }
 	| { readonly action: "close"; readonly ticket: string };
 
-function parseAddition(tail: string, capability: string): ViewerCommentInput | undefined {
-	const match = addition.exec(tail);
-	const operation = parseIdentifier("operation", match?.groups?.["operation"]);
-	const revision = Number(match?.groups?.["revision"]);
-	if (match === null || !operation.ok || !Number.isSafeInteger(revision)) {
+function parseAddition(fields: ReadonlyMap<string, string>, capability: string): ViewerCommentInput | undefined {
+	const operation = parseIdentifier("operation", fields.get("operation"));
+	const rawRevision = fields.get("revision");
+	if (!operation.ok || rawRevision === undefined || !/^(?:0|[1-9][0-9]{0,15})$/u.test(rawRevision)) {
 		return undefined;
 	}
-	const pinStart = tail.indexOf("&pin=", match[0].length);
-	const comment = formValue(pinStart === -1 ? tail : tail.slice(0, pinStart), match[0]);
-	const pin = pinStart === -1 ? undefined : formValue(tail.slice(pinStart), "&pin=");
-	if (comment === undefined || (pinStart !== -1 && (pin === undefined || pin.length > 150))) {
+
+	const revision = Number(rawRevision);
+	const comment = fields.get("comment");
+	const pin = fields.get("pin");
+	if (!Number.isSafeInteger(revision) || comment === undefined || (pin !== undefined && pin.length > 150)) {
 		return undefined;
 	}
+	if (fields.size !== (pin === undefined ? 5 : 6)) {
+		return undefined;
+	}
+
 	try {
 		return {
 			action: "add",
@@ -66,45 +63,67 @@ function parseAddition(tail: string, capability: string): ViewerCommentInput | u
 }
 
 export function viewerCommentInput(body: string): ViewerCommentInput | undefined {
-	if (body === "action=prepare") {
-		return { action: "prepare" };
-	}
-	const offer = pairing.exec(body)?.groups;
-	const ticket = offer?.["ticket"];
-	const ticketAction = offer?.["action"];
-	if (ticket !== undefined) {
-		if (ticketAction === "close" || ticketAction === "start") {
-			return ticketAction === "close" ? { action: "close", ticket } : { action: "start", ticket };
+	const fields = new Map<string, string>();
+	for (const field of body.split("&", 7)) {
+		const separator = field.indexOf("=");
+		const key = field.slice(0, separator);
+		if (separator < 1 || fields.has(key)) {
+			return undefined;
 		}
-		return { action: "pair", ticket };
+		const raw = field.slice(separator + 1);
+		const value = key === "pin" || key === "comment" ? formValue(raw, "") : raw;
+		if (value === undefined) {
+			return undefined;
+		}
+		fields.set(key, value);
 	}
-	const match = decision.exec(body);
-	const capability = match?.groups?.["capability"];
-	if (match === null || capability === undefined) {
+
+	const action = fields.get("action");
+	if (action === "prepare" && fields.size === 1) {
+		return { action };
+	}
+
+	const ticket = fields.get("ticket");
+	if (ticket !== undefined && token.test(ticket) && fields.size === 2) {
+		if (action === "close") {
+			return { action, ticket };
+		}
+		return action === "start" || action === "pair" ? { action, ticket } : undefined;
+	}
+
+	const capability = fields.get("capability");
+	if (capability === undefined || !token.test(capability)) {
 		return undefined;
 	}
-	const tail = body.slice(match[0].length);
-	const action = match.groups?.["action"];
+	if (action === "add") {
+		return parseAddition(fields, capability);
+	}
 	if (action === "close") {
-		return tail === "" ? { action, capability } : undefined;
+		return fields.size === 2 ? { action, capability } : undefined;
 	}
 	if (action === "check") {
-		return tail === "" ? { action, capability } : undefined;
+		return fields.size === 2 ? { action, capability } : undefined;
 	}
-	if (action === "add") {
-		return parseAddition(tail, capability);
-	}
+
+	const cursor = fields.get("cursor");
 	if (action === "earlier") {
-		const groups = earlierPage.exec(tail)?.groups;
-		const view = groups?.["view"];
-		const cursor = groups?.["cursor"];
-		return view === undefined ? undefined : { action, capability, view, ...(cursor === undefined ? {} : { cursor }) };
+		const view = fields.get("view");
+		if (view === undefined || !token.test(view) || fields.size !== (cursor === undefined ? 3 : 4)) {
+			return undefined;
+		}
+		if (cursor === undefined) {
+			return { action, capability, view };
+		}
+		return token.test(cursor) ? { action, capability, view, cursor } : undefined;
 	}
-	if (tail === "") {
-		return { action: "read", capability };
+	if (action !== "read") {
+		return undefined;
 	}
-	const cursor = formValue(tail, "&cursor=");
-	return cursor !== undefined && cursor.length > 0 && cursor.length <= 2048
-		? { action: "read", capability, cursor }
+	if (fields.size === 2) {
+		return { action, capability };
+	}
+	const decoded = cursor === undefined ? undefined : formValue(cursor, "");
+	return fields.size === 3 && decoded !== undefined && decoded.length > 0 && decoded.length <= 2048
+		? { action, capability, cursor: decoded }
 		: undefined;
 }
