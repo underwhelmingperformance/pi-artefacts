@@ -5,7 +5,13 @@ import type { PiProjectedBinding } from "./active-branch-binding-projection.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import { referenceType } from "./registry-reference.ts";
 import type { PiSavedPointIo } from "./saved-point-io.ts";
-import { boundedPiAncestry, observePiSavedPoint, PiSavedPointError, pinPiSavedPointFile } from "./saved-point.ts";
+import {
+	checkedPiAncestry,
+	observePiSavedPoint,
+	PiSavedPointError,
+	PiSavedPointCache,
+	pinPiSavedPointFile,
+} from "./saved-point.ts";
 
 export interface ReviewPointProof {
 	readonly point: ReviewSavedPoint;
@@ -25,7 +31,7 @@ export function boundedReviewBranch({ sessionManager }: PiRegistryContext): PiRe
 		return {
 			sessionId: sessionManager.getSessionId(),
 			leafId,
-			entries: boundedPiAncestry(sessionManager, leafId),
+			entries: checkedPiAncestry(sessionManager, leafId),
 		};
 	} catch (error) {
 		throw savedPointFailure(error);
@@ -36,6 +42,7 @@ export function boundedReviewBranch({ sessionManager }: PiRegistryContext): PiRe
 export class PiReviewSavedPoints {
 	readonly #active: () => ExtensionContext["sessionManager"];
 	readonly #io: PiSavedPointIo;
+	readonly #cache = new PiSavedPointCache();
 	#file: ReviewSavedFile | undefined;
 	#failure: PiSavedPointError | undefined;
 
@@ -90,6 +97,7 @@ export class PiReviewSavedPoints {
 				signal,
 				...(observationSignal === undefined ? {} : { observationSignal }),
 				expectedFile: this.#file,
+				cache: this.#cache,
 				...(selected
 					? {
 							expectedCustomEntry: {

@@ -122,18 +122,22 @@ function fixture(options: FixtureOptions = {}) {
 				events.push("close fence");
 			},
 		}),
-		open: () =>
-			Promise.resolve({
+		open: () => {
+			let offset = 0;
+			return Promise.resolve({
 				fd: fd.read,
-				read: () => {
-					events.push("read");
-					return Promise.resolve(bytes);
+				read: (maximum) => {
+					const chunk = bytes.subarray(offset, offset + maximum);
+					offset += chunk.byteLength;
+					events.push(chunk.byteLength === 0 ? "eof" : "read");
+					return Promise.resolve(chunk);
 				},
 				close: () => {
 					events.push("close read");
 					return Promise.resolve();
 				},
-			}),
+			});
+		},
 		statfs: (descriptor) => {
 			expect(descriptor).toBe(fd.name);
 			return Promise.resolve(options.magic ?? 0xef_53);
@@ -187,8 +191,8 @@ describe("linux saved-point observation", () => {
 
 	it.each([
 		["initial descriptor", ["close name", "close read"]],
-		["final descriptor", ["close name", "read", "close read"]],
-		["fence", ["close name", "read", "close read", "close fence"]],
+		["final descriptor", ["close name", "read", "eof", "close read"]],
+		["fence", ["close name", "read", "eof", "close read", "close fence"]],
 	] as const)("refuses a different mount at the %s and drains owned descriptors", async (phase, expectedEvents) => {
 		const { io, events, atFence } = fixture({ samples: { [phase]: { mountId: 7 } } });
 		await expect(observePiSavedPoint(() => manager, io, { atFence })).rejects.toStrictEqual(
@@ -212,14 +216,14 @@ describe("linux saved-point observation", () => {
 		});
 		expect(pinPiSavedPointFile(path, io)).toStrictEqual(file);
 		await expect(observePiSavedPoint(() => manager, io, { atFence })).resolves.toStrictEqual(observed);
-		expect(events).toStrictEqual(["close fence", "close name", "read", "close read", "close fence", "atFence"]);
+		expect(events).toStrictEqual(["close fence", "close name", "read", "eof", "close read", "close fence", "atFence"]);
 	});
 
 	it.each([
 		["name", ["close name"]],
 		["initial descriptor", ["close name", "close read"]],
-		["final descriptor", ["close name", "read", "close read"]],
-		["fence", ["close name", "read", "close read", "close fence"]],
+		["final descriptor", ["close name", "read", "eof", "close read"]],
+		["fence", ["close name", "read", "eof", "close read", "close fence"]],
 	] as const)("refuses nonzero fallback btime without its bit at the %s", async (phase, expectedEvents) => {
 		const { io, events, atFence } = fixture({ samples: { [phase]: { mask: mask & ~0x8_00 } } });
 		await expect(observePiSavedPoint(() => manager, io, { atFence })).rejects.toStrictEqual(unsupported());
@@ -266,7 +270,7 @@ describe("linux saved-point observation", () => {
 	it("accepts complete mount evidence at the byte limit", async () => {
 		const { io, events, atFence, mountinfoReads } = fixture({ mountinfo: mountinfoWithByteLength(mountinfoLimit) });
 		await expect(observePiSavedPoint(() => manager, io, { atFence })).resolves.toStrictEqual(observed);
-		expect(events).toStrictEqual(["close name", "read", "close read", "close fence", "atFence"]);
+		expect(events).toStrictEqual(["close name", "read", "eof", "close read", "close fence", "atFence"]);
 		expect(mountinfoReads).toStrictEqual({
 			asyncLimits: [mountinfoLimit],
 			fenceCloses: [{ bytesRead: mountinfoLimit, eof: true }],
@@ -278,7 +282,7 @@ describe("linux saved-point observation", () => {
 			mountinfoAtFence: mountinfoWithByteLength(mountinfoLimit + 2),
 		});
 		await expect(observePiSavedPoint(() => manager, io, { atFence })).rejects.toStrictEqual(unsupported());
-		expect(events).toStrictEqual(["close name", "read", "close read", "close fence"]);
+		expect(events).toStrictEqual(["close name", "read", "eof", "close read", "close fence"]);
 		expect(mountinfoReads).toStrictEqual({
 			asyncLimits: [mountinfoLimit],
 			fenceCloses: [{ bytesRead: mountinfoLimit + 1, eof: false }],
@@ -352,7 +356,7 @@ describe("linux saved-point observation", () => {
 		await expect(
 			observePiSavedPoint(() => manager, { ...io, inspectAtFence: missing }, { atFence }),
 		).rejects.toStrictEqual(new PiSavedPointError("file-changed", { cause }));
-		expect(events).toStrictEqual(["close name", "read", "close read"]);
+		expect(events).toStrictEqual(["close name", "read", "eof", "close read"]);
 	});
 
 	it("does not mistake missing procfs mount evidence for a missing session", async () => {

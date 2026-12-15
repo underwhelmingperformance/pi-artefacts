@@ -1434,20 +1434,20 @@ describe("exact-point private draft runtime", () => {
 		},
 	);
 
-	it("rejects an oversized live ancestry before projecting bindings", async () => {
+	it("rejects a cycle in the live ancestry before projecting bindings", async () => {
 		const fixture = await host();
 		const { selection } = await publish(fixture);
 		const context = fixture.context();
 		const sessionManager: typeof context.sessionManager = {
 			...context.sessionManager,
 			getSessionId: () => context.sessionManager.getSessionId(),
-			getLeafId: () => "32769",
+			getLeafId: () => "cycle",
 			getBranch: () => {
-				throw new Error("Native admission must use the bounded ancestry reader");
+				throw new Error("Native admission must detect parent cycles");
 			},
 			getEntry: (id) => ({
 				id,
-				parentId: String(Number(id) - 1),
+				parentId: id,
 				type: "custom",
 				customType: "fixture",
 				data: {},
@@ -1458,7 +1458,7 @@ describe("exact-point private draft runtime", () => {
 			nativeReviewCommands(fixture.active()).admit({ ...context, sessionManager }, selection),
 		).rejects.toMatchObject({
 			name: "ReviewSavedPointUnavailableError",
-			cause: { name: "PiSavedPointError", kind: "limit" },
+			cause: { name: "PiSavedPointError", kind: "malformed" },
 		});
 	});
 

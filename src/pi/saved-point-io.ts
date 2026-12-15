@@ -1,5 +1,6 @@
 import { closeSync, constants, lstatSync, openSync, readSync, realpathSync, statfsSync } from "node:fs";
 import { lstat, open, realpath, statfs } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 
 import { UnsupportedFilesystemError } from "../storage/errors.ts";
 import { readBounded, withClosedHandle } from "../storage/sealed-tree-io.ts";
@@ -42,6 +43,11 @@ export interface PiSavedPointIo {
 	readonly inspectAtFence: (path: string) => PiSavedPointNamedFile;
 }
 
+async function readChunk(handle: FileHandle, maximum: number): Promise<Uint8Array> {
+	const { bytesRead, buffer } = await handle.read(new Uint8Array(maximum));
+	return buffer.subarray(0, bytesRead);
+}
+
 const darwinPiSavedPointIo: PiSavedPointIo = {
 	inspect: async (path) => ({ canonicalPath: await realpath(path), stat: await lstat(path, { bigint: true }) }),
 	admit: async (path) => {
@@ -59,7 +65,7 @@ const darwinPiSavedPointIo: PiSavedPointIo = {
 		const descriptor = await open(path, readFlags);
 		return {
 			stat: () => descriptor.stat({ bigint: true }),
-			read: (maximum) => readBounded(descriptor, maximum),
+			read: (maximum) => readChunk(descriptor, maximum),
 			close: () => descriptor.close(),
 		};
 	},
@@ -99,7 +105,11 @@ export const nodePiSavedPointIo: PiSavedPointIo =
 				},
 				open: async (path) => {
 					const handle = await open(path, readFlags);
-					return { fd: handle.fd, read: (maximum) => readBounded(handle, maximum), close: () => handle.close() };
+					return {
+						fd: handle.fd,
+						read: (maximum) => readChunk(handle, maximum),
+						close: () => handle.close(),
+					};
 				},
 				statx: {
 					stat: (path, fd) => LinuxSavedPointStatx.forPath(path).stat(path, fd),

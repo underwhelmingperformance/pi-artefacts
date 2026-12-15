@@ -600,9 +600,11 @@ directly after leaving it. Pi selects the parent of a user message or custom mes
 assistant entries even in the `all` filter.
 
 Later conversation points, siblings, forks and copied or replaced session files cannot recover the draft. The extension
-does not add a conversation entry to save a draft. The form cannot open until Pi persists the point. The extension
-checks the whole session file, including other branches. If the file grows beyond 16 MiB or 32,768 entries, the draft
-cannot be reopened even at its original point.
+does not add a conversation entry to save a draft. The form cannot open until Pi persists the point. There is no limit
+on the session size or entry count. Each fresh observation reads the entire file because a duplicate entry ID on another
+branch can change the point that Pi reopens. If the selected branch and the file are unchanged, the extension verifies
+the SHA-256 digest of the file and reuses the parsed entries. Changing branches or appending a message requires a fresh
+parse.
 
 The form is separate from the artefact viewer and has no access to authored content. Enter the eight-character code from
 the browser in Pi, press Enter, then choose **Continue to private review** in the browser. Pi pairs only the tab with

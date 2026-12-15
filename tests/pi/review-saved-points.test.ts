@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -94,6 +94,60 @@ describe.runIf(process.platform === "darwin" || process.platform === "linux")("p
 			await expect(savedPoints.observe(epoch.signal)).rejects.toStrictEqual(unavailable("file-changed"));
 		},
 	);
+
+	it("checks a different branch and rejects a rewritten prefix after growth", async () => {
+		const { manager, path, flush, epoch, savedPoints } = await fixture();
+		const root = flush();
+		const original = await readFile(path, "utf8");
+		const leaf = manager.appendCustomEntry("fixture", { text: "é💡".repeat(20_000) });
+		const proof = await savedPoints.observe(epoch.signal);
+		manager.branch(root);
+		const returned = await savedPoints.observe(epoch.signal);
+		expect(returned.point).toStrictEqual({
+			file: proof.point.file,
+			point: { sessionId: manager.getSessionId(), leafId: root, ancestryDigest: ancestryDigest(original) },
+		});
+		manager.branch(leaf);
+		manager.appendCustomEntry("fixture");
+		const extended = await readFile(path, "utf8");
+		await writeFile(path, extended.replace("First conversation", "Other conversation"));
+		await expect(savedPoints.observe(epoch.signal)).rejects.toStrictEqual(unavailable("mismatch"));
+	});
+
+	it.each([
+		["an append beyond the reported size", (text: string) => `${text}\n`, 1],
+		["a change to the selected row", (text: string) => text.replace("Original", "Modified"), 0],
+		[
+			"a duplicate ID on a sibling",
+			(text: string, leaf: string, sibling: string) => text.replace(`"id":"${sibling}"`, `"id":"${leaf}"`),
+			0,
+		],
+	] as const)("detects %s even when the file stamps are unchanged", async (_description, rewrite, growth) => {
+		const { manager, path, flush, epoch } = await fixture();
+		const root = flush();
+		const leaf = manager.appendCustomEntry("fixture", { text: "Original" });
+		manager.branch(root);
+		const sibling = manager.appendCustomEntry("fixture", { text: "é💡".repeat(20_000) });
+		manager.branch(leaf);
+		const named = nodePiSavedPointIo.inspectAtFence(path);
+		const points = new PiReviewSavedPoints(() => manager, {
+			...nodePiSavedPointIo,
+			inspectAtFence: () => named,
+			inspect: () => Promise.resolve(named),
+			open: async (name) => ({
+				...(await nodePiSavedPointIo.open(name)),
+				stat: () => Promise.resolve(named.stat),
+			}),
+		});
+		const proof = await points.observe(epoch.signal);
+		const unchanged = await points.observe(epoch.signal);
+		expect(unchanged.point).toStrictEqual(proof.point);
+		const transcript = await readFile(path, "utf8");
+		const rewritten = rewrite(transcript, leaf, sibling);
+		expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(transcript) + growth);
+		await writeFile(path, rewritten);
+		await expect(points.observe(epoch.signal)).rejects.toStrictEqual(unavailable("file-changed"));
+	});
 
 	it("checks the persisted ancestry again when the current manager changes an earlier entry in place", async () => {
 		const { manager, flush, savedPoints, epoch } = await fixture();

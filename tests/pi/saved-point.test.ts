@@ -347,9 +347,9 @@ describe("saved Pi point evidence", () => {
 			await expect(observePiSavedPoint(() => manager, nodePiSavedPointIo)).rejects.toMatchObject(failure("malformed"));
 		});
 
-		it("reports a complete file without the active leaf as missing and bounds bytes and entries", async () => {
+		it("reports a complete file without the active leaf as missing", async () => {
 			const { manager, path, flush } = await fixture();
-			const parentId = flush();
+			flush();
 			const original = await readFile(path, "utf8");
 			manager.appendCustomEntry("fixture");
 			await writeFile(path, original);
@@ -357,19 +357,41 @@ describe("saved Pi point evidence", () => {
 				status: "missing",
 				reason: "leaf-not-on-disk",
 			});
-			await appendFile(path, Buffer.alloc(16 * 1024 * 1024));
-			await expect(observePiSavedPoint(() => manager, nodePiSavedPointIo)).rejects.toMatchObject(failure("limit"));
-			const many = Array.from({ length: 32_768 }, (_, index) =>
-				JSON.stringify({
+		});
+
+		it("proves a long branch and its original root after the session grows beyond 16 MiB", async () => {
+			const { manager, path, flush } = await fixture();
+			const root = flush();
+			const saved = await observed(manager);
+			let parentId = root;
+			const rows = Array.from({ length: 32_768 }, (_, index) => {
+				const id = `fixture-${index}`;
+				const entry = {
 					type: "custom",
-					id: `fixture-${index}`,
+					id,
 					parentId,
 					timestamp: "date",
 					customType: "fixture",
-				}),
-			);
-			await writeFile(path, `${original}${many.join("\n")}\n`);
-			await expect(observePiSavedPoint(() => manager, nodePiSavedPointIo)).rejects.toMatchObject(failure("limit"));
+					data: "💡".repeat(128),
+				};
+				parentId = id;
+				return JSON.stringify(entry);
+			});
+			await appendFile(path, `${rows.join("\n")}\n`);
+			const loaded = SessionManager.open(path);
+			const ancestryDigest = createHash("sha256")
+				.update(await readFile(path))
+				.digest("hex");
+			await expect(observed(loaded)).resolves.toStrictEqual({
+				...saved,
+				point: {
+					sessionId: manager.getSessionId(),
+					leafId: parentId,
+					ancestryDigest,
+				},
+			});
+			loaded.branch(root);
+			await expect(observed(loaded)).resolves.toStrictEqual(saved);
 		});
 
 		it("rejects a descriptor without reliable birth identity and closes it", async () => {

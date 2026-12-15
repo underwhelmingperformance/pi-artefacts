@@ -15,8 +15,7 @@ import type {
 	PiSavedPointStat,
 } from "./saved-point-io.ts";
 
-const MAX_BYTES = 16 * 1024 * 1024;
-const MAX_ENTRIES = 32_768;
+const CHUNK_BYTES = 64 * 1024;
 const SESSION_FORMAT = 3;
 
 export type PiSavedPointManager = Readonly<
@@ -41,6 +40,7 @@ interface ExpectedCustomEntry {
 }
 
 interface PiSavedPointOptions {
+	readonly cache?: PiSavedPointCache;
 	/** For final use, pass the original lifecycle's signal, revoked even if the active point returns. */
 	readonly signal?: Readonly<AbortSignal>;
 	/** Cancel the observation without revoking a proof reused by later requests. */
@@ -63,7 +63,6 @@ export class PiSavedPointError extends Error {
 		| "manager-changed"
 		| "malformed"
 		| "mismatch"
-		| "limit"
 		| "io";
 
 	constructor(kind: PiSavedPointError["kind"], options?: Readonly<ErrorOptions>) {
@@ -82,6 +81,7 @@ interface PiHead {
 }
 
 interface CapturedEntry {
+	readonly id: string;
 	readonly entry: ReadonlyDeep<SessionEntry>;
 	readonly parentId: string | null;
 }
@@ -111,40 +111,37 @@ function checkCurrentHead(active: ActiveManager, head: PiHead): void {
 	throw new PiSavedPointError("manager-changed");
 }
 
-function captureAncestry(
-	manager: Pick<PiSavedPointManager, "getEntry">,
-	leafId: string,
-): ReadonlyMap<string, CapturedEntry> {
-	const entries = new Map<string, CapturedEntry>();
+function captureAncestry(manager: Pick<PiSavedPointManager, "getEntry">, leafId: string): readonly CapturedEntry[] {
+	const entries: CapturedEntry[] = [];
+	const seen = new Set<string>();
 	let id: string | null = leafId;
-	// The public getBranch() walk is unbounded, including when a loaded file has a parent cycle.
+	// Pi's getBranch() does not detect parent cycles in loaded files.
 	while (id !== null) {
-		if (entries.size >= MAX_ENTRIES) {
-			throw new PiSavedPointError("limit");
-		}
 		const entry = manager.getEntry(id);
-		if (!entry || entry.id !== id || entries.has(id) || (entry.parentId !== null && !nonempty(entry.parentId))) {
+		if (!entry || entry.id !== id || seen.has(id) || (entry.parentId !== null && !nonempty(entry.parentId))) {
 			throw new PiSavedPointError("malformed");
 		}
 		const { parentId } = entry;
-		entries.set(id, { entry, parentId });
+		seen.add(id);
+		entries.push({ id, entry, parentId });
 		id = parentId;
 	}
-	return entries;
+	return entries.toReversed();
 }
 
-export function boundedPiAncestry(
+export function checkedPiAncestry(
 	manager: Pick<PiSavedPointManager, "getEntry">,
 	leafId: string | null,
 ): readonly ReadonlyDeep<SessionEntry>[] {
 	if (leafId === null) {
 		return [];
 	}
-	return Array.from(captureAncestry(manager, leafId).values(), ({ entry }) => entry).toReversed();
+	return captureAncestry(manager, leafId).map(({ entry }) => entry);
 }
 
-function checkCurrentAncestry(manager: PiSavedPointManager, ancestry: ReadonlyMap<string, CapturedEntry>): void {
-	for (const [id, captured] of ancestry) {
+function checkCurrentAncestry(manager: PiSavedPointManager, ancestry: readonly CapturedEntry[]): void {
+	for (const captured of ancestry) {
+		const { id } = captured;
 		if (
 			manager.getEntry(id) !== captured.entry ||
 			captured.entry.id !== id ||
@@ -192,13 +189,17 @@ export function pinPiSavedPointFile(path: string, io: PiSavedPointIo): PiSavedPo
 	}
 }
 
+function sameFile(actual: PiSavedPointFileIdentity, expected: PiSavedPointFileIdentity): boolean {
+	return (
+		actual.path === expected.path &&
+		actual.dev === expected.dev &&
+		actual.ino === expected.ino &&
+		actual.birthtimeNs === expected.birthtimeNs
+	);
+}
+
 function requireFile(actual: PiSavedPointFileIdentity, expected: PiSavedPointFileIdentity): void {
-	if (
-		actual.path !== expected.path ||
-		actual.dev !== expected.dev ||
-		actual.ino !== expected.ino ||
-		actual.birthtimeNs !== expected.birthtimeNs
-	) {
+	if (!sameFile(actual, expected)) {
 		throw new PiSavedPointError("file-changed");
 	}
 }
@@ -209,10 +210,17 @@ function requireMount(actual: PiSavedPointStat, expected: PiSavedPointStat): voi
 	}
 }
 
+function sameReadStamp(actual: PiSavedPointStat, expected: PiSavedPointStat): boolean {
+	return (
+		actual.mountId === expected.mountId &&
+		actual.size === expected.size &&
+		actual.mtimeNs === expected.mtimeNs &&
+		actual.ctimeNs === expected.ctimeNs
+	);
+}
+
 function requireReadStamp(actual: PiSavedPointStat, expected: PiSavedPointStat): void {
-	requireMount(actual, expected);
-	// Mutable metadata is only a short-lived I/O/fence stamp, never saved file identity.
-	if (actual.size !== expected.size || actual.mtimeNs !== expected.mtimeNs || actual.ctimeNs !== expected.ctimeNs) {
+	if (!sameReadStamp(actual, expected)) {
 		throw new PiSavedPointError("file-changed");
 	}
 }
@@ -240,34 +248,30 @@ function checkFence(
 	checkCancelled(signal);
 }
 
-async function readDescriptor(
+function chunks(
 	descriptor: PiSavedPointDescriptor,
-	expected: PiSavedPointFileIdentity,
-	original: PiSavedPointStat,
+	size: bigint,
 	signal: Readonly<AbortSignal> | undefined,
-): Promise<{ readonly bytes: Uint8Array; readonly file: PiSavedPointFileIdentity; readonly stamp: PiSavedPointStat }> {
-	checkCancelled(signal);
-	const stamp = await descriptor.stat();
-	checkCancelled(signal);
-	const file = fileIdentity(expected.path, stamp);
-	requireFile(file, expected);
-	requireMount(stamp, original);
-	if (stamp.size <= 0n) {
-		throw new PiSavedPointError("malformed");
-	}
-	if (stamp.size > BigInt(MAX_BYTES)) {
-		throw new PiSavedPointError("limit");
-	}
-	const bytes = await descriptor.read(Number(stamp.size));
-	checkCancelled(signal);
-	if (bytes.byteLength !== Number(stamp.size)) {
-		throw new PiSavedPointError("file-changed");
-	}
-	const final = await descriptor.stat();
-	checkCancelled(signal);
-	requireFile(fileIdentity(expected.path, final), file);
-	requireReadStamp(final, stamp);
-	return { bytes, file: Object.freeze(file), stamp };
+): AsyncIterable<Uint8Array> {
+	let remaining = size;
+	return {
+		[Symbol.asyncIterator]: () => ({
+			next: async () => {
+				checkCancelled(signal);
+				const maximum = Math.min(CHUNK_BYTES, Number(remaining + 1n));
+				const value = await descriptor.read(maximum);
+				checkCancelled(signal);
+				if (remaining === 0n && value.byteLength === 0) {
+					return { done: true, value: undefined };
+				}
+				if (value.byteLength === 0 || value.byteLength > maximum || BigInt(value.byteLength) > remaining) {
+					throw new PiSavedPointError("file-changed");
+				}
+				remaining -= BigInt(value.byteLength);
+				return { done: false, value };
+			},
+		}),
+	};
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -333,7 +337,7 @@ function entryShape(row: Readonly<Record<string, unknown>>): boolean {
 	}
 }
 
-/** Compare to bounded disk JSON without invoking the live entry's getters or toJSON hooks. */
+/** Compare with disk JSON without invoking the live entry's getters or toJSON hooks. */
 function matchesDiskJson(live: unknown, disk: unknown): boolean {
 	if (live === disk) {
 		return true;
@@ -384,101 +388,188 @@ function checkedRow(line: string): Readonly<Record<string, unknown>> {
 	return value;
 }
 
-function checkDisk(
-	bytes: Readonly<Uint8Array>,
-	head: PiHead,
-	ancestry: ReadonlyMap<string, CapturedEntry>,
-	expected: ExpectedCustomEntry | undefined,
-): { readonly leaf: ReviewAncestryPoint; readonly recheck: () => void } | undefined {
-	try {
-		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-		let start = text.indexOf("\n");
-		if (start < 0 || !text.endsWith("\n")) {
-			throw new PiSavedPointError("malformed");
-		}
-		const headerLine = text.slice(0, start);
-		const header = checkedRow(headerLine);
-		if (
-			header["type"] !== "session" ||
-			header["version"] !== SESSION_FORMAT ||
-			!nonempty(header["id"]) ||
-			!nonempty(header["timestamp"]) ||
-			!strings(header, "cwd") ||
-			(Object.hasOwn(header, "parentSession") && !strings(header, "parentSession"))
-		) {
-			throw new PiSavedPointError("malformed");
-		}
-		if (header["id"] !== head.sessionId || !matchesDiskJson(head.header, header)) {
-			throw new PiSavedPointError("mismatch");
-		}
-		const digest = createHash("sha256").update(headerLine).update("\n");
-		const seen = new Set<string>();
-		const matched: { readonly live: CapturedEntry; readonly row: Readonly<Record<string, unknown>> }[] = [];
-		let leaf: ReviewAncestryPoint | undefined = undefined;
-		let matchedCustomEntry = expected === undefined;
-		start++;
-		while (start < text.length) {
-			if (seen.size >= MAX_ENTRIES) {
-				throw new PiSavedPointError("limit");
-			}
-			const end = text.indexOf("\n", start);
-			const line = text.slice(start, end);
-			const row = checkedRow(line);
-			const { id, parentId: parent } = row;
-			if (
-				!nonempty(id) ||
-				seen.has(id) ||
-				(parent !== null && (!nonempty(parent) || !seen.has(parent))) ||
-				!nonempty(row["timestamp"]) ||
-				!entryShape(row)
-			) {
-				throw new PiSavedPointError("malformed");
-			}
-			seen.add(id);
-			const live = ancestry.get(id);
-			if (live) {
-				if (parent !== live.parentId || !matchesDiskJson(live.entry, row)) {
-					throw new PiSavedPointError("mismatch");
-				}
-				// Parents precede children, so only matching ancestry rows reach the digest in root-to-leaf order.
-				digest.update(line).update("\n");
-				if (id === head.leafId) {
-					leaf = { leafId: id, ancestryDigest: digest.digest("hex") };
-				}
-				matched.push({ live, row });
-				if (id === expected?.id) {
-					matchedCustomEntry =
-						row["type"] === "custom" &&
-						row["customType"] === expected.customType &&
-						matchesDiskJson(expected.data, row["data"]);
-				}
-			}
-			start = end + 1;
-		}
-		if (matched.length !== ancestry.size || leaf === undefined) {
-			return undefined;
-		}
-		if (!matchedCustomEntry) {
-			throw new PiSavedPointError("mismatch");
-		}
-		return {
-			leaf,
-			recheck: () => {
-				// Pi returns live entry objects; reference equality alone does not recheck their JSON values.
-				if (
-					!matchesDiskJson(head.header, header) ||
-					matched.some(({ live, row }) => !matchesDiskJson(live.entry, row))
-				) {
-					throw new PiSavedPointError("mismatch");
-				}
-			},
-		};
-	} catch (error) {
-		if (error instanceof PiSavedPointError) {
-			throw error;
-		}
-		throw new PiSavedPointError("malformed", { cause: errorCause(error) });
+interface BranchSnapshot {
+	readonly fileDigest: string;
+	readonly header: Readonly<Record<string, unknown>>;
+	readonly entries: ReadonlyMap<string, Readonly<Record<string, unknown>>>;
+	readonly ancestryDigest: string;
+}
+
+function checkedHeader(line: string): Readonly<Record<string, unknown>> {
+	const header = checkedRow(line);
+	if (
+		header["type"] !== "session" ||
+		header["version"] !== SESSION_FORMAT ||
+		!nonempty(header["id"]) ||
+		!nonempty(header["timestamp"]) ||
+		!strings(header, "cwd") ||
+		(Object.hasOwn(header, "parentSession") && !strings(header, "parentSession"))
+	) {
+		throw new PiSavedPointError("malformed");
 	}
+	return header;
+}
+
+async function readRows(
+	source: AsyncIterable<Uint8Array>,
+	ancestry: readonly CapturedEntry[],
+): Promise<BranchSnapshot> {
+	const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+	const selected = new Set(ancestry.map(({ id }) => id));
+	const entries = new Map<string, Readonly<Record<string, unknown>>>();
+	const seen = new Set<string>();
+	const digest = createHash("sha256");
+	const fileDigest = createHash("sha256");
+	let header: Readonly<Record<string, unknown>> | undefined = undefined;
+	let partial = "";
+	let endsWithNewline = false;
+	for await (const bytes of source) {
+		fileDigest.update(bytes);
+		endsWithNewline = bytes.at(-1) === 10;
+		try {
+			const text = decoder.decode(bytes, { stream: true });
+			let start = 0;
+			for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n", start)) {
+				const line = partial + text.slice(start, end);
+				start = end + 1;
+				partial = "";
+				if (!header) {
+					header = checkedHeader(line);
+					digest.update(line).update("\n");
+					continue;
+				}
+				const row = checkedRow(line);
+				const { id, parentId } = row;
+				if (
+					!nonempty(id) ||
+					seen.has(id) ||
+					(parentId !== null && (!nonempty(parentId) || !seen.has(parentId))) ||
+					!nonempty(row["timestamp"]) ||
+					!entryShape(row)
+				) {
+					throw new PiSavedPointError("malformed");
+				}
+				seen.add(id);
+				if (selected.has(id)) {
+					entries.set(id, row);
+					digest.update(line).update("\n");
+				}
+			}
+			partial += text.slice(start);
+		} catch (error) {
+			if (error instanceof PiSavedPointError) {
+				throw error;
+			}
+			throw new PiSavedPointError("malformed", { cause: errorCause(error) });
+		}
+	}
+	if (!header || !endsWithNewline) {
+		throw new PiSavedPointError("malformed");
+	}
+	return { header, entries, ancestryDigest: digest.digest("hex"), fileDigest: fileDigest.digest("hex") };
+}
+
+interface SavedBranch {
+	readonly file: PiSavedPointFileIdentity;
+	readonly stamp: PiSavedPointStat;
+	readonly snapshot: BranchSnapshot;
+}
+
+async function hashFile(source: AsyncIterable<Uint8Array>): Promise<string> {
+	const digest = createHash("sha256");
+	for await (const bytes of source) {
+		digest.update(bytes);
+	}
+	return digest.digest("hex");
+}
+
+export class PiSavedPointCache {
+	#current: SavedBranch | undefined;
+
+	async read(
+		descriptor: PiSavedPointDescriptor,
+		expected: PiSavedPointFileIdentity,
+		original: PiSavedPointStat,
+		ancestry: readonly CapturedEntry[],
+		signal: Readonly<AbortSignal> | undefined,
+	): Promise<SavedBranch> {
+		checkCancelled(signal);
+		const stamp = await descriptor.stat();
+		checkCancelled(signal);
+		const file = Object.freeze(fileIdentity(expected.path, stamp));
+		requireFile(file, expected);
+		requireMount(stamp, original);
+		if (stamp.size <= 0n) {
+			throw new PiSavedPointError("malformed");
+		}
+		const source = chunks(descriptor, stamp.size, signal);
+		const snapshot = await this.#snapshot(source, file, stamp, ancestry);
+		const final = await descriptor.stat();
+		checkCancelled(signal);
+		requireFile(fileIdentity(expected.path, final), file);
+		requireReadStamp(final, stamp);
+		this.#current = { file, stamp, snapshot };
+		return this.#current;
+	}
+
+	async #snapshot(
+		source: AsyncIterable<Uint8Array>,
+		file: PiSavedPointFileIdentity,
+		stamp: PiSavedPointStat,
+		ancestry: readonly CapturedEntry[],
+	): Promise<BranchSnapshot> {
+		const current = this.#current;
+		if (
+			!current ||
+			!sameFile(current.file, file) ||
+			!sameReadStamp(current.stamp, stamp) ||
+			current.snapshot.entries.size !== ancestry.length ||
+			ancestry.some(({ id }) => !current.snapshot.entries.has(id))
+		) {
+			return readRows(source, ancestry);
+		}
+		// Rewriting a sibling can duplicate an ID from this branch without changing the file stamps.
+		if ((await hashFile(source)) !== current.snapshot.fileDigest) {
+			this.#current = undefined;
+			throw new PiSavedPointError("file-changed");
+		}
+		return current.snapshot;
+	}
+}
+
+function checkSnapshot(snapshot: BranchSnapshot, head: PiHead, ancestry: readonly CapturedEntry[]): void {
+	if (snapshot.header["id"] !== head.sessionId || !matchesDiskJson(head.header, snapshot.header)) {
+		throw new PiSavedPointError("mismatch");
+	}
+	for (const { id, entry } of ancestry) {
+		const row = snapshot.entries.get(id);
+		if (row && !matchesDiskJson(entry, row)) {
+			throw new PiSavedPointError("mismatch");
+		}
+	}
+}
+
+function checkDisk(
+	snapshot: BranchSnapshot,
+	head: PiHead,
+	ancestry: readonly CapturedEntry[],
+	expected: ExpectedCustomEntry | undefined,
+): ReviewAncestryPoint | undefined {
+	checkSnapshot(snapshot, head, ancestry);
+	if (snapshot.entries.size !== ancestry.length) {
+		return undefined;
+	}
+	if (expected) {
+		const row = snapshot.entries.get(expected.id);
+		if (
+			row?.["type"] !== "custom" ||
+			row["customType"] !== expected.customType ||
+			!matchesDiskJson(expected.data, row["data"])
+		) {
+			throw new PiSavedPointError("mismatch");
+		}
+	}
+	return { leafId: head.leafId, ancestryDigest: snapshot.ancestryDigest };
 }
 
 async function inspectOriginal(
@@ -538,7 +629,7 @@ export async function observePiSavedPoint(
 			throw new PiSavedPointError("unsafe-path");
 		}
 		const ancestry = captureAncestry(manager, leafId);
-		const leaf = ancestry.get(leafId)?.entry;
+		const leaf = ancestry.at(-1)?.entry;
 		const header = manager.getHeader();
 		if (!leaf || !header) {
 			throw new PiSavedPointError("malformed");
@@ -559,13 +650,14 @@ export async function observePiSavedPoint(
 			requireFile(original, options.expectedFile);
 		}
 		const descriptor = await io.open(path);
-		const { bytes, file, stamp } = await withClosedHandle(descriptor, () =>
-			readDescriptor(descriptor, original, named.stat, signal),
+		const cache = options.cache ?? new PiSavedPointCache();
+		const { snapshot, file, stamp } = await withClosedHandle(descriptor, () =>
+			cache.read(descriptor, original, named.stat, ancestry, signal),
 		);
 		checkCancelled(signal);
 		checkCurrentHead(active, head);
 		checkCurrentAncestry(manager, ancestry);
-		const disk = checkDisk(bytes, head, ancestry, options.expectedCustomEntry);
+		const disk = checkDisk(snapshot, head, ancestry, options.expectedCustomEntry);
 		checkFence(active, head, file, stamp, io, signal);
 		if (disk === undefined) {
 			return { status: "missing", reason: "leaf-not-on-disk" };
@@ -574,13 +666,13 @@ export async function observePiSavedPoint(
 			evidence: Object.freeze({
 				status: "observed",
 				file,
-				point: Object.freeze({ sessionId: head.sessionId, ...disk.leaf }),
+				point: Object.freeze({ sessionId: head.sessionId, ...disk }),
 			}),
 			recheck: (): undefined => {
 				try {
 					checkFence(active, head, file, stamp, io, lifetime);
 					checkCurrentAncestry(manager, ancestry);
-					disk.recheck();
+					checkSnapshot(snapshot, head, ancestry);
 					checkCancelled(lifetime);
 				} catch (error) {
 					throw savedPointIoFailure(error);
