@@ -6,6 +6,7 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import type {
 	ArtefactId,
 	BindingSnapshot,
+	DraftId,
 	Generation,
 	Page,
 	RegistryStatus,
@@ -22,6 +23,12 @@ import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { bindingCreateOwner, BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import type { BindingCreateRecord } from "../domain/binding-create.ts";
 import { compareCapturePaths, parseCaptureInventory } from "../domain/capture-inventory.ts";
+import {
+	copyAttachmentOwner,
+	CopyAttachmentConflictError,
+	decodeCopyAttachmentRecord,
+} from "../domain/copy-attachment.ts";
+import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import {
 	committedOperation,
@@ -44,6 +51,12 @@ import type {
 	PublicationRecord,
 	StoredPublicationRecord,
 } from "../domain/publication.ts";
+import {
+	attachmentOwner,
+	decodeReferenceAttachmentRecord,
+	ReferenceAttachmentConflictError,
+} from "../domain/reference-attachment.ts";
+import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import {
@@ -59,6 +72,7 @@ import type {
 	StorageIdentity,
 	StorageModelLimits,
 } from "../domain/storage-model.ts";
+import { isCopyAttachment, isReferenceAttachment } from "../domain/stored-operation.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause } from "./errors.ts";
@@ -101,7 +115,9 @@ type ProposedPublication = Pick<
 		  }
 	);
 
-type Receipt = StoredPublicationRecord | BindingCheckoutRecord | BindingCreateRecord;
+type Creation = BindingCreateRecord | CopyAttachmentRecord;
+type NewBinding = Creation | ReferenceAttachmentRecord;
+type Receipt = StoredPublicationRecord | BindingCheckoutRecord | NewBinding;
 
 interface StoredReceipt {
 	readonly record: Receipt;
@@ -131,17 +147,19 @@ const schema = `
 		store_id TEXT AS (json_extract(receipt, '$.operation.storageId')) NOT NULL REFERENCES store(id),
 		session_id TEXT AS (json_extract(receipt, '$.operation.sessionId')) NOT NULL,
 		consumer_id TEXT AS (json_extract(receipt, '$.operation.consumerId')) NOT NULL,
-		kind TEXT AS (json_extract(receipt, '$.kind')) NOT NULL CHECK (kind IN ('publish', 'checkout', 'create')),
-		artefact TEXT AS (CASE kind
-			WHEN 'create' THEN json_extract(receipt, '$.result.binding.artefactId')
-			ELSE json_extract(receipt, '$.result.version.ref.artefactId')
+		kind TEXT AS (json_extract(receipt, '$.kind')) NOT NULL CHECK (kind IN ('publish', 'checkout', 'create', 'attach')),
+		artefact TEXT AS (CASE
+			WHEN kind = 'publish' THEN json_extract(receipt, '$.result.version.ref.artefactId')
+			WHEN kind = 'create' OR (kind = 'attach' AND json_extract(receipt, '$.request.mode') = 'copy')
+				THEN json_extract(receipt, '$.result.binding.artefactId')
 		END),
 		version INTEGER AS (json_extract(receipt, '$.result.version.ref.version')) CHECK (version > 0),
-		binding TEXT AS (CASE kind
-			WHEN 'create' THEN json_extract(receipt, '$.result.binding.id')
+		binding TEXT AS (CASE
+			WHEN kind IN ('create', 'attach') THEN json_extract(receipt, '$.result.binding.id')
 			ELSE json_extract(receipt, '$.origin.bindingId')
 		END) NOT NULL,
-		generation TEXT AS (json_extract(receipt, '$.origin.bindingGeneration')) CHECK ((generation IS NULL) = (kind = 'create')),
+		generation TEXT AS (json_extract(receipt, '$.origin.bindingGeneration'))
+			CHECK ((generation IS NULL) = (kind IN ('create', 'attach'))),
 		successor TEXT AS (CASE kind
 			WHEN 'publish' THEN json_extract(receipt, '$.result.successorBinding.generation')
 			ELSE json_extract(receipt, '$.result.binding.generation')
@@ -161,6 +179,7 @@ const schema = `
 		CHECK (CASE kind
 			WHEN 'publish' THEN artefact IS NOT NULL AND version IS NOT NULL
 			WHEN 'create' THEN artefact IS NOT NULL AND version IS NULL AND state IN ('reserved', 'committed')
+			WHEN 'attach' THEN version IS NULL AND state IN ('reserved', 'committed')
 			WHEN 'checkout' THEN artefact IS NULL AND version IS NULL AND state IN ('reserved', 'committed')
 		END),
 		UNIQUE (successor),
@@ -168,10 +187,10 @@ const schema = `
 	) STRICT;
 	CREATE VIEW IF NOT EXISTS publication AS SELECT * FROM operation WHERE kind = 'publish';
 	CREATE UNIQUE INDEX IF NOT EXISTS reserved_version ON operation(artefact, version);
-	CREATE UNIQUE INDEX IF NOT EXISTS created_binding ON operation(binding) WHERE kind = 'create';
-	CREATE UNIQUE INDEX IF NOT EXISTS created_artefact ON operation(artefact) WHERE kind = 'create';
+	CREATE UNIQUE INDEX IF NOT EXISTS created_binding ON operation(binding) WHERE kind IN ('create', 'attach');
+	CREATE UNIQUE INDEX IF NOT EXISTS created_artefact ON operation(artefact) WHERE kind IN ('create', 'attach');
 	CREATE INDEX IF NOT EXISTS catalogue_entry ON operation(artefact, version)
-		WHERE state = 'committed' AND kind IN ('create', 'publish');
+		WHERE state = 'committed' AND artefact IS NOT NULL;
 	CREATE INDEX IF NOT EXISTS published_version ON operation(artefact, version)
 		WHERE kind = 'publish' AND state = 'committed';
 	CREATE INDEX IF NOT EXISTS operation_scope ON operation(session_id, consumer_id, operation_key);
@@ -211,6 +230,16 @@ const schema = `
 	END;
 `;
 
+function draftOwner(issuer: NewBinding | BindingCheckoutRecord) {
+	if (issuer.kind === "create") {
+		return bindingCreateOwner(issuer);
+	}
+	if (issuer.kind === "checkout") {
+		return checkoutOwner(issuer);
+	}
+	return isCopyAttachment(issuer) ? copyAttachmentOwner(issuer) : attachmentOwner(issuer);
+}
+
 function checksum(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
 }
@@ -231,7 +260,18 @@ function invalid(message: string): never {
 	throw new StorageRecordError("SQLite publication", new InputValidationError(message));
 }
 
-function requireCreation(record: StoredPublicationRecord, creation: BindingCreateRecord | undefined): void {
+function bindingConflict(record: NewBinding, kind: "operation" | "origin"): Error {
+	if (record.kind === "create") {
+		return new BindingCreateConflictError(kind);
+	}
+	return isCopyAttachment(record) ? new CopyAttachmentConflictError(kind) : new ReferenceAttachmentConflictError(kind);
+}
+
+function workspace(record: NewBinding): string {
+	return record.kind === "create" ? record.result.initialArtefact.workspaceId : record.workspaceId;
+}
+
+function requireCreation(record: StoredPublicationRecord, creation: Creation | undefined): void {
 	const metadata = record.initialArtefact;
 	const owner = record.draftSource?.birthOwner;
 	if (!metadata) {
@@ -362,6 +402,18 @@ export class SqlitePublications {
 			if (value.kind === "checkout") {
 				return decodeBindingCheckoutRecord(value);
 			}
+			if (value.kind === "attach") {
+				if (
+					"request" in value &&
+					typeof value.request === "object" &&
+					value.request !== null &&
+					"mode" in value.request &&
+					value.request.mode === "copy"
+				) {
+					return this.#decodeCopy(value);
+				}
+				return decodeReferenceAttachmentRecord(value);
+			}
 			if (value.kind === "create") {
 				return decodeBindingCreateRecord(value);
 			}
@@ -369,18 +421,27 @@ export class SqlitePublications {
 		return decodeStoredPublicationRecord(value, undefined, this.#limits);
 	}
 
-	#creation(binding: BindingSnapshot): BindingCreateRecord | undefined {
+	#decodeCopy(value: unknown): CopyAttachmentRecord {
+		const { files, versionBytes } = this.#limits;
+		return decodeCopyAttachmentRecord(value, undefined, { files, versionBytes });
+	}
+
+	#creation(source: BindingSnapshot | ArtefactId): Creation | undefined {
+		const { condition, values } =
+			typeof source === "string"
+				? { condition: "artefact = ?", values: [source] }
+				: { condition: "artefact = ? OR binding = ?", values: [source.artefactId, source.id] };
 		const row = this.#database
 			.prepare(`
 			SELECT operation_key, receipt, checksum FROM operation
-			WHERE kind = 'create' AND (binding = ? OR artefact = ?)
+			WHERE kind IN ('create', 'attach') AND (${condition})
 		`)
-			.get(binding.id, binding.artefactId);
+			.get(...values);
 		if (!row) {
 			return undefined;
 		}
 		const record = this.#decode(row);
-		if (record.kind !== "create") {
+		if (record.kind !== "create" && !isCopyAttachment(record)) {
 			return invalid("Expected a binding creation");
 		}
 		return record;
@@ -394,22 +455,30 @@ export class SqlitePublications {
 		return record;
 	}
 
-	#requireDraftOwner(record: StoredPublicationRecord): void {
-		const source = record.draftSource;
-		if (!source) {
-			return;
-		}
+	#draftIssuer(id: DraftId): NewBinding | BindingCheckoutRecord | undefined {
 		const row = this.#database
 			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE new_draft = ?")
-			.get(source.request.source.draftId);
+			.get(id);
 		if (!row) {
-			return;
+			return undefined;
 		}
 		const issuer = this.#decode(row);
 		if (issuer.kind === "publish" || issuer.state !== "committed") {
 			return invalid("The draft has no committed owner");
 		}
-		const owner = issuer.kind === "create" ? bindingCreateOwner(issuer) : checkoutOwner(issuer);
+		return issuer;
+	}
+
+	#requireDraftOwner(record: StoredPublicationRecord): void {
+		const source = record.draftSource;
+		if (!source) {
+			return;
+		}
+		const issuer = this.#draftIssuer(source.request.source.draftId);
+		if (!issuer) {
+			return;
+		}
+		const owner = draftOwner(issuer);
 		if (!isDeepStrictEqual(owner, source.birthOwner)) {
 			invalid("The draft owner disagrees with the operation that created the draft");
 		}
@@ -433,7 +502,15 @@ export class SqlitePublications {
 		const row = this.#database
 			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ?")
 			.get(this.#key(operation));
-		return row && this.#decode(row);
+		return row && this.#checkedReceipt(row);
+	}
+
+	#checkedReceipt(row: Row): Receipt {
+		const record = this.#decode(row);
+		if (record.kind === "attach" && record.state === "reserved") {
+			this.#requireAttachmentSource(record);
+		}
+		return record;
 	}
 
 	receipts(limit: number, after?: string, scope?: ReceiptScope): Page<StoredReceipt> {
@@ -471,7 +548,7 @@ export class SqlitePublications {
 			if (typeof bytes !== "number") {
 				return invalid("Missing operation receipt size");
 			}
-			items.push({ record: this.#decode(row), bytes });
+			items.push({ record: this.#checkedReceipt(row), bytes });
 		}
 		return { items };
 	}
@@ -544,9 +621,7 @@ export class SqlitePublications {
 		);
 	}
 
-	#allocationUsed(
-		binding: BindingCreateRecord["result"]["binding"] | BindingCheckoutRecord["result"]["binding"],
-	): boolean {
+	#allocationUsed(binding: NewBinding["result"]["binding"] | BindingCheckoutRecord["result"]["binding"]): boolean {
 		return (
 			this.#generationUsed(binding.generation) ||
 			this.#database
@@ -557,7 +632,9 @@ export class SqlitePublications {
 
 	#requireSource(binding: BindingSnapshot): void {
 		const { id, generation, draft } = binding;
-		const created = this.#database.prepare("SELECT 1 FROM operation WHERE kind = 'create' AND binding = ?").get(id);
+		const created = this.#database
+			.prepare("SELECT 1 FROM operation WHERE kind IN ('create', 'attach') AND binding = ?")
+			.get(id);
 		if (created) {
 			const issued = this.#database
 				.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE successor = ? AND state = 'committed'")
@@ -587,7 +664,7 @@ export class SqlitePublications {
 	}
 
 	#insert(record: Receipt): void {
-		if (record.kind !== "create") {
+		if (record.kind === "publish" || record.kind === "checkout") {
 			this.#requireSource(record.kind === "publish" ? record.binding : record.expectedBinding);
 		}
 		const text = JSON.stringify(record);
@@ -597,52 +674,154 @@ export class SqlitePublications {
 	}
 
 	reserveCreate(input: BindingCreateRecord): BindingCreateRecord {
+		return this.#reserveBinding(decodeBindingCreateRecord(input), (record) => record.kind === "create");
+	}
+
+	reserveReference(input: ReferenceAttachmentRecord): ReferenceAttachmentRecord {
+		return this.#reserveBinding(decodeReferenceAttachmentRecord(input), isReferenceAttachment);
+	}
+
+	reserveCopy(input: CopyAttachmentRecord): CopyAttachmentRecord {
+		const record = this.#decodeCopy(input);
+		if (record.capture) {
+			return invalid("A draft copy must be reserved before capture");
+		}
+		return this.#reserveBinding(record, isCopyAttachment);
+	}
+
+	#reserveBinding<Reservation extends NewBinding>(
+		record: Reservation,
+		matches: (candidate: Receipt) => candidate is Reservation,
+	): Reservation {
 		return this.#transaction("write", () => {
-			const record = decodeBindingCreateRecord(input);
 			if (record.state !== "reserved") {
 				return invalid("Binding creation must begin with a reservation");
 			}
 			const existing = this.read(record.operation);
 			if (existing) {
 				if (
-					existing.kind !== "create" ||
+					!matches(existing) ||
 					existing.requestDigest !== record.requestDigest ||
-					existing.result.initialArtefact.workspaceId !== record.result.initialArtefact.workspaceId
+					workspace(existing) !== workspace(record)
 				) {
-					throw new BindingCreateConflictError("operation");
+					throw bindingConflict(record, "operation");
 				}
 				return existing;
 			}
 			const { id, artefactId } = record.result.binding;
 			if (
 				this.#allocationUsed(record.result.binding) ||
-				this.#database.prepare("SELECT 1 FROM operation WHERE binding = ? OR artefact = ? LIMIT 1").get(id, artefactId)
+				this.#database.prepare("SELECT 1 FROM operation WHERE binding = ? LIMIT 1").get(id) ||
+				(!isReferenceAttachment(record) &&
+					this.#database.prepare("SELECT 1 FROM operation WHERE artefact = ? LIMIT 1").get(artefactId))
 			) {
-				throw new BindingCreateConflictError("operation");
+				throw bindingConflict(record, "operation");
+			}
+			if (record.kind === "attach") {
+				this.#requireAttachmentSource(record);
 			}
 			this.#insert(record);
 			return record;
 		});
 	}
 
+	#requireAttachmentSource(record: ReferenceAttachmentRecord | CopyAttachmentRecord): void {
+		if ("source" in record.request) {
+			const { source } = record.request;
+			const issuer = this.#draftIssuer(source.id);
+			if (!issuer || (issuer.kind !== "create" && !isCopyAttachment(issuer))) {
+				return invalid("Draft inheritance requires a committed creation or copy");
+			}
+			const { format, title, description } = issuer.result.initialArtefact;
+			if (
+				!isDeepStrictEqual(source.birthOwner, draftOwner(issuer)) ||
+				source.format !== format ||
+				source.title !== title ||
+				source.description !== description
+			) {
+				return invalid("Inherited draft metadata disagrees with its origin");
+			}
+			return;
+		}
+		const { ref } = record.request;
+		const source = this.#committedVersion(ref);
+		const head = this.head(ref.artefactId);
+		if (!source || !head) {
+			invalid("Attachment requires a committed source version");
+		}
+		const { version, initialArtefact: initial } = this.#publishedReference(source, head.ref);
+		if (isReferenceAttachment(record)) {
+			return;
+		}
+		const metadata = record.result.initialArtefact;
+		if (
+			metadata.title !== version.title ||
+			metadata.format !== initial.format ||
+			metadata.description !== initial.description
+		) {
+			invalid("Copy metadata disagrees with the published source");
+		}
+	}
+
+	captureCopy(input: CopyAttachmentRecord): CopyAttachmentRecord {
+		const captured = this.#decodeCopy(input);
+		if (captured.state !== "reserved" || !captured.capture) {
+			return invalid("Expected a draft copy reservation with a captured inventory");
+		}
+		return this.#transaction("write", () => {
+			const current = this.read(captured.operation);
+			if (
+				!current ||
+				!isCopyAttachment(current) ||
+				!isDeepStrictEqual({ ...current, capture: current.capture ?? captured.capture }, captured)
+			) {
+				throw new CopyAttachmentConflictError("operation");
+			}
+			if (!current.capture) {
+				this.#update(current, captured);
+			}
+			return captured;
+		});
+	}
+
 	commitCreate(reservation: BindingCreateRecord, authority: Pick<BindingCreateGate, "validate">): BindingCreateRecord {
+		return this.#commitBinding(decodeBindingCreateRecord(reservation), authority);
+	}
+
+	commitReference(
+		reservation: ReferenceAttachmentRecord,
+		authority: Pick<BindingCreateGate, "validate">,
+	): ReferenceAttachmentRecord {
+		return this.#commitBinding(decodeReferenceAttachmentRecord(reservation), authority);
+	}
+
+	commitCopy(reservation: CopyAttachmentRecord, authority: Pick<BindingCreateGate, "validate">): CopyAttachmentRecord {
+		return this.#commitBinding(this.#decodeCopy(reservation), authority);
+	}
+
+	#commitBinding<Reservation extends NewBinding>(
+		expected: Reservation,
+		authority: Pick<BindingCreateGate, "validate">,
+	): Reservation {
 		return this.#transaction("publish", () => {
-			const expected = decodeBindingCreateRecord(reservation);
 			const record = this.read(expected.operation);
 			if (
-				record?.kind !== "create" ||
+				!record ||
 				(record.state === "reserved" && expected.state === "committed") ||
 				!isDeepStrictEqual(record, { ...expected, state: record.state })
 			) {
-				throw new BindingCreateConflictError("operation");
+				throw bindingConflict(expected, "operation");
 			}
+			const next: Reservation = { ...expected, state: "committed" };
 			if (record.state === "committed") {
-				return record;
+				return next;
 			}
-			if (!authority.validate(structuredClone(record.origin))) {
-				throw new BindingCreateConflictError("origin");
+			if (isCopyAttachment(expected) && "source" in expected.request && !expected.capture) {
+				return invalid("Cannot commit a draft copy without a captured inventory");
 			}
-			const next = { ...record, state: "committed" } as const;
+			if (!authority.validate(structuredClone(expected.origin))) {
+				throw bindingConflict(expected, "origin");
+			}
 			this.#update(record, next);
 			return next;
 		});
@@ -699,8 +878,8 @@ export class SqlitePublications {
 			`)
 			.run(text, checksum(text), this.#key(current.operation), current.state);
 		if (result.changes !== 1) {
-			if (current.kind === "create") {
-				throw new BindingCreateConflictError("operation");
+			if (current.kind === "create" || current.kind === "attach") {
+				throw bindingConflict(current, "operation");
 			}
 			throw current.kind === "checkout"
 				? new BindingCheckoutConflictError("operation")
@@ -801,7 +980,7 @@ export class SqlitePublications {
 			.iterate(binding.id, binding.generation, after);
 		for (const row of advances) {
 			const record = this.#decode(row);
-			if (record.kind === "create") {
+			if (record.kind === "create" || record.kind === "attach") {
 				invalid("Binding creation cannot consume a generation");
 			}
 			const { operation, origin } = record;
@@ -964,7 +1143,7 @@ export class SqlitePublications {
 			const rows = this.#database
 				.prepare(`
 				SELECT artefact, count(version) AS versions FROM operation
-				WHERE state = 'committed' AND kind IN ('create', 'publish') AND artefact > ?
+				WHERE state = 'committed' AND artefact > ?
 				GROUP BY artefact ORDER BY artefact LIMIT ?
 			`)
 				.all(after ?? "", limit + 1);
@@ -982,11 +1161,8 @@ export class SqlitePublications {
 		}
 		const id = parsed.value;
 		if (versionCount === 0) {
-			const creation = this.#database
-				.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE kind = 'create' AND artefact = ?")
-				.get(id);
-			const record = creation && this.#decode(creation);
-			if (record?.kind !== "create" || record.state !== "committed") {
+			const record = this.#creation(id);
+			if (record?.state !== "committed") {
 				return invalid("Missing committed creation for unpublished artefact");
 			}
 			return { id, initialArtefact: record.result.initialArtefact, versionCount };

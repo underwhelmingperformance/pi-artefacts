@@ -5,8 +5,11 @@ import { MessageChannel, Worker } from "node:worker_threads";
 
 import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
+import { CopyAttachmentConflictError, decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
+import type { FileInputLimits } from "../domain/owned-files.ts";
 import { parsePublicationScope, PublicationConflictError } from "../domain/publication.ts";
+import { decodeReferenceAttachmentRecord, ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, DEFAULT_STORAGE_MODEL_LIMITS } from "../domain/storage-model.ts";
@@ -100,6 +103,18 @@ function failure(reply: Extract<DatabaseResponse<never>, { status: "failed" }>, 
 		case "create-origin": {
 			return new BindingCreateConflictError("origin", { cause: error });
 		}
+		case "reference-operation": {
+			return new ReferenceAttachmentConflictError("operation", { cause: error });
+		}
+		case "reference-origin": {
+			return new ReferenceAttachmentConflictError("origin", { cause: error });
+		}
+		case "copy-operation": {
+			return new CopyAttachmentConflictError("operation", { cause: error });
+		}
+		case "copy-origin": {
+			return new CopyAttachmentConflictError("origin", { cause: error });
+		}
 		case "checkout-operation": {
 			return new BindingCheckoutConflictError("operation", { cause: error });
 		}
@@ -164,9 +179,11 @@ type Send = <Method extends keyof Queries>(prepare: Prepare<Method>) => Promise<
 
 class PublicationQueries {
 	readonly #send: Send;
+	readonly #limits: FileInputLimits;
 
-	constructor(send: Send) {
+	constructor(send: Send, { files, versionBytes }: FileInputLimits) {
 		this.#send = send;
+		this.#limits = { files, versionBytes };
 	}
 
 	reserve(...args: Queries["reserve"]["args"]): Promise<Result<"reserve">> {
@@ -197,6 +214,41 @@ class PublicationQueries {
 	commitCreate(input: Queries["commitCreate"]["args"][0], gate: CreateAuthority): Promise<Result<"commitCreate">> {
 		return this.#send<"commitCreate">(() => ({
 			query: { method: "commitCreate", args: [decodeBindingCreateRecord(input)] },
+			handler: { kind: "create", gate },
+		}));
+	}
+
+	reserveReference(input: Queries["reserveReference"]["args"][0]): Promise<Result<"reserveReference">> {
+		return this.#send<"reserveReference">(() => ({
+			query: { method: "reserveReference", args: [decodeReferenceAttachmentRecord(input)] },
+		}));
+	}
+
+	commitReference(
+		input: Queries["commitReference"]["args"][0],
+		gate: CreateAuthority,
+	): Promise<Result<"commitReference">> {
+		return this.#send<"commitReference">(() => ({
+			query: { method: "commitReference", args: [decodeReferenceAttachmentRecord(input)] },
+			handler: { kind: "create", gate },
+		}));
+	}
+
+	reserveCopy(input: Queries["reserveCopy"]["args"][0]): Promise<Result<"reserveCopy">> {
+		return this.#send<"reserveCopy">(() => ({
+			query: { method: "reserveCopy", args: [decodeCopyAttachmentRecord(input, undefined, this.#limits)] },
+		}));
+	}
+
+	captureCopy(input: Queries["captureCopy"]["args"][0]): Promise<Result<"captureCopy">> {
+		return this.#send<"captureCopy">(() => ({
+			query: { method: "captureCopy", args: [decodeCopyAttachmentRecord(input, undefined, this.#limits)] },
+		}));
+	}
+
+	commitCopy(input: Queries["commitCopy"]["args"][0], gate: CreateAuthority): Promise<Result<"commitCopy">> {
+		return this.#send<"commitCopy">(() => ({
+			query: { method: "commitCopy", args: [decodeCopyAttachmentRecord(input, undefined, this.#limits)] },
 			handler: { kind: "create", gate },
 		}));
 	}
@@ -299,7 +351,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 	#closed = false;
 	#failure: Error | undefined;
 
-	private constructor(path: string, verify: () => Promise<void>) {
+	private constructor(path: string, verify: () => Promise<void>, limits: FileInputLimits) {
 		super(<Method extends keyof Queries>(prepare: Prepare<Method>) => {
 			try {
 				const { query, handler } = prepare();
@@ -307,7 +359,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 			} catch (error) {
 				return Promise.reject(errorCause(error));
 			}
-		});
+		}, limits);
 		this.#verify = verify;
 		this.#path = path;
 		const script = new URL("dist/node/storage/publication-worker.js", import.meta.resolve("pi-artefacts/package.json"));
@@ -328,6 +380,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 
 	static scoped(
 		signal: Readonly<AbortSignal> | undefined,
+		limits: FileInputLimits,
 		track: <Value>(operation: () => Promise<Value>) => Promise<Value>,
 		connection: () => Promise<PublicationConnection>,
 	): PublicationQueries {
@@ -344,7 +397,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 			} catch (error) {
 				return track(() => Promise.reject(errorCause(error)));
 			}
-		});
+		}, limits);
 	}
 
 	static async open(
@@ -354,7 +407,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		locks: KernelLockProvider = new KernelLocks(),
 	): Promise<PublicationConnection> {
 		const { path, verify } = await admitDatabase(directory, locks);
-		const connection = new PublicationConnection(path, verify);
+		const connection = new PublicationConnection(path, verify, limits);
 		try {
 			await connection.#request<void>({ method: "open", path, identity, limits });
 			await verify();
@@ -406,7 +459,9 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 					denied &&
 					reply.kind !== "generation" &&
 					reply.kind !== "checkout-binding" &&
-					reply.kind !== "create-origin"
+					reply.kind !== "create-origin" &&
+					reply.kind !== "reference-origin" &&
+					reply.kind !== "copy-origin"
 				) {
 					response.reject(
 						new AggregateError([denied, cause], "Publication authority and rollback failed", { cause: denied }),

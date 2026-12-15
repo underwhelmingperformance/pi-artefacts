@@ -5,9 +5,12 @@ import type { MessagePort } from "node:worker_threads";
 import type { BindingSnapshot } from "../api/types.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError } from "../domain/binding-create.ts";
+import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { PublicationConflictError } from "../domain/publication.ts";
+import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
+import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause } from "./errors.ts";
 import { PublicationCursorError } from "./publication-pages.ts";
 import type { Approval, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
@@ -35,6 +38,10 @@ function authority(
 			return approved(port, { status: "authorise", origin, binding }) ? binding : undefined;
 		},
 	};
+}
+
+function createAuthority(port: Readonly<MessagePort>): Pick<BindingCreateGate, "validate"> {
+	return { validate: (origin) => approved(port, { status: "create", origin }) };
 }
 
 function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
@@ -87,10 +94,23 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 		case "reserveCreate": {
 			return store.reserveCreate(...query.args);
 		}
+		case "reserveReference": {
+			return store.reserveReference(...query.args);
+		}
+		case "reserveCopy": {
+			return store.reserveCopy(...query.args);
+		}
+		case "captureCopy": {
+			return store.captureCopy(...query.args);
+		}
 		case "commitCreate": {
-			return store.commitCreate(query.args[0], {
-				validate: (origin) => approved(port, { status: "create", origin }),
-			});
+			return store.commitCreate(query.args[0], createAuthority(port));
+		}
+		case "commitReference": {
+			return store.commitReference(query.args[0], createAuthority(port));
+		}
+		case "commitCopy": {
+			return store.commitCopy(query.args[0], createAuthority(port));
 		}
 		case "reserveCheckout": {
 			return store.reserveCheckout(...query.args);
@@ -122,6 +142,12 @@ function failed(error: Readonly<Error>): DatabaseResponse<never> {
 	}
 	if (error instanceof BindingCreateConflictError) {
 		return { status: "failed", kind: `create-${error.kind}`, error };
+	}
+	if (error instanceof ReferenceAttachmentConflictError) {
+		return { status: "failed", kind: `reference-${error.kind}`, error };
+	}
+	if (error instanceof CopyAttachmentConflictError) {
+		return { status: "failed", kind: `copy-${error.kind}`, error };
 	}
 	if (error instanceof PublicationConflictError) {
 		return { status: "failed", kind: error.kind, error };

@@ -11,7 +11,7 @@ import type { SqlitePublications } from "./sqlite-publications.ts";
 export type Queries = {
 	[Method in keyof SqlitePublications]: {
 		readonly method: Method;
-		readonly args: Method extends "commit" | "commitCheckout" | "commitCreate"
+		readonly args: Method extends "commit" | "commitCheckout" | "commitCreate" | "commitReference" | "commitCopy"
 			? readonly [Parameters<SqlitePublications[Method]>[0]]
 			: Readonly<Parameters<SqlitePublications[Method]>>;
 	};
@@ -60,6 +60,10 @@ export type DatabaseResponse<Result> =
 				| "checkout-binding"
 				| "create-operation"
 				| "create-origin"
+				| "reference-operation"
+				| "reference-origin"
+				| "copy-operation"
+				| "copy-origin"
 				| "record"
 				| "cursor"
 				| "publication-cursor"

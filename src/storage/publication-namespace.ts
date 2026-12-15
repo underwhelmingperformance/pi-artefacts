@@ -4,23 +4,20 @@ import { basename, join } from "node:path";
 
 import type { BindingSnapshot, OperationOrigin, VersionInfo } from "../api/types.ts";
 import { decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
-import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { decodeBindingCreateRecord } from "../domain/binding-create.ts";
-import type { BindingCreateRecord } from "../domain/binding-create.ts";
 import { bindCaptureCleanupProposal, decodeCaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import type { CaptureCleanupProposal, CaptureCleanupRecord, PendingCaptureCleanup } from "../domain/capture-cleanup.ts";
 import { decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
-import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { dataFields, fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { decodeStoredPublicationRecord, PublicationConflictError } from "../domain/publication.ts";
 import type { StoredPublicationRecord } from "../domain/publication.ts";
 import { decodeReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
-import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { ArtefactManifest, OperationKey } from "../domain/storage-model.ts";
+import type { StoredOperation } from "../domain/stored-operation.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicFileIo } from "./atomic-file-io.ts";
 import type { AtomicFileHandle, AtomicFileIo } from "./atomic-file-io.ts";
@@ -39,21 +36,8 @@ export interface CommittedPredecessor {
 	readonly origin: OperationOrigin;
 }
 
-export type StoredOperation =
-	| StoredPublicationRecord
-	| BindingCreateRecord
-	| ReferenceAttachmentRecord
-	| CopyAttachmentRecord
-	| BindingCheckoutRecord
-	| CaptureCleanupRecord;
-
-export function isReferenceAttachment(record: StoredOperation): record is ReferenceAttachmentRecord {
-	return record.kind === "attach" && record.request.mode === "reference";
-}
-
-export function isCopyAttachment(record: StoredOperation): record is CopyAttachmentRecord {
-	return record.kind === "attach" && record.request.mode === "copy";
-}
+export { isCopyAttachment, isReferenceAttachment } from "../domain/stored-operation.ts";
+export type { StoredOperation } from "../domain/stored-operation.ts";
 
 const captureCleanupStagePrefix = ".capture-cleanup-";
 const captureCleanupStageSuffix = ".tmp";

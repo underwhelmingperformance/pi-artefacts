@@ -15,6 +15,11 @@ import type { BindingSnapshot, OperationOrigin, VersionInfo } from "../../src/ap
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { BindingCreateConflictError, ownBindingCreate } from "../../src/domain/binding-create.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import {
+	CopyAttachmentConflictError,
+	ownCopyAttachment,
+	ownDraftCopyAttachment,
+} from "../../src/domain/copy-attachment.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
@@ -26,6 +31,7 @@ import {
 	PublicationConflictError,
 } from "../../src/domain/publication.ts";
 import type { StoredPublicationRecord } from "../../src/domain/publication.ts";
+import { ownReferenceAttachment, ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import {
 	DEFAULT_STORAGE_MODEL_LIMITS,
@@ -40,7 +46,7 @@ import type { CommittedPredecessor } from "../../src/storage/publication-namespa
 import { PublicationCursorError } from "../../src/storage/publication-pages.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
-import { binding, identity as fixture } from "../domain/storage-model-fixtures.ts";
+import { allocation, binding, identity as fixture } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
 import { createInput } from "./binding-create-fixtures.ts";
 import { draftId, draftOwner } from "./draft-fixtures.ts";
@@ -69,9 +75,10 @@ function proposal(current: BindingSnapshot = binding, base = current.selectedVer
 	const owned = ownPublication(
 		{
 			...input,
-			origin: { ...input.origin, bindingGeneration: current.generation },
+			origin: { ...input.origin, bindingId: current.id, bindingGeneration: current.generation },
 			request: {
 				...input.request,
+				bindingId: current.id,
 				expectedBindingGeneration: current.generation,
 				...(appData === undefined ? {} : { appData }),
 				...(base === undefined ? {} : { base_version: base }),
@@ -130,6 +137,46 @@ function createProposal({ id, artefactId }: Pick<BindingSnapshot, "id" | "artefa
 			initialArtefact: publicationInput().initialArtefact,
 		},
 	} as const;
+}
+
+function referenceProposal() {
+	const { ref } = allocation;
+	const request = { mode: "reference", feedback: "pi", ref };
+	const input = ownReferenceAttachment({ ...createInput(), request }, identity.storageId);
+	const { result } = createProposal({
+		id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+		artefactId: ref.artefactId,
+	});
+	return {
+		...input,
+		schemaVersion: 1,
+		kind: "attach",
+		state: "reserved",
+		result: {
+			binding: { ...result.binding, selectedVersion: ref, draft: { ...result.binding.draft, sourceVersion: ref } },
+		},
+	} as const;
+}
+
+function copyProposal(source: "draft" | "published") {
+	const { result } = createProposal({
+		id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+		artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+	});
+	const { format, title, description } = result.initialArtefact;
+	const draft = { kind: "draft", id: draftId, birthOwner: draftOwner, format, title, description };
+	const request = { mode: "copy", feedback: "pi" };
+	const input =
+		source === "draft"
+			? ownDraftCopyAttachment({ ...createInput(), request: { ...request, source: draft } }, identity.storageId)
+			: ownCopyAttachment({ ...createInput(), request: { ...request, ref: allocation.ref } }, identity.storageId);
+	return { ...input, schemaVersion: 1, kind: "attach", state: "reserved", result } as const;
+}
+
+function draftCreation() {
+	const next = createProposal();
+	const { reservation } = draftProposal("/draft/files");
+	return { ...next, result: { ...next.result, binding: reservation.binding } };
 }
 
 function checkoutProposal(expectedBinding: BindingSnapshot, anchorEntryId = "anchor") {
@@ -1120,6 +1167,218 @@ describe("binding creation in SQLite", () => {
 		await expect(operations.writer.reserveCreate({ ...input, operation })).rejects.toStrictEqual(
 			new BindingCreateConflictError("operation"),
 		);
+	});
+});
+
+describe("binding attachments in SQLite", () => {
+	const gate = { revision: 1, signal: undefined, validate: () => true };
+	const denied = { ...gate, validate: () => false };
+	const capture = parseCaptureInventory([{ path: "index.html", bytes: 10, sha256: "a".repeat(64) }]);
+
+	it("reports a malformed stored attachment request as a storage error", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		publish(store, proposal());
+		const reference = store.reserveReference(referenceProposal());
+		const changed = JSON.stringify({ ...reference, request: false });
+		database
+			.prepare("UPDATE operation SET receipt = ?, checksum = ? WHERE kind = 'attach'")
+			.run(changed, createHash("sha256").update(changed).digest("hex"));
+		expect(() => store.read(reference.operation)).toThrow(StorageRecordError);
+	});
+
+	it("rejects attachments to a pending version", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		store.reserve(proposal());
+		expect(() => store.reserveReference(referenceProposal())).toThrow(StorageRecordError);
+		expect(() => store.reserveCopy(copyProposal("published"))).toThrow(StorageRecordError);
+	});
+
+	it("keeps the original reference binding and origin across retries", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer } = await competitors(resources);
+		const reference = referenceProposal();
+		const reserved = await writer.reserveReference(reference);
+		const retry = { ...referenceProposal(), operation: reference.operation };
+		expect([reserved, await writer.reserveReference(retry)]).toStrictEqual([reference, reference]);
+		await expect(writer.commitReference(retry, gate)).rejects.toStrictEqual(
+			new ReferenceAttachmentConflictError("operation"),
+		);
+		await expect(writer.commitReference(reserved, denied)).rejects.toStrictEqual(
+			new ReferenceAttachmentConflictError("origin"),
+		);
+		const committed = { ...reserved, state: "committed" };
+		await expect(writer.commitReference(reserved, gate)).resolves.toStrictEqual(committed);
+		await expect(writer.commitReference(reserved, denied)).resolves.toStrictEqual(committed);
+	});
+
+	it("publishes from a new reference binding without adding a catalogue entry", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, prior } = await competitors(resources);
+		const reserved = await writer.reserveReference(referenceProposal());
+		const next = proposal(reserved.result.binding);
+		await expect(writer.reserve(next)).rejects.toThrow(StorageRecordError);
+		await writer.commitReference(reserved, gate);
+		await expect(writer.catalogue(10)).resolves.toStrictEqual({
+			items: [
+				{
+					id: binding.artefactId,
+					initialArtefact: publicationInput().initialArtefact,
+					versionCount: 1,
+					head: prior.result.version,
+				},
+			],
+		});
+		const branch = new Branch();
+		branch.binding = reserved.result.binding;
+		const publication = await writer.capture(await writer.reserve(next), next.version);
+		await expect(writer.commit(publication, branch)).resolves.toStrictEqual({ ...publication, state: "committed" });
+	});
+
+	it("reserves the operation and artefact ID across copy retries", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer } = await competitors(resources);
+		const copy = copyProposal("published");
+		const reserved = await writer.reserveCopy(copy);
+		const create = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: copy.result.binding.artefactId,
+		});
+		await expect(writer.reserveCreate(create)).rejects.toStrictEqual(new BindingCreateConflictError("operation"));
+		await expect(writer.reserveReference({ ...referenceProposal(), operation: copy.operation })).rejects.toStrictEqual(
+			new ReferenceAttachmentConflictError("operation"),
+		);
+		await expect(writer.commitCopy(reserved, denied)).rejects.toStrictEqual(new CopyAttachmentConflictError("origin"));
+		const committed = { ...copy, state: "committed" };
+		await expect(writer.commitCopy(reserved, gate)).resolves.toStrictEqual(committed);
+		await expect(
+			writer.reserveCopy({ ...copyProposal("published"), operation: copy.operation }),
+		).resolves.toStrictEqual(committed);
+	});
+
+	it("checks the source metadata at copy and first publication", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer } = await competitors(resources);
+		const copy = copyProposal("published");
+		const { initialArtefact, binding: copied } = copy.result;
+		const changed = { ...copy.result, initialArtefact: { ...initialArtefact, title: "Other" } };
+		await expect(writer.reserveCopy({ ...copy, result: changed })).rejects.toThrow(StorageRecordError);
+		await writer.commitCopy(await writer.reserveCopy(copy), gate);
+		const first = proposal(copied);
+		await expect(writer.reserve({ ...first, initialArtefact: changed.initialArtefact })).rejects.toThrow(
+			StorageRecordError,
+		);
+		const branch = new Branch();
+		branch.binding = copied;
+		const publication = await writer.capture(await writer.reserve(first), first.version);
+		await expect(writer.commit(publication, branch)).resolves.toStrictEqual({ ...publication, state: "committed" });
+		await expect(writer.head(copied.artefactId)).resolves.toStrictEqual({
+			...first.version,
+			ref: { artefactId: copied.artefactId, version: 1 },
+		});
+	});
+
+	it("rechecks a pending reference when its publication disappears", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		publish(store, proposal());
+		const ref = store.reserveReference(referenceProposal());
+		database.exec("DELETE FROM operation WHERE kind = 'publish'");
+		expect(() => store.reserveReference(ref)).toThrow(StorageRecordError);
+		expect(() => store.commitReference(ref, gate)).toThrow(StorageRecordError);
+	});
+
+	it("rechecks a pending draft copy before capture and commitment", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		store.commitCreate(store.reserveCreate(draftCreation()), gate);
+		const copy = store.reserveCopy(copyProposal("draft"));
+		const other = store.reserveCopy(copyProposal("draft"));
+		const captured = store.captureCopy({ ...copy, capture });
+		database.exec("DELETE FROM operation WHERE kind = 'create'");
+		expect(() => store.captureCopy({ ...other, capture })).toThrow(StorageRecordError);
+		expect(() => store.commitCopy(captured, gate)).toThrow(StorageRecordError);
+	});
+
+	it("requires the committed source of an inherited draft", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const copy = copyProposal("draft");
+		expect(() => store.reserveCopy(copy)).toThrow(StorageRecordError);
+		const original = store.reserveCreate(draftCreation());
+		expect(() => store.reserveCopy(copy)).toThrow(StorageRecordError);
+		store.commitCreate(original, gate);
+		expect(store.reserveCopy(copy)).toStrictEqual(copy);
+	});
+
+	it.each(["generation", "title"] as const)("checks the inherited draft's %s against its creation", (field) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const create = draftCreation();
+		const { result } = create;
+		const changes = {
+			generation: { ...result, binding: { ...result.binding, generation: createProposal().result.binding.generation } },
+			title: { ...result, initialArtefact: { ...result.initialArtefact, title: "Different" } },
+		};
+		const input = createInput();
+		const request = { ...input.request, title: changes[field].initialArtefact.title };
+		const { requestDigest } = ownBindingCreate({ ...input, request }, identity.storageId);
+		const original = store.reserveCreate({ ...create, requestDigest, result: changes[field] });
+		store.commitCreate(original, gate);
+		const copy = copyProposal("draft");
+		expect(() => store.reserveCopy(copy)).toThrow(StorageRecordError);
+		expect(store.read(copy.operation)).toBeUndefined();
+	});
+
+	it("requires a separate capture before committing a draft copy", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-copy-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const copy = copyProposal("draft");
+		await using writer = await PublicationConnection.open(directory, identity);
+		const source = await writer.commitCreate(await writer.reserveCreate(draftCreation()), gate);
+		await expect(writer.reserveCopy({ ...copy, capture })).rejects.toThrow(StorageRecordError);
+		await expect(writer.reserveCopy(copy)).resolves.toStrictEqual(copy);
+		await expect(writer.commitCopy(copy, gate)).rejects.toThrow(StorageRecordError);
+		await expect(writer.commitCopy({ ...copy, capture }, gate)).rejects.toStrictEqual(
+			new CopyAttachmentConflictError("operation"),
+		);
+		await expect(writer.catalogue(10)).resolves.toStrictEqual({
+			items: [
+				{ id: source.result.binding.artefactId, initialArtefact: source.result.initialArtefact, versionCount: 0 },
+			],
+		});
+	});
+
+	it("recovers the original captured inventory after reopening", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-copy-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const copy = copyProposal("draft");
+		const captured = { ...copy, capture };
+		const source = draftCreation();
+		{
+			await using writer = await PublicationConnection.open(directory, identity);
+			await writer.commitCreate(await writer.reserveCreate(source), gate);
+			await writer.reserveCopy(copy);
+			await writer.captureCopy(captured);
+		}
+		await using writer = await PublicationConnection.open(directory, identity);
+		await expect(writer.reserveCopy(copy)).resolves.toStrictEqual(captured);
+		await expect(writer.captureCopy(captured)).resolves.toStrictEqual(captured);
+		const other = parseCaptureInventory([{ path: "index.html", bytes: 11, sha256: "b".repeat(64) }]);
+		await expect(writer.captureCopy({ ...copy, capture: other })).rejects.toStrictEqual(
+			new CopyAttachmentConflictError("operation"),
+		);
+		await expect(writer.commitCopy(captured, gate)).resolves.toStrictEqual({ ...captured, state: "committed" });
+		await expect(writer.catalogue(10)).resolves.toStrictEqual({
+			items: [copy, source]
+				.map(({ result }) => ({
+					id: result.binding.artefactId,
+					initialArtefact: result.initialArtefact,
+					versionCount: 0,
+				}))
+				.toSorted((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id))),
+		});
 	});
 });
 
