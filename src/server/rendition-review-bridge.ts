@@ -325,7 +325,7 @@ export const renditionReviewBridge = String.raw`(() => {
 	}
 	function updatePickViewport(data) {
 		const clip = checkedClip(data.clip);
-		if (typeof data.viewport !== 'string' || !/^\d{1,8}:\d{1,8}$/.test(data.viewport) || (data.clip !== null && !clip) ||
+		if (typeof data.viewport !== 'string' || !/^\d{1,8}:\d{1,8}$/.test(data.viewport) || (data.clip !== 'outside' && !clip) ||
 			!Array.isArray(data.origin) || data.origin.length !== 2 || !data.origin.every(bounded) ||
 			!Number.isSafeInteger(data.revision) || data.revision <= (pickViewport?.revision ?? pick)) return;
 		pickViewport = { key: data.viewport, clip, origin: data.origin, revision: data.revision };

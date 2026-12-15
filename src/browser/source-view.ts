@@ -50,7 +50,7 @@ function isUnmodifiedPrimaryClick(event: Pick<MouseEvent, "button" | "altKey" | 
 	return event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
 }
 
-function showSource() {
+export function showSource() {
 	const source = element("#source", HTMLElement);
 	const title = element("#selected-file", HTMLElement);
 	const notice = element("#selection-status", HTMLElement);
@@ -501,4 +501,3 @@ function showSource() {
 		}
 	});
 }
-showSource();

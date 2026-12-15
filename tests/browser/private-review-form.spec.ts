@@ -3150,7 +3150,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 								event.stopImmediatePropagation();
 								held.clip = new MessageEvent("message", { data, source: event.source, origin: event.origin });
 								dataset["clipHeld"] = String(data.revision);
-								dataset["clipEmpty"] = String("clip" in data && data.clip === null);
+								dataset["clipEmpty"] = String("clip" in data && data.clip === "outside");
 							}
 						},
 						true,

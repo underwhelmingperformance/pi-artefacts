@@ -18,10 +18,8 @@
 	"type": "module",
 	"imports": {
 		"#gallery-stylesheet": "./dist/node/server/gallery-stylesheet.js",
-		"#source-view-script": "./dist/node/server/source-view-script.js",
-		"#viewer-add-submission-factory": "./dist/node/server/viewer-add-submission-factory.js",
-		"#viewer-earlier-pins-factory": "./dist/node/server/viewer-earlier-pins-factory.js",
-		"#viewer-pairing-factory": "./dist/node/server/viewer-pairing-factory.js"
+		"#source-view-script": "./dist/node/server/viewer-script.js",
+		"#viewer-comments-script": "./dist/node/server/viewer-comments-script.js"
 	},
 	"exports": {
 		"./package.json": "./package.json",

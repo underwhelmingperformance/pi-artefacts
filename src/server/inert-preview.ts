@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import { sourceViewScript } from "#source-view-script";
+import { reviewScript } from "#viewer-comments-script";
 
 import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
@@ -16,7 +17,7 @@ import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutlin
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
 import { sourceViewStylesheet } from "./source-view.ts";
-import { viewerCommentsMarkup, viewerCommentsScript, viewerCommentsStylesheet } from "./viewer-comments-view.ts";
+import { viewerCommentsMarkup, viewerCommentsStylesheet } from "./viewer-comments-view.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	readonly files: readonly {
@@ -131,7 +132,6 @@ function notFound(): PreviewResponse {
 const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
 const reviewStylesheet = `${sourceViewStylesheet}\n${viewerCommentsStylesheet}`;
-const reviewScript = `${sourceViewScript}\n${viewerCommentsScript}`;
 const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
 const reviewScriptHash = createHash("sha256").update(reviewScript).digest("base64");
 
