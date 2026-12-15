@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { relative } from "node:path";
 import { text } from "node:stream/consumers";
 
-import { selectChecks } from "./staged-checks.ts";
+import { selectChecks, terminalSpecs } from "./staged-checks.ts";
 
 async function run(command: string, ...args: readonly string[]): Promise<void> {
 	process.stdout.write(`$ ${[command, ...args].join(" ")}\n`);
@@ -21,7 +21,7 @@ async function relatedTests(paths: readonly string[]): Promise<readonly string[]
 	}
 	const { createVitest } = await import("vitest/node");
 	const vitest = await createVitest({
-		include: ["tests/**/*.test.ts", "tests/browser/**/*.spec.ts", "tests/browser/private-review-terminal.ts"],
+		include: ["tests/**/*.test.ts", "tests/browser/**/*.spec.ts", ...terminalSpecs.keys()],
 		related: [...paths],
 		watch: false,
 	});
@@ -46,8 +46,9 @@ if (checks.tests.length > 0) {
 	const related = checks.tests === "all" ? [] : await relatedTests(checks.tests);
 	const tests = new Set<string>();
 	for (const path of related) {
-		if (path === "tests/browser/private-review-terminal.ts") {
-			browser.add("tests/browser/private-review-form.spec.ts");
+		const terminalSpec = terminalSpecs.get(path);
+		if (terminalSpec !== undefined) {
+			browser.add(terminalSpec);
 		} else if (path.endsWith(".spec.ts")) {
 			browser.add(path);
 		} else {

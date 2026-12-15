@@ -23,7 +23,7 @@ describe("staged checks", () => {
 			diff: "M\0src/browser/viewer-pairing.ts\0",
 			expected: {
 				tests: ["src/browser/viewer-pairing.ts", "tests/server/inert-preview.test.ts"],
-				browser: ["private-review-form.spec.ts", "inert-preview.spec.ts"],
+				browser: ["private-review-form.spec.ts", "private-review-command.spec.ts", "inert-preview.spec.ts"],
 				packed: true,
 			},
 		},
@@ -87,6 +87,11 @@ describe("staged checks", () => {
 			diff: "A\0tests/browser/gallery.test.ts\0",
 			expected: { tests: ["tests/browser/gallery.test.ts"], browser: [], packed: false },
 		},
+		...["private-review-form", "private-review-command"].map((suite) => ({
+			change: `${suite} terminal`,
+			diff: `M\0tests/browser/${suite}-terminal.ts\0`,
+			expected: { tests: [], browser: [`tests/browser/${suite}.spec.ts`], packed: false },
+		})),
 		{
 			change: "a browser spec",
 			diff: "M\0tests/browser/gallery.spec.ts\0",

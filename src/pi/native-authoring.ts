@@ -9,19 +9,12 @@ import { newOperationId } from "../api/identifiers.ts";
 import { ArtefactSettings } from "../config/artefact-settings.ts";
 import type { ArtefactSettingsContext, ArtefactSettingsIo } from "../config/artefact-settings.ts";
 import { nativeArtefactSettingsIo } from "../config/native-settings-io.ts";
-import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
 import type { AppDataGrantApprovalPresenter } from "../server/app-data-grant-approval.ts";
 import type { LocalApprovalHost } from "../server/local-approval.ts";
-import {
-	startNodeGallery,
-	startNodeInertPreview,
-	startNodeReviewableInertPreview,
-} from "../server/node-inert-preview.ts";
-import type { RunViewerComments } from "../server/viewer-comments.ts";
+import { startNodeGallery } from "../server/node-inert-preview.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
 import { nodeAppDataBackupRename } from "../storage/app-data-backup-rename.ts";
-import { errorCause } from "../storage/errors.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
 import { registerArtefactConfigurationCommand } from "./artefact-configuration-command.ts";
@@ -29,14 +22,10 @@ import { registerArtefactDataTool } from "./artefact-data-tool.ts";
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
-import type { AppDataRemovalPresentation, PiAuthoringComposition, PiAuthoringRuntime } from "./authoring-runtime.ts";
-import {
-	currentReviewRecipient,
-	registerNativeReviewDraftCommand,
-	withBrowserReviewDialog,
-} from "./native-review-draft-command.ts";
+import type { AppDataRemovalPresentation, PiAuthoringComposition } from "./authoring-runtime.ts";
+import { registerNativeReviewDraftCommand } from "./native-review-draft-command.ts";
+import { nativeViewerStart } from "./native-viewer-review.ts";
 import { nativeReviewCommands, privateReviewPresenter } from "./private-review-commands.ts";
-import { ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import { nodePiSavedPointIo } from "./saved-point-io.ts";
 import { standaloneWorkspaceId } from "./standalone-workspace.ts";
 
@@ -65,58 +54,6 @@ export interface NativePiAuthoringOptions extends Omit<
 	 */
 	readonly storeOptions?: StoreRootOptions;
 	readonly openStore?: (storageRoot: string) => Promise<StoreRoot>;
-}
-
-function viewerReviewRunner(
-	ctx: ReadonlyDeep<ExtensionContext>,
-	runtime: Readonly<PiAuthoringRuntime>,
-	selection: ExactReviewDraftSelection,
-): RunViewerComments {
-	// Bind to the opening UI without pinning the conversation point until review starts.
-	const { ui } = ctx;
-	return (signal, use) => {
-		signal.throwIfAborted();
-		if (ctx.mode !== "tui" || !ctx.hasUI || ctx.ui !== ui) {
-			throw new ReviewSavedPointUnavailableError();
-		}
-		const current = currentReviewRecipient(ctx, ui);
-		return nativeReviewCommands(runtime).run(
-			ctx,
-			selection,
-			current,
-			async (session) => {
-				const owned: { dialog?: Promise<[PromiseSettledResult<void>]> } = {};
-				const checked = session.admitAnnotationReview(() => {
-					owned.dialog = Promise.allSettled([
-						withBrowserReviewDialog(
-							ui,
-							session.signal,
-							async (dialogSignal, onPairing) => {
-								// Join the short fence before offering pairing, without holding it across the dialog.
-								await checked;
-								dialogSignal.throwIfAborted();
-								session.requireDelivery();
-								await use({ session, signal: dialogSignal, onPairing });
-							},
-							"renewable",
-							current,
-						),
-					]);
-				});
-				try {
-					await checked;
-				} catch (error) {
-					await owned.dialog;
-					throw error;
-				}
-				const [result] = (await owned.dialog) ?? [];
-				if (result?.status === "rejected") {
-					throw errorCause(result.reason);
-				}
-			},
-			signal,
-		);
-	};
 }
 
 /** Compose the Pi tools, commands and authoring lifecycle for a native host. */
@@ -238,27 +175,11 @@ export function registerNativePiAuthoring(
 				...staticPreview,
 				start:
 					staticPreview?.start ??
-					((ref, reader, previous, selection) => {
-						const { viewerCommentTiming } = options;
-						const runtime = lifecycle.current();
-						if (
-							selection === undefined ||
-							context?.mode !== "tui" ||
-							!context.hasUI ||
-							// Pi can allocate a session file path before writing the file.
-							context.sessionManager.getSessionFile() === undefined ||
-							runtime === undefined ||
-							nativeReview === undefined ||
-							viewerCommentTiming === undefined
-						) {
-							return startNodeInertPreview(ref, reader, previous);
-						}
-						return startNodeReviewableInertPreview(ref, reader, {
-							...viewerCommentTiming,
-							newOperationId,
-							run: viewerReviewRunner(context, runtime, selection),
-						});
-					}),
+					nativeViewerStart(
+						() => context,
+						() => lifecycle.current(),
+						nativeReview === undefined ? undefined : options.viewerCommentTiming,
+					),
 				startGallery: staticPreview?.startGallery ?? startNodeGallery,
 				viewerId: staticPreview?.viewerId ?? randomUUID,
 			},

@@ -6,6 +6,12 @@ interface Checks {
 	readonly packed: boolean;
 }
 
+// Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
+export const terminalSpecs: ReadonlyMap<string, string> = new Map([
+	["tests/browser/private-review-form-terminal.ts", "tests/browser/private-review-form.spec.ts"],
+	["tests/browser/private-review-command-terminal.ts", "tests/browser/private-review-command.spec.ts"],
+]);
+
 const complete: Checks = { tests: "all", browser: "all", packed: true };
 
 export function selectChecks(diff: string): Checks {
@@ -42,7 +48,10 @@ export function selectChecks(diff: string): Checks {
 			continue;
 		}
 		if (path.startsWith("tests/browser/")) {
-			if (path.endsWith(".spec.ts")) {
+			const terminalSpec = terminalSpecs.get(path);
+			if (terminalSpec !== undefined) {
+				browser.add(terminalSpec);
+			} else if (path.endsWith(".spec.ts")) {
 				browser.add(path);
 			} else {
 				allBrowser = true;
@@ -55,6 +64,7 @@ export function selectChecks(diff: string): Checks {
 			tests.add("tests/server/inert-preview.test.ts");
 			if (/^src\/browser\/viewer-(?:add-submission|pairing|earlier-pins.*)\.ts$/u.test(path)) {
 				browser.add("private-review-form.spec.ts");
+				browser.add("private-review-command.spec.ts");
 				browser.add("inert-preview.spec.ts");
 				continue;
 			}

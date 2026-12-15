@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
-import { on, once } from "node:events";
 import { mkdtempDisposable, readFile, readdir, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,56 +8,9 @@ import { expect, test } from "@playwright/test";
 import type { FrameLocator, JSHandle, Locator, Page, Request, Route } from "@playwright/test";
 import pMap from "p-map";
 
-import type { ReviewFixturePhase } from "./private-review-terminal.ts";
+import { closeReview, launchReviewTerminal, openPreview, pairPreview } from "./private-review-fixture.ts";
 
-function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: ReviewFixturePhase) {
-	const child = fork(new URL("private-review-terminal.ts", import.meta.url), [tuiMode, scratch, phase], {
-		env: { ...process.env, PI_OFFLINE: "1", TMPDIR: scratch, TMP: scratch, TEMP: scratch },
-		stdio: ["ignore", "ignore", "pipe", "ipc"],
-	});
-	assert.ok(child.stderr);
-	let diagnostic = "";
-	child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-		diagnostic += chunk;
-	});
-	const lifetime = new AbortController();
-	const exited: Promise<readonly unknown[]> = once(child, "close");
-	child.once("close", (code, signal) => {
-		lifetime.abort(new Error(`code: ${code ?? "none"}; signal: ${signal ?? "none"}`));
-	});
-	const messages: AsyncIterator<readonly unknown[]> = on(child, "message", { signal: lifetime.signal });
-	return {
-		send: (input: string | object) => child.send(input),
-		command: (input: string) => {
-			child.send(`\u001B[200~${input}\u001B[201~`);
-			child.send("\r");
-		},
-		async reply(kind: string): Promise<unknown> {
-			const next = await messages.next().catch((error: unknown) => {
-				const close: unknown = lifetime.signal.reason;
-				if (close instanceof Error && error instanceof Error && error.cause === close) {
-					const message = `Pi terminal fixture closed while awaiting ${kind} (${close.message})`;
-					throw new Error([message, diagnostic.trim()].filter(Boolean).join("\n"), { cause: error });
-				}
-				throw error;
-			});
-			assert.ok(next.done !== true);
-			const [message] = next.value;
-			assert.ok(typeof message === "object" && message !== null && "kind" in message && "value" in message);
-			assert.equal(message.kind, kind);
-			return message.value;
-		},
-		async quit(): Promise<void> {
-			this.command("/quit");
-			const [code] = await exited;
-			expect(code).toBe(0);
-		},
-		async [Symbol.asyncDispose](): Promise<void> {
-			child.kill("SIGKILL");
-			await exited;
-		},
-	};
-}
+const launchPi = launchReviewTerminal.bind(undefined, new URL("private-review-form-terminal.ts", import.meta.url));
 
 test("reports a Pi terminal fixture exit before ready", async () => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-fixture-exit-"));
@@ -69,41 +20,6 @@ test("reports a Pi terminal fixture exit before ready", async () => {
 		message: /^Pi terminal fixture closed while awaiting ready \(code: 1; signal: none\)\n[\s\S]*ENOENT.*missing/u,
 	});
 });
-
-async function openPreview(
-	page: Readonly<Pick<Page, "goto">>,
-	terminal: Readonly<Pick<ReturnType<typeof launchPi>, "send" | "reply">>,
-): Promise<void> {
-	const opened = terminal.reply("opened");
-	terminal.send({ openPreview: true });
-	const url = await opened;
-	assert.ok(typeof url === "string");
-	expect(await terminal.reply("preview-ready")).toBe(true);
-	await page.goto(url);
-}
-
-async function pairPreview(
-	page: Readonly<Pick<Page, "locator" | "getByRole">>,
-	terminal: Readonly<Pick<ReturnType<typeof launchPi>, "send" | "reply">>,
-): Promise<void> {
-	const pairingCode = page.locator("#pairing-code");
-	await expect(pairingCode).toHaveText(/^[a-f0-9]{8}$/u);
-	const code = await pairingCode.textContent();
-	assert.ok(code !== null);
-	const [first, ...remaining] = code;
-	assert.ok(first !== undefined);
-	const entry = terminal.reply("pairing-entry");
-	terminal.send({ watchPairingEntry: true });
-	terminal.send(first);
-	assert.strictEqual(await entry, true);
-	const paired = terminal.reply("paired");
-	for (const character of remaining) {
-		terminal.send(character);
-	}
-	terminal.send("\r");
-	expect(await paired).toBe(true);
-	await page.getByRole("button", { name: "Continue review", exact: true }).click();
-}
 
 function isEarlierRead(request: Readonly<Pick<Request, "method" | "url" | "postData">>): boolean {
 	return (
@@ -118,11 +34,6 @@ function earlierPinPage(comment: string) {
 		kind: "earlier",
 		pins: [{ annotationId: "annotation_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", version: 1, comment }],
 	};
-}
-
-async function closeReview(page: Readonly<Pick<Page, "locator" | "getByRole">>): Promise<void> {
-	await page.getByRole("button", { name: "Close review" }).click();
-	await expect(page.locator("#comment-status")).toHaveText("Review closed.");
 }
 
 async function failNextContinue(page: Readonly<Pick<Page, "route">>, failure: "read" | "disconnect"): Promise<void> {
@@ -6011,207 +5922,6 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(add).toBeDisabled();
 		await expect(toolbar.getByRole("button", { name: "Comment", exact: true })).toBeDisabled();
 		await expect(page.getByRole("region", { name: "Exact source", exact: true })).toBeVisible();
-		const checked = terminal.reply("checked");
-		terminal.send({ check: true });
-		expect(await checked).toBe(true);
-		await terminal.quit();
-	});
-
-	test(`lists escaped pin context in the script-free annotation form, separately from private drafts in ${tuiMode} Pi`, async ({
-		page,
-	}) => {
-		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-terminal-"));
-		await using initial = launchPi(tuiMode, scratch.path, "initial");
-		let terminal = initial;
-		const args = await terminal.reply("ready");
-		assert.ok(typeof args === "string");
-		const run = async (invocation: string) => {
-			const opened = terminal.reply("opened");
-			terminal.command(invocation);
-			const url = await opened;
-			assert.ok(typeof url === "string");
-			const launch = new URL(url);
-			const target = `${launch.origin}/review`;
-			expect(url === target).toBe(true);
-			await page.goto(target);
-			const code = await page.locator("#pairing-code").textContent();
-			assert.ok(code !== null);
-			expect(/^[a-f0-9]{8}$/u.test(code)).toBe(true);
-			const paired = terminal.reply("paired");
-			for (const character of code) {
-				terminal.send(character);
-			}
-			terminal.send("\r");
-			expect(await paired).toBe(true);
-			const proceed = page.getByRole("button", { name: "Continue to private review" });
-			await page.keyboard.press("Tab");
-			await expect(proceed).toBeFocused();
-			const admission = page.waitForResponse(
-				(response) => response.request().method() === "POST" && response.url() === target,
-			);
-			await page.keyboard.press("Enter");
-			const admitted = await admission;
-			expect(admitted.status()).toBe(200);
-			expect(admitted.headers()["content-security-policy"]).toContain("default-src 'none'");
-			await expect(proceed).toBeHidden();
-			return { wait: () => terminal.reply("closed") };
-		};
-		const privateText = "\n<i>Private notes</i> 🦊\nA second line with & and quotes.";
-		let closed = await run(`/artefacts-review ${args}`);
-		const editor = page.getByRole("textbox");
-		await expect(editor).toHaveValue("");
-		await expect(page.locator("body")).not.toContainText("Authored content");
-		await editor.fill(privateText);
-		const save = page.getByRole("button", { name: "Save private draft" });
-		const form = page.locator("form").filter({ has: editor });
-		const action = await form.getAttribute("action");
-		assert.ok(action !== null);
-		const target = new URL(action, page.url()).href;
-		const first = Promise.withResolvers<{ readonly status: number; readonly body: string | null }>();
-		await page.route(
-			target,
-			async (route) => {
-				const response = await route.fetch();
-				first.resolve({ status: response.status(), body: route.request().postData() });
-				await route.fulfill({ status: 204 });
-			},
-			{ times: 1 },
-		);
-		const submit = async () => {
-			await editor.focus();
-			await page.keyboard.press("Tab");
-			await expect(save).toBeFocused();
-			await page.keyboard.press("Enter");
-		};
-		const withheld = page.waitForResponse((response) => response.url() === target && response.status() === 204);
-		await submit();
-		const [lost] = await Promise.all([first.promise, withheld]);
-		await expect(editor).toHaveValue(privateText);
-		const replay = page.waitForRequest((request) => request.url() === target && request.method() === "POST");
-		await submit();
-		const resubmitted = await replay;
-		expect({
-			status: lost.status,
-			sameSubmission: lost.body !== null && resubmitted.postData() === lost.body,
-		}).toStrictEqual({
-			status: 200,
-			sameSubmission: true,
-		});
-		await expect(page.getByRole("heading", { name: "Private draft saved" })).toBeVisible();
-		const close = page.getByRole("button", { name: "Close", exact: true });
-		await page.keyboard.press("Tab");
-		await expect(close).toBeFocused();
-		await page.keyboard.press("Enter");
-		await expect(page.getByRole("heading", { name: "Private draft form closed" })).toBeVisible();
-		await closed.wait();
-
-		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
-		await pick.click();
-		await pairPreview(page, terminal);
-		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
-		const publishPin = async (element: Locator, comment: string) => {
-			await pick.click();
-			await expect(element).toHaveJSProperty("tabIndex", 0);
-			await element.click();
-			await expect(pick).toHaveAttribute("aria-pressed", "false");
-			await page.getByRole("textbox", { name: "Element comment" }).fill(comment);
-			await page.getByRole("button", { name: "Add comment" }).click();
-			await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
-		};
-		const originalContext = "<em>Original context</em> & details";
-		await publishPin(preview.getByText(originalContext, { exact: true }), "Text pin");
-		await publishPin(preview.getByRole("separator"), "Rule pin");
-		await closeReview(page);
-
-		const comment = "<b>Submitted annotation</b> 🐿️\nSecond line.";
-		closed = await run(`/artefacts-review annotate ${args}`);
-		await expect(page.getByRole("heading", { name: "Whole-document annotations" })).toBeVisible();
-		await expect(page.getByRole("button", { name: "Save private draft" })).toHaveCount(0);
-		await expect(page.locator("body")).not.toContainText("Private notes");
-		const annotation = page.getByRole("textbox", { name: "Whole-document comment" });
-		await expect(annotation).toHaveJSProperty("spellcheck", false);
-		await expect(annotation).toHaveAttribute("autocomplete", "off");
-		await expect(annotation).toHaveAttribute("autocapitalize", "off");
-		await expect(annotation).toHaveAttribute("autocorrect", "off");
-		await expect(annotation).toHaveValue("");
-		await annotation.fill(comment);
-		await annotation.focus();
-		await page.keyboard.press("Tab");
-		await expect(page.getByRole("button", { name: "Add annotation" })).toBeFocused();
-		await page.keyboard.press("Enter");
-		await expect(page.getByRole("heading", { name: "Annotation added" })).toBeVisible();
-		await close.click();
-		await expect(page.getByRole("heading", { name: "Annotation form closed" })).toBeVisible();
-		await closed.wait();
-
-		const initialCheck = terminal.reply("checked");
-		terminal.send({ check: true });
-		expect(await initialCheck).toBe(true);
-		const sibling = terminal.reply("sibling");
-		terminal.send({ persistSibling: true });
-		expect(await sibling).toBe(true);
-		await terminal.quit();
-
-		await using restarted = launchPi(tuiMode, scratch.path, "resume");
-		terminal = restarted;
-		expect(await terminal.reply("ready")).toBe(true);
-		closed = await run(`/artefacts-review annotate ${args}`);
-		const submitted = page.getByRole("list", { name: "Submitted annotations" });
-		const items = submitted.getByRole("listitem");
-		await expect(items).toHaveCount(3);
-		await expect(items.nth(0)).toContainText("Whole-artefact comment");
-		await expect(items.nth(0)).toContainText(comment);
-		await expect(items.nth(1)).toContainText("Element pin");
-		await expect(items.nth(1)).toContainText("Rule pin");
-		await expect(items.nth(1)).toContainText("Open the exact version in Preview to locate this pin.");
-		await expect(items.nth(2)).toContainText("Element pin");
-		await expect(items.nth(2)).toContainText("Text pin");
-		await expect(items.nth(2)).toContainText(originalContext);
-		await expect(items.nth(2)).toContainText("example<id>");
-		await expect(submitted.locator("b, em, id")).toHaveCount(0);
-		await expect(page.locator("script, iframe")).toHaveCount(0);
-		await expect(page.getByRole("button", { name: "Pick element" })).toHaveCount(0);
-		await expect(page.getByRole("textbox", { name: "Whole-document comment" })).toBeEnabled();
-		await expect(page.locator("body")).not.toContainText("Private notes");
-		terminal.send("\u001B");
-		await closed.wait();
-		const tree = terminal.reply("tree");
-		terminal.command("/tree");
-		await tree;
-		const all = terminal.reply("all");
-		terminal.send("\u0001");
-		await all;
-		const branchSummary = terminal.reply("branch-summary");
-		terminal.send("fixture-review-point");
-		terminal.send("\r");
-		await branchSummary;
-		const navigated = terminal.reply("navigated");
-		terminal.send("\r");
-		await navigated;
-
-		closed = await run(`/artefacts-review ${args}`);
-		await expect(editor).toHaveValue(privateText);
-		terminal.send("\u001B");
-		await closed.wait();
-
-		closed = await run(`/artefacts-review discard ${args}`);
-		await expect(page.locator("body")).not.toContainText("Private notes");
-		await page.keyboard.press("Tab");
-		await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
-		await page.keyboard.press("Tab");
-		await expect(page.getByRole("button", { name: "Discard private draft" })).toBeFocused();
-		await page.keyboard.press("Enter");
-		await expect(page.getByRole("heading", { name: "Private draft discarded" })).toBeVisible();
-		await page.keyboard.press("Tab");
-		await expect(close).toBeFocused();
-		await page.keyboard.press("Enter");
-		await closed.wait();
-
-		closed = await run(`/artefacts-review ${args}`);
-		await expect(editor).toHaveValue("");
-		terminal.send("\u001B");
-		await closed.wait();
 		const checked = terminal.reply("checked");
 		terminal.send({ check: true });
 		expect(await checked).toBe(true);

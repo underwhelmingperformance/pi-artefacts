@@ -6,11 +6,12 @@ import { Writable } from "node:stream";
 import { inspect, stripVTControlCharacters } from "node:util";
 
 import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { ExactReviewDraftSelection } from "../../src/domain/exact-review-draft.ts";
-import { createStandaloneArtefacts } from "../../src/extension.ts";
+import type { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
 import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
 import { captureTerminal } from "../pi/interactive-terminal-fixture.ts";
@@ -160,7 +161,16 @@ async function reviewTarget(
 	return selection;
 }
 
-async function run(): Promise<void> {
+type ReviewRegistration = (
+	pi: Readonly<ExtensionAPI>,
+	host: {
+		readonly handoff: DesktopHandoffDependencies;
+		readonly agentDir: string;
+		readonly writeDiagnostic: (message: string) => void;
+	},
+) => ReturnType<typeof registerPiAuthoringLifecycle>;
+
+async function run(register: ReviewRegistration): Promise<void> {
 	const [tuiMode, scratch, phase] = process.argv.slice(2);
 	assert.ok(tuiMode === "regular" || tuiMode === "fullscreen");
 	assert.ok(scratch !== undefined);
@@ -193,28 +203,33 @@ async function run(): Promise<void> {
 			return manager;
 		},
 		register: (pi) =>
-			createStandaloneArtefacts(handoffFixture(), () => agentDir, {
-				writeDiagnostic: (message) => {
-					diagnostics.push(message);
+			register(
+				{
+					...pi,
+					registerCommand: (name, command) => {
+						pi.registerCommand(
+							name,
+							name === "artefacts-review"
+								? {
+										...command,
+										handler: async (args, ctx) => {
+											pairingDisplayed = false;
+											await command.handler(args, ctx);
+											reply("closed", true);
+										},
+									}
+								: command,
+						);
+					},
 				},
-			})({
-				...pi,
-				registerCommand: (name, command) => {
-					pi.registerCommand(
-						name,
-						name === "artefacts-review"
-							? {
-									...command,
-									handler: async (args, ctx) => {
-										pairingDisplayed = false;
-										await command.handler(args, ctx);
-										reply("closed", true);
-									},
-								}
-							: command,
-					);
+				{
+					handoff: handoffFixture(),
+					agentDir,
+					writeDiagnostic: (message) => {
+						diagnostics.push(message);
+					},
 				},
-			}),
+			),
 	});
 	const terminal = captureTerminal(100, 45);
 	const writes: string[] = [];
@@ -370,10 +385,12 @@ async function run(): Promise<void> {
 	}
 }
 
-try {
-	await run();
-} catch (error) {
-	process.stderr.write(`${inspect(error)}\n`);
-	process.exitCode = 1;
-	process.disconnect?.();
+export async function runReviewTerminal(register: ReviewRegistration): Promise<void> {
+	try {
+		await run(register);
+	} catch (error) {
+		process.stderr.write(`${inspect(error)}\n`);
+		process.exitCode = 1;
+		process.disconnect?.();
+	}
 }

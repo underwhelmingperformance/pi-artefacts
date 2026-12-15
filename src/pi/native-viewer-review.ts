@@ -1,0 +1,93 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ReadonlyDeep } from "type-fest";
+
+import { newOperationId } from "../api/identifiers.ts";
+import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
+import type { LocalApprovalHost } from "../server/local-approval.ts";
+import { startNodeInertPreview, startNodeReviewableInertPreview } from "../server/node-inert-preview.ts";
+import type { RunViewerComments } from "../server/viewer-comments.ts";
+import type { StaticPreviewDependencies } from "../service/static-previews.ts";
+import { errorCause } from "../storage/errors.ts";
+import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
+import { currentReviewRecipient, withBrowserReviewDialog } from "./native-review-draft-command.ts";
+import { nativeReviewCommands } from "./private-review-commands.ts";
+import { ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
+
+function viewerReviewRunner(
+	ctx: ReadonlyDeep<ExtensionContext>,
+	runtime: Readonly<PiAuthoringRuntime>,
+	selection: ExactReviewDraftSelection,
+): RunViewerComments {
+	// Bind to the opening UI without pinning the conversation point until review starts.
+	const { ui } = ctx;
+	return (signal, use) => {
+		signal.throwIfAborted();
+		if (ctx.mode !== "tui" || !ctx.hasUI || ctx.ui !== ui) {
+			throw new ReviewSavedPointUnavailableError();
+		}
+		const current = currentReviewRecipient(ctx, ui);
+		return nativeReviewCommands(runtime).run(
+			ctx,
+			selection,
+			current,
+			async (session) => {
+				const owned: { dialog?: Promise<[PromiseSettledResult<void>]> } = {};
+				const checked = session.admitAnnotationReview(() => {
+					owned.dialog = Promise.allSettled([
+						withBrowserReviewDialog(
+							ui,
+							session.signal,
+							async (dialogSignal, onPairing) => {
+								// Join the short fence before offering pairing, without holding it across the dialog.
+								await checked;
+								dialogSignal.throwIfAborted();
+								session.requireDelivery();
+								await use({ session, signal: dialogSignal, onPairing });
+							},
+							"renewable",
+							current,
+						),
+					]);
+				});
+				try {
+					await checked;
+				} catch (error) {
+					await owned.dialog;
+					throw error;
+				}
+				const [result] = (await owned.dialog) ?? [];
+				if (result?.status === "rejected") {
+					throw errorCause(result.reason);
+				}
+			},
+			signal,
+		);
+	};
+}
+
+export function nativeViewerStart(
+	currentContext: () => ReadonlyDeep<ExtensionContext> | undefined,
+	currentRuntime: () => PiAuthoringRuntime | undefined,
+	timing: Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry"> | undefined,
+): StaticPreviewDependencies["start"] {
+	return (ref, reader, previous, selection) => {
+		const context = currentContext();
+		const runtime = currentRuntime();
+		if (
+			selection === undefined ||
+			context?.mode !== "tui" ||
+			!context.hasUI ||
+			// Pi can allocate a session file path before writing the file.
+			context.sessionManager.getSessionFile() === undefined ||
+			runtime === undefined ||
+			timing === undefined
+		) {
+			return startNodeInertPreview(ref, reader, previous);
+		}
+		return startNodeReviewableInertPreview(ref, reader, {
+			...timing,
+			newOperationId,
+			run: viewerReviewRunner(context, runtime, selection),
+		});
+	};
+}

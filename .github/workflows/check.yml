@@ -40,7 +40,7 @@ jobs:
         run: pnpm exec playwright test
       - name: Check private review in Chromium on Linux
         if: matrix.runner == 'ubuntu-latest'
-        run: pnpm exec playwright test private-review-form.spec.ts
+        run: pnpm exec playwright test private-review-form.spec.ts private-review-command.spec.ts
 
   packed-package:
     name: Sandboxed package (${{ matrix.system }})
