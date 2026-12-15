@@ -36,6 +36,21 @@ describe("staged checks", () => {
 				packed: true,
 			},
 		},
+		...["publication-worker", "publication-thread", "publication-connection", "sqlite-publications"].map((module) => ({
+			change: module,
+			diff: `M\0src/storage/${module}.ts\0`,
+			expected: {
+				tests: [
+					`src/storage/${module}.ts`,
+					"tests/storage/sqlite-publications.test.ts",
+					"tests/storage/kernel-lock.test.ts",
+					"tests/storage/filesystem-native.test.ts",
+					"tests/harness/native-abi.test.ts",
+				],
+				browser: [],
+				packed: true,
+			},
+		})),
 		...["kernel-lock-native.ts", "fs-native-extensions.d.ts", "filesystem.ts"].map((file) => ({
 			change: file,
 			diff: `M\0src/storage/${file}\0`,

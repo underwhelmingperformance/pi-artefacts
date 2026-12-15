@@ -30,6 +30,7 @@ import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
+import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
@@ -94,6 +95,10 @@ const gate: PublicationGate = {
 	},
 };
 try {
+	{
+		await using connection = await PublicationConnection.open(root.managedDirectory("temporary"), root.identity);
+		assert.deepStrictEqual(await connection.versions({ artefactId: artefact.value }), { items: [] });
+	}
 	const publisher = new Publications(root, gate);
 	const result = await root.run((scope) => publisher.publish(input, scope));
 	assert.deepStrictEqual(currentBinding, result.successorBinding);

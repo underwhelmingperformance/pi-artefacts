@@ -19,7 +19,7 @@ export class VersionPage {
 	readonly #limit: number;
 	readonly #cursor: { readonly generation: string; readonly after: number } | undefined;
 
-	constructor(storageId: string, value: unknown) {
+	static input(value: unknown): VersionsInput & { readonly limit: number } {
 		const input = validateInput(() => {
 			const fields = publicationFields(value, ["artefactId"], ["cursor", "limit"]);
 			const id = parseIdentifier("artefact", fields.get("artefactId"));
@@ -29,16 +29,25 @@ export class VersionPage {
 			}
 			return { artefactId: id.value, limit, fields };
 		});
+		const { artefactId, limit, fields } = input;
+		if (!fields.has("cursor")) {
+			return { artefactId, limit };
+		}
+		const cursor = fields.get("cursor");
+		if (typeof cursor !== "string" || cursor.length > 1024) {
+			throw new VersionCursorError();
+		}
+		return { artefactId, limit, cursor };
+	}
+
+	constructor(storageId: string, value: unknown) {
+		const input = VersionPage.input(value);
 		this.artefactId = input.artefactId;
 		this.#limit = input.limit;
 		this.#context = publicationListingDigest({ kind: "versions:v1", storageId, artefactId: this.artefactId });
-		if (input.fields.has("cursor")) {
+		if (input.cursor !== undefined) {
 			try {
-				const cursor = input.fields.get("cursor");
-				if (typeof cursor !== "string" || cursor.length > 1024) {
-					throw new VersionCursorError();
-				}
-				const parsed: unknown = JSON.parse(cursor);
+				const parsed: unknown = JSON.parse(input.cursor);
 				const fields = publicationFields(parsed, ["context", "generation", "after"]);
 				const generation = fields.get("generation");
 				const after = fields.get("after");
@@ -60,18 +69,27 @@ export class VersionPage {
 	}
 
 	finish(manifest: ArtefactManifest | undefined): Page<VersionInfo> {
-		const generation = publicationListingDigest(manifest ?? {});
 		const versions = (manifest?.versions ?? []).toSorted((first, second) => first.ref.version - second.ref.version);
+		return this.select(
+			publicationListingDigest(manifest ?? {}),
+			(number) => versions.some((version) => version.ref.version === number),
+			(after) => versions.filter((version) => version.ref.version > after),
+		);
+	}
+
+	select(
+		generation: string,
+		contains: (version: number) => boolean,
+		fetch: (after: number, count: number) => readonly VersionInfo[],
+	): Page<VersionInfo> {
 		const cursor = this.#cursor;
-		if (
-			cursor &&
-			(cursor.generation !== generation ||
-				!versions.some((version) => version.ref.version === cursor.after) ||
-				!versions.some((version) => version.ref.version > cursor.after))
-		) {
+		if (cursor && (cursor.generation !== generation || !contains(cursor.after))) {
 			throw new VersionCursorError();
 		}
-		const remaining = cursor ? versions.filter((version) => version.ref.version > cursor.after) : versions;
+		const remaining = fetch(cursor?.after ?? 0, this.#limit + 1);
+		if (cursor && remaining.length === 0) {
+			throw new VersionCursorError();
+		}
 		const items = remaining.slice(0, this.#limit);
 		const last = items.at(-1);
 		return structuredClone({

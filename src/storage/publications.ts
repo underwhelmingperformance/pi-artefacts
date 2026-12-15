@@ -10,6 +10,7 @@ import { DraftConflictError, DraftSourceChangedError } from "../domain/draft.ts"
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { OwnedFiles } from "../domain/owned-files.ts";
 import {
+	committedOperation,
 	decodePublicationRecord,
 	decodeStoredPublicationRecord,
 	ownDraftPublication,
@@ -23,6 +24,7 @@ import {
 	PublicationConflictError,
 	PublicationFailedError,
 	PublicationLimitError,
+	uncommittedOperation,
 } from "../domain/publication.ts";
 import type {
 	CommittedPublication,
@@ -689,7 +691,7 @@ export class Publications {
 			}
 			recovery.attempted = true;
 			const result = await this.#recoverCommit(recovery.record, failure, adopt, consumer);
-			recovery.committed = this.#committedOperation(recovery.record, result);
+			recovery.committed = committedOperation(recovery.record, result);
 			return structuredClone(recovery.committed);
 		};
 		return this.#root.track(
@@ -771,7 +773,7 @@ export class Publications {
 		} = { primaryOnly: false };
 		const remember = (result: CommittedPublication): void => {
 			if (recovery.record) {
-				recovery.committed = this.#committedOperation(recovery.record, result);
+				recovery.committed = committedOperation(recovery.record, result);
 			}
 		};
 		const onHeadConflict = (failure: Readonly<PublicationConflictError>): void => {
@@ -893,7 +895,7 @@ export class Publications {
 								if (!resumed) {
 									const current = await this.#requireRecord(key);
 									adopt(current);
-									return this.#uncommittedOperation(current);
+									return uncommittedOperation(current);
 								}
 							}
 							if (isDraftReservation(record)) {
@@ -902,7 +904,7 @@ export class Publications {
 							}
 							this.#consumeIfEligible(record);
 							if (!this.#gate.record || record.registry?.status === "recorded") {
-								return this.#committedOperation(record, record.result);
+								return committedOperation(record, record.result);
 							}
 							return this.#namespaceLock(scope, async (namespaceScope) => {
 								try {
@@ -922,7 +924,7 @@ export class Publications {
 									recovery.record = completed;
 									remember(completed.result);
 									await this.#namespace.write(completed, namespaceScope);
-									return this.#committedOperation(completed, completed.result);
+									return committedOperation(completed, completed.result);
 								} catch (error) {
 									return recover(error);
 								}
@@ -976,46 +978,7 @@ export class Publications {
 		consumer?: Pick<LockScope, "signal">,
 	): Promise<PublicationOperation> {
 		const result = await this.#committed(record, {}, validateRecord, consumer);
-		return result ? this.#committedOperation(record, result) : this.#uncommittedOperation(record);
-	}
-
-	#uncommittedOperation(record: StoredPublicationRecord): PublicationOperation {
-		const core = {
-			kind: "publish" as const,
-			operationId: record.operation.operationId,
-			origin: structuredClone(record.origin),
-			requestDigest: record.requestDigest,
-			recordId: publicationRecordId(record.operation),
-		};
-		if (record.state === "failed" || record.state === "draft-failed") {
-			return { ...core, status: "failed", error: structuredClone(record.failure) };
-		}
-		return { ...core, status: "pending", phase: "capturing" };
-	}
-
-	#committedOperation(
-		record: StoredPublicationRecord,
-		result: CommittedPublication,
-	): Extract<PublicationOperation, { readonly status: "committed" }> {
-		return {
-			kind: "publish",
-			operationId: record.operation.operationId,
-			origin: structuredClone(record.origin),
-			requestDigest: record.requestDigest,
-			recordId: publicationRecordId(record.operation),
-			status: "committed",
-			result: structuredClone(result),
-			...(record.registry
-				? {
-						receipt: {
-							operationId: record.operation.operationId,
-							binding: structuredClone(result.successorBinding),
-							version: structuredClone(result.version),
-							registry: structuredClone(record.registry),
-						},
-					}
-				: {}),
-		};
+		return result ? committedOperation(record, result) : uncommittedOperation(record);
 	}
 
 	async #acquireLock(path: string, admission: LockScope): Promise<AcquiredPublicationLock> {

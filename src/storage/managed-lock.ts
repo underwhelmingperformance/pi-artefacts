@@ -1,8 +1,8 @@
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
 import { UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
-import type { KernelLock, LockOptions } from "./kernel-lock.ts";
+import type { KernelLock, KernelLockProvider, LockOptions } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -11,16 +11,27 @@ export interface AcquiredManagedLock {
 	readonly verify: () => Promise<void>;
 }
 
+type ManagedLockOptions = LockOptions & { readonly requireDescriptorIdentity?: boolean };
+
 export async function acquireManagedLock(
 	root: StoreRoot,
 	path: string,
-	{ requireDescriptorIdentity, ...options }: LockOptions & { readonly requireDescriptorIdentity?: boolean },
+	options: ManagedLockOptions,
 ): Promise<AcquiredManagedLock> {
 	const ancestor = await ManagedDirectory.admit(root.path);
 	const locks = await ancestor.child("locks");
-	const name = basename(path);
+	return acquireDirectoryLock(locks, basename(path), root.locks, options);
+}
+
+export async function acquireDirectoryLock(
+	locks: ManagedDirectory,
+	name: string,
+	provider: KernelLockProvider,
+	{ requireDescriptorIdentity, ...options }: ManagedLockOptions,
+): Promise<AcquiredManagedLock> {
+	const path = join(locks.path, name);
 	const before = await locks.file(name);
-	const native = await root.locks.acquire(path, options);
+	const native = await provider.acquire(path, options);
 	const [admitted] = await Promise.allSettled([
 		Promise.try(async () => {
 			const verifyFile = before ?? (await locks.file(name));

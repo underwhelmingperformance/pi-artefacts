@@ -212,6 +212,45 @@ export function publicationRecordId(operation: OperationKey): string {
 	return `publication-${operationKeyDigest(operation)}`;
 }
 
+function operationCore(record: StoredPublicationRecord) {
+	return {
+		kind: "publish",
+		operationId: record.operation.operationId,
+		origin: structuredClone(record.origin),
+		requestDigest: record.requestDigest,
+		recordId: publicationRecordId(record.operation),
+	} as const;
+}
+
+export function uncommittedOperation(record: StoredPublicationRecord): PublicationOperation {
+	const core = operationCore(record);
+	if (record.state === "failed" || record.state === "draft-failed") {
+		return { ...core, status: "failed", error: structuredClone(record.failure) };
+	}
+	return { ...core, status: "pending", phase: "capturing" };
+}
+
+export function committedOperation(
+	record: StoredPublicationRecord,
+	result: CommittedPublication,
+): Extract<PublicationOperation, { readonly status: "committed" }> {
+	return {
+		...operationCore(record),
+		status: "committed",
+		result: structuredClone(result),
+		...(record.registry
+			? {
+					receipt: {
+						operationId: record.operation.operationId,
+						binding: structuredClone(result.successorBinding),
+						version: structuredClone(result.version),
+						registry: structuredClone(record.registry),
+					},
+				}
+			: {}),
+	};
+}
+
 export function decodePublicationRegistry(value: unknown, operation: OperationKey): RegistryStatus {
 	const fields = publicationFields(value, ["status", "recordId"], ["reason", "persistence"]);
 	if (fields.get("recordId") !== publicationRecordId(operation)) {

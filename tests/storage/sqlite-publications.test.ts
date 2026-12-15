@@ -1,0 +1,932 @@
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempDisposable, rename, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import type { ReadonlyDeep } from "type-fest";
+import { describe, expect, it } from "vitest";
+
+import { parseIdentifier } from "../../src/api/identifiers.ts";
+import type { BindingSnapshot, VersionInfo } from "../../src/api/types.ts";
+import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
+import { OwnedFiles } from "../../src/domain/owned-files.ts";
+import {
+	ownDraftPublication,
+	ownPublication,
+	publicationFailureOutcome,
+	publicationRecordId,
+	PublicationConflictError,
+} from "../../src/domain/publication.ts";
+import type { StoredPublicationRecord } from "../../src/domain/publication.ts";
+import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { DEFAULT_STORAGE_MODEL_LIMITS, decodeStorageIdentity } from "../../src/domain/storage-model.ts";
+import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
+import { PublicationConnection } from "../../src/storage/publication-connection.ts";
+import { PublicationCursorError } from "../../src/storage/publication-pages.ts";
+import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
+import { VersionCursorError } from "../../src/storage/version-pages.ts";
+import { binding, identity as fixture } from "../domain/storage-model-fixtures.ts";
+import { createTestProcess } from "../harness/process.ts";
+import { draftId, draftOwner } from "./draft-fixtures.ts";
+import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+
+const identity = decodeStorageIdentity(fixture);
+
+const operationScope = { sessionId: "session", consumerId: "consumer" };
+
+function expectedOperation(record: StoredPublicationRecord) {
+	return {
+		kind: "publish",
+		operationId: record.operation.operationId,
+		origin: record.origin,
+		requestDigest: record.requestDigest,
+		recordId: publicationRecordId(record.operation),
+	} as const;
+}
+
+function expectedPending(record: StoredPublicationRecord) {
+	return { ...expectedOperation(record), status: "pending", phase: "capturing" };
+}
+
+function proposal(current: BindingSnapshot = binding, base = current.selectedVersion?.version, appData?: boolean) {
+	const input = publicationInput();
+	const owned = ownPublication(
+		{
+			...input,
+			origin: { ...input.origin, bindingGeneration: current.generation },
+			request: {
+				...input.request,
+				expectedBindingGeneration: current.generation,
+				...(appData === undefined ? {} : { appData }),
+				...(base === undefined ? {} : { base_version: base }),
+			},
+		},
+		identity.storageId,
+		DEFAULT_STORAGE_MODEL_LIMITS,
+	);
+	const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(owned.files));
+	const successor = parseIdentifier("generation", `generation_${crypto.randomUUID()}`);
+	if (!successor.ok) {
+		throw new Error("Invalid fixture generation");
+	}
+	return {
+		state: "reserved",
+		binding: current,
+		operation: owned.operation,
+		origin: owned.origin,
+		requestDigest: owned.requestDigest,
+		...(appData === undefined ? {} : { requestedAppData: appData }),
+		...(base === undefined ? { initialArtefact: input.initialArtefact } : { base_version: base }),
+		generation: successor.value,
+		version: {
+			title: "Title",
+			versionDescription: owned.request.versionDescription,
+			createdAt: "2026-07-01T00:00:00.000Z",
+			libraryBundleId: owned.bundleDigest,
+			sha256: inventory.digest,
+			files: inventory.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256, mediaType: "text/html" })),
+		},
+	} as const;
+}
+
+function draftProposal(directory: string, initialSession = "session") {
+	const original = publicationInput();
+	const input = { ...original, initialArtefact: { ...original.initialArtefact, sessionId: initialSession } };
+	const request = ownDraftPublication(
+		{
+			...input,
+			request: { ...input.request, source: { kind: "draft", draftId } },
+		},
+		identity.storageId,
+		DEFAULT_STORAGE_MODEL_LIMITS,
+	);
+	const { version, generation } = proposal();
+	const { sha256, files, ...metadata } = version;
+	return {
+		inventory: { sha256, files },
+		reservation: {
+			state: "draft-reserved",
+			operation: request.operation,
+			origin: request.origin,
+			requestDigest: request.requestDigest,
+			initialArtefact: input.initialArtefact,
+			draftSource: { request: request.request, birthOwner: draftOwner },
+			version: metadata,
+			generation,
+			binding: { ...binding, draft: { id: draftId, directory, entryFile: "index.html" } },
+		},
+	} as const;
+}
+
+function publish(store: SqlitePublications, input: ReadonlyDeep<ReturnType<typeof proposal>>) {
+	const reservation = store.reserve(input);
+	const capture = store.capture(reservation, { sha256: input.version.sha256, files: input.version.files });
+	const gate = new PublicationProtocol();
+	gate.binding = input.binding;
+	return store.commit(capture, gate);
+}
+
+function transactionFailure(database: Pick<DatabaseSync, "prepare" | "exec" | "isTransaction">) {
+	let refuse = false;
+	const store = new SqlitePublications(
+		{
+			get isTransaction() {
+				return database.isTransaction;
+			},
+			prepare: (sql) => database.prepare(sql),
+			exec: (sql) => {
+				if (refuse && (sql === "COMMIT" || sql === "ROLLBACK")) {
+					throw new Error(sql);
+				}
+				database.exec(sql);
+			},
+		},
+		identity,
+	);
+	return {
+		store,
+		interrupt: () => {
+			refuse = true;
+		},
+	};
+}
+
+describe("publication history in SQLite", () => {
+	it("pages beyond twenty versions, reopens and returns the first receipt on retry", async () => {
+		await using directory = await mkdtempDisposable(join(tmpdir(), "artefacts-history-"));
+		const path = join(directory.path, "store.sqlite");
+		const input = proposal();
+		const receipts = [];
+		{
+			using database = new DatabaseSync(path);
+			const store = new SqlitePublications(database, identity);
+			let result = publish(store, input);
+			receipts.push(result);
+			for (let version = 2; version <= 21; version += 1) {
+				result = publish(store, proposal(result.result.successorBinding));
+				receipts.push(result);
+			}
+		}
+		using database = new DatabaseSync(path);
+		const store = new SqlitePublications(database, identity);
+		const query = { artefactId: binding.artefactId, limit: 11 };
+		const page = store.versions(query);
+		assert.ok(page.nextCursor !== undefined);
+		const versions = receipts.map(({ result }) => result.version);
+		expect(page.items).toStrictEqual(versions.slice(0, 11));
+		expect(store.versions({ ...query, cursor: page.nextCursor })).toStrictEqual({ items: versions.slice(11) });
+		expect([
+			store.reserve(input),
+			store.head(binding.artefactId),
+			store.version({ artefactId: binding.artefactId, version: 1 }),
+		]).toStrictEqual([receipts[0], versions.at(-1), versions[0]]);
+	});
+
+	it("keeps reservations invisible and never reuses a failed number", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const first = store.reserve(input);
+
+		expect([
+			store.version(first.result.version.ref),
+			store.head(binding.artefactId),
+			store.versions({ artefactId: binding.artefactId }),
+		]).toStrictEqual([undefined, undefined, { items: [] }]);
+		const failed = store.fail(first, "source_changed");
+		expect(store.reserve(input)).toStrictEqual(failed);
+		expect(() => store.capture(first, { sha256: input.version.sha256, files: input.version.files })).toThrow(
+			new PublicationConflictError("operation"),
+		);
+		const second = publish(store, proposal());
+		expect(second.result.version.ref).toStrictEqual({ artefactId: binding.artefactId, version: 2 });
+	});
+
+	it("checks authority at commit, rolls back a rejection and rejects stale writers", async () => {
+		await using directory = await mkdtempDisposable(join(tmpdir(), "artefacts-writers-"));
+		const path = join(directory.path, "store.sqlite");
+		using first = new DatabaseSync(path);
+		using second = new DatabaseSync(path);
+		const left = new SqlitePublications(first, identity);
+		const right = new SqlitePublications(second, identity);
+		const input = proposal();
+		const pending = left.reserve(input);
+		const inventory = { sha256: input.version.sha256, files: input.version.files };
+		expect(() => left.capture(pending, { ...inventory, sha256: "0".repeat(64) })).toThrow(StorageRecordError);
+		const capture = right.capture(pending, inventory);
+		const gate = new PublicationProtocol();
+		gate.active = false;
+		expect(() => left.commit(capture, gate)).toThrow(new PublicationConflictError("generation"));
+		gate.active = true;
+		expect(right.read(input.operation)).toStrictEqual(capture);
+		const winner = publish(right, proposal());
+		expect(() => left.commit(capture, gate)).toThrow(new PublicationConflictError("head"));
+		using reopened = new DatabaseSync(path);
+		const recovery = new SqlitePublications(reopened, identity);
+		expect({
+			head: recovery.head(binding.artefactId),
+			replay: recovery.reserve(input),
+			pending: recovery.operations(operationScope, { status: "pending" }),
+		}).toStrictEqual({
+			head: winner.result.version,
+			replay: { ...capture, state: "failed", failure: publicationFailureOutcome(input.operation, "conflict") },
+			pending: { items: [] },
+		});
+	});
+
+	it("matches operation identity, request and store before reusing a reservation", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const first = store.reserve(input);
+		expect(store.reserve(input)).toStrictEqual(first);
+		expect(() => store.reserve({ ...input, requestDigest: "f".repeat(64) })).toThrow(
+			new PublicationConflictError("operation"),
+		);
+		expect(() => new SqlitePublications(database, { ...identity, storageId: crypto.randomUUID() })).toThrow(
+			StorageRecordError,
+		);
+	});
+
+	it("only accepts registry outcomes for the original committed publication", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const capture = store.capture(store.reserve(input), input.version);
+		const recordId = publicationRecordId(input.operation);
+		const recorded = { status: "recorded", recordId, persistence: "session-managed" } as const;
+		expect(() => store.recordRegistry({ ...capture, state: "committed" }, recorded)).toThrow(
+			new PublicationConflictError("operation"),
+		);
+		const committed = store.commit(capture, new PublicationProtocol());
+		const changed = {
+			...committed.result,
+			version: { ...committed.result.version, sha256: "0".repeat(64) },
+		};
+		expect(() => store.recordRegistry({ ...committed, result: changed }, recorded)).toThrow(
+			new PublicationConflictError("operation"),
+		);
+		const next = publish(store, proposal(committed.result.successorBinding));
+		expect(() => store.recordRegistry(next, recorded)).toThrow(InputValidationError);
+		expect([store.read(input.operation), store.read(next.operation)]).toStrictEqual([committed, next]);
+	});
+
+	it.each([
+		["initial", (successor: BindingSnapshot) => ({ ...proposal(successor), generation: binding.generation })],
+		["successor", (successor: BindingSnapshot) => ({ ...proposal(binding, 1), generation: successor.generation })],
+	] as const)("never reissues the %s generation of a binding", (_, replay) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const prior = publish(store, proposal());
+		const successor = prior.result.successorBinding;
+		const repeated = replay(successor);
+		expect(() => store.reserve(repeated)).toThrow(new PublicationConflictError("generation"));
+		expect(store.read(repeated.operation)).toBeUndefined();
+		expect(publish(store, proposal(successor)).result.version.ref).toStrictEqual({
+			artefactId: binding.artefactId,
+			version: 2,
+		});
+	});
+
+	it("rejects a consumed generation on its original branch even with an up-to-date head", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const prior = publish(store, proposal());
+		const input = proposal(binding, prior.result.version.ref.version);
+		const pending = store.reserve(input);
+		const capture = store.capture(pending, { files: input.version.files, sha256: input.version.sha256 });
+		const gate = new PublicationProtocol();
+		expect(() => store.commit(capture, gate)).toThrow(new PublicationConflictError("generation"));
+		expect(store.read(input.operation)).toStrictEqual(capture);
+	});
+
+	it.each([
+		["with", "without"],
+		["without", "with"],
+	] as const)("records a missing base as a replayable conflict %s initial metadata", (first, retry) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const prior = publish(store, proposal());
+		const input = proposal();
+		assert.ok("initialArtefact" in input);
+		const { initialArtefact: _initial, ...request } = input;
+		const proposals = { with: input, without: request };
+		const failed = store.reserve(proposals[first]);
+		expect(store.reserve(proposals[retry])).toStrictEqual({
+			...failed,
+			state: "failed",
+			failure: publicationFailureOutcome(input.operation, "conflict"),
+		});
+		expect(store.read(input.operation)).toStrictEqual(failed);
+		expect(() => store.reserve({ ...proposal(prior.result.successorBinding), operation: input.operation })).toThrow(
+			new PublicationConflictError("operation"),
+		);
+		expect(store.head(binding.artefactId)).toStrictEqual(prior.result.version);
+	});
+
+	it.each([true, false, undefined])(
+		"rejects an unpublished base with appData %s even if it later commits",
+		(appData) => {
+			using database = new DatabaseSync(":memory:");
+			const store = new SqlitePublications(database, identity);
+			const first = proposal(binding, undefined, appData);
+			const capture = store.capture(store.reserve(first), first.version);
+			const second = proposal(binding, capture.result.version.ref.version);
+			const rejected = store.reserve(second);
+			const committed = store.commit(capture, new PublicationProtocol());
+			expect(store.reserve(second)).toStrictEqual({
+				...rejected,
+				state: "failed",
+				failure: publicationFailureOutcome(second.operation, "conflict"),
+			});
+			expect(() => store.capture(rejected, second.version)).toThrow(new PublicationConflictError("operation"));
+			expect(store.head(binding.artefactId)).toStrictEqual(committed.result.version);
+		},
+	);
+
+	it("requires initial metadata before reserving a first publication", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const complete = proposal();
+		assert.ok("initialArtefact" in complete);
+		const { initialArtefact, ...request } = complete;
+		expect(() => store.reserve(request)).toThrow(StorageRecordError);
+		expect(store.read(request.operation)).toBeUndefined();
+		expect(store.reserve({ ...request, initialArtefact }).result.version.ref.version).toBe(1);
+	});
+
+	it.each([
+		["session", "other", "workspace"],
+		["workspace", "session", "other"],
+	])("checks the initial draft %s before reservation", (_, session, workspaceId) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const { reservation } = draftProposal("/temporary/draft", session);
+		const draftSource = { ...reservation.draftSource, birthOwner: { ...draftOwner, workspaceId } };
+		expect(() => store.reserve({ ...reservation, draftSource })).toThrow(StorageRecordError);
+		expect(store.read(reservation.operation)).toBeUndefined();
+	});
+
+	it("restores a captured draft after reopening without rereading the editable directory", async () => {
+		await using directory = await mkdtempDisposable(join(tmpdir(), "artefacts-draft-"));
+		const path = join(directory.path, "store.sqlite");
+		const { reservation, inventory } = draftProposal(directory.path);
+		const gate = new PublicationProtocol();
+		gate.binding = reservation.binding;
+		const capture = (() => {
+			using database = new DatabaseSync(path);
+			const store = new SqlitePublications(database, identity);
+			const reserved = store.reserve(reservation);
+			const captured = store.capture(reserved, inventory);
+			expect(() => store.fail(reserved, "source_changed")).toThrow(new PublicationConflictError("operation"));
+			return captured;
+		})();
+		using database = new DatabaseSync(path);
+		const store = new SqlitePublications(database, identity);
+		expect(store.read(reservation.operation)).toStrictEqual(capture);
+		const receipt = store.commit(capture, gate);
+		gate.active = false;
+		expect(store.commit(capture, gate)).toStrictEqual(receipt);
+		expect(store.head(binding.artefactId)).toStrictEqual(capture.result.version);
+	});
+
+	it("derives application data access from the request and committed head", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const original = proposal();
+		const altered = { ...original, version: { ...original.version, appData: true } };
+		expect(() => store.reserve(altered)).toThrow(StorageRecordError);
+		const first = publish(store, proposal(binding, undefined, true));
+		const next = publish(store, proposal(first.result.successorBinding));
+		const disabled = publish(store, proposal(next.result.successorBinding, next.result.version.ref.version, false));
+		expect([first, next, disabled].map(({ result }) => result.version.appData)).toStrictEqual([true, true, false]);
+	});
+
+	it("reserves and captures the same canonical inventory regardless of file order", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = publicationInput();
+		const files = [...input.request.source.files, { path: "a.css", content: { kind: "utf8", text: "p {}" } }];
+		const source = { kind: "files", files };
+		const owned = ownPublication(
+			{ ...input, request: { ...input.request, source } },
+			identity.storageId,
+			DEFAULT_STORAGE_MODEL_LIMITS,
+		);
+		const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(owned.files));
+		const original = proposal();
+		const [style, entry] = inventory.files;
+		assert.ok(style);
+		assert.ok(entry);
+		const ordered = [
+			{ ...style, mediaType: "text/css" },
+			{ ...entry, mediaType: "text/html" },
+		];
+		const version = { ...original.version, files: ordered, sha256: inventory.digest };
+		const request = {
+			...original,
+			operation: owned.operation,
+			requestDigest: owned.requestDigest,
+			version: { ...version, files: ordered.toReversed() },
+		};
+		const reservation = store.reserve(request);
+		const capture = store.capture(reservation, version);
+		expect(store.capture(capture, request.version)).toStrictEqual(capture);
+		expect(capture.result.version).toStrictEqual({ ...version, ref: { artefactId: binding.artefactId, version: 1 } });
+	});
+
+	it("checks the inventory digest before reserving a number", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const damaged = { ...input, version: { ...input.version, sha256: "0".repeat(64) } };
+		expect(() => store.reserve(damaged)).toThrow(StorageRecordError);
+		expect(store.read(input.operation)).toBeUndefined();
+		expect(publish(store, input).result.version).toStrictEqual({
+			...input.version,
+			ref: { artefactId: binding.artefactId, version: 1 },
+		});
+	});
+
+	it("refuses an initial file publication attributed to another session", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		assert.ok("initialArtefact" in input);
+		const initialArtefact = { ...input.initialArtefact, sessionId: "other" };
+		expect(() => store.reserve({ ...input, initialArtefact })).toThrow(StorageRecordError);
+		expect(store.read(input.operation)).toBeUndefined();
+	});
+
+	it.each([
+		["versionDescription", "Changed"],
+		["sha256", "0".repeat(64)],
+	])("checks %s before recovering a file publication", (field, value) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const reserved = store.reserve(input);
+		const capture = store.capture(reserved, { sha256: input.version.sha256, files: input.version.files });
+		const changed = JSON.stringify({
+			...capture,
+			result: { ...capture.result, version: { ...capture.result.version, [field]: value } },
+		});
+		database
+			.prepare("UPDATE publication SET receipt = ?, checksum = ?")
+			.run(changed, createHash("sha256").update(changed).digest("hex"));
+		expect(() => store.reserve(input)).toThrow(StorageRecordError);
+	});
+
+	it.each([
+		["sha256", "0".repeat(64)],
+		["appData", true],
+	] as const)("refuses a damaged %s in an otherwise valid receipt", (field, value) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const receipt = publish(store, input);
+		const changed = {
+			...receipt,
+			result: { ...receipt.result, version: { ...receipt.result.version, [field]: value } },
+		};
+		database.prepare("UPDATE publication SET receipt = ?").run(JSON.stringify(changed));
+		expect(() => store.head(binding.artefactId)).toThrow(StorageRecordError);
+		expect(() => store.reserve(input)).toThrow(StorageRecordError);
+	});
+
+	it.each([
+		["$.state", "capturing"],
+		["$.result.version.ref.version", 2],
+		["$.binding.generation", "other"],
+		["$.operation.consumerId", "other"],
+	] as const)("prevents changes to %s from hiding a committed publication", (path, value) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const receipt = publish(store, proposal());
+		const change = database.prepare("UPDATE publication SET receipt = json_set(receipt, ?, ?)");
+		expect(() => change.run(path, value)).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
+		expect(store.head(binding.artefactId)).toStrictEqual(receipt.result.version);
+		expect(store.read(receipt.operation)).toStrictEqual(receipt);
+	});
+
+	it("keeps an unauthorised candidate out of the visible history", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const input = proposal();
+		const capture = store.capture(store.reserve(input), { sha256: input.version.sha256, files: input.version.files });
+		const observed: (VersionInfo | undefined)[] = [];
+		const gate = new PublicationProtocol();
+		gate.active = false;
+		expect(() =>
+			store.commit(capture, {
+				eligible: (candidate) => gate.eligible(candidate),
+				validate: (origin) => {
+					observed.push(store.head(binding.artefactId));
+					return gate.validate(origin);
+				},
+			}),
+		).toThrow(new PublicationConflictError("generation"));
+		expect(observed).toStrictEqual([undefined]);
+	});
+
+	it.each([
+		["before", "capturing"],
+		["after", "committed"],
+	] as const)("recovers an interrupted writer killed %s the SQLite commit", async (phase, state) => {
+		await using directory = await mkdtempDisposable(join(tmpdir(), "artefacts-crash-"));
+		const path = join(directory.path, "store.sqlite");
+		const input = proposal();
+		const capture = (() => {
+			using database = new DatabaseSync(path);
+			const store = new SqlitePublications(database, identity);
+			return store.capture(store.reserve(input), input.version);
+		})();
+		const child = createTestProcess(() =>
+			fork(new URL("sqlite-publication-owner.ts", import.meta.url), [path, JSON.stringify(input.operation), phase], {
+				execArgv: [],
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+			}),
+		);
+		await once(child, "close");
+		expect(child.signalCode).toBe("SIGKILL");
+
+		using reopened = new DatabaseSync(path);
+		const store = new SqlitePublications(reopened, identity);
+		const receipt = { ...capture, state: "committed" };
+		const visible = { capturing: undefined, committed: receipt.result.version };
+		expect(store.read(input.operation)).toStrictEqual({ ...capture, state });
+		expect(store.head(binding.artefactId)).toStrictEqual(visible[state]);
+		expect(store.commit(capture, new PublicationProtocol())).toStrictEqual(receipt);
+		expect(store.versions({ artefactId: binding.artefactId })).toStrictEqual({ items: [receipt.result.version] });
+	});
+
+	it("retires a connection when a failed commit cannot roll back", () => {
+		using database = new DatabaseSync(":memory:");
+		const { store, interrupt } = transactionFailure(database);
+		const input = proposal();
+		const capture = store.capture(store.reserve(input), { sha256: input.version.sha256, files: input.version.files });
+		interrupt();
+		expect(() => store.commit(capture, new PublicationProtocol())).toThrow(AggregateError);
+		expect(() => store.read(input.operation)).toThrow(AggregateError);
+		expect(() => store.head(binding.artefactId)).toThrow(AggregateError);
+	});
+
+	it("lists a draft as pending until capture fails and preserves the failure", async () => {
+		await using directory = await mkdtempDisposable(join(tmpdir(), "artefacts-draft-"));
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const draft = store.reserve(draftProposal(directory.path).reservation);
+		expect(store.operations(operationScope, { status: "pending" })).toStrictEqual({ items: [expectedPending(draft)] });
+		store.fail(draft, "source_changed");
+		expect(store.operations(operationScope, { status: "pending" })).toStrictEqual({ items: [] });
+		expect(store.operations(operationScope, { status: "failed" })).toStrictEqual({
+			items: [
+				{
+					...expectedOperation(draft),
+					status: "failed",
+					error: publicationFailureOutcome(draft.operation, "source_changed"),
+				},
+			],
+		});
+	});
+
+	it("lists complete committed, failed and pending outcomes within the original scope", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const original = publish(store, proposal());
+		const rejected = store.reserve(proposal());
+		const input = proposal(original.result.successorBinding);
+		const capture = store.capture(store.reserve(input), input.version);
+		const committed = { ...expectedOperation(original), status: "committed", result: original.result };
+		const failed = {
+			...expectedOperation(rejected),
+			status: "failed",
+			error: publicationFailureOutcome(rejected.operation, "conflict"),
+		};
+		const pending = expectedPending(capture);
+		const items = [committed, failed, pending].toSorted((left, right) => left.recordId.localeCompare(right.recordId));
+		expect(store.operations(operationScope, {})).toStrictEqual({ items });
+		expect(store.operations(operationScope, { status: "pending" })).toStrictEqual({ items: [pending] });
+		expect(store.operations(operationScope, { status: "committed" })).toStrictEqual({ items: [committed] });
+		expect(store.operations(operationScope, { status: "failed" })).toStrictEqual({ items: [failed] });
+		expect(store.operations({ ...operationScope, sessionId: "other" }, {})).toStrictEqual({ items: [] });
+	});
+
+	it("invalidates an old cursor only after a commit", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const first = publish(store, proposal());
+		const second = publish(store, proposal(first.result.successorBinding));
+		const query = { artefactId: binding.artefactId, limit: 1 };
+		const { nextCursor } = store.versions(query);
+		assert.ok(nextCursor !== undefined);
+		const third = proposal(second.result.successorBinding);
+		store.reserve(third);
+		expect(store.versions({ ...query, cursor: nextCursor })).toStrictEqual({ items: [second.result.version] });
+		publish(store, third);
+		expect(() => store.versions({ ...query, cursor: nextCursor })).toThrow(VersionCursorError);
+	});
+});
+
+class Branch extends PublicationProtocol {
+	revision = 1;
+	readonly controller = new AbortController();
+	readonly signal = this.controller.signal;
+}
+
+describe("publication worker", () => {
+	it("recovers pending registry attempts and preserves the recorded receipt on replay", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const input = proposal();
+		const recordId = publicationRecordId(input.operation);
+		const pending = { status: "pending", recordId, reason: "transition" } as const;
+		const recorded = { status: "recorded", recordId, persistence: "session-managed" } as const;
+		await using writer = await PublicationConnection.open(directory, identity);
+		const capture = await writer.capture(await writer.reserve(input), input.version);
+		const gate = new Branch();
+		const committed = await writer.commit(capture, gate);
+		await writer.recordRegistry(committed, pending);
+		await writer.close();
+
+		await using recovery = await PublicationConnection.open(directory, identity);
+		await expect(recovery.reserve(input)).resolves.toStrictEqual({ ...committed, registry: pending });
+		const completed = { ...committed, registry: recorded };
+		await expect(recovery.recordRegistry(committed, recorded)).resolves.toStrictEqual(completed);
+		await recovery.close();
+
+		await using reader = await PublicationConnection.open(directory, identity);
+		await expect(reader.recordRegistry(committed, pending)).resolves.toStrictEqual(completed);
+		await expect(reader.commit(capture, gate)).resolves.toStrictEqual(completed);
+		const { version, successorBinding } = committed.result;
+		await expect(reader.operations(operationScope, {})).resolves.toStrictEqual({
+			items: [
+				{
+					...expectedOperation(committed),
+					status: "committed",
+					result: committed.result,
+					receipt: { operationId: input.operation.operationId, binding: successorBinding, version, registry: recorded },
+				},
+			],
+		});
+	});
+
+	it.each([
+		[{ cursor: "{}" }, PublicationCursorError],
+		[{ limit: 101 }, InputValidationError],
+		[{ status: "reserved" }, InputValidationError],
+	] as const)("rejects invalid operation filters %j", async (filter, error) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		await expect(store.operations(operationScope, filter)).rejects.toThrow(error);
+	});
+
+	it("rejects hidden fields and accessors before sending page requests to the worker", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		const filter = Object.defineProperty({}, "status", { value: "pending" });
+		await expect(store.operations(operationScope, filter)).rejects.toThrow(InputValidationError);
+		const scope = {
+			...operationScope,
+			get sessionId() {
+				throw new Error("Unexpected getter");
+			},
+		};
+		await expect(store.operations(scope, {})).rejects.toThrow(InputValidationError);
+		const versions = Object.defineProperty({ artefactId: binding.artefactId }, "limit", { value: 1 });
+		await expect(store.versions(versions)).rejects.toThrow(InputValidationError);
+	});
+
+	it("pages within one scope and rejects cursors after a change to the filter, scope or records", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		const initial = proposal();
+		const first = await store.reserve(initial);
+		const second = await store.reserve(proposal());
+		const expected = [first, second]
+			.map((record) => expectedPending(record))
+			.toSorted((left, right) => left.recordId.localeCompare(right.recordId));
+		const page = await store.operations(operationScope, { status: "pending", limit: 1 });
+		const cursor = page.nextCursor;
+		assert.ok(cursor !== undefined);
+		expect(page.items).toStrictEqual(expected.slice(0, 1));
+		const filter = { status: "pending", cursor };
+		await expect(store.operations(operationScope, { cursor })).rejects.toThrow(PublicationCursorError);
+		const other = { ...operationScope, consumerId: "other" };
+		const input = proposal();
+		await store.reserve({
+			...input,
+			operation: { ...input.operation, ...other },
+			origin: { ...input.origin, ...other },
+		});
+		await expect(store.operations(other, filter)).rejects.toThrow(PublicationCursorError);
+		await expect(store.operations(operationScope, filter)).resolves.toStrictEqual({ items: expected.slice(1) });
+		await store.capture(first, initial.version);
+		await expect(store.operations(operationScope, filter)).rejects.toThrow(PublicationCursorError);
+	});
+
+	it("checks Pi authority on the host and drains an admitted commit before shutdown", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const input = proposal();
+		const gate = new Branch();
+		const inventory = { sha256: input.version.sha256, files: input.version.files };
+		await using writer = await PublicationConnection.open(directory, identity);
+		const reserved = await writer.reserve(input);
+		const capture = await writer.capture(reserved, inventory);
+		gate.active = false;
+		await expect(writer.commit(capture, gate)).rejects.toStrictEqual(new PublicationConflictError("generation"));
+		gate.active = true;
+		const pending = writer.commit(capture, gate);
+		await writer.close();
+		const receipt = await pending;
+		await using reader = await PublicationConnection.open(directory, identity);
+		await expect(
+			Promise.all([
+				reader.reserve(input),
+				reader.version(receipt.result.version.ref),
+				reader.versions({ artefactId: binding.artefactId }),
+			]),
+		).resolves.toStrictEqual([receipt, receipt.result.version, { items: [receipt.result.version] }]);
+	});
+
+	it("refuses a store switched to WAL before opening or during a session", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		const input = proposal();
+		const capture = await store.capture(await store.reserve(input), input.version);
+		{
+			using other = new DatabaseSync(join(scratch.path, "artefacts.sqlite"));
+			expect(other.prepare("PRAGMA journal_mode=WAL").get()?.["journal_mode"]).toBe("wal");
+		}
+		await expect(store.commit(capture, new Branch())).rejects.toThrow(StorageRecordError);
+		await store.close();
+		await expect(PublicationConnection.open(directory, identity)).rejects.toThrow(StorageRecordError);
+	});
+
+	it("excludes readers before final approval and keeps the original branch after approval", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		using reader = new DatabaseSync(join(scratch.path, "artefacts.sqlite"), { readOnly: true, timeout: 0 });
+		const input = proposal();
+		const capture = await store.capture(await store.reserve(input), input.version);
+		const gate = new Branch();
+		const receipt = await store.commit(capture, {
+			signal: gate.signal,
+			get revision() {
+				return gate.revision;
+			},
+			eligible: (candidate) => gate.eligible(candidate),
+			validate(origin) {
+				expect(() => reader.prepare("SELECT count(*) FROM publication").get()).toThrow(
+					expect.objectContaining({ errcode: 5 }),
+				);
+				queueMicrotask(() => {
+					gate.anchor = "other";
+					gate.revision += 1;
+				});
+				return gate.validate(origin);
+			},
+		});
+		expect([gate.anchor, receipt.origin, await store.read(input.operation)]).toStrictEqual([
+			"other",
+			input.origin,
+			receipt,
+		]);
+	});
+
+	it("honours caller cancellation before approval even while the branch remains active", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		const input = proposal();
+		const capture = await store.capture(await store.reserve(input), input.version);
+		const gate = new Branch();
+		const pending = store.commit(capture, gate);
+		const reason = new Error("Caller cancelled");
+		gate.controller.abort(reason);
+		await expect(pending).rejects.toBe(reason);
+		await expect(store.read(input.operation)).resolves.toStrictEqual(capture);
+	});
+
+	it("rejects navigation while checking a competing branch", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		const first = proposal();
+		const gate = new Branch();
+		const prior = await store.commit(await store.capture(await store.reserve(first), first.version), gate);
+		const input = proposal(binding, prior.result.version.ref.version);
+		const capture = await store.capture(await store.reserve(input), input.version);
+		await expect(
+			store.commit(capture, {
+				signal: gate.signal,
+				get revision() {
+					return gate.revision;
+				},
+				eligible() {
+					queueMicrotask(() => {
+						gate.revision += 1;
+					});
+					return false;
+				},
+				validate: (origin) => gate.validate(origin),
+			}),
+		).rejects.toStrictEqual(new PublicationConflictError("generation"));
+		await expect(store.read(input.operation)).resolves.toStrictEqual(capture);
+	});
+
+	it("rejects an aliased lock before creating the publication database", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await symlink("missing", join(scratch.path, "artefacts.sqlite.lock"));
+		await expect(PublicationConnection.open(directory, identity).then((store) => store.close())).rejects.toThrow(
+			UnsafeStoreEntryError,
+		);
+		await expect(directory.file("artefacts.sqlite")).resolves.toBeUndefined();
+	});
+
+	it("refuses a replacement database lock between inspection and acquisition", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const lock = join(scratch.path, "artefacts.sqlite.lock");
+		await writeFile(lock, "", { flag: "wx", mode: 0o600 });
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const native = new KernelLocks();
+		const locks: KernelLockProvider = {
+			probe: (path) => native.probe(path),
+			async acquire(path, options) {
+				await rename(lock, `${lock}.prior`);
+				await writeFile(lock, "", { flag: "wx", mode: 0o600 });
+				return native.acquire(path, options);
+			},
+		};
+		const opening = PublicationConnection.open(directory, identity, DEFAULT_STORAGE_MODEL_LIMITS, locks);
+		await expect(opening.then((store) => store.close())).rejects.toStrictEqual(new UnsafeStoreEntryError(lock));
+		await expect(native.probe(lock)).resolves.toBe("free");
+		await expect(directory.file("artefacts.sqlite")).resolves.toBeUndefined();
+	});
+
+	it("reserves one number for the same request from two concurrent connections", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using connections = new AsyncDisposableStack();
+		const open = async () => connections.use(await PublicationConnection.open(directory, identity));
+		const [first, second] = await Promise.all([open(), open()]);
+		const input = proposal();
+		const [left, right] = await Promise.all([first.reserve(input), second.reserve(input)]);
+		expect(right).toStrictEqual(left);
+		const different = await second.reserve(proposal());
+		expect([left.result.version.ref.version, different.result.version.ref.version]).toStrictEqual([1, 2]);
+	});
+
+	it("reports the exact file limit through the worker", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		const input = proposal();
+		const pending = await store.reserve(input);
+		const files = Array.from({ length: 201 }, () => input.version.files).flat();
+		await expect(store.capture(pending, { sha256: input.version.sha256, files })).rejects.toStrictEqual(
+			new InputLimitError("files", 200, 201),
+		);
+	});
+
+	it("preserves a host failure, rolls back, and releases the writer for the next operation", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using store = await PublicationConnection.open(directory, identity);
+		const input = proposal();
+		const pending = await store.reserve(input);
+		const capture = await store.capture(pending, { sha256: input.version.sha256, files: input.version.files });
+		const error = new Error("Branch unavailable");
+		const gate = new Branch();
+		await expect(
+			store.commit(capture, {
+				revision: gate.revision,
+				signal: gate.signal,
+				eligible: (candidate) => gate.eligible(candidate),
+				validate: () => {
+					throw error;
+				},
+			}),
+		).rejects.toBe(error);
+		expect([await store.read(input.operation), await store.head(binding.artefactId)]).toStrictEqual([
+			capture,
+			undefined,
+		]);
+		const retried = await store.commit(capture, gate);
+		await expect(store.head(binding.artefactId)).resolves.toStrictEqual(retried.result.version);
+	});
+});

@@ -1,0 +1,147 @@
+import { DatabaseSync } from "node:sqlite";
+import { parentPort } from "node:worker_threads";
+import type { MessagePort } from "node:worker_threads";
+
+import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
+import { PublicationConflictError } from "../domain/publication.ts";
+import { StorageRecordError } from "../domain/storage-errors.ts";
+import { errorCause } from "./errors.ts";
+import { PublicationCursorError } from "./publication-pages.ts";
+import type { Approval, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
+import { SqlitePublications } from "./sqlite-publications.ts";
+import { VersionCursorError } from "./version-pages.ts";
+
+function approved(port: Readonly<MessagePort>, request: Approval): boolean {
+	const decision = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+	port.postMessage({ ...request, decision } satisfies DatabaseResponse<never>);
+	// Only the database thread waits. No other request may run inside this transaction.
+	Atomics.wait(decision, 0, 0);
+	return Atomics.load(decision, 0) === 1;
+}
+
+function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
+	switch (query.method) {
+		case "reserve": {
+			return store.reserve(...query.args);
+		}
+		case "capture": {
+			return store.capture(...query.args);
+		}
+		case "fail": {
+			return store.fail(...query.args);
+		}
+		case "recordRegistry": {
+			return store.recordRegistry(...query.args);
+		}
+		case "read": {
+			return store.read(...query.args);
+		}
+		case "head": {
+			return store.head(...query.args);
+		}
+		case "version": {
+			return store.version(...query.args);
+		}
+		case "operations": {
+			return store.operations(...query.args);
+		}
+		case "versions": {
+			return store.versions(...query.args);
+		}
+		case "commit": {
+			const [capture] = query.args;
+			return store.commit(capture, {
+				eligible(candidate) {
+					return !approved(port, { status: "predecessor", candidate });
+				},
+				validate(origin) {
+					const { binding } = capture;
+					return approved(port, { status: "authorise", origin, binding }) ? binding : undefined;
+				},
+			});
+		}
+		default: {
+			throw new TypeError("Unknown publication database operation", { cause: query satisfies never });
+		}
+	}
+}
+
+function failed(error: Readonly<Error>): DatabaseResponse<never> {
+	if (error instanceof AggregateError) {
+		return { status: "failed", kind: "combined", errors: error.errors.map(errorCause), error };
+	}
+	if (error instanceof InputLimitError) {
+		const { limit, maximum, actual } = error;
+		return { status: "failed", kind: "limit", limit, maximum, actual, error };
+	}
+	if (error instanceof PublicationConflictError) {
+		return { status: "failed", kind: error.kind, error };
+	}
+	if (error instanceof StorageRecordError) {
+		return { status: "failed", kind: "record", error };
+	}
+	if (error instanceof PublicationCursorError) {
+		return { status: "failed", kind: "publication-cursor", error };
+	}
+	if (error instanceof VersionCursorError) {
+		return { status: "failed", kind: "cursor", error };
+	}
+	if (error instanceof InputValidationError) {
+		return { status: "failed", kind: "input", error };
+	}
+	if ("code" in error && error.code === "ERR_SQLITE_ERROR") {
+		return { status: "failed", kind: "database", error };
+	}
+	return { status: "failed", kind: "defect", error };
+}
+
+function abortOpen(database: Pick<DatabaseSync, "close">, primary: Readonly<Error>): never {
+	try {
+		database.close();
+	} catch (error) {
+		throw new AggregateError([primary, errorCause(error)], "Opening and closing SQLite failed", { cause: error });
+	}
+	throw errorCause(primary);
+}
+
+type Session =
+	| { readonly state: "initial" }
+	| { readonly state: "open"; readonly database: DatabaseSync; readonly store: SqlitePublications };
+let connection: Session = { state: "initial" };
+
+parentPort?.on("message", (message: DatabaseRequest) => {
+	if ("close" in message) {
+		if (connection.state === "open") {
+			connection.database.close();
+		}
+		parentPort?.close();
+		return;
+	}
+	const { query, port } = message;
+	try {
+		if (query.method === "open") {
+			if (connection.state === "open") {
+				throw new Error("The publication database is already open");
+			}
+			const database = new DatabaseSync(query.path, { enableForeignKeyConstraints: true, timeout: 5000 });
+			try {
+				connection = { state: "open", database, store: new SqlitePublications(database, query.identity, query.limits) };
+			} catch (error) {
+				abortOpen(database, errorCause(error));
+			}
+			port.postMessage({ status: "ok", result: undefined } satisfies DatabaseResponse<void>);
+			return;
+		}
+		if (connection.state === "initial") {
+			throw new Error("The publication database is not open");
+		}
+		const result = perform(connection.store, query, port);
+		port.postMessage({ status: "ok", result } satisfies DatabaseResponse<
+			ReturnType<SqlitePublications[keyof SqlitePublications]>
+		>);
+	} catch (error) {
+		port.postMessage(failed(errorCause(error)));
+	} finally {
+		port.close();
+	}
+});

@@ -11,6 +11,13 @@ export interface CaptureInventory {
 	readonly digest: string;
 }
 
+export function compareCapturePaths(
+	first: Pick<CapturedFileInfo, "path">,
+	second: Pick<CapturedFileInfo, "path">,
+): number {
+	return first.path < second.path ? -1 : Number(first.path > second.path);
+}
+
 export function parseCaptureInventory(
 	value: unknown,
 	limitsInput: unknown = DEFAULT_FILE_INPUT_LIMITS,
@@ -59,7 +66,7 @@ export function parseCaptureInventory(
 				totalBytes += bytes;
 				return { path, bytes, sha256 };
 			})
-			.toSorted((left, right) => (left.path < right.path ? -1 : Number(left.path > right.path)));
+			.toSorted(compareCapturePaths);
 		// UTF-16 path order and JSON tuples preserve logical case and Unicode form without delimiter ambiguity.
 		const canonical = JSON.stringify(files.map(({ path, bytes, sha256 }) => [path, bytes, sha256]));
 		const digest = createHash("sha256").update("pi-artefacts:capture-inventory:v1\0").update(canonical).digest("hex");

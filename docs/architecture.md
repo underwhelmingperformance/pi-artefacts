@@ -44,7 +44,10 @@ payloads, offline libraries and exports on the filesystem. Protect live filesyst
    reallocate a version number.
 2. Capture, validate and install immutable bytes outside the transaction. Verify any existing files before reuse.
 3. At commit, check the original authority, binding generation, expected head and operation identity. Commit the
-   version, head, binding and receipt in one transaction. Readers can only select committed versions.
+   version, head, binding and receipt in one transaction. Readers can only select committed versions. The worker waits
+   for existing readers to finish before requesting final approval from Pi. Navigation or cancellation before approval
+   prevents publication. Once Pi approves, the worker finishes the transaction for the original branch even if the
+   caller leaves. Approval alone is insufficient evidence of a commit. Recovery checks the receipt.
 4. Record the association in Pi. If interrupted, reconcile the association from the committed receipt. Replaying a
    committed operation must never publish again. Cleanup distinguishes abandoned files from live reservations.
 

@@ -96,6 +96,10 @@ export function selectChecks(diff: string): Checks {
 		}
 		if (/^src\/storage\/.*\.ts$/u.test(path)) {
 			tests.add(path);
+			if (/^src\/storage\/(?:publication-(?:worker|thread|connection)|sqlite-publications)\.ts$/u.test(path)) {
+				tests.add("tests/storage/sqlite-publications.test.ts");
+				packed = true;
+			}
 			if (
 				/\/(?:app-data-backup-rename|fs-native-extensions\.d|filesystem|kernel-lock.*|native-integer|darwin-filesystem.*|capture-cleanup-birth-time|runtime-lease)\.ts$/u.test(
 					path,
