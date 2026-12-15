@@ -1122,6 +1122,11 @@ describe("native static open", () => {
 		verifyListenerCloseRecovery,
 	);
 
+	it.each([
+		{ removal: "succeeds", pinFailure: undefined },
+		{ removal: "fails", pinFailure: new Error("Pin removal failed") },
+	])("retries listener closure after session replacement when pin removal $removal", verifyShutdownRetry);
+
 	it("keeps the lease and pin until native listener closure drains", async () => {
 		const entered = barrier();
 		const release = barrier();
@@ -1604,6 +1609,103 @@ async function openWithReadinessAppend(kind: "ordinary" | "registry") {
 		launch: true,
 	});
 	return { pending, listener, roots, launches };
+}
+
+async function verifyShutdownRetry({ pinFailure }: { readonly pinFailure: Readonly<Error> | undefined }) {
+	const failure = new Error("Listener close failed");
+	const retries: (() => Promise<void>)[] = [];
+	const delays: number[] = [];
+	let allowClose = false;
+	const native = new KernelLocks();
+	let removingPin = false;
+	const locks: KernelLockProvider = {
+		acquire: (path, options) => {
+			if (removingPin && pinFailure !== undefined && path.endsWith("/references.lock")) {
+				removingPin = false;
+				return Promise.reject(pinFailure);
+			}
+			return native.acquire(path, options);
+		},
+		probe: (path) => native.probe(path),
+	};
+	const { host, client, published, roots } = await fixture(
+		{
+			scheduleCloseRetry: (retry, delay) => {
+				retries.push(retry);
+				delays.push(delay);
+			},
+			start: (ref, reader) =>
+				startInertPreview(ref, {
+					readPublished: reader.readPublished,
+					capability: () => "ab".repeat(32),
+					listen: async (handler) => {
+						const listener = await listenNodeLoopback(handler);
+						return {
+							...listener,
+							close: async () => {
+								if (!allowClose) {
+									throw failure;
+								}
+								await listener.close();
+								removingPin = true;
+							},
+						};
+					},
+				}),
+		},
+		undefined,
+		locks,
+	);
+	const old = host.active();
+	const { url } = await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
+	const root = roots.at(-1);
+	assert.ok(root);
+	try {
+		const replacement = await host.runtime.newSession();
+		expect({ replacement, delays }).toStrictEqual({ replacement: { cancelled: false }, delays: [25] });
+		expect(host.errors).toMatchObject([{ event: "session_shutdown", error: "Authoring runtime drainage failed" }]);
+		const retry = retries.shift();
+		assert.ok(retry);
+		await retry();
+		const current = roots.at(-1);
+		assert.ok(current);
+		assert.notEqual(current, root);
+		const pins = () => current.run((scope) => new ActiveUses(current).fenced(scope, (fence) => fence.inspect()));
+		const denied = await fetchLoopback(url);
+		const retained = await pins();
+		expect({
+			delays,
+			status: denied.status,
+			refs: retained.records.map((pin) => pin.ref),
+			lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+		}).toStrictEqual({ delays: [25, 50], status: 404, refs: [published.version.ref], lease: "held" });
+
+		allowClose = true;
+		const recover = retries.shift();
+		assert.ok(recover);
+		await recover();
+		await expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError);
+		const reaped = await current.run((scope) => new ActiveUses(current).fenced(scope, (fence) => fence.reap()));
+		const released = await pins();
+		expect({
+			retries,
+			reaped: reaped.removed,
+			pins: released.records,
+			pinFailure: host.diagnostics.find((error) => error === pinFailure),
+			previous: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			current: await probeRuntimeLease(current.paths.leases, current.leaseId),
+		}).toStrictEqual({
+			retries: [],
+			reaped: pinFailure === undefined ? [] : retained.records,
+			pins: [],
+			pinFailure,
+			previous: "free",
+			current: "held",
+		});
+	} finally {
+		allowClose = true;
+		await old.close();
+	}
 }
 
 async function verifyCloseFailure(mode: "dispose" | "shutdown") {

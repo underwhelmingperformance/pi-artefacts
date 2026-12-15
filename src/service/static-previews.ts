@@ -73,6 +73,7 @@ export interface StaticPreviewDependencies {
 	/** A deferred launcher must recheck admission synchronously immediately before transferring the URL. */
 	readonly launch?: StaticPreviewLauncher;
 	readonly scheduleLaunchTimeout?: StaticPreviewLaunchScheduler;
+	readonly scheduleCloseRetry?: (retry: () => Promise<void>, milliseconds: number) => void;
 }
 
 export class StaticPreviewLaunchTimeoutError extends Error {
@@ -207,7 +208,7 @@ function expectedStartupError(error: unknown): StartupError {
 }
 
 class ViewerDrain {
-	#failure = Promise.withResolvers<Error>();
+	#attempt = Promise.withResolvers<Error | undefined>();
 	#retry: Deferred<void> | undefined;
 	#closing: Promise<void> | undefined;
 	#detach: (() => void) | undefined;
@@ -245,32 +246,42 @@ class ViewerDrain {
 				const next = makeUnsafe<void>();
 				this.#retry = next;
 				const failure = errorCause(squash(result.cause));
-				this.#failure.resolve(report(failure));
+				this.#attempt.resolve(report(failure));
 				return as(awaitDeferred(next), true);
 			},
 		});
 	}
 
-	async wait(completion: Promise<void>): Promise<void> {
-		const failure = await Promise.race([completion, this.#failure.promise]);
+	async complete(completion: Promise<void>): Promise<void> {
+		// Racing each retry against completion would retain every failed attempt until the listener closes.
+		const [result] = await Promise.allSettled([completion]);
+		this.#attempt.resolve(result.status === "rejected" ? errorCause(result.reason) : undefined);
+	}
+
+	async wait(): Promise<void> {
+		const failure = await this.#attempt.promise;
 		if (failure !== undefined) {
 			throw failure;
 		}
 	}
 
-	drain(completion: Promise<void>): Promise<void> {
+	get awaitingRetry(): boolean {
+		return this.#retry !== undefined;
+	}
+
+	drain(): Promise<void> {
 		if (this.#retry !== undefined) {
 			const next = this.#retry;
 			this.#retry = undefined;
-			this.#failure = Promise.withResolvers<Error>();
+			this.#attempt = Promise.withResolvers<Error | undefined>();
 			doneUnsafe(next, unit);
 		}
-		return this.wait(completion);
+		return this.wait();
 	}
 }
 
 export class StaticPreviews {
-	readonly #tasks = new Map<Promise<void>, () => Promise<void>>();
+	readonly #tasks = new Set<ViewerDrain>();
 	readonly #diagnose: (error: Readonly<Error>) => void;
 	readonly #scheduleLaunchTimeout: StaticPreviewLaunchScheduler;
 	constructor(diagnose: (error: Readonly<Error>) => void, scheduleLaunchTimeout: StaticPreviewLaunchScheduler) {
@@ -580,11 +591,11 @@ export class StaticPreviews {
 				throw cause;
 			} finally {
 				context.admissionSignal.removeEventListener("abort", cancelStartup);
-				this.#tasks.delete(completion);
+				this.#tasks.delete(drain);
 			}
 		});
-		this.#tasks.set(completion, () => drain.drain(completion));
-		void Promise.allSettled([completion]);
+		this.#tasks.add(drain);
+		void drain.complete(completion);
 		return {
 			receipt: ready.promise,
 			accept: () => {
@@ -593,13 +604,17 @@ export class StaticPreviews {
 			},
 			revoke: () => {
 				startupCancellation.abort();
-				return drain.wait(completion);
+				return drain.wait();
 			},
 		};
 	}
 
+	get awaitingRetry(): boolean {
+		return this.#tasks.values().some((drain) => drain.awaitingRetry);
+	}
+
 	async drain(): Promise<void> {
-		const results = await Promise.allSettled([...this.#tasks.values()].map((drain) => drain()));
+		const results = await Promise.allSettled(this.#tasks.values().map((drain) => drain.drain()));
 		const errors = results.filter((result) => result.status === "rejected").map((result) => errorCause(result.reason));
 		if (errors.length > 0) {
 			throw new AggregateError(errors, "Static viewer drainage failed");

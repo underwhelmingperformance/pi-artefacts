@@ -169,6 +169,12 @@ interface ActivePrivateReview {
 	readonly controller: AbortController;
 }
 
+function scheduleCloseRetry(retry: () => Promise<void>, milliseconds: number): void {
+	setTimeout(() => {
+		void retry();
+	}, milliseconds).unref();
+}
+
 function callOptionsSignal(value: unknown = {}): Readonly<AbortSignal> | undefined {
 	return validateInput(() => {
 		const fields = fixedDataFields(value, [[], ["signal"]]);
@@ -225,6 +231,7 @@ export class PiAuthoringRuntime {
 	#projector: PiAuthoringProjector | undefined;
 	#recovery: PiOperationRecovery | undefined;
 	#closing: Promise<void> | undefined;
+	#retryScheduled = false;
 	readonly #reviewCommands = new Map<Promise<void>, ActivePrivateReview>();
 	readonly #previews: StaticPreviews;
 	readonly #reviewSavedPoints: PiReviewSavedPoints | undefined;
@@ -945,20 +952,56 @@ export class PiAuthoringRuntime {
 		return this.#closing;
 	}
 
+	async shutdown(): Promise<void> {
+		try {
+			await this.close();
+		} catch (error) {
+			// Pi discards this session even when the shutdown handler rejects.
+			this.#retryViewerClose(25);
+			throw error;
+		}
+	}
+
+	#retryViewerClose(delay: number): void {
+		if (this.#retryScheduled || !this.#previews.awaitingRetry) {
+			return;
+		}
+		this.#retryScheduled = true;
+		const schedule = this.#composition.staticPreview?.scheduleCloseRetry ?? scheduleCloseRetry;
+		schedule(async () => {
+			this.#retryScheduled = false;
+			try {
+				await this.close();
+			} catch (error) {
+				if (!this.#previews.awaitingRetry) {
+					await this.#diagnose(errorCause(error));
+					return;
+				}
+				this.#retryViewerClose(Math.min(1000, delay * 2));
+			}
+		}, delay);
+	}
+
 	async #drain(): Promise<void> {
-		let failure: Error | undefined = undefined;
+		const failures: Error[] = [];
 		try {
 			await Promise.all([this.#appData.drain(), ...this.#reviewCommands.keys()]);
 			await this.#recovery?.drain();
 			const root = await this.#root;
-			await this.#previews.drain();
-			await root.close();
+			const [viewers] = await Promise.allSettled([this.#previews.drain()]);
+			if (viewers.status === "rejected") {
+				failures.push(errorCause(viewers.reason));
+			}
+			// After listener shutdown, a failed pin removal needs a free lease before another runtime can reap the pin.
+			if (!this.#previews.awaitingRetry) {
+				await root.close();
+			}
 		} catch (error) {
-			this.#closing = undefined;
-			failure = errorCause(error);
+			failures.push(errorCause(error));
 		}
-		if (failure !== undefined) {
-			throw new AggregateError([failure], "Authoring runtime drainage failed", { cause: failure });
+		if (failures.length > 0) {
+			this.#closing = undefined;
+			throw new AggregateError(failures, "Authoring runtime drainage failed", { cause: failures[0] });
 		}
 	}
 
@@ -1237,7 +1280,7 @@ export function registerPiAuthoringLifecycle(
 		current?.prepareNavigation(preparation.oldLeafId, preparation.targetId);
 	});
 	pi.on("session_tree", () => current?.finishNavigation());
-	pi.on("session_shutdown", () => current?.close());
+	pi.on("session_shutdown", () => current?.shutdown());
 	if (options.composition?.nativeReview !== undefined) {
 		const pin = (): void => {
 			current?.pinReviewFile();
