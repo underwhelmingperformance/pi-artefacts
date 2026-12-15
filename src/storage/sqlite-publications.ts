@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
+import { parseIdentifier } from "../api/identifiers.ts";
 import type {
 	ArtefactId,
 	BindingSnapshot,
@@ -28,6 +29,7 @@ import {
 	decodeStoredPublicationRecord,
 	parsePublicationScope,
 	publicationFailureOutcome,
+	publicationFields,
 	publicationFollowsHead,
 	publicationRecordContinues,
 	PublicationConflictError,
@@ -51,6 +53,7 @@ import {
 	operationKeyDigest,
 } from "../domain/storage-model.ts";
 import type {
+	AllocationClaim,
 	OperationKey,
 	PublicationEvidence,
 	StorageIdentity,
@@ -59,9 +62,18 @@ import type {
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause } from "./errors.ts";
+import type { CommittedPredecessor } from "./publication-namespace.ts";
 import { publicationListingDigest, PublicationPage } from "./publication-pages.ts";
 import type { PublicationGate } from "./publications.ts";
 import { VersionPage } from "./version-pages.ts";
+
+type CatalogueEntry = {
+	readonly id: ArtefactId;
+	readonly initialArtefact: InitialArtefact;
+} & (
+	| { readonly versionCount: 0; readonly head?: never }
+	| { readonly versionCount: number; readonly head: VersionInfo }
+);
 
 export interface PublishedReference {
 	readonly version: VersionInfo;
@@ -90,6 +102,17 @@ type ProposedPublication = Pick<
 	);
 
 type Receipt = StoredPublicationRecord | BindingCheckoutRecord | BindingCreateRecord;
+
+interface StoredReceipt {
+	readonly record: Receipt;
+	readonly bytes: number;
+}
+
+interface ReceiptScope {
+	readonly sessionId: string;
+	readonly consumerId?: string;
+}
+
 type Captured = PublicationRecord & { readonly state: "capturing" };
 type Committed = PublicationRecord & { readonly state: "committed" };
 type Row = Readonly<Record<string, unknown>>;
@@ -147,8 +170,12 @@ const schema = `
 	CREATE UNIQUE INDEX IF NOT EXISTS reserved_version ON operation(artefact, version);
 	CREATE UNIQUE INDEX IF NOT EXISTS created_binding ON operation(binding) WHERE kind = 'create';
 	CREATE UNIQUE INDEX IF NOT EXISTS created_artefact ON operation(artefact) WHERE kind = 'create';
+	CREATE INDEX IF NOT EXISTS catalogue_entry ON operation(artefact, version)
+		WHERE state = 'committed' AND kind IN ('create', 'publish');
 	CREATE INDEX IF NOT EXISTS published_version ON operation(artefact, version)
 		WHERE kind = 'publish' AND state = 'committed';
+	CREATE INDEX IF NOT EXISTS operation_scope ON operation(session_id, consumer_id, operation_key);
+	CREATE INDEX IF NOT EXISTS operation_session ON operation(session_id, operation_key);
 	CREATE INDEX IF NOT EXISTS publication_scope ON operation(session_id, consumer_id, operation_key)
 		WHERE kind = 'publish';
 	CREATE INDEX IF NOT EXISTS publication_status ON operation(session_id, consumer_id, status, operation_key)
@@ -171,7 +198,7 @@ const schema = `
 	END;
 	CREATE INDEX IF NOT EXISTS previous_draft ON operation(source_draft);
 	CREATE INDEX IF NOT EXISTS previous_generation ON operation(generation);
-	CREATE INDEX IF NOT EXISTS operation_binding ON operation(binding, generation, state);
+	CREATE INDEX IF NOT EXISTS operation_binding ON operation(binding, generation, state, operation_key);
 	CREATE TRIGGER IF NOT EXISTS preserve_reservation BEFORE UPDATE ON operation
 	WHEN (OLD.operation_key, OLD.kind, OLD.session_id, OLD.consumer_id, OLD.artefact, OLD.version,
 	      OLD.binding, OLD.generation, OLD.successor, OLD.source_draft, OLD.new_draft)
@@ -186,6 +213,18 @@ const schema = `
 
 function checksum(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
+}
+
+export function parseReceiptScope(value: unknown): ReceiptScope | undefined {
+	if (value === undefined) {
+		return undefined;
+	}
+	const fields = publicationFields(value, ["sessionId"], ["consumerId"]);
+	if (fields.has("consumerId")) {
+		return parsePublicationScope(value);
+	}
+	const { sessionId } = parsePublicationScope({ sessionId: fields.get("sessionId"), consumerId: "recovery" });
+	return { sessionId };
 }
 
 function invalid(message: string): never {
@@ -395,6 +434,46 @@ export class SqlitePublications {
 			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ?")
 			.get(this.#key(operation));
 		return row && this.#decode(row);
+	}
+
+	receipts(limit: number, after?: string, scope?: ReceiptScope): Page<StoredReceipt> {
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+			throw new InputValidationError("Invalid receipt page limit");
+		}
+		if (after !== undefined && (typeof after !== "string" || !/^[a-f\d]{64}$/u.test(after))) {
+			throw new InputValidationError("Expected an operation digest");
+		}
+		const filter = parseReceiptScope(scope);
+		const conditions = ["operation_key > ?"];
+		const parameters = [after ?? ""];
+		if (filter) {
+			conditions.push("session_id = ?");
+			parameters.push(filter.sessionId);
+		}
+		if (filter?.consumerId !== undefined) {
+			conditions.push("consumer_id = ?");
+			parameters.push(filter.consumerId);
+		}
+		const rows = this.#database
+			.prepare(`
+				SELECT operation_key, receipt, checksum, octet_length(receipt) AS bytes FROM operation
+				WHERE ${conditions.join(" AND ")}
+				ORDER BY operation_key LIMIT ?
+			`)
+			.iterate(...parameters, limit + 1);
+		const items: StoredReceipt[] = [];
+		for (const row of rows) {
+			const last = items.at(-1);
+			if (items.length === limit && last) {
+				return { items, nextCursor: operationKeyDigest(last.record.operation) };
+			}
+			const { bytes } = row;
+			if (typeof bytes !== "number") {
+				return invalid("Missing operation receipt size");
+			}
+			items.push({ record: this.#decode(row), bytes });
+		}
+		return { items };
 	}
 
 	reserve(input: ProposedPublication): StoredPublicationRecord {
@@ -709,23 +788,42 @@ export class SqlitePublications {
 	}
 
 	#advanced(binding: BindingSnapshot, authority: Pick<PublicationGate, "eligible">): boolean {
+		return this.#predecessors(binding).some((candidate) => authority.eligible(candidate));
+	}
+
+	*#predecessors(binding: BindingSnapshot, after = ""): Generator<CommittedPredecessor> {
 		const advances = this.#database
 			.prepare(`
 				SELECT operation_key, receipt, checksum FROM operation
-				WHERE binding = ? AND generation = ? AND state = 'committed'
+				WHERE binding = ? AND generation = ? AND state = 'committed' AND operation_key > ?
+				ORDER BY operation_key
 			`)
-			.iterate(binding.id, binding.generation);
+			.iterate(binding.id, binding.generation, after);
 		for (const row of advances) {
 			const record = this.#decode(row);
 			if (record.kind === "create") {
-				return invalid("Binding creation cannot consume a generation");
+				invalid("Binding creation cannot consume a generation");
 			}
 			const { operation, origin } = record;
-			if (authority.eligible({ operation, origin })) {
-				return true;
-			}
+			yield { operation, origin };
 		}
-		return false;
+	}
+
+	committedPredecessors(binding: BindingSnapshot, limit: number, after?: string): Page<CommittedPredecessor> {
+		const expected = decodeBindingSnapshot(binding);
+		PublicationPage.input({ limit });
+		if (after !== undefined && (typeof after !== "string" || !/^[a-f\d]{64}$/u.test(after))) {
+			throw new InputValidationError("Invalid predecessor operation key");
+		}
+		const remaining = this.#predecessors(expected, after)
+			.take(limit + 1)
+			.toArray();
+		const items = remaining.slice(0, limit);
+		const last = items.at(-1);
+		return {
+			items,
+			...(remaining.length > limit && last ? { nextCursor: operationKeyDigest(last.operation) } : {}),
+		};
 	}
 
 	commitCheckout(
@@ -800,6 +898,14 @@ export class SqlitePublications {
 		return this.#committedVersion(ref)?.result.version;
 	}
 
+	claim(input: VersionRef): AllocationClaim | undefined {
+		const ref = referenceRef(input);
+		const row = this.#database
+			.prepare("SELECT operation_key, receipt, checksum FROM publication WHERE artefact = ? AND version = ?")
+			.get(ref.artefactId, ref.version);
+		return row && { schemaVersion: 1, ref, operation: this.#publication(row).operation };
+	}
+
 	publishedReference(input: VersionRef): PublishedReference | undefined {
 		const ref = referenceRef(input);
 		return this.#transaction("read", (): PublishedReference | undefined => {
@@ -807,23 +913,31 @@ export class SqlitePublications {
 			if (!record) {
 				return undefined;
 			}
-			const [previousRef] = this.earlierReferences(ref.artefactId, ref.version - 1, 1);
-			if (!publicationFollowsHead(record, previousRef?.version)) {
-				return invalid("The publication base disagrees with its preceding committed version");
+			const head = this.head(ref.artefactId);
+			if (!head) {
+				return invalid("Missing publication head");
 			}
-			const first = previousRef ? this.#firstInOrder(ref.artefactId, "ASC") : record;
-			const head = this.head(ref.artefactId)?.ref;
-			if (!first?.initialArtefact || first.base_version !== undefined || !head) {
-				return invalid("The publication history requires a creation record and a head");
-			}
-			return {
-				version: record.result.version,
-				publication: { operation: record.operation, requestDigest: record.requestDigest, ref },
-				initialArtefact: first.initialArtefact,
-				head,
-				previousRef,
-			};
+			return this.#publishedReference(record, head.ref);
 		});
+	}
+
+	#publishedReference(record: Committed, head: VersionRef): PublishedReference {
+		const { ref } = record.result.version;
+		const [previousRef] = this.earlierReferences(ref.artefactId, ref.version - 1, 1);
+		if (!publicationFollowsHead(record, previousRef?.version)) {
+			return invalid("The publication base disagrees with its preceding committed version");
+		}
+		const first = previousRef ? this.#firstInOrder(ref.artefactId, "ASC") : record;
+		if (!first?.initialArtefact || first.base_version !== undefined) {
+			return invalid("The publication history requires a creation record and a head");
+		}
+		return {
+			version: record.result.version,
+			publication: { operation: record.operation, requestDigest: record.requestDigest, ref },
+			initialArtefact: first.initialArtefact,
+			head,
+			previousRef,
+		};
 	}
 
 	earlierReferences(artefactId: ArtefactId, throughVersion: number, limit: number): readonly VersionRef[] {
@@ -839,6 +953,50 @@ export class SqlitePublications {
 			`)
 			.iterate(artefactId, throughVersion, limit);
 		return Array.from(rows, (row) => committed(this.#publication(row)).result.version.ref);
+	}
+
+	catalogue(limit: number, after?: string): Page<CatalogueEntry> {
+		PublicationPage.input({ limit });
+		if (after !== undefined && !parseIdentifier("artefact", after).ok) {
+			throw new InputValidationError("Invalid catalogue continuation");
+		}
+		return this.#transaction("read", () => {
+			const rows = this.#database
+				.prepare(`
+				SELECT artefact, count(version) AS versions FROM operation
+				WHERE state = 'committed' AND kind IN ('create', 'publish') AND artefact > ?
+				GROUP BY artefact ORDER BY artefact LIMIT ?
+			`)
+				.all(after ?? "", limit + 1);
+			const items = rows.slice(0, limit).map((row) => this.#catalogueEntry(row));
+			const last = items.at(-1);
+			return { items, ...(last && rows.length > limit ? { nextCursor: last.id } : {}) };
+		});
+	}
+
+	#catalogueEntry(row: Row): CatalogueEntry {
+		const parsed = parseIdentifier("artefact", row["artefact"]);
+		const versionCount = row["versions"];
+		if (!parsed.ok || typeof versionCount !== "number" || !Number.isSafeInteger(versionCount) || versionCount < 0) {
+			return invalid("Invalid catalogue entry");
+		}
+		const id = parsed.value;
+		if (versionCount === 0) {
+			const creation = this.#database
+				.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE kind = 'create' AND artefact = ?")
+				.get(id);
+			const record = creation && this.#decode(creation);
+			if (record?.kind !== "create" || record.state !== "committed") {
+				return invalid("Missing committed creation for unpublished artefact");
+			}
+			return { id, initialArtefact: record.result.initialArtefact, versionCount };
+		}
+		const latest = this.#firstInOrder(id, "DESC");
+		if (!latest) {
+			return invalid("Missing catalogue head");
+		}
+		const { initialArtefact, version } = this.#publishedReference(latest, latest.result.version.ref);
+		return { id, initialArtefact, head: version, versionCount };
 	}
 
 	operations(scopeValue: unknown, filter: unknown): Page<PublicationOperation> {

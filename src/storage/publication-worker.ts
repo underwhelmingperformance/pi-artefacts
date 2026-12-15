@@ -54,17 +54,29 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 		case "read": {
 			return store.read(...query.args);
 		}
+		case "receipts": {
+			return store.receipts(...query.args);
+		}
 		case "head": {
 			return store.head(...query.args);
 		}
 		case "version": {
 			return store.version(...query.args);
 		}
+		case "claim": {
+			return store.claim(...query.args);
+		}
+		case "committedPredecessors": {
+			return store.committedPredecessors(...query.args);
+		}
 		case "publishedReference": {
 			return store.publishedReference(...query.args);
 		}
 		case "earlierReferences": {
 			return store.earlierReferences(...query.args);
+		}
+		case "catalogue": {
+			return store.catalogue(...query.args);
 		}
 		case "operations": {
 			return store.operations(...query.args);

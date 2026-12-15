@@ -27,7 +27,11 @@ import {
 } from "../../src/domain/publication.ts";
 import type { StoredPublicationRecord } from "../../src/domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { DEFAULT_STORAGE_MODEL_LIMITS, decodeStorageIdentity } from "../../src/domain/storage-model.ts";
+import {
+	DEFAULT_STORAGE_MODEL_LIMITS,
+	decodeStorageIdentity,
+	operationKeyDigest,
+} from "../../src/domain/storage-model.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
@@ -332,14 +336,18 @@ describe("publication history in SQLite", () => {
 		expect(() => store.publishedReference(ref)).toThrow(StorageRecordError);
 	});
 
-	it("rejects a reference whose committed base disappeared", () => {
+	it.each([
+		"DELETE FROM operation WHERE version = 2",
+		"UPDATE operation SET receipt = receipt || ' ' WHERE version = 2",
+	])("rejects both a reference and a catalogue entry with a damaged base after %s", (damage) => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);
 		const first = publish(store, proposal());
 		const middle = publish(store, proposal(first.result.successorBinding));
 		const last = publish(store, proposal(middle.result.successorBinding));
-		database.prepare("DELETE FROM operation WHERE version = 2").run();
+		database.prepare(damage).run();
 		expect(() => store.publishedReference(last.result.version.ref)).toThrow(StorageRecordError);
+		expect(() => store.catalogue(1)).toThrow(StorageRecordError);
 	});
 
 	it.each([
@@ -1116,6 +1124,95 @@ describe("binding creation in SQLite", () => {
 });
 
 describe("publication worker", () => {
+	it("pages through unpublished creations and the latest publication across reservation gaps", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-catalogue-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const first = proposal();
+		const branch = new Branch();
+		await writer.reserve(first);
+		await expect(writer.catalogue(1)).resolves.toStrictEqual({ items: [] });
+		const capture = await writer.capture(await writer.reserve(first), first.version);
+		await writer.commit(capture, branch);
+		branch.binding = capture.result.successorBinding;
+		await writer.reserve(proposal(branch.binding));
+		const next = proposal(branch.binding);
+		const latest = await writer.capture(await writer.reserve(next), next.version);
+		await writer.commit(latest, branch);
+		const input = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		const created = await writer.reserveCreate(input);
+		await writer.commitCreate(created, { revision: 1, signal: undefined, validate: () => true });
+		assert.ok("initialArtefact" in first);
+		const rows = [
+			{ id: binding.artefactId, initialArtefact: first.initialArtefact, head: latest.result.version, versionCount: 2 },
+			{ id: input.result.binding.artefactId, initialArtefact: input.result.initialArtefact, versionCount: 0 },
+		].toSorted((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id)));
+		const [firstRow, secondRow] = rows;
+		assert.ok(firstRow);
+		const page = await writer.catalogue(1);
+		expect(page).toStrictEqual({ items: [firstRow], nextCursor: firstRow.id });
+		await expect(writer.catalogue(1, page.nextCursor)).resolves.toStrictEqual({ items: [secondRow] });
+		await expect(writer.catalogue(0)).rejects.toThrow(InputValidationError);
+		await expect(writer.catalogue(1, "bad")).rejects.toThrow(InputValidationError);
+	});
+
+	it("pages through committed checkouts and publications for the same expected binding generation", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor, gate, capture, checkout } = await competitors(resources, "sibling");
+		const current = gate.binding;
+		await expect(writer.committedPredecessors(current, 1)).resolves.toStrictEqual({ items: [] });
+		gate.anchor = "sibling";
+		const first = await competitor.commitCheckout(checkout, gate);
+		gate.anchor = "anchor";
+		const second = await writer.commit(capture, gate);
+		const expected = [first, second]
+			.map(({ operation, origin }) => ({ operation, origin }))
+			.toSorted((left, right) => operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)));
+		const page = await writer.committedPredecessors(current, 1);
+		assert.ok(page.nextCursor !== undefined);
+		expect([page.items, await writer.committedPredecessors(current, 1, page.nextCursor)]).toStrictEqual([
+			expected.slice(0, 1),
+			{ items: expected.slice(1) },
+		]);
+		const id = draftIdentifier("binding", `binding_${crypto.randomUUID()}`);
+		const other = { ...current, id, feedback: { ...current.feedback, bindingId: id } };
+		await expect(writer.committedPredecessors(other, 1)).resolves.toStrictEqual({ items: [] });
+		await expect(writer.committedPredecessors(current, 0)).rejects.toThrow(InputValidationError);
+		await expect(writer.committedPredecessors(current, 1, "bad")).rejects.toThrow(InputValidationError);
+	});
+
+	it("pages mixed receipts by operation digest and counts their UTF-8 bytes", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, prior, capture, checkout } = await competitors(resources, "café");
+		const input = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		const creation = await writer.reserveCreate({
+			...input,
+			operation: { ...input.operation, consumerId: "other" },
+			origin: { ...input.origin, consumerId: "other" },
+		});
+		const expected = [prior, capture, checkout, creation]
+			.toSorted((left, right) => operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)))
+			.map((record) => ({ record, bytes: Buffer.byteLength(JSON.stringify(record)) }));
+		const first = await writer.receipts(2);
+		const last = expected.at(1);
+		assert.ok(last);
+		expect(first).toStrictEqual({ items: expected.slice(0, 2), nextCursor: operationKeyDigest(last.record.operation) });
+		await expect(writer.receipts(2, first.nextCursor)).resolves.toStrictEqual({ items: expected.slice(2) });
+		await expect(writer.receipts(4, undefined, operationScope)).resolves.toStrictEqual({
+			items: expected.filter(({ record }) => record.kind !== "create"),
+		});
+		await expect(writer.receipts(4, undefined, { sessionId: "session" })).resolves.toStrictEqual({ items: expected });
+		await expect(writer.receipts(4, undefined, { sessionId: "other" })).resolves.toStrictEqual({
+			items: [],
+		});
+	});
+
 	it("returns the first committed reference and rejects invalid history requests", async () => {
 		await using resources = new AsyncDisposableStack();
 		const { writer, prior } = await competitors(resources);
@@ -1132,6 +1229,7 @@ describe("publication worker", () => {
 		await expect(writer.earlierReferences(ref.artefactId, ref.version, -1)).rejects.toThrow(InputValidationError);
 		const hidden = Object.defineProperty({ ...ref }, "extra", { value: true });
 		await expect(writer.publishedReference(hidden)).rejects.toThrow(InputValidationError);
+		await expect(writer.claim(hidden)).rejects.toThrow(InputValidationError);
 	});
 
 	it("refuses a hidden branch anchor before sending a checkout to the worker", async () => {

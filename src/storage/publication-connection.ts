@@ -22,6 +22,7 @@ import { PublicationCursorError, PublicationPage } from "./publication-pages.ts"
 import type { Approval, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
 import { withClosedHandle } from "./sealed-tree-io.ts";
+import { parseReceiptScope } from "./sqlite-publications.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError, VersionPage } from "./version-pages.ts";
 
@@ -239,12 +240,30 @@ class PublicationQueries {
 		return this.#send<"read">(() => ({ query: { method: "read", args } }));
 	}
 
+	receipts(...[limit, after, scope]: Queries["receipts"]["args"]): Promise<Result<"receipts">> {
+		return this.#send<"receipts">(() => ({
+			query: { method: "receipts", args: [limit, after, parseReceiptScope(scope)] },
+		}));
+	}
+
 	head(...args: Queries["head"]["args"]): Promise<Result<"head">> {
 		return this.#send<"head">(() => ({ query: { method: "head", args } }));
 	}
 
 	version(...args: Queries["version"]["args"]): Promise<Result<"version">> {
 		return this.#send<"version">(() => ({ query: { method: "version", args } }));
+	}
+
+	claim(ref: Queries["claim"]["args"][0]): Promise<Result<"claim">> {
+		return this.#send<"claim">(() => ({ query: { method: "claim", args: [referenceRef(ref)] } }));
+	}
+
+	committedPredecessors(
+		...[binding, ...page]: Queries["committedPredecessors"]["args"]
+	): Promise<Result<"committedPredecessors">> {
+		return this.#send<"committedPredecessors">(() => ({
+			query: { method: "committedPredecessors", args: [decodeBindingSnapshot(binding), ...page] },
+		}));
 	}
 
 	publishedReference(ref: Queries["publishedReference"]["args"][0]): Promise<Result<"publishedReference">> {
@@ -255,6 +274,10 @@ class PublicationQueries {
 
 	earlierReferences(...args: Queries["earlierReferences"]["args"]): Promise<Result<"earlierReferences">> {
 		return this.#send<"earlierReferences">(() => ({ query: { method: "earlierReferences", args } }));
+	}
+
+	catalogue(...args: Queries["catalogue"]["args"]): Promise<Result<"catalogue">> {
+		return this.#send<"catalogue">(() => ({ query: { method: "catalogue", args } }));
 	}
 
 	operations(scope: unknown, filter: unknown): Promise<Result<"operations">> {
