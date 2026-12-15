@@ -6,13 +6,21 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
-import type { CallOptions, Failure, OperationId, ReadSnapshot, Scope } from "../api/types.ts";
+import type {
+	CallOptions,
+	OpenReceipt,
+	OperationId,
+	OperationReceipt,
+	Page,
+	ReadSnapshot,
+	Scope,
+} from "../api/types.ts";
 import { encodeWireReadSnapshot } from "../api/wire-read.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError } from "../domain/binding-create.ts";
 import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
 import { DraftDirectoryLimitError, DraftSourceChangedError } from "../domain/draft.ts";
-import { dataFields, InputLimitError, InputValidationError } from "../domain/input-errors.ts";
+import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import { PublicationConflictError, PublicationFailedError, PublicationLimitError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
@@ -34,10 +42,10 @@ import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
 	publicationGuidance,
+	serialiseArtefactToolOutput,
 	validateArtefactToolInput,
-	validateArtefactToolOutput,
 } from "./artefact-tool-schema.ts";
-import type { ArtefactToolInput } from "./artefact-tool-schema.ts";
+import type { ArtefactToolOutput } from "./artefact-tool-schema.ts";
 import type { AdmittedGalleryLaunch, AuthoringClient, GalleryLaunchResult } from "./authoring-runtime.ts";
 import { resolveToolOperationKey } from "./tool-operation-identity.ts";
 import type { ToolOperationScope } from "./tool-operation-identity.ts";
@@ -82,7 +90,10 @@ class ArtefactToolCancelledError extends Error {
 	override readonly name = "ArtefactToolCancelledError";
 }
 
-function failureOf(error: Readonly<Error>, operationId: OperationId | undefined): Failure {
+type ToolFailure = Extract<ArtefactToolOutput, { ok: false }>;
+type ToolSuccess = Extract<ArtefactToolOutput, { ok: true }>;
+
+function failureOf(error: Readonly<Error>, operationId: OperationId | undefined): ToolFailure["error"] {
 	const identity = operationId === undefined ? {} : { operationId };
 	if (error instanceof PublicationFailedError) {
 		return { ...error.failure, ...identity };
@@ -182,43 +193,61 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 	};
 }
 
-type ToolResult = AgentToolResult<unknown>;
+const success = { schemaVersion: 1, ok: true } as const;
 
-function resultOf(value: unknown, toolCallId: string, scope?: ToolOperationScope): ToolResult {
-	validateArtefactToolOutput(value);
-	// Pi persists details and text, not structuredContent. These are detached copies, not another receipt store.
-	const serialised = JSON.stringify(value, undefined, 2);
+// The client can report viewer states and operation kinds outside the Pi schema.
+type ClientReceipt =
+	| { readonly action: "open"; readonly value: OpenReceipt }
+	| { readonly action: "operation" | "reconcile"; readonly value: OperationReceipt }
+	| { readonly action: "operations"; readonly value: Page<OperationReceipt> };
+type ClientSuccess = ToolSuccess | (typeof success & ClientReceipt);
+
+interface ToolDetails {
+	readonly schemaVersion: 1;
+	readonly tool: "artefact";
+	readonly toolCallId: string;
+	readonly scope?: ToolOperationScope;
+	readonly result: ArtefactToolOutput;
+}
+type ToolResult = AgentToolResult<ToolDetails> & { readonly structuredContent: ArtefactToolOutput };
+
+function resultOf(output: ClientSuccess | ToolFailure, toolCallId: string, scope?: ToolOperationScope): ToolResult {
+	const { text, value } = serialiseArtefactToolOutput(output);
 	return {
-		content: [{ type: "text", text: serialised }],
-		structuredContent: structuredClone(value),
+		content: [{ type: "text", text }],
+		structuredContent: value,
 		details: {
 			schemaVersion: 1,
 			tool: "artefact",
 			toolCallId,
 			...(scope === undefined ? {} : { scope: { ...scope } }),
+			// Pi persists details and text. A change to structuredContent must leave the persisted result intact.
 			result: structuredClone(value),
 		},
-		...(dataFields(value).get("ok") === false ? { isError: true } : {}),
+		...(value.ok ? {} : { isError: true }),
 	};
 }
 
-function successResult(
-	action: ArtefactToolInput["action"],
-	value: unknown,
-	toolCallId: string,
-	scope: ToolOperationScope,
-): ToolResult {
+function successResult(output: ClientSuccess, toolCallId: string, scope: ToolOperationScope): ToolResult {
 	try {
-		return resultOf({ schemaVersion: 1, ok: true, action, value }, toolCallId, scope);
+		return resultOf(output, toolCallId, scope);
 	} catch (error) {
 		throw new ArtefactToolOutputError(errorCause(error));
 	}
 }
 
-function galleryOpenValue(scope: Scope, launch: GalleryLaunchResult | "not-requested") {
-	return launch === "opened"
-		? { kind: "gallery", launch }
-		: { kind: "gallery", launch, instruction: galleryLaunchInstruction(scope) };
+function galleryOpenOutput(
+	scope: Scope,
+	launch: GalleryLaunchResult | "not-requested",
+): Extract<ToolSuccess, { action: "open" }> {
+	return {
+		...success,
+		action: "open",
+		value:
+			launch === "opened"
+				? { kind: "gallery", launch }
+				: { kind: "gallery", launch, instruction: galleryLaunchInstruction(scope) },
+	};
 }
 
 function encodeBoundedRead(snapshot: ReadonlyDeep<ReadSnapshot>) {
@@ -250,54 +279,59 @@ async function invokeAuthoring(
 	client: Readonly<ArtefactToolClient>,
 	input: ReadonlyDeep<ReturnType<typeof validateArtefactToolInput>>,
 	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
-): Promise<unknown> {
+): Promise<ClientSuccess> {
 	const options: CallOptions = mutation.signal === undefined ? {} : { signal: mutation.signal };
-	switch (input.action) {
+	const { action } = input;
+	switch (action) {
 		case "create": {
 			const { action: _action, operation_id: _operationId, ...request } = input;
-			return client.create({ ...request, feedback: "pi" }, mutation);
+			return { ...success, action, value: await client.create({ ...request, feedback: "pi" }, mutation) };
 		}
 		case "attach": {
 			const { action: _action, operation_id: _operationId, ...request } = input;
-			return client.attach({ ...request, feedback: "pi" }, mutation);
+			return { ...success, action, value: await client.attach({ ...request, feedback: "pi" }, mutation) };
 		}
 		case "checkout": {
 			const { action: _action, operation_id: _operationId, ...request } = input;
-			return client.checkout(request, mutation);
+			return { ...success, action, value: await client.checkout(request, mutation) };
 		}
 		case "versions": {
 			const { action: _action, ...request } = input;
-			return client.versions(request, options);
+			return { ...success, action, value: await client.versions(request, options) };
 		}
 		case "list": {
 			const { action: _action, ...request } = input;
-			return client.list(request, options);
+			return { ...success, action, value: await client.list(request, options) };
 		}
 		case "publish": {
 			const { action: _action, operation_id: _operationId, app_data: appData, ...request } = input;
-			return client.publish(Object.hasOwn(input, "app_data") ? { ...request, appData } : request, mutation);
+			return {
+				...success,
+				action,
+				value: await client.publish(Object.hasOwn(input, "app_data") ? { ...request, appData } : request, mutation),
+			};
 		}
 		case "open": {
 			const { action: _action, ...request } = input;
-			return client.open(request, options);
+			return { ...success, action, value: await client.open(request, options) };
 		}
 		case "read": {
 			const { action: _action, ...request } = input;
-			return encodeBoundedRead(await client.read(request, options));
+			return { ...success, action, value: encodeBoundedRead(await client.read(request, options)) };
 		}
 		case "bindings": {
 			const { action: _action, ...request } = input;
-			return client.bindingsPage(request, options);
+			return { ...success, action, value: await client.bindingsPage(request, options) };
 		}
 		case "operations": {
 			const { action: _action, ...request } = input;
-			return client.operationsPage(request, options);
+			return { ...success, action, value: await client.operationsPage(request, options) };
 		}
 		case "operation": {
-			return client.operation(mutation.operationId, options);
+			return { ...success, action, value: await client.operation(mutation.operationId, options) };
 		}
 		case "reconcile": {
-			return client.reconcile(mutation.operationId, options);
+			return { ...success, action, value: await client.reconcile(mutation.operationId, options) };
 		}
 		default: {
 			return invalidAction(input);
@@ -348,12 +382,12 @@ export function registerArtefactTool(
 				const { galleryScope } = recovery;
 				if (action === "open" && galleryScope !== undefined) {
 					if (!Object.hasOwn(input, "launch") || input.launch !== true) {
-						return successResult(action, galleryOpenValue(galleryScope, "not-requested"), toolCallId, scope);
+						return successResult(galleryOpenOutput(galleryScope, "not-requested"), toolCallId, scope);
 					}
 					const gallery = client.admitGalleryLaunch(galleryScope, signal === undefined ? {} : { signal });
 					recovery.gallery = gallery;
 					const launch = await gallery.launch();
-					const result = successResult(action, galleryOpenValue(galleryScope, launch), toolCallId, scope);
+					const result = successResult(galleryOpenOutput(galleryScope, launch), toolCallId, scope);
 					gallery.accept(launch);
 					return result;
 				}
@@ -370,11 +404,11 @@ export function registerArtefactTool(
 						...(Object.hasOwn(input, "operation_id") ? { operation_id: input.operation_id } : {}),
 					}));
 				}
-				const value = await invokeAuthoring(client, input, {
+				const output = await invokeAuthoring(client, input, {
 					...(recovery.operationId === undefined ? {} : { operationId: recovery.operationId }),
 					...(signal === undefined ? {} : { signal }),
 				});
-				return successResult(action, value, toolCallId, scope);
+				return successResult(output, toolCallId, scope);
 			} catch (error) {
 				if (recovery.gallery !== undefined) {
 					await recovery.gallery.revoke();

@@ -1633,6 +1633,23 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		expect(value.diagnostics).toStrictEqual([error]);
 	});
 
+	it("returns the same catalogue fields in text, details and structured content for a disguised Map", async () => {
+		const page = { items: [], nextCursor: "next" };
+		const disguised = Object.assign(new Map(), page);
+		Object.setPrototypeOf(disguised, Object.prototype);
+		const value = await fixture({
+			client: (client) => ({ ...client, list: () => Promise.resolve(disguised) }),
+		});
+		const id = "list-disguised";
+		const output = await value.dispatch({ id, name: "artefact", arguments: { action: "list", scope: "session" } });
+		const expected = success("list", page);
+		expect(output.result).toStrictEqual({
+			content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+			structuredContent: expected,
+			details: { schemaVersion: 1, tool: "artefact", toolCallId: id, scope: value.scope(), result: expected },
+		});
+	});
+
 	it("rejects malformed catalogue output with a typed diagnostic and no fabricated mutation identity", async () => {
 		const value = await fixture({
 			client: (client) => ({ ...client, list: () => Promise.resolve({ items: [], nextCursor: "x".repeat(1025) }) }),

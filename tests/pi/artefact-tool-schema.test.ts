@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 import { beforeAll, describe, expect, expectTypeOf, it } from "vitest";
 
-import type { WireFileInput } from "../../src/api/types.ts";
+import type { FileInfo, WireFileInput } from "../../src/api/types.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import {
 	artefactToolOutputSchema,
@@ -10,7 +10,7 @@ import {
 	validateArtefactToolInput,
 	validateArtefactToolOutput,
 } from "../../src/pi/artefact-tool-schema.ts";
-import type { ArtefactToolInput } from "../../src/pi/artefact-tool-schema.ts";
+import type { ArtefactToolInput, ArtefactToolOutput } from "../../src/pi/artefact-tool-schema.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 
 const operationId = "operation_11800000-0000-8000-8000-000000000001";
@@ -105,6 +105,24 @@ describe("artefact tool portable schemas", () => {
 			readonly app_data?: boolean;
 			readonly operation_id?: string;
 		}>().toEqualTypeOf<Extract<ArtefactToolInput, { action: "publish" }>>();
+	});
+
+	it("distinguishes read content from version metadata in validated output", () => {
+		const output: unknown = { schemaVersion: 1, ok: true, action: "read", value: read };
+		validateArtefactToolOutput(output);
+		expectTypeOf(output).toEqualTypeOf<ArtefactToolOutput>();
+		type Read = Extract<typeof output, { action: "read" }>["value"];
+		expectTypeOf<Read["version"]["files"]>().toEqualTypeOf<readonly FileInfo[]>();
+		expectTypeOf<Read["files"]>().toEqualTypeOf<
+			readonly { readonly info: FileInfo; readonly content: WireFileInput["content"] }[]
+		>();
+	});
+
+	it("rejects nested output proxies", () => {
+		const files = new Proxy(read.files, {});
+		expect(() => {
+			validateArtefactToolOutput({ schemaVersion: 1, ok: true, action: "read", value: { ...read, files } });
+		}).toThrow(InputValidationError);
 	});
 
 	it("detaches the validated version from the caller's input", () => {

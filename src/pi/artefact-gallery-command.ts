@@ -11,8 +11,8 @@ export class ArtefactGalleryCommandError extends Error {
 	override readonly name = "ArtefactGalleryCommandError";
 }
 
-export function galleryLaunchInstruction(scope: Scope): string {
-	return `In the Pi TUI, type /artefacts gallery ${scope}. A browser opener must be available.`;
+export function galleryLaunchInstruction(scope: Scope) {
+	return `In the Pi TUI, type /artefacts gallery ${scope}. A browser opener must be available.` as const;
 }
 
 export async function galleryCommand(

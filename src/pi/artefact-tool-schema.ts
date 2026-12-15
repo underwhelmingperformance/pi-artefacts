@@ -1,7 +1,5 @@
 import { types } from "node:util";
 
-import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-
 import { decodeWireFiles } from "../api/wire-files.ts";
 import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
 import { arrayValues, dataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
@@ -35,8 +33,8 @@ type ObjectValue<Definition extends ObjectSchema> = {
 	>;
 };
 
-type SchemaValue<Definition extends Schema> = Definition extends {
-	readonly anyOf: readonly (infer Branch extends Schema)[];
+type SchemaValue<Definition> = Definition extends {
+	readonly anyOf: readonly (infer Branch)[];
 }
 	? SchemaValue<Branch>
 	: Definition extends { readonly enum: readonly (infer Value)[] }
@@ -45,7 +43,7 @@ type SchemaValue<Definition extends Schema> = Definition extends {
 			? string
 			: Definition extends { readonly type: "integer" }
 				? number
-				: Definition extends { readonly type: "array"; readonly items: infer Item extends Schema }
+				: Definition extends { readonly type: "array"; readonly items: infer Item }
 					? readonly SchemaValue<Item>[]
 					: Definition extends ObjectSchema
 						? Fields<ObjectValue<Definition>>
@@ -57,7 +55,6 @@ export const literal = <const Value extends string | number | boolean>(...values
 	enum: values,
 });
 export const union = <const Branches extends readonly Schema[]>(...schemas: Branches) => ({ anyOf: schemas });
-const array = (items: Schema): Schema => ({ type: "array", items, maxItems: 10_000 });
 export function object<
 	const Properties extends Readonly<Record<string, Schema>>,
 	Optional extends keyof Properties & string = never,
@@ -165,7 +162,7 @@ const version = object(
 		createdAt: { type: "string", maxLength: 24, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
 		sha256,
 		// Version metadata describes configured store limits, independently of bounded wire content.
-		files: array(fileInfo),
+		files: { type: "array", items: fileInfo, maxItems: 10_000 },
 		libraryBundleId: sha256,
 		appData: literal(true, false),
 	},
@@ -438,6 +435,7 @@ export const artefactToolOutputSchema = {
 		object({ schemaVersion: literal(1), ok: literal(false), error: failure }),
 	),
 };
+export type ArtefactToolOutput = SchemaValue<typeof artefactToolOutputSchema>;
 
 function codePointLengthWithin(value: string, maximum: number, minimum = 0): boolean {
 	if (value.length <= maximum && value.length >= minimum * 2) {
@@ -573,24 +571,29 @@ export function validateArtefactToolInput(value: unknown) {
 	});
 }
 
-export function validateArtefactToolOutput(
-	value: unknown,
-): asserts value is NonNullable<AgentToolResult["structuredContent"]> {
+function requireOutputShape(output: unknown): asserts output is ArtefactToolOutput {
+	if (!matchesSchema(artefactToolOutputSchema, output, true)) {
+		throw new InputValidationError("Invalid artefact tool output");
+	}
+}
+
+export function validateArtefactToolOutput(output: unknown): asserts output is ArtefactToolOutput {
 	validateInput(() => {
-		if (!matches(artefactToolOutputSchema, value)) {
-			throw new InputValidationError("Invalid artefact tool output");
-		}
-		const fields = dataFields(value);
-		if (fields.get("ok") === true && fields.get("action") === "read") {
-			const files = arrayValues(dataFields(fields.get("value")).get("files"), DEFAULT_FILE_INPUT_LIMITS.files);
-			if (files.length > 0) {
-				decodeWireFiles(
-					files.map((file) => {
-						const entry = dataFields(file);
-						return { path: dataFields(entry.get("info")).get("path"), content: entry.get("content") };
-					}),
-				);
-			}
+		requireOutputShape(output);
+		if (output.ok && output.action === "read" && output.value.files.length > 0) {
+			decodeWireFiles(output.value.files.map(({ info, content }) => ({ path: info.path, content })));
 		}
 	});
+}
+
+export function serialiseArtefactToolOutput(output: unknown): {
+	readonly text: string;
+	readonly value: ArtefactToolOutput;
+} {
+	validateArtefactToolOutput(output);
+	const serialised = JSON.stringify(output, undefined, 2);
+	// Cloning a built-in object with structuredClone can discard its enumerable fields even with a plain prototype.
+	const value: unknown = JSON.parse(serialised);
+	requireOutputShape(value);
+	return { text: serialised, value };
 }
