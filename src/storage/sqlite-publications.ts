@@ -138,6 +138,11 @@ export type ProposedPublication = Pick<
 type Creation = BindingCreateRecord | CopyAttachmentRecord;
 type NewBinding = Creation | ReferenceAttachmentRecord;
 
+interface BindingChangeRange {
+	readonly exclude: readonly string[];
+	readonly through: string | undefined;
+}
+
 interface StoredReceipt {
 	readonly record: StoredOperation;
 	readonly bytes: number;
@@ -874,8 +879,8 @@ export class SqlitePublications {
 		return record.kind === "create" || isCopyAttachment(record) ? record : undefined;
 	}
 
-	bindingChanges(sessionId: string, limit: number, after?: string): Page<BindingChange> {
-		return this.#receiptPage(limit, after, { sessionId }, "committed", (record) => {
+	bindingChanges(sessionId: string, limit: number, after?: string, range?: BindingChangeRange): Page<BindingChange> {
+		return this.#receiptPage(limit, after, { sessionId }, range ?? { exclude: [], through: undefined }, (record) => {
 			if (record.kind === "capture-cleanup") {
 				return invalid("Capture cleanup cannot change a binding");
 			}
@@ -915,7 +920,7 @@ export class SqlitePublications {
 		limit: number,
 		after: string | undefined,
 		scope: ReceiptScope | undefined,
-		selection: "all" | "committed" | "pending" | "failed",
+		selection: "all" | BindingChangeRange | "pending" | "failed",
 		project: (record: StoredOperation, bytes: number) => Item,
 	): Page<Item> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
@@ -935,8 +940,16 @@ export class SqlitePublications {
 			conditions.push("consumer_id = ?");
 			parameters.push(filter.consumerId);
 		}
-		if (selection === "committed") {
+		if (typeof selection === "object") {
 			conditions.push("state = 'committed'");
+			if (selection.through !== undefined) {
+				conditions.push("operation_key <= ?");
+				parameters.push(selection.through);
+			}
+			if (selection.exclude.length > 0) {
+				conditions.push(`operation_key NOT IN (${selection.exclude.map(() => "?").join(", ")})`);
+				parameters.push(...selection.exclude);
+			}
 		}
 		if (selection === "pending" || selection === "failed") {
 			conditions.push("status = ?");

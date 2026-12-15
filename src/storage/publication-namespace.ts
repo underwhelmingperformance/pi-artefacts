@@ -8,6 +8,7 @@ import type { CaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import type { PublicationScope } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
+import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { BindingChange, StoredOperation } from "../domain/stored-operation.ts";
 import { errorCause } from "./errors.ts";
@@ -132,11 +133,32 @@ export class PublicationNamespace {
 		return creation;
 	}
 
-	async bindingChanges(scope: LockScope, sessionId: string): Promise<readonly BindingChange[]> {
+	async bindingChanges(
+		scope: LockScope,
+		sessionId: string,
+		projected: readonly OperationKey[] = [],
+	): Promise<readonly BindingChange[]> {
 		const db = this.#root.publications(scope);
 		const changes: BindingChange[] = [];
+		const known = projected
+			.filter((key) => key.sessionId === sessionId)
+			.map((key) => operationKeyDigest(key))
+			.toSorted();
+		const limit = 100;
+		let offset = 0;
 		await visitPages(
-			(cursor) => db.bindingChanges(sessionId, 100, cursor),
+			async (cursor) => {
+				scope.signal?.throwIfAborted();
+				const exclude = known.slice(offset, offset + limit);
+				const through = offset + limit < known.length ? exclude.at(-1) : undefined;
+				const page = await db.bindingChanges(sessionId, limit, cursor, { exclude, through });
+				scope.signal?.throwIfAborted();
+				if (page.nextCursor !== undefined || through === undefined) {
+					return page;
+				}
+				offset += limit;
+				return { items: page.items, nextCursor: through };
+			},
 			(change) => {
 				scope.signal?.throwIfAborted();
 				if (change.kind !== "publish") {

@@ -6,8 +6,11 @@ import { basename, join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { BindingSnapshot } from "../../src/api/types.ts";
+import { draftIdentifier } from "../../src/domain/draft.ts";
 import { decodePublicationRecord, ownPublication } from "../../src/domain/publication.ts";
 import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { operationKeyDigest } from "../../src/domain/storage-model.ts";
+import { bindingChange } from "../../src/domain/stored-operation.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { ManagedLockEvidenceUnavailableError } from "../../src/storage/errors.ts";
@@ -16,7 +19,7 @@ import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-loc
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
+import { createInput, createProposal, CreateProtocol, replaceCreateRecord } from "./binding-create-fixtures.ts";
 import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
 import { observePublications } from "./publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
@@ -137,6 +140,36 @@ function pauseReceiptPage(root: StoreRoot) {
 }
 
 describe("publication namespace receipt pages", () => {
+	it("recovers gaps across pages of projected and unrecorded operations in digest order", async () => {
+		await withReferenceStore(async (root) => {
+			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+			await root.run((scope) => root.publications(scope).receipts(1));
+			const records = Array.from({ length: 204 }, () => {
+				const proposal = createProposal(
+					{
+						id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+						artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+					},
+					root.identity.storageId,
+				);
+				const { binding } = proposal.result;
+				const draft = { ...binding.draft, directory: join(root.paths.drafts, binding.draft.id, "files") };
+				const result = { ...proposal.result, binding: { ...binding, draft } };
+				const record = { ...proposal, state: "committed", result } as const;
+				replaceCreateRecord(root, record);
+				return record;
+			}).toSorted((left, right) =>
+				operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)),
+			);
+			const projected = [...records.slice(101, 201), ...records.slice(202, 203)].toReversed();
+			const missing = [...records.slice(0, 101), ...records.slice(201, 202), ...records.slice(203)];
+			const known = projected.map(({ operation }) => operation);
+			await expect(root.run((scope) => namespace.bindingChanges(scope, "session", known))).resolves.toStrictEqual(
+				missing.map((record) => bindingChange(record)),
+			);
+		});
+	});
+
 	it.each(["authoring", "usage"] as const)(
 		"drains a cancelled %s query without visiting or fetching more receipts",
 		async (kind) => {

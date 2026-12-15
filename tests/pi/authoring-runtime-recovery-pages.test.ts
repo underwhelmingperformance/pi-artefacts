@@ -116,6 +116,38 @@ describe("released Pi bounded recovery pages", () => {
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
 	});
 
+	it("recovers only changes outside the checked branch projection", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const host = await fixture();
+		const [root] = host.roots;
+		assert.ok(root);
+		const client = host.active().connect("recovery");
+		const recorded = await create(client);
+		host.controls.persistentAppendFailure = new Error("Keep the second binding unrecorded");
+		const pending = await create(client);
+		const recovered: BindingSnapshot[] = [];
+		const publications = root.publications.bind(root);
+		const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+			const queries = publications(scope);
+			const changes = queries.bindingChanges.bind(queries);
+			queries.bindingChanges = async (...args) => {
+				const page = await changes(...args);
+				recovered.push(...page.items.map(({ binding }) => binding));
+				return page;
+			};
+			return queries;
+		});
+		try {
+			const page = await client.bindingsPage();
+			expect({ page, recovered }).toStrictEqual({
+				page: { items: sorted([recorded.binding, pending.binding]) },
+				recovered: [pending.binding],
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("pages detached active bindings and canonical operations without appending", async () => {
 		const host = await fixture();
 		const client = host.active().connect("recovery");

@@ -936,7 +936,8 @@ export class AuthoringService {
 	}
 
 	async #mergeBindings(context: AuthoringContext, scope: LockScope, projected: readonly BindingSnapshot[]) {
-		const changes = await this.#locked(scope, () => this.#namespace.bindingChanges(scope, context.sessionId));
+		const recorded = projected.length === 0 ? [] : context.recordedOperations();
+		const changes = await this.#locked(scope, () => this.#namespace.bindingChanges(scope, context.sessionId, recorded));
 		const merge = async (selected: readonly BindingSnapshot[]): Promise<readonly BindingSnapshot[]> => {
 			// Refresh compatible new references without discarding this invocation's selected ancestry.
 			if (!context.validate(context.origin)) {
@@ -1184,6 +1185,10 @@ export class AuthoringService {
 			const projected = await context.bindings(scope);
 			const { changes } = await this.#mergeBindings(context, scope, projected);
 			this.#require(context);
+			if (changes.length === 0) {
+				return false;
+			}
+
 			const recorded = new Set(context.recordedOperations().map((operation) => operationKeyDigest(operation)));
 			const retries = await pMap(
 				changes,
