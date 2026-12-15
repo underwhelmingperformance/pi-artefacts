@@ -246,7 +246,6 @@ describe("live Pi published COPY authoring", () => {
 						operationId,
 					},
 					expect.any(Object),
-					expect.any(Function),
 				],
 			],
 			created: {

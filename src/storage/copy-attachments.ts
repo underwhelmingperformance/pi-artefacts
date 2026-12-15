@@ -85,7 +85,7 @@ export class CopyAttachments {
 		this.#gate = gate;
 		this.#options = options;
 		const limits = parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
-		this.#namespace = namespace ?? new PublicationNamespace(root, limits, options.recordIo);
+		this.#namespace = namespace ?? new PublicationNamespace(root, limits);
 	}
 
 	attach(value: unknown, admission: LockScope): Promise<CommittedBinding> {
@@ -194,7 +194,7 @@ export class CopyAttachments {
 							return existing.state === "committed" ? acceptCommitted(existing) : undefined;
 						}
 						requireOrigin(input.origin);
-						await this.#namespace.admit(input.operation, scope, operationConflict);
+						await this.#namespace.admit(input.operation, scope);
 						recovery.record = await this.#reservation(input, scope);
 						const reserved = await this.#root.publications(scope).reserveCopy(recovery.record);
 						if (!this.#matchesReservation(reserved, recovery.record)) {

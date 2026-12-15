@@ -32,7 +32,6 @@ import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-err
 import { decodeBindingSnapshot, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
-import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
 import { errorCause, LockCancelledError, PublicationFailurePersistenceError, StorageIoError } from "./errors.ts";
@@ -78,7 +77,6 @@ export interface PublicationGate {
 export interface PublicationOptions {
 	readonly now?: () => Date;
 	readonly operationLimits?: PublicationOperationLimits;
-	readonly recordIo?: AtomicFileIo;
 	readonly captureReadIo?: TreeReadIo;
 	readonly drafts?: DraftsOptions;
 }
@@ -256,7 +254,6 @@ export class Publications {
 		this.#namespace = new PublicationNamespace(
 			root,
 			parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS),
-			options.recordIo,
 		);
 	}
 	publish(value: unknown, admission: LockScope): Promise<CommittedPublication> {
@@ -549,7 +546,7 @@ export class Publications {
 	async #proposal(input: Submission, scope: LockScope): Promise<ProposedPublication> {
 		const binding = this.#submissionBinding(input);
 		const { operation, origin, requestDigest, request } = input;
-		await this.#namespace.admit(operation, scope, () => new PublicationConflictError("operation"));
+		await this.#namespace.admit(operation, scope);
 		const database = this.#root.publications(scope);
 		const head = await database.head(binding.artefactId);
 		const published = head ? await database.publishedReference(head.ref) : undefined;

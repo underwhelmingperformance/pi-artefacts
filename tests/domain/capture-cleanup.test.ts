@@ -2,15 +2,36 @@ import { strict as assert } from "node:assert";
 
 import { describe, expect, it } from "vitest";
 
+import { newOperationId } from "../../src/api/identifiers.ts";
 import {
+	bindCaptureCleanupProposal,
+	captureCleanupDigest,
 	captureCleanupPayloadLayout,
 	captureCleanupProofSlots,
+	decodeCaptureCleanupRecord,
 	parseCaptureCleanupPlan,
 	parseCaptureCleanupRequest,
 } from "../../src/domain/capture-cleanup.ts";
 import type { CaptureCleanupProof } from "../../src/domain/capture-cleanup.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { DEFAULT_FILE_INPUT_LIMITS } from "../../src/domain/owned-files.ts";
+import { operation } from "./storage-model-fixtures.ts";
+
+describe("capture cleanup receipts", () => {
+	it("preserves the selected payload identities in the pending and completed receipts", () => {
+		const target = { ...operation, operationId: newOperationId() };
+		const plan = { operation, target, root: "/store", bytes: 10, captureDigest: "a".repeat(64) };
+		const proof = proofAt("1", "6");
+		const copyDigest = "b".repeat(64);
+		const proposal = { ...plan, proof, copyDigest, digest: captureCleanupDigest(plan, copyDigest, proof) };
+		const pending = { schemaVersion: 1, kind: "capture-cleanup", state: "committed", deletion: "pending", ...proposal };
+		const complete = { ...pending, deletion: "complete" };
+		expect(bindCaptureCleanupProposal(proposal)).toStrictEqual(pending);
+		expect(decodeCaptureCleanupRecord(pending, operation, DEFAULT_FILE_INPUT_LIMITS)).toStrictEqual(pending);
+		expect(decodeCaptureCleanupRecord(complete, operation, DEFAULT_FILE_INPUT_LIMITS)).toStrictEqual(complete);
+	});
+});
 
 describe("capture cleanup payload layout", () => {
 	const proofRoot = { root: "1:1:1", operations: "1:2:1", capture: "1:3:1", seal: "1:4:1:1" };

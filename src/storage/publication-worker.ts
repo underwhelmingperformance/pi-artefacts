@@ -5,6 +5,7 @@ import type { MessagePort } from "node:worker_threads";
 import type { BindingSnapshot } from "../api/types.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError } from "../domain/binding-create.ts";
+import { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
 import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { PublicationConflictError } from "../domain/publication.ts";
@@ -14,7 +15,7 @@ import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
 import { PublicationCursorError } from "./publication-pages.ts";
-import { RetentionDeniedError } from "./publication-thread.ts";
+import { MutationDeniedError } from "./publication-thread.ts";
 import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
@@ -47,10 +48,10 @@ function createAuthority(port: Readonly<MessagePort>): Pick<BindingCreateGate, "
 	return { validate: (origin) => approved(port, { status: "create", origin }) };
 }
 
-function retentionAuthority(port: Readonly<MessagePort>): () => void {
+function mutationAuthority(port: Readonly<MessagePort>): () => void {
 	return () => {
-		if (!approved(port, { status: "retention" })) {
-			throw new RetentionDeniedError();
+		if (!approved(port, { status: "mutation" })) {
+			throw new MutationDeniedError();
 		}
 	};
 }
@@ -73,10 +74,19 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 			return store.retained(...query.args);
 		}
 		case "retain": {
-			return store.retain(query.args[0], retentionAuthority(port));
+			return store.retain(query.args[0], mutationAuthority(port));
 		}
 		case "tombstone": {
-			return store.tombstone(query.args[0], retentionAuthority(port));
+			return store.tombstone(query.args[0], mutationAuthority(port));
+		}
+		case "cleanupForTarget": {
+			return store.cleanupForTarget(...query.args);
+		}
+		case "installCaptureCleanup": {
+			return store.installCaptureCleanup(query.args[0], mutationAuthority(port));
+		}
+		case "completeCaptureCleanup": {
+			return store.completeCaptureCleanup(query.args[0], mutationAuthority(port));
 		}
 		case "reserve": {
 			return store.reserve(...query.args);
@@ -171,8 +181,11 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 }
 
 function failed(error: Readonly<Error>): DatabaseFailure {
-	if (error instanceof RetentionDeniedError) {
-		return { status: "failed", kind: "retention-denied", error };
+	if (error instanceof CaptureCleanupConflictError) {
+		return { status: "failed", kind: "cleanup-conflict", reason: error.reason, error };
+	}
+	if (error instanceof MutationDeniedError) {
+		return { status: "failed", kind: "mutation-denied", error };
 	}
 	if (error instanceof ReferenceConflictError) {
 		return { status: "failed", kind: "reference-conflict", id: error.id, error };

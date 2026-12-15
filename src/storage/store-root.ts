@@ -87,7 +87,6 @@ export interface ArtefactPaths {
 }
 
 export interface OperationPaths {
-	readonly record: string;
 	readonly capture: string;
 	readonly lock: string;
 }
@@ -672,7 +671,6 @@ export class StoreRoot {
 		}
 		const digest = operationKeyDigest(key);
 		return {
-			record: join(this.paths.operations, `${digest}.json`),
 			capture: join(this.paths.operations, `${digest}.capture`),
 			lock: join(this.paths.locks, `operation-${digest}.lock`),
 		};

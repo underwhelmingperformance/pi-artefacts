@@ -860,7 +860,7 @@ export class AuthoringService {
 
 		if (!prior) {
 			// Writers create the fence before mutating and never unlink it. Never use unlocked inventory evidence.
-			const hasEvidence = await catalogueInventoryExists(this.#root, this.#namespace, scope);
+			const hasEvidence = await catalogueInventoryExists(this.#root, scope);
 			prior = await locks.file(name);
 			if (!prior) {
 				if (hasEvidence) {

@@ -7,7 +7,6 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import type { OperationId } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
-import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { CaptureCleanupBirthTimeUnavailableError } from "../storage/capture-cleanup-birth-time.ts";
 import { CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
@@ -59,18 +58,7 @@ function hasBirthTimeFailure(error: unknown): boolean {
 			current = current.cause;
 			continue;
 		}
-		if (!(current instanceof AtomicFileError) || current.kind !== "io") {
-			return false;
-		}
-		const cause: unknown = current.cause;
-		if (cause instanceof AggregateError && cause.cause === undefined) {
-			// Atomic-file cleanup puts the primary atomic failure before any close or unlink failures.
-			const failures: readonly unknown[] = cause.errors;
-			const [primary] = failures;
-			current = primary instanceof AtomicFileError ? primary : undefined;
-		} else {
-			current = cause;
-		}
+		return false;
 	}
 	return false;
 }

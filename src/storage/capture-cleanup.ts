@@ -1,9 +1,9 @@
 import { Buffer } from "node:buffer";
-import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import {
 	bindCaptureCleanupProposal,
+	CaptureCleanupConflictError,
 	captureCleanupDigest,
 	captureCleanupPayloadLayout,
 	captureCleanupProofSlots,
@@ -21,46 +21,26 @@ import type {
 	RetiredDraftCopy,
 } from "../domain/capture-cleanup.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
-import { UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
-import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
-import type { AtomicFileHandle, AtomicFileIo } from "./atomic-file-io.ts";
-import { requireCaptureCleanupBirthTime } from "./capture-cleanup-birth-time.ts";
 import { nodeCaptureCleanupTreeIo, planCaptureTree, removeCapturePayload } from "./capture-cleanup-tree.ts";
 import type { CaptureCleanupTreeIo } from "./capture-cleanup-tree.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope, PostDrainRecovery } from "./kernel-lock.ts";
 import { acquireManagedLock } from "./managed-lock.ts";
 import {
+	CaptureCleanupRecordLimitError,
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	isCopyAttachment,
 	parsePublicationOperationLimits,
 	PublicationNamespace,
-	PublicationOperationMissingError,
-	PublicationPartialOperationError,
 } from "./publication-namespace.ts";
 import type { PublicationOperationLimits } from "./publication-namespace.ts";
 import { checkTreeCancellation } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
 
-export class CaptureCleanupConflictError extends Error {
-	override readonly name = "CaptureCleanupConflictError";
-	readonly reason: "ineligible" | "operation" | "target" | "plan" | "competing-target";
-	constructor(reason: CaptureCleanupConflictError["reason"]) {
-		super("Cannot use capture cleanup evidence for this operation");
-		this.reason = reason;
-	}
-}
-
-export class CaptureCleanupRecordLimitError extends Error {
-	override readonly name = "CaptureCleanupRecordLimitError";
-	readonly maximum: number;
-	constructor(maximum: number) {
-		super(`Capture cleanup record exceeds ${maximum} bytes`);
-		this.maximum = maximum;
-	}
-}
+export { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
+export { CaptureCleanupRecordLimitError } from "./publication-namespace.ts";
 
 export interface CaptureCleanupOutcome {
 	readonly receipt: CaptureCleanupReceipt;
@@ -75,8 +55,6 @@ interface CaptureCleanupAttempt {
 interface CaptureCleanupOptions {
 	readonly treeIo?: CaptureCleanupTreeIo;
 	readonly operationLimits?: PublicationOperationLimits;
-	readonly recordIo?: AtomicFileIo;
-	readonly rename?: typeof nodeAtomicMetadataIo.rename;
 }
 
 function planOf(record: CaptureCleanupPlan): CaptureCleanupPlan {
@@ -100,14 +78,12 @@ export class CaptureCleanup {
 	readonly #namespace: PublicationNamespace;
 	readonly #limits: PublicationOperationLimits;
 	readonly #treeIo: CaptureCleanupTreeIo;
-	readonly #rename: typeof nodeAtomicMetadataIo.rename;
 
 	constructor(root: StoreRoot, options: CaptureCleanupOptions = {}) {
 		this.#root = root;
 		this.#limits = parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
-		this.#namespace = new PublicationNamespace(root, this.#limits, options.recordIo);
+		this.#namespace = new PublicationNamespace(root, this.#limits);
 		this.#treeIo = options.treeIo ?? nodeCaptureCleanupTreeIo;
-		this.#rename = options.rename ?? nodeAtomicMetadataIo.rename;
 	}
 
 	plan(value: unknown, signal?: Readonly<AbortSignal>): Promise<CaptureCleanupPlan> {
@@ -140,19 +116,15 @@ export class CaptureCleanup {
 			async (scope) => {
 				const { copy: retired, committed } = await this.#operations(scope, async (namespaceScope) => {
 					const copy = await this.#copy(target, namespaceScope);
-					const found: { committed?: CaptureCleanupRecord } = {};
-					await this.#eachCleanupForTarget(operationKeyDigest(target), namespaceScope, (record) => {
-						if (found.committed) {
-							throw new CaptureCleanupConflictError("target");
-						}
-						this.#requireCommittedTarget(record, copy);
-						found.committed = record;
-					});
-					requireRecoveryAuthority();
-					if (found.committed) {
-						remember(found.committed);
+					const found = await this.#root.publications(namespaceScope).cleanupForTarget(target);
+					if (found) {
+						this.#requireCommittedTarget(found, copy);
 					}
-					return { copy, ...found };
+					requireRecoveryAuthority();
+					if (found) {
+						remember(found);
+					}
+					return { copy, committed: found };
 				});
 				if (committed) {
 					await this.#finish(committed, retired, scope, remember, requireRecoveryAuthority);
@@ -209,11 +181,11 @@ export class CaptureCleanup {
 						if (checked.copy.digest !== proposed.copyDigest || checked.committed) {
 							throw new CaptureCleanupConflictError("target");
 						}
-						return this.#namespace.installCaptureCleanup(proposed, namespaceScope, this.#identifyStage, {
-							rename: this.#rename,
-							remember,
-							...(requireCommitAuthority === undefined ? {} : { requireCommitAuthority }),
-						});
+						const record = await this.#root
+							.publications(namespaceScope)
+							.installCaptureCleanup(bindCaptureCleanupProposal(proposed), requireCommitAuthority);
+						remember(record);
+						return record;
 					});
 					await this.#finish(installed, copy, scope, remember, requireCommitAuthority);
 					return {};
@@ -265,13 +237,16 @@ export class CaptureCleanup {
 			copyDigest: copy.digest,
 			proof,
 		};
-		// The pending record contains a fixed-width stage identity; completion drops it.
-		const sized = bindCaptureCleanupProposal(proposal, "0".repeat(64));
-		decodeCaptureCleanupRecord(sized, request.operation, this.#root.fileLimits);
-		if (Buffer.byteLength(JSON.stringify(sized)) > this.#limits.recordBytes) {
+		const pending = bindCaptureCleanupProposal(proposal);
+		decodeCaptureCleanupRecord(pending, request.operation, this.#root.fileLimits);
+		this.#requireSize({ ...pending, deletion: "complete" });
+		return proposal;
+	}
+
+	#requireSize(record: CaptureCleanupRecord): void {
+		if (Buffer.byteLength(JSON.stringify(record)) > this.#limits.recordBytes) {
 			throw new CaptureCleanupRecordLimitError(this.#limits.recordBytes);
 		}
-		return proposal;
 	}
 
 	async #copy(target: OperationKey, scope: LockScope): Promise<RetiredDraftCopy> {
@@ -304,22 +279,20 @@ export class CaptureCleanup {
 			this.#requireCommittedTarget(named, copy);
 			rememberCommitted?.(named);
 		}
-		await this.#eachCleanupForTarget(
-			target,
-			scope,
-			(record) => {
-				if (rememberCommitted && !named) {
-					this.#requireCommittedTarget(record, copy);
-					throw new CaptureCleanupConflictError("competing-target");
-				}
-				throw new CaptureCleanupConflictError("target");
-			},
-			`${operationKeyDigest(request.operation)}.json`,
-		);
+		checkTreeCancellation(path, scope.signal);
+		if (!named) {
+			const competing = await this.#root.publications(scope).cleanupForTarget(request.target);
+			if (competing) {
+				this.#requireCommittedTarget(competing, copy);
+				throw new CaptureCleanupConflictError(rememberCommitted ? "competing-target" : "target");
+			}
+			await this.#namespace.admit(request.operation, scope);
+		}
 		return named ? { copy, committed: named } : { copy };
 	}
 
 	#requireCommittedTarget(record: CaptureCleanupRecord, copy: RetiredDraftCopy): void {
+		this.#requireSize(record);
 		if (
 			record.root !== this.#root.path ||
 			record.copyDigest !== copy.digest ||
@@ -329,32 +302,6 @@ export class CaptureCleanup {
 		) {
 			throw new CaptureCleanupConflictError("target");
 		}
-	}
-
-	async #eachCleanupForTarget(
-		targetDigest: string,
-		scope: LockScope,
-		visit: (record: CaptureCleanupRecord) => void,
-		exclude?: string,
-	): Promise<void> {
-		checkTreeCancellation(this.#root.paths.operations, scope.signal);
-		const directory = await this.#namespace.directory();
-		await directory.inspectEntries(
-			Number.MAX_SAFE_INTEGER,
-			async (name) => {
-				if (!/^[\da-f]{64}\.json$/u.test(name) || name === exclude) {
-					return;
-				}
-				const record = await this.#namespace.readName(name);
-				if (!record) {
-					throw new PublicationOperationMissingError();
-				}
-				if (record.kind === "capture-cleanup" && operationKeyDigest(record.target) === targetDigest) {
-					visit(record);
-				}
-			},
-			scope.signal,
-		);
 	}
 
 	async #finish(
@@ -367,12 +314,7 @@ export class CaptureCleanup {
 		if (record.deletion === "complete") {
 			return;
 		}
-		await this.#operations(scope, async () => {
-			if (JSON.stringify(await this.#namespace.read(record.operation, scope)) !== JSON.stringify(record)) {
-				throw new CaptureCleanupConflictError("operation");
-			}
-			await this.#namespace.verifyCaptureCleanupCompletion(record, this.#identifyStage);
-		});
+		this.#requireSize({ ...record, deletion: "complete" });
 		requireRecoveryAuthority?.();
 		await removeCapturePayload(
 			this.#root,
@@ -388,33 +330,12 @@ export class CaptureCleanup {
 				throw new CaptureCleanupConflictError("operation");
 			}
 			requireRecoveryAuthority?.();
-			await this.#namespace.completeCaptureCleanup(record, namespaceScope, this.#identifyStage, {
-				rename: this.#rename,
-				remember,
-				...(requireRecoveryAuthority === undefined ? {} : { requireCommitAuthority: requireRecoveryAuthority }),
-			});
+			const completed = await this.#root
+				.publications(namespaceScope)
+				.completeCaptureCleanup(record, requireRecoveryAuthority);
+			remember(completed);
 		});
 	}
-
-	readonly #identifyStage = async (path: string, handle: AtomicFileHandle, empty: boolean) => {
-		const info = await handle.statBigInt();
-		if (!info.isFile() || info.nlink !== 1n || (info.mode & 0o077n) !== 0n || info.ino <= 0n) {
-			throw new UnsafeStoreEntryError(path);
-		}
-		if (empty && info.size !== 0n) {
-			throw new PublicationPartialOperationError();
-		}
-		const birthTime = await requireCaptureCleanupBirthTime(this.#treeIo.birthTime, path, handle.fd);
-		return {
-			digest: createHash("sha256").update(`${info.dev}:${info.ino}:${birthTime}`).digest("hex"),
-			file: { device: String(info.dev), inode: String(info.ino) },
-			verifyBirthTime: async () => {
-				if ((await requireCaptureCleanupBirthTime(this.#treeIo.birthTime, path)) !== birthTime) {
-					throw new UnsafeStoreEntryError(path);
-				}
-			},
-		};
-	};
 
 	#withTarget<Value>(
 		target: OperationKey,

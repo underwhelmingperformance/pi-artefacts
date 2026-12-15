@@ -18,7 +18,6 @@ import type {
 } from "../domain/reference-attachment.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
-import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
 import { errorCause } from "./errors.ts";
@@ -48,7 +47,6 @@ export interface ReferenceAttachmentGate {
 
 export interface ReferenceAttachmentOptions {
 	readonly operationLimits?: PublicationOperationLimits;
-	readonly recordIo?: AtomicFileIo;
 	readonly drafts?: DraftsOptions;
 }
 
@@ -105,7 +103,7 @@ export class ReferenceAttachments {
 		this.#gate = gate;
 		this.#options = options;
 		const limits = parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
-		this.#namespace = namespace ?? new PublicationNamespace(root, limits, options.recordIo);
+		this.#namespace = namespace ?? new PublicationNamespace(root, limits);
 	}
 
 	attach(value: unknown, admission: LockScope): Promise<CommittedAttachment> {
@@ -205,7 +203,7 @@ export class ReferenceAttachments {
 							return;
 						}
 						requireOrigin(input.origin);
-						await this.#namespace.admit(input.operation, scope, operationConflict);
+						await this.#namespace.admit(input.operation, scope);
 						recovery.record = await this.#reservation(input, scope);
 						const reserved = await this.#root.publications(scope).reserveReference(recovery.record);
 						if (!sameReservation(recovery.record, reserved)) {

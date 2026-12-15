@@ -10,16 +10,23 @@ import { DatabaseSync } from "node:sqlite";
 import type { ReadonlyDeep } from "type-fest";
 import { describe, expect, it } from "vitest";
 
-import { parseIdentifier } from "../../src/api/identifiers.ts";
+import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationOrigin, VersionInfo } from "../../src/api/types.ts";
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { BindingCreateConflictError, ownBindingCreate } from "../../src/domain/binding-create.ts";
+import {
+	bindCaptureCleanupProposal,
+	CaptureCleanupConflictError,
+	captureCleanupDigest,
+	retiredDraftCopy,
+} from "../../src/domain/capture-cleanup.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import {
 	CopyAttachmentConflictError,
 	ownCopyAttachment,
 	ownDraftCopyAttachment,
 } from "../../src/domain/copy-attachment.ts";
+import type { CopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-files.ts";
@@ -1591,6 +1598,151 @@ describe("binding attachments in SQLite", () => {
 				}))
 				.toSorted((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id))),
 		});
+	});
+});
+
+describe("capture cleanup in SQLite", () => {
+	const gate = { revision: 1, signal: undefined, validate: () => true };
+	const capture = parseCaptureInventory([{ path: "index.html", bytes: 10, sha256: "a".repeat(64) }]);
+
+	function pendingCleanup(copy: CopyAttachmentRecord, operationId = newOperationId(), bytes = 10) {
+		const retired = retiredDraftCopy(copy);
+		assert.ok(retired);
+		const plan = {
+			operation: { ...copy.operation, operationId },
+			target: copy.operation,
+			root: "/store",
+			bytes,
+			captureDigest: capture.digest,
+		};
+		const proof = {
+			root: "1:1:1",
+			operations: "1:2:1",
+			capture: "1:3:1",
+			seal: "1:4:1:1",
+			payload: ["1:5:1", "1:6:1:1"],
+		};
+		return bindCaptureCleanupProposal({
+			...plan,
+			copyDigest: retired.digest,
+			proof,
+			digest: captureCleanupDigest(plan, retired.digest, proof),
+		});
+	}
+
+	async function cleanupFixture(writer: PublicationConnection) {
+		const source = await writer.commitCreate(await writer.reserveCreate(draftCreation()), gate);
+		const reserved = await writer.reserveCopy(copyProposal("draft"));
+		const copy = await writer.commitCopy(await writer.captureCopy({ ...reserved, capture }), gate);
+		return { source, copy, intent: pendingCleanup(copy) };
+	}
+
+	it("keeps the exact intent across interrupted deletion and retries completion after reopening", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-cleanup-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const refused = new Error("Selection changed");
+		const deny = () => {
+			throw refused;
+		};
+		await using writer = await PublicationConnection.open(directory, identity);
+		const { copy, intent } = await cleanupFixture(writer);
+		await expect(writer.installCaptureCleanup(intent, deny)).rejects.toBe(refused);
+		await expect(writer.cleanupForTarget(copy.operation)).resolves.toBeUndefined();
+		await expect(writer.installCaptureCleanup(intent)).resolves.toStrictEqual(intent);
+		await expect(writer.completeCaptureCleanup(intent, deny)).rejects.toBe(refused);
+		await writer.close();
+
+		await using reader = await PublicationConnection.open(directory, identity);
+		const complete = { ...intent, deletion: "complete" };
+		expect({
+			pending: await reader.cleanupForTarget(copy.operation),
+			committed: await reader.completeCaptureCleanup(intent),
+			repeatedIntent: await reader.installCaptureCleanup(intent),
+			repeatedCompletion: await reader.completeCaptureCleanup(intent),
+			receipt: await reader.read(intent.operation),
+		}).toStrictEqual({
+			pending: intent,
+			committed: complete,
+			repeatedIntent: complete,
+			repeatedCompletion: complete,
+			receipt: complete,
+		});
+	});
+
+	it("reserves one operation per target and includes cleanup only in unfiltered usage", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-cleanup-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const { source, copy, intent } = await cleanupFixture(writer);
+		await writer.installCaptureCleanup(intent);
+		await expect(writer.installCaptureCleanup(pendingCleanup(copy))).rejects.toStrictEqual(
+			new CaptureCleanupConflictError("competing-target"),
+		);
+		await expect(writer.reserveCreate({ ...createProposal(), operation: intent.operation })).rejects.toStrictEqual(
+			new BindingCreateConflictError("operation"),
+		);
+		const complete = await writer.completeCaptureCleanup(intent);
+		const all = [source, copy, complete]
+			.map((record) => ({ record, bytes: Buffer.byteLength(JSON.stringify(record)) }))
+			.toSorted((left, right) =>
+				operationKeyDigest(left.record.operation).localeCompare(operationKeyDigest(right.record.operation)),
+			);
+		const bindings = [source, copy]
+			.map(({ kind, operation, origin, result }) => ({ kind, operation, origin, binding: result.binding }))
+			.toSorted((left, right) => operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)));
+		await expect(writer.receipts(3)).resolves.toStrictEqual({ items: all });
+		await expect(writer.receipts(2, undefined, operationScope)).resolves.toStrictEqual({
+			items: all.filter(({ record }) => record.kind !== "capture-cleanup"),
+		});
+		await expect(writer.bindingChanges(operationScope.sessionId, 2)).resolves.toStrictEqual({ items: bindings });
+	});
+
+	it("requires a committed COPY and preserves the approved evidence through completion", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const source = store.commitCreate(store.reserveCreate(draftCreation()), gate);
+		const reserved = store.reserveCopy(copyProposal("draft"));
+		const captured = store.captureCopy({ ...reserved, capture });
+		const intent = pendingCleanup({ ...captured, state: "committed" });
+		expect(() => store.installCaptureCleanup(intent, () => {})).toThrow(new CaptureCleanupConflictError("ineligible"));
+		const copy = store.commitCopy(captured, gate);
+		expect(() => store.installCaptureCleanup(pendingCleanup(copy, source.operation.operationId), () => {})).toThrow(
+			new CaptureCleanupConflictError("operation"),
+		);
+		const changed = pendingCleanup(copy, intent.operation.operationId, 11);
+		expect(() => store.installCaptureCleanup(changed, () => {})).toThrow(new CaptureCleanupConflictError("target"));
+		expect(() => store.completeCaptureCleanup(intent, () => {})).toThrow(new CaptureCleanupConflictError("operation"));
+		store.installCaptureCleanup(intent, () => {});
+		expect(() => store.completeCaptureCleanup(changed, () => {})).toThrow(new CaptureCleanupConflictError("operation"));
+	});
+
+	it("rejects noncanonical cleanup receipts even with a matching checksum", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		store.commitCreate(store.reserveCreate(draftCreation()), gate);
+		const reserved = store.reserveCopy(copyProposal("draft"));
+		const copy = store.commitCopy(store.captureCopy({ ...reserved, capture }), gate);
+		const intent = pendingCleanup(copy);
+		store.installCaptureCleanup(intent, () => {});
+		const padded = `${JSON.stringify(intent)} `;
+		const checksum = createHash("sha256").update(padded).digest("hex");
+		database
+			.prepare("UPDATE operation SET receipt = ?, checksum = ? WHERE operation_key = ?")
+			.run(padded, checksum, operationKeyDigest(intent.operation));
+		expect(() => store.cleanupForTarget(copy.operation)).toThrow(StorageRecordError);
+	});
+
+	it("requires the original COPY on lookup by target and operation", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		store.commitCreate(store.reserveCreate(draftCreation()), gate);
+		const reserved = store.reserveCopy(copyProposal("draft"));
+		const copy = store.commitCopy(store.captureCopy({ ...reserved, capture }), gate);
+		const intent = pendingCleanup(copy);
+		store.installCaptureCleanup(intent, () => {});
+		database.prepare("DELETE FROM operation WHERE operation_key = ?").run(operationKeyDigest(copy.operation));
+		expect(() => store.read(intent.operation)).toThrow(StorageRecordError);
+		expect(() => store.cleanupForTarget(copy.operation)).toThrow(StorageRecordError);
 	});
 });
 

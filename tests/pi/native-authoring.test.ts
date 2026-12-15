@@ -6,6 +6,7 @@ import { addAbortListener } from "node:events";
 import { constants } from "node:fs";
 import { access, chmod, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 
 import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -1262,23 +1263,6 @@ function pauseBindingRead(root: StoreRoot, kind: "projection" | "advances", skip
 		observeAuthorityQueries(root, { advances: pause });
 	}
 	return { inspection, reading, resumeRead, closing, resumeClose, reads, drained };
-}
-
-function rejectMutationIoInQueries() {
-	const query = new AsyncLocalStorage<boolean>();
-	const unexpected = new Error("Mutation record I/O cannot service an authoring query");
-	const reads: string[] = [];
-	const recordIo: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		open: (path, flags, mode) => {
-			if (query.getStore() === true) {
-				reads.push(path);
-				return Promise.reject(unexpected);
-			}
-			return nodeAtomicFileIo.open(path, flags, mode);
-		},
-	};
-	return { query, reads, recordIo };
 }
 
 function pauseFailingAuthorityScan() {
@@ -3901,9 +3885,8 @@ describe("native Pi authoring", () => {
 		unsubscribe();
 	});
 
-	it("keeps mutation record I/O out of released binding and operation queries", async () => {
-		const { query, reads, recordIo } = rejectMutationIoInQueries();
-		const { host, unsubscribe } = await fixture({ create: { recordIo } });
+	it("reads bindings and operations while another connection reserves the SQLite writer", async () => {
+		const { host, roots, unsubscribe } = await fixture();
 		const client = host.active().connect("record-query");
 		const operationId = newOperationId();
 		const receipt = await client.create(
@@ -3913,21 +3896,24 @@ describe("native Pi authoring", () => {
 		const operation = await client.operation(operationId);
 		const operationsPage = await client.operationsPage();
 		const bindingsPage = await client.bindingsPage();
-		const queries = () =>
-			Promise.allSettled([
-				client.bindings(),
-				client.operations(),
-				client.operationsPage(),
-				client.bindingsPage(),
-				client.operation(operationId),
-			]);
-		await expect(query.run(true, queries)).resolves.toStrictEqual(
+		const appends = structuredClone(host.appendCalls);
+		using writer = new DatabaseSync(join(lastRoot(roots).paths.database, "artefacts.sqlite"));
+		writer.exec("BEGIN IMMEDIATE");
+		const queries = await Promise.allSettled([
+			client.bindings(),
+			client.operations(),
+			client.operationsPage(),
+			client.bindingsPage(),
+			client.operation(operationId),
+		]);
+		writer.exec("ROLLBACK");
+		expect(queries).toStrictEqual(
 			[[receipt.binding], [operation], operationsPage, bindingsPage, operation].map((value) => ({
 				status: "fulfilled",
 				value,
 			})),
 		);
-		expect(reads).toStrictEqual([]);
+		expect(host.appendCalls).toStrictEqual(appends);
 		unsubscribe();
 	});
 

@@ -109,7 +109,7 @@ describe("reference attachments", () => {
 				files: await readdir(root.paths.operations),
 			}).toStrictEqual({
 				record: await attachmentRecord(root, input),
-				admissions: [[record.operation, expect.any(Object), expect.any(Function)]],
+				admissions: [[record.operation, expect.any(Object)]],
 				files: before,
 			});
 		});

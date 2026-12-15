@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { constants } from "node:fs";
-import { lstat, readdir, readFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { readdir, readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { stripVTControlCharacters } from "node:util";
 
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
@@ -9,36 +9,25 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isKittyProtocolActive, setKittyProtocolActive } from "@earendil-works/pi-tui";
 import type { KeybindingsConfig } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import { decodeCaptureCleanupRecord } from "../../src/domain/capture-cleanup.ts";
 import type { CaptureCleanupPlan } from "../../src/domain/capture-cleanup.ts";
 import { publicationFields } from "../../src/domain/publication.ts";
-import { parseOperationKey } from "../../src/domain/storage-model.ts";
+import { operationKeyDigest, parseOperationKey } from "../../src/domain/storage-model.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { captureCleanupCommand } from "../../src/pi/capture-cleanup-command.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
-import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { CaptureCleanupBirthTimeUnavailableError } from "../../src/storage/capture-cleanup-birth-time.ts";
 import { nodeCaptureCleanupTreeIo } from "../../src/storage/capture-cleanup-tree.ts";
 import { CaptureCleanup, CaptureCleanupConflictError } from "../../src/storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../../src/storage/capture-cleanup.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
-import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
-import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import {
-	DEFAULT_PUBLICATION_OPERATION_LIMITS,
-	isCaptureCleanupStagingName,
-	isCopyAttachment,
-	PublicationNamespace,
-} from "../../src/storage/publication-namespace.ts";
+import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
+import { isCopyAttachment } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { createEvidence } from "../storage/binding-create-fixtures.ts";
 import { draftCopyGate, draftCopySource } from "../storage/draft-copy-fixtures.ts";
@@ -56,10 +45,7 @@ type PiDialogHost = readonly [
 ];
 const dialogHost: { value?: PiDialogHost; close?: () => Promise<void> } = {};
 
-async function fixture(
-	createOptions?: Pick<AuthoringOptions, "recordIo">,
-	store?: { readonly name?: string; readonly locks?: KernelLockProvider },
-) {
+async function fixture(store?: { readonly name?: string; readonly locks?: KernelLockProvider }) {
 	const state: { root?: StoreRoot; ui?: ExtensionUIContext } = {};
 	const host = await authoringRuntimeFixture({
 		mode: "json",
@@ -74,7 +60,6 @@ async function fixture(
 				storageRoot: join(paths.directory, store?.name ?? "store"),
 				openStore: async (path) =>
 					(state.root = await StoreRoot.open(path, store?.locks ? { locks: store.locks } : {})),
-				...(createOptions === undefined ? {} : { createOptions }),
 			});
 		},
 	});
@@ -170,39 +155,107 @@ async function cleanupReceipt(root: StoreRoot, receipt: unknown) {
 		"digest",
 		"deletion",
 	]);
-	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-	const stored = await root.run((scope) => namespace.read(parseOperationKey(fields.get("operation")), scope));
+	const stored = await root.run((scope) => root.publications(scope).read(parseOperationKey(fields.get("operation"))));
 	assert.ok(stored?.kind === "capture-cleanup");
 	const { operation, target, root: store, bytes, captureDigest, digest, deletion } = stored;
 	return { operation, target, root: store, bytes, captureDigest, digest, deletion };
 }
 
-function failFirstCleanupCompletion(): AtomicFileIo {
-	let failed = false;
-	return {
-		...nodeAtomicFileIo,
-		open: (path, flags, mode) => {
-			if (!failed && (flags & constants.O_WRONLY) !== 0 && path.endsWith(".cleanup")) {
-				failed = true;
-				return Promise.reject(new Error("Synthetic completion write failure"));
-			}
-			return nodeAtomicFileIo.open(path, flags, mode);
-		},
-	};
+function operationKeys(root: StoreRoot) {
+	using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"), { readOnly: true });
+	return database
+		.prepare("SELECT operation_key FROM operation ORDER BY operation_key")
+		.all()
+		.map((row) => {
+			const key = row["operation_key"];
+			assert.ok(typeof key === "string");
+			return key;
+		});
 }
 
-function cleanupCompletionPreflight() {
-	const effects: { beforeOpen?: (path: string) => Promise<void> } = {};
-	const io: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			if ((flags & constants.O_RDWR) !== 0 && (flags & constants.O_CREAT) === 0 && path.endsWith(".cleanup")) {
-				await effects.beforeOpen?.(path);
+function observeCleanupCommit(
+	root: StoreRoot,
+	phase: "installCaptureCleanup" | "completeCaptureCleanup",
+	beforeCommit: () => void,
+) {
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const commit = queries[phase].bind(queries);
+		queries[phase] = (pending, requireAuthority) =>
+			commit(pending, () => {
+				beforeCommit();
+				requireAuthority?.();
+			});
+		return queries;
+	});
+	const restore = () => {
+		spy.mockRestore();
+	};
+	onTestFinished(restore);
+	return restore;
+}
+
+function pendingCleanupBarrier() {
+	const native = new KernelLocks();
+	const pending = new WeakMap<LockScope, OperationKey>();
+	const observed: ReturnType<typeof createEvidence>[] = [];
+	const locks: KernelLockProvider = {
+		probe: (path) => native.probe(path),
+		acquire: async (path, options) => {
+			const lock = await native.acquire(path, options);
+			if (!path.endsWith("/operations.lock")) {
+				return lock;
 			}
-			return nodeAtomicFileIo.open(path, flags, mode);
+			return {
+				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						const result = await use(scope);
+						const operation = pending.get(scope);
+						if (operation) {
+							revoke(operation);
+						}
+						return result;
+					}, signal),
+				close: () => lock.close(),
+			};
 		},
 	};
-	return Object.assign(effects, { io });
+	let revoke: (operation: OperationKey) => void = noEffect;
+	return {
+		locks,
+		observed,
+		watch: (root: StoreRoot, replaceUi: () => void) => {
+			const publications = root.publications.bind(root);
+			const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+				const queries = publications(scope);
+				const install = queries.installCaptureCleanup.bind(queries);
+				const lookup = queries.cleanupForTarget.bind(queries);
+				queries.installCaptureCleanup = async (...args) => {
+					const record = await install(...args);
+					pending.set(scope, record.operation);
+					return record;
+				};
+				queries.cleanupForTarget = async (...args) => {
+					const record = await lookup(...args);
+					if (record?.deletion === "pending") {
+						pending.set(scope, record.operation);
+					}
+					return record;
+				};
+				return queries;
+			});
+			onTestFinished(() => {
+				spy.mockRestore();
+			});
+			revoke = (operation) => {
+				spy.mockRestore();
+				observed.push(createEvidence(root, operation));
+				replaceUi();
+			};
+		},
+	};
 }
 
 async function interruptDeletion(root: StoreRoot, target: OperationKey) {
@@ -218,109 +271,35 @@ async function interruptDeletion(root: StoreRoot, target: OperationKey) {
 	return plan;
 }
 
-async function cleanupStageBirthTimeFailure(
-	stage: "intent" | "completion",
-	failures: {
-		readonly closeFailure?: Readonly<Error> | undefined;
-		readonly releaseFailure?: Readonly<Error> | undefined;
-	} = {},
-) {
-	const { closeFailure, releaseFailure } = failures;
-	const refused: { failure?: CaptureCleanupBirthTimeUnavailableError } = {};
-	const recordIo: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			if (
-				refused.failure ||
-				(flags & constants.O_WRONLY) === 0 ||
-				!isCaptureCleanupStagingName(basename(path)) ||
-				path.endsWith(".cleanup") !== (stage === "completion")
-			) {
-				return handle;
-			}
-			return {
-				...handle,
-				statBigInt: () => {
-					refused.failure = new CaptureCleanupBirthTimeUnavailableError(path);
-					return Promise.reject(refused.failure);
-				},
-				close: async () => {
-					await handle.close();
-					if (closeFailure) {
-						throw errorCause(closeFailure);
-					}
-				},
-			};
-		},
-		unlink: (path) =>
-			refused.failure && releaseFailure && path.endsWith(".cleanup")
-				? Promise.reject(releaseFailure)
-				: nodeAtomicFileIo.unlink(path),
-	};
-	const { root, host, session, seed, notices, tui } = await fixture({ recordIo });
+async function missingBirthTimeFixture() {
+	const { root, session, seed, notices, tui } = await fixture();
 	const { copy, paths, command } = await seed();
-	const unrelated = await seed();
-	const unrelatedPlan = await interruptDeletion(root, unrelated.copy.operation);
-	const unrelatedState = async () => ({
-		capture: await captureState(unrelated.paths.capture),
-		payload: await sortedEntries(join(unrelated.paths.capture, ".gc")),
-		record: await readFile(root.operationPaths(unrelatedPlan.operation).record),
+	const target = copy.operation;
+	const cleanup = new CaptureCleanup(root, {
+		treeIo: { ...nodeCaptureCleanupTreeIo, birthTime: () => Promise.resolve(0n) },
 	});
-	const unrelatedBefore = await unrelatedState();
-	const review = { confirmations: 0 };
 	await session.bindExtensions({
 		mode: "tui",
-		uiContext: tui(() => {
-			review.confirmations += 1;
-			return Promise.resolve(true);
-		}),
+		uiContext: tui(() => assert.fail("No confirmation expected")),
 	});
-	const invoke = async () => {
-		const ctx = session.extensionRunner.createCommandContext();
-		const admission = host.active().admitCaptureCleanup(ctx);
-		const run = vi.fn<typeof admission.run>(admission.run);
-		await captureCleanupCommand(JSON.stringify({ copyOperationId: copy.operation.operationId }), ctx, () => ({
-			...admission,
-			run,
-		}));
+	const invoke = async (plan: CaptureCleanupPlan) => {
+		const run = vi.fn<() => Promise<CaptureCleanupOutcome | undefined>>(() =>
+			cleanup.apply(plan, () => assert.fail("No confirmation expected")),
+		);
+		await captureCleanupCommand(
+			JSON.stringify({ copyOperationId: target.operationId }),
+			session.extensionRunner.createCommandContext(),
+			() => ({
+				signal: new AbortController().signal,
+				requireOrigin: noEffect,
+				run,
+			}),
+		);
 		const [invocation] = run.mock.results;
-		assert.ok(invocation?.type === "return" && refused.failure !== undefined);
-		return { outcome: await Promise.allSettled([invocation.value]), refusedBirthTime: refused.failure };
+		assert.ok(invocation?.type === "return");
+		return Promise.allSettled([invocation.value]);
 	};
-	return { root, session, notices, copy, paths, command, invoke, review, unrelatedBefore, unrelatedState };
-}
-
-function atomicBirthTimeCause(error: unknown, refusedBirthTime: Readonly<Error>, closeFailure?: Readonly<Error>) {
-	assert.ok(error instanceof AtomicFileError);
-	assert.equal(error.kind, "io");
-	if (!closeFailure) {
-		assert.equal(error.cause, refusedBirthTime);
-		return;
-	}
-	const aggregate: unknown = error.cause;
-	assert.ok(aggregate instanceof AggregateError);
-	const errors: readonly unknown[] = aggregate.errors;
-	const [primary, secondary] = errors;
-	assert.ok(primary instanceof AtomicFileError);
-	assert.equal(primary.kind, "io");
-	assert.equal(primary.cause, refusedBirthTime);
-	assert.equal(secondary, closeFailure);
-	assert.equal(errors.length, 2);
-}
-
-function intentFailure(error: unknown, releaseFailure?: Readonly<Error>) {
-	if (!releaseFailure) {
-		return { primary: error, reserveEntries: [] };
-	}
-	assert.ok(error instanceof AggregateError);
-	const errors: readonly unknown[] = error.errors;
-	const [primary, secondary] = errors;
-	assert.ok(primary instanceof AtomicFileError);
-	assert.equal(error.cause, primary);
-	assert.equal(secondary, releaseFailure);
-	assert.equal(errors.length, 2);
-	return { primary, reserveEntries: [`${basename(primary.path, ".json")}.cleanup`] };
+	return { root, target, invoke, notices, paths, command };
 }
 
 function pauseCleanupTarget(acquisition: number, failRelease: boolean, failRecovery?: () => never) {
@@ -367,44 +346,6 @@ function pauseCleanupTarget(acquisition: number, failRelease: boolean, failRecov
 			selectedLock = path;
 		},
 		attempts: () => attempts,
-	};
-}
-
-function intentStageClose() {
-	const effects: { onClose?: (path: string) => void } = {};
-	const io: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			const onClose =
-				(flags & constants.O_WRONLY) !== 0 && isCaptureCleanupStagingName(basename(path)) ? effects.onClose : undefined;
-			return {
-				...handle,
-				close: async () => {
-					await handle.close();
-					onClose?.(path);
-				},
-			};
-		},
-	};
-	return Object.assign(effects, { io });
-}
-
-function strandCleanupIntent(): AtomicFileIo {
-	const stage = intentStageClose();
-	let intent: string | undefined = undefined;
-	stage.onClose = (path) => {
-		if (intent === undefined) {
-			intent = path;
-			throw new Error("Synthetic interruption after writing the intent and before rename");
-		}
-	};
-	return {
-		...stage.io,
-		unlink: (path) =>
-			path === intent
-				? Promise.reject(new Error("Synthetic interruption of intent rollback"))
-				: nodeAtomicFileIo.unlink(path),
 	};
 }
 
@@ -523,7 +464,7 @@ async function reviewCaptureWithAutoHeightImage(
 	const { paths, command } = await seed();
 	const snapshot = async () => ({
 		capture: await captureState(paths.capture),
-		entries: await sortedEntries(root.paths.operations),
+		entries: operationKeys(root),
 	});
 	const before = await snapshot();
 	const mode = new InteractiveMode(host.runtime, { terminal: screen.terminal, tuiMode, initialThemeSetting: "dark" });
@@ -664,10 +605,10 @@ describe("native capture cleanup command", () => {
 	});
 
 	it("reviews wrapped evidence in released Pi before a deliberate Delete, with Keep as the default", async () => {
-		const { root, host, session, seed } = await fixture(undefined, { name: "store  with spaces" });
+		const { root, host, session, seed } = await fixture({ name: "store  with spaces" });
 		const { copy, paths, command } = await seed();
 		const before = await captureState(paths.capture);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const screen = captureTerminal(38, 6);
 		const mode = new InteractiveMode(host.runtime, {
 			terminal: screen.terminal,
@@ -719,7 +660,7 @@ describe("native capture cleanup command", () => {
 			}
 			expect({
 				capture: await captureState(paths.capture),
-				entries: await sortedEntries(root.paths.operations),
+				entries: operationKeys(root),
 			}).toStrictEqual({
 				capture: before,
 				entries,
@@ -764,12 +705,15 @@ describe("native capture cleanup command", () => {
 				screen.input("\u001B");
 				await remove.invocation;
 			}
-			const operations = await sortedEntries(root.paths.operations);
-			const added = operations.find((name) => !entries.includes(name));
-			assert.ok(added !== undefined);
-			const stored = await new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS).readName(added);
-			expect(stored).toMatchObject({
-				kind: "capture-cleanup",
+			const stored = await root.run((scope) => root.publications(scope).cleanupForTarget(copy.operation));
+			assert.ok(stored);
+			expect({
+				entries: operationKeys(root),
+				target: stored.target,
+				root: stored.root,
+				deletion: stored.deletion,
+			}).toStrictEqual({
+				entries: [...entries, operationKeyDigest(stored.operation)].toSorted(),
 				target: copy.operation,
 				root: root.path,
 				deletion: "complete",
@@ -796,7 +740,7 @@ describe("native capture cleanup command", () => {
 		const { paths, command } = await seed();
 		const snapshot = async () => ({
 			capture: await captureState(paths.capture),
-			entries: await sortedEntries(root.paths.operations),
+			entries: operationKeys(root),
 		});
 		const before = await snapshot();
 		const screen = captureTerminal(1000, 12);
@@ -903,7 +847,7 @@ describe("native capture cleanup command", () => {
 		const { root, host, session, seed } = await fixture();
 		const { paths, command } = await seed();
 		const before = await captureState(paths.capture);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const screen = captureTerminal(1000, 12);
 		const mode = new InteractiveMode(host.runtime, {
 			terminal: screen.terminal,
@@ -948,7 +892,7 @@ describe("native capture cleanup command", () => {
 			}
 			expect({
 				capture: await captureState(paths.capture),
-				entries: await sortedEntries(root.paths.operations),
+				entries: operationKeys(root),
 				notices: notify.mock.calls,
 				bindings: await client.bindings(),
 			}).toStrictEqual({ capture: before, entries, notices: [], bindings: [] });
@@ -964,7 +908,7 @@ describe("native capture cleanup command", () => {
 		const { root, host, session, seed } = await fixture();
 		const { copy, paths, command } = await seed();
 		const before = await captureState(paths.capture);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const wasActive = isKittyProtocolActive();
 		const screen = captureTerminal(1000, 12, true);
 		const mode = new InteractiveMode(host.runtime, {
@@ -1010,7 +954,7 @@ describe("native capture cleanup command", () => {
 				expect({
 					responses: beforeApproval,
 					capture: await captureState(paths.capture),
-					entries: await sortedEntries(root.paths.operations),
+					entries: operationKeys(root),
 				}).toStrictEqual({ responses: [[], [], []], capture: before, entries });
 				screen.input(test.input);
 				expect(responses).toStrictEqual([test.choice === "delete"]);
@@ -1018,7 +962,7 @@ describe("native capture cleanup command", () => {
 				screen.input("\u001B");
 				await invocation;
 			}
-			const operations = await sortedEntries(root.paths.operations);
+			const operations = operationKeys(root);
 			const expectedCaptures = { keep: before, delete: { ...before, entries: ["sealed.json"] } };
 			expect({
 				capture: await captureState(paths.capture),
@@ -1188,7 +1132,7 @@ describe("native capture cleanup command", () => {
 			const { root, host, session, seed } = await fixture();
 			const { paths, command } = await seed();
 			const before = await captureState(paths.capture);
-			const entries = await sortedEntries(root.paths.operations);
+			const entries = operationKeys(root);
 			const screen = captureTerminal(1000, 12);
 			const mode = new InteractiveMode(host.runtime, {
 				terminal: screen.terminal,
@@ -1249,7 +1193,7 @@ describe("native capture cleanup command", () => {
 				}
 				expect({
 					capture: await captureState(paths.capture),
-					entries: await sortedEntries(root.paths.operations),
+					entries: operationKeys(root),
 				}).toStrictEqual({
 					capture: before,
 					entries,
@@ -1600,7 +1544,7 @@ describe("native capture cleanup command", () => {
 		const { root, host, session, seed } = await fixture();
 		const { paths, command } = await seed();
 		const before = await captureState(paths.capture);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const screen = captureTerminal(1000, 12, test.kitty);
 		const mode = new InteractiveMode(host.runtime, {
 			terminal: screen.terminal,
@@ -1690,7 +1634,7 @@ describe("native capture cleanup command", () => {
 				screen.input("\u001B");
 				await invocation;
 			}
-			const operations = await sortedEntries(root.paths.operations);
+			const operations = operationKeys(root);
 			const expectedCaptures = { keep: before, delete: { ...before, entries: ["sealed.json"] } };
 			expect({
 				capture: await captureState(paths.capture),
@@ -1716,7 +1660,7 @@ describe("native capture cleanup command", () => {
 		const { root, host, session, seed } = await fixture();
 		const { paths, command } = await seed();
 		const before = await captureState(paths.capture);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const screen = captureTerminal(38, 5);
 		const mode = new InteractiveMode(host.runtime, {
 			terminal: screen.terminal,
@@ -1795,7 +1739,7 @@ describe("native capture cleanup command", () => {
 				await expect(repaint()).resolves.toContain("> Delete capture");
 				expect({
 					capture: await captureState(paths.capture),
-					entries: await sortedEntries(root.paths.operations),
+					entries: operationKeys(root),
 				}).toStrictEqual({ capture: before, entries });
 				vi.useRealTimers();
 				screen.input("\r");
@@ -1884,10 +1828,10 @@ describe("native capture cleanup command", () => {
 			display: "sto\\u0085\\u202e\\u2028\\u00a0\\ufe0f\\udb40\\udd00re",
 		},
 	])("displays the exact store safely in confirmation and receipt: $display", async ({ name, display }) => {
-		const { root, session, seed, notices, tui } = await fixture(undefined, { name });
+		const { root, session, seed, notices, tui } = await fixture({ name });
 		const { copy, paths, command } = await seed();
 		const original = await captureState(paths.capture);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const messages: string[] = [];
 		const renderedRoot = `${JSON.stringify(dirname(root.path)).slice(0, -1)}/${display}"`;
 		let approve = false;
@@ -1903,7 +1847,7 @@ describe("native capture cleanup command", () => {
 		expect({
 			notices,
 			capture: await captureState(paths.capture),
-			operations: await sortedEntries(root.paths.operations),
+			operations: operationKeys(root),
 		}).toStrictEqual({ notices: [], capture: original, operations: entries });
 		approve = true;
 		await session.prompt(command());
@@ -1979,13 +1923,11 @@ describe("native capture cleanup command", () => {
 		]);
 	});
 
-	it("requires fresh consent and reuses the scoped intent and reserve before the tombstone", async () => {
-		const { root, session, seed, notices, tui } = await fixture({
-			recordIo: strandCleanupIntent(),
-		});
+	it("requires fresh consent after the cleanup transaction rolls back", async () => {
+		const { root, session, seed, notices, tui } = await fixture();
 		const { copy, paths, command } = await seed();
-		const initialEntries = await sortedEntries(root.paths.operations);
 		const before = await captureState(paths.capture);
+		const entries = operationKeys(root);
 		const confirmations: { readonly title: string; readonly message: string }[] = [];
 		let approve = true;
 		await session.bindExtensions({
@@ -1995,88 +1937,58 @@ describe("native capture cleanup command", () => {
 				return Promise.resolve(approve);
 			}),
 		});
-
+		const restore = observeCleanupCommit(root, "installCaptureCleanup", () => {
+			throw new Error("Interrupted cleanup transaction");
+		});
 		await session.prompt(command());
-		const entries = await sortedEntries(root.paths.operations);
-		const stageName = entries.find((name) => name.endsWith(".tmp"));
-		assert.ok(stageName !== undefined);
-		const stage = join(root.paths.operations, stageName);
-		const bytes = await readFile(stage, "utf8");
-		const staged: unknown = JSON.parse(bytes);
-		const {
-			operation,
-			target,
-			root: store,
-			bytes: payloadBytes,
-			captureDigest,
-			digest,
-			deletion,
-		} = decodeCaptureCleanupRecord(staged, undefined, root.fileLimits);
-		const { record } = root.operationPaths(operation);
-		const reserveName = `${basename(record, ".json")}.cleanup`;
-		const reserve = join(root.paths.operations, reserveName);
-		const reserved = await lstat(reserve, { bigint: true });
+		restore();
 		const [confirmation] = confirmations;
 		assert.ok(confirmation);
 		const failure = { message: "Retired draft COPY capture cleanup could not be completed.", type: "error" };
-		expect({ target, deletion, entries, notices }).toStrictEqual({
-			target: copy.operation,
-			deletion: "pending",
-			entries: [...initialEntries, reserveName, stageName].toSorted(),
-			notices: [failure],
+		const snapshot = async () => ({
+			entries: operationKeys(root),
+			capture: await captureState(paths.capture),
+			stored: await root.run((scope) => root.publications(scope).cleanupForTarget(copy.operation)),
+			notices,
 		});
+		const unchanged = { entries, capture: before, stored: undefined, notices: [failure] };
+		await expect(snapshot()).resolves.toStrictEqual(unchanged);
 
 		approve = false;
 		await session.prompt(command());
-		const afterDecline = await lstat(reserve, { bigint: true });
-		expect({
-			confirmations: confirmations.length,
-			notices,
-			entries: await sortedEntries(root.paths.operations),
-			stage: await readFile(stage, "utf8"),
-			reserve: afterDecline.ino,
-			capture: await captureState(paths.capture),
-		}).toStrictEqual({
-			confirmations: 2,
-			notices: [failure],
-			entries,
-			stage: bytes,
-			reserve: reserved.ino,
-			capture: before,
-		});
+		await expect(snapshot()).resolves.toStrictEqual(unchanged);
 
 		approve = true;
 		await session.prompt(command());
-		const receipt = {
-			operation,
-			target,
-			root: store,
-			bytes: payloadBytes,
-			captureDigest,
-			digest,
-			deletion: "complete",
-		};
+		const [, completed] = notices;
+		assert.ok(completed);
+		const receipt = await cleanupReceipt(root, JSON.parse(completed.message));
 		expect({
 			confirmations,
 			notices,
-			entries: await sortedEntries(root.paths.operations),
+			entries: operationKeys(root),
 			capture: await captureState(paths.capture),
 		}).toStrictEqual({
 			confirmations: [confirmation, confirmation, confirmation],
-			notices: [failure, { message: JSON.stringify(receipt, undefined, 2), type: "info" }],
-			entries: [...initialEntries, basename(record)].toSorted(),
+			notices: [
+				failure,
+				{
+					message: JSON.stringify({ ...receipt, target: copy.operation, deletion: "complete" }, undefined, 2),
+					type: "info",
+				},
+			],
+			entries: [...entries, operationKeyDigest(receipt.operation)].toSorted(),
 			capture: { ...before, entries: ["sealed.json"] },
 		});
-		await expect(cleanupReceipt(root, receipt)).resolves.toStrictEqual(receipt);
-		const completed = await lstat(record, { bigint: true });
-		expect(completed.ino).toBe(reserved.ino);
 	});
 
 	it("reports the exact pending receipt and a working retry command after the tombstone", async () => {
-		const { root, session, seed, notices, tui } = await fixture({
-			recordIo: failFirstCleanupCompletion(),
+		const { root, session, seed, notices, tui } = await fixture();
+		const { copy, paths, command } = await seed();
+		const before = await captureState(paths.capture);
+		const restore = observeCleanupCommit(root, "completeCaptureCleanup", () => {
+			throw new Error("Interrupted cleanup completion");
 		});
-		const { copy, command } = await seed();
 		let confirmations = 0;
 		await session.bindExtensions({
 			mode: "tui",
@@ -2086,6 +1998,8 @@ describe("native capture cleanup command", () => {
 			}),
 		});
 		await session.prompt(command());
+		restore();
+		await expect(captureState(paths.capture)).resolves.toStrictEqual({ ...before, entries: ["sealed.json"] });
 		assert.equal(notices.length, 1);
 		const [notice] = notices;
 		assert.equal(notice?.type, "warning");
@@ -2104,106 +2018,72 @@ describe("native capture cleanup command", () => {
 		});
 	});
 
-	it.each([
-		{ alsoFailsRelease: "no", releaseFailure: undefined },
-		{ alsoFailsRelease: "yes", releaseFailure: new Error("Synthetic reserve release failure") },
-	])(
-		"reports the birth-time prerequisite when atomic intent staging fails (reserve release fails: $alsoFailsRelease)",
-		async ({ releaseFailure }) => {
-			const { root, notices, paths, invoke, review, unrelatedBefore, unrelatedState } =
-				await cleanupStageBirthTimeFailure("intent", { releaseFailure });
-			const before = await captureState(paths.capture);
-			const entries = await sortedEntries(root.paths.operations);
-			const {
-				outcome: [observed],
-				refusedBirthTime,
-			} = await invoke();
-			assert.ok(observed?.status === "rejected");
-			const { primary, reserveEntries } = intentFailure(observed.reason, releaseFailure);
-			atomicBirthTimeCause(primary, refusedBirthTime);
-			expect({
-				review,
-				capture: await captureState(paths.capture),
-				entries: await sortedEntries(root.paths.operations),
-				unrelated: await unrelatedState(),
-			}).toStrictEqual({
-				review: { confirmations: 1 },
-				capture: before,
-				entries: [...entries, basename(refusedBirthTime.path), ...reserveEntries].toSorted(),
-				unrelated: unrelatedBefore,
-			});
-			expect(notices).toStrictEqual([
+	it("reports the filesystem prerequisite when the capture has no birth time", async () => {
+		const { root, target, invoke, notices, paths } = await missingBirthTimeFixture();
+		const before = await captureState(paths.capture);
+		const entries = operationKeys(root);
+		const plan = await new CaptureCleanup(root).plan({
+			operation: { ...target, operationId: newOperationId() },
+			target,
+		});
+		const outcome = await invoke(plan);
+		expect({
+			outcome,
+			notices,
+			capture: await captureState(paths.capture),
+			entries: operationKeys(root),
+		}).toStrictEqual({
+			outcome: [{ status: "rejected", reason: new CaptureCleanupBirthTimeUnavailableError(root.path) }],
+			notices: [
 				{ message: "Capture cleanup requires filesystem birth times for the checked store entries.", type: "error" },
-			]);
-		},
-	);
+			],
+			capture: before,
+			entries,
+		});
+	});
 
-	it.each([
-		{ alsoFailsClose: "no", closeFailure: undefined },
-		{ alsoFailsClose: "yes", closeFailure: new Error("Synthetic atomic stage close failure") },
-	])(
-		"keeps the birth-time prerequisite and exact pending receipt on atomic completion failure (close fails: $alsoFailsClose)",
-		async ({ closeFailure }) => {
-			const { root, session, notices, copy, paths, command, invoke, review, unrelatedBefore, unrelatedState } =
-				await cleanupStageBirthTimeFailure("completion", { closeFailure });
-			const plan = await interruptDeletion(root, copy.operation);
-			const before = await captureState(paths.capture);
-			const entries = await sortedEntries(root.paths.operations);
-			const {
-				outcome: [observed],
-				refusedBirthTime,
-			} = await invoke();
-			assert.ok(observed?.status === "fulfilled");
-			assert.ok(observed.value?.failure !== undefined);
-			atomicBirthTimeCause(observed.value.failure, refusedBirthTime, closeFailure);
-			const pending = { ...plan, deletion: "pending" };
-			const warning = {
-				message: [
-					`Capture deletion is pending. Retry ${command()} when Pi is idle.`,
-					"Capture cleanup requires filesystem birth times for the checked store entries.",
-					JSON.stringify(pending, undefined, 2),
-				].join("\n"),
-				type: "warning",
-			};
-			expect({
-				review,
-				outcome: observed.value,
-				stored: await cleanupReceipt(root, pending),
-				capture: await captureState(paths.capture),
-				entries: await sortedEntries(root.paths.operations),
-				unrelated: await unrelatedState(),
-			}).toStrictEqual({
-				review: { confirmations: 0 },
-				outcome: { receipt: pending, failure: observed.value.failure },
-				stored: pending,
-				capture: { ...before, entries: ["sealed.json"] },
-				entries,
-				unrelated: unrelatedBefore,
-			});
-			expect(notices).toStrictEqual([warning]);
-
-			await session.prompt(command());
-			const complete = { ...pending, deletion: "complete" };
-			expect({
-				review,
-				notices,
-				stored: await cleanupReceipt(root, complete),
-				unrelated: await unrelatedState(),
-			}).toStrictEqual({
-				review: { confirmations: 0 },
-				notices: [warning, { message: JSON.stringify(complete, undefined, 2), type: "info" }],
-				stored: complete,
-				unrelated: unrelatedBefore,
-			});
-		},
-	);
+	it("includes the pending receipt when capture birth times are unavailable during recovery", async () => {
+		const { root, target, invoke, notices, paths, command } = await missingBirthTimeFixture();
+		const plan = await interruptDeletion(root, target);
+		const before = await captureState(paths.capture);
+		const entries = operationKeys(root);
+		const pending = { ...plan, deletion: "pending" };
+		const outcome = await invoke(plan);
+		expect({
+			outcome,
+			notices,
+			capture: await captureState(paths.capture),
+			entries: operationKeys(root),
+			receipt: await cleanupReceipt(root, pending),
+		}).toStrictEqual({
+			outcome: [
+				{
+					status: "fulfilled",
+					value: { receipt: pending, failure: new CaptureCleanupBirthTimeUnavailableError(root.path) },
+				},
+			],
+			notices: [
+				{
+					message: [
+						`Capture deletion is pending. Retry ${command()} when Pi is idle.`,
+						"Capture cleanup requires filesystem birth times for the checked store entries.",
+						JSON.stringify(pending, undefined, 2),
+					].join("\n"),
+					type: "warning",
+				},
+			],
+			capture: before,
+			entries,
+			receipt: pending,
+		});
+	});
 
 	it("recovers the exact cleanup after physical deletion is interrupted before any receipt is shown", async () => {
 		const { root, session, seed, notices, tui } = await fixture();
 		const { copied, copy, paths, command } = await seed();
 		const branch = session.sessionManager.getBranch();
 		const before = await captureState(paths.capture);
-		const initialEntries = await sortedEntries(root.paths.operations);
+		const initialEntries = operationKeys(root);
 		const plan = await interruptDeletion(root, copy.operation);
 		const payload = join(paths.capture, ".gc", copied.binding.draft.entryFile);
 		const draft = await readFile(join(copied.binding.draft.directory, copied.binding.draft.entryFile));
@@ -2224,13 +2104,13 @@ describe("native capture cleanup command", () => {
 			confirmations,
 			notices,
 			capture: await captureState(paths.capture),
-			entries: await sortedEntries(root.paths.operations),
+			entries: operationKeys(root),
 			branch: session.sessionManager.getBranch(),
 		}).toStrictEqual({
 			confirmations: 0,
 			notices: [notice, notice],
 			capture: { ...before, entries: ["sealed.json"] },
-			entries: [...initialEntries, basename(root.operationPaths(plan.operation).record)].toSorted(),
+			entries: [...initialEntries, operationKeyDigest(plan.operation)].toSorted(),
 			branch,
 		});
 	});
@@ -2246,13 +2126,13 @@ describe("native capture cleanup command", () => {
 		"handles a cooperating cleaner's tombstone before $phase with $scenario",
 		async ({ acquisition, scenario, deletion, attempts }) => {
 			const planning = pauseCleanupTarget(acquisition, scenario === "lock release failure");
-			const { root, session, seed, notices, tui } = await fixture(undefined, { locks: planning.locks });
+			const { root, session, seed, notices, tui } = await fixture({ locks: planning.locks });
 			const { copy, paths, command } = await seed();
 			const unrelated = await seed();
 			const unrelatedReceipt = { ...(await interruptDeletion(root, unrelated.copy.operation)), deletion: "pending" };
 			const unrelatedCapture = await captureState(unrelated.paths.capture);
 			const unrelatedPayload = await sortedEntries(join(unrelated.paths.capture, ".gc"));
-			const entries = await sortedEntries(root.paths.operations);
+			const entries = operationKeys(root);
 			const before = await captureState(paths.capture);
 			let confirmations = 0;
 			const origin = tui(() => {
@@ -2287,10 +2167,9 @@ describe("native capture cleanup command", () => {
 			}
 			const plan = await concurrentTombstone();
 			const receipt = { ...plan, deletion };
-			const record = basename(root.operationPaths(plan.operation).record);
-			const expectedState = {
-				complete: { capture: ["sealed.json"], operations: [record] },
-				pending: { capture: [".gc", "sealed.json"], operations: [record, `${basename(record, ".json")}.cleanup`] },
+			const expectedCapture = {
+				complete: ["sealed.json"],
+				pending: [".gc", "sealed.json"],
 			}[deletion];
 			const expectedNotices = {
 				"active origin": [{ message: JSON.stringify(receipt, undefined, 2), type: "info" }],
@@ -2304,7 +2183,7 @@ describe("native capture cleanup command", () => {
 				confirmations,
 				notices,
 				capture: await captureState(paths.capture),
-				entries: await sortedEntries(root.paths.operations),
+				entries: operationKeys(root),
 				receipt: await cleanupReceipt(root, receipt),
 				unrelated: {
 					capture: await captureState(unrelated.paths.capture),
@@ -2315,8 +2194,8 @@ describe("native capture cleanup command", () => {
 				attempts,
 				confirmations: 0,
 				notices: expectedNotices[scenario],
-				capture: { ...before, entries: expectedState.capture },
-				entries: [...entries, ...expectedState.operations].toSorted(),
+				capture: { ...before, entries: expectedCapture },
+				entries: [...entries, operationKeyDigest(plan.operation)].toSorted(),
 				receipt,
 				unrelated: {
 					capture: unrelatedCapture,
@@ -2337,7 +2216,7 @@ describe("native capture cleanup command", () => {
 			const paused = pauseCleanupTarget(acquisition, false, () => {
 				throw recoveryFailure;
 			});
-			const { root, host, session, seed, tui } = await fixture(undefined, { locks: paused.locks });
+			const { root, host, session, seed, tui } = await fixture({ locks: paused.locks });
 			const { copy, paths } = await seed();
 			await session.bindExtensions({ mode: "tui", uiContext: tui(() => Promise.resolve(false)) });
 			const admission = host.active().admitCaptureCleanup(session.extensionRunner.createCommandContext());
@@ -2355,7 +2234,7 @@ describe("native capture cleanup command", () => {
 				await expect(cleaner.locks.probe(paths.lock)).resolves.toBe("free");
 				const plan = await interruptDeletion(cleaner, copy.operation);
 				const pending = await captureState(paths.capture);
-				const entries = await sortedEntries(root.paths.operations);
+				const entries = operationKeys(root);
 				paused.resume();
 				const [outcome] = await finished;
 				assert.ok(outcome?.status === "rejected");
@@ -2371,7 +2250,7 @@ describe("native capture cleanup command", () => {
 					attempts: paused.attempts(),
 					errors,
 					capture: await captureState(paths.capture),
-					entries: await sortedEntries(root.paths.operations),
+					entries: operationKeys(root),
 					receipt: await cleanupReceipt(root, { ...plan, deletion: "pending" }),
 				}).toStrictEqual({
 					attempts: acquisition + 1,
@@ -2391,10 +2270,10 @@ describe("native capture cleanup command", () => {
 		{ phase: "fresh apply", payloadSlot: "files", prompts: 1 },
 		{ phase: "replay", payloadSlot: ".gc", prompts: 0, prepare: interruptDeletion },
 	] as const)("stops payload deletion after UI revocation on $phase", async ({ payloadSlot, prompts, prepare }) => {
-		const preflight = cleanupCompletionPreflight();
-		const { root, host, session, seed, notices, tui } = await fixture({ recordIo: preflight.io });
+		const barrier = pendingCleanupBarrier();
+		const { root, host, session, seed, notices, tui } = await fixture({ locks: barrier.locks });
 		const { copy, copied, paths, command } = await seed();
-		const initialEntries = await sortedEntries(root.paths.operations);
+		const initialEntries = operationKeys(root);
 		const branch = session.sessionManager.getBranch();
 		let plan: CaptureCleanupPlan | undefined = await prepare?.(root, copy.operation);
 		const before = await captureState(paths.capture);
@@ -2416,14 +2295,10 @@ describe("native capture cleanup command", () => {
 		await session.bindExtensions({ mode: "tui", uiContext: origin });
 		const ctx = session.extensionRunner.createCommandContext();
 		const admission = host.active().admitCaptureCleanup(ctx);
-		const preflights: { readonly reserve: string; readonly record: Buffer }[] = [];
 		const replacement = tui(() => assert.fail("Replay must not ask for approval"));
-		preflight.beforeOpen = async (reserve) => {
-			assert.ok(plan);
-			const { record } = root.operationPaths(plan.operation);
-			preflights.push({ reserve, record: await readFile(record) });
+		barrier.watch(root, () => {
 			session.extensionRunner.setUIContext(replacement, "tui");
-		};
+		});
 		const outcomes: (CaptureCleanupOutcome | undefined)[] = [];
 		await captureCleanupCommand(JSON.stringify({ copyOperationId: copy.operation.operationId }), ctx, () => ({
 			...admission,
@@ -2438,44 +2313,40 @@ describe("native capture cleanup command", () => {
 		}));
 		assert.ok(plan);
 		const pending = { ...plan, deletion: "pending" };
-		const { record } = root.operationPaths(plan.operation);
-		const reserve = join(dirname(record), `${basename(record, ".json")}.cleanup`);
+		const key = operationKeyDigest(plan.operation);
 		expect({
-			preflights: preflights.map((opened) => opened.reserve),
+			observed: barrier.observed,
 			aborted: admission.signal.aborted,
 			confirmations,
 			outcomes,
 			notices,
 			capture: await captureState(paths.capture),
-			entries: await sortedEntries(root.paths.operations),
+			entries: operationKeys(root),
 			receipt: await cleanupReceipt(root, pending),
 		}).toStrictEqual({
-			preflights: [reserve],
+			observed: [createEvidence(root, plan.operation)],
 			aborted: false,
 			confirmations: prompts,
 			outcomes: [{ receipt: pending, failure: new AuthoringAdmissionError("stale_runtime") }],
 			notices: [],
 			capture: before,
-			entries: [...initialEntries, basename(record), basename(reserve)].toSorted(),
+			entries: [...initialEntries, key].toSorted(),
 			receipt: pending,
 		});
-		await expect(readFile(record)).resolves.toStrictEqual(preflights[0]?.record);
 		await expect(payload()).resolves.toStrictEqual(beforePayload);
-		await expect(readFile(reserve)).resolves.toStrictEqual(Buffer.alloc(0));
 
-		delete preflight.beforeOpen;
 		await session.prompt(command());
 		const complete = { ...pending, deletion: "complete" };
 		expect({
 			notices,
 			capture: await captureState(paths.capture),
-			entries: await sortedEntries(root.paths.operations),
+			entries: operationKeys(root),
 			receipt: await cleanupReceipt(root, complete),
 			branch: session.sessionManager.getBranch(),
 		}).toStrictEqual({
 			notices: [{ message: JSON.stringify(complete, undefined, 2), type: "info" }],
 			capture: { ...before, entries: ["sealed.json"] },
-			entries: [...initialEntries, basename(record)].toSorted(),
+			entries: [...initialEntries, key].toSorted(),
 			receipt: complete,
 			branch,
 		});
@@ -2485,7 +2356,7 @@ describe("native capture cleanup command", () => {
 		const { root, session, seed, notices, tui } = await fixture();
 		const { copy, paths, command } = await seed(scope);
 		const plan = await interruptDeletion(root, copy.operation);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const before = await captureState(paths.capture);
 		let confirmations = 0;
 		await session.bindExtensions({
@@ -2500,7 +2371,7 @@ describe("native capture cleanup command", () => {
 			confirmations,
 			notices,
 			capture: await captureState(paths.capture),
-			entries: await sortedEntries(root.paths.operations),
+			entries: operationKeys(root),
 			receipt: await cleanupReceipt(root, { ...plan, deletion: "pending" }),
 		}).toStrictEqual({
 			confirmations: 0,
@@ -2519,7 +2390,7 @@ describe("native capture cleanup command", () => {
 	] as const)("does not retire the capture on $title", async ({ scope, extra, confirmations: expected }) => {
 		const { root, session, seed, tui } = await fixture();
 		const { paths, command } = await seed(scope);
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const before = await captureState(paths.capture);
 		let confirmations = 0;
 		await session.bindExtensions({
@@ -2532,7 +2403,7 @@ describe("native capture cleanup command", () => {
 		await session.prompt(command(extra));
 		expect({
 			confirmations,
-			operations: await sortedEntries(root.paths.operations),
+			operations: operationKeys(root),
 			capture: await captureState(paths.capture),
 		}).toStrictEqual({ confirmations: expected, operations: entries, capture: before });
 	});
@@ -2540,7 +2411,7 @@ describe("native capture cleanup command", () => {
 	it.each(["json", "rpc", "print"] as const)("rejects cleanup in %s mode", async (mode) => {
 		const { root, session, seed } = await fixture();
 		const { paths, command } = await seed();
-		const operations = await sortedEntries(root.paths.operations);
+		const operations = operationKeys(root);
 		const capture = await captureState(paths.capture);
 		const errors: unknown[] = [];
 		const branch = session.sessionManager.getBranch();
@@ -2552,7 +2423,7 @@ describe("native capture cleanup command", () => {
 		});
 		await session.prompt(command());
 		expect({
-			operations: await sortedEntries(root.paths.operations),
+			operations: operationKeys(root),
 			capture: await captureState(paths.capture),
 			branch: session.sessionManager.getBranch(),
 			errors,
@@ -2578,7 +2449,7 @@ describe("native capture cleanup command", () => {
 			.active()
 			.connect(UNPUBLISHED_INHERITANCE_CONSUMER)
 			.attach({ mode: "copy", ref: first.version.ref, feedback: "consumer" }, { operationId: copyOperationId });
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		let prompts = 0;
 		await session.bindExtensions({
 			mode: "tui",
@@ -2588,34 +2459,31 @@ describe("native capture cleanup command", () => {
 			}),
 		});
 		await session.prompt(`/artefacts cleanup capture ${JSON.stringify({ copyOperationId })}`);
-		expect({ prompts, entries: await sortedEntries(root.paths.operations), notices }).toStrictEqual({
+		expect({ prompts, entries: operationKeys(root), notices }).toStrictEqual({
 			prompts: 0,
 			entries,
 			notices: [{ message: "No eligible retired draft COPY capture in this store and session.", type: "error" }],
 		});
 	});
 
-	it.each(revocations)("does not tombstone if Pi $title after approval while intent is staged", async ({ revoke }) => {
-		const stage = intentStageClose();
-		const value = await fixture({ recordIo: stage.io });
+	it.each(revocations)("does not tombstone if Pi $title at the SQLite commit", async ({ revoke }) => {
+		const value = await fixture();
 		const { root, session, seed, notices, tui } = value;
 		const revoked: { drained?: Promise<void> } = {};
 		const { paths, command } = await seed();
-		const entries = await sortedEntries(root.paths.operations);
+		const entries = operationKeys(root);
 		const before = await captureState(paths.capture);
-		const origin = tui(() => {
-			stage.onClose = () => {
-				revoked.drained = revoke(value, () => {
-					session.extensionRunner.setUIContext({ ...origin }, "tui");
-				});
-			};
-			return Promise.resolve(true);
+		const origin = tui(() => Promise.resolve(true));
+		observeCleanupCommit(root, "installCaptureCleanup", () => {
+			revoked.drained = revoke(value, () => {
+				session.extensionRunner.setUIContext({ ...origin }, "tui");
+			});
 		});
 		await session.bindExtensions({ mode: "tui", uiContext: origin });
 		await session.prompt(command());
 		expect({
 			notices,
-			entries: await sortedEntries(root.paths.operations),
+			entries: operationKeys(root),
 			capture: await captureState(paths.capture),
 		}).toStrictEqual({
 			notices: [],

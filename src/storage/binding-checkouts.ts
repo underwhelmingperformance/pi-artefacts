@@ -14,7 +14,6 @@ import { draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, operationKeyDigest } from "../domain/storage-model.ts";
-import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
 import { errorCause } from "./errors.ts";
@@ -44,7 +43,6 @@ export interface BindingCheckoutGate {
 
 export interface BindingCheckoutOptions {
 	readonly operationLimits?: PublicationOperationLimits;
-	readonly recordIo?: AtomicFileIo;
 	readonly drafts?: DraftsOptions;
 }
 
@@ -79,7 +77,6 @@ export class BindingCheckouts {
 		this.#namespace = new PublicationNamespace(
 			root,
 			parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS),
-			options.recordIo,
 		);
 	}
 
@@ -155,7 +152,7 @@ export class BindingCheckouts {
 						return existing.state === "committed" ? complete(existing) : existing;
 					}
 					const binding = this.#requireBinding(input);
-					await this.#namespace.admit(input.operation, child, () => new BindingCheckoutConflictError("operation"));
+					await this.#namespace.admit(input.operation, child);
 					reserved = await this.#reservation(input, binding, child);
 					const record = await database.reserveCheckout(reserved);
 					this.#checkReservation(record, reserved);

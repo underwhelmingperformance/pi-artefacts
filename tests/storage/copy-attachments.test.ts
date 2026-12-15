@@ -34,7 +34,7 @@ describe("copy attachments", () => {
 				files: await readdir(root.paths.operations),
 			}).toStrictEqual({
 				record: await copyRecord(root, input),
-				admissions: [[record.operation, expect.any(Object), expect.any(Function)]],
+				admissions: [[record.operation, expect.any(Object)]],
 				files: before,
 			});
 		});

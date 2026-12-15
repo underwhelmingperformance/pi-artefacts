@@ -10,6 +10,15 @@ import { isUnsignedFileIdentityComponent } from "./runtime-lease.ts";
 import { operationKeyDigest, parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
 
+export class CaptureCleanupConflictError extends Error {
+	override readonly name = "CaptureCleanupConflictError";
+	readonly reason: "ineligible" | "operation" | "target" | "plan" | "competing-target";
+	constructor(reason: CaptureCleanupConflictError["reason"], options?: Readonly<ErrorOptions>) {
+		super("Cannot use capture cleanup evidence for this operation", options);
+		this.reason = reason;
+	}
+}
+
 export interface RetiredDraftCopy {
 	readonly inventory: CaptureInventory;
 	readonly digest: string;
@@ -99,15 +108,15 @@ interface CaptureCleanupCommit extends CaptureCleanupProposal {
 
 export interface PendingCaptureCleanup extends CaptureCleanupCommit {
 	readonly deletion: "pending";
-	readonly completionStage: string;
 }
 
 export type CaptureCleanupRecord = PendingCaptureCleanup | (CaptureCleanupCommit & { readonly deletion: "complete" });
 
-export function bindCaptureCleanupProposal(
-	{ copyDigest, proof, ...plan }: CaptureCleanupProposal,
-	completionStage: string,
-): PendingCaptureCleanup {
+export function bindCaptureCleanupProposal({
+	copyDigest,
+	proof,
+	...plan
+}: CaptureCleanupProposal): PendingCaptureCleanup {
 	return {
 		schemaVersion: 1,
 		kind: "capture-cleanup",
@@ -116,7 +125,6 @@ export function bindCaptureCleanupProposal(
 		deletion: "pending",
 		copyDigest,
 		proof,
-		completionStage,
 	};
 }
 
@@ -268,7 +276,7 @@ export function decodeCaptureCleanupRecord(
 	limits: FileInputLimits,
 ): CaptureCleanupRecord {
 	const required = [...planFields, "schemaVersion", "kind", "state", "deletion", "copyDigest", "proof"];
-	const fields = fixedDataFields(value, [required, [...required, "completionStage"]]);
+	const fields = fixedDataFields(value, [required]);
 	const plan = planFieldsOf(fields);
 	const deletion = fields.get("deletion");
 	if (
@@ -301,14 +309,6 @@ export function decodeCaptureCleanupRecord(
 	if (plan.digest !== captureCleanupDigest(plan, copyDigest, proof)) {
 		throw new InputValidationError("Capture cleanup digest disagrees with its evidence");
 	}
-	if (deletion === "pending") {
-		if (!fields.has("completionStage")) {
-			throw new InputValidationError("Pending capture cleanup requires a completion stage");
-		}
-		return bindCaptureCleanupProposal({ ...plan, copyDigest, proof }, sha256(fields.get("completionStage")));
-	}
-	if (fields.has("completionStage")) {
-		throw new InputValidationError("Only a pending cleanup can own a completion stage");
-	}
-	return { schemaVersion: 1, kind: "capture-cleanup", state: "committed", ...plan, deletion, copyDigest, proof };
+	const pending = bindCaptureCleanupProposal({ ...plan, copyDigest, proof });
+	return deletion === "pending" ? pending : { ...pending, deletion };
 }

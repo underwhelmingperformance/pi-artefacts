@@ -295,7 +295,6 @@ describe("live Pi reference authoring", () => {
 						operationId,
 					},
 					expect.any(Object),
-					expect.any(Function),
 				],
 			],
 			created: {

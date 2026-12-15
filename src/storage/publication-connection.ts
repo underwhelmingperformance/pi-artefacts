@@ -5,6 +5,7 @@ import { MessageChannel, Worker } from "node:worker_threads";
 
 import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
+import { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
 import { CopyAttachmentConflictError, decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
@@ -13,7 +14,7 @@ import { parsePublicationScope, PublicationConflictError } from "../domain/publi
 import { decodeReferenceAttachmentRecord, ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { ReferenceConflictError, ReferenceLimitError, referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import { decodeBindingSnapshot } from "../domain/storage-model.ts";
+import { decodeBindingSnapshot, parseOperationKey } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
@@ -23,12 +24,12 @@ import type { KernelLockProvider } from "./kernel-lock.ts";
 import type { ManagedDirectory } from "./managed-descendants.ts";
 import { acquireDirectoryLock } from "./managed-lock.ts";
 import { PublicationCursorError, PublicationPage } from "./publication-pages.ts";
-import { RetentionDeniedError } from "./publication-thread.ts";
+import { MutationDeniedError } from "./publication-thread.ts";
 import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
-import { parseReceiptScope } from "./sqlite-publications.ts";
+import { decodePendingCleanup, parseReceiptScope } from "./sqlite-publications.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError, VersionPage } from "./version-pages.ts";
 
@@ -41,25 +42,25 @@ type Authority = CommitAdmission & Pick<PublicationGate, "eligible" | "validate"
 
 type CreateAuthority = CommitAdmission & Pick<BindingCreateGate, "validate">;
 type ApprovalHandler =
-	| { readonly kind: "retention"; readonly requireAuthority: (() => void) | undefined }
+	| { readonly kind: "mutation"; readonly requireAuthority: (() => void) | undefined }
 	| { readonly kind: "create"; readonly gate: CreateAuthority }
 	| { readonly kind: "binding"; readonly gate: Authority };
 
 function revisionOf(handler: ApprovalHandler | undefined) {
-	return handler?.kind === "retention" ? undefined : handler?.gate.revision;
+	return handler?.kind === "mutation" ? undefined : handler?.gate.revision;
 }
 
 function approve(handler: ApprovalHandler, request: Approval, signal?: Readonly<AbortSignal>): boolean {
 	signal?.throwIfAborted();
-	if (handler.kind === "retention") {
-		if (request.status !== "retention") {
+	if (handler.kind === "mutation") {
+		if (request.status !== "mutation") {
 			return false;
 		}
 		handler.requireAuthority?.();
 		signal?.throwIfAborted();
 		return true;
 	}
-	if (request.status === "retention") {
+	if (request.status === "mutation") {
 		return false;
 	}
 	handler.gate.signal?.throwIfAborted();
@@ -70,8 +71,8 @@ function approve(handler: ApprovalHandler, request: Approval, signal?: Readonly<
 }
 
 function checkBranch(
-	handler: Exclude<ApprovalHandler, { kind: "retention" }>,
-	request: Exclude<Approval, { status: "retention" }>,
+	handler: Exclude<ApprovalHandler, { kind: "mutation" }>,
+	request: Exclude<Approval, { status: "mutation" }>,
 ): boolean {
 	if (handler.kind === "create") {
 		return request.status === "create" && handler.gate.validate(request.origin);
@@ -95,8 +96,11 @@ type Result<Method extends keyof Queries> = ReturnType<SqlitePublications[Method
 function failure(reply: DatabaseFailure, path: string): Error {
 	const { error, kind } = reply;
 	switch (kind) {
-		case "retention-denied": {
-			return new RetentionDeniedError();
+		case "cleanup-conflict": {
+			return new CaptureCleanupConflictError(reply.reason, { cause: error });
+		}
+		case "mutation-denied": {
+			return new MutationDeniedError();
 		}
 		case "reference-limit": {
 			return new ReferenceLimitError(reply.limit, reply.maximum);
@@ -242,14 +246,40 @@ class PublicationQueries {
 	retain(input: Queries["retain"]["args"][0], requireAuthority?: () => void): Promise<Result<"retain">> {
 		return this.#send<"retain">(() => ({
 			query: { method: "retain", args: [input] },
-			handler: { kind: "retention", requireAuthority },
+			handler: { kind: "mutation", requireAuthority },
 		}));
 	}
 
 	tombstone(input: Queries["tombstone"]["args"][0]): Promise<Result<"tombstone">> {
 		return this.#send<"tombstone">(() => ({
 			query: { method: "tombstone", args: [input] },
-			handler: { kind: "retention", requireAuthority: undefined },
+			handler: { kind: "mutation", requireAuthority: undefined },
+		}));
+	}
+
+	cleanupForTarget(target: Queries["cleanupForTarget"]["args"][0]): Promise<Result<"cleanupForTarget">> {
+		return this.#send<"cleanupForTarget">(() => ({
+			query: { method: "cleanupForTarget", args: [parseOperationKey(target)] },
+		}));
+	}
+
+	installCaptureCleanup(
+		input: Queries["installCaptureCleanup"]["args"][0],
+		requireAuthority?: () => void,
+	): Promise<Result<"installCaptureCleanup">> {
+		return this.#send<"installCaptureCleanup">(() => ({
+			query: { method: "installCaptureCleanup", args: [decodePendingCleanup(input, this.#limits)] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
+	completeCaptureCleanup(
+		input: Queries["completeCaptureCleanup"]["args"][0],
+		requireAuthority?: () => void,
+	): Promise<Result<"completeCaptureCleanup">> {
+		return this.#send<"completeCaptureCleanup">(() => ({
+			query: { method: "completeCaptureCleanup", args: [decodePendingCleanup(input, this.#limits)] },
+			handler: { kind: "mutation", requireAuthority },
 		}));
 	}
 
@@ -537,7 +567,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		});
 		port1.on("message", (reply: DatabaseResponse<Value>) => {
 			if (
-				reply.status === "retention" ||
+				reply.status === "mutation" ||
 				reply.status === "authorise" ||
 				reply.status === "predecessor" ||
 				reply.status === "create"
@@ -561,7 +591,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 				const cause = failure(reply, this.#path);
 				if (
 					denied &&
-					reply.kind !== "retention-denied" &&
+					reply.kind !== "mutation-denied" &&
 					reply.kind !== "generation" &&
 					reply.kind !== "checkout-binding" &&
 					reply.kind !== "create-origin" &&

@@ -60,7 +60,6 @@ import type { AppDataBackupIo, AppDataBackupReceipt } from "../storage/app-data-
 import { AppDataRemovalUncertainError, AppDataStore } from "../storage/app-data-store.ts";
 import type { AppDataRemovalResult, AppDataStoreOptions } from "../storage/app-data-store.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
-import type { AtomicFileIo } from "../storage/atomic-file-io.ts";
 import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
@@ -350,7 +349,6 @@ export interface PiAuthoringComposition {
 		readonly onDiagnostic?: () => void | Promise<void>;
 	};
 	readonly appDataInspection?: {
-		readonly recordIo?: AtomicFileIo;
 		readonly directoryIo?: ManagedDirectoryIo;
 	};
 }
@@ -386,7 +384,6 @@ function originActive(origin: CreateOrigin, branch: PiRegistryBranch): boolean {
 	);
 }
 
-// Pre-commit retries address the same staged intent and completion reserve by this key.
 function captureCleanupOperationKey(target: OperationKey): OperationKey {
 	const hash = createHash("sha256")
 		.update("pi-artefacts:native-capture-cleanup-operation:v1\0")
@@ -817,11 +814,8 @@ export class PiAuthoringRuntime {
 					consumerId: UNPUBLISHED_INHERITANCE_CONSUMER,
 					operationId: copyOperationId,
 				};
-				const { operationLimits, recordIo } = this.#createOptions;
-				const cleanup = new CaptureCleanup(root, {
-					...(operationLimits === undefined ? {} : { operationLimits }),
-					...(recordIo === undefined ? {} : { recordIo }),
-				});
+				const { operationLimits } = this.#createOptions;
+				const cleanup = new CaptureCleanup(root, operationLimits === undefined ? {} : { operationLimits });
 				const recovered = await cleanup.recover(target, requireOrigin, signal);
 				if (recovered !== undefined) {
 					return recovered;
@@ -1037,12 +1031,9 @@ export class PiAuthoringRuntime {
 		const { bindingId, expectedBindingGeneration, ref } = selection;
 		const root = await this.#root;
 		requireOrigin();
-		const inspectionIo = this.#composition.appDataInspection;
 		const namespace = new PublicationNamespace(
 			root,
 			this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-			inspectionIo?.recordIo,
-			inspectionIo?.directoryIo,
 		);
 		const projection = await root.run((scope) => {
 			requireOrigin();

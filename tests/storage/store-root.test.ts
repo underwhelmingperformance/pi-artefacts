@@ -798,7 +798,7 @@ describe("admitted store roots", () => {
 					lock: join(root.paths.locks, `artefact-${allocation.ref.artefactId}.lock`),
 				});
 				expect(root.operationPaths(key)).toStrictEqual(root.operationPaths({ ...key }));
-				expect(root.operationPaths(key).record).not.toBe(root.operationPaths({ ...key, sessionId: "other" }).record);
+				expect(root.operationPaths(key)).not.toStrictEqual(root.operationPaths({ ...key, sessionId: "other" }));
 			} finally {
 				await root.close();
 			}

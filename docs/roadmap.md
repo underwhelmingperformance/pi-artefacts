@@ -22,9 +22,10 @@ features. Each milestone can include several independently testable commits.
    Long Pi sessions no longer block private review. A fresh check still reads the whole transcript to detect duplicate
    entry IDs on other branches. Find a way to avoid that scan without losing the check. SQLite now records publication,
    creation, checkout and attachment operations. Tests cover crashes, concurrent writers, exact retries and growing
-   histories. Move retention and cleanup records into SQLite and remove the remaining lifetime limits. Model private
-   review and version placement explicitly. Demonstrate a local interactive chart, changing DOM, element annotation and
-   automated inspection in an ordinary browser. Verify enforceable isolation before enabling authored scripts.
+   histories. SQLite also records durable references, version tombstones and cleanup receipts. A temporary pin file
+   still tracks active uses. Remove remaining lifetime limits. Model private review and version placement explicitly.
+   Demonstrate a local interactive chart, changing DOM, element annotation and automated inspection in an ordinary
+   browser. Verify enforceable isolation before enabling authored scripts.
 5. **Independent architecture review**. Give fresh reviewers only the product requirements and working code once Pi,
    Effect ownership, SQLite publication and recovery, review and the interactive browser demonstration work together.
    Reconsider technology choices in light of the findings.

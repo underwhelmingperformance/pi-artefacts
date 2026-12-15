@@ -23,6 +23,14 @@ import {
 import type { BindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { bindingCreateOwner, BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import type { BindingCreateRecord } from "../domain/binding-create.ts";
+import {
+	CaptureCleanupConflictError,
+	captureCleanupPayloadLayout,
+	captureCleanupProofSlots,
+	decodeCaptureCleanupRecord,
+	retiredDraftCopy,
+} from "../domain/capture-cleanup.ts";
+import type { CaptureCleanupRecord, PendingCaptureCleanup } from "../domain/capture-cleanup.ts";
 import { compareCapturePaths, parseCaptureInventory } from "../domain/capture-inventory.ts";
 import {
 	copyAttachmentOwner,
@@ -63,10 +71,15 @@ import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.t
 import type { DurableReference } from "../domain/retained-reference.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
-import { decodeBindingSnapshot, decodeStorageIdentity, operationKeyDigest } from "../domain/storage-model.ts";
+import {
+	decodeBindingSnapshot,
+	decodeStorageIdentity,
+	operationKeyDigest,
+	parseOperationKey,
+} from "../domain/storage-model.ts";
 import type { AllocationClaim, OperationKey, PublicationEvidence, StorageIdentity } from "../domain/storage-model.ts";
 import { bindingChange, isCopyAttachment, isReferenceAttachment } from "../domain/stored-operation.ts";
-import type { BindingChange } from "../domain/stored-operation.ts";
+import type { BindingChange, StoredOperation } from "../domain/stored-operation.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
@@ -113,10 +126,9 @@ export type ProposedPublication = Pick<
 
 type Creation = BindingCreateRecord | CopyAttachmentRecord;
 type NewBinding = Creation | ReferenceAttachmentRecord;
-type Receipt = StoredPublicationRecord | BindingCheckoutRecord | NewBinding;
 
 interface StoredReceipt {
-	readonly record: Receipt;
+	readonly record: StoredOperation;
 	readonly bytes: number;
 }
 
@@ -145,7 +157,10 @@ const schema = `
 		store_id TEXT AS (json_extract(receipt, '$.operation.storageId')) NOT NULL REFERENCES store(id),
 		session_id TEXT AS (json_extract(receipt, '$.operation.sessionId')) NOT NULL,
 		consumer_id TEXT AS (json_extract(receipt, '$.operation.consumerId')) NOT NULL,
-		kind TEXT AS (json_extract(receipt, '$.kind')) NOT NULL CHECK (kind IN ('publish', 'checkout', 'create', 'attach')),
+		kind TEXT AS (json_extract(receipt, '$.kind')) NOT NULL
+			CHECK (kind IN ('publish', 'checkout', 'create', 'attach', 'capture-cleanup')),
+		cleanup_target TEXT AS (json_extract(receipt, '$.target.operationId'))
+			CHECK ((cleanup_target IS NOT NULL) = (kind = 'capture-cleanup')),
 		artefact TEXT AS (CASE
 			WHEN kind = 'publish' THEN json_extract(receipt, '$.result.version.ref.artefactId')
 			WHEN kind = 'create' OR (kind = 'attach' AND json_extract(receipt, '$.request.mode') = 'copy')
@@ -155,18 +170,19 @@ const schema = `
 		binding TEXT AS (CASE
 			WHEN kind IN ('create', 'attach') THEN json_extract(receipt, '$.result.binding.id')
 			ELSE json_extract(receipt, '$.origin.bindingId')
-		END) NOT NULL,
+		END) CHECK ((binding IS NULL) = (kind = 'capture-cleanup')),
 		generation TEXT AS (json_extract(receipt, '$.origin.bindingGeneration'))
-			CHECK ((generation IS NULL) = (kind IN ('create', 'attach'))),
+			CHECK ((generation IS NULL) = (kind IN ('create', 'attach', 'capture-cleanup'))),
 		successor TEXT AS (CASE kind
 			WHEN 'publish' THEN json_extract(receipt, '$.result.successorBinding.generation')
 			ELSE json_extract(receipt, '$.result.binding.generation')
-		END) NOT NULL,
+		END) CHECK ((successor IS NULL) = (kind = 'capture-cleanup')),
 		source_draft TEXT AS (CASE kind
 			WHEN 'publish' THEN json_extract(receipt, '$.binding.draft.id')
 			WHEN 'checkout' THEN json_extract(receipt, '$.expectedBinding.draft.id')
 		END),
-		new_draft TEXT AS (json_extract(receipt, '$.result.binding.draft.id')) CHECK ((new_draft IS NULL) = (kind = 'publish')),
+		new_draft TEXT AS (json_extract(receipt, '$.result.binding.draft.id'))
+			CHECK ((new_draft IS NULL) = (kind IN ('publish', 'capture-cleanup'))),
 		state TEXT AS (json_extract(receipt, '$.state')) NOT NULL
 			CHECK (state IN ('draft-reserved', 'reserved', 'capturing', 'failed', 'draft-failed', 'committed')),
 		status TEXT AS (CASE
@@ -178,12 +194,15 @@ const schema = `
 			WHEN 'publish' THEN artefact IS NOT NULL AND version IS NOT NULL
 			WHEN 'create' THEN artefact IS NOT NULL AND version IS NULL AND state IN ('reserved', 'committed')
 			WHEN 'attach' THEN version IS NULL AND state IN ('reserved', 'committed')
+			WHEN 'capture-cleanup' THEN artefact IS NULL AND version IS NULL AND state = 'committed'
 			WHEN 'checkout' THEN artefact IS NULL AND version IS NULL AND state IN ('reserved', 'committed')
 		END),
 		UNIQUE (successor),
 		UNIQUE (new_draft)
 	) STRICT;
 	CREATE VIEW IF NOT EXISTS publication AS SELECT * FROM operation WHERE kind = 'publish';
+	CREATE UNIQUE INDEX IF NOT EXISTS cleanup_by_target ON operation(session_id, consumer_id, cleanup_target)
+		WHERE kind = 'capture-cleanup';
 	CREATE UNIQUE INDEX IF NOT EXISTS reserved_version ON operation(artefact, version);
 	CREATE UNIQUE INDEX IF NOT EXISTS created_binding ON operation(binding) WHERE kind IN ('create', 'attach');
 	CREATE UNIQUE INDEX IF NOT EXISTS created_artefact ON operation(artefact) WHERE kind IN ('create', 'attach');
@@ -195,9 +214,12 @@ const schema = `
 	END;
 	CREATE INDEX IF NOT EXISTS published_version ON operation(artefact, version)
 		WHERE kind = 'publish' AND state = 'committed';
-	CREATE INDEX IF NOT EXISTS operation_scope ON operation(session_id, consumer_id, operation_key);
-	CREATE INDEX IF NOT EXISTS operation_session ON operation(session_id, operation_key);
-	CREATE INDEX IF NOT EXISTS committed_session ON operation(session_id, operation_key) WHERE state = 'committed';
+	CREATE INDEX IF NOT EXISTS operation_scope ON operation(session_id, consumer_id, operation_key)
+		WHERE kind <> 'capture-cleanup';
+	CREATE INDEX IF NOT EXISTS operation_session ON operation(session_id, operation_key)
+		WHERE kind <> 'capture-cleanup';
+	CREATE INDEX IF NOT EXISTS committed_session ON operation(session_id, operation_key)
+		WHERE state = 'committed' AND kind <> 'capture-cleanup';
 	CREATE INDEX IF NOT EXISTS publication_scope ON operation(session_id, consumer_id, operation_key)
 		WHERE kind = 'publish';
 	CREATE INDEX IF NOT EXISTS publication_status ON operation(session_id, consumer_id, status, operation_key)
@@ -223,10 +245,10 @@ const schema = `
 	CREATE INDEX IF NOT EXISTS operation_binding ON operation(binding, generation, state, operation_key);
 	CREATE TRIGGER IF NOT EXISTS preserve_reservation BEFORE UPDATE ON operation
 	WHEN (OLD.operation_key, OLD.kind, OLD.session_id, OLD.consumer_id, OLD.artefact, OLD.version,
-	      OLD.binding, OLD.generation, OLD.successor, OLD.source_draft, OLD.new_draft)
+	      OLD.binding, OLD.generation, OLD.successor, OLD.source_draft, OLD.new_draft, OLD.cleanup_target)
 	     IS NOT
 	     (NEW.operation_key, NEW.kind, NEW.session_id, NEW.consumer_id, NEW.artefact, NEW.version,
-	      NEW.binding, NEW.generation, NEW.successor, NEW.source_draft, NEW.new_draft)
+	      NEW.binding, NEW.generation, NEW.successor, NEW.source_draft, NEW.new_draft, NEW.cleanup_target)
 	     OR (OLD.status <> 'pending' AND OLD.state <> NEW.state)
 	BEGIN
 		SELECT RAISE(ABORT, 'Cannot change a reservation identity or reverse a terminal outcome');
@@ -261,6 +283,14 @@ export function parseReceiptScope(value: unknown): ReceiptScope | undefined {
 
 function invalid(message: string): never {
 	throw new StorageRecordError("SQLite publication", new InputValidationError(message));
+}
+
+export function decodePendingCleanup(value: unknown, limits: FileInputLimits): PendingCaptureCleanup {
+	const record = decodeCaptureCleanupRecord(value, undefined, limits);
+	if (record.deletion !== "pending") {
+		return invalid("Expected a pending cleanup intent");
+	}
+	return record;
 }
 
 function bindingConflict(record: NewBinding, kind: "operation" | "origin"): Error {
@@ -423,7 +453,7 @@ export class SqlitePublications {
 		return operationKeyDigest(operation);
 	}
 
-	#decode(row: Row): Receipt {
+	#decode(row: Row): StoredOperation {
 		const text = row["receipt"];
 		if (typeof text !== "string") {
 			return invalid("Missing operation receipt");
@@ -433,6 +463,9 @@ export class SqlitePublications {
 		}
 		const value: unknown = JSON.parse(text);
 		const record = this.#receipt(value);
+		if (record.kind === "capture-cleanup" && JSON.stringify(record) !== text) {
+			return invalid("Unexpected encoding for a capture cleanup receipt");
+		}
 		if (this.#key(record.operation) !== row["operation_key"]) {
 			return invalid("Operation identity changed");
 		}
@@ -442,8 +475,15 @@ export class SqlitePublications {
 		return record;
 	}
 
-	#receipt(value: unknown): Receipt {
+	#receipt(value: unknown): StoredOperation {
 		if (typeof value === "object" && value !== null && "kind" in value) {
+			if (value.kind === "capture-cleanup") {
+				try {
+					return decodeCaptureCleanupRecord(value, undefined, this.#limits);
+				} catch (error) {
+					throw new StorageRecordError("capture cleanup", errorCause(error));
+				}
+			}
 			if (value.kind === "checkout") {
 				return decodeBindingCheckoutRecord(value);
 			}
@@ -507,7 +547,7 @@ export class SqlitePublications {
 			return undefined;
 		}
 		const issuer = this.#decode(row);
-		if (issuer.kind === "publish" || issuer.state !== "committed") {
+		if (issuer.kind === "publish" || issuer.kind === "capture-cleanup" || issuer.state !== "committed") {
 			return invalid("The draft has no committed owner");
 		}
 		return issuer;
@@ -542,15 +582,22 @@ export class SqlitePublications {
 		}
 	}
 
-	read(operation: OperationKey): Receipt | undefined {
+	read(operation: OperationKey): StoredOperation | undefined {
 		const row = this.#database
 			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ?")
 			.get(this.#key(operation));
 		return row && this.#checkedReceipt(row);
 	}
 
-	#checkedReceipt(row: Row): Receipt {
+	#checkedReceipt(row: Row): StoredOperation {
 		const record = this.#decode(row);
+		if (record.kind === "capture-cleanup") {
+			try {
+				this.#requireCleanupTarget(record);
+			} catch (error) {
+				throw new StorageRecordError("capture cleanup", errorCause(error));
+			}
+		}
 		if (record.kind === "publish" && record.state === "committed") {
 			this.#history(committed(record));
 		}
@@ -561,6 +608,92 @@ export class SqlitePublications {
 			this.#requireAttachmentSource(record);
 		}
 		return record;
+	}
+
+	cleanupForTarget(input: OperationKey): CaptureCleanupRecord | undefined {
+		const target = parseOperationKey(input);
+		this.#key(target);
+		const row = this.#database
+			.prepare(`
+				SELECT operation_key, receipt, checksum FROM operation
+				WHERE kind = 'capture-cleanup' AND session_id = ? AND consumer_id = ? AND cleanup_target = ?
+			`)
+			.get(target.sessionId, target.consumerId, target.operationId);
+		if (!row) {
+			return undefined;
+		}
+		const record = this.#checkedReceipt(row);
+		if (record.kind !== "capture-cleanup" || !isDeepStrictEqual(record.target, target)) {
+			return invalid("Capture cleanup disagrees with its target");
+		}
+		return record;
+	}
+
+	#requireCleanupTarget(record: CaptureCleanupRecord): void {
+		const row = this.#database
+			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ? AND kind = 'attach'")
+			.get(this.#key(record.target));
+		const copy = row && this.#decode(row);
+		const retired = copy && isCopyAttachment(copy) ? retiredDraftCopy(copy) : undefined;
+		if (!retired) {
+			throw new CaptureCleanupConflictError("ineligible");
+		}
+		if (
+			record.copyDigest !== retired.digest ||
+			record.captureDigest !== retired.inventory.digest ||
+			record.bytes !== retired.inventory.totalBytes ||
+			captureCleanupProofSlots(record.proof) !== captureCleanupPayloadLayout(retired.inventory).slots
+		) {
+			throw new CaptureCleanupConflictError("target");
+		}
+	}
+
+	#existingCleanup(expected: PendingCaptureCleanup): CaptureCleanupRecord | undefined {
+		const current = this.read(expected.operation);
+		if (!current) {
+			return undefined;
+		}
+		if (
+			current.kind !== "capture-cleanup" ||
+			!isDeepStrictEqual(current, { ...expected, deletion: current.deletion })
+		) {
+			throw new CaptureCleanupConflictError("operation");
+		}
+		return current;
+	}
+
+	installCaptureCleanup(input: PendingCaptureCleanup, requireAuthority: () => void): CaptureCleanupRecord {
+		const pending = decodePendingCleanup(input, this.#limits);
+		return this.#transaction("publish", () => {
+			const current = this.#existingCleanup(pending);
+			if (current) {
+				return current;
+			}
+			this.#requireCleanupTarget(pending);
+			if (this.cleanupForTarget(pending.target)) {
+				throw new CaptureCleanupConflictError("competing-target");
+			}
+			this.#insert(pending);
+			requireAuthority();
+			return pending;
+		});
+	}
+
+	completeCaptureCleanup(input: PendingCaptureCleanup, requireAuthority: () => void): CaptureCleanupRecord {
+		const pending = decodePendingCleanup(input, this.#limits);
+		return this.#transaction("publish", () => {
+			const current = this.#existingCleanup(pending);
+			if (!current) {
+				throw new CaptureCleanupConflictError("operation");
+			}
+			if (current.deletion === "complete") {
+				return current;
+			}
+			const complete = { ...current, deletion: "complete" } as const;
+			this.#update(current, complete);
+			requireAuthority();
+			return complete;
+		});
 	}
 
 	bindingCreation(sessionId: string, binding: BindingId): Creation | undefined {
@@ -582,7 +715,12 @@ export class SqlitePublications {
 	}
 
 	bindingChanges(sessionId: string, limit: number, after?: string): Page<BindingChange> {
-		return this.#receiptPage(limit, after, { sessionId }, "committed", bindingChange);
+		return this.#receiptPage(limit, after, { sessionId }, "committed", (record) => {
+			if (record.kind === "capture-cleanup") {
+				return invalid("Capture cleanup cannot change a binding");
+			}
+			return bindingChange(record);
+		});
 	}
 
 	receipts(limit: number, after?: string, scope?: ReceiptScope): Page<StoredReceipt> {
@@ -594,7 +732,7 @@ export class SqlitePublications {
 		after: string | undefined,
 		scope: ReceiptScope | undefined,
 		selection: "all" | "committed",
-		project: (record: Receipt, bytes: number) => Item,
+		project: (record: StoredOperation, bytes: number) => Item,
 	): Page<Item> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
 			throw new InputValidationError("Invalid receipt page limit");
@@ -606,7 +744,7 @@ export class SqlitePublications {
 		const conditions = ["operation_key > ?"];
 		const parameters = [after ?? ""];
 		if (filter) {
-			conditions.push("session_id = ?");
+			conditions.push("session_id = ?", "kind <> 'capture-cleanup'");
 			parameters.push(filter.sessionId);
 		}
 		if (filter?.consumerId !== undefined) {
@@ -730,6 +868,9 @@ export class SqlitePublications {
 				return invalid("The source binding has no committed generation");
 			}
 			const receipt = this.#decode(issued);
+			if (receipt.kind === "capture-cleanup") {
+				return invalid("Capture cleanup cannot issue a generation");
+			}
 			const original = receipt.kind === "publish" ? receipt.result.successorBinding : receipt.result.binding;
 			if (!isDeepStrictEqual(original, binding)) {
 				invalid("The source binding disagrees with its committed generation");
@@ -750,7 +891,7 @@ export class SqlitePublications {
 		}
 	}
 
-	#insert(record: Receipt): void {
+	#insert(record: StoredOperation): void {
 		if (record.kind === "publish" || record.kind === "checkout") {
 			this.#requireSource(record.kind === "publish" ? record.binding : record.expectedBinding);
 		}
@@ -778,7 +919,7 @@ export class SqlitePublications {
 
 	#reserveBinding<Reservation extends NewBinding>(
 		record: Reservation,
-		matches: (candidate: Receipt) => candidate is Reservation,
+		matches: (candidate: StoredOperation) => candidate is Reservation,
 	): Reservation {
 		return this.#transaction("write", () => {
 			if (record.state !== "reserved") {
@@ -962,7 +1103,7 @@ export class SqlitePublications {
 		return next;
 	}
 
-	#update(current: Receipt, next: Receipt): void {
+	#update(current: StoredOperation, next: StoredOperation): void {
 		const text = JSON.stringify(next);
 		const result = this.#database
 			.prepare(`
@@ -971,6 +1112,9 @@ export class SqlitePublications {
 			`)
 			.run(text, checksum(text), this.#key(current.operation), current.state);
 		if (result.changes !== 1) {
+			if (current.kind === "capture-cleanup") {
+				throw new CaptureCleanupConflictError("operation");
+			}
 			if (current.kind === "create" || current.kind === "attach") {
 				throw bindingConflict(current, "operation");
 			}
@@ -1086,8 +1230,8 @@ export class SqlitePublications {
 			.iterate(binding.id, binding.generation, after);
 		for (const row of advances) {
 			const record = this.#checkedReceipt(row);
-			if (record.kind === "create" || record.kind === "attach") {
-				invalid("Binding creation cannot consume a generation");
+			if (record.kind !== "publish" && record.kind !== "checkout") {
+				invalid("Expected a publication or checkout to consume a generation");
 			}
 			const { operation, origin } = record;
 			yield { operation, origin };

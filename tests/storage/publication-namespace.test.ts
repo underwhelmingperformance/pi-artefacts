@@ -12,8 +12,7 @@ import { BindingOperationReads } from "../../src/service/binding-operation-reads
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { ManagedLockEvidenceUnavailableError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
-import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
+import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
@@ -112,61 +111,72 @@ function observeAdvances(root: StoreRoot, afterRead: () => Promise<void> | void)
 	});
 }
 
-function pauseDirectoryMetadata(turn: number) {
+function pauseReceiptPage(root: StoreRoot) {
 	const paused = Promise.withResolvers<void>();
 	const resume = Promise.withResolvers<void>();
-	const reads: string[] = [];
-	let drained = false;
-	const io = {
-		...nodeManagedDirectoryIo,
-		lstat: async (path: string) => {
-			reads.push(path);
-			const atBarrier = reads.length === turn;
-			const result = await nodeManagedDirectoryIo.lstat(path);
-			if (atBarrier) {
+	const cursors: (string | undefined)[] = [];
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const receipts = queries.receipts.bind(queries);
+		queries.receipts = async (_limit, cursor, filter) => {
+			cursors.push(cursor);
+			const page = await receipts(1, cursor, filter);
+			if (page.nextCursor !== undefined) {
 				paused.resolve();
 				await resume.promise;
-				drained = true;
 			}
-			return result;
-		},
-	};
-	return { io, reads, paused, resume, drained: () => drained };
+			return page;
+		};
+		return queries;
+	});
+	onTestFinished(() => {
+		spy.mockRestore();
+	});
+	return { paused, resume, cursors };
 }
 
-describe("publication namespace readName", () => {
-	it.each([
-		{ phase: "first metadata read", turn: 1 },
-		{ phase: "operations parent verification", turn: 3 },
-		{ phase: "operations directory probe", turn: 4 },
-	])("drains $phase without starting the next read after cancellation", async ({ turn }) => {
-		await withReferenceStore(async (root) => {
-			const operation = referenceOperation(root);
-			const paths = root.operationPaths(operation);
-			const { io, reads, paused, resume, drained } = pauseDirectoryMetadata(turn);
-			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, undefined, io);
-			const controller = new AbortController();
-			const cancellation = new Error("Cancelled during operations directory admission");
-			const lock = await root.locks.acquire(paths.lock);
-			const pending = Promise.allSettled([
-				lock.run(() => namespace.readName(basename(paths.record), operation, controller.signal)),
-			]);
-			try {
-				await expect(Promise.race([paused.promise.then(() => "paused"), pending])).resolves.toBe("paused");
-				controller.abort(cancellation);
-				expect(drained()).toBe(false);
-			} finally {
-				resume.resolve();
-				await pending;
-				await lock.close();
-			}
-			expect({ outcome: await pending, reads, drained: drained() }).toStrictEqual({
-				outcome: [{ status: "rejected", reason: cancellation }],
-				reads: [root.path, root.path, root.path, root.paths.operations].slice(0, turn),
-				drained: true,
+describe("publication namespace receipt pages", () => {
+	it.each(["authoring", "usage"] as const)(
+		"drains a cancelled %s query without visiting or fetching more receipts",
+		async (kind) => {
+			await withReferenceStore(async (root) => {
+				await createBinding(root);
+				await createBinding(root);
+				const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+				const { paused, resume, cursors } = pauseReceiptPage(root);
+				const controller = new AbortController();
+				const cancellation = new Error("Cancelled while reading operation receipts");
+				const visited: unknown[] = [];
+				const visit = (item: unknown) => {
+					visited.push(item);
+				};
+				const path = join(root.paths.locks, "operations.lock");
+				const queries = {
+					usage: (scope: LockScope) => namespace.visitReceipts(scope, visit),
+					authoring: (scope: LockScope) => namespace.visitAuthoring(scope, { sessionId: "session" }, visit),
+				};
+				const { signal } = controller;
+				const pending = Promise.allSettled([
+					root.run(() => new KernelLocks().withLock(path, { signal }, queries[kind]), signal),
+				]);
+				try {
+					await expect(Promise.race([paused.promise.then(() => "paused"), pending])).resolves.toBe("paused");
+					controller.abort(cancellation);
+					await expect(root.locks.probe(path)).resolves.toBe("held");
+				} finally {
+					resume.resolve();
+					await pending;
+				}
+				expect({ outcome: await pending, cursors, visited, released: await root.locks.probe(path) }).toStrictEqual({
+					outcome: [{ status: "rejected", reason: cancellation }],
+					cursors: [undefined],
+					visited: [],
+					released: "free",
+				});
 			});
-		});
-	});
+		},
+	);
 });
 
 describe("publication namespace binding advance presentation", () => {

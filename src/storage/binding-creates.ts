@@ -17,7 +17,6 @@ import type {
 import { draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
-import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
 import { errorCause } from "./errors.ts";
@@ -46,7 +45,6 @@ export interface BindingCreateGate {
 
 export interface BindingCreateOptions {
 	readonly operationLimits?: PublicationOperationLimits;
-	readonly recordIo?: AtomicFileIo;
 	readonly drafts?: DraftsOptions;
 }
 
@@ -80,7 +78,6 @@ export class BindingCreates {
 		this.#namespace = new PublicationNamespace(
 			root,
 			parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS),
-			options.recordIo,
 		);
 	}
 
@@ -191,7 +188,7 @@ export class BindingCreates {
 						return existing.state === "committed" ? complete(existing) : existing;
 					}
 					requireOrigin(input.origin);
-					await this.#namespace.admit(input.operation, child, () => new BindingCreateConflictError("operation"));
+					await this.#namespace.admit(input.operation, child);
 					reserved = this.#reservation(input);
 					const record = await database.reserveCreate(reserved);
 					this.#checkReservation(record, reserved);

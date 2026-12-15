@@ -131,11 +131,10 @@ count captures, temporary siblings or other metadata. Session scope uses each re
 Workspace scope uses the linked artefact's checked birth workspace, from the committed publication or creation record.
 For example, a later publication made from workspace B on an artefact born in workspace A counts for A, not B. A capture
 cleanup intent uses the birth workspace of its checked committed draft-source COPY destination, not that of the source
-draft. This does not infer the operation's original workspace. Usage requires cleanup journals to specify the exact
-active store root and allows only one cleanup journal per target, even if the COPY journal is absent. Global scope
-counts every checked canonical record and reports `unassignedOperationJournalBytes` as the subset with no checked
-artefact provenance (for example, a creation reservation without a committed artefact or a cleanup intent whose target
-journal is absent). The unassigned field is zero outside global scope. Unreadable, corrupt or contradictory evidence
+draft. This does not infer the operation's original workspace. Each cleanup receipt identifies the store root and the
+committed COPY. A unique index prevents a second cleanup for the same target. Global scope reports
+`unassignedOperationJournalBytes` for records without checked artefact provenance, such as a creation reservation before
+the artefact exists. The unassigned field is zero outside global scope. Unreadable, corrupt or contradictory evidence
 fails the report; it is not treated as unassigned.
 
 `checkedAppDataStateBytes` sums the exact logical bytes of checked canonical application data JSON, including operation
@@ -543,27 +542,21 @@ Cleanup requires filesystem-reported birth times for the store root and every ch
 backend requires glibc's `libc.so.6` with the `statx` symbol, and `statx` must report `STATX_BTIME`. On macOS, the
 filesystem must return the creation-time attribute. A supported store profile does not guarantee these prerequisites. If
 the backend is unavailable or cannot prove a required birth time, cleanup fails with
-`CaptureCleanupBirthTimeUnavailableError`. This error can be reported directly or preserved in the cause chain of a
-storage failure such as `AtomicFileError`. When the native backend itself fails, its error is the birth-time error's
-cause. If intent has already committed, the failure accompanies the receipt. Store admission does not establish that
-cleanup is available.
+`CaptureCleanupBirthTimeUnavailableError`. The error includes the original cause when the native backend fails. If
+intent has already committed, the failure accompanies the receipt. Store admission does not establish that cleanup is
+available.
 
-The pending cleanup record, including its physical identities, must fit the configured operation record byte limit. With
-larger custom file or path budgets, a COPY can succeed but cleanup planning can reject its proof as too large.
+The pending and completed receipts must each fit the configured operation record byte limit. A COPY with larger custom
+file or path budgets can succeed even if the cleanup proof would exceed that limit.
 
-Every pending cleanup record binds an empty private completion reserve named `<operation digest>.cleanup` before any
-payload removal. The reserve is separate from the journal and does not affect publication cursors. Replay verifies the
-binding on the opened file and reconstructs the completion record after verifying payload removal. An interrupted write
-to the bound file can be retried without confirmation. These checks coordinate cooperating store writers; they do not
-isolate the store from privileged or non-cooperating writers.
+After confirmation, the worker checks the original COPY and commits a pending receipt in SQLite. The receipt includes
+the identities of the files and directories that the user approved for removal. Cleanup checks those identities as it
+moves and deletes the payload. A second transaction marks the receipt complete.
 
-Before the pending record is committed, an exact initial stage still needs fresh approval. A reserve without an intent
-stage, or an incomplete or unrelated stage, is preserved and blocks that operation without removing any payload or
-returning a committed receipt.
-
-If cancellation arrives during apply's locked target read, apply still checks its own record for an exact replay before
-stopping. A matching pending or complete receipt is returned with the cancellation error; cancellation does not start an
-unrelated journal scan or further mutation.
+If Pi stops before the first transaction commits, the next attempt requires fresh confirmation. After that commit,
+retrying the same target resumes the approved deletion. When applying a confirmed plan, Pi checks for an existing
+receipt even if cancellation arrives during the locked target read. Pi returns any matching receipt with the
+cancellation error. Recovery rechecks branch access before returning a receipt.
 
 ## Private review drafts
 

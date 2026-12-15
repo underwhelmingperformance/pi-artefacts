@@ -2,6 +2,7 @@ import type { MessagePort } from "node:worker_threads";
 
 import type { BindingSnapshot, OperationOrigin, VersionRef } from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
+import type { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
 import type { InputLimit } from "../domain/input-errors.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
 import type { PublicationConflictError } from "../domain/publication.ts";
@@ -11,10 +12,10 @@ import type { CommittedPredecessor } from "./publication-namespace.ts";
 import type { ReferenceProtectionError } from "./reference-protection.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
 
-export class RetentionDeniedError extends Error {
-	override readonly name = "RetentionDeniedError";
+export class MutationDeniedError extends Error {
+	override readonly name = "MutationDeniedError";
 	constructor() {
-		super("The store declined the retention change");
+		super("The store declined the mutation");
 	}
 }
 
@@ -27,6 +28,8 @@ export type Queries = {
 			| "commitCreate"
 			| "commitReference"
 			| "commitCopy"
+			| "installCaptureCleanup"
+			| "completeCaptureCleanup"
 			| "retain"
 			| "tombstone"
 			? readonly [Parameters<SqlitePublications[Method]>[0]]
@@ -50,12 +53,18 @@ export type DatabaseRequest =
 	| { readonly close: true };
 
 export type Approval =
-	| { readonly status: "retention" }
+	| { readonly status: "mutation" }
 	| { readonly status: "create"; readonly origin: CreateOrigin }
 	| { readonly status: "predecessor"; readonly candidate: CommittedPredecessor }
 	| { readonly status: "authorise"; readonly binding: BindingSnapshot; readonly origin: OperationOrigin };
 
 export type DatabaseFailure =
+	| {
+			readonly status: "failed";
+			readonly kind: "cleanup-conflict";
+			readonly reason: CaptureCleanupConflictError["reason"];
+			readonly error: Readonly<Error>;
+	  }
 	| {
 			readonly status: "failed";
 			readonly kind: "reference-conflict";
@@ -107,7 +116,7 @@ export type DatabaseFailure =
 			readonly status: "failed";
 			readonly error: Readonly<Error>;
 			readonly kind:
-				| "retention-denied"
+				| "mutation-denied"
 				| "checkout-operation"
 				| "checkout-binding"
 				| "create-operation"

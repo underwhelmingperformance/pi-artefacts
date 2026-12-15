@@ -4,14 +4,12 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import type { ArtefactId, ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
 import { checkoutOwner } from "../domain/binding-checkout.ts";
 import { bindingCreateOwner } from "../domain/binding-create.ts";
-import { captureCleanupPayloadLayout, captureCleanupProofSlots, retiredDraftCopy } from "../domain/capture-cleanup.ts";
 import type { CaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import { copyAttachmentOwner } from "../domain/copy-attachment.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationFields } from "../domain/publication.ts";
 import { attachmentOwner } from "../domain/reference-attachment.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
-import { operationKeyDigest } from "../domain/storage-model.ts";
 import { isCopyAttachment, isReferenceAttachment } from "../domain/stored-operation.ts";
 import type { StoredOperation } from "../domain/stored-operation.ts";
 import {
@@ -327,29 +325,13 @@ interface CatalogueUsageInventoryConsumer {
 	readonly operationUsage: (sessionId: string, bytes: number, workspaceId: string | undefined) => void;
 }
 
-export async function catalogueInventoryExists(
-	root: StoreRoot,
-	namespace: PublicationNamespace,
-	scope: LockScope,
-): Promise<boolean> {
+export async function catalogueInventoryExists(root: StoreRoot, scope: LockScope): Promise<boolean> {
 	requireInventoryActive(root, scope);
-	if (await PublicationConnection.exists(root.managedDirectory("database"))) {
-		const { items } = await root.publications(scope).receipts(1);
-		if (items.length > 0) {
-			return true;
-		}
+	if (!(await PublicationConnection.exists(root.managedDirectory("database")))) {
+		return false;
 	}
-	return hasCleanupReceipt(root, namespace, scope);
-}
-
-async function hasCleanupReceipt(root: StoreRoot, namespace: PublicationNamespace, scope: LockScope): Promise<boolean> {
-	const directory = await namespace.directory();
-	let exists = false;
-	await directory.inspectEntries(Number.MAX_SAFE_INTEGER, (name) => {
-		requireInventoryActive(root, scope);
-		exists ||= /^[a-f\d]{64}\.json$/u.test(name);
-	});
-	return exists;
+	const { items } = await root.publications(scope).receipts(1);
+	return items.length > 0;
 }
 
 function requiredPublishedRefs(record: StoredOperation): readonly (VersionRef | undefined)[] {
@@ -362,32 +344,12 @@ function requiredPublishedRefs(record: StoredOperation): readonly (VersionRef | 
 	return record.kind === "publish" ? [record.binding.selectedVersion] : [];
 }
 
-async function cleanupWorkspace(
-	namespace: PublicationNamespace,
-	record: CaptureCleanupRecord,
-	scope: LockScope,
-): Promise<string | undefined> {
-	const target = await namespace.read(record.target, scope);
-	if (!target) {
-		return undefined;
-	}
-	if (!isCopyAttachment(target)) {
+async function cleanupWorkspace(root: StoreRoot, record: CaptureCleanupRecord, scope: LockScope): Promise<string> {
+	const target = await root.publications(scope).read(record.target);
+	if (!target || !isCopyAttachment(target) || target.state !== "committed") {
 		throw new StorageRecordError(
 			"catalogue operation",
-			new InputValidationError("Expected a COPY receipt for cleanup"),
-		);
-	}
-	const retired = retiredDraftCopy(target);
-	if (
-		!retired ||
-		record.copyDigest !== retired.digest ||
-		record.captureDigest !== retired.inventory.digest ||
-		record.bytes !== retired.inventory.totalBytes ||
-		captureCleanupProofSlots(record.proof) !== captureCleanupPayloadLayout(retired.inventory).slots
-	) {
-		throw new StorageRecordError(
-			"catalogue operation",
-			new InputValidationError("Capture cleanup target disagrees with its COPY receipt"),
+			new InputValidationError("Expected a committed COPY for cleanup"),
 		);
 	}
 	return target.result.initialArtefact.workspaceId;
@@ -400,10 +362,7 @@ export async function readCatalogueUsageInventory(
 	scope: LockScope,
 ): Promise<DraftOwnerCorroboration> {
 	const draftOwners = new DraftOwnerCorroboration();
-	if (
-		!(await PublicationConnection.exists(root.managedDirectory("database"))) &&
-		!(await hasCleanupReceipt(root, namespace, scope))
-	) {
+	if (!(await PublicationConnection.exists(root.managedDirectory("database")))) {
 		return draftOwners;
 	}
 	const artefacts = new Map<ArtefactId, CatalogueOrigin & { readonly published: boolean }>();
@@ -411,21 +370,15 @@ export async function readCatalogueUsageInventory(
 		artefacts.set(id, { sessionId, workspaceId, published: head !== undefined });
 		return true;
 	});
-	const cleanupTargets = new Set<string>();
 	const store = root.publications(scope);
 	await namespace.visitReceipts(scope, async ({ record, bytes }) => {
 		requireInventoryActive(root, scope);
 		const { sessionId } = record.operation;
 		if (record.kind === "capture-cleanup") {
-			const target = operationKeyDigest(record.target);
-			if (record.root !== root.path || cleanupTargets.has(target)) {
-				throw new StorageRecordError(
-					"catalogue operation",
-					new InputValidationError("Invalid cleanup root or duplicate target"),
-				);
+			if (record.root !== root.path) {
+				throw new StorageRecordError("catalogue operation", new InputValidationError("Invalid cleanup root"));
 			}
-			cleanupTargets.add(target);
-			consumer.operationUsage(sessionId, bytes, await cleanupWorkspace(namespace, record, scope));
+			consumer.operationUsage(sessionId, bytes, await cleanupWorkspace(root, record, scope));
 			return;
 		}
 		const { artefactId } = record.kind === "publish" ? record.binding : record.result.binding;
