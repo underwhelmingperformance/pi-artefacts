@@ -3,7 +3,7 @@ import { ChildProcess } from "node:child_process";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { stripVTControlCharacters } from "node:util";
+import { inspect, stripVTControlCharacters } from "node:util";
 
 import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
@@ -372,7 +372,8 @@ async function run(): Promise<void> {
 
 try {
 	await run();
-} catch {
+} catch (error) {
+	process.stderr.write(`${inspect(error)}\n`);
 	process.exitCode = 1;
 	process.disconnect?.();
 }

@@ -15,7 +15,12 @@ import type { ReviewFixturePhase } from "./private-review-terminal.ts";
 function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: ReviewFixturePhase) {
 	const child = fork(new URL("private-review-terminal.ts", import.meta.url), [tuiMode, scratch, phase], {
 		env: { ...process.env, PI_OFFLINE: "1", TMPDIR: scratch, TMP: scratch, TEMP: scratch },
-		stdio: ["ignore", "ignore", "ignore", "ipc"],
+		stdio: ["ignore", "ignore", "pipe", "ipc"],
+	});
+	assert.ok(child.stderr);
+	let diagnostic = "";
+	child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+		diagnostic += chunk;
 	});
 	const lifetime = new AbortController();
 	const exited: Promise<readonly unknown[]> = once(child, "close");
@@ -33,7 +38,8 @@ function launchPi(tuiMode: "regular" | "fullscreen", scratch: string, phase: Rev
 			const next = await messages.next().catch((error: unknown) => {
 				const close: unknown = lifetime.signal.reason;
 				if (close instanceof Error && error instanceof Error && error.cause === close) {
-					throw new Error(`Pi terminal fixture closed while awaiting ${kind} (${close.message})`, { cause: error });
+					const message = `Pi terminal fixture closed while awaiting ${kind} (${close.message})`;
+					throw new Error([message, diagnostic.trim()].filter(Boolean).join("\n"), { cause: error });
 				}
 				throw error;
 			});
@@ -60,7 +66,7 @@ test("reports a Pi terminal fixture exit before ready", async () => {
 	await using terminal = launchPi("fullscreen", join(scratch.path, "missing"), "initial");
 
 	await assert.rejects(terminal.reply("ready"), {
-		message: "Pi terminal fixture closed while awaiting ready (code: 1; signal: none)",
+		message: /^Pi terminal fixture closed while awaiting ready \(code: 1; signal: none\)\n[\s\S]*ENOENT.*missing/u,
 	});
 });
 
