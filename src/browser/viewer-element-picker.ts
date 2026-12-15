@@ -1,4 +1,5 @@
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
+import type { FrameCommand, PickCommand } from "./rendition-messages.ts";
 import { bounded, checkedRectangle, intersect, visiblePoint } from "./review-pin-geometry.ts";
 import type { Clip, Rectangle } from "./review-pin-geometry.ts";
 import { pinPoint, record } from "./viewer-comment-reply.ts";
@@ -63,7 +64,7 @@ interface PickerState {
 	departedAt: number;
 	sent: Viewport | undefined;
 	acknowledged: Viewport | undefined;
-	highlight: { readonly keyboard: string | null; readonly pointer: string | null } | undefined;
+	highlight: { readonly keyboard: string | undefined; readonly pointer: string | undefined } | undefined;
 }
 
 interface MarkerState {
@@ -200,9 +201,9 @@ export function createElementPicker(
 		frame.parentElement === markers.parentElement &&
 		frame.getAttribute("src") === (panel.dataset["url"] ?? "");
 
-	function post(kind: string, fields: Readonly<Record<string, unknown>> = {}) {
+	function post(command: FrameCommand) {
 		if (connection.channel !== undefined && frame.isConnected) {
-			frame.contentWindow?.postMessage({ kind, channel: connection.channel, navigation, version, ...fields }, "*");
+			frame.contentWindow?.postMessage({ ...command, channel: connection.channel, navigation, version }, "*");
 		}
 	}
 	const ownsPickFocus = () => document.activeElement === frame && document.hasFocus();
@@ -257,7 +258,7 @@ export function createElementPicker(
 		}
 		connection.pending = { pick: confirmedPick, interaction, request, finish };
 		signal.addEventListener("abort", cancel, { once: true });
-		post("confirm-focus", { pick: confirmedPick, interaction, request });
+		post({ kind: "confirm-focus", pick: confirmedPick, interaction, request });
 		return promise;
 	}
 
@@ -272,7 +273,7 @@ export function createElementPicker(
 		picking.sent = undefined;
 		showPickAdvisory = false;
 		picking.highlight = undefined;
-		post("stop");
+		post({ kind: "stop" });
 		status.textContent = "";
 		button.setAttribute("aria-pressed", "false");
 		markers.hidden = false;
@@ -325,14 +326,14 @@ export function createElementPicker(
 	function updateWatch() {
 		invalidateWatch();
 		if (ready) {
-			post("watch", { watch, keys: [...watchedKeys] });
+			post({ kind: "watch", watch, keys: [...watchedKeys] });
 		}
 	}
 
 	function reconnect() {
 		stop();
 		status.textContent = "";
-		post("disconnect");
+		post({ kind: "disconnect" });
 		connection.channel = undefined;
 		ready = false;
 		budget.clear();
@@ -345,7 +346,7 @@ export function createElementPicker(
 			connection.channel = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
 				byte.toString(16).padStart(2, "0"),
 			).join("");
-			post("connect");
+			post({ kind: "connect" });
 		}
 		syncControls();
 	}
@@ -452,8 +453,8 @@ export function createElementPicker(
 		| {
 				readonly key: string;
 				readonly viewport: string;
-				readonly origin: readonly number[];
-				readonly clip: readonly number[] | undefined;
+				readonly origin: PickCommand["origin"];
+				readonly clip: Exclude<PickCommand["clip"], "outside"> | undefined;
 		  }
 		| undefined {
 		const outer = outerViewport();
@@ -489,7 +490,8 @@ export function createElementPicker(
 		}
 		const { key, viewport, clip, origin } = sample;
 		picking.sent = { key, revision: ++serial };
-		post(picking.acknowledged ? "pick-viewport" : "pick", {
+		post({
+			kind: picking.acknowledged ? "pick-viewport" : "pick",
 			pick: picking.pick,
 			viewport,
 			clip: clip ?? "outside",
@@ -854,8 +856,10 @@ export function createElementPicker(
 		} else if (data["kind"] === "highlight" && size === 7 && !limited("highlight")) {
 			const { keyboard, pointer } = data;
 			if (
-				!(keyboard === null || (typeof keyboard === "string" && inventory.has(keyboard))) ||
-				!(pointer === null || (typeof pointer === "string" && inventory.has(pointer)))
+				!Object.hasOwn(data, "keyboard") ||
+				!Object.hasOwn(data, "pointer") ||
+				!(keyboard === undefined || (typeof keyboard === "string" && inventory.has(keyboard))) ||
+				!(pointer === undefined || (typeof pointer === "string" && inventory.has(pointer)))
 			) {
 				return;
 			}
@@ -869,7 +873,8 @@ export function createElementPicker(
 			size === 8 &&
 			typeof data["nodeId"] === "string" &&
 			inventory.has(data["nodeId"]) &&
-			(picking.acknowledged ? data["revision"] === picking.acknowledged.revision : data["revision"] === null) &&
+			picking.acknowledged &&
+			data["revision"] === picking.acknowledged.revision &&
 			ownsPickInput(data["inputAt"]) &&
 			!limited("pick-geometry-unavailable")
 		) {
@@ -983,7 +988,7 @@ export function createElementPicker(
 					}
 					invalidateWatch();
 					marks.locating = annotationId;
-					post("locate", { watch, nodeId: point.nodeId, ...point.position });
+					post({ kind: "locate", watch, nodeId: point.nodeId, ...point.position });
 				});
 				return pin;
 			});

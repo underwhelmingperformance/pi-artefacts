@@ -6,6 +6,7 @@ import type { DraftRequestAuthority } from "../domain/exact-review-draft.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
+import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type { Reply } from "../protocol/viewer-comments.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
 import type { DocumentAnnotationPage, EarlierDocumentPins } from "../service/document-annotations.ts";
@@ -102,7 +103,6 @@ interface WaitingPairedRequest {
 }
 
 const timeoutMs = 2 * 60_000;
-const pageSize = 10;
 
 function jsonReply(status: number, reply: Reply): PreviewResponse {
 	const response = previewResponse(status, JSON.stringify(reply), undefined, "application/json; charset=utf-8");
@@ -1080,7 +1080,7 @@ class PairedViewerComments {
 		try {
 			try {
 				await session.documentAnnotations(
-					cursor === undefined ? { limit: pageSize } : { limit: pageSize, cursor },
+					cursor === undefined ? { limit: commentPageSize } : { limit: commentPageSize, cursor },
 					authority,
 					present,
 				);
@@ -1094,7 +1094,7 @@ class PairedViewerComments {
 				}
 				authority.requireCurrent();
 				newest = true;
-				await session.documentAnnotations({ limit: pageSize }, authority, present);
+				await session.documentAnnotations({ limit: commentPageSize }, authority, present);
 			}
 		} catch (error) {
 			if (delivery === undefined) {

@@ -55,6 +55,7 @@ export async function buildShellAssets(): Promise<void> {
 	await checkBrowserTypes();
 	await Promise.all([
 		buildGalleryStylesheet(),
+		buildShellScript({ entry: "rendition-review-bridge", exportName: "renditionReviewBridge" }),
 		buildShellScript({ entry: "viewer", exportName: "sourceViewScript" }),
 		buildShellScript({ entry: "viewer-comments", exportName: "reviewScript" }),
 	]);

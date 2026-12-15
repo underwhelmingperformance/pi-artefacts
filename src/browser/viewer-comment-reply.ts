@@ -1,5 +1,6 @@
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
+import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type { Failure, Reply } from "../protocol/viewer-comments.ts";
 
 export type SelectedReply = Exclude<Reply, { readonly kind: "earlier" }>;
@@ -75,7 +76,9 @@ function failure(reason: unknown): reason is Failure {
 }
 
 function commentList(value: unknown): value is readonly string[] {
-	return Array.isArray(value) && value.length <= 10 && value.every((comment) => typeof comment === "string");
+	return (
+		Array.isArray(value) && value.length <= commentPageSize && value.every((comment) => typeof comment === "string")
+	);
 }
 
 export function decodeCommentReply(value: unknown, accept?: AcceptPoint): SelectedReply | undefined {

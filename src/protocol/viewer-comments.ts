@@ -1,6 +1,8 @@
 import type { AnnotationId, OperationId } from "../api/types.ts";
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
 
+export const commentPageSize = 10;
+
 interface EarlierDocumentPin {
 	readonly annotationId: AnnotationId;
 	readonly comment: string;
