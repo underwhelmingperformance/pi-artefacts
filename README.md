@@ -290,12 +290,12 @@ binding and artefact locks in that order, omitting unused locks. Fence methods a
 callback and registered I/O drain before release. Do not re-enter lifetime admission or reacquire an already-acquired
 fence or artefact lock.
 
-The checked `references/ledger.json` snapshot is additive: `history`, `draft`, `operation`, `feedback` and `last-good`
-owners retain version and bundle dependencies. Draft records protect published source versions, not draft directories.
-Last-good owners identify a stable viewer promotion; a binding ID is optional for direct-version viewers. Identical
-record evidence replays; conflicting identity reuse fails. There is no expiry, general release or inferred loss of
-protection when histories are unavailable. Inspection reports history coverage as unknown. Receipts report the current
-snapshot revision and contain detached data.
+SQLite stores each durable reference with its owner, exact version and library bundle. History, drafts, operations,
+review compositions, feedback and the last successful viewer promotion can retain versions. A draft reference protects
+the published source of the draft. It does not protect the editable directory.
+
+The same ID and evidence return the original reference at the current revision. Reusing an ID with different evidence
+fails. A reference remains in force if the history becomes unavailable. Inspection reports history coverage as unknown.
 
 `retainPublished({ id, owner, ref })` checks the committed version in SQLite, the installed envelope metadata and the
 local bundle seal. It derives the library bundle from the selected version, including historical versions. The caller
@@ -311,23 +311,21 @@ durable records, active-use pins and pending publication protection block it. To
 target metadata fails closed. There is no physical deletion, library tombstone, force bypass, cleanup confirmation or
 operation retirement here.
 
-Defaults per snapshot are 4096 records, 8 MiB of UTF-8 JSON and 64 namespace entries, configurable through the
-constructor. Replacements reserve a sibling temporary-file slot even for existing snapshots. An empty namespace needs
-one entry for its first snapshot; replacing an existing snapshot needs two simultaneous entries. Recognised leftovers
-are preserved, while unknown entries and partial snapshots block mutation. Atomic rename commits a snapshot;
-cancellation after rename does not conceal it. No fsync, power-loss or privileged-tamper guarantee is claimed.
+References and tombstones have independent revision numbers. The database indexes references by ID and both tables by
+artefact and version. A write checks the exact version and commits in a single transaction. Neither table has a
+configured lifetime limit. Inspection returns a page of up to 128 entries from each table. Pass the returned `next`
+value to `inspect` under the same lock to read another page.
 
 ## Lease-owned active uses
 
 `ActiveUses` in `src/storage/active-uses.ts` protects an exact published version and its recorded library bundle
-dependency, including non-head versions. It uses a separate private `active-uses/pins.json` snapshot, not a sixth
-durable reference kind. Each record includes the checked storage identity, a stable unique pin ID and the raw runtime
-process-instance nonce. It also records the original lease device/inode as checked decimal strings, preserving native
-integer precision. Native acquisition captures that identity from the descriptor that actually acquired the lock;
-RuntimeLease retains a detached immutable copy. Pin acquisition compares the current pathname with that original
-evidence and rejects replacement, including replacement before the first pin. Custom lock providers must supply the
-native `ownedFileIdentity` capability for pins; absent evidence never falls back to pathname inspection. Legacy
-providers remain usable for generic root admissions.
+dependency, including non-head versions. It records temporary pins in `active-uses/pins.json`. Each record includes the
+checked storage identity, a stable unique pin ID and the raw runtime process-instance nonce. It also records the
+original lease device/inode as checked decimal strings, preserving native integer precision. Native acquisition captures
+that identity from the descriptor that actually acquired the lock; RuntimeLease retains a detached immutable copy. Pin
+acquisition compares the current pathname with that original evidence and rejects replacement, including replacement
+before the first pin. Custom lock providers must supply the native `ownedFileIdentity` capability for pins; absent
+evidence never falls back to pathname inspection. Legacy providers remain usable for generic root admissions.
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -373,23 +371,18 @@ evidence is point-in-time, not permanent ownership: inspection, probes and atomi
 every new runtime uses a fresh nonce. No PID, age, heartbeat or timeout establishes owner death. Paused processes retain
 their native locks. Production never unlinks or replaces native lock files, and reaping never mutates durable history.
 
-Pin snapshot defaults are 4096 records, 8 MiB of UTF-8 JSON and 64 namespace entries, configurable with
-`ActiveUseOptions.limits`. Cooperating readers also have explicit budgets: `ActiveUseOptions.tombstoneLimits` applies to
-permanent tombstone inspection, and the fourth RetainedReferences constructor argument accepts `activeUseLimits` for pin
-inspection. Configure producer and reader budgets together; no reader infers larger bounds from disk. Defaults and
-earlier constructor calls remain supported.
+The active pin file defaults to 4096 records and 8 MiB of UTF-8 JSON. Its directory permits 64 entries by default.
+Configure the same limits for pin writers and deletion checks.
 
 ```ts
 const pins = { records: 4097, snapshotBytes: 9_437_184, namespaceEntries: 66 };
-const durable = { ...pins };
-const active = new ActiveUses(root, { limits: pins, tombstoneLimits: durable });
-const references = new RetainedReferences(root, durable, undefined, { activeUseLimits: pins });
+const active = new ActiveUses(root, { limits: pins });
+const references = new RetainedReferences(root, { activeUseLimits: pins });
 ```
 
-Exceeding an explicitly configured cooperating budget still fails closed. The same conservative namespace and
-one-sibling-temp rules apply as for durable snapshots. Overflow never prunes pins. Reaping must commit its atomic
-replacement before deletion inspection can observe an unpinned version. These primitives provide process-crash
-consistency, not power-loss durability or protection against privileged local tampering.
+Replacing the pin file needs space for a temporary file in the same directory. If a limit prevents a write, the existing
+pins remain in force. A deletion check can observe the release of an abandoned pin only after an atomic replacement of
+the file.
 
 ## Publication operation inspection
 
@@ -465,11 +458,11 @@ record; there is no secondary binding index or receipt store. Identical scoped r
 recopying edited committed drafts. Changed semantics or workspace, and operation IDs already used by create or publish,
 conflict. Cooperating callers share the native fences. Publication inspection remains publication-only.
 
-The operation and reserved clone retain the exact published source and its library bundle in the existing reference
-ledger. `Drafts.cloneVersionReserved` requires a reserved ID, resumes only a complete owner/source-matching clone, and
-installs new clones through exclusive staging outside final commit locks. Unknown final partials remain preserved and
-rejected; abandoned temporary generations are not adopted. Source reads use the existing verified, lease-pinned reader.
-Bulk materialisation runs after releasing the reference fence.
+The operation and reserved clone retain the exact published source and its library bundle in SQLite.
+`Drafts.cloneVersionReserved` requires a reserved ID, resumes only a complete owner/source-matching clone, and installs
+new clones through exclusive staging outside final commit locks. Unknown final partials remain preserved and rejected;
+abandoned temporary generations are not adopted. Source reads use the existing verified, lease-pinned reader. Bulk
+materialisation runs after releasing the reference fence.
 
 The atomic replacement of the reserved record with its committed state is the attachment commit point. A synchronous
 `ReferenceAttachmentGate.validate` must freshly check the original session, ancestry and runtime lifetime immediately
@@ -523,9 +516,8 @@ arbitrary writers or a privileged-tamper sandbox. Complete-byte input guarantees
 publisher accepts collected bytes. Internal `Publications.publishDraft` checks the current binding's draft association,
 records the selector, version reservation and checked birth owner before collection, and reuses sealed bytes on retry.
 Interrupted uncaptured draft retries fail closed without recollection. The public draft-source service/adapter and
-branch mutation orchestration remain pending. Draft creation syncs its new files/directories, but the retained-reference
-ledger's existing process-crash consistency does not provide a whole-store power-loss guarantee. Drafts do not invoke
-document rendering or select a pinned library catalogue.
+branch mutation orchestration remain pending. Draft creation syncs its new files and directories. The store provides no
+whole-store power-loss guarantee. Drafts do not invoke document rendering or select a pinned library catalogue.
 
 ## Retired draft-copy capture cleanup
 

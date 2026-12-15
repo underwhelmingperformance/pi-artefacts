@@ -607,13 +607,11 @@ describe("admitted store roots", () => {
 		"operations",
 		"leases",
 		"libraries",
-		"references",
 		"active-uses",
 		"drafts",
 		"reviews",
 		"temporary",
 		"trash",
-		"tombstones",
 		"exports",
 		"caches",
 	])("rejects managed namespace symlinks: %s", async (name) => {
@@ -662,7 +660,7 @@ describe("admitted store roots", () => {
 		},
 	);
 
-	it.each(Array.from({ length: 17 }, (_value, index) => index))(
+	it.each(Array.from({ length: 15 }, (_value, index) => index))(
 		"recovers partial directory initialisation after %i managed directories with its installed identity",
 		async (count) => {
 			await temporaryDirectory(async (directory) => {
@@ -676,9 +674,7 @@ describe("admitted store roots", () => {
 					"reviews",
 					"libraries",
 					"operations",
-					"references",
 					"active-uses",
-					"tombstones",
 					"exports",
 					"caches",
 					"temporary",

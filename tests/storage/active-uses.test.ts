@@ -11,7 +11,12 @@ import { PublishedReferenceMissingError } from "../../src/storage/retained-refer
 import { ReferenceProtectionError, RetainedReferences } from "../../src/storage/retained-references.ts";
 import { probeExistingRuntimeLease, readExistingRuntimeLeaseIdentity } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
+import {
+	allocateReference,
+	referenceOperation,
+	seedReferenceVersion,
+	withReferenceStore,
+} from "./retained-reference-fixtures.ts";
 
 describe("lease-owned active uses", () => {
 	it("pins an exact non-head version and its own library bundle without locking bulk I/O", async () => {
@@ -153,25 +158,14 @@ describe("lease-owned active uses", () => {
 		});
 	});
 
-	it("rejects unpublished versions and tombstoned publications", async () => {
+	it("rejects a reserved version before and after it is tombstoned", async () => {
 		await withReferenceStore(async (root) => {
-			const { version } = await seedReferenceVersion(root);
+			const { ref } = await root.run((scope) => allocateReference(root, referenceOperation(root), scope));
 			const uses = new ActiveUses(root);
-			await expect(
-				root.run((scope) => uses.use(scope, { ...version.ref, version: 2 }, async () => {})),
-			).rejects.toStrictEqual(new PublishedReferenceMissingError({ ...version.ref, version: 2 }));
-			await root.run((scope) =>
-				new RetainedReferences(root).run(scope, async () => {
-					await writeFile(
-						join(root.paths.tombstones, "ledger.json"),
-						JSON.stringify({ schemaVersion: 1, storageId: root.identity.storageId, revision: 1, refs: [version.ref] }),
-						{ mode: 0o600 },
-					);
-				}),
-			);
-			await expect(root.run((scope) => uses.use(scope, version.ref, async () => {}))).rejects.toStrictEqual(
-				new ReferenceProtectionError("tombstoned", version.ref),
-			);
+			const acquire = () => root.run((scope) => uses.use(scope, ref, async () => {}));
+			await expect(acquire()).rejects.toStrictEqual(new PublishedReferenceMissingError(ref));
+			await root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.tombstoneUnretained(ref)));
+			await expect(acquire()).rejects.toStrictEqual(new ReferenceProtectionError("tombstoned", ref));
 		});
 	});
 });

@@ -4,9 +4,9 @@ import { InputValidationError } from "../domain/input-errors.ts";
 import { ReferenceLimitError } from "../domain/retained-reference.ts";
 import type { RetainedReferenceLimits } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "./atomic-file-io.ts";
+import { nodeAtomicFileIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
-import { finaliseAtomicText, replaceAtomicText } from "./atomic-file.ts";
+import { replaceAtomicText } from "./atomic-file.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
@@ -17,18 +17,11 @@ export class ReferenceSnapshotFile {
 	readonly #limits: RetainedReferenceLimits;
 	readonly #io: AtomicFileIo;
 	readonly #reader: CheckedJsonRecordReader;
-	readonly #rename: typeof nodeAtomicMetadataIo.rename;
 
-	constructor(
-		name: string,
-		limits: RetainedReferenceLimits,
-		io: AtomicFileIo = nodeAtomicFileIo,
-		rename = nodeAtomicMetadataIo.rename,
-	) {
+	constructor(name: string, limits: RetainedReferenceLimits, io: AtomicFileIo = nodeAtomicFileIo) {
 		this.#name = name;
 		this.#limits = limits;
 		this.#io = io;
-		this.#rename = rename;
 		this.#reader = new CheckedJsonRecordReader({
 			maximumBytes: limits.snapshotBytes,
 			failure: (_kind, path, cause) =>
@@ -69,12 +62,7 @@ export class ReferenceSnapshotFile {
 		return record.value;
 	}
 
-	async write(
-		directory: ManagedDirectory,
-		snapshot: unknown,
-		scope: LockScope,
-		requireAuthority?: () => void,
-	): Promise<void> {
+	async write(directory: ManagedDirectory, snapshot: unknown, scope: LockScope): Promise<void> {
 		const text = JSON.stringify(snapshot);
 		if (Buffer.byteLength(text, "utf8") > this.#limits.snapshotBytes) {
 			throw new ReferenceLimitError("snapshotBytes", this.#limits.snapshotBytes);
@@ -86,19 +74,7 @@ export class ReferenceSnapshotFile {
 		}
 		await directory.verify();
 		const options = scope.signal ? { signal: scope.signal } : {};
-		await (requireAuthority === undefined
-			? replaceAtomicText(directory.path, this.#name, text, options, this.#io)
-			: finaliseAtomicText(
-					directory.path,
-					this.#name,
-					text,
-					(temporary, path) => {
-						requireAuthority();
-						this.#rename(temporary, path);
-					},
-					options,
-					this.#io,
-				));
+		await replaceAtomicText(directory.path, this.#name, text, options, this.#io);
 		// Rename commits the mutation; subsequent cancellation does not undo it.
 		await directory.verify();
 	}

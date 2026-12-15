@@ -11,7 +11,7 @@ import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
 import { parsePublicationScope, PublicationConflictError } from "../domain/publication.ts";
 import { decodeReferenceAttachmentRecord, ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
-import { referenceRef } from "../domain/retained-reference.ts";
+import { ReferenceConflictError, ReferenceLimitError, referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
@@ -23,15 +23,17 @@ import type { KernelLockProvider } from "./kernel-lock.ts";
 import type { ManagedDirectory } from "./managed-descendants.ts";
 import { acquireDirectoryLock } from "./managed-lock.ts";
 import { PublicationCursorError, PublicationPage } from "./publication-pages.ts";
+import { RetentionDeniedError } from "./publication-thread.ts";
 import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
+import { ReferenceProtectionError } from "./reference-protection.ts";
 import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
 import { parseReceiptScope } from "./sqlite-publications.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError, VersionPage } from "./version-pages.ts";
 
-interface CommitAdmission {
-	readonly revision: number;
+interface CommitAdmission<Revision = number> {
+	readonly revision: Revision;
 	readonly signal: Readonly<AbortSignal> | undefined;
 }
 
@@ -39,11 +41,27 @@ type Authority = CommitAdmission & Pick<PublicationGate, "eligible" | "validate"
 
 type CreateAuthority = CommitAdmission & Pick<BindingCreateGate, "validate">;
 type ApprovalHandler =
+	| { readonly kind: "retention"; readonly requireAuthority: (() => void) | undefined }
 	| { readonly kind: "create"; readonly gate: CreateAuthority }
 	| { readonly kind: "binding"; readonly gate: Authority };
 
+function revisionOf(handler: ApprovalHandler | undefined) {
+	return handler?.kind === "retention" ? undefined : handler?.gate.revision;
+}
+
 function approve(handler: ApprovalHandler, request: Approval, signal?: Readonly<AbortSignal>): boolean {
 	signal?.throwIfAborted();
+	if (handler.kind === "retention") {
+		if (request.status !== "retention") {
+			return false;
+		}
+		handler.requireAuthority?.();
+		signal?.throwIfAborted();
+		return true;
+	}
+	if (request.status === "retention") {
+		return false;
+	}
 	handler.gate.signal?.throwIfAborted();
 	const approved = checkBranch(handler, request);
 	handler.gate.signal?.throwIfAborted();
@@ -51,7 +69,10 @@ function approve(handler: ApprovalHandler, request: Approval, signal?: Readonly<
 	return approved;
 }
 
-function checkBranch(handler: ApprovalHandler, request: Approval): boolean {
+function checkBranch(
+	handler: Exclude<ApprovalHandler, { kind: "retention" }>,
+	request: Exclude<Approval, { status: "retention" }>,
+): boolean {
 	if (handler.kind === "create") {
 		return request.status === "create" && handler.gate.validate(request.origin);
 	}
@@ -74,6 +95,18 @@ type Result<Method extends keyof Queries> = ReturnType<SqlitePublications[Method
 function failure(reply: DatabaseFailure, path: string): Error {
 	const { error, kind } = reply;
 	switch (kind) {
+		case "retention-denied": {
+			return new RetentionDeniedError();
+		}
+		case "reference-limit": {
+			return new ReferenceLimitError(reply.limit, reply.maximum);
+		}
+		case "reference-conflict": {
+			return new ReferenceConflictError(reply.id);
+		}
+		case "protection": {
+			return new ReferenceProtectionError(reply.reason, reply.ref);
+		}
 		case "persistence": {
 			return new PublicationFailurePersistenceError(failure(reply.primary, path), failure(reply.writeFailure, path));
 		}
@@ -96,7 +129,7 @@ function failure(reply: DatabaseFailure, path: string): Error {
 			return new InputValidationError(error.message, { cause: error });
 		}
 		case "record": {
-			return new StorageRecordError("publication", error);
+			return new StorageRecordError(reply.record, error);
 		}
 		case "database": {
 			return new StorageIoError(path, error);
@@ -184,6 +217,40 @@ class PublicationQueries {
 	constructor(send: Send, { files, versionBytes }: FileInputLimits) {
 		this.#send = send;
 		this.#limits = { files, versionBytes };
+	}
+
+	reference(...args: Queries["reference"]["args"]): Promise<Result<"reference">> {
+		return this.#send<"reference">(() => ({ query: { method: "reference", args } }));
+	}
+
+	references(...args: Queries["references"]["args"]): Promise<Result<"references">> {
+		return this.#send<"references">(() => ({ query: { method: "references", args } }));
+	}
+
+	tombstones(...args: Queries["tombstones"]["args"]): Promise<Result<"tombstones">> {
+		return this.#send<"tombstones">(() => ({ query: { method: "tombstones", args } }));
+	}
+
+	tombstoned(...args: Queries["tombstoned"]["args"]): Promise<Result<"tombstoned">> {
+		return this.#send<"tombstoned">(() => ({ query: { method: "tombstoned", args } }));
+	}
+
+	retained(...args: Queries["retained"]["args"]): Promise<Result<"retained">> {
+		return this.#send<"retained">(() => ({ query: { method: "retained", args } }));
+	}
+
+	retain(input: Queries["retain"]["args"][0], requireAuthority?: () => void): Promise<Result<"retain">> {
+		return this.#send<"retain">(() => ({
+			query: { method: "retain", args: [input] },
+			handler: { kind: "retention", requireAuthority },
+		}));
+	}
+
+	tombstone(input: Queries["tombstone"]["args"][0]): Promise<Result<"tombstone">> {
+		return this.#send<"tombstone">(() => ({
+			query: { method: "tombstone", args: [input] },
+			handler: { kind: "retention", requireAuthority: undefined },
+		}));
 	}
 
 	reserve(...args: Queries["reserve"]["args"]): Promise<Result<"reserve">> {
@@ -399,7 +466,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		return new PublicationQueries(<Method extends keyof Queries>(prepare: Prepare<Method>) => {
 			try {
 				const { query, handler } = prepare();
-				const admission = handler === undefined ? undefined : { revision: handler.gate.revision, signal };
+				const admission = handler === undefined ? undefined : { revision: revisionOf(handler), signal };
 				const request = structuredClone(query);
 				return track(async () => {
 					const database = await connection();
@@ -453,11 +520,15 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		}
 	}
 
-	async #request<Value>(query: Query, handler?: ApprovalHandler, admission?: CommitAdmission): Promise<Value> {
+	async #request<Value>(
+		query: Query,
+		handler?: ApprovalHandler,
+		admission?: CommitAdmission<number | undefined>,
+	): Promise<Value> {
 		if (this.#closed || this.#failure) {
 			throw this.#failure ?? new Error("The publication database has closed");
 		}
-		const revision = admission?.revision ?? handler?.gate.revision;
+		const revision = admission?.revision ?? revisionOf(handler);
 		const { port1, port2 } = new MessageChannel();
 		const response = Promise.withResolvers<Value>();
 		let denied: Error | undefined = undefined;
@@ -465,14 +536,19 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 			response.reject(this.#failure ?? new Error("The publication worker closed without replying"));
 		});
 		port1.on("message", (reply: DatabaseResponse<Value>) => {
-			if (reply.status === "authorise" || reply.status === "predecessor" || reply.status === "create") {
+			if (
+				reply.status === "retention" ||
+				reply.status === "authorise" ||
+				reply.status === "predecessor" ||
+				reply.status === "create"
+			) {
 				let approved = false;
 				try {
 					approved =
 						handler !== undefined &&
-						handler.gate.revision === revision &&
+						revisionOf(handler) === revision &&
 						approve(handler, reply, admission?.signal) &&
-						handler.gate.revision === revision;
+						revisionOf(handler) === revision;
 				} catch (error) {
 					denied = errorCause(error);
 				} finally {
@@ -485,6 +561,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 				const cause = failure(reply, this.#path);
 				if (
 					denied &&
+					reply.kind !== "retention-denied" &&
 					reply.kind !== "generation" &&
 					reply.kind !== "checkout-binding" &&
 					reply.kind !== "create-origin" &&

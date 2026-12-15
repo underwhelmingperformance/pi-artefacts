@@ -129,13 +129,13 @@ describe("binding creates", () => {
 				expect({
 					bytes: await readFile(join(binding.draft.directory, entryFile), "utf8"),
 					artefacts: await readdir(root.paths.artefacts),
-					references: await readdir(root.paths.references),
+					references: await root.run((scope) => root.publications(scope).references(0, 1)),
 					record,
 					metadata,
 				}).toStrictEqual({
 					bytes: "",
 					artefacts: [],
-					references: [],
+					references: { revision: 0, records: [] },
 					record: {
 						schemaVersion: 1,
 						kind: "create",

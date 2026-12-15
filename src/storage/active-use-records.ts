@@ -1,11 +1,7 @@
 import type { VersionRef } from "../api/types.ts";
 import { decodeActiveUses } from "../domain/active-use.ts";
 import type { ActiveUseSnapshot } from "../domain/active-use.ts";
-import {
-	decodeVersionTombstones,
-	DEFAULT_RETAINED_REFERENCE_LIMITS,
-	sameReference,
-} from "../domain/retained-reference.ts";
+import { sameReference } from "../domain/retained-reference.ts";
 import type { RetainedReferenceLimits } from "../domain/retained-reference.ts";
 import { nodeAtomicFileIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
@@ -71,24 +67,8 @@ export async function assertNoActiveUses(
 	}
 }
 
-export async function assertNotTombstoned(
-	root: StoreRoot,
-	ref: VersionRef,
-	scope: LockScope,
-	limits: RetainedReferenceLimits = DEFAULT_RETAINED_REFERENCE_LIMITS,
-): Promise<void> {
-	const ancestor = await ManagedDirectory.admit(root.path);
-	const directory = await ancestor.child("tombstones");
-	const snapshot = decodeVersionTombstones(
-		await new ReferenceSnapshotFile("ledger.json", limits).read(
-			directory,
-			{ schemaVersion: 1, storageId: root.identity.storageId, revision: 0, refs: [] },
-			scope,
-		),
-		root.identity.storageId,
-		limits.records,
-	);
-	if (snapshot.refs.some((entry) => sameReference(entry, ref))) {
+export async function assertNotTombstoned(root: StoreRoot, ref: VersionRef, scope: LockScope): Promise<void> {
+	if (await root.publications(scope).tombstoned(ref)) {
 		throw new ReferenceProtectionError("tombstoned", ref);
 	}
 }

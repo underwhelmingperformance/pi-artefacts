@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -245,11 +245,9 @@ describe("publication commit recovery", () => {
 			void Promise.allSettled([pending]);
 			try {
 				await Promise.race([pendingRef.promise, pending]);
-				const ledger = await readFile(join(root.paths.references, "ledger.json"), "utf8");
+				const ledger = await root.run((scope) => root.publications(scope).references(0, 1));
 				await expect(missing(root.versionPath({ artefactId: binding.artefactId, version: 1 }))).resolves.toBe(true);
-				expect(JSON.parse(ledger)).toStrictEqual({
-					schemaVersion: 1,
-					storageId: root.identity.storageId,
+				expect(ledger).toStrictEqual({
 					revision: 1,
 					records: [
 						{
@@ -266,7 +264,7 @@ describe("publication commit recovery", () => {
 				});
 				await lock.close();
 				await pending;
-				await expect(readFile(join(root.paths.references, "ledger.json"), "utf8")).resolves.toStrictEqual(ledger);
+				await expect(root.run((scope) => root.publications(scope).references(0, 1))).resolves.toStrictEqual(ledger);
 			} finally {
 				await lock.close();
 				await Promise.allSettled([pending]);

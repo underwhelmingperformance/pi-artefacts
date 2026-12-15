@@ -2113,16 +2113,14 @@ describe("retired COPY capture cleanup", () => {
 			const { candidate } = await retiredCopy(root);
 			const view = async () => ({
 				artefacts: await draftTree(root.paths.artefacts),
-				references: await draftTree(root.paths.references),
+				references: await root.run((admission) => references.run(admission, (fence) => fence.inspect())),
 				active: await draftTree(root.paths.activeUses),
-				tombstones: await draftTree(root.paths.tombstones),
 				drafts: await draftTree(root.paths.drafts),
 				catalogue: await viewCatalogue(root),
 			});
 			const references = new RetainedReferences(root);
 			await root.run((scope) =>
 				new ActiveUses(root).use(scope, first.version.ref, async () => {
-					const snapshot = await root.run((admission) => references.run(admission, (fence) => fence.inspect()));
 					const before = await view();
 					const cleanup = new CaptureCleanup(root);
 					const plan = await cleanup.plan(candidate);
@@ -2130,7 +2128,7 @@ describe("retired COPY capture cleanup", () => {
 						receipt: { ...plan, deletion: "complete" },
 					});
 					await expect(view()).resolves.toStrictEqual(before);
-					expect(snapshot.historyCoverage).toBe("unknown");
+					expect(before.references.historyCoverage).toBe("unknown");
 				}),
 			);
 		});

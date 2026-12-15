@@ -4,7 +4,6 @@ import type { VersionRef } from "../api/types.ts";
 import type { ActiveUseRecord, ActiveUseSnapshot } from "../domain/active-use.ts";
 import { validateInput } from "../domain/input-errors.ts";
 import {
-	DEFAULT_RETAINED_REFERENCE_LIMITS,
 	parseReferenceLimits,
 	ReferenceConflictError,
 	ReferenceLimitError,
@@ -66,7 +65,6 @@ export interface ActiveUseFence {
 
 export interface ActiveUseOptions {
 	readonly limits?: RetainedReferenceLimits;
-	readonly tombstoneLimits?: RetainedReferenceLimits;
 	readonly io?: AtomicFileIo;
 	readonly probe?: ExistingLockProbe;
 }
@@ -80,14 +78,12 @@ export interface ActiveUseOptions {
 export class ActiveUses {
 	readonly #root: StoreRoot;
 	readonly #limits: RetainedReferenceLimits;
-	readonly #tombstoneLimits: RetainedReferenceLimits;
 	readonly #records: ActiveUseRecords;
 	readonly #probe: ExistingLockProbe;
 
 	constructor(root: StoreRoot, options: ActiveUseOptions = {}) {
 		this.#root = root;
 		this.#limits = parseReferenceLimits(options.limits ?? DEFAULT_ACTIVE_USE_LIMITS);
-		this.#tombstoneLimits = parseReferenceLimits(options.tombstoneLimits ?? DEFAULT_RETAINED_REFERENCE_LIMITS);
 		this.#records = new ActiveUseRecords(root, this.#limits, options.io);
 		this.#probe = options.probe ?? new KernelLocks();
 	}
@@ -196,7 +192,7 @@ export class ActiveUses {
 		const ownerFile = this.#root.leaseFileIdentity;
 		await verifyRuntimeLeaseIdentity(this.#root.paths.leases, this.#root.leaseId, ownerFile);
 		const snapshot = await this.#records.read(scope);
-		await assertNotTombstoned(this.#root, own.ref, scope, this.#tombstoneLimits);
+		await assertNotTombstoned(this.#root, own.ref, scope);
 		const { version, previousRef } = await checkedSelectedPublishedReferenceEvidence(this.#root, own.ref, scope);
 		const record: ActiveUseRecord = {
 			id: pin.id,

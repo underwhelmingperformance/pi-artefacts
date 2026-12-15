@@ -1,8 +1,8 @@
 import { once } from "node:events";
 import { join } from "node:path";
 
+import { referenceRef } from "../../src/domain/retained-reference.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { ReferenceLimitError, ReferenceProtectionError } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 
@@ -54,14 +54,9 @@ try {
 				return;
 			}
 			if (action === "controlled-tombstone") {
-				// CONTROLLED protocol fixture: referenced cleanup is not implemented.
 				await uses.fenced(scope, async (fence) => {
 					await fence.assertUnpinned(ref);
-					await replaceAtomicText(
-						root.paths.tombstones,
-						"ledger.json",
-						JSON.stringify({ schemaVersion: 1, storageId: root.identity.storageId, revision: 1, refs: [ref] }),
-					);
+					await root.publications(scope).tombstone(referenceRef(ref));
 				});
 				send({ status: "tombstoned" });
 				return;

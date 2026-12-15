@@ -41,6 +41,7 @@ import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
 import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import type { CommittedPredecessor } from "../../src/storage/publication-namespace.ts";
 import { PublicationCursorError } from "../../src/storage/publication-pages.ts";
+import { ReferenceProtectionError } from "../../src/storage/reference-protection.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
@@ -1594,6 +1595,58 @@ describe("binding attachments in SQLite", () => {
 });
 
 describe("publication worker", () => {
+	it.each([
+		["published", "tombstoned"],
+		["tombstoned", "published"],
+	] as const)("protects a %s version from the opposite decision", async (first, second) => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor, gate, capture } = await competitors(resources);
+		const { ref } = capture.result.version;
+		const decide = {
+			published: () => writer.commit(capture, gate),
+			tombstoned: () => competitor.tombstone(ref),
+		};
+		const receipt = await decide[first]();
+		await expect(decide[second]()).rejects.toStrictEqual(new ReferenceProtectionError(first, ref));
+		await expect(decide[first]()).resolves.toStrictEqual(receipt);
+	});
+
+	it("identifies a damaged retention record through the worker", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-retention-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const reserved = await writer.reserve(proposal());
+		const { ref } = reserved.result.version;
+		await writer.tombstone(ref);
+		using database = new DatabaseSync(join(scratch.path, "artefacts.sqlite"));
+		database.exec("UPDATE version_tombstone SET checksum = 'changed'");
+		await expect(writer.tombstoned(ref)).rejects.toMatchObject({
+			name: "StorageRecordError",
+			record: "retained references",
+		});
+	});
+
+	it("rolls back a refused retention and shares later protection with a second worker", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor, capture } = await competitors(resources);
+		const { ref, libraryBundleId, sha256 } = capture.result.version;
+		const record = {
+			id: "retained",
+			owner: { kind: "operation", operation: capture.operation },
+			target: { kind: "pending-publication", ref, libraryBundleId, inventoryDigest: sha256 },
+		} as const;
+		const refused = new Error("Selection changed");
+		await expect(
+			writer.retain(record, () => {
+				throw refused;
+			}),
+		).rejects.toBe(refused);
+		await expect(competitor.references(0, 1)).resolves.toStrictEqual({ revision: 0, records: [] });
+		await expect(writer.retain(record)).resolves.toStrictEqual({ revision: 1, record });
+		await expect(competitor.tombstone(ref)).rejects.toStrictEqual(new ReferenceProtectionError("retained", ref));
+		await expect(competitor.reference(record.id)).resolves.toStrictEqual(record);
+	});
+
 	it("pages through unpublished creations and the latest publication across reservation gaps", async () => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-catalogue-"));
 		const directory = await ManagedDirectory.admit(scratch.path);

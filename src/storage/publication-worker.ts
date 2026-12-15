@@ -9,12 +9,15 @@ import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { PublicationConflictError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
+import { ReferenceConflictError, ReferenceLimitError } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
 import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
 import { PublicationCursorError } from "./publication-pages.ts";
+import { RetentionDeniedError } from "./publication-thread.ts";
 import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
+import { ReferenceProtectionError } from "./reference-protection.ts";
 import { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError } from "./version-pages.ts";
 
@@ -44,8 +47,37 @@ function createAuthority(port: Readonly<MessagePort>): Pick<BindingCreateGate, "
 	return { validate: (origin) => approved(port, { status: "create", origin }) };
 }
 
+function retentionAuthority(port: Readonly<MessagePort>): () => void {
+	return () => {
+		if (!approved(port, { status: "retention" })) {
+			throw new RetentionDeniedError();
+		}
+	};
+}
+
 function perform(store: SqlitePublications, query: Queries[keyof Queries], port: Readonly<MessagePort>) {
 	switch (query.method) {
+		case "reference": {
+			return store.reference(...query.args);
+		}
+		case "references": {
+			return store.references(...query.args);
+		}
+		case "tombstones": {
+			return store.tombstones(...query.args);
+		}
+		case "tombstoned": {
+			return store.tombstoned(...query.args);
+		}
+		case "retained": {
+			return store.retained(...query.args);
+		}
+		case "retain": {
+			return store.retain(query.args[0], retentionAuthority(port));
+		}
+		case "tombstone": {
+			return store.tombstone(query.args[0], retentionAuthority(port));
+		}
 		case "reserve": {
 			return store.reserve(...query.args);
 		}
@@ -139,6 +171,18 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 }
 
 function failed(error: Readonly<Error>): DatabaseFailure {
+	if (error instanceof RetentionDeniedError) {
+		return { status: "failed", kind: "retention-denied", error };
+	}
+	if (error instanceof ReferenceConflictError) {
+		return { status: "failed", kind: "reference-conflict", id: error.id, error };
+	}
+	if (error instanceof ReferenceLimitError) {
+		return { status: "failed", kind: "reference-limit", limit: error.limit, maximum: error.maximum, error };
+	}
+	if (error instanceof ReferenceProtectionError) {
+		return { status: "failed", kind: "protection", reason: error.kind, ref: error.ref, error };
+	}
 	if (error instanceof PublicationFailurePersistenceError) {
 		const errors: readonly unknown[] = error.errors;
 		const [primary, writeFailure] = errors;
@@ -173,7 +217,7 @@ function failed(error: Readonly<Error>): DatabaseFailure {
 		return { status: "failed", kind: error.kind, error };
 	}
 	if (error instanceof StorageRecordError) {
-		return { status: "failed", kind: "record", error };
+		return { status: "failed", kind: "record", record: error.record, error };
 	}
 	if (error instanceof PublicationCursorError) {
 		return { status: "failed", kind: "publication-cursor", error };

@@ -222,7 +222,7 @@ describe("scoped publication operations", () => {
 			const result = await root.run((scope) => publisher.publish(input, scope));
 			const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 			const recordId = publicationRecordId(owned.operation);
-			const before = await readFile(`${root.paths.references}/ledger.json`, "utf8");
+			const before = await root.run((scope) => root.publications(scope).references(0, 1));
 			const unattempted = await root.run((scope) => publisher.operation(originScope, input.operationId, scope));
 			expect({ inspection: unattempted, attempts: gate.attempts }).toStrictEqual({
 				inspection: committedInspection(root, input, result),
@@ -247,7 +247,7 @@ describe("scoped publication operations", () => {
 			expect({
 				attempts: gate.attempts,
 				entries: gate.entries,
-				ledger: await readFile(`${root.paths.references}/ledger.json`, "utf8"),
+				ledger: await root.run((scope) => root.publications(scope).references(0, 1)),
 			}).toStrictEqual({
 				attempts: [recordId, recordId],
 				entries: [{ recordId, origin: input.origin, result }],

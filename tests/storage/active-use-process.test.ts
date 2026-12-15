@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -8,7 +8,6 @@ import type { VersionRef } from "../../src/api/types.ts";
 import type { ReferenceOwner } from "../../src/domain/retained-reference.ts";
 import { ActiveUses, DEFAULT_ACTIVE_USE_LIMITS } from "../../src/storage/active-uses.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { RetainedReferences, ReferenceProtectionError } from "../../src/storage/retained-references.ts";
 import { probeExistingRuntimeLease } from "../../src/storage/runtime-lease.ts";
@@ -16,7 +15,12 @@ import { StoreRoot } from "../../src/storage/store-root.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
 import { acquiredRecord, startActiveUseOwner } from "./active-use-process-fixtures.ts";
 import { waitForSuspension } from "./process-suspension.ts";
-import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
+import {
+	allocateReference,
+	referenceOperation,
+	seedReferenceVersion,
+	withReferenceStore,
+} from "./retained-reference-fixtures.ts";
 
 function inspect(root: StoreRoot) {
 	return root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
@@ -52,7 +56,7 @@ describe("active-use native process fencing", () => {
 					fence.retainPublished({ id: "permanent-history", owner: ownerEvidence, ref: version.ref }),
 				),
 			);
-			const durable = await readFile(join(root.paths.references, "ledger.json"), "utf8");
+			const durable = await root.run((scope) => root.publications(scope).references(0, 1));
 			const owner = startActiveUseOwner(root, version.ref);
 			try {
 				await owner.message();
@@ -74,7 +78,7 @@ describe("active-use native process fencing", () => {
 				expect({
 					removed,
 					snapshot: await inspect(root),
-					durable: await readFile(join(root.paths.references, "ledger.json"), "utf8"),
+					durable: await root.run((scope) => root.publications(scope).references(0, 1)),
 					lease: await probeExistingRuntimeLease(root.paths.leases, record.ownerNonce),
 					inode: finalLease.ino,
 					exit: await owner.exited,
@@ -173,34 +177,24 @@ describe("active-use native process fencing", () => {
 		});
 	});
 
-	it("excludes pin admission after a CONTROLLED protocol tombstone through the same native fence", async () => {
+	it("rejects a waiting pin after a tombstone commits under the reference lock", async () => {
 		await withReferenceStore(async (root) => {
-			const { version } = await seedReferenceVersion(root);
-			const contender = startActiveUseOwner(root, version.ref, "pin");
+			const { ref } = await root.run((scope) => allocateReference(root, referenceOperation(root), scope));
+			const contender = startActiveUseOwner(root, ref, "pin");
 			try {
 				await contender.message();
 				await root.run((scope) =>
 					new ActiveUses(root).fenced(scope, async (fence) => {
 						contender.child.send("go");
 						await expect(contender.message()).resolves.toStrictEqual({ status: "attempting" });
-						await fence.assertUnpinned(version.ref);
-						// CONTROLLED protocol fixture: no referenced-cleanup handler exists.
-						await replaceAtomicText(
-							root.paths.tombstones,
-							"ledger.json",
-							JSON.stringify({
-								schemaVersion: 1,
-								storageId: root.identity.storageId,
-								revision: 1,
-								refs: [version.ref],
-							}),
-						);
+						await fence.assertUnpinned(ref);
+						await root.publications(scope).tombstone(ref);
 					}),
 				);
 				await expect(contender.message()).resolves.toStrictEqual({
 					status: "protected",
 					kind: "tombstoned",
-					ref: version.ref,
+					ref,
 				});
 				await expect(inspect(root)).resolves.toStrictEqual({
 					schemaVersion: 1,
@@ -245,7 +239,11 @@ describe("active-use native process fencing", () => {
 				await expect(new KernelLocks().probe(join(root.paths.locks, "references.lock"))).resolves.toBe("held");
 				release.resolve();
 				await pending;
-				await expect(contender.message()).resolves.toStrictEqual({ status: "tombstoned" });
+				await expect(contender.message()).resolves.toStrictEqual({
+					status: "protected",
+					kind: "published",
+					ref: version.ref,
+				});
 				await expect(inspect(root)).resolves.toStrictEqual({
 					schemaVersion: 1,
 					storageId: root.identity.storageId,

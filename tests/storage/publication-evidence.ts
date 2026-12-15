@@ -5,6 +5,8 @@ import type { LockScope } from "../../src/storage/kernel-lock.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 
 interface PublicationHooks {
+	readonly beforeRetain?: () => Promise<void> | void;
+	readonly afterRetain?: () => Promise<void> | void;
 	readonly beforeRegistry?: () => Promise<void> | void;
 	readonly afterRegistry?: () => Promise<void> | void;
 	readonly beforeRead?: () => Promise<void> | void;
@@ -21,6 +23,13 @@ export function observePublications(root: StoreRoot, hooks: PublicationHooks) {
 	const publications = root.publications.bind(root);
 	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
 		const queries = publications(scope);
+		const retain = queries.retain.bind(queries);
+		queries.retain = async (...args) => {
+			await hooks.beforeRetain?.();
+			const receipt = await retain(...args);
+			await hooks.afterRetain?.();
+			return receipt;
+		};
 		const registry = queries.recordRegistry.bind(queries);
 		queries.recordRegistry = async (...args) => {
 			await hooks.beforeRegistry?.();

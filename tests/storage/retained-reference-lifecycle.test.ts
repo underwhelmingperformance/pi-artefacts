@@ -1,12 +1,9 @@
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { InputValidationError } from "../../src/domain/input-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { errorCause, LeaseClosedError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
@@ -15,6 +12,7 @@ import type { ReferenceFence } from "../../src/storage/retained-references.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRoot as Root } from "../../src/storage/store-root.ts";
+import { observePublications } from "./publication-evidence.ts";
 import {
 	allocateReference,
 	pendingReference,
@@ -28,48 +26,16 @@ async function prepare(root: Root) {
 	return pendingReference(operation);
 }
 
-function renameGate() {
+function retentionGate(root: Root) {
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
-	const io: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
+	observePublications(root, {
+		beforeRetain: () => {
 			entered.resolve();
-			await release.promise;
-			await nodeAtomicFileIo.rename(source, destination);
+			return release.promise;
 		},
-	};
-	return {
-		io,
-		entered: entered.promise,
-		release: () => {
-			release.resolve();
-		},
-	};
-}
-
-function cancellingIo(controller: Readonly<Pick<AbortController, "abort">>, phase: "before" | "after"): AtomicFileIo {
-	return {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			return {
-				...handle,
-				close: async () => {
-					await handle.close();
-					if (phase === "before") {
-						controller.abort(new Error("Before rename"));
-					}
-				},
-			};
-		},
-		rename: async (source, destination) => {
-			await nodeAtomicFileIo.rename(source, destination);
-			if (phase === "after") {
-				controller.abort(new Error("After rename"));
-			}
-		},
-	};
+	});
+	return { entered: entered.promise, release: release.resolve };
 }
 
 function releaseFailureProvider(failure: Readonly<Error>): KernelLockProvider {
@@ -107,11 +73,11 @@ async function captureFailure(pending: Promise<unknown>): Promise<Error> {
 }
 
 describe("retained reference scope and commit lifetime", () => {
-	it("drains a detached snapshot replacement before releasing the fence and lifetime lease", async () => {
+	it("drains a detached retention request before releasing the fence and lifetime lease", async () => {
 		await withReferenceStore(async (root) => {
 			const request = await prepare(root);
-			const gate = renameGate();
-			const ledger = new RetainedReferences(root, undefined, gate.io);
+			const gate = retentionGate(root);
+			const ledger = new RetainedReferences(root);
 			const captured = Promise.withResolvers<ReferenceFence>();
 			const pending = root.run((admission) =>
 				ledger.run(admission, (fence) => {
@@ -161,22 +127,28 @@ describe("retained reference scope and commit lifetime", () => {
 		});
 	});
 
-	it("keeps pre-rename cancellation uncommitted and removes only its own sibling temp", async () => {
+	it("leaves no reference if cancelled before commit", async () => {
 		await withReferenceStore(async (root) => {
 			const request = await prepare(root);
 			const controller = new AbortController();
-			const ledger = new RetainedReferences(root, undefined, cancellingIo(controller, "before"));
+			const cancelled = new Error("Cancelled before retention");
+			const restore = observePublications(root, {
+				beforeRetain: () => {
+					controller.abort(cancelled);
+				},
+			});
+			const ledger = new RetainedReferences(root);
 			await expect(
 				root.run(
 					(admission) => ledger.run(admission, (fence) => fence.retainPendingPublication(request)),
 					controller.signal,
 				),
-			).rejects.toStrictEqual(
-				new AtomicFileError("cancelled", join(root.paths.references, "ledger.json"), {
-					cause: new Error("Before rename"),
-				}),
-			);
-			await expect(readdir(root.paths.references)).resolves.toStrictEqual([]);
+			).rejects.toBe(cancelled);
+			restore();
+			await expect(root.run((scope) => root.publications(scope).references(0, 1))).resolves.toStrictEqual({
+				revision: 0,
+				records: [],
+			});
 			const receipt = await root.run((admission) =>
 				new RetainedReferences(root).run(admission, (fence) => fence.retainPendingPublication(request)),
 			);
@@ -184,11 +156,16 @@ describe("retained reference scope and commit lifetime", () => {
 		});
 	});
 
-	it("returns the committed receipt after post-rename cancellation and replays it after restart", async () => {
+	it("returns and replays the receipt if cancellation follows the commit", async () => {
 		await withReferenceStore(async (root) => {
 			const request = await prepare(root);
 			const controller = new AbortController();
-			const ledger = new RetainedReferences(root, undefined, cancellingIo(controller, "after"));
+			observePublications(root, {
+				afterRetain: () => {
+					controller.abort(new Error("Cancelled after retention"));
+				},
+			});
+			const ledger = new RetainedReferences(root);
 			const receipt = await root.run(
 				(admission) => ledger.run(admission, (fence) => fence.retainPendingPublication(request)),
 				controller.signal,
@@ -211,7 +188,7 @@ describe("retained reference scope and commit lifetime", () => {
 		});
 	});
 
-	it("returns detached receipts and checked snapshots rather than mutable store state", async () => {
+	it("returns detached receipts and inspection pages", async () => {
 		await withReferenceStore(async (root) => {
 			const request = await prepare(root);
 			const ledger = new RetainedReferences(root);
@@ -226,11 +203,11 @@ describe("retained reference scope and commit lifetime", () => {
 		});
 	});
 
-	it("rejects overlapping scoped methods rather than racing snapshot reservations", async () => {
+	it("rejects overlapping retention requests", async () => {
 		await withReferenceStore(async (root) => {
 			const request = await prepare(root);
-			const gate = renameGate();
-			const ledger = new RetainedReferences(root, undefined, gate.io);
+			const gate = retentionGate(root);
+			const ledger = new RetainedReferences(root);
 			await expect(
 				root.run((scope) =>
 					ledger.run(scope, async (fence) => {
@@ -278,46 +255,6 @@ describe("retained reference scope and commit lifetime", () => {
 			} finally {
 				await root.close();
 			}
-		});
-	});
-
-	it("preserves write, close and cleanup failures as actual ordered causes", async () => {
-		await withReferenceStore(async (root) => {
-			const request = await prepare(root);
-			const write = new Error("Write failure");
-			const close = new Error("Close failure");
-			const cleanup = new Error("Cleanup failure");
-			const io: AtomicFileIo = {
-				...nodeAtomicFileIo,
-				open: async (path, flags, mode) => {
-					const handle = await nodeAtomicFileIo.open(path, flags, mode);
-					return {
-						...handle,
-						write: () => Promise.reject(write),
-						close: async () => {
-							await handle.close();
-							throw close;
-						},
-					};
-				},
-				unlink: () => Promise.reject(cleanup),
-			};
-			const failure = await captureFailure(
-				root.run((scope) =>
-					new RetainedReferences(root, undefined, io).run(scope, (fence) => fence.retainPendingPublication(request)),
-				),
-			);
-			const causes = aggregate(failure.cause);
-			const first: unknown = causes.errors[0];
-			expect(causes.errors).toStrictEqual([
-				new AtomicFileError("io", join(root.paths.references, "ledger.json"), { cause: write }),
-				close,
-				cleanup,
-			]);
-			expect(Object.getOwnPropertyDescriptor(first, "cause")?.value).toBe(write);
-			expect(causes.errors[1]).toBe(close);
-			expect(causes.errors[2]).toBe(cleanup);
-			await expect(readdir(root.paths.references)).resolves.toHaveLength(1);
 		});
 	});
 });

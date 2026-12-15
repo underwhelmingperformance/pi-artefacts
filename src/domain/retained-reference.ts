@@ -4,12 +4,12 @@ import { Buffer } from "node:buffer";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BatchId, BindingId, DraftId, Generation, IdentifierTypes, VersionRef } from "../api/types.ts";
-import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
+import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
 import { reviewOwner } from "./review-owner.ts";
 import type { ReviewOwner } from "./review-owner.ts";
 import { StorageRecordError } from "./storage-errors.ts";
-import { decodeStorageIdentity, parseOperationKey } from "./storage-model.ts";
+import { parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
 
 export type ReferenceOwner =
@@ -52,31 +52,11 @@ export interface DurableReference {
 	readonly target: ReferenceTarget;
 }
 
-export interface ReferenceSnapshot {
-	readonly schemaVersion: 1;
-	readonly storageId: string;
-	readonly revision: number;
-	readonly records: readonly DurableReference[];
-}
-
-export interface VersionTombstones {
-	readonly schemaVersion: 1;
-	readonly storageId: string;
-	readonly revision: number;
-	readonly refs: readonly VersionRef[];
-}
-
 export interface RetainedReferenceLimits {
 	readonly records: number;
 	readonly snapshotBytes: number;
 	readonly namespaceEntries: number;
 }
-
-export const DEFAULT_RETAINED_REFERENCE_LIMITS: RetainedReferenceLimits = Object.freeze({
-	records: 4096,
-	snapshotBytes: 8_388_608,
-	namespaceEntries: 64,
-});
 
 export class ReferenceLimitError extends Error {
 	override readonly name = "ReferenceLimitError";
@@ -238,34 +218,9 @@ function durableReference(value: unknown, storageId: string): DurableReference {
 	throw new InputValidationError("Invalid retained target evidence");
 }
 
-function header(fields: ReadonlyMap<string, unknown>, storageId: string) {
-	const identity = decodeStorageIdentity({
-		schemaVersion: fields.get("schemaVersion"),
-		storageId: fields.get("storageId"),
-	});
-	const revision = fields.get("revision");
-	if (
-		identity.storageId !== storageId ||
-		typeof revision !== "number" ||
-		!Number.isSafeInteger(revision) ||
-		revision < 0
-	) {
-		throw new InputValidationError("Invalid reference snapshot identity or revision");
-	}
-	return { ...identity, revision };
-}
-
-function entries(value: unknown, maximum: number): readonly unknown[] {
-	return arrayValues(value, Number.MAX_SAFE_INTEGER, (length) => {
-		if (length > maximum) {
-			throw new ReferenceLimitError("records", maximum);
-		}
-	});
-}
-
-function checked<Value>(use: () => Value): Value {
+export function decodeDurableReference(value: unknown, storageId: string): DurableReference {
 	try {
-		return use();
+		return durableReference(value, storageId);
 	} catch (error) {
 		let passthrough = false;
 		if (Error.isError(error)) {
@@ -280,29 +235,7 @@ function checked<Value>(use: () => Value): Value {
 		}
 		throw new StorageRecordError(
 			"retained references",
-			Error.isError(error) ? error : new InputValidationError("Invalid reference snapshot", { cause: error }),
+			Error.isError(error) ? error : new InputValidationError("Invalid retained reference", { cause: error }),
 		);
 	}
-}
-
-export function decodeReferenceSnapshot(value: unknown, storageId: string, maximum: number): ReferenceSnapshot {
-	return checked(() => {
-		const fields = fixedDataFields(value, [["schemaVersion", "storageId", "revision", "records"]]);
-		const records = entries(fields.get("records"), maximum).map((entry) => durableReference(entry, storageId));
-		if (new Set(records.map((entry) => entry.id)).size !== records.length) {
-			throw new InputValidationError("Duplicate reference identities");
-		}
-		return { ...header(fields, storageId), records };
-	});
-}
-
-export function decodeVersionTombstones(value: unknown, storageId: string, maximum: number): VersionTombstones {
-	return checked(() => {
-		const fields = fixedDataFields(value, [["schemaVersion", "storageId", "revision", "refs"]]);
-		const refs = entries(fields.get("refs"), maximum).map((entry) => referenceRef(entry));
-		if (new Set(refs.map((ref) => JSON.stringify(ref))).size !== refs.length) {
-			throw new InputValidationError("Duplicate version tombstones");
-		}
-		return { ...header(fields, storageId), refs };
-	});
 }

@@ -38,6 +38,7 @@ import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation, binding } from "../domain/storage-model-fixtures.ts";
+import { observePublications } from "../storage/publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "../storage/publication-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 
@@ -902,14 +903,16 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it("writes neither retention nor an annotation when authority expires during ledger staging", async () => {
+	it("leaves no retention or annotation when authority expires before the database commit", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const available = new AbortController();
-			const io = onStageClosed(() => {
-				available.abort(new ReviewConflictError("authority"));
+			observePublications(root, {
+				beforeRetain: () => {
+					available.abort(new ReviewConflictError("authority"));
+				},
 			});
-			const retained = new RetainedReferences(root, undefined, io);
+			const retained = new RetainedReferences(root);
 			const service = new DocumentAnnotations(
 				root,
 				annotationSelection(version.ref),
@@ -927,10 +930,7 @@ describe(DocumentAnnotations, () => {
 					},
 				}),
 			);
-			await expect(pending).rejects.toMatchObject({
-				name: "AtomicFileError",
-				cause: new ReviewConflictError("authority"),
-			});
+			await expect(pending).rejects.toStrictEqual(new ReviewConflictError("authority"));
 			assert.ok(available.signal.aborted);
 			expect({ ledger: await inspect(), page: await readPage(root, service, {}) }).toStrictEqual({
 				ledger: before,
@@ -996,38 +996,35 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it.each(["references", "tombstones"] as const)(
-		"rejects a replaced %s directory before retention and append",
-		async (name) => {
-			await withReferenceStore(async (root) => {
-				const { version } = await seedReferenceVersion(root);
-				const service = new DocumentAnnotations(root, annotationSelection(version.ref));
-				const retained = new RetainedReferences(root);
-				const inspect = () => root.run((scope) => retained.run(scope, (fence) => fence.inspect()));
-				const before = { ledger: await inspect(), page: await readPage(root, service, {}) };
-				const directory = root.paths[name];
-				const displaced = join(root.path, "displaced-ledger");
-				const replacement = join(root.path, "replacement-ledger");
-				const pending = submit(
-					root,
-					service,
-					{ expectedRevision: 0, operationId: newOperationId(), userComment: "No append on changed storage" },
-					async () => {
-						await rename(directory, displaced);
-						await mkdir(directory, { mode: 0o700 });
-					},
-				);
-				try {
-					await expect(pending).rejects.toBeInstanceOf(UnsafeStoreEntryError);
-					await expect(readdir(directory)).resolves.toStrictEqual([]);
-				} finally {
-					await rename(directory, replacement);
-					await rename(displaced, directory);
-				}
-				expect({ ledger: await inspect(), page: await readPage(root, service, {}) }).toStrictEqual(before);
-			});
-		},
-	);
+	it("rejects a replaced database directory before retention and append", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const service = new DocumentAnnotations(root, annotationSelection(version.ref));
+			const retained = new RetainedReferences(root);
+			const inspect = () => root.run((scope) => retained.run(scope, (fence) => fence.inspect()));
+			const before = { ledger: await inspect(), page: await readPage(root, service, {}) };
+			const directory = root.paths.database;
+			const displaced = join(root.path, "displaced-ledger");
+			const replacement = join(root.path, "replacement-ledger");
+			const pending = submit(
+				root,
+				service,
+				{ expectedRevision: 0, operationId: newOperationId(), userComment: "No append on changed storage" },
+				async () => {
+					await rename(directory, displaced);
+					await mkdir(directory, { mode: 0o700 });
+				},
+			);
+			try {
+				await expect(pending).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+				await expect(readdir(directory)).resolves.toStrictEqual([]);
+			} finally {
+				await rename(directory, replacement);
+				await rename(displaced, directory);
+			}
+			expect({ ledger: await inspect(), page: await readPage(root, service, {}) }).toStrictEqual(before);
+		});
+	});
 
 	it("returns the same receipt to two identical requests that inspect before either commits", async () => {
 		await withReferenceStore(async (root) => {
@@ -1064,13 +1061,12 @@ describe(DocumentAnnotations, () => {
 			const receipt = await submit(root, writer, input);
 			await submit(root, writer, { expectedRevision: 1, operationId: newOperationId(), userComment: "Later" });
 			const stages: string[] = [];
-			const retained = new RetainedReferences(
-				root,
-				undefined,
-				onStageClosed(() => {
+			const retained = new RetainedReferences(root);
+			observePublications(root, {
+				beforeRetain: () => {
 					stages.push("retention");
-				}),
-			);
+				},
+			});
 			const journals = new ReviewJournals(root, {
 				io: onStageClosed(() => {
 					stages.push("journal");

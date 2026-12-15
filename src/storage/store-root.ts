@@ -71,9 +71,7 @@ export interface StorePaths {
 	readonly reviews: string;
 	readonly libraries: string;
 	readonly operations: string;
-	readonly references: string;
 	readonly activeUses: string;
-	readonly tombstones: string;
 	readonly exports: string;
 	readonly caches: string;
 	readonly temporary: string;
@@ -112,9 +110,7 @@ function storePaths(root: string): StorePaths {
 		reviews: join(root, "reviews"),
 		libraries: join(root, "libraries"),
 		operations: join(root, "operations"),
-		references: join(root, "references"),
 		activeUses: join(root, "active-uses"),
-		tombstones: join(root, "tombstones"),
 		exports: join(root, "exports"),
 		caches: join(root, "caches"),
 		temporary: join(root, "temporary"),

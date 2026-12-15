@@ -2,14 +2,13 @@ import { fork } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import type { EventEmitter } from "node:events";
-import { readdir, writeFile } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
-import { decodeReferenceSnapshot, DEFAULT_RETAINED_REFERENCE_LIMITS } from "../../src/domain/retained-reference.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { LibraryBundles, libraryBundleInfo } from "../../src/storage/library-bundles.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
@@ -99,23 +98,13 @@ function installerGate() {
 }
 
 describe("retained reference native process fencing", () => {
-	it("admits exactly one of two different IDs racing for the real default final slot", async () => {
+	it("assigns consecutive revisions to concurrent reservations for the same version", async () => {
 		await withReferenceStore(async (root) => {
 			const operation = referenceOperation(root);
 			await root.run((scope) => allocateReference(root, operation, scope));
 			const request = pendingReference(operation);
 			const ledger = new RetainedReferences(root);
 			const receipt = await root.run((scope) => ledger.run(scope, (fence) => fence.retainPendingPublication(request)));
-			const records = Array.from({ length: DEFAULT_RETAINED_REFERENCE_LIMITS.records - 1 }, (_value, index) => ({
-				...receipt.record,
-				id: `seed-${index}`,
-			}));
-			const snapshot = decodeReferenceSnapshot(
-				{ schemaVersion: 1, storageId: root.identity.storageId, revision: records.length, records },
-				root.identity.storageId,
-				DEFAULT_RETAINED_REFERENCE_LIMITS.records,
-			);
-			await writeFile(join(root.paths.references, "ledger.json"), JSON.stringify(snapshot), { mode: 0o600 });
 			const first = startOwner(root, { ...request, id: "first" });
 			const second = startOwner(root, { ...request, id: "second" });
 			try {
@@ -135,20 +124,22 @@ describe("retained reference native process fencing", () => {
 				);
 				const results = await Promise.all([first.message(), second.message()]);
 				const inspected = await root.run((scope) => ledger.run(scope, (fence) => fence.inspect()));
-				const winner = inspected.records.at(-1);
+				const ids = inspected.records.slice(1).map((record) => record.id);
+				expect(ids.toSorted()).toStrictEqual(["first", "second"]);
+				const records = ids.map((id) => ({ ...receipt.record, id }));
 				expect(inspected).toStrictEqual({
 					schemaVersion: 1,
 					storageId: root.identity.storageId,
-					revision: 4096,
-					records: [...records, winner],
+					revision: 3,
+					records: [receipt.record, ...records],
 					tombstones: { revision: 0, refs: [] },
 					historyCoverage: "unknown",
 				});
 				expect(results).toStrictEqual(
-					expect.arrayContaining([
-						{ status: "committed", receipt: { revision: 4096, record: winner } },
-						{ status: "limit", limit: "records", maximum: 4096 },
-					]),
+					["first", "second"].map((id) => ({
+						status: "committed",
+						receipt: { revision: ids.indexOf(id) + 2, record: { ...receipt.record, id } },
+					})),
 				);
 				await expect(Promise.all([first.exited, second.exited])).resolves.toStrictEqual([
 					{ code: 0, signal: undefined },

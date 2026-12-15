@@ -60,6 +60,7 @@ import {
 	ReferenceAttachmentConflictError,
 } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
+import type { DurableReference } from "../domain/retained-reference.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, decodeStorageIdentity, operationKeyDigest } from "../domain/storage-model.ts";
@@ -72,6 +73,8 @@ import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
 import type { CommittedPredecessor } from "./publication-namespace.ts";
 import { publicationListingDigest, PublicationPage } from "./publication-pages.ts";
 import type { PublicationGate } from "./publications.ts";
+import { ReferenceProtectionError } from "./reference-protection.ts";
+import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
 import { VersionPage } from "./version-pages.ts";
 
 type CatalogueEntry = {
@@ -129,6 +132,7 @@ type Connection = Readonly<Pick<DatabaseSync, "isTransaction" | "exec" | "prepar
 
 // A reservation already owns its number. Only the committed index contributes to the visible history.
 const schema = `
+	${referenceSchema}
 	CREATE TABLE IF NOT EXISTS store (
 		id TEXT PRIMARY KEY,
 		singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1),
@@ -318,12 +322,14 @@ export class SqlitePublications {
 		}
 		return this.#session.database;
 	}
+	readonly #retention: SqliteReferences;
 	readonly #storageId: string;
 	readonly #limits: FileInputLimits;
 
 	constructor(database: Connection, identity: StorageIdentity, limits = DEFAULT_FILE_INPUT_LIMITS, initialise = true) {
 		this.#session = { state: "active", database };
 		this.#storageId = decodeStorageIdentity(identity).storageId;
+		this.#retention = new SqliteReferences(database, this.#storageId);
 		this.#limits = limits;
 		this.#transaction("write", () => {
 			if (!database.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
@@ -336,6 +342,41 @@ export class SqlitePublications {
 			if (database.prepare("SELECT id FROM store").get()?.["id"] !== this.#storageId) {
 				invalid("The database belongs to another store");
 			}
+		});
+	}
+
+	reference(id: string) {
+		return this.#transaction("read", () => this.#retention.reference(id));
+	}
+
+	references(after: number, limit: number) {
+		return this.#transaction("read", () => this.#retention.references(after, limit));
+	}
+
+	tombstones(after: number, limit: number) {
+		return this.#transaction("read", () => this.#retention.tombstones(after, limit));
+	}
+
+	tombstoned(ref: VersionRef) {
+		return this.#transaction("read", () => this.#retention.tombstoned(ref));
+	}
+
+	retained(ref: VersionRef) {
+		return this.#transaction("read", () => this.#retention.retained(ref));
+	}
+
+	retain(record: DurableReference, requireAuthority: () => void) {
+		return this.#transaction("publish", () => this.#retention.retain(record, requireAuthority));
+	}
+
+	tombstone(ref: VersionRef, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			if (this.#committedVersion(ref)) {
+				throw new ReferenceProtectionError("published", ref);
+			}
+			const receipt = this.#retention.tombstone(ref);
+			requireAuthority();
+			return receipt;
 		});
 	}
 
@@ -992,6 +1033,10 @@ export class SqlitePublications {
 				}
 				if (record.state !== "capturing") {
 					throw new PublicationConflictError("operation");
+				}
+				const { ref } = record.result.version;
+				if (this.#retention.tombstoned(ref)) {
+					throw new ReferenceProtectionError("tombstoned", ref);
 				}
 				const head = this.head(record.binding.artefactId);
 				if (!publicationFollowsHead(record, head?.ref.version)) {

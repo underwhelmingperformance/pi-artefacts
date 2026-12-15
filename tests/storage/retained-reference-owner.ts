@@ -1,10 +1,6 @@
 import { once } from "node:events";
 
-import {
-	RetainedReferences,
-	ReferenceLimitError,
-	ReferenceProtectionError,
-} from "../../src/storage/retained-references.ts";
+import { RetainedReferences, ReferenceProtectionError } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 
 const [path, encoded, action] = process.argv.slice(2);
@@ -25,9 +21,7 @@ try {
 		);
 		process.send({ status: "committed", receipt });
 	} catch (error) {
-		if (error instanceof ReferenceLimitError) {
-			process.send({ status: "limit", limit: error.limit, maximum: error.maximum });
-		} else if (error instanceof ReferenceProtectionError) {
+		if (error instanceof ReferenceProtectionError) {
 			process.send({ status: "protected", kind: error.kind, ref: error.ref });
 		} else {
 			throw error;

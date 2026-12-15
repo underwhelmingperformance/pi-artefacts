@@ -1,18 +1,34 @@
 import type { MessagePort } from "node:worker_threads";
 
-import type { BindingSnapshot, OperationOrigin } from "../api/types.ts";
+import type { BindingSnapshot, OperationOrigin, VersionRef } from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import type { InputLimit } from "../domain/input-errors.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
 import type { PublicationConflictError } from "../domain/publication.ts";
+import type { ReferenceLimitError } from "../domain/retained-reference.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
 import type { CommittedPredecessor } from "./publication-namespace.ts";
+import type { ReferenceProtectionError } from "./reference-protection.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
+
+export class RetentionDeniedError extends Error {
+	override readonly name = "RetentionDeniedError";
+	constructor() {
+		super("The store declined the retention change");
+	}
+}
 
 export type Queries = {
 	[Method in keyof SqlitePublications]: {
 		readonly method: Method;
-		readonly args: Method extends "commit" | "commitCheckout" | "commitCreate" | "commitReference" | "commitCopy"
+		readonly args: Method extends
+			| "commit"
+			| "commitCheckout"
+			| "commitCreate"
+			| "commitReference"
+			| "commitCopy"
+			| "retain"
+			| "tombstone"
 			? readonly [Parameters<SqlitePublications[Method]>[0]]
 			: Readonly<Parameters<SqlitePublications[Method]>>;
 	};
@@ -34,11 +50,38 @@ export type DatabaseRequest =
 	| { readonly close: true };
 
 export type Approval =
+	| { readonly status: "retention" }
 	| { readonly status: "create"; readonly origin: CreateOrigin }
 	| { readonly status: "predecessor"; readonly candidate: CommittedPredecessor }
 	| { readonly status: "authorise"; readonly binding: BindingSnapshot; readonly origin: OperationOrigin };
 
 export type DatabaseFailure =
+	| {
+			readonly status: "failed";
+			readonly kind: "reference-conflict";
+			readonly id: string;
+			readonly error: Readonly<Error>;
+	  }
+	| {
+			readonly status: "failed";
+			readonly kind: "reference-limit";
+			readonly limit: ReferenceLimitError["limit"];
+			readonly maximum: number;
+			readonly error: Readonly<Error>;
+	  }
+	| {
+			readonly status: "failed";
+			readonly kind: "record";
+			readonly record: string;
+			readonly error: Readonly<Error>;
+	  }
+	| {
+			readonly status: "failed";
+			readonly kind: "protection";
+			readonly reason: ReferenceProtectionError["kind"];
+			readonly ref: VersionRef;
+			readonly error: Readonly<Error>;
+	  }
 	| {
 			readonly status: "failed";
 			readonly kind: "limit";
@@ -64,6 +107,7 @@ export type DatabaseFailure =
 			readonly status: "failed";
 			readonly error: Readonly<Error>;
 			readonly kind:
+				| "retention-denied"
 				| "checkout-operation"
 				| "checkout-binding"
 				| "create-operation"
@@ -72,7 +116,6 @@ export type DatabaseFailure =
 				| "reference-origin"
 				| "copy-operation"
 				| "copy-origin"
-				| "record"
 				| "cursor"
 				| "publication-cursor"
 				| "input"
