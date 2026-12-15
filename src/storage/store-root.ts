@@ -3,6 +3,10 @@ import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
+import { acquireRelease, promise, runPromise, tryPromise } from "effect/Effect";
+import { void as unit } from "effect/Exit";
+import { close, makeUnsafe, provide } from "effect/Scope";
+
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
@@ -23,6 +27,7 @@ import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { readAtomicText, replaceAtomicText } from "./atomic-file.ts";
 import {
 	errorCause,
+	LeaseClosedError,
 	ManagedLockEvidenceUnavailableError,
 	StorageIoError,
 	UnsupportedFilesystemError,
@@ -33,6 +38,7 @@ import { KernelLocks } from "./kernel-lock.ts";
 import type { KernelLock, KernelLockProvider, LockOptions, LockScope, PostDrainRecovery } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { ManagedDirectoryIo } from "./managed-descendants.ts";
+import { PublicationConnection } from "./publication-connection.ts";
 import { RuntimeLease } from "./runtime-lease.ts";
 
 export interface StoreRootDirectoryIo {
@@ -59,11 +65,13 @@ export interface StoreRootOptions extends LockOptions {
 	readonly identityIo?: AtomicFileIo;
 	readonly directoryIo?: StoreRootDirectoryIo;
 	readonly modelLimits?: StorageModelLimits;
+	readonly openPublications?: typeof PublicationConnection.open;
 }
 
 export interface StorePaths {
 	readonly artefacts: string;
 	readonly appData: string;
+	readonly database: string;
 	readonly drafts: string;
 	readonly reviews: string;
 	readonly libraries: string;
@@ -106,6 +114,7 @@ function storePaths(root: string): StorePaths {
 	return {
 		artefacts: join(root, "artefacts"),
 		appData: join(root, "app-data"),
+		database: join(root, "database"),
 		drafts: join(root, "drafts"),
 		reviews: join(root, "reviews"),
 		libraries: join(root, "libraries"),
@@ -436,6 +445,11 @@ export class StoreRoot {
 	readonly #directories: readonly DirectoryIdentity[];
 	readonly #appData: AppDataDirectoryAdmission;
 	readonly #directoryIo: StoreRootDirectoryIo;
+	readonly #openPublications: typeof PublicationConnection.open;
+	readonly #resources = makeUnsafe();
+	readonly #active = new Set<Promise<unknown>>();
+	#publications: Promise<PublicationConnection> | undefined;
+	#closing: Promise<void> | undefined;
 
 	private constructor(
 		root: DirectoryIdentity,
@@ -447,6 +461,7 @@ export class StoreRoot {
 		appData: AppDataDirectoryAdmission,
 		modelLimits: StorageModelLimits,
 		directoryIo: StoreRootDirectoryIo,
+		openPublications: typeof PublicationConnection.open,
 	) {
 		this.modelLimits = Object.freeze(modelLimits);
 		this.path = root.path;
@@ -457,6 +472,7 @@ export class StoreRoot {
 		this.#directories = [root, ...directories];
 		this.#appData = appData;
 		this.#directoryIo = directoryIo;
+		this.#openPublications = openPublications;
 	}
 
 	static async open(path: unknown, options: StoreRootOptions = {}): Promise<StoreRoot> {
@@ -473,7 +489,18 @@ export class StoreRoot {
 		const lease = await RuntimeLease.open(paths.leases, locks, options);
 		try {
 			await verifyDirectories([root, ...directories], directoryIo);
-			return new StoreRoot(root, identity, paths, locks, lease, directories, appData, modelLimits, directoryIo);
+			return new StoreRoot(
+				root,
+				identity,
+				paths,
+				locks,
+				lease,
+				directories,
+				appData,
+				modelLimits,
+				directoryIo,
+				options.openPublications ?? ((...args) => PublicationConnection.open(...args)),
+			);
 		} catch (error) {
 			try {
 				await lease.close();
@@ -555,21 +582,76 @@ export class StoreRoot {
 
 	track<Value>(
 		scope: LockScope,
-		operation: () => Promise<Value>,
+		operation: (scope: LockScope) => Promise<Value>,
 		recover?: PostDrainRecovery<NoInfer<Value>>,
 	): Promise<Value> {
 		return this.#lease.track(scope, operation, recover);
 	}
 
-	run<Value>(operation: (scope: LockScope) => Promise<Value>, signal?: Readonly<AbortSignal>): Promise<Value> {
-		return this.#lease.run(async (scope) => {
+	publications(scope: LockScope): ReturnType<typeof PublicationConnection.scoped> {
+		return PublicationConnection.scoped(
+			scope.signal,
+			this.fileLimits,
+			(operation) => this.track(scope, operation),
+			() => {
+				this.#publications ??= this.#acquirePublications();
+				return this.#publications;
+			},
+		);
+	}
+
+	async #acquirePublications(): Promise<PublicationConnection> {
+		const resource = acquireRelease(
+			tryPromise({
+				try: () =>
+					this.#openPublications(this.managedDirectory("database"), this.identity, this.modelLimits, this.locks),
+				catch: errorCause,
+			}),
+			(database) => promise(() => database.close()),
+		);
+		try {
+			return await runPromise(provide(resource, this.#resources));
+		} catch (error) {
+			this.#publications = undefined;
+			throw error;
+		}
+	}
+
+	async run<Value>(operation: (scope: LockScope) => Promise<Value>, signal?: Readonly<AbortSignal>): Promise<Value> {
+		if (this.#closing) {
+			throw new LeaseClosedError();
+		}
+		const work = this.#lease.run(async (scope) => {
 			await verifyDirectories(this.#directories, this.#directoryIo);
 			return operation(scope);
 		}, signal);
+		this.#active.add(work);
+		try {
+			return await work;
+		} finally {
+			this.#active.delete(work);
+		}
 	}
 
 	close(): Promise<void> {
-		return this.#lease.close();
+		this.#closing ??= this.#drain();
+		return this.#closing;
+	}
+
+	async #drain(): Promise<void> {
+		await Promise.allSettled(this.#active);
+		const [resources] = await Promise.allSettled([runPromise(close(this.#resources, unit))]);
+		try {
+			await this.#lease.close();
+		} catch (error) {
+			if (resources.status === "rejected") {
+				throw storeReleaseFailure(resources.reason, error, "Publication database and runtime lease release failed");
+			}
+			throw error;
+		}
+		if (resources.status === "rejected") {
+			throw errorCause(resources.reason);
+		}
 	}
 
 	artefactPaths(value: unknown): ArtefactPaths {

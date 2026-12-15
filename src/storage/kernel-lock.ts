@@ -98,9 +98,12 @@ class IoScope implements LockScope {
 		}
 	}
 
-	track<Value>(operation: () => Promise<Value>, recover?: PostDrainRecovery<NoInfer<Value>>): Promise<Value> {
+	track<Value>(
+		operation: (scope: LockScope) => Promise<Value>,
+		recover?: PostDrainRecovery<NoInfer<Value>>,
+	): Promise<Value> {
 		return this.#register(() =>
-			this.#owner ? runScoped(() => operation(), this.signal, this.#owner, recover) : execute(operation),
+			this.#owner ? runScoped(operation, this.signal, this.#owner, recover) : execute(() => operation(this)),
 		);
 	}
 
@@ -153,7 +156,7 @@ export class LockScopeOwner {
 
 	track<Value>(
 		scope: LockScope,
-		operation: () => Promise<Value>,
+		operation: (scope: LockScope) => Promise<Value>,
 		recover?: PostDrainRecovery<NoInfer<Value>>,
 	): Promise<Value> {
 		if (scopeOwners.get(scope) !== this || !(scope instanceof IoScope)) {

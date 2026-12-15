@@ -39,12 +39,13 @@ import {
 	operationKeyDigest,
 } from "../../src/domain/storage-model.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
-import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
 import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import type { CommittedPredecessor } from "../../src/storage/publication-namespace.ts";
 import { PublicationCursorError } from "../../src/storage/publication-pages.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { allocation, binding, identity as fixture } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
@@ -914,6 +915,188 @@ function checkoutAuthority(gate: Readonly<Pick<Branch, "revision" | "eligible" |
 	};
 }
 
+type CommitReceipt = Awaited<ReturnType<PublicationConnection["commit" | "commitCheckout"]>>;
+
+async function admittedStore(resources: AsyncDisposableStack) {
+	const prefix = join(tmpdir(), "artefacts-admission-");
+	const scratch = resources.use(await mkdtempDisposable(prefix));
+	await writeFile(join(scratch.path, "identity.json"), JSON.stringify(identity), { mode: 0o600 });
+	const root = await StoreRoot.open(scratch.path);
+	resources.defer(() => root.close());
+	return root;
+}
+
+async function pendingCommit(resources: AsyncDisposableStack, method: "commit" | "commitCheckout") {
+	const root = await admittedStore(resources);
+	await using writer = await PublicationConnection.open(root.managedDirectory("database"), identity);
+	const gate = new Branch();
+	const first = proposal();
+	const capture = await writer.capture(await writer.reserve(first), first.version);
+	if (method === "commit") {
+		return {
+			root,
+			gate,
+			reservation: capture,
+			conflict: new PublicationConflictError("generation"),
+			submit: (scope: LockScope): Promise<CommitReceipt> => root.publications(scope).commit(capture, gate),
+		};
+	}
+	const prior = await writer.commit(capture, gate);
+	gate.binding = prior.result.successorBinding;
+	const checkout = await writer.reserveCheckout(checkoutProposal(gate.binding));
+	return {
+		root,
+		gate,
+		reservation: checkout,
+		conflict: new BindingCheckoutConflictError("binding"),
+		submit: (scope: LockScope): Promise<CommitReceipt> => root.publications(scope).commitCheckout(checkout, gate),
+	};
+}
+
+function secondReservation(root: StoreRoot, current: BindingSnapshot, method: "commit" | "commitCheckout") {
+	if (method === "commitCheckout") {
+		return root.run((scope) => root.publications(scope).reserveCheckout(checkoutProposal(current)));
+	}
+	const input = proposal();
+	return root.run(async (scope) => {
+		const reserved = await root.publications(scope).reserve(input);
+		return root.publications(scope).capture(reserved, input.version);
+	});
+}
+
+describe("store publication requests", () => {
+	it("returns each allocation claim from reservation through failure or commitment", async () => {
+		await using resources = new AsyncDisposableStack();
+		const root = await admittedStore(resources);
+		await root.run(async (scope) => {
+			const store = root.publications(scope);
+			const input = proposal();
+			const draft = await store.reserve(draftProposal("/draft/files").reservation);
+			const abandoned = await store.reserve(proposal());
+			const files = await store.reserve(input);
+			const claims = [draft, abandoned, files].map(({ operation, result }) => ({
+				schemaVersion: 1,
+				ref: result.version.ref,
+				operation,
+			}));
+			const read = () => Promise.all(claims.map(({ ref }) => store.claim(ref)));
+			await expect(read()).resolves.toStrictEqual(claims);
+			await store.fail(draft, "source_changed");
+			await store.fail(abandoned, "source_changed");
+			const capture = await store.capture(files, input.version);
+			await expect(read()).resolves.toStrictEqual(claims);
+			await store.commit(capture, new Branch());
+			await expect(read()).resolves.toStrictEqual(claims);
+			await expect(store.claim({ artefactId: binding.artefactId, version: 4 })).resolves.toBeUndefined();
+		});
+	});
+
+	it("reports a detached query failure through its admission", async () => {
+		await using resources = new AsyncDisposableStack();
+		const root = await admittedStore(resources);
+		await expect(
+			root.run((scope) => {
+				void root.publications(scope).versions({ artefactId: binding.artefactId, cursor: "invalid" });
+				return Promise.resolve();
+			}),
+		).rejects.toStrictEqual(new VersionCursorError());
+	});
+
+	it("copies reservation data and lookup keys at submission", async () => {
+		await using resources = new AsyncDisposableStack();
+		const root = await admittedStore(resources);
+		const original = proposal();
+		const mutable = structuredClone(original);
+		const other = proposal();
+		const reservation = await root.run((scope) => {
+			const result = root.publications(scope).reserve(mutable);
+			Object.assign(mutable.operation, other.operation);
+			return result;
+		});
+		const lookup = structuredClone(original.operation);
+		const observed = await root.run((scope) => {
+			const result = root.publications(scope).read(lookup);
+			Object.assign(lookup, other.operation);
+			return result;
+		});
+		const expected = await root.run((scope) => root.publications(scope).read(original.operation));
+		expect([observed, expected]).toStrictEqual([reservation, reservation]);
+	});
+
+	it("checks hidden fields on page and checkout inputs before copying them", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { root, gate } = await pendingCommit(resources, "commitCheckout");
+		const filter = Object.defineProperty({}, "status", { value: "pending" });
+		const versions = Object.defineProperty({ artefactId: binding.artefactId }, "limit", { value: 1 });
+		const checkout = checkoutProposal(gate.binding);
+		Object.defineProperty(checkout.origin, "anchorEntryId", { enumerable: false });
+		await expect(root.run((scope) => root.publications(scope).operations(operationScope, filter))).rejects.toThrow(
+			InputValidationError,
+		);
+		const hidden = Object.defineProperty({ ...operationScope }, "extra", { value: true });
+		await expect(root.run((scope) => root.publications(scope).receipts(10, undefined, hidden))).rejects.toThrow(
+			InputValidationError,
+		);
+		await expect(root.run((scope) => root.publications(scope).versions(versions))).rejects.toThrow(
+			InputValidationError,
+		);
+		await expect(root.run((scope) => root.publications(scope).reserveCheckout(checkout))).rejects.toThrow(
+			StorageRecordError,
+		);
+	});
+});
+
+describe.each(["commit", "commitCheckout"] as const)("store admission for %s", (method) => {
+	it("commits the submitted reservation if the caller replaces it before dispatch", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { root, gate, reservation, submit } = await pendingCommit(resources, method);
+		const first = structuredClone(reservation);
+		const second = await secondReservation(root, gate.binding, method);
+		const receipt = await root.run((scope) => {
+			const result = submit(scope);
+			Object.assign(reservation, second);
+			return result;
+		});
+		const committed = { ...first, state: "committed" };
+		const records = await root.run((scope) =>
+			Promise.all([root.publications(scope).read(first.operation), root.publications(scope).read(second.operation)]),
+		);
+		expect([receipt, ...records]).toStrictEqual([committed, committed, second]);
+	});
+
+	it("rejects navigation away and back between submission and worker startup", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { root, gate, reservation, conflict, submit } = await pendingCommit(resources, method);
+		const pending = root.run((scope) => {
+			const result = submit(scope);
+			gate.revision += 2;
+			return result;
+		});
+		await expect(pending).rejects.toStrictEqual(conflict);
+		await expect(root.run((scope) => root.publications(scope).read(reservation.operation))).resolves.toStrictEqual(
+			reservation,
+		);
+		await expect(root.run(submit)).resolves.toStrictEqual({ ...reservation, state: "committed" });
+	});
+
+	it.each(["admission", "gate"] as const)("honours cancellation from the %s before approval", async (source) => {
+		await using resources = new AsyncDisposableStack();
+		const { root, gate, reservation, submit } = await pendingCommit(resources, method);
+		const controller = new AbortController();
+		const reason = new Error("Cancelled");
+		const callers = { admission: controller, gate: gate.controller };
+		const pending = root.run((scope) => {
+			const result = submit(scope);
+			callers[source].abort(reason);
+			return result;
+		}, controller.signal);
+		await expect(pending).rejects.toBe(reason);
+		await expect(root.run((scope) => root.publications(scope).read(reservation.operation))).resolves.toStrictEqual(
+			reservation,
+		);
+	});
+});
+
 describe("binding creation in SQLite", () => {
 	it("recovers the original reservation and committed result after reopening", async () => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-create-"));
@@ -1470,6 +1653,16 @@ describe("publication worker", () => {
 		await expect(writer.receipts(4, undefined, { sessionId: "other" })).resolves.toStrictEqual({
 			items: [],
 		});
+	});
+
+	it("rejects invalid receipt page bounds", async () => {
+		await using resources = new AsyncDisposableStack();
+		const root = await admittedStore(resources);
+		await expect(root.run((scope) => root.publications(scope).receipts(-1))).rejects.toThrow(InputValidationError);
+		await expect(root.run((scope) => root.publications(scope).receipts(101))).rejects.toThrow(InputValidationError);
+		await expect(root.run((scope) => root.publications(scope).receipts(1, "invalid"))).rejects.toThrow(
+			InputValidationError,
+		);
 	});
 
 	it("returns the first committed reference and rejects invalid history requests", async () => {

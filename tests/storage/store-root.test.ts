@@ -15,7 +15,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -23,9 +23,15 @@ import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { LeaseClosedError, StorageIoError, UnsupportedFilesystemError } from "../../src/storage/errors.ts";
+import {
+	ForeignRuntimeAdmissionError,
+	LeaseClosedError,
+	StorageIoError,
+	UnsupportedFilesystemError,
+} from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLock, KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRootDirectoryIo } from "../../src/storage/store-root.ts";
@@ -169,7 +175,7 @@ function postLeaseFailureProvider(
 		probe: (path) => locks.probe(path),
 		acquire: async (path, options) => {
 			const lock = await locks.acquire(path, options);
-			if (path === join(directory, "bootstrap.lock")) {
+			if (dirname(path) !== join(directory, "leases")) {
 				return lock;
 			}
 			await acquired(path);
@@ -592,6 +598,7 @@ describe("admitted store roots", () => {
 
 	it.each([
 		"locks",
+		"database",
 		"artefacts",
 		"operations",
 		"leases",
@@ -637,24 +644,28 @@ describe("admitted store roots", () => {
 		});
 	});
 
-	it.each(["artefacts", "app-data"])("does not re-identify a store whose identity is missing with %s", async (name) => {
-		await temporaryDirectory(async (directory) => {
-			const managed = join(await realpath(directory), name);
-			const evidence = join(managed, "evidence");
-			await mkdir(managed, { mode: 0o700 });
-			await writeFile(evidence, "keep");
-			await expect(StoreRoot.open(directory)).rejects.toStrictEqual(new UnsafeStoreEntryError(managed));
-			await expect(readFile(evidence, "utf8")).resolves.toBe("keep");
-		});
-	});
+	it.each(["artefacts", "app-data", "database"])(
+		"does not re-identify a store whose identity is missing with %s",
+		async (name) => {
+			await temporaryDirectory(async (directory) => {
+				const managed = join(await realpath(directory), name);
+				const evidence = join(managed, "evidence");
+				await mkdir(managed, { mode: 0o700 });
+				await writeFile(evidence, "keep");
+				await expect(StoreRoot.open(directory)).rejects.toStrictEqual(new UnsafeStoreEntryError(managed));
+				await expect(readFile(evidence, "utf8")).resolves.toBe("keep");
+			});
+		},
+	);
 
-	it.each(Array.from({ length: 16 }, (_value, index) => index))(
+	it.each(Array.from({ length: 17 }, (_value, index) => index))(
 		"recovers partial directory initialisation after %i managed directories with its installed identity",
 		async (count) => {
 			await temporaryDirectory(async (directory) => {
 				const identity = { schemaVersion: 1, storageId: "11111111-1111-4111-8111-111111111111" };
 				await writeFile(join(directory, "identity.json"), JSON.stringify(identity));
 				const names = [
+					"database",
 					"artefacts",
 					"app-data",
 					"drafts",
@@ -811,6 +822,198 @@ describe("admitted store roots", () => {
 				);
 			} finally {
 				await root.close();
+			}
+		});
+	});
+
+	it("shares one lazily opened publication database across concurrent and later admissions", async () => {
+		await temporaryDirectory(async (directory) => {
+			const opened: string[] = [];
+			const root = await StoreRoot.open(directory, {
+				openPublications: (...args) => {
+					opened.push(args[0].path);
+					return PublicationConnection.open(...args);
+				},
+			});
+			try {
+				const info = await stat(root.paths.database);
+				expect({ mode: info.mode & 0o777, files: await readdir(root.paths.database) }).toStrictEqual({
+					mode: 0o700,
+					files: [],
+				});
+				const read = () =>
+					root.run((scope) => root.publications(scope).versions({ artefactId: allocation.ref.artefactId }));
+				const [first, second] = await Promise.all([read(), read()]);
+				const later = await read();
+				expect({ opened, first, second, later }).toStrictEqual({
+					opened: [root.paths.database],
+					first: { items: [] },
+					second: { items: [] },
+					later: { items: [] },
+				});
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("retries publication startup after refusing an unsafe database", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				const file = join(root.paths.database, "artefacts.sqlite");
+				await symlink(join(root.path, "identity.json"), file);
+				const read = () =>
+					root.run((scope) => root.publications(scope).versions({ artefactId: allocation.ref.artefactId }));
+				await expect(read()).rejects.toStrictEqual(new UnsafeStoreEntryError(file));
+				await rm(file);
+				await expect(read()).resolves.toStrictEqual({ items: [] });
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("requires a live admission from the same store before starting the database", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			const other = await StoreRoot.open(directory);
+			try {
+				const expired = await root.run((scope) => Promise.resolve(scope));
+				await expect(root.publications(expired).head(allocation.ref.artefactId)).rejects.toBeInstanceOf(
+					LeaseClosedError,
+				);
+				await expect(
+					other.run((scope) => root.publications(scope).head(allocation.ref.artefactId)),
+				).rejects.toBeInstanceOf(ForeignRuntimeAdmissionError);
+				await expect(readdir(root.paths.database)).resolves.toStrictEqual([]);
+			} finally {
+				await Promise.all([root.close(), other.close()]);
+			}
+		});
+	});
+
+	it("rejects a replacement database file between admissions", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				const read = () =>
+					root.run((scope) => root.publications(scope).versions({ artefactId: allocation.ref.artefactId }));
+				await expect(read()).resolves.toStrictEqual({ items: [] });
+				const file = join(root.paths.database, "artefacts.sqlite");
+				await rename(file, join(root.paths.database, "moved.sqlite"));
+				await writeFile(file, "", { mode: 0o600 });
+				await expect(read()).rejects.toStrictEqual(new UnsafeStoreEntryError(file));
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("rejects a saved publication query after its admission expires while another is active", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				const expired = await root.run(async (scope) => {
+					const queries = root.publications(scope);
+					const read = () => queries.versions({ artefactId: allocation.ref.artefactId });
+					return { read, page: await read() };
+				});
+				expect(expired.page).toStrictEqual({ items: [] });
+				await root.run(async (scope) => {
+					await expect(expired.read()).rejects.toBeInstanceOf(LeaseClosedError);
+					await expect(
+						root.publications(scope).versions({ artefactId: allocation.ref.artefactId }),
+					).resolves.toStrictEqual({ items: [] });
+				});
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("admits database queries in detached work until the child scope closes", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				const child = await root.run((scope) =>
+					Promise.resolve({
+						pending: root.track(scope, async (admission) => {
+							const queries = root.publications(admission);
+							const read = () => queries.versions({ artefactId: allocation.ref.artefactId });
+							return { read, page: await read() };
+						}),
+					}),
+				);
+				const { page, read } = await child.pending;
+				expect(page).toStrictEqual({ items: [] });
+				await expect(read()).rejects.toBeInstanceOf(LeaseClosedError);
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("drains detached database startup and queries and closes the worker before releasing its lease", async () => {
+		await temporaryDirectory(async (directory) => {
+			const started = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const admitted = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const connections: PublicationConnection[] = [];
+			const beforeRelease: PromiseSettledResult<unknown>[] = [];
+			const locks = postLeaseFailureProvider(
+				new KernelLocks(),
+				await realpath(directory),
+				() => Promise.resolve(),
+				async (lock) => {
+					beforeRelease.push(
+						...(await Promise.allSettled(connections.map((database) => database.head(allocation.ref.artefactId)))),
+					);
+					await lock.close();
+				},
+			);
+			const root = await StoreRoot.open(directory, {
+				locks,
+				openPublications: async (...args) => {
+					started.resolve();
+					await resume.promise;
+					const connection = await PublicationConnection.open(...args);
+					connections.push(connection);
+					return connection;
+				},
+			});
+			const work = root.run((scope) => {
+				void root.publications(scope).head(allocation.ref.artefactId);
+				return Promise.resolve("admitted");
+			});
+			const overlapping = root.run(async (scope) => {
+				admitted.resolve();
+				await finish.promise;
+				return root.publications(scope).versions({ artefactId: allocation.ref.artefactId });
+			});
+			try {
+				await Promise.all([Promise.race([started.promise, work]), Promise.race([admitted.promise, overlapping])]);
+				const closing = root.close();
+				await expect(root.run(() => Promise.resolve())).rejects.toBeInstanceOf(LeaseClosedError);
+				const duringStartup = await probeRuntimeLease(root.paths.leases, root.leaseId);
+				resume.resolve();
+				await expect(work).resolves.toBe("admitted");
+				const duringUse = await probeRuntimeLease(root.paths.leases, root.leaseId);
+				finish.resolve();
+				await expect(overlapping).resolves.toStrictEqual({ items: [] });
+				await closing;
+				const afterClose = await probeRuntimeLease(root.paths.leases, root.leaseId);
+				expect({ duringStartup, duringUse, beforeRelease, afterClose }).toStrictEqual({
+					duringStartup: "held",
+					duringUse: "held",
+					beforeRelease: [{ status: "rejected", reason: new Error("The publication database has closed") }],
+					afterClose: "free",
+				});
+			} finally {
+				resume.resolve();
+				finish.resolve();
+				await Promise.allSettled([work, overlapping, root.close()]);
 			}
 		});
 	});

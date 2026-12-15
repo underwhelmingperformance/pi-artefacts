@@ -68,7 +68,7 @@ export class RuntimeLease {
 
 	track<Value>(
 		scope: LockScope,
-		operation: () => Promise<Value>,
+		operation: (scope: LockScope) => Promise<Value>,
 		recover?: PostDrainRecovery<NoInfer<Value>>,
 	): Promise<Value> {
 		return this.#scopeOwner.track(scope, operation, recover);
