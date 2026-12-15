@@ -62,6 +62,19 @@ function runningPnpm(): string {
 }
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
+async function installedStore(): Promise<string> {
+	const modules: unknown = JSON.parse(await readFile(join(repository, "node_modules/.modules.yaml"), "utf8"));
+	if (
+		typeof modules !== "object" ||
+		modules === null ||
+		!("storeDir" in modules) ||
+		typeof modules.storeDir !== "string"
+	) {
+		throw new Error("Install the locked dependencies with the pinned pnpm before testing the package.");
+	}
+	return dirname(modules.storeDir);
+}
+
 const extensionFile = "pi-extension-smoke.mts";
 const privateReviewFile = "pi-private-review-smoke.mts";
 const backupRenameFile = "app-data-backup-rename-smoke.mts";
@@ -112,6 +125,7 @@ function executePackedExtension(
 			privateOutput: true,
 			env: {
 				...environment,
+				HOME: directory,
 				PI_CODING_AGENT_DIR: join(directory, "agent"),
 				PI_OFFLINE: "1",
 				JITI_FS_CACHE: "false",
@@ -255,15 +269,12 @@ describe("packed kernel locks", () => {
 			);
 			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
 			await copyFile(join(repository, "pnpm-lock.yaml"), join(packaged, "pnpm-lock.yaml"));
-			const preparedStore = await execute(pnpm, ["store", "path"], {
-				cwd: repository,
-				env: environment,
-			});
-			const store = dirname(preparedStore.stdout.trim());
+			const store = await installedStore();
+			const offlineInstall = { ...environment, pnpm_config_trust_lockfile: "true" };
 			await execute(
 				pnpm,
 				["install", "--prod", "--offline", "--frozen-lockfile", "--ignore-scripts", "--store-dir", store],
-				{ cwd: packaged, env: environment },
+				{ cwd: packaged, env: offlineInstall },
 			);
 			const installed = await readdir(join(packaged, "node_modules"));
 			// Direct storage drivers use Node's TypeScript support outside node_modules.
@@ -300,7 +311,7 @@ describe("packed kernel locks", () => {
 				["install", "--prod", "--offline", "--frozen-lockfile", "--ignore-scripts", "--store-dir", store],
 				{
 					cwd: consumer,
-					env: environment,
+					env: offlineInstall,
 				},
 			);
 			const consumerModules = await readdir(join(consumer, "node_modules"));

@@ -829,7 +829,7 @@ cause; limit failures retain `InputLimitError`. It validates local maths font re
 the authenticity of an externally modified package. The immutable store verifies its own authoritative inventory/digest;
 the catalogue maintains no second checksum manifest.
 
-Packed tests use the prepared store selected by `pnpm store path`. Both the extracted package and an independently
+Packed tests use the dependency store from the local installation. Both the extracted package and an independently
 installed consumer use frozen `--prod --offline --ignore-scripts` installations, followed by ordinary Node loading,
 bundle installation and reopening with an empty Corepack cache. The independent consumer also loads the installed
 package directory through the released Pi SDK's resource loader, exercises real authoring and configuration, checks
@@ -840,9 +840,9 @@ before running verification; Vitest does not fetch or resolve them.
 `tests/package/consumer/` is a separate test application's manifest, workspace policy and lockfile, not another copy of
 the package's dependency declarations. Its `file:../unpacked/package` dependency installs the actual extracted package
 independently, with peer auto-installation disabled. Generate dependency changes with pinned pnpm against the built
-package outside Vitest; normal registry access is permitted for this preparation. After reviewing the exact root and
-consumer lockfiles, set `pnpm_config_trust_lockfile=true` only for that offline verification invocation, never in global
-configuration. Package integrity verification remains enabled.
+package outside Vitest; normal registry access is permitted for this preparation. Review both lockfiles when
+dependencies change. The two frozen offline installs use `pnpm_config_trust_lockfile=true` because the temporary home
+has no registry metadata. Package integrity verification remains enabled.
 
 ## Offline browser functional tests
 

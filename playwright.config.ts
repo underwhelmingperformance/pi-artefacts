@@ -3,6 +3,7 @@ import { defineConfig } from "@playwright/test";
 const executablePath = process.env["ARTEFACTS_TEST_BROWSER_EXECUTABLE"];
 
 export default defineConfig({
+	globalSetup: "./tests/harness/browser-setup.ts",
 	testDir: "./tests/browser",
 	testMatch: "**/*.spec.ts",
 	fullyParallel: true,
