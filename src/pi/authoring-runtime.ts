@@ -23,11 +23,8 @@ import type {
 import type { AppDataGet, AppDataPage } from "../domain/app-data.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import type { CaptureCleanupPlan } from "../domain/capture-cleanup.ts";
-import { exactReviewSelection } from "../domain/exact-review-draft.ts";
-import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope } from "../domain/publication.ts";
-import { ReviewConflictError } from "../domain/review-journal.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { bindingChange } from "../domain/stored-operation.ts";
@@ -52,7 +49,8 @@ import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../storage/publication-namespace.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS } from "../storage/publication-namespace.ts";
+import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
@@ -69,17 +67,15 @@ import type {
 import { UNPUBLISHED_INHERITANCE_CONSUMER } from "./binding-inheritance.ts";
 import { branchExtends, PiBranchSelection, registryCurrent } from "./branch-selection.ts";
 import type { PiCommandOrigin } from "./branch-selection.ts";
-import { ExactReviewSession } from "./exact-review-session.ts";
 import { PiOperationRecording } from "./operation-recording.ts";
 import { PiOperationRecovery } from "./operation-recovery.ts";
-import { bindPrivateReviewCommands } from "./private-review-commands.ts";
+import { PiPrivateReview } from "./private-review-commands.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import {
 	BINDING_MUTATION_REFERENCE_TYPE,
 	PUBLICATION_REFERENCE_TYPE,
 	readRegistryReference,
 } from "./registry-reference.ts";
-import { boundedReviewBranch, PiReviewSavedPoints, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import type { PiSavedPointIo } from "./saved-point-io.ts";
 import { PiTreeNavigation } from "./tree-navigation.ts";
 
@@ -171,12 +167,6 @@ type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on">>;
 
 type BindingAvailability = (record: Pick<BindingChange, "origin" | "operation">, checked?: PiRegistryBranch) => boolean;
 
-interface ActivePrivateReview {
-	readonly selection: ExactReviewDraftSelection;
-	readonly isCurrent: () => boolean;
-	readonly controller: AbortController;
-}
-
 function scheduleCloseRetry(retry: () => Promise<void>, milliseconds: number): void {
 	setTimeout(() => {
 		void retry();
@@ -240,9 +230,8 @@ export class PiAuthoringRuntime {
 	#recovery: PiOperationRecovery | undefined;
 	#closing: Promise<void> | undefined;
 	#retryScheduled = false;
-	readonly #reviewCommands = new Map<Promise<void>, ActivePrivateReview>();
 	readonly #previews: StaticPreviews;
-	readonly #reviewSavedPoints: PiReviewSavedPoints | undefined;
+	readonly #review: PiPrivateReview | undefined;
 
 	constructor(
 		pi: AuthoringPi,
@@ -267,28 +256,32 @@ export class PiAuthoringRuntime {
 			projected: (id) => this.#selection.selected?.projection.bindings.find((fact) => fact.binding.id === id)?.binding,
 			available: (record, branch) => this.#available(record, branch),
 			recorded: () => {
-				this.#revokeStaleReviewRecipients();
+				this.#review?.revokeStaleRecipients();
 			},
 			diagnose: (error) => this.#diagnose(error),
 		});
+		const commandHost = {
+			root,
+			limits: createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+			admitCommand: this.#nativeCommandOrigin.bind(this),
+			consumed: this.#bindingConsumed.bind(this),
+			available: (advance: CommittedPredecessor, origin: PiRegistryBranch) => this.#available(advance, origin, origin),
+		};
 		this.#appData = new PiAppData(
 			{
-				root,
-				limits: createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-				admitCommand: this.#nativeCommandOrigin.bind(this),
+				...commandHost,
 				admitAgentRead: this.#agentReadOrigin.bind(this),
-				consumed: this.#bindingConsumed.bind(this),
-				available: (advance, origin) => this.#available(advance, origin, origin),
 				diagnose: (error) => this.#diagnose(error),
 			},
 			composition,
 		);
-		this.#reviewSavedPoints =
-			composition.nativeReview && new PiReviewSavedPoints(() => ctx.sessionManager, composition.nativeReview.pointIo);
-		if (this.#reviewSavedPoints !== undefined) {
-			bindPrivateReviewCommands(this, {
-				admit: this.#admitNativeReview.bind(this),
-				run: this.#runNativeReview.bind(this),
+		if (composition.nativeReview !== undefined) {
+			this.#review = new PiPrivateReview(this, {
+				...commandHost,
+				ctx,
+				lifetime: this.#lifetime.signal,
+				workspaceId,
+				pointIo: composition.nativeReview.pointIo,
 			});
 		}
 		this.#previews = new StaticPreviews(
@@ -306,18 +299,7 @@ export class PiAuthoringRuntime {
 	}
 
 	pinReviewFile(): void {
-		if (!this.#lifetime.signal.aborted) {
-			this.#reviewSavedPoints?.pin();
-			this.#revokeStaleReviewRecipients();
-		}
-	}
-
-	#revokeStaleReviewRecipients(): void {
-		for (const { isCurrent, controller } of this.#reviewCommands.values()) {
-			if (!isCurrent()) {
-				controller.abort(new ReviewConflictError("authority"));
-			}
-		}
+		this.#review?.pin();
 	}
 
 	prepareNavigation(origin: string | null, target: string): void {
@@ -363,8 +345,8 @@ export class PiAuthoringRuntime {
 	}
 
 	async #rebuild(branch: PiRegistryBranch, revision: number): Promise<void> {
-		if (this.#reviewCommands.size > 0) {
-			await Promise.all(this.#reviewCommands.keys());
+		if (this.#review !== undefined) {
+			await this.#review.drain();
 		}
 		const root = await this.#root;
 		if (this.#lifetime.signal.aborted) {
@@ -785,101 +767,6 @@ export class PiAuthoringRuntime {
 		return { origin, projector, signal, requireOrigin };
 	}
 
-	async #runNativeReview(
-		ctx: PiRegistryContext,
-		selection: ExactReviewDraftSelection,
-		isCurrentUi: () => boolean,
-		use: (session: ExactReviewSession) => Promise<void>,
-		callerSignal?: Readonly<AbortSignal>,
-	): Promise<void> {
-		this.#lifetime.signal.throwIfAborted();
-		callerSignal?.throwIfAborted();
-		const drained = Promise.withResolvers<void>();
-		const controller = new AbortController();
-		const signal = callerSignal === undefined ? controller.signal : AbortSignal.any([controller.signal, callerSignal]);
-		this.#reviewCommands.set(drained.promise, { selection, isCurrent: isCurrentUi, controller });
-		try {
-			const session = await this.#admitNativeReview(ctx, selection, isCurrentUi, signal);
-			signal.throwIfAborted();
-			await use(session);
-		} finally {
-			this.#reviewCommands.delete(drained.promise);
-			drained.resolve();
-		}
-	}
-
-	async #admitNativeReview(
-		ctx: PiRegistryContext,
-		input: unknown,
-		isCurrentUi?: () => boolean,
-		lifetime?: Readonly<AbortSignal>,
-	): Promise<ExactReviewSession> {
-		const selection = exactReviewSelection(input);
-		const admission = this.#nativeCommandOrigin(ctx, isCurrentUi, boundedReviewBranch);
-		const { origin, projector, requireOrigin } = admission;
-		const signal = lifetime === undefined ? admission.signal : AbortSignal.any([admission.signal, lifetime]);
-		const savedPoints = this.#reviewSavedPoints;
-		if (savedPoints === undefined) {
-			throw new ReviewSavedPointUnavailableError();
-		}
-		const root = await this.#root;
-		requireOrigin();
-		const { bindingId, expectedBindingGeneration, ref } = selection;
-		const projection = await root.run((scope) => projector.project(origin, scope, { bindingId, signal }), signal);
-		requireOrigin();
-		const projected = projection.bindings.find((candidate) => candidate.binding.id === bindingId);
-		if (projected === undefined || projected.binding.artefactId !== ref.artefactId) {
-			throw new ReviewConflictError("authority");
-		}
-		const { binding } = projected;
-		if (binding.generation !== expectedBindingGeneration) {
-			throw new ReviewConflictError("binding");
-		}
-		const requireCurrent = (): void => {
-			signal.throwIfAborted();
-			requireOrigin();
-			if (this.#bindingConsumed(binding, origin)) {
-				throw new ReviewConflictError("binding");
-			}
-		};
-		const proof = await root.run(() => savedPoints.observe(signal, projected), signal);
-		requireCurrent();
-		proof.recheck();
-		const key = { ...proof.point, bindingId: binding.id, ref };
-		const namespace = new PublicationNamespace(
-			root,
-			this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-		);
-		return new ExactReviewSession(
-			root,
-			{ key, generation: binding.generation, workspaceId: this.#workspaceId, selectedVersion: binding.selectedVersion },
-			{
-				signal,
-				requireOrigin: requireCurrent,
-				observe: (operationSignal) => savedPoints.observe(signal, projected, operationSignal),
-				useBinding: (scope, use) =>
-					namespace.withCommittedBindingAdvances(
-						binding,
-						scope,
-						(advances, locked) => {
-							requireCurrent();
-							if (advances.some((candidate) => this.#available(candidate, origin, origin))) {
-								throw new ReviewConflictError("binding");
-							}
-							return use(locked);
-						},
-						() => {
-							scope.signal?.throwIfAborted();
-							if (isCurrentUi?.() === false) {
-								throw new ReviewConflictError("authority");
-							}
-						},
-					),
-			},
-			proof,
-		);
-	}
-
 	#bindingConsumed(binding: BindingSnapshot, origin: PiRegistryBranch): boolean {
 		for (const fact of this.#consumedBindings.values()) {
 			if (isDeepStrictEqual(fact.expected, binding) && this.#available(fact, origin, origin)) {
@@ -1017,7 +904,7 @@ export class PiAuthoringRuntime {
 	async #drain(): Promise<void> {
 		const failures: Error[] = [];
 		try {
-			await Promise.all([this.#appData.drain(), ...this.#reviewCommands.keys()]);
+			await Promise.all([this.#appData.drain(), this.#review?.drain()]);
 			await this.#recovery?.drain();
 			const root = await this.#root;
 			const [viewers] = await Promise.allSettled([this.#previews.drain()]);
@@ -1129,14 +1016,8 @@ export class PiAuthoringRuntime {
 					}
 					const { expected, binding } = change;
 					this.#consumedBindings.set(binding.generation, structuredClone(change));
-					for (const review of this.#reviewCommands.values()) {
-						if (
-							review.selection.bindingId === expected?.id &&
-							review.selection.expectedBindingGeneration === expected.generation
-						) {
-							review.controller.abort(new ReviewConflictError("binding"));
-							lookup = undefined;
-						}
+					if (expected !== undefined && this.#review?.revokeBinding(expected) === true) {
+						lookup = undefined;
 					}
 				},
 			};

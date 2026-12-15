@@ -1379,6 +1379,30 @@ describe("exact-point private draft runtime", () => {
 		}
 	});
 
+	it("revokes only stale review recipients when Pi rechecks the session file", async () => {
+		const fixture = await host();
+		const { selection } = await publish(fixture);
+		const runtime = fixture.active();
+		const commands = nativeReviewCommands(runtime);
+		const run = commands.run.bind(commands, fixture.context(), selection);
+		const recipients = new Set(["first", "second"]);
+		const firstIsCurrent = () => recipients.has("first");
+		const secondIsCurrent = () => recipients.has("second");
+		await run(firstIsCurrent, (first) =>
+			run(secondIsCurrent, (second) => {
+				recipients.delete("first");
+				runtime.pinReviewFile();
+				const reason: unknown = first.signal.reason;
+				assert.ok(reason instanceof ReviewConflictError);
+				expect({ first: reason.kind, second: second.signal.aborted }).toStrictEqual({
+					first: "authority",
+					second: false,
+				});
+				return Promise.resolve();
+			}),
+		);
+	});
+
 	it("cancels viewer review admission while the saved-point descriptor drains", async () => {
 		const gate = holdSavedPointClose();
 		const { fixture, session } = await nativeHost({ pointIo: gate.pointIo });
