@@ -201,11 +201,16 @@ async function createPrivateFile(path: string): Promise<void> {
 	}
 }
 
-async function prepareDatabase(directory: ManagedDirectory) {
+export type PublicationOpenMode = "initial" | "reopen";
+
+async function prepareDatabase(directory: ManagedDirectory, mode: PublicationOpenMode) {
 	const path = join(directory.path, file);
 	await directory.verify();
 	await mapDrained(["-journal", "-wal", "-shm"], (suffix) => directory.file(file + suffix));
 	const ready = await directory.root.file(databaseMarker);
+	if (mode === "reopen" && !ready) {
+		throw new UnsafeStoreEntryError(join(directory.root.path, databaseMarker));
+	}
 	const existing = await directory.file(file);
 	if (existing) {
 		return { path, verify: existing, ready };
@@ -577,6 +582,22 @@ class PublicationQueries {
 	}
 }
 
+async function abortOpen(resource: Readonly<AsyncDisposable>, openingFailure: unknown): Promise<never> {
+	const primary = errorCause(openingFailure);
+	const [closed] = await Promise.allSettled([resource[Symbol.asyncDispose]()]);
+	if (closed.status === "rejected" && closed.reason !== primary) {
+		throw new AggregateError([primary, errorCause(closed.reason)], "Opening and closing the database failed", {
+			cause: primary,
+		});
+	}
+	throw primary;
+}
+
+function startPublicationWorker(): Worker {
+	const script = new URL("dist/node/storage/publication-worker.js", import.meta.resolve("pi-artefacts/package.json"));
+	return new Worker(script, { env: {}, execArgv: [] });
+}
+
 export class PublicationConnection extends PublicationQueries implements AsyncDisposable {
 	readonly #verify: () => Promise<void>;
 	readonly #worker: Worker;
@@ -585,7 +606,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 	#closed = false;
 	#failure: Error | undefined;
 
-	private constructor(path: string, verify: () => Promise<void>, limits: FileInputLimits) {
+	private constructor(path: string, verify: () => Promise<void>, limits: FileInputLimits, startWorker: () => Worker) {
 		super(<Method extends keyof Queries>(prepare: Prepare<Method>) => {
 			try {
 				const { query, handler } = prepare();
@@ -596,8 +617,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		}, limits);
 		this.#verify = verify;
 		this.#path = path;
-		const script = new URL("dist/node/storage/publication-worker.js", import.meta.resolve("pi-artefacts/package.json"));
-		this.#worker = new Worker(script, { env: {}, execArgv: [] });
+		this.#worker = startWorker();
 		const exit = Promise.withResolvers<void>();
 		this.#exit = exit.promise;
 		this.#worker.on("error", (error) => {
@@ -643,6 +663,8 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		identity: StorageIdentity,
 		limits = DEFAULT_FILE_INPUT_LIMITS,
 		locks: KernelLockProvider = new KernelLocks(),
+		mode: PublicationOpenMode = "initial",
+		startWorker: () => Worker = startPublicationWorker,
 	): Promise<PublicationConnection> {
 		const lock = await acquireDirectoryLock(directory, "artefacts.sqlite.lock", locks, {
 			requireDescriptorIdentity: true,
@@ -652,9 +674,9 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 			return await withClosedHandle(lock.native, () =>
 				lock.native.run(async () => {
 					await lock.verify();
-					const { path, verify, ready } = await prepareDatabase(directory);
+					const { path, verify, ready } = await prepareDatabase(directory, mode);
 					await lock.verify();
-					const connection = pending.use(new PublicationConnection(path, verify, limits));
+					const connection = pending.use(new PublicationConnection(path, verify, limits, startWorker));
 					await connection.#request<void>({ method: "open", path, identity, limits, initialise: !ready });
 					await verify();
 					await lock.verify();
@@ -663,15 +685,7 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 				}),
 			);
 		} catch (error) {
-			const [closed] = await Promise.allSettled([pending.disposeAsync()]);
-			if (closed.status === "rejected" && closed.reason !== error) {
-				throw new AggregateError(
-					[errorCause(error), errorCause(closed.reason)],
-					"Opening and closing the database failed",
-					{ cause: error },
-				);
-			}
-			throw error;
+			return abortOpen(pending, error);
 		}
 	}
 
@@ -687,9 +701,10 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		const { port1, port2 } = new MessageChannel();
 		const response = Promise.withResolvers<Value>();
 		let denied: Error | undefined = undefined;
-		port1.once("close", () => {
-			response.reject(this.#failure ?? new Error("The publication worker closed without replying"));
-		});
+		const interrupted = () => {
+			response.resolve(this.#interrupted());
+		};
+		port1.once("close", interrupted);
 		port1.on("message", (reply: DatabaseResponse<Value>) => {
 			if (
 				reply.status === "mutation" ||
@@ -742,7 +757,31 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		try {
 			return await response.promise;
 		} finally {
+			port1.off("close", interrupted);
 			port1.close();
+		}
+	}
+
+	async #interrupted(): Promise<never> {
+		await this.close();
+		throw new Error("The publication worker closed without replying");
+	}
+
+	get available(): boolean {
+		return !this.#closed && !this.#failure;
+	}
+
+	async reopen(acquire: (mode: "reopen") => Promise<PublicationConnection>): Promise<PublicationConnection> {
+		await this.#exit;
+		await this.#verify();
+
+		const replacement = await acquire("reopen");
+		try {
+			await this.#verify();
+			await replacement.#verify();
+			return replacement;
+		} catch (error) {
+			return abortOpen(replacement, error);
 		}
 	}
 

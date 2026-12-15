@@ -3,9 +3,9 @@ import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
-import { acquireRelease, promise, runPromise, tryPromise } from "effect/Effect";
+import { promise, runPromise } from "effect/Effect";
 import { void as unit } from "effect/Exit";
-import { close, makeUnsafe, provide } from "effect/Scope";
+import { addFinalizer, close, makeUnsafe } from "effect/Scope";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
@@ -34,6 +34,7 @@ import type { KernelLock, KernelLockProvider, LockOptions, LockScope, PostDrainR
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { ManagedDirectoryIo } from "./managed-descendants.ts";
 import { databaseMarker, PublicationConnection } from "./publication-connection.ts";
+import type { PublicationOpenMode } from "./publication-connection.ts";
 import { RuntimeLease } from "./runtime-lease.ts";
 
 export interface StoreRootDirectoryIo {
@@ -433,7 +434,8 @@ export class StoreRoot {
 	readonly #openPublications: typeof PublicationConnection.open;
 	readonly #resources = makeUnsafe();
 	readonly #active = new Set<Promise<unknown>>();
-	#publications: Promise<PublicationConnection> | undefined;
+	#publications: PublicationConnection | undefined;
+	#opening: Promise<PublicationConnection> | undefined;
 	#closing: Promise<void> | undefined;
 
 	private constructor(
@@ -474,7 +476,7 @@ export class StoreRoot {
 		const lease = await RuntimeLease.open(paths.leases, locks, options);
 		try {
 			await verifyDirectories([root, ...directories], directoryIo);
-			return new StoreRoot(
+			const store = new StoreRoot(
 				root,
 				identity,
 				paths,
@@ -486,6 +488,15 @@ export class StoreRoot {
 				directoryIo,
 				options.openPublications ?? ((...args) => PublicationConnection.open(...args)),
 			);
+			await runPromise(
+				addFinalizer(
+					store.#resources,
+					promise(async () => {
+						await store.#publications?.close();
+					}),
+				),
+			);
+			return store;
 		} catch (error) {
 			try {
 				await lease.close();
@@ -569,26 +580,24 @@ export class StoreRoot {
 			this.fileLimits,
 			(operation) => this.track(scope, operation),
 			() => {
-				this.#publications ??= this.#acquirePublications();
-				return this.#publications;
+				if (this.#publications?.available === true) {
+					return Promise.resolve(this.#publications);
+				}
+				this.#opening ??= this.#acquirePublications();
+				return this.#opening;
 			},
 		);
 	}
 
 	async #acquirePublications(): Promise<PublicationConnection> {
-		const resource = acquireRelease(
-			tryPromise({
-				try: () =>
-					this.#openPublications(this.managedDirectory("database"), this.identity, this.modelLimits, this.locks),
-				catch: errorCause,
-			}),
-			(database) => promise(() => database.close()),
-		);
 		try {
-			return await runPromise(provide(resource, this.#resources));
-		} catch (error) {
-			this.#publications = undefined;
-			throw error;
+			const open = (mode: PublicationOpenMode) =>
+				this.#openPublications(this.managedDirectory("database"), this.identity, this.modelLimits, this.locks, mode);
+			const database = await (this.#publications ? this.#publications.reopen(open) : Promise.try(open, "initial"));
+			this.#publications = database;
+			return database;
+		} finally {
+			this.#opening = undefined;
 		}
 	}
 

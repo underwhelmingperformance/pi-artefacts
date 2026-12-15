@@ -2,6 +2,7 @@ import { fork } from "node:child_process";
 import { once } from "node:events";
 import {
 	chmod,
+	copyFile,
 	lstat,
 	mkdir,
 	mkdtemp,
@@ -16,6 +17,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Worker } from "node:worker_threads";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -40,7 +42,7 @@ import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRootDirectoryIo } from "../../src/storage/store-root.ts";
 import { allocation, operation } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
-import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
+import { createInput, createProposal, CreateProtocol } from "./binding-create-fixtures.ts";
 import { storageIoFailure } from "./kernel-lock-fixtures.ts";
 
 class ControlledStoreRootDirectoryIo implements StoreRootDirectoryIo {
@@ -94,6 +96,23 @@ class ControlledStoreRootDirectoryIo implements StoreRootDirectoryIo {
 			throw this.#failure.cause;
 		}
 	}
+}
+
+function interruptFirstWorker(method: "reserveCreate" | "read") {
+	const opened: string[] = [];
+	const workers = [
+		() =>
+			new Worker(new URL("interrupted-publication-worker.ts", import.meta.url), {
+				env: {},
+				execArgv: [],
+				workerData: method,
+			}),
+	];
+	const openPublications: typeof PublicationConnection.open = (database, identity, limits, locks, mode) => {
+		opened.push(database.path);
+		return PublicationConnection.open(database, identity, limits, locks, mode, workers.shift());
+	};
+	return { opened, openPublications };
 }
 
 async function temporaryDirectory(test: (directory: string) => Promise<void>): Promise<void> {
@@ -813,6 +832,144 @@ describe("admitted store roots", () => {
 					second: { items: [] },
 					later: { items: [] },
 				});
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("reports an interrupted write and shares a replacement worker for later requests", async () => {
+		await temporaryDirectory(async (directory) => {
+			const { opened, openPublications } = interruptFirstWorker("reserveCreate");
+			const root = await StoreRoot.open(directory, { openPublications });
+			try {
+				const proposal = createProposal(undefined, root.identity.storageId);
+				const reserve = () => root.run((scope) => root.publications(scope).reserveCreate(proposal));
+				const read = () => root.run((scope) => root.publications(scope).read(proposal.operation));
+				await expect(reserve()).rejects.toThrow("Publication worker exited with status 1");
+				const results = await Promise.all([read(), read()]);
+				expect({ opened, results }).toStrictEqual({
+					opened: [root.paths.database, root.paths.database],
+					results: [undefined, undefined],
+				});
+				await expect(reserve()).resolves.toStrictEqual(proposal);
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("recovers the committed receipt when the worker exits during the first lookup", async () => {
+		await temporaryDirectory(async (directory) => {
+			const input = createInput();
+			const original = await StoreRoot.open(directory);
+			const result = await withClosedHandle(original, () =>
+				original.run((scope) => new BindingCreates(original, new CreateProtocol()).create(input, scope)),
+			);
+			const { opened, openPublications } = interruptFirstWorker("read");
+			const root = await StoreRoot.open(directory, { openPublications });
+			try {
+				const gate = new CreateProtocol();
+				const replay = await root.run((scope) => new BindingCreates(root, gate).create(input, scope));
+				expect({ opened, replay, consumed: gate.consumed }).toStrictEqual({
+					opened: [root.paths.database, root.paths.database],
+					replay: result,
+					consumed: [{ origin: input.origin, result }],
+				});
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("rejects a replacement database file after the worker exits", async () => {
+		await temporaryDirectory(async (directory) => {
+			const { openPublications } = interruptFirstWorker("read");
+			const root = await StoreRoot.open(directory, { openPublications });
+			try {
+				const proposal = createProposal(undefined, root.identity.storageId);
+				const read = () => root.run((scope) => root.publications(scope).read(proposal.operation));
+				await expect(read()).rejects.toThrow("Publication worker exited with status 1");
+				const file = join(root.paths.database, "artefacts.sqlite");
+				const moved = join(root.paths.database, "moved.sqlite");
+				await rename(file, moved);
+				await writeFile(file, "", { mode: 0o600 });
+				await expect(read()).rejects.toStrictEqual(new UnsafeStoreEntryError(file));
+				await rename(moved, file);
+				await expect(read()).resolves.toBeUndefined();
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("closes a replacement worker if a restore swaps the database during startup", async () => {
+		await temporaryDirectory(async (directory) => {
+			const { openPublications } = interruptFirstWorker("read");
+			const file = join(directory, "database", "artefacts.sqlite");
+			const backup = join(directory, "database", "earlier.sqlite");
+			const moved = join(directory, "database", "moved.sqlite");
+			const replacements: PublicationConnection[] = [];
+			const open = vi
+				.fn<typeof openPublications>(openPublications)
+				.mockImplementationOnce(openPublications)
+				.mockImplementationOnce(async (...args) => {
+					await rename(file, moved);
+					await rename(backup, file);
+					const database = await openPublications(...args);
+					replacements.push(database);
+					return database;
+				});
+			const root = await StoreRoot.open(directory, { openPublications: open });
+			try {
+				const proposal = createProposal(undefined, root.identity.storageId);
+				const read = () => root.run((scope) => root.publications(scope).read(proposal.operation));
+				await root.run((scope) => root.publications(scope).receipts(1));
+				await copyFile(file, backup);
+				await root.run((scope) => root.publications(scope).reserveCreate(proposal));
+				await expect(read()).rejects.toThrow("Publication worker exited with status 1");
+				await expect(read()).rejects.toStrictEqual(
+					new UnsafeStoreEntryError(join(root.paths.database, "artefacts.sqlite")),
+				);
+				await expect(
+					Promise.allSettled(replacements.map((database) => database.read(proposal.operation))),
+				).resolves.toStrictEqual([{ status: "rejected", reason: new Error("The publication database has closed") }]);
+				await rename(moved, file);
+				await expect(read()).resolves.toStrictEqual(proposal);
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it.each([
+		{ missing: "ready marker", damage: (marker: string) => rm(marker), error: UnsafeStoreEntryError },
+		{ missing: "schema", damage: (_marker: string, file: string) => writeFile(file, ""), error: StorageRecordError },
+		{
+			missing: "ready marker and schema",
+			damage: (marker: string, file: string) => Promise.all([rm(marker), writeFile(file, "")]),
+			error: UnsafeStoreEntryError,
+		},
+	])("refuses to recreate the $missing after the worker exits", async ({ damage, error }) => {
+		await temporaryDirectory(async (directory) => {
+			const { openPublications } = interruptFirstWorker("read");
+			const root = await StoreRoot.open(directory, { openPublications });
+			try {
+				const proposal = createProposal(undefined, root.identity.storageId);
+				const read = () => root.run((scope) => root.publications(scope).read(proposal.operation));
+				await root.run((scope) => root.publications(scope).reserveCreate(proposal));
+				await expect(read()).rejects.toThrow("Publication worker exited with status 1");
+				const file = join(root.paths.database, "artefacts.sqlite");
+				const marker = join(root.path, "database.ready");
+				const original = await readFile(file);
+				const contents = () => Promise.all([readFile(file), readAtomicText(root.path, "database.ready", 0)]);
+				await damage(marker, file);
+				const before = await contents();
+				await expect(read()).rejects.toBeInstanceOf(error);
+				await expect(contents()).resolves.toStrictEqual(before);
+				await writeFile(file, original);
+				await writeFile(marker, "", { mode: 0o600 });
+				await expect(read()).resolves.toStrictEqual(proposal);
 			} finally {
 				await root.close();
 			}
