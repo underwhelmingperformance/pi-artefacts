@@ -1,99 +1,132 @@
-import { parseIdentifier } from "../api/identifiers.ts";
+import { createHash } from "node:crypto";
+
 import type { OperationId } from "../api/types.ts";
-import { appDataInspectionSelection } from "./app-data-selection.ts";
+import { appDataInspectionSelection, appDataOperationId } from "./app-data-selection.ts";
 import type { AppDataSelection } from "./app-data-selection.ts";
-import { appDataDigest, appDataIncarnation, parseAppDataDocument } from "./app-data.ts";
-import type { ActiveAppData, AppDataDocument } from "./app-data.ts";
-import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
+import { APP_DATA_LIMITS, appDataDigest, appDataIncarnation, parseAppDataDocument } from "./app-data.ts";
+import type { AppDataDocument } from "./app-data.ts";
+import { fixedDataFields, InputValidationError } from "./input-errors.ts";
 
-export interface AppDataBackupRequest {
-	readonly selection: AppDataSelection;
-	readonly operationId?: OperationId;
-}
-
-export interface AppDataBackupRecord {
+export interface AppDataBackupHeader {
 	readonly schemaVersion: 1;
 	readonly storageId: string;
 	readonly operationId: OperationId;
 	readonly selection: AppDataSelection;
 	readonly incarnation: string;
 	readonly revision: number;
-	readonly documents: readonly AppDataDocument[];
+	readonly documentCount: number;
 }
 
-function backupOperationId(value: unknown): OperationId {
-	const id = parseIdentifier("operation", typeof value === "string" && value.length === 46 ? value : undefined);
-	if (!id.ok) {
-		throw new InputValidationError("Invalid application data backup operation identifier");
-	}
-	return id.value;
-}
-
-export function appDataBackupRequest(input: unknown): AppDataBackupRequest {
-	return validateInput(() => {
-		const selectionFields = ["bindingId", "expectedBindingGeneration", "ref"];
-		const fields = fixedDataFields(input, [selectionFields, [...selectionFields, "operationId"]]);
-		const operationId = fields.has("operationId") ? backupOperationId(fields.get("operationId")) : undefined;
-		const selection = appDataInspectionSelection(
-			Object.fromEntries(selectionFields.map((field) => [field, fields.get(field)])),
-		);
-		return { selection, ...(operationId === undefined ? {} : { operationId }) };
-	});
+export interface AppDataBackupRecord extends AppDataBackupHeader {
+	readonly documents: AsyncIterable<AppDataDocument> | readonly AppDataDocument[];
 }
 
 export function appDataBackupName(storageId: string, operationId: OperationId): string {
 	return `${appDataDigest(["pi-artefacts:app-data-backup:v1", storageId, operationId])}.json`;
 }
 
-export function appDataBackupSnapshot(
-	state: ActiveAppData,
-	selection: AppDataSelection,
-	operationId: OperationId,
-): AppDataBackupRecord {
-	return {
-		schemaVersion: 1,
-		storageId: state.storageId,
-		operationId,
-		selection,
-		incarnation: state.incarnation,
-		revision: state.revision,
-		documents: state.documents.toSorted((first, second) =>
-			first.key < second.key ? -1 : Number(first.key > second.key),
-		),
-	};
+function headerLine(header: AppDataBackupHeader): string {
+	const { schemaVersion, storageId, operationId, selection, incarnation, revision, documentCount } = header;
+	const fields = { schemaVersion, storageId, operationId, selection, incarnation, revision, documentCount };
+	return `${JSON.stringify(fields).slice(0, -1)},"documents":[`;
 }
 
-export function decodeAppDataBackup(value: unknown, storageId: string): AppDataBackupRecord {
-	const fields = fixedDataFields(value, [
-		["schemaVersion", "storageId", "operationId", "selection", "incarnation", "revision", "documents"],
+function parseHeader(line: string, storageId: string): AppDataBackupHeader {
+	const fields = fixedDataFields(JSON.parse(`${line}]}`) as unknown, [
+		["schemaVersion", "storageId", "operationId", "selection", "incarnation", "revision", "documentCount", "documents"],
 	]);
 	const revision = fields.get("revision");
+	const documentCount = fields.get("documentCount");
 	if (
-		fields.get("schemaVersion") !== 1 ||
-		fields.get("storageId") !== storageId ||
 		typeof revision !== "number" ||
 		!Number.isSafeInteger(revision) ||
-		revision < 1
+		revision < 1 ||
+		typeof documentCount !== "number" ||
+		!Number.isSafeInteger(documentCount) ||
+		documentCount < 0 ||
+		documentCount > revision
 	) {
-		throw new InputValidationError("Invalid application data backup schema, owner or revision");
+		throw new InputValidationError("Invalid application data backup revision or document count");
 	}
-	const documents = arrayValues(fields.get("documents")).map((entry) => parseAppDataDocument(entry));
-	let previous = "";
-	const revisions = new Set<number>();
-	for (const document of documents) {
-		if (document.key <= previous || document.revision > revision || revisions.has(document.revision)) {
-			throw new InputValidationError("Inconsistent application data backup documents");
-		}
-		previous = document.key;
-		revisions.add(document.revision);
-	}
-	return {
-		schemaVersion: 1,
+	const header = {
+		schemaVersion: 1 as const,
 		storageId,
-		operationId: backupOperationId(fields.get("operationId")),
+		operationId: appDataOperationId(fields.get("operationId")),
 		selection: appDataInspectionSelection(fields.get("selection")),
 		incarnation: appDataIncarnation(fields.get("incarnation")),
 		revision,
-		documents,
+		documentCount,
 	};
+	if (line !== headerLine(header)) {
+		throw new InputValidationError("Invalid application data backup header");
+	}
+	return header;
+}
+
+export async function* encodeAppDataBackup(snapshot: AppDataBackupRecord) {
+	const first = `${headerLine(snapshot)}\n`;
+	const hash = createHash("sha256").update(first);
+	yield first;
+	let count = 0;
+	for await (const item of snapshot.documents) {
+		count += 1;
+		const line = `${JSON.stringify(item)}${count < snapshot.documentCount ? "," : ""}\n`;
+		hash.update(line);
+		yield line;
+	}
+	if (count !== snapshot.documentCount) {
+		throw new InputValidationError("Incomplete application data backup");
+	}
+	yield `],"contentSha256":"${hash.digest("hex")}"}`;
+}
+
+export class AppDataBackupReader {
+	readonly #decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+	readonly #storageId: string;
+	readonly #hash = createHash("sha256");
+	#count = 0;
+	#header?: AppDataBackupHeader;
+	#partial = "";
+	#previous = "";
+
+	constructor(storageId: string) {
+		this.#storageId = storageId;
+	}
+
+	push(bytes: Readonly<Uint8Array>): void {
+		const lines = (this.#partial + this.#decoder.decode(bytes, { stream: true })).split("\n");
+		this.#partial = lines.pop() ?? "";
+		if (this.#partial.length > APP_DATA_LIMITS.inputBytes + 256) {
+			throw new InputValidationError("Application data backup line exceeds the document size limit");
+		}
+		for (const line of lines) {
+			this.#hash.update(line).update("\n");
+			if (!this.#header) {
+				this.#header = parseHeader(line, this.#storageId);
+				continue;
+			}
+			const comma = this.#count + 1 < this.#header.documentCount;
+			const item = parseAppDataDocument(JSON.parse(comma ? line.slice(0, -1) : line) as unknown);
+			if (
+				line !== JSON.stringify(item) + (comma ? "," : "") ||
+				item.key <= this.#previous ||
+				item.revision > this.#header.revision
+			) {
+				throw new InputValidationError("Inconsistent application data backup documents");
+			}
+			this.#previous = item.key;
+			this.#count += 1;
+		}
+	}
+
+	finish(): AppDataBackupHeader {
+		if (
+			!this.#header ||
+			this.#partial + this.#decoder.decode() !== `],"contentSha256":"${this.#hash.digest("hex")}"}` ||
+			this.#count !== this.#header.documentCount
+		) {
+			throw new InputValidationError("Incomplete application data backup");
+		}
+		return this.#header;
+	}
 }

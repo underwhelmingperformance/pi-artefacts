@@ -526,11 +526,7 @@ describe("authoring runtime removeAppData", () => {
 		await admitForm(form);
 		presenter.decision.resolve("approved");
 		await done;
-		const removed = await value.store.read(
-			value.artefactId,
-			() => {},
-			(state) => state,
-		);
+		const removed = await value.store.inspect(value.artefactId, () => {});
 		await value.seed();
 		const recreated = value.evidence.read();
 		await value.remove(withoutForm(presenter.presentation), {
@@ -1171,13 +1167,7 @@ describe("authoring runtime removeAppData", () => {
 		await done;
 		expect(presenter.received).toStrictEqual([]);
 		expect(value.host.diagnostics).toStrictEqual([releaseFailure]);
-		await expect(
-			value.store.read(
-				value.artefactId,
-				() => {},
-				(state) => state,
-			),
-		).resolves.toBeUndefined();
+		await expect(value.store.inspect(value.artefactId, () => {})).resolves.toBeUndefined();
 		const retry = controlledPresentation();
 		await value.remove(withoutForm(retry.presentation), { ...value.selection, operationId: form.display.operationId });
 		expect(retry.received).toStrictEqual(["replayed"]);

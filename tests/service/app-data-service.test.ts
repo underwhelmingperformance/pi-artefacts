@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { readdir, rename, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -13,6 +14,7 @@ import { InputLimitError, InputValidationError } from "../../src/domain/input-er
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { AppDataAuthorityError, AppDataService } from "../../src/service/app-data-service.ts";
 import type { AppDataAccess, AppDataAdmissionPort } from "../../src/service/app-data-service.ts";
+import { nodeAppDataBackupRename } from "../../src/storage/app-data-backup-rename.ts";
 import { AppDataBackups } from "../../src/storage/app-data-backup.ts";
 import {
 	AppDataRemovalBusyError,
@@ -265,37 +267,42 @@ function pauseMutation() {
 }
 
 describe("local tracker app data service", () => {
-	it("reports the backup request limit on complete encoded JSON", async () => {
+	it("writes and replays a JSON backup larger than 16 MiB", async () => {
 		await withReferenceStore(async (root) => {
-			const backups = new AppDataBackups(root, { rename: () => assert.fail("Oversized backup reached installation") });
+			const backups = new AppDataBackups(root, { rename: nodeAppDataBackupRename });
 			const documents = Array.from({ length: 2048 }, (_, index) => ({
 				key: `A${String(index).padStart(4, "0")}`,
 				revision: index + 1,
-				value: "",
+				value: "😀".repeat(APP_DATA_LIMITS.stringBytes / 4),
 			}));
-			const budget = APP_DATA_LIMITS.backupBytes - Buffer.byteLength(JSON.stringify(documents));
-			const width = Math.floor(budget / documents.length);
-			for (const [index, row] of documents.entries()) {
-				row.value = "x".repeat(width + Number(index < budget % documents.length));
-			}
 			const snapshot = {
 				schemaVersion: 1 as const,
 				storageId: root.identity.storageId,
 				selection: {
-					ref: allocation.ref,
 					bindingId: fixtureId("binding", 1),
 					expectedBindingGeneration: fixtureId("generation", 1),
+					ref: allocation.ref,
 				},
 				operationId: newOperationId(),
 				incarnation: "00000000-0000-4000-8000-000000000001",
 				revision: documents.length,
+				documentCount: documents.length,
 				documents,
 			};
-			const bytes = Buffer.byteLength(JSON.stringify(snapshot));
-			expect(Buffer.byteLength(JSON.stringify(snapshot.documents))).toBe(APP_DATA_LIMITS.backupBytes);
-			await expect(root.run((scope) => backups.publish(snapshot, scope, () => {}))).rejects.toStrictEqual(
-				new InputLimitError("canonicalBytes", APP_DATA_LIMITS.backupBytes, bytes),
-			);
+			const receipt = await root.run((scope) => backups.publish(snapshot, scope, () => {}));
+			expect(receipt.bytes).toBeGreaterThan(16 * 1024 * 1024);
+			const contents = await readFile(receipt.path, "utf8");
+			const contentSha256 = createHash("sha256")
+				.update(contents.slice(0, contents.lastIndexOf("\n") + 1))
+				.digest("hex");
+			expect(JSON.parse(contents)).toStrictEqual({ ...snapshot, contentSha256 });
+			const replay = () =>
+				root.run((scope) => backups.replay(snapshot.selection, snapshot.operationId, scope, () => {}));
+			await expect(replay()).resolves.toStrictEqual(receipt);
+			await writeFile(receipt.path, contents.replace("😀", "😁"));
+			await expect(replay()).rejects.toThrow(StorageRecordError);
+			await writeFile(receipt.path, contents.slice(0, -1));
+			await expect(replay()).rejects.toThrow(StorageRecordError);
 		});
 	});
 

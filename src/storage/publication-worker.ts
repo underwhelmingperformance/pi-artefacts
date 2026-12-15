@@ -74,6 +74,7 @@ type Dispatch = {
 };
 
 const dispatch: Dispatch = {
+	appDataBackupHeader: (store, query) => store.appDataBackupHeader(...query.args),
 	appDataInspection: (store, query) => store.appDataInspection(...query.args),
 	appDataRead: (store, query) => store.appDataRead(...query.args),
 	appDataReceipt: (store, query) => store.appDataReceipt(...query.args),

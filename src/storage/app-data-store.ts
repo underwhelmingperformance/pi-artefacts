@@ -20,7 +20,13 @@ import type { StoreRoot } from "./store-root.ts";
 
 type AppDataQueries = Pick<
 	ReturnType<StoreRoot["publications"]>,
-	"appDataPreview" | "removeAppData" | "mutateAppData" | "appDataReceipt" | "appDataRead" | "appDataInspection"
+	| "appDataPreview"
+	| "removeAppData"
+	| "mutateAppData"
+	| "appDataReceipt"
+	| "appDataRead"
+	| "appDataInspection"
+	| "appDataBackupHeader"
 >;
 
 export interface AppDataStoreOptions {
@@ -87,6 +93,7 @@ export class AppDataStore {
 			appDataRead: database.appDataRead.bind(database),
 			appDataPreview: database.appDataPreview.bind(database),
 			appDataInspection: database.appDataInspection.bind(database),
+			appDataBackupHeader: database.appDataBackupHeader.bind(database),
 			appDataReceipt: database.appDataReceipt.bind(database),
 			mutateAppData: database.mutateAppData.bind(database),
 			removeAppData: database.removeAppData.bind(database),
@@ -95,11 +102,24 @@ export class AppDataStore {
 	}
 
 	inspect(artefactId: ArtefactId, recheck: () => void, signal?: Readonly<AbortSignal>) {
+		return this.#summary("appDataInspection", artefactId, recheck, signal);
+	}
+
+	backupHeader(artefactId: ArtefactId, recheck: () => void, signal?: Readonly<AbortSignal>) {
+		return this.#summary("appDataBackupHeader", artefactId, recheck, signal);
+	}
+
+	#summary(
+		method: "appDataInspection" | "appDataBackupHeader",
+		artefactId: ArtefactId,
+		recheck: () => void,
+		signal?: Readonly<AbortSignal>,
+	) {
 		return this.#run(
 			artefactId,
 			async (scope) => {
 				recheck();
-				const result = await this.#queries(scope).appDataInspection(artefactId);
+				const result = await this.#queries(scope)[method](artefactId);
 				scope.signal?.throwIfAborted();
 				recheck();
 				return result;
@@ -112,8 +132,8 @@ export class AppDataStore {
 		artefactId: ArtefactId,
 		recheck: () => void,
 		select: (state: ActiveAppData | undefined) => Value,
-		signal?: Readonly<AbortSignal>,
-		request?: string | AppDataList,
+		signal: Readonly<AbortSignal> | undefined,
+		request: string | AppDataList,
 	): Promise<Value> {
 		return this.#run(
 			artefactId,

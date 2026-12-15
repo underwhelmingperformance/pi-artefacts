@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from "node:util";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { BindingSnapshot, OperationId } from "../api/types.ts";
-import { appDataBackupSnapshot } from "../domain/app-data-backup.ts";
 import {
 	appDataInspectionSelection,
 	appDataOperationId,
@@ -18,7 +17,7 @@ import type { AppDataGrantApprovalPresenter, AppDataGrantApprovalRequest } from 
 import { AppDataAuthorityError, AppDataService } from "../service/app-data-service.ts";
 import type { AppDataInspection } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
-import { AppDataBackups } from "../storage/app-data-backup.ts";
+import { AppDataBackups, backupDocuments } from "../storage/app-data-backup.ts";
 import type { AppDataBackupIo, AppDataBackupReceipt } from "../storage/app-data-backup.ts";
 import { AppDataRemovalUncertainError, AppDataStore } from "../storage/app-data-store.ts";
 import type { AppDataRemovalResult, AppDataStoreOptions } from "../storage/app-data-store.ts";
@@ -725,18 +724,27 @@ export class PiAppData {
 				committed = await backups.replay(selection, operationId, scope, requireSelection);
 			});
 			if (committed === undefined) {
-				const snapshot = await new AppDataStore(root).read(
-					selection.ref.artefactId,
-					requireSelection,
-					(state) => (state === undefined ? undefined : appDataBackupSnapshot(state, selection, operationId)),
-					signal,
-				);
-				// The point-in-time snapshot owns no data lock when entering the publication fence.
+				const id = selection.ref.artefactId;
+				const snapshot = await new AppDataStore(root).backupHeader(id, requireSelection, signal);
 				await this.#withAppDataSelectedReference(checked, async (scope) => {
 					committed = await backups.replay(selection, operationId, scope, requireSelection);
-					if (committed === undefined && snapshot !== undefined) {
-						committed = await backups.publish(snapshot, scope, requireSelection);
+					if (committed !== undefined || snapshot === undefined) {
+						return;
 					}
+					const header = {
+						schemaVersion: 1 as const,
+						storageId: root.identity.storageId,
+						operationId,
+						selection,
+						...snapshot,
+					};
+					const database = root.publications(scope);
+					const documents = backupDocuments(header, (request) => {
+						scope.signal?.throwIfAborted();
+						requireSelection();
+						return database.appDataRead(id, request);
+					});
+					committed = await backups.publish({ ...header, documents }, scope, requireSelection);
 				});
 			}
 		} catch (error) {

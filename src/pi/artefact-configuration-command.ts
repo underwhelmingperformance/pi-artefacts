@@ -10,10 +10,9 @@ import type {
 	ArtefactSettingsContext,
 	ResolvedArtefactSettings,
 } from "../config/artefact-settings.ts";
-import { appDataBackupRequest } from "../domain/app-data-backup.ts";
 import { appDataInspectionSelection, appDataOperationRequest } from "../domain/app-data-selection.ts";
-import { APP_DATA_LIMITS, AppDataConflictError } from "../domain/app-data.ts";
-import { InputLimitError, InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
+import { AppDataConflictError } from "../domain/app-data.ts";
+import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import type { AppDataGrantApprovalPresenter } from "../server/app-data-grant-approval.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
@@ -208,9 +207,9 @@ async function appDataBackupCommand(
 	}
 	const { ui } = ctx;
 	const isCurrentUi = () => ctx.mode === "tui" && ctx.hasUI && ctx.ui === ui;
-	let request: ReturnType<typeof appDataBackupRequest> | undefined = undefined;
+	let request: ReturnType<typeof appDataOperationRequest> | undefined = undefined;
 	try {
-		request = validateInput(() => parseAppDataCommandInput(args, appDataBackupRequest));
+		request = validateInput(() => parseAppDataCommandInput(args, appDataOperationRequest));
 	} catch {
 		ui.notify(
 			"Use /artefacts data-backup <JSON object with bindingId, expectedBindingGeneration, ref {artefactId, version}, and optional operationId>.",
@@ -232,13 +231,10 @@ async function appDataBackupCommand(
 					if (error instanceof AppDataAuthorityError) {
 						({ message } = error);
 					} else if (error instanceof AppDataConflictError) {
-						message = "An installed application data backup already uses this operation ID for a different selection.";
-					} else if (
-						error instanceof InputLimitError &&
-						error.limit === "canonicalBytes" &&
-						error.maximum === APP_DATA_LIMITS.backupBytes
-					) {
-						message = `The application data backup exceeds the ${APP_DATA_LIMITS.backupBytes / (1024 * 1024)} MiB limit for one backup file.`;
+						message =
+							error.kind === "operation"
+								? "An installed application data backup already uses this operation ID for a different selection."
+								: "Application data changed during backup. Retry to save the latest revision.";
 					}
 					ui.notify(message, "error");
 				},

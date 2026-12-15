@@ -247,6 +247,10 @@ class PublicationQueries {
 		this.#limits = { files, versionBytes };
 	}
 
+	appDataBackupHeader(...args: Queries["appDataBackupHeader"]["args"]): Promise<Result<"appDataBackupHeader">> {
+		return this.#send<"appDataBackupHeader">(() => ({ query: { method: "appDataBackupHeader", args } }));
+	}
+
 	appDataInspection(...args: Queries["appDataInspection"]["args"]): Promise<Result<"appDataInspection">> {
 		return this.#send<"appDataInspection">(() => ({ query: { method: "appDataInspection", args } }));
 	}

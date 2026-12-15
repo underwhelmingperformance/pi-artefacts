@@ -22,7 +22,6 @@ export const APP_DATA_LIMITS = Object.freeze({
 	depth: 12,
 	nodes: 1024,
 	stringBytes: 8 * 1024,
-	backupBytes: 16 * 1024 * 1024,
 	pageItems: 16,
 	pageBytes: 32 * 1024,
 	cursorBytes: 256,

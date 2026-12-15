@@ -437,11 +437,15 @@ export class SqlitePublications {
 		});
 	}
 
+	appDataBackupHeader(id: ArtefactId) {
+		return this.#transaction("read", () => this.#appData.backupHeader(id));
+	}
+
 	appDataInspection(id: ArtefactId) {
 		return this.#transaction("read", () => this.#appData.inspect(id));
 	}
 
-	appDataRead(id: ArtefactId, request?: string | AppDataList) {
+	appDataRead(id: ArtefactId, request: string | AppDataList) {
 		return this.#transaction("read", () => this.#appData.read(id, request));
 	}
 

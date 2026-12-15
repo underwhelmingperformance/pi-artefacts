@@ -24,7 +24,7 @@ import type {
 	AppDataMutation,
 	AppDataRemovalOperation,
 } from "../domain/app-data.ts";
-import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
+import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 
@@ -192,9 +192,18 @@ export class SqliteAppData {
 		return row && document(id, row, incarnation);
 	}
 
+	#documentCount(id: ArtefactId): number {
+		const count = this.#database.prepare("SELECT count(*) AS total FROM app_data_document WHERE artefact=?").get(id)?.[
+			"total"
+		];
+		if (typeof count !== "number" || !Number.isSafeInteger(count)) {
+			invalid(id);
+		}
+		return count;
+	}
+
 	#verifyDocumentCount(id: ArtefactId, expected: number): void {
-		const row = this.#database.prepare("SELECT count(*) AS total FROM app_data_document WHERE artefact=?").get(id);
-		if (row?.["total"] !== expected) {
+		if (this.#documentCount(id) !== expected) {
 			invalid(id);
 		}
 	}
@@ -239,6 +248,11 @@ export class SqliteAppData {
 		this.#verifyDocumentCount(id, count);
 	}
 
+	backupHeader(id: ArtefactId) {
+		const active = this.#head(id);
+		return active && { ...active, documentCount: this.#documentCount(id) };
+	}
+
 	inspect(
 		id: ArtefactId,
 	): { readonly incarnation: string; readonly revision: number; readonly documentCount: number } | undefined {
@@ -250,23 +264,14 @@ export class SqliteAppData {
 		return { ...active, documentCount };
 	}
 
-	read(id: ArtefactId, request?: string | AppDataList): ActiveAppData | undefined {
+	read(id: ArtefactId, request: string | AppDataList): ActiveAppData | undefined {
 		const active = this.#head(id);
 		if (!active) {
 			return undefined;
 		}
 		const { incarnation } = active;
 		const documents: AppDataDocument[] = [];
-		if (request === undefined) {
-			let bytes = 0;
-			for (const item of this.#snapshot(id, active)) {
-				bytes += Buffer.byteLength(JSON.stringify(item));
-				if (bytes > APP_DATA_LIMITS.backupBytes) {
-					throw new InputLimitError("canonicalBytes", APP_DATA_LIMITS.backupBytes, bytes);
-				}
-				documents.push(item);
-			}
-		} else if (typeof request === "string") {
+		if (typeof request === "string") {
 			const item = this.#document(id, incarnation, request);
 			if (item) {
 				documents.push(item);

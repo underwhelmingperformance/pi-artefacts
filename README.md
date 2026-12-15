@@ -620,8 +620,9 @@ cancels the navigation, reopen the viewer and grant access again as needed.
 
 Use `/artefacts data-backup` with the same JSON selection to save a consistent point-in-time copy when the originating
 binding is active and idle. The command does not change or publish the artefact or write to its live database. It saves
-an empty database if one exists; a missing database produces no file. A concurrent database write does not change the
-captured revision.
+an empty database if one exists; a missing database produces no file. The extension reads documents in pages. If an edit
+changes the revision before the last page is read, the extension discards the partial backup. Retry to save the new
+revision.
 
 Backups are private JSON files (mode `0600`) in the store's `app-data/backups/` directory (mode `0700`). Each file
 contains the storage and selection identity, the database incarnation and revision, and the document keys, revisions and
@@ -633,9 +634,10 @@ By default each invocation has a new operation ID. To retry, include the same `o
 the `operation_` identifier shown in the receipt or one you supplied before the first attempt. The exact checked
 selection must still be authorised. An installed backup reserves its ID for its exact selection: retrying that selection
 returns the original receipt without rereading the database, while using that ID for a different selection fails. An
-attempt that does not install a backup does not reserve the ID. Each backup must fit in 16 MiB including metadata. The
-extension never evicts earlier backups. Installation requires a native atomic rename that cannot replace an existing
-file. There is no guarantee of durability after power loss. There is no restore command.
+attempt that does not install a backup does not reserve the ID. The extension streams the JSON file without a limit on
+the total backup size. The final `contentSha256` field checks all bytes through the last newline, including that
+newline. The extension never evicts earlier backups. Installation requires a native atomic rename that cannot replace an
+existing file. There is no guarantee of durability after power loss. There is no restore command.
 
 Use `/artefacts data-remove` with the same JSON selection to remove the entire live application database for an
 artefact. A fresh removal works only in the local native TUI while Pi is idle, from the originating binding for the

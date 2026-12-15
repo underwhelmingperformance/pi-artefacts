@@ -643,6 +643,11 @@ function inspectionCommand(binding: BindingSnapshot) {
 	return `/artefacts data ${JSON.stringify({ bindingId: binding.id, expectedBindingGeneration: binding.generation, ref })}`;
 }
 
+function backupContentDigest(text: string) {
+	const payload = text.slice(0, text.lastIndexOf("\n") + 1);
+	return createHash("sha256").update(payload).digest("hex");
+}
+
 function backupCommand(binding: BindingSnapshot, operationId?: OperationId) {
 	const ref = binding.selectedVersion;
 	assert.ok(ref);
@@ -4025,6 +4030,8 @@ describe("native Pi authoring", () => {
 			selection: { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
 			incarnation,
 			revision: 2,
+			documentCount: 2,
+			contentSha256: backupContentDigest(text),
 			documents: [
 				{ key: "Z", revision: 2, value: { a: 1, z: [true] } },
 				{ key: "private-key", revision: 1, value: "private-value" },
@@ -4103,7 +4110,8 @@ describe("native Pi authoring", () => {
 		}
 		const [name] = await readdir(directory);
 		assert.ok(name !== undefined);
-		const record: unknown = JSON.parse(await readFile(join(directory, name), "utf8"));
+		const text = await readFile(join(directory, name), "utf8");
+		const record: unknown = JSON.parse(text);
 		const sourceBytes = Buffer.byteLength(appDataEvidence(root, binding.artefactId).read());
 		const usage = await client.publishedContentUsage({ scope: "global" });
 		expect({
@@ -4122,6 +4130,8 @@ describe("native Pi authoring", () => {
 				},
 				incarnation,
 				revision,
+				documentCount: 1,
+				contentSha256: backupContentDigest(text),
 				documents: [{ key, revision, value: "private-value" }],
 			},
 			usageBytes: sourceBytes,
@@ -5917,11 +5927,7 @@ describe("native Pi authoring", () => {
 				});
 				await pending;
 				await expect(fetchLoopback(target)).rejects.toBeInstanceOf(TypeError);
-				const active = await new AppDataStore(root).read(
-					binding.artefactId,
-					() => {},
-					(current) => current !== undefined,
-				);
+				const active = (await new AppDataStore(root).inspect(binding.artefactId, () => {})) !== undefined;
 				expect({
 					stateUnchanged: evidence.read() === state,
 					active,

@@ -4,7 +4,6 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
-import { appDataBackupSnapshot, decodeAppDataBackup } from "../../src/domain/app-data-backup.ts";
 import {
 	AppDataConflictError,
 	appDataPage,
@@ -13,11 +12,20 @@ import {
 } from "../../src/domain/app-data.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity } from "../../src/domain/storage-model.ts";
+import { backupDocuments } from "../../src/storage/app-data-backup.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { allocation, binding, identity } from "../domain/storage-model-fixtures.ts";
 
 const { artefactId } = allocation.ref;
 const incarnation = "00000000-0000-4000-8000-000000000001";
+
+async function collect<Value>(values: AsyncIterable<Value>) {
+	const items: Value[] = [];
+	for await (const item of values) {
+		items.push(item);
+	}
+	return items;
+}
 
 function deny(): never {
 	throw new AppDataConflictError("state");
@@ -91,7 +99,7 @@ describe("application documents in SQLite", () => {
 				return statement;
 			});
 			const page = store.appDataRead(artefactId, parseAppDataList({ limit: 1 }));
-			expect(store.appDataRead(artefactId)).toStrictEqual(page);
+			expect(store.appDataRead(artefactId, "Z")).toStrictEqual(page);
 			expect(store.appDataInspection(artefactId)).toStrictEqual({ incarnation, revision, documentCount: 1 });
 			expect(page).toStrictEqual({
 				storageId: identity.storageId,
@@ -151,8 +159,8 @@ describe("application documents in SQLite", () => {
 			.prepare("INSERT INTO app_data_document (artefact,incarnation,record) VALUES (?,?,?)")
 			.run(artefactId, incarnation, JSON.stringify({ key: "A", revision: 2, value: "retired" }));
 		expect(() => store.removeAppData(removal.change, approve)).toThrow(StorageRecordError);
-		expect(() => store.appDataRead(artefactId)).toThrow(StorageRecordError);
 		expect(() => store.appDataInspection(artefactId)).toThrow(StorageRecordError);
+		expect(() => store.appDataRead(artefactId, "A")).toThrow(StorageRecordError);
 		const change = { ...create("A", true), newIncarnation: "00000000-0000-4000-8000-000000000002" };
 		expect(() => store.mutateAppData(change, deny)).toThrow(StorageRecordError);
 		expect(store.appDataReceipt(change)).toBeUndefined();
@@ -189,21 +197,21 @@ describe("application documents in SQLite", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
 		const { change } = prepareRemoval(store);
-		const before = store.appDataRead(artefactId);
+		const before = store.appDataRead(artefactId, "A");
 		database.exec("DROP TRIGGER preserve_app_data_commit");
 		database
 			.prepare("UPDATE app_data_commit SET record=json_set(record,'$.operation',?) WHERE revision=1")
 			.run("a".repeat(64));
 
 		expect(() => store.removeAppData(change, approve)).toThrow(AppDataConflictError);
-		expect(store.appDataRead(artefactId)).toStrictEqual(before);
+		expect(store.appDataRead(artefactId, "A")).toStrictEqual(before);
 	});
 
 	it("preserves documents when a revision disappears after removal approval", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
 		const { change } = prepareRemoval(store);
-		const before = store.appDataRead(artefactId);
+		const before = store.appDataRead(artefactId, "A");
 		database.exec("DROP TRIGGER retain_app_data_commit; DELETE FROM app_data_commit WHERE revision=1");
 
 		expect(() => store.removeAppData(change, approve)).toThrow(StorageRecordError);
@@ -225,7 +233,7 @@ describe("application documents in SQLite", () => {
 
 		expect(() => store.appDataRead(artefactId, "C")).toThrow(StorageRecordError);
 		expect(() => store.appDataRead(artefactId, next)).toThrow(StorageRecordError);
-		expect(() => store.appDataRead(artefactId)).toThrow(StorageRecordError);
+		expect(() => store.appDataInspection(artefactId)).toThrow(StorageRecordError);
 	});
 
 	it("excludes deleted keys from backups and usage even if their old documents reappear", () => {
@@ -248,7 +256,7 @@ describe("application documents in SQLite", () => {
 		`);
 
 		expect(() => store.appDataUsage(artefactId)).toThrow(StorageRecordError);
-		expect(() => store.appDataRead(artefactId)).toThrow(StorageRecordError);
+		expect(() => store.appDataInspection(artefactId)).toThrow(StorageRecordError);
 	});
 
 	it("rejects a document from a retired incarnation even after removal approval", () => {
@@ -270,7 +278,7 @@ describe("application documents in SQLite", () => {
 		expect(records()).toStrictEqual(before);
 	});
 
-	it("backs up live documents and replays receipts past 256 KiB and 128 keys", () => {
+	it("backs up live documents and replays receipts past 256 KiB and 128 keys", async () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
 		const first = create("A", true);
@@ -281,16 +289,66 @@ describe("application documents in SQLite", () => {
 		}
 		expect(store.mutateAppData(first, approve)).toStrictEqual(original);
 		expect(store.appDataInspection(artefactId)).toStrictEqual({ incarnation, revision: 131, documentCount: 131 });
-		const snapshot = store.appDataRead(artefactId);
+		const snapshot = store.appDataBackupHeader(artefactId);
 		assert.ok(snapshot);
 		const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: allocation.ref };
-		const backup = appDataBackupSnapshot(snapshot, selection, newOperationId());
-		expect(decodeAppDataBackup(backup, identity.storageId)).toStrictEqual({
-			...backup,
-			documents: ["A", ...Array.from({ length: 130 }, (_, index) => `B${index + 1}`)]
+		const header = {
+			schemaVersion: 1 as const,
+			storageId: identity.storageId,
+			operationId: newOperationId(),
+			selection,
+			...snapshot,
+		};
+		const documents = backupDocuments(header, (request) => Promise.resolve(store.appDataRead(artefactId, request)));
+		await expect(collect(documents)).resolves.toStrictEqual(
+			["A", ...Array.from({ length: 130 }, (_, index) => `B${index + 1}`)]
 				.map((key, index) => ({ key, revision: index + 1, value: "x".repeat(2048) }))
 				.toSorted((left, right) => left.key.localeCompare(right.key)),
-		});
+		);
+	});
+
+	it("checks backup documents as each page is read", async () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
+		store.mutateAppData(create("A", true), approve);
+		store.mutateAppData(create("B"), approve);
+		database.exec("DELETE FROM app_data_document WHERE key='B'");
+		const snapshot = store.appDataBackupHeader(artefactId);
+		assert.ok(snapshot);
+		expect(snapshot).toStrictEqual({ incarnation, revision: 2, documentCount: 1 });
+		const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: allocation.ref };
+		const header = {
+			schemaVersion: 1 as const,
+			storageId: identity.storageId,
+			operationId: newOperationId(),
+			selection,
+			...snapshot,
+		};
+		const documents = backupDocuments(header, (request) => Promise.resolve(store.appDataRead(artefactId, request)));
+		await expect(collect(documents)).rejects.toThrow(StorageRecordError);
+	});
+
+	it("refuses to combine pages from different database revisions in a backup", async () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
+		store.mutateAppData(create("A", true), approve);
+		for (let index = 0; index < 16; index += 1) {
+			store.mutateAppData(create(`B${index}`), approve);
+		}
+		const snapshot = store.appDataBackupHeader(artefactId);
+		assert.ok(snapshot);
+		const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: allocation.ref };
+		const header = {
+			schemaVersion: 1 as const,
+			storageId: identity.storageId,
+			operationId: newOperationId(),
+			selection,
+			...snapshot,
+		};
+		const documents = backupDocuments(header, (request) => Promise.resolve(store.appDataRead(artefactId, request)));
+		await documents.next();
+		store.mutateAppData(create("C"), approve);
+		await expect(collect(documents)).rejects.toStrictEqual(new AppDataConflictError("state"));
 	});
 
 	it("keeps scoped receipts after 1,500 updates and retirement", () => {
@@ -345,7 +403,7 @@ describe("application documents in SQLite", () => {
 		database.exec("DELETE FROM app_data_document WHERE key='A'");
 
 		expect(store.appDataRead(artefactId, "B")).toStrictEqual(before);
-		expect(() => store.appDataRead(artefactId)).toThrow(StorageRecordError);
+		expect(() => store.appDataInspection(artefactId)).toThrow(StorageRecordError);
 		const operation = { operationId: newOperationId(), authority: "a".repeat(64) };
 		expect(() => store.appDataPreview(artefactId, operation, false)).toThrow(StorageRecordError);
 		expect(() => store.appDataUsage(artefactId)).toThrow(StorageRecordError);
@@ -415,12 +473,12 @@ describe("application documents in SQLite", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
 		recreate(store);
-		const current = store.appDataRead(artefactId);
+		const current = store.appDataInspection(artefactId);
 		database.exec("PRAGMA foreign_keys=OFF; DROP TRIGGER retain_app_data_commit");
 		database.prepare("DELETE FROM app_data_commit WHERE incarnation=?").run(incarnation);
 		database.exec("PRAGMA foreign_keys=ON");
 
-		expect(store.appDataRead(artefactId)).toStrictEqual(current);
+		expect(store.appDataInspection(artefactId)).toStrictEqual(current);
 		expect(() => store.appDataUsage(artefactId)).toThrow(StorageRecordError);
 	});
 
@@ -443,7 +501,6 @@ describe("application documents in SQLite", () => {
 
 		expect(store.appDataRead(artefactId, "B")).toStrictEqual(other);
 		expect(() => store.appDataRead(artefactId, "A")).toThrow(StorageRecordError);
-		expect(() => store.appDataRead(artefactId)).toThrow(StorageRecordError);
 		expect(() => store.appDataInspection(artefactId)).toThrow(StorageRecordError);
 		expect(() => store.mutateAppData({ ...first, mutation }, approve)).toThrow(StorageRecordError);
 	});
@@ -490,7 +547,6 @@ describe("application documents in SQLite", () => {
 		database.exec(damage);
 		expect(() => store.appDataRead(artefactId, "A")).toThrow(StorageRecordError);
 		expect(() => store.appDataRead(artefactId, parseAppDataList({ limit: 1 }))).toThrow(StorageRecordError);
-		expect(() => store.appDataRead(artefactId)).toThrow(StorageRecordError);
 		expect(() => store.appDataInspection(artefactId)).toThrow(StorageRecordError);
 		expect(() => store.mutateAppData(change, approve)).toThrow(StorageRecordError);
 	});

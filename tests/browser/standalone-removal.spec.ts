@@ -249,13 +249,7 @@ for (const [button, outcome] of [
 		if (button === "Cancel") {
 			expect(readState()).toBe(initialState);
 		} else {
-			await expect(
-				store.read(
-					binding.artefactId,
-					() => {},
-					(state) => state,
-				),
-			).resolves.toBeUndefined();
+			await expect(store.inspect(binding.artefactId, () => {})).resolves.toBeUndefined();
 			await seed("recreated-value");
 			const recreatedState = readState();
 			await run(command);
@@ -307,13 +301,7 @@ test.describe("released Pi terminal removal review", () => {
 				await expect(page.getByRole("heading", { name: "Response received", level: 1 })).toBeVisible();
 				await pending;
 				await expect(notice).resolves.not.toContain("Cancel removal");
-				await expect(
-					store.read(
-						binding.artefactId,
-						() => {},
-						(state) => state,
-					),
-				).resolves.toBeUndefined();
+				await expect(store.inspect(binding.artefactId, () => {})).resolves.toBeUndefined();
 			} else {
 				screen.input("\r");
 				await pending;
