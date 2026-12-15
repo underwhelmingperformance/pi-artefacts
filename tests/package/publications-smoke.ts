@@ -2,11 +2,10 @@ import assert from "node:assert/strict";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
+import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, DraftSnapshot } from "../../src/api/types.ts";
 import { ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { ownBindingCreate } from "../../src/domain/binding-create.ts";
-import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { ownCopyAttachment, ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
@@ -25,58 +24,24 @@ import { bindingMutationRecordId, referenceType } from "../../src/pi/registry-re
 import type { BindingMutationKind, PiRegistryReference } from "../../src/pi/registry-reference.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
 import type { CommittedBindingOperation } from "../../src/service/binding-operation-reads.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
-import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import type { PublicationGate } from "../../src/storage/publications.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { packedPublication } from "./publication-fixture.ts";
 
 const [directory] = process.argv.slice(2);
-const artefact = parseIdentifier("artefact", "artefact_11111111-1111-4111-8111-111111111111");
-const binding = parseIdentifier("binding", "binding_11111111-1111-4111-8111-111111111111");
-const generation = parseIdentifier("generation", "generation_11111111-1111-4111-8111-111111111111");
-if (directory === undefined || !artefact.ok || !binding.ok || !generation.ok) {
-	throw new Error("Expected storage and valid fixture identifiers");
+if (directory === undefined) {
+	throw new Error("Expected a temporary storage directory");
 }
 const root = await StoreRoot.open(join(directory, "publications"));
-let currentBinding: BindingSnapshot = {
-	id: binding.value,
-	artefactId: artefact.value,
-	generation: generation.value,
-	feedback: { kind: "pi", sessionId: "packed", bindingId: binding.value },
-};
-const libraries = [{ path: "runtime.js", content: { kind: "utf8", text: "export {};" } }];
-const inventory = OwnedFiles.inventoryOf(new OwnedFiles(libraries));
-const input = {
-	operationId: newOperationId(),
-	origin: {
-		sessionId: "packed",
-		consumerId: "smoke",
-		anchorEntryId: "packed-anchor",
-		bindingId: binding.value,
-		bindingGeneration: generation.value,
-	},
-	request: {
-		bindingId: binding.value,
-		expectedBindingGeneration: generation.value,
-		versionDescription: "First",
-		source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "offline publication" } }] },
-	},
-	initialArtefact: {
-		format: "html",
-		title: "Packed",
-		description: "Offline smoke",
-		workspaceId: "packed",
-		sessionId: "packed",
-	},
-	bundle: { files: libraries, digest: parseCaptureInventory(inventory).digest },
-};
+const { initial, input } = packedPublication("offline publication");
+let currentBinding = initial;
 const gate: PublicationGate = {
 	eligible: (candidate) =>
 		candidate.origin.sessionId === "packed" && candidate.origin.anchorEntryId === "packed-anchor",
@@ -95,14 +60,15 @@ const gate: PublicationGate = {
 	},
 };
 try {
-	{
-		await using connection = await PublicationConnection.open(root.managedDirectory("temporary"), root.identity);
-		assert.deepStrictEqual(await connection.versions({ artefactId: artefact.value }), { items: [] });
-	}
+	const versions = { artefactId: initial.artefactId };
+	assert.deepStrictEqual(await root.run((scope) => root.publications(scope).versions(versions)), { items: [] });
 	const publisher = new Publications(root, gate);
 	const result = await root.run((scope) => publisher.publish(input, scope));
 	assert.deepStrictEqual(currentBinding, result.successorBinding);
 	const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+	assert.deepStrictEqual(await root.run((scope) => root.publications(scope).versions(versions)), {
+		items: [result.version],
+	});
 	await rm(root.operationPaths(owned.operation).capture, { recursive: true });
 	await root.close();
 	const restarted = await StoreRoot.open(root.path);
@@ -182,19 +148,22 @@ try {
 			operationId: newOperationId(),
 			request: { ...stale.request, base_version: result.version.ref.version },
 		};
+		const interruption = new Error("Interrupted packed publication before commit");
 		await assert.rejects(
 			restarted.run((scope) =>
-				new Publications(restarted, gate, {
-					rename: () => {
-						throw new Error("Interrupted packed publication before commit");
+				new Publications(restarted, {
+					...gate,
+					beforeCommit: () => {
+						throw interruption;
 					},
 				}).publish(resumable, scope),
 			),
-			AtomicFileError,
+			interruption,
 		);
 		const resumableOwned = ownPublication(resumable, restarted.identity.storageId, restarted.modelLimits);
-		const raw: unknown = JSON.parse(await readFile(restarted.operationPaths(resumableOwned.operation).record, "utf8"));
+		const raw = await restarted.run((scope) => restarted.publications(scope).read(resumableOwned.operation));
 		const reserved = decodePublicationRecord(raw, resumableOwned.operation, restarted.modelLimits);
+		assert.equal(reserved.state, "capturing");
 		assert.deepStrictEqual(
 			await restarted.run((scope) => recovered.reconcile(operationScope, resumable.operationId, scope)),
 			{
@@ -288,8 +257,8 @@ try {
 					id: inspected.draft.id,
 					birthOwner: inspected.birthOwner,
 					format: inspected.format,
-					title: "Inherited",
-					description: "Checked unpublished contents",
+					title: created.initialArtefact.title,
+					description: created.initialArtefact.description,
 				},
 			},
 		};

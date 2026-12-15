@@ -1,21 +1,27 @@
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { bindingCreateOwner, decodeBindingCreateRecord, ownBindingCreate } from "../../src/domain/binding-create.ts";
 import type { BindingCreateRecord } from "../../src/domain/binding-create.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { createInput, createRecord, CreateProtocol, draftTree } from "./binding-create-fixtures.ts";
+import {
+	createEvidence,
+	observeCreates,
+	replaceCreateRecord,
+	createInput,
+	createRecord,
+	CreateProtocol,
+	draftTree,
+} from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type Handoff = "operation" | "draft" | "namespace" | "binding" | "recovery";
+type Handoff = "operation" | "draft" | "namespace" | "commit" | "recovery";
 type Substitution =
 	| "feedback"
 	| "artefact"
@@ -44,7 +50,7 @@ async function pausedHandoff(root: StoreRoot, input: ReturnType<typeof createInp
 					draft: path.startsWith(join(root.paths.locks, "draft-")),
 					recovery: path === root.operationPaths(operation).lock,
 					namespace: path === join(root.paths.locks, "operations.lock") && namespaces === 2,
-					binding: path.startsWith(join(root.paths.locks, "binding-")),
+					commit: false,
 				};
 				if (targets[handoff]) {
 					entered.resolve();
@@ -57,6 +63,14 @@ async function pausedHandoff(root: StoreRoot, input: ReturnType<typeof createInp
 			},
 		},
 	});
+	if (handoff === "commit") {
+		observeCreates(admitted, {
+			beforeCommit: () => {
+				entered.resolve();
+				return release.promise;
+			},
+		});
+	}
 	return { admitted, entered: entered.promise, release: release.resolve };
 }
 
@@ -132,15 +146,7 @@ function substitute(root: StoreRoot, original: BindingCreateRecord, change: Subs
 	return decodeBindingCreateRecord(choices[change], original.operation);
 }
 
-async function replaceRecord(root: StoreRoot, record: BindingCreateRecord): Promise<void> {
-	await replaceAtomicText(
-		root.paths.operations,
-		basename(root.operationPaths(record.operation).record),
-		JSON.stringify(record),
-	);
-}
-
-const handoffs = ["operation", "namespace", "binding", "recovery"] as const;
+const handoffs = ["operation", "namespace", "commit", "recovery"] as const;
 const changes = [
 	"feedback",
 	"artefact",
@@ -202,19 +208,15 @@ async function contendingCreate(root: StoreRoot, input: ReturnType<typeof create
 			},
 		},
 	});
-	return {
-		admitted,
-		entered: entered.promise,
-		writes: () => writes,
-		acquisitions: () => acquisitions,
-		recordIo: {
-			...nodeAtomicFileIo,
-			rename: async (from: string, to: string) => {
-				writes += 1;
-				await nodeAtomicFileIo.rename(from, to);
-			},
+	observeCreates(admitted, {
+		afterReserve: () => {
+			writes += 1;
 		},
-	};
+		afterCommit: () => {
+			writes += 1;
+		},
+	});
+	return { admitted, entered: entered.promise, writes: () => writes, acquisitions: () => acquisitions };
 }
 
 describe("binding create reservation identity", () => {
@@ -232,10 +234,7 @@ describe("binding create reservation identity", () => {
 				const contender = await contendingCreate(root, input);
 				let completed = false;
 				const second = contender.admitted.run((scope) =>
-					new BindingCreates(contender.admitted, new CreateProtocol(), { recordIo: contender.recordIo }).create(
-						input,
-						scope,
-					),
+					new BindingCreates(contender.admitted, new CreateProtocol()).create(input, scope),
 				);
 				void second
 					.finally(() => {
@@ -282,15 +281,14 @@ describe("binding create reservation identity", () => {
 				const original = await createRecord(root, input);
 				gate.active = await prepareProgress(root, original, change);
 				const replacement = substitute(root, original, change);
-				await replaceRecord(root, replacement);
+				replaceCreateRecord(root, replacement);
 				const protectedDrafts = await draftTree(root.paths.drafts);
-				const path = root.operationPaths(original.operation).record;
-				const text = await readFile(path, "utf8");
+				const text = createEvidence(root, original.operation);
 				barrier.release();
 				await expect(outcome(pending)).resolves.toStrictEqual(expectedOutcome(change, original));
 				expect({
 					record: await createRecord(root, input),
-					text: await readFile(path, "utf8"),
+					text: createEvidence(root, original.operation),
 					drafts: await draftTree(root.paths.drafts),
 					consumed: gate.consumed,
 				}).toStrictEqual({ record: replacement, text, drafts: protectedDrafts, consumed: [] });
@@ -314,9 +312,7 @@ describe("binding create reservation identity", () => {
 			const replay = await contendingCreate(root, input);
 			try {
 				await expect(
-					replay.admitted.run((scope) =>
-						new BindingCreates(replay.admitted, gate, { recordIo: replay.recordIo }).create(input, scope),
-					),
+					replay.admitted.run((scope) => new BindingCreates(replay.admitted, gate).create(input, scope)),
 				).resolves.toStrictEqual(committed.result);
 				expect({
 					record: await createRecord(root, input),

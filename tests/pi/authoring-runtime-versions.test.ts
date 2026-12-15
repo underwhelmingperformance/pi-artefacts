@@ -1,20 +1,22 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstat, mkdir, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import { fixedDataFields, InputValidationError } from "../../src/domain/input-errors.ts";
-import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
-import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { LockCancelledError } from "../../src/storage/errors.ts";
-import { KernelLocks } from "../../src/storage/kernel-lock.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import {
+	AuthoringAdmissionError,
+	AuthoringCallCancelledError,
+	AuthoringService,
+} from "../../src/service/authoring-service.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
+import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
@@ -80,7 +82,7 @@ describe("released Pi authoring published versions", () => {
 		await expect(client.versions({ artefactId: copy.binding.artefactId })).resolves.toStrictEqual({ items: [] });
 	});
 
-	it("returns detached bounded ascending pages from the complete checked manifest without recording", async () => {
+	it("returns detached ascending pages of committed versions without recording", async () => {
 		const { host, client, publish, created, root } = await fixture();
 		const first = await publish();
 		const second = await publish(first.binding, first.version.ref.version);
@@ -157,8 +159,8 @@ describe("released Pi authoring published versions", () => {
 		expect(() => client.versions(accessor)).toThrow(InputValidationError);
 	});
 
-	it("rejects malformed, cross-target, cross-storage and stale manifest cursors", async () => {
-		const { client, created, publish, root } = await fixture();
+	it("rejects malformed, cross-target, cross-storage and stale version cursors", async () => {
+		const { client, created, publish } = await fixture();
 		const first = await publish();
 		const second = await publish(first.binding, 1);
 		const { artefactId } = created.binding;
@@ -182,70 +184,60 @@ describe("released Pi authoring published versions", () => {
 		expect(() => other.client.versions({ artefactId, cursor: page.nextCursor })).toThrow(VersionCursorError);
 		await publish(second.binding, 2);
 		await expect(client.versions({ artefactId, cursor: page.nextCursor })).rejects.toBeInstanceOf(VersionCursorError);
-		// Even metadata-only manifest changes invalidate cursors; a generation is not merely the head number.
-		const fresh = await client.versions({ artefactId, limit: 1 });
-		const path = root.artefactPaths(artefactId).manifest;
-		const manifest = decodeArtefactManifest(
-			JSON.parse(await readFile(path, "utf8")),
-			root.identity.storageId,
-			artefactId,
-		);
-		await writeFile(path, JSON.stringify({ ...manifest, revision: manifest.revision + 1 }));
-		await expect(client.versions({ artefactId, cursor: fresh.nextCursor })).rejects.toBeInstanceOf(VersionCursorError);
 	});
 
-	it("serialises a checked initial inventory with a normal publication rename", async () => {
+	it("includes a publication committed before the inventory query runs", async () => {
 		const { inventory, first, second, third } = await publicationRace("initial");
 		await expect(inventory).resolves.toStrictEqual({ items: [first.version, second.version, third.version] });
 	});
 
-	it("retains the native artefact fence through the checked read and completed inventory page", verifyInventoryFence);
+	it("returns the original snapshot when another publication commits after the query", verifyInventorySnapshot);
 
 	it("rejects a continuation made stale by a concurrent normal publication with a typed cursor error", async () => {
 		const { inventory } = await publicationRace("continuation");
 		await expect(inventory).rejects.toBeInstanceOf(VersionCursorError);
 	});
 
-	it("rejects corrupt complete manifests rather than listing a valid prefix", async () => {
-		const { client, publish, root } = await fixture();
-		const first = await publish();
-		await publish(first.binding, 1);
-		const { artefactId } = first.version.ref;
-		const path = root.artefactPaths(artefactId).manifest;
-		const manifest = decodeArtefactManifest(
-			JSON.parse(await readFile(path, "utf8")),
-			root.identity.storageId,
-			artefactId,
-		);
-		await writeFile(path, JSON.stringify({ ...manifest, publications: manifest.publications.slice(1) }));
-		await expect(client.versions({ artefactId, limit: 1 })).rejects.toBeInstanceOf(StorageRecordError);
-	});
+	it.each(["first", "head"] as const)(
+		"rejects a damaged %s receipt in the requested version inventory",
+		async (target) => {
+			const { client, publish, root, manager } = await fixture();
+			const first = await publish();
+			const head = await publish(first.binding, 1);
+			const { artefactId } = first.version.ref;
+			const receipt = new CatalogueReceipt(root, {
+				storageId: root.identity.storageId,
+				sessionId: manager.getSessionId(),
+				consumerId: "versions-consumer",
+				operationId: { first, head }[target].operationId,
+			});
+			receipt.damage();
+			const cancelled = new Error("Cancelled before reading the damaged publication");
+			await expect(
+				client.versions({ artefactId, limit: 1 }, { signal: AbortSignal.abort(cancelled) }),
+			).rejects.toStrictEqual(new AuthoringCallCancelledError(cancelled));
+			await expect(client.versions({ artefactId, limit: 1 })).rejects.toBeInstanceOf(StorageRecordError);
+		},
+	);
 
-	it("uses numeric publication order and canonical decoded manifest generations", async () => {
-		const { client, publish, root } = await fixture();
+	it("continues a version page after publication on an unrelated artefact", async () => {
+		const { client, publish } = await fixture();
 		const first = await publish();
 		const second = await publish(first.binding, 1);
 		const { artefactId } = first.version.ref;
-		const path = root.artefactPaths(artefactId).manifest;
-		const manifest = decodeArtefactManifest(
-			JSON.parse(await readFile(path, "utf8")),
-			root.identity.storageId,
-			artefactId,
-		);
-		await writeFile(path, JSON.stringify({ ...manifest, versions: manifest.versions.toReversed() }));
 		const page = await client.versions({ artefactId, limit: 1 });
 		assert.ok(page.nextCursor !== undefined);
-		expect(page).toStrictEqual({ items: [first.version], nextCursor: page.nextCursor });
-		const reversedKeys = Object.fromEntries(
-			Object.entries({ ...manifest, versions: manifest.versions.toReversed() }).toReversed(),
+		const other = await client.create(
+			{ format: "html", title: "Other", description: "Unrelated artefact", feedback: "consumer" },
+			{ operationId: newOperationId() },
 		);
-		await writeFile(path, JSON.stringify(reversedKeys, undefined, 2));
+		await publish(other.binding);
 		await expect(client.versions({ artefactId, cursor: page.nextCursor })).resolves.toStrictEqual({
 			items: [second.version],
 		});
 	});
 
-	it("rejects unsafe artefact aliases rather than treating them as absent inventory", async () => {
+	it("does not follow a filesystem alias when listing versions", async () => {
 		const { client, publish, root } = await fixture();
 		const published = await publish();
 		const alias = parseIdentifier("artefact", "artefact_00000000-0000-4000-8000-000000000002");
@@ -254,7 +246,7 @@ describe("released Pi authoring published versions", () => {
 			root.artefactPaths(published.version.ref.artefactId).directory,
 			root.artefactPaths(alias.value).directory,
 		);
-		await expect(client.versions({ artefactId: alias.value })).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+		await expect(client.versions({ artefactId: alias.value })).resolves.toStrictEqual({ items: [] });
 	});
 
 	it("allows global inventory across branch selection changes but revokes replaced and disposed clients", async () => {
@@ -271,144 +263,86 @@ describe("released Pi authoring published versions", () => {
 		expect(() => next.versions({ artefactId: first.version.ref.artefactId })).toThrow(AuthoringAdmissionError);
 	});
 
+	it.each(["published", "unknown"] as const)("rejects a cancelled request for a %s artefact", async (target) => {
+		const { client, publish } = await fixture();
+		const first = await publish();
+		const artefactId = {
+			published: first.version.ref.artefactId,
+			unknown: "artefact_00000000-0000-4000-8000-000000000001",
+		}[target];
+		await expect(client.versions({ artefactId }, { signal: AbortSignal.abort() })).rejects.toBeInstanceOf(
+			AuthoringCallCancelledError,
+		);
+	});
+
 	it.each(
 		(["cancel", "dispose", "replace", "shutdown"] as const).flatMap((mode) => [
 			{ mode, phase: "admission" as const },
-			{ mode, phase: "artefact" as const },
+			{ mode, phase: "page" as const },
 		]),
-	)("drains $phase reads across $mode before lock and lease release", verifyDrainage);
+	)("drains $phase reads across $mode before lease release", verifyDrainage);
 });
 
-async function verifyInventoryFence() {
-	const pageConstructed = barrier();
-	const allowRelease = barrier();
-	const publicationWaiting = barrier();
-	const native = new KernelLocks();
-	let inventoryPath = "";
-	let publicationPath = "";
-	const { client, publish, root } = await fixture({
-		store: {
-			locks: {
-				probe: (path) => native.probe(path),
-				acquire: async (path, options) => {
-					if (path === publicationPath) {
-						publicationPath = "";
-						publicationWaiting.resolve();
-					}
-					const lock = await native.acquire(path, options);
-					return {
-						...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
-						close: () => lock.close(),
-						run: (use, signal) =>
-							lock.run(async (scope) => {
-								const result = await use(scope);
-								if (path === inventoryPath) {
-									inventoryPath = "";
-									pageConstructed.resolve();
-									await allowRelease.promise;
-								}
-								return result;
-							}, signal),
-					};
-				},
-			},
-		},
+function pauseInventory(root: StoreRoot, phase: "before" | "after") {
+	const entered = barrier();
+	const release = barrier();
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const versions = queries.versions.bind(queries);
+		queries.versions = async (...args) => {
+			spy.mockRestore();
+			if (phase === "before") {
+				entered.resolve();
+				await release.promise;
+			}
+			const page = await versions(...args);
+			if (phase === "after") {
+				entered.resolve();
+				await release.promise;
+			}
+			return page;
+		};
+		return queries;
 	});
+	return { entered, release };
+}
+
+async function verifyInventorySnapshot() {
+	const { client, publish, root } = await fixture();
 	const first = await publish();
 	const { artefactId } = first.version.ref;
-	const lockPath = root.artefactPaths(artefactId).lock;
-	inventoryPath = lockPath;
+	const { entered, release } = pauseInventory(root, "after");
 	const inventory = client.versions({ artefactId });
 	const observed = Promise.allSettled([inventory]);
 	try {
-		await expect(
-			Promise.race([pageConstructed.promise.then(() => "fenced"), observed.then(() => "unfenced")]),
-		).resolves.toBe("fenced");
-		publicationPath = lockPath;
-		const publication = publish(first.binding, 1);
-		try {
-			await publicationWaiting.promise;
-			await expect(native.probe(lockPath)).resolves.toBe("held");
-		} finally {
-			allowRelease.resolve();
-			await publication;
-		}
+		await expect(Promise.race([entered.promise.then(() => "read"), observed])).resolves.toBe("read");
+		await publish(first.binding, 1);
 	} finally {
-		allowRelease.resolve();
+		release.resolve();
 		await observed;
 	}
 	await expect(inventory).resolves.toStrictEqual({ items: [first.version] });
 }
 
 async function publicationRace(mode: "initial" | "continuation") {
-	const beforeRename = barrier();
-	const allowRename = barrier();
-	const inventoryWaiting = barrier();
-	const native = new KernelLocks();
-	let holdRename = false;
-	let inventoryLock = "";
-	const { client, publish, root } = await fixture({
-		store: {
-			locks: {
-				probe: (path) => native.probe(path),
-				acquire: (path, options) => {
-					if (path === inventoryLock) {
-						inventoryLock = "";
-						inventoryWaiting.resolve();
-					}
-					return native.acquire(path, options);
-				},
-			},
-		},
-		create: {
-			publication: {
-				manifestIo: {
-					...nodeAtomicFileIo,
-					open: async (...args) => {
-						const handle = await nodeAtomicFileIo.open(...args);
-						return {
-							...handle,
-							close: async () => {
-								await handle.close();
-								if (holdRename) {
-									holdRename = false;
-									beforeRename.resolve();
-									await allowRename.promise;
-								}
-							},
-						};
-					},
-				},
-			},
-		},
-	});
+	const { client, publish, root } = await fixture();
 	const first = await publish();
 	const second = await publish(first.binding, 1);
 	const { artefactId } = first.version.ref;
 	const page = await client.versions({ artefactId, limit: 1 });
 	assert.ok(page.nextCursor !== undefined);
-	holdRename = true;
-	const publication = publish(second.binding, 2);
-	await beforeRename.promise;
-	await expect(native.probe(root.artefactPaths(artefactId).lock)).resolves.toBe("held");
-	inventoryLock = root.artefactPaths(artefactId).lock;
-	const inventory = client.versions({
-		artefactId,
-		...(mode === "continuation" ? { cursor: page.nextCursor } : {}),
-	});
+	const { entered, release } = pauseInventory(root, "before");
+	const inventory = client.versions({ artefactId, ...(mode === "continuation" ? { cursor: page.nextCursor } : {}) });
 	const observed = Promise.allSettled([inventory]);
 	try {
-		// Both outcomes have explicit completion signals; no elapsed-time assertion decides the race.
-		await expect(
-			Promise.race([inventoryWaiting.promise.then(() => "waiting"), observed.then(() => "settled before rename")]),
-		).resolves.toBe("waiting");
+		await expect(Promise.race([entered.promise.then(() => "waiting"), observed])).resolves.toBe("waiting");
+		const third = await publish(second.binding, 2);
+		return { inventory, first, second, third };
 	} finally {
-		allowRename.resolve();
-		await publication;
+		release.resolve();
 		await observed;
 	}
-	const third = await publication;
-	return { inventory, first, second, third };
 }
 
 async function verifyDrainage({
@@ -416,42 +350,20 @@ async function verifyDrainage({
 	phase,
 }: {
 	readonly mode: "cancel" | "dispose" | "replace" | "shutdown";
-	readonly phase: "admission" | "artefact";
+	readonly phase: "admission" | "page";
 }) {
-	const entered = barrier();
-	const release = barrier();
 	const revoked = barrier();
 	const inventoryCall = new AsyncLocalStorage<true>();
-	const native = new KernelLocks();
+	const admission = { entered: barrier(), release: barrier() };
 	let heldPath = "";
-	let heldLock = "";
 	const { host, client, publish, root, anchor } = await fixture({
 		store: {
-			locks: {
-				probe: (path) => native.probe(path),
-				acquire: async (path, options) => {
-					const lock = await native.acquire(path, options);
-					return {
-						...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
-						close: () => lock.close(),
-						run: (use, signal) =>
-							lock.run(async (scope) => {
-								if (inventoryCall.getStore() && path === heldLock) {
-									heldLock = "";
-									entered.resolve();
-									await release.promise;
-								}
-								return use(scope);
-							}, signal),
-					};
-				},
-			},
 			directoryIo: {
 				lstat: async (path) => {
 					if (inventoryCall.getStore() && path === heldPath) {
 						heldPath = "";
-						entered.resolve();
-						await release.promise;
+						admission.entered.resolve();
+						await admission.release.promise;
 					}
 					return lstat(path, { bigint: true });
 				},
@@ -465,29 +377,18 @@ async function verifyDrainage({
 	});
 	const first = await publish();
 	const { artefactId } = first.version.ref;
-	const cancelled = new AbortController();
-	cancelled.abort();
-	await expect(client.versions({ artefactId }, { signal: cancelled.signal })).rejects.toBeInstanceOf(
-		LockCancelledError,
-	);
-	await expect(
-		client.versions({ artefactId: "artefact_00000000-0000-4000-8000-000000000001" }, { signal: cancelled.signal }),
-	).rejects.toBeInstanceOf(LockCancelledError);
 	const caller = new AbortController();
-	const lockPath = root.artefactPaths(artefactId).lock;
+	const { entered, release } = phase === "page" ? pauseInventory(root, "after") : admission;
 	if (phase === "admission") {
 		heldPath = root.path;
-	} else {
-		heldLock = lockPath;
 	}
-	// Reconciliation also verifies root directories; it must not consume the inventory's barrier.
 	const unrelated = root.run(async () => {});
 	await expect(
 		Promise.race([unrelated.then(() => "completed"), entered.promise.then(() => "gate stolen")]),
 	).resolves.toBe("completed");
 	const pending = inventoryCall.run(true, () => client.versions({ artefactId }, { signal: caller.signal }));
 	const observed = Promise.allSettled([pending]);
-	await entered.promise;
+	await expect(Promise.race([entered.promise.then(() => "entered"), observed])).resolves.toBe("entered");
 	const cancellation = mode === "cancel" ? caller.signal : client.signal;
 	cancellation.addEventListener(
 		"abort",
@@ -512,9 +413,7 @@ async function verifyDrainage({
 		await expect(
 			Promise.race([revoked.promise.then(() => "revoked"), observed.then(() => "settled before revocation")]),
 		).resolves.toBe("revoked");
-		await expect(
-			Promise.all([native.probe(lockPath), probeRuntimeLease(root.paths.leases, root.leaseId)]),
-		).resolves.toStrictEqual([phase === "artefact" ? "held" : "free", "held"]);
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
 	} finally {
 		release.resolve();
 	}
@@ -522,8 +421,6 @@ async function verifyDrainage({
 	await lifecycle;
 	const [result] = await observed;
 	assert.ok(result?.status === "rejected");
-	expect(result.reason).toBeInstanceOf(LockCancelledError);
-	await expect(
-		Promise.all([native.probe(lockPath), probeRuntimeLease(root.paths.leases, root.leaseId)]),
-	).resolves.toStrictEqual(["free", mode === "shutdown" ? "free" : "held"]);
+	expect(result.reason).toBeInstanceOf(mode === "cancel" ? AuthoringCallCancelledError : AuthoringAdmissionError);
+	await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe(mode === "shutdown" ? "free" : "held");
 }

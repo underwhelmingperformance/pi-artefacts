@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -14,16 +14,15 @@ import {
 import type { BindingCheckoutRecord, CommittedCheckout } from "../../src/domain/binding-checkout.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { checkoutRecord, checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
+import { checkoutRecord, checkoutSource, CheckoutProtocol, replaceCheckout } from "./binding-checkout-fixtures.ts";
 import type { checkoutInput } from "./binding-checkout-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type Handoff = "operation" | "namespace" | "binding";
+type Handoff = "operation" | "namespace";
 type Substitution = "request" | "allocation" | "origin" | "workspace" | "expectedBinding" | "feedback";
 
 function substitute(
@@ -44,7 +43,7 @@ function substitute(
 	const draftId = draftIdentifier("draft", `draft_${randomUUID()}`);
 	const feedback: FeedbackDestination = {
 		kind: "consumer",
-		sessionId: "original-destination",
+		sessionId: record.origin.sessionId,
 		bindingId: record.result.binding.id,
 		consumerId: "other-feedback-owner",
 	};
@@ -83,11 +82,6 @@ function substitute(
 	return decodeBindingCheckoutRecord(replacements[change], record.operation);
 }
 
-async function replaceRecord(root: StoreRoot, record: BindingCheckoutRecord): Promise<void> {
-	const path = root.operationPaths(record.operation).record;
-	await replaceAtomicText(dirname(path), basename(path), JSON.stringify(record));
-}
-
 async function pausedHandoff(root: StoreRoot, input: ReturnType<typeof checkoutInput>, handoff: Handoff) {
 	const owned = ownBindingCheckout(input, root.identity.storageId);
 	const entered = Promise.withResolvers<void>();
@@ -103,7 +97,6 @@ async function pausedHandoff(root: StoreRoot, input: ReturnType<typeof checkoutI
 				const targets = {
 					operation: path === root.operationPaths(owned.operation).lock,
 					namespace: path === join(root.paths.locks, "operations.lock") && namespaces === 2,
-					binding: path === join(root.paths.locks, `binding-${input.request.bindingId}.lock`),
 				};
 				if (targets[handoff]) {
 					entered.resolve();
@@ -145,7 +138,7 @@ function earlyIdentityLocks(
 	};
 }
 
-const handoffs = ["operation", "namespace", "binding"] as const;
+const handoffs = ["operation", "namespace"] as const;
 const substitutions = ["request", "allocation", "origin", "workspace", "expectedBinding", "feedback"] as const;
 const cases = handoffs.flatMap((handoff) => substitutions.map((change) => ({ handoff, change })));
 const expectedErrors = {
@@ -158,6 +151,38 @@ const expectedErrors = {
 };
 
 describe("binding checkout reservation identity", () => {
+	it.each(["reserved", "committed"] as const)(
+		"rejects a %s receipt with a draft path outside the store",
+		async (state) => {
+			await withReferenceStore(async (root) => {
+				const source = await checkoutSource(root);
+				const committed = await root.run((scope) =>
+					new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
+				);
+				const { binding } = committed.result;
+				const replacement = {
+					...committed,
+					state,
+					result: {
+						binding: {
+							...binding,
+							draft: { ...binding.draft, directory: join(root.path, "other", binding.draft.id, "files") },
+						},
+					},
+				};
+				replaceCheckout(root, replacement);
+				const gate = new CheckoutProtocol(source.binding);
+				await expect(
+					root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope)),
+				).rejects.toBeInstanceOf(AggregateError);
+				expect({ stored: await checkoutRecord(root, source.input), consumed: gate.consumed }).toStrictEqual({
+					stored: replacement,
+					consumed: [],
+				});
+			});
+		},
+	);
+
 	it.each(cases)("preserves $change substitution across the $handoff handoff", async ({ handoff, change }) => {
 		await withReferenceStore(async (root) => {
 			const source = await checkoutSource(root);
@@ -171,7 +196,7 @@ describe("binding checkout reservation identity", () => {
 				await barrier.entered;
 				const original = await checkoutRecord(root, source.input);
 				const replacement = substitute(root, original, change, source.second.version.ref);
-				await replaceRecord(root, replacement);
+				replaceCheckout(root, replacement);
 				barrier.release();
 				await expect(pending).rejects.toBeInstanceOf(expectedErrors[change]);
 				expect({ stored: await checkoutRecord(root, source.input), consumed: gate.consumed }).toStrictEqual({
@@ -208,7 +233,7 @@ describe("binding checkout reservation identity", () => {
 					);
 					await writeFile(join(original.result.binding.draft.directory, "index.html"), "committed dirty clone");
 					const committed = decodeBindingCheckoutRecord({ ...original, state: "committed" }, original.operation);
-					await replaceRecord(root, committed);
+					replaceCheckout(root, committed);
 					gate.active = false;
 					barrier.release();
 					await expect(pending).resolves.toStrictEqual(committed);
@@ -242,7 +267,7 @@ describe("binding checkout reservation identity", () => {
 				const first = await Promise.race([barrier.entered.then(() => "operation"), pending.then(() => "settled")]);
 				const committed = await checkoutRecord(root, source.input);
 				const regressed = decodeBindingCheckoutRecord({ ...committed, state: "reserved" }, committed.operation);
-				await replaceRecord(root, regressed);
+				replaceCheckout(root, regressed);
 				barrier.release();
 				await expect(pending).resolves.toStrictEqual(committed);
 				expect({ first, stored: await checkoutRecord(root, source.input), consumed: gate.consumed }).toStrictEqual({
@@ -288,7 +313,7 @@ describe("binding checkout reservation identity", () => {
 			);
 			try {
 				const first = await Promise.race([operationEntered.promise.then(() => "operation"), settled]);
-				await replaceRecord(root, replacement);
+				replaceCheckout(root, replacement);
 				release.resolve();
 				const result = await pending;
 				expect({ first, result, consumed, stored: await checkoutRecord(root, source.input) }).toStrictEqual({

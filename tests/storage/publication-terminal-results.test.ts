@@ -1,4 +1,5 @@
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -10,7 +11,6 @@ import {
 	publicationRecordId,
 	PublicationConflictError,
 	PublicationFailedError,
-	PublicationLimitError,
 } from "../../src/domain/publication.ts";
 import type {
 	CommittedPublication,
@@ -18,14 +18,12 @@ import type {
 	PublicationOperation,
 	PublicationRecord,
 } from "../../src/domain/publication.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { PublicationOperationLimitError } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { CaptureEvidenceError, SealedCaptures } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
+import { observePublications } from "./publication-evidence.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -55,41 +53,29 @@ function failedInspection(
 }
 
 async function readRecord(root: StoreRoot, input: PublicationInput): Promise<PublicationRecord> {
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(input.operation).record, "utf8"));
-	return decodePublicationRecord(raw, input.operation, root.modelLimits);
+	const record = await root.run((scope) => root.publications(scope).read(input.operation));
+	if (record?.kind !== "publish" || record.state === "draft-reserved" || record.state === "draft-failed") {
+		throw new Error("Expected a complete file publication");
+	}
+	return record;
 }
 
-function interruptRecord(at: number, afterRename: boolean, failure = new Error("Interrupted record")): AtomicFileIo {
-	let writes = 0;
-	return {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			writes += 1;
-			if (afterRename) {
-				await nodeAtomicFileIo.rename(source, destination);
-			}
-			if (writes === at) {
-				throw failure;
-			}
-			if (!afterRename) {
-				await nodeAtomicFileIo.rename(source, destination);
-			}
+async function interrupt(
+	root: StoreRoot,
+	phase: "afterReserve" | "beforeCapture" | "afterCapture" | "beforeCommit",
+	attempt: () => Promise<unknown>,
+) {
+	const failure = new Error("Checkpoint interrupted");
+	const restore = observePublications(root, {
+		[phase]: () => {
+			throw failure;
 		},
-	};
-}
-
-function captureCheckpoint(notify: () => void): AtomicFileIo {
-	let writes = 0;
-	return {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			await nodeAtomicFileIo.rename(source, destination);
-			writes += 1;
-			if (writes === 2) {
-				notify();
-			}
-		},
-	};
+	});
+	try {
+		await expect(attempt()).rejects.toBe(failure);
+	} finally {
+		restore();
+	}
 }
 
 async function damageCapture(root: StoreRoot, input: PublicationInput, kind: string): Promise<void> {
@@ -114,6 +100,20 @@ async function damageCapture(root: StoreRoot, input: PublicationInput, kind: str
 			scope,
 		),
 	);
+}
+
+function waitForCapture(root: StoreRoot, ids: readonly string[]) {
+	const waiting = new Set(ids);
+	const captured = Promise.withResolvers<void>();
+	observePublications(root, {
+		afterCapture: ({ operation }) => {
+			waiting.delete(operation.operationId);
+			if (waiting.size === 0) {
+				captured.resolve();
+			}
+		},
+	});
+	return captured.promise;
 }
 
 function raceResult(
@@ -161,22 +161,50 @@ function pauseFirstOperationLock(
 	};
 }
 
-function secondSlotInput(input: ReturnType<typeof publicationInput>, kind: string) {
-	return kind === "identical" ? input : { ...input, operationId: newOperationId() };
-}
-
-function rejectedPublicationOutcome(kind: string) {
-	return {
-		status: "rejected",
-		reason:
-			kind === "stale" ? new PublicationConflictError("generation") : new PublicationOperationLimitError("entries", 3),
-	};
-}
-
-function secondSlotOutcome(record: PublicationRecord, kind: string) {
-	return kind === "identical"
-		? { status: "fulfilled", value: record.result }
-		: { status: "rejected", reason: new PublicationOperationLimitError("entries", 3) };
+async function interruptedAdmission(root: StoreRoot, kind: string) {
+	const input = publicationInput();
+	const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const admitted = await StoreRoot.open(root.path, {
+		locks: pauseFirstOperationLock(root, join(root.paths.locks, "operations.lock"), entered.resolve, release.promise),
+	});
+	const publisher = new Publications(admitted, new PublicationProtocol());
+	const first = admitted.run((scope) => publisher.publish(input, scope));
+	const observed = Promise.allSettled([first]);
+	try {
+		await Promise.race([entered.promise, first]);
+		const before = await root.run((scope) => root.publications(scope).read(owned.operation));
+		const second = kind === "identical" ? input : publicationInput();
+		const result = await root.run((scope) => new Publications(root, new PublicationProtocol()).publish(second, scope));
+		release.resolve();
+		const outcomes = await observed;
+		const record = await readRecord(root, owned);
+		const expected =
+			kind === "identical"
+				? { status: "fulfilled", value: result }
+				: { status: "rejected", reason: new PublicationConflictError("head") };
+		return {
+			actual: {
+				before,
+				outcomes,
+				state: record.state,
+				winner: result.version.ref.version,
+				allocation: record.result.version.ref.version,
+			},
+			expected: {
+				before: undefined,
+				outcomes: [expected],
+				state: kind === "identical" ? "committed" : "failed",
+				winner: 1,
+				allocation: kind === "identical" ? 1 : 2,
+			},
+		};
+	} finally {
+		release.resolve();
+		await observed;
+		await admitted.close();
+	}
 }
 
 function firstCommittedRecord(input: PublicationInput, result: CommittedPublication): PublicationRecord {
@@ -206,98 +234,53 @@ function pendingInspection(record: PublicationRecord) {
 	};
 }
 
-function terminalWriteInspection(record: PublicationRecord, afterRename: boolean) {
-	return afterRename ? failedInspection(record, "conflict") : pendingInspection(record);
-}
-
 describe("durable terminal publication results", () => {
 	it.each(["identical", "different"])(
-		"reserves the last namespace slot before the native operation lock for %s IDs",
+		"serialises %s operation IDs when another writer commits before lock acquisition",
 		async (kind) => {
 			await withReferenceStore(async (root) => {
-				const input = publicationInput();
-				const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
-				const entered = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
-				const admitted = await StoreRoot.open(root.path, {
-					locks: pauseFirstOperationLock(
-						root,
-						root.operationPaths(owned.operation).lock,
-						entered.resolve,
-						release.promise,
-					),
-				});
-				try {
-					const publisher = new Publications(admitted, new PublicationProtocol(), {
-						operationLimits: { entries: 3, recordBytes: 1_048_576 },
-					});
-					const first = admitted.run((scope) => publisher.publish(input, scope));
-					void Promise.allSettled([first]);
-					await entered.promise;
-					const record = await readRecord(root, owned);
-					const locks = await readdir(root.paths.locks);
-					expect({ state: record.state, locks: locks.toSorted() }).toStrictEqual({
-						state: "reserved",
-						locks: [`artefact-${record.binding.artefactId}.lock`, "operations.lock"].toSorted(),
-					});
-					const second = secondSlotInput(input, kind);
-					const outcome = await Promise.allSettled([admitted.run((scope) => publisher.publish(second, scope))]);
-					expect(outcome).toStrictEqual([secondSlotOutcome(record, kind)]);
-					release.resolve();
-					await expect(first).resolves.toStrictEqual(record.result);
-				} finally {
-					release.resolve();
-					await admitted.close();
-				}
+				const { actual, expected } = await interruptedAdmission(root, kind);
+				expect(actual).toStrictEqual(expected);
 			});
 		},
 	);
 
-	it.each([1, 2])(
-		"keeps transient checkpoint write %s errors pending and retries original complete bytes",
-		async (write) => {
+	it.each(["afterReserve", "beforeCapture"] as const)(
+		"retries the original complete bytes after an interrupted %s checkpoint",
+		async (phase) => {
 			await withReferenceStore(async (root) => {
 				const input = publicationInput();
 				const gate = new PublicationProtocol();
-				await expect(
-					root.run((scope) =>
-						new Publications(root, gate, { recordIo: interruptRecord(write, false) }).publish(input, scope),
-					),
-				).rejects.toBeInstanceOf(AtomicFileError);
-				const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 				const publisher = new Publications(root, gate);
+				await interrupt(root, phase, () => root.run((scope) => publisher.publish(input, scope)));
+				const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+				const reservation = await readRecord(root, owned);
 				const result = await root.run((scope) => publisher.publish(input, scope));
 				await expect(
 					root.run((scope) => publisher.operations(originScope, { status: "failed" }, scope)),
 				).resolves.toStrictEqual({ items: [] });
-				await expect(readRecord(root, owned)).resolves.toStrictEqual(firstCommittedRecord(owned, result));
+				const expected = firstCommittedRecord(owned, result);
+				expect(reservation).toStrictEqual({ ...expected, state: "reserved" });
+				await expect(readRecord(root, owned)).resolves.toStrictEqual(expected);
 			});
 		},
 	);
 
-	it("keeps configured version capacity pending and preserves its reservation when capacity changes", async () => {
+	it("paginates published versions without limiting the artefact to a single page", async () => {
 		await withReferenceStore(async (root) => {
-			const bounded = await StoreRoot.open(root.path, { modelLimits: { ...root.modelLimits, versions: 1 } });
-			try {
-				const input = publicationInput();
-				const gate = new PublicationProtocol();
-				const publisher = new Publications(bounded, gate);
-				const first = await bounded.run((scope) => publisher.publish(input, scope));
-				const next = nextPublication(input, first);
-				await expect(bounded.run((scope) => publisher.publish(next, scope))).rejects.toStrictEqual(
-					new PublicationLimitError(1),
-				);
-				const owned = ownPublication(next, root.identity.storageId, root.modelLimits);
-				const reserved = await readRecord(root, owned);
-				await expect(
-					bounded.run((scope) => publisher.reconcile(originScope, next.operationId, scope)),
-				).resolves.toStrictEqual(pendingInspection(reserved));
-				await expect(root.run((scope) => new Publications(root, gate).publish(next, scope))).resolves.toStrictEqual(
-					reserved.result,
-				);
-			} finally {
-				await bounded.close();
-			}
+			const input = publicationInput();
+			const gate = new PublicationProtocol();
+			const publisher = new Publications(root, gate);
+			const first = await root.run((scope) => publisher.publish(input, scope));
+			const second = await root.run((scope) => publisher.publish(nextPublication(input, first), scope));
+			const page = { artefactId: gate.binding.artefactId, limit: 1 };
+			const initial = await root.run((scope) => root.publications(scope).versions(page));
+			const { nextCursor } = initial;
+			assert.ok(nextCursor !== undefined);
+			expect(initial).toStrictEqual({ items: [first.version], nextCursor });
+			await expect(
+				root.run((scope) => root.publications(scope).versions({ ...page, cursor: nextCursor })),
+			).resolves.toStrictEqual({ items: [second.version] });
 		});
 	});
 
@@ -305,15 +288,9 @@ describe("durable terminal publication results", () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
 			const gate = new PublicationProtocol();
-			await expect(
-				root.run((scope) =>
-					new Publications(root, gate, {
-						rename: () => {
-							throw new Error("Transient I/O");
-						},
-					}).publish(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			await interrupt(root, "beforeCommit", () =>
+				root.run((scope) => new Publications(root, gate).publish(input, scope)),
+			);
 			const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 			const original = await readRecord(root, owned);
 			gate.active = false;
@@ -332,46 +309,53 @@ describe("durable terminal publication results", () => {
 		});
 	});
 
-	it.each([false, true])(
-		"preserves original errors when the terminal outcome write fails afterRename=%s",
-		async (afterRename) => {
+	it.each([
+		{ phase: "beforeFail", state: "capturing", inspect: pendingInspection },
+		{
+			phase: "afterFail",
+			state: "failed",
+			inspect: (record: PublicationRecord) => failedInspection(record, "source_changed"),
+		},
+	] as const)(
+		"preserves the source error when failure persistence is interrupted at $phase",
+		async ({ phase, state, inspect }) => {
 			await withReferenceStore(async (root) => {
 				const input = publicationInput();
 				const gate = new PublicationProtocol();
-				const first = await root.run((scope) => new Publications(root, gate).publish(input, scope));
-				const next = nextPublication(input, first);
-				const { base_version: _base, ...request } = next.request;
-				const stale = { ...next, request };
+				const publisher = new Publications(root, gate);
+				const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+				await interrupt(root, "beforeCommit", () => root.run((scope) => publisher.publish(input, scope)));
+				await damageCapture(root, owned, "missing");
 				const failure = new Error("Failure outcome write interrupted");
-				const publisher = new Publications(root, gate, { recordIo: interruptRecord(2, afterRename, failure) });
-				const error = await aggregateError(root.run((scope) => publisher.publish(stale, scope)));
-				const owned = ownPublication(stale, root.identity.storageId, root.modelLimits);
-				const errors: readonly unknown[] = error.errors;
-				const primary = new PublicationConflictError("head");
-				expect({ cause: error.cause, errors }).toStrictEqual({
-					cause: primary,
-					errors: [primary, new AtomicFileError("io", root.operationPaths(owned.operation).record, { cause: failure })],
+				const restore = observePublications(root, {
+					[phase]: () => {
+						throw failure;
+					},
 				});
+				const error = await aggregateError(root.run((scope) => publisher.publish(input, scope)));
+				restore();
+				const errors: readonly unknown[] = error.errors;
+				expect(error.cause).toBeInstanceOf(CaptureEvidenceError);
+				expect(errors).toStrictEqual([error.cause, failure]);
 				const record = await readRecord(root, owned);
-				expect(record.state).toBe(["reserved", "failed"][Number(afterRename)]);
-				const recovered = new Publications(root, gate);
+				expect(record.state).toBe(state);
 				await expect(
-					root.run((scope) => recovered.operation(originScope, stale.operationId, scope)),
-				).resolves.toStrictEqual(terminalWriteInspection(record, afterRename));
+					root.run((scope) => publisher.operation(originScope, input.operationId, scope)),
+				).resolves.toStrictEqual(inspect(record));
 				await expect(
-					root.run((scope) => recovered.reconcile(originScope, stale.operationId, scope)),
-				).resolves.toStrictEqual(failedInspection(record, "conflict"));
+					root.run((scope) => publisher.reconcile(originScope, input.operationId, scope)),
+				).resolves.toStrictEqual(failedInspection(record, "source_changed"));
 			});
 		},
 	);
 
-	it("preserves the original typed source error and never fails a real manifest commit", async () => {
+	it("preserves a typed source failure and recovers a committed publication after a lost acknowledgement", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
 			const gate = new PublicationProtocol();
-			await expect(
-				root.run((scope) => new Publications(root, gate, { recordIo: interruptRecord(2, true) }).publish(input, scope)),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			await interrupt(root, "afterCapture", () =>
+				root.run((scope) => new Publications(root, gate).publish(input, scope)),
+			);
 			await expect(root.run((scope) => new Publications(root, gate).publish(input, scope))).rejects.toBeInstanceOf(
 				CaptureEvidenceError,
 			);
@@ -381,9 +365,9 @@ describe("durable terminal publication results", () => {
 				root.run((scope) => new Publications(root, gate).operation(originScope, input.operationId, scope)),
 			).resolves.toStrictEqual(failedInspection(failed, "source_changed"));
 			const other = publicationInput();
-			const publisher = new Publications(root, gate, {
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
+			const publisher = new Publications(root, gate);
+			observePublications(root, {
+				afterCommit: () => {
 					throw new PublicationConflictError("head");
 				},
 			});
@@ -399,31 +383,20 @@ describe("durable terminal publication results", () => {
 			const secondInput = { ...firstInput, operationId: newOperationId() };
 			const firstGate = new PublicationProtocol();
 			const secondGate = new PublicationProtocol();
-			const firstReady = Promise.withResolvers<void>();
-			const secondReady = Promise.withResolvers<void>();
+			const captured = waitForCapture(root, [firstInput.operationId, secondInput.operationId]);
 			const bundleLock = await root.locks.acquire(join(root.paths.locks, `library-${firstInput.bundle.digest}.lock`));
-			const first = root.run((scope) =>
-				new Publications(root, firstGate, { recordIo: captureCheckpoint(firstReady.resolve) }).publish(
-					firstInput,
-					scope,
-				),
-			);
-			const second = root.run((scope) =>
-				new Publications(root, secondGate, { recordIo: captureCheckpoint(secondReady.resolve) }).publish(
-					secondInput,
-					scope,
-				),
-			);
-			void Promise.allSettled([first, second]);
+			const first = root.run((scope) => new Publications(root, firstGate).publish(firstInput, scope));
+			const second = root.run((scope) => new Publications(root, secondGate).publish(secondInput, scope));
+			const observed = Promise.allSettled([first, second]);
 			try {
-				await Promise.all([firstReady.promise, secondReady.promise]);
+				await Promise.race([captured, first, second]);
 				const reservations = await Promise.all(
 					[firstInput, secondInput].map((input) =>
 						readRecord(root, ownPublication(input, root.identity.storageId, root.modelLimits)),
 					),
 				);
 				await bundleLock.close();
-				const outcomes = await Promise.allSettled([first, second]);
+				const outcomes = await observed;
 				const { loser, failedInput, winner } = raceResult(outcomes, [firstInput, secondInput]);
 				const owned = ownPublication(failedInput, root.identity.storageId, root.modelLimits);
 				const record = await readRecord(root, owned);
@@ -451,6 +424,7 @@ describe("durable terminal publication results", () => {
 				}
 			} finally {
 				await bundleLock.close();
+				await observed;
 			}
 		});
 	});
@@ -461,12 +435,8 @@ describe("durable terminal publication results", () => {
 			await withReferenceStore(async (root) => {
 				const input = publicationInput();
 				const gate = new PublicationProtocol();
-				const publisher = new Publications(root, gate, {
-					rename: () => {
-						throw new Error("Transient manifest attempt");
-					},
-				});
-				await expect(root.run((scope) => publisher.publish(input, scope))).rejects.toBeInstanceOf(AtomicFileError);
+				const publisher = new Publications(root, gate);
+				await interrupt(root, "beforeCommit", () => root.run((scope) => publisher.publish(input, scope)));
 				const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 				await damageCapture(root, owned, damage);
 				const record = await readRecord(root, owned);
@@ -478,13 +448,14 @@ describe("durable terminal publication results", () => {
 				await expect(root.run((scope) => recovered.publish(input, scope))).rejects.toStrictEqual(
 					new PublicationFailedError(expected.error),
 				);
-				const before = await readFile(root.operationPaths(owned.operation).record, "utf8");
+				const receipt = new CatalogueReceipt(root, owned.operation);
+				const before = receipt.text();
 				await expect(
 					root.run((scope) =>
 						recovered.publish({ ...input, request: { ...input.request, versionDescription: "changed" } }, scope),
 					),
 				).rejects.toStrictEqual(new PublicationConflictError("operation"));
-				const after = await readFile(root.operationPaths(owned.operation).record, "utf8");
+				const after = receipt.text();
 				const stored: unknown = JSON.parse(after);
 				expect({
 					text: after,
@@ -494,44 +465,24 @@ describe("durable terminal publication results", () => {
 		},
 	);
 
-	it.each(["stale", "capacity"])("rejects %s publications without creating per-ID locks", async (kind) => {
+	it("rejects stale publications without creating per-ID locks", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
 			const gate = new PublicationProtocol();
-			const publisher = new Publications(root, gate, { operationLimits: { entries: 3, recordBytes: 1_048_576 } });
+			const publisher = new Publications(root, gate);
 			await root.run((scope) => publisher.operations(originScope, {}, scope));
-			await prepareRejection(
-				root,
-				publisher,
-				() => {
-					gate.active = false;
-				},
-				input,
-				kind,
-			);
+			gate.active = false;
 			const before = await readdir(root.paths.locks);
 			const outcomes = await Promise.allSettled(
 				Array.from({ length: 4 }, () =>
 					root.run((scope) => publisher.publish({ ...input, operationId: newOperationId() }, scope)),
 				),
 			);
-			expect(outcomes).toStrictEqual(Array.from({ length: 4 }, () => rejectedPublicationOutcome(kind)));
+			expect(outcomes).toStrictEqual(
+				Array.from({ length: 4 }, () => ({ status: "rejected", reason: new PublicationConflictError("generation") })),
+			);
 			const after = await readdir(root.paths.locks);
 			expect(after.toSorted()).toStrictEqual(before.toSorted());
 		});
 	});
 });
-
-async function prepareRejection(
-	root: StoreRoot,
-	publisher: Publications,
-	makeStale: () => void,
-	input: ReturnType<typeof publicationInput>,
-	kind: string,
-): Promise<void> {
-	if (kind === "stale") {
-		makeStale();
-		return;
-	}
-	await root.run((scope) => publisher.publish(input, scope));
-}

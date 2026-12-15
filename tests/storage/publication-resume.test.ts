@@ -7,9 +7,6 @@ import { describe, expect, it } from "vitest";
 import type { RegistryStatus } from "../../src/api/types.ts";
 import { decodePublicationRecord, ownPublication, publicationRecordId } from "../../src/domain/publication.ts";
 import type { PublicationOperation, PublicationRecord } from "../../src/domain/publication.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { errorCause, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { LibraryBundles } from "../../src/storage/library-bundles.ts";
@@ -20,6 +17,8 @@ import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import type { TreeReadIo } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelopes.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
+import { observePublications } from "./publication-evidence.ts";
 import {
 	nextPublication,
 	publicationInput,
@@ -36,18 +35,21 @@ async function stagePublication(
 	input: ReturnType<typeof publicationInput>,
 	options: PublicationOptions = {},
 ): Promise<PublicationRecord> {
-	await expect(
-		root.run((scope) =>
-			new Publications(root, gate, {
-				...options,
-				rename: () => {
-					throw new Error("Interrupted before manifest replacement");
-				},
-			}).publish(input, scope),
-		),
-	).rejects.toBeInstanceOf(AtomicFileError);
+	const failure = new Error("Interrupted before publication");
+	const restore = observePublications(root, {
+		beforeCommit: () => {
+			throw failure;
+		},
+	});
+	try {
+		await expect(root.run((scope) => new Publications(root, gate, options).publish(input, scope))).rejects.toBe(
+			failure,
+		);
+	} finally {
+		restore();
+	}
 	const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+	const raw = new CatalogueReceipt(root, owned.operation).read();
 	return decodePublicationRecord(raw, owned.operation, root.modelLimits);
 }
 
@@ -188,35 +190,13 @@ function ineligibleState(record: PublicationRecord, kind: string) {
 	return { ...state, binding: { ...record.binding, generation: record.result.successorBinding.generation } };
 }
 
-function stagedManifest(enter: () => void, release: Promise<void>): AtomicFileIo {
-	return {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			return {
-				...handle,
-				close: async () => {
-					await handle.close();
-					enter();
-					await release;
-				},
-			};
-		},
-	};
-}
-
-function interruptedCompletion(): AtomicFileIo {
-	let writes = 0;
-	return {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			writes += 1;
-			if (writes === 1) {
-				throw new Error("Interrupted completion");
-			}
-			await nodeAtomicFileIo.rename(source, destination);
-		},
-	};
+function interruptResponse(kind: string, abort: () => void) {
+	if (kind === "lost-response") {
+		throw new Error("Commit response lost");
+	}
+	if (kind === "abort") {
+		abort();
+	}
 }
 
 function resumedFaultLocks(
@@ -241,22 +221,6 @@ function resumedFaultLocks(
 					}
 				},
 			};
-		},
-	};
-}
-
-function resumedFaultOptions(kind: string, committed: () => void, abort: () => void): PublicationOptions {
-	return {
-		...(kind === "completion" ? { recordIo: interruptedCompletion() } : {}),
-		rename: (source, destination) => {
-			nodeAtomicMetadataIo.rename(source, destination);
-			committed();
-			if (kind === "rename-throw") {
-				throw new Error("Resumed manifest was committed");
-			}
-			if (kind === "rename-abort") {
-				abort();
-			}
 		},
 	};
 }
@@ -339,16 +303,20 @@ describe("publication sealed-work reconciliation", () => {
 				const record = await stagePublication(root, gate, input);
 				const entered = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
-				const publisher = new Publications(root, gate, {
-					manifestIo: stagedManifest(entered.resolve, release.promise),
+				observePublications(root, {
+					beforeCommit: () => {
+						entered.resolve();
+						return release.promise;
+					},
 				});
+				const publisher = new Publications(root, gate);
 				const pending = root.run((scope) => publisher.reconcile(originScope, input.operationId, scope));
 				void Promise.allSettled([pending]);
 				try {
 					await entered.promise;
 					Object.assign(gate, ineligibleState(record, kind));
 					release.resolve();
-					await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+					await expect(pending).resolves.toStrictEqual(inspection(record, false));
 					expect(gate.consumed).toStrictEqual([]);
 					await expect(
 						root.run((scope) => publisher.operation(originScope, input.operationId, scope)),
@@ -360,7 +328,7 @@ describe("publication sealed-work reconciliation", () => {
 		},
 	);
 
-	it.each(["completion", "operation-close", "rename-throw", "rename-abort"])(
+	it.each(["operation-close", "lost-response", "abort"])(
 		"recovers the actual resumed commit after %s interruption",
 		async (kind) => {
 			await withReferenceStore(async (root) => {
@@ -373,19 +341,15 @@ describe("publication sealed-work reconciliation", () => {
 					locks: resumedFaultLocks(root, root.operationPaths(record.operation).lock, state, kind),
 				});
 				try {
-					const publisher = new Publications(
-						admitted,
-						gate,
-						resumedFaultOptions(
-							kind,
-							() => {
-								state.committed = true;
-							},
-							() => {
+					observePublications(admitted, {
+						afterCommit: () => {
+							state.committed = true;
+							interruptResponse(kind, () => {
 								abort.abort();
-							},
-						),
-					);
+							});
+						},
+					});
+					const publisher = new Publications(admitted, gate);
 					await expect(
 						admitted.run((scope) => publisher.reconcile(originScope, input.operationId, scope), abort.signal),
 					).resolves.toStrictEqual(inspection(record, true));
@@ -493,18 +457,18 @@ describe("publication sealed-work reconciliation", () => {
 		});
 	});
 
-	it("keeps sealed work pending at configured capacity and resumes its original allocation when capacity allows", async () => {
+	it("resumes a second publication with its original allocation and per-version limits", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
 			const gate = new PublicationProtocol();
 			const first = await root.run((scope) => new Publications(root, gate).publish(input, scope));
 			const next = nextPublication(input, first);
 			const record = await stagePublication(root, gate, next);
-			const bounded = await StoreRoot.open(root.path, { modelLimits: { ...root.modelLimits, versions: 1 } });
+			const bounded = await StoreRoot.open(root.path, { modelLimits: { files: 1, versionBytes: 1024 } });
 			try {
 				await expect(
 					bounded.run((scope) => new Publications(bounded, gate).reconcile(originScope, next.operationId, scope)),
-				).resolves.toStrictEqual(inspection(record, false));
+				).resolves.toStrictEqual(inspection(record, true));
 				await expect(
 					root.run((scope) => new Publications(root, gate).reconcile(originScope, next.operationId, scope)),
 				).resolves.toStrictEqual(inspection(record, true));

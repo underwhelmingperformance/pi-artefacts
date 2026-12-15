@@ -13,19 +13,20 @@ import { BindingCreateConflictError } from "../../src/domain/binding-create.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { PublicationConflictError } from "../../src/domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
-import {
-	PublicationOperationLimitError,
-	PublicationPartialOperationError,
-} from "../../src/storage/publication-namespace.ts";
+import { PublicationPartialOperationError } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { checkoutRecord, checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
-import { createInput, interruptedReservation } from "./binding-create-fixtures.ts";
+import {
+	checkoutRecord,
+	checkoutSource,
+	CheckoutProtocol,
+	observeCheckouts,
+	replaceCheckout,
+} from "./binding-checkout-fixtures.ts";
+import { createInput, createEvidence } from "./binding-create-fixtures.ts";
 import { publicationInput } from "./publication-fixtures.ts";
 import { attachmentInput } from "./reference-attachment-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -76,17 +77,12 @@ describe("binding checkout reservations", () => {
 			const lock = await root.locks.acquire(root.operationPaths(operation).lock);
 			const reserved = Promise.withResolvers<void>();
 			const before = await readdir(root.paths.drafts);
-			const pending = root.run((scope) =>
-				new BindingCheckouts(root, gate, {
-					recordIo: {
-						...nodeAtomicFileIo,
-						rename: async (from, to) => {
-							await nodeAtomicFileIo.rename(from, to);
-							reserved.resolve();
-						},
-					},
-				}).checkout(source.input, scope),
-			);
+			observeCheckouts(root, {
+				afterReserve: () => {
+					reserved.resolve();
+				},
+			});
+			const pending = root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
 			void Promise.allSettled([pending]);
 			try {
 				await reserved.promise;
@@ -111,17 +107,12 @@ describe("binding checkout reservations", () => {
 			const owned = ownBindingCheckout(source.input, root.identity.storageId);
 			const lock = await root.locks.acquire(root.operationPaths(owned.operation).lock);
 			const reserved = Promise.withResolvers<void>();
-			const pending = root.run((scope) =>
-				new BindingCheckouts(root, gate, {
-					recordIo: {
-						...nodeAtomicFileIo,
-						rename: async (from, to) => {
-							await nodeAtomicFileIo.rename(from, to);
-							reserved.resolve();
-						},
-					},
-				}).checkout(source.input, scope),
-			);
+			observeCheckouts(root, {
+				afterReserve: () => {
+					reserved.resolve();
+				},
+			});
+			const pending = root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
 			void Promise.allSettled([pending]);
 			try {
 				await reserved.promise;
@@ -145,11 +136,10 @@ describe("binding checkout reservations", () => {
 					},
 					owned.operation,
 				);
-				const text = JSON.stringify(substituted);
-				await writeFile(root.operationPaths(owned.operation).record, text);
+				replaceCheckout(root, substituted);
 				await lock.close();
 				await expect(pending).rejects.toStrictEqual(new BindingCheckoutConflictError("operation"));
-				await expect(readFile(root.operationPaths(owned.operation).record, "utf8")).resolves.toBe(text);
+				await expect(checkoutRecord(root, source.input)).resolves.toStrictEqual(substituted);
 				expect(gate.consumed).toStrictEqual([]);
 			} finally {
 				await lock.close();
@@ -261,28 +251,9 @@ describe("binding checkout reservations", () => {
 		},
 	);
 
-	it("charges reserved records to shared capacity and preserves unknown partial data", async () => {
+	it("preserves unknown partial data and refuses to reserve its operation", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await checkoutSource(root);
-			const gate = new CheckoutProtocol(source.binding);
-			await expect(
-				root.run((scope) =>
-					new BindingCheckouts(root, gate, { recordIo: interruptedReservation() }).checkout(source.input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
-			const record = await checkoutRecord(root, source.input);
-			const names = await readdir(root.paths.operations);
-			const maximum = new Set(names.map((name) => name.split(".")[0])).size * 2 + 1;
-			const capped = new BindingCheckouts(root, gate, {
-				operationLimits: { entries: maximum, recordBytes: 1_048_576 },
-			});
-			await expect(
-				root.run((scope) => capped.checkout({ ...source.input, operationId: newOperationId() }, scope)),
-			).rejects.toStrictEqual(new PublicationOperationLimitError("entries", maximum));
-			await expect(root.run((scope) => capped.checkout(source.input, scope))).resolves.toStrictEqual({
-				...record,
-				state: "committed",
-			});
 			const partial = { ...source.input, operationId: newOperationId() };
 			const owned = ownBindingCheckout(partial, root.identity.storageId);
 			const path = root.operationPaths(owned.operation).capture;
@@ -292,9 +263,10 @@ describe("binding checkout reservations", () => {
 				root.run((scope) => new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(partial, scope)),
 			).rejects.toBeInstanceOf(PublicationPartialOperationError);
 			expect({
+				receipt: createEvidence(root, owned.operation),
 				names: await readdir(path),
 				content: await readFile(join(path, "unknown"), "utf8"),
-			}).toStrictEqual({ names: ["unknown"], content: "keep" });
+			}).toStrictEqual({ receipt: undefined, names: ["unknown"], content: "keep" });
 		});
 	});
 
@@ -304,7 +276,7 @@ describe("binding checkout reservations", () => {
 			await withReferenceStore(async (root) => {
 				const source = await checkoutSource(root);
 				const { input } = source;
-				const before = await readdir(root.paths.operations);
+				const { operation } = ownBindingCheckout(input, root.identity.storageId);
 				const changes = {
 					"missing-generation": { ...input, request: { bindingId: input.request.bindingId, ref: input.request.ref } },
 					"wrong-origin": {
@@ -319,7 +291,7 @@ describe("binding checkout reservations", () => {
 						new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(changes[change], scope),
 					),
 				).rejects.toBeInstanceOf(InputValidationError);
-				await expect(readdir(root.paths.operations)).resolves.toStrictEqual(before);
+				expect(createEvidence(root, operation)).toBeUndefined();
 			});
 		},
 	);

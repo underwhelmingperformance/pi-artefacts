@@ -6,20 +6,13 @@ import { InputLimitError, InputValidationError } from "../../src/domain/input-er
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import {
 	decodeAllocationClaim,
-	decodeArtefactManifest,
+	decodeVersionInfo,
 	decodeBindingSnapshot,
 	decodeStorageIdentity,
 	operationKeyDigest,
 	parseOperationKey,
 } from "../../src/domain/storage-model.ts";
-import {
-	allocation,
-	binding,
-	emptyManifest,
-	identity,
-	operation,
-	publishedManifest,
-} from "./storage-model-fixtures.ts";
+import { allocation, binding, identity, operation, publishedVersion } from "./storage-model-fixtures.ts";
 
 function recordFailure(decode: () => unknown): StorageRecordError {
 	try {
@@ -51,13 +44,6 @@ function poisonedPrototypeError(): Error {
 }
 
 describe("storage disk models", () => {
-	it("rejects persisted Markdown manifests", () => {
-		const manifest = publishedManifest();
-		expect(() => decodeArtefactManifest({ ...manifest, format: "markdown" }, identity.storageId, manifest.id)).toThrow(
-			StorageRecordError,
-		);
-	});
-
 	it("rejects persisted Markdown draft entry snapshots", () => {
 		expect(() =>
 			decodeBindingSnapshot({
@@ -71,14 +57,13 @@ describe("storage disk models", () => {
 		).toThrow(InputValidationError);
 	});
 
-	it("decodes detached identity, allocation and manifest snapshots", () => {
+	it("decodes detached identity, allocation and version snapshots", () => {
 		expect(decodeStorageIdentity(identity)).toStrictEqual(identity);
 		expect(decodeAllocationClaim(allocation, operation.storageId, allocation.ref)).toStrictEqual(allocation);
-		const manifest = publishedManifest();
-		expect(decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toStrictEqual(manifest);
-		const snapshot = decodeArtefactManifest(manifest, identity.storageId, manifest.id);
-		manifest.versions[0]?.files.push({ path: "later", mediaType: "text/plain", bytes: 0, sha256: "a".repeat(64) });
-		expect(snapshot).toStrictEqual(publishedManifest());
+		const version = publishedVersion();
+		const snapshot = decodeVersionInfo(version);
+		version.files.push({ path: "later", mediaType: "text/plain", bytes: 0, sha256: "a".repeat(64) });
+		expect(snapshot).toStrictEqual(publishedVersion());
 	});
 
 	it.each([
@@ -191,128 +176,67 @@ describe("storage disk models", () => {
 		expect(() => decodeAllocationClaim(record, identity.storageId, allocation.ref)).toThrow(StorageRecordError);
 	});
 
-	it.each([
-		{ ...emptyManifest, revision: Number.POSITIVE_INFINITY },
-		{ ...emptyManifest, head: allocation.ref },
-		{ ...emptyManifest, storageId: "22222222-2222-4222-8222-222222222222" },
-		{ ...emptyManifest, format: "svg" },
-		{ ...emptyManifest, versions: [publishedManifest().versions[0]], publications: [] },
-	])("rejects corrupt or cross-scope manifests %#", (record) => {
-		expect(() => decodeArtefactManifest(record, identity.storageId, emptyManifest.id)).toThrow(StorageRecordError);
-	});
-
 	it.each([Number.NaN, Number.POSITIVE_INFINITY, -1, 0.5])("rejects invalid file sizes %s", (bytes) => {
-		const manifest = publishedManifest();
-		const [version] = manifest.versions;
+		const version = publishedVersion();
 		const [file] = version.files;
 		file.bytes = bytes;
-		expect(() => decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toThrow(StorageRecordError);
+		expect(() => decodeVersionInfo(version)).toThrow(InputValidationError);
 	});
 
 	it("accepts exact inventory/byte limits and rejects limit plus one", () => {
-		const manifest = publishedManifest();
-		expect(
-			decodeArtefactManifest(manifest, identity.storageId, manifest.id, { files: 1, versionBytes: 10, versions: 1 }),
-		).toStrictEqual(manifest);
-		expect(() =>
-			decodeArtefactManifest(manifest, identity.storageId, manifest.id, { files: 1, versionBytes: 9, versions: 1 }),
-		).toThrow(StorageRecordError);
+		const version = publishedVersion();
+		expect(decodeVersionInfo(version, { files: 1, versionBytes: 10 })).toStrictEqual(version);
+		expect(() => decodeVersionInfo(version, { files: 1, versionBytes: 9 })).toThrow(InputValidationError);
+	});
+
+	it("bounds operation session identifiers", () => {
 		const exact = { ...operation, sessionId: "a".repeat(1024) };
 		expect(parseOperationKey(exact)).toStrictEqual(exact);
 		expect(() => parseOperationKey({ ...exact, sessionId: `${exact.sessionId}a` })).toThrow(StorageRecordError);
 	});
 
 	it("preserves case and Unicode spelling and rejects only exact logical conflicts", () => {
-		const manifest = publishedManifest();
-		const [version] = manifest.versions;
+		const version = publishedVersion();
 		const [file] = version.files;
 		version.files.push({ ...file, path: "INDEX.html" }, { ...file, path: "é.html" }, { ...file, path: "e\u0301.html" });
-		expect(decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toStrictEqual(manifest);
+		expect(decodeVersionInfo(version)).toStrictEqual(version);
 		version.files.push({ ...file });
-		expect(() => decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toThrow(StorageRecordError);
+		expect(() => decodeVersionInfo(version)).toThrow(InputValidationError);
 	});
 
 	it("bounds inventories and rejects exact file/ancestor conflicts without folding names", () => {
-		const manifest = publishedManifest();
-		const [version] = manifest.versions;
+		const version = publishedVersion();
 		version.files.push({ path: "INDEX.html", mediaType: "text/html", bytes: 0, sha256: "a".repeat(64) });
-		expect(decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toStrictEqual(manifest);
-		expect(() =>
-			decodeArtefactManifest(manifest, identity.storageId, manifest.id, { files: 1, versionBytes: 100, versions: 20 }),
-		).toThrow(StorageRecordError);
+		expect(decodeVersionInfo(version)).toStrictEqual(version);
+		expect(() => decodeVersionInfo(version, { files: 1, versionBytes: 100 })).toThrow(
+			new InputLimitError("files", 1, 2),
+		);
 		version.files.push({ path: "index.html/child", mediaType: "text/plain", bytes: 0, sha256: "a".repeat(64) });
-		expect(() => decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toThrow(StorageRecordError);
-	});
-
-	it("retains content commit facts across newer heads", () => {
-		const manifest = publishedManifest();
-		const [first] = manifest.versions;
-		const [publication] = manifest.publications;
-		const second = { ...first, ref: { ...first.ref, version: 3 }, title: "Later" };
-		const newer = {
-			...manifest,
-			title: "Later",
-			head: second.ref,
-			versions: [first, second],
-			publications: [
-				publication,
-				{
-					...publication,
-					operation: { ...operation, consumerId: "other" },
-					ref: second.ref,
-				},
-			],
-		};
-		expect(decodeArtefactManifest(newer, identity.storageId, newer.id)).toStrictEqual(newer);
+		expect(() => decodeVersionInfo(version)).toThrow(InputValidationError);
 	});
 
 	it.each([
-		{ ...publishedManifest().versions[0], files: [] },
+		{ ...publishedVersion(), files: [] },
 		{
-			...publishedManifest().versions[0],
+			...publishedVersion(),
 			ref: { ...allocation.ref, artefactId: "binding_11111111-1111-4111-8111-111111111111" },
 		},
-		{ ...publishedManifest().versions[0], sha256: "not a digest" },
-		{ ...publishedManifest().versions[0], createdAt: "2026-02-30T00:00:00.000Z" },
+		{ ...publishedVersion(), sha256: "not a digest" },
+		{ ...publishedVersion(), createdAt: "2026-02-30T00:00:00.000Z" },
 		{
-			...publishedManifest().versions[0],
+			...publishedVersion(),
 			files: [{ path: "../escape", mediaType: "text/html", bytes: 0, sha256: "a".repeat(64) }],
 		},
 		{
-			...publishedManifest().versions[0],
+			...publishedVersion(),
 			files: [{ path: "./index.html", mediaType: "text/html", bytes: 0, sha256: "a".repeat(64) }],
 		},
 	])("rejects invalid immutable version metadata %#", (version) => {
-		const manifest = { ...publishedManifest(), versions: [version] };
-		expect(() => decodeArtefactManifest(manifest, identity.storageId, manifest.id)).toThrow(StorageRecordError);
+		expect(() => decodeVersionInfo(version)).toThrow(InputValidationError);
 	});
 
-	it("rejects duplicated versions, operations and inconsistent publication references", () => {
-		const manifest = publishedManifest();
-		const [version] = manifest.versions;
-		const [evidence] = manifest.publications;
-		expect(() =>
-			decodeArtefactManifest({ ...manifest, versions: [version, version] }, identity.storageId, manifest.id),
-		).toThrow(StorageRecordError);
-		expect(() =>
-			decodeArtefactManifest({ ...manifest, publications: [evidence, evidence] }, identity.storageId, manifest.id),
-		).toThrow(StorageRecordError);
-		expect(() =>
-			decodeArtefactManifest(
-				{
-					...manifest,
-					publications: [{ ...evidence, ref: { ...version.ref, version: 2 } }],
-				},
-				identity.storageId,
-				manifest.id,
-			),
-		).toThrow(StorageRecordError);
-	});
-
-	it.each(["binding", "registry"])("rejects public receipt field %s in content commit facts", (field) => {
-		const manifest = publishedManifest();
-		const record = { ...manifest, publications: [{ ...manifest.publications[0], [field]: {} }] };
-		expect(() => decodeArtefactManifest(record, identity.storageId, record.id)).toThrow(StorageRecordError);
+	it.each(["binding", "registry"])("rejects public receipt field %s in version metadata", (field) => {
+		expect(() => decodeVersionInfo({ ...publishedVersion(), [field]: {} })).toThrow(InputValidationError);
 	});
 
 	it.each([

@@ -19,7 +19,7 @@ function ownerDrainFailure(root: StoreRoot, failure: Readonly<Error>) {
 				run: (use, signal) =>
 					native.run(async (scope) => {
 						const result = await use(scope);
-						if (path.includes("/binding-") && !observed.injected) {
+						if (path.includes("/operation-") && !observed.injected) {
 							observed.injected = true;
 							void Promise.allSettled([
 								scope.track(() => {
@@ -40,7 +40,7 @@ function ownerDrainFailure(root: StoreRoot, failure: Readonly<Error>) {
 }
 
 describe("unpublished COPY owner-tracked drainage", () => {
-	it("returns retained committed A after the real binding scope drains a rejected tracked child", async () => {
+	it("returns retained committed A after the operation scope drains a rejected tracked child", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);
 			const fault = ownerDrainFailure(root, new Error("Tracked child failed after the core committed"));

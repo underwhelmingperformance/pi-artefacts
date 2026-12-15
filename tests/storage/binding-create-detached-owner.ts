@@ -67,6 +67,7 @@ const locks: KernelLockProvider = {
 	},
 };
 const root = await StoreRoot.open(path, { locks });
+await root.run((scope) => root.publications(scope).receipts(1));
 lease = join(root.paths.leases, `runtime-${root.leaseId}.lock`);
 const creates = new BindingCreates(root, {
 	validate: () => {

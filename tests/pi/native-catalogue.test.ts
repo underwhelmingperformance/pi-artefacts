@@ -1,8 +1,9 @@
 /// <reference lib="es2023" />
 
 import assert from "node:assert/strict";
-import { readdir, stat, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import type { AgentSessionEvent, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
@@ -336,13 +337,13 @@ describe("native catalogue command in released Pi", () => {
 					{ operationId: newOperationId() },
 				);
 			assert.ok(value.state.storageRoot !== undefined);
-			const operations = join(value.state.storageRoot, "operations");
-			const names = await readdir(operations);
-			const records = await Promise.all(
-				names.filter((name) => name.endsWith(".json")).map((name) => stat(join(operations, name))),
-			);
-			assert.equal(records.length, 2);
-			const journalBytes = records.reduce((sum, record) => sum + record.size, 0);
+			using db = new DatabaseSync(join(value.state.storageRoot, "database", "artefacts.sqlite"), { readOnly: true });
+			const total = db
+				.prepare("SELECT count(*) AS records, sum(length(CAST(receipt AS BLOB))) AS bytes FROM operation")
+				.get();
+			assert.equal(total?.["records"], 2);
+			const journalBytes = total["bytes"];
+			assert.ok(typeof journalBytes === "number");
 			const sessionId = value.host.runtime.session.sessionManager.getSessionId();
 			const appends = [...value.host.appendCalls];
 			value.events.length = 0;
@@ -463,7 +464,7 @@ describe("native catalogue command in released Pi", () => {
 							`Artefact content usage — ${scope} origins`,
 							"Editable drafts: 0",
 							"Checked logical draft payload bytes: 0",
-							"Manifest-listed versions: 0",
+							"Published versions: 0",
 							"Declared logical published payload bytes: 0",
 							"Checked logical bytes of distinct referenced library bundles: 0",
 							"Checked canonical operation journal bytes: 0",

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstat, readFile, readdir, rename, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -14,16 +14,16 @@ import {
 import type { CopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { fingerprintOperation } from "../../src/domain/fingerprint.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { replaceAttachment, observeAttachments } from "./attachment-evidence.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type Handoff = "operation" | "namespace" | "binding";
+type Handoff = "operation" | "namespace" | "commit";
 type Substitution = "semantics" | "allocation";
 
 function acquisitionBarrier(root: StoreRoot, input: ReturnType<typeof copyInput>, handoff: Handoff) {
@@ -42,7 +42,7 @@ function acquisitionBarrier(root: StoreRoot, input: ReturnType<typeof copyInput>
 			const selected = {
 				operation: path === root.operationPaths(operation).lock,
 				namespace: path === namespacePath && namespaceAcquisitions === 2,
-				binding: basename(path).startsWith("binding-"),
+				commit: false,
 			};
 			if (!blocked && selected[handoff]) {
 				blocked = true;
@@ -52,7 +52,17 @@ function acquisitionBarrier(root: StoreRoot, input: ReturnType<typeof copyInput>
 			return root.locks.acquire(path, options);
 		},
 	};
-	return { locks, entered: entered.promise, release: release.resolve };
+	return {
+		locks,
+		entered: entered.promise,
+		release: release.resolve,
+		beforeCommit: async () => {
+			if (handoff === "commit") {
+				entered.resolve();
+				await release.promise;
+			}
+		},
+	};
 }
 
 function namespaceReleaseBarrier(root: StoreRoot, input: ReturnType<typeof copyInput>) {
@@ -173,11 +183,9 @@ function substitute(
 }
 
 function replaceRecord(root: StoreRoot, record: CopyAttachmentRecord): Promise<unknown> {
-	return replaceAtomicText(
-		root.paths.operations,
-		basename(root.operationPaths(record.operation).record),
-		JSON.stringify(record),
-	);
+	return Promise.try(() => {
+		replaceAttachment(root, record.operation, record);
+	});
 }
 
 async function outcome(pending: Promise<unknown>) {
@@ -262,14 +270,14 @@ describe("copy attachment reservation identity", () => {
 		{ handoff: "operation", change: "allocation", state: "reserved" },
 		{ handoff: "namespace", change: "semantics", state: "reserved" },
 		{ handoff: "namespace", change: "allocation", state: "reserved" },
-		{ handoff: "binding", change: "semantics", state: "reserved" },
-		{ handoff: "binding", change: "allocation", state: "reserved" },
+		{ handoff: "commit", change: "semantics", state: "reserved" },
+		{ handoff: "commit", change: "allocation", state: "reserved" },
 		{ handoff: "operation", change: "semantics", state: "committed" },
 		{ handoff: "operation", change: "allocation", state: "committed" },
 		{ handoff: "namespace", change: "semantics", state: "committed" },
 		{ handoff: "namespace", change: "allocation", state: "committed" },
-		{ handoff: "binding", change: "semantics", state: "committed" },
-		{ handoff: "binding", change: "allocation", state: "committed" },
+		{ handoff: "commit", change: "semantics", state: "committed" },
+		{ handoff: "commit", change: "allocation", state: "committed" },
 	] as const)(
 		"rejects and preserves $state $change substitution across the $handoff handoff",
 		async ({ handoff, change, state }) => {
@@ -279,6 +287,7 @@ describe("copy attachment reservation identity", () => {
 				const barrier = acquisitionBarrier(root, input, handoff);
 				const admitted = await StoreRoot.open(root.path, { locks: barrier.locks });
 				const gate = copyGate();
+				observeAttachments(admitted, { beforeCommit: barrier.beforeCommit });
 				const pending = admitted.run((scope) => new CopyAttachments(admitted, gate).attach(input, scope));
 				void Promise.allSettled([pending]);
 				try {
@@ -311,7 +320,7 @@ describe("copy attachment reservation identity", () => {
 		},
 	);
 
-	it.each(["operation", "namespace", "binding"] as const)(
+	it.each(["operation", "namespace", "commit"] as const)(
 		"accepts only the original allocation's committed progress across the %s handoff",
 		async (handoff) => {
 			await withReferenceStore(async (root) => {
@@ -320,12 +329,16 @@ describe("copy attachment reservation identity", () => {
 				const barrier = acquisitionBarrier(root, input, handoff);
 				const admitted = await StoreRoot.open(root.path, { locks: barrier.locks });
 				const gate = copyGate();
-				let renames = 0;
+				let approvals = 0;
+				observeAttachments(admitted, { beforeCommit: barrier.beforeCommit });
 				const pending = admitted.run((scope) =>
-					new CopyAttachments(admitted, gate, {
-						rename: () => {
-							renames += 1;
-							throw new Error("Already committed COPY must not be rewritten");
+					new CopyAttachments(admitted, {
+						validate: (origin) => gate.validate(origin),
+						consume: (origin, result) => {
+							gate.consume(origin, result);
+						},
+						beforeCommit: () => {
+							approvals += 1;
 						},
 					}).attach(input, scope),
 				);
@@ -351,13 +364,13 @@ describe("copy attachment reservation identity", () => {
 					expect({
 						result,
 						record: await copyRecord(root, input),
-						renames,
+						approvals,
 						entry: await readFile(entry, "utf8"),
 						consumed: gate.consumed,
 					}).toStrictEqual({
 						result: { status: "fulfilled", receipt: original.result },
 						record: committed,
-						renames: 0,
+						approvals: 0,
 						entry: "original",
 						consumed: [{ origin: input.origin, result: original.result }],
 					});

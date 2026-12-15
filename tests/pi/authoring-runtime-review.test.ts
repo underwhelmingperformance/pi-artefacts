@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { ExtensionRunner } from "@earendil-works/pi-coding-agent";
@@ -9,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { BindingCreateConflictError, decodeBindingCreateRecord } from "../../src/domain/binding-create.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import {
 	bindingMutationRecordId,
@@ -17,15 +17,15 @@ import {
 	PiRegistryAttemptError,
 } from "../../src/pi/binding-mutation-registry.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { PublicationNamespace, PublicationOperationMissingError } from "../../src/storage/publication-namespace.ts";
+import { PublicationOperationMissingError } from "../../src/storage/publication-namespace.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
-import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import type { StoreRoot } from "../../src/storage/store-root.ts";
+import { blockedDraftClose, observeCreates } from "../storage/binding-create-fixtures.ts";
+import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
 import { namespaceCloseBarrier, synchronousNamespaceCloseFailure } from "./authoring-runtime-review-fixture.ts";
 
@@ -33,6 +33,28 @@ type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const request = { format: "html", title: "Title", description: "Description", feedback: "consumer" } as const;
 const fixtures: Fixture[] = [];
 const releases: (() => void)[] = [];
+
+function afterNextPage(root: StoreRoot, read: () => Promise<void> | void) {
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const receipts = queries.receipts.bind(queries);
+		queries.receipts = async (...args) => {
+			spy.mockRestore();
+			const page = await receipts(...args);
+			await read();
+			return page;
+		};
+		const bindingChanges = queries.bindingChanges.bind(queries);
+		queries.bindingChanges = async (...args) => {
+			spy.mockRestore();
+			const page = await bindingChanges(...args);
+			await read();
+			return page;
+		};
+		return queries;
+	});
+}
 
 function releaseBarrier() {
 	const release = Promise.withResolvers<void>();
@@ -42,7 +64,10 @@ function releaseBarrier() {
 	return release;
 }
 
-async function canonical(value: ReadonlyDeep<Fixture>, operationId: ReturnType<typeof newOperationId>) {
+function canonical(
+	value: ReadonlyDeep<Omit<Fixture, "roots">> & { readonly roots: readonly StoreRoot[] },
+	operationId: ReturnType<typeof newOperationId>,
+) {
 	const root = activeRoot(value);
 	const operation = {
 		storageId: root.identity.storageId,
@@ -50,7 +75,7 @@ async function canonical(value: ReadonlyDeep<Fixture>, operationId: ReturnType<t
 		consumerId: "companion",
 		operationId,
 	};
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(operation).record, "utf8"));
+	const raw = new CatalogueReceipt(root, operation).read();
 	return decodeBindingCreateRecord(raw, operation);
 }
 
@@ -60,7 +85,7 @@ async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = 
 	return value;
 }
 
-function activeRoot(value: ReadonlyDeep<Fixture>) {
+function activeRoot(value: { readonly roots: readonly StoreRoot[] }) {
 	const root = value.roots.at(-1);
 	assert.ok(root);
 	return root;
@@ -115,8 +140,18 @@ async function reconcileOperation(
 	return operation.receipt;
 }
 
-async function reserveOperation(client: ReadonlyDeep<AuthoringClient>, operationId: ReturnType<typeof newOperationId>) {
-	await expect(client.create(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+async function reserveOperation(
+	client: ReadonlyDeep<AuthoringClient>,
+	operationId: ReturnType<typeof newOperationId>,
+	root: StoreRoot,
+) {
+	const failure = new Error("Interrupted after reservation");
+	observeCreates(root, {
+		afterReserve: () => {
+			throw failure;
+		},
+	});
+	await expect(client.create(request, { operationId })).rejects.toBe(failure);
 }
 
 async function completeAutomaticReconciliation(value: ReadonlyDeep<Fixture>, expectedRetry = false) {
@@ -177,11 +212,11 @@ async function concurrentRecording(source: "independent" | "automatic") {
 	armed = true;
 	const creating = Promise.allSettled([client.create(request, { operationId: blockedOperation })]);
 	await entered.promise;
-	const reserved = await canonical(value, blockedOperation);
+	const reserved = canonical(value, blockedOperation);
 	await (source === "independent"
 		? client.create(request, { operationId: firstOperation })
 		: completeAutomaticReconciliation(value));
-	const recorded = await canonical(value, firstOperation);
+	const recorded = canonical(value, firstOperation);
 	const before = {
 		state: reserved.state,
 		operation: await root.locks.probe(root.operationPaths(reserved.operation).lock),
@@ -191,7 +226,7 @@ async function concurrentRecording(source: "independent" | "automatic") {
 	};
 	release.resolve();
 	const outcome = await creating;
-	const final = await canonical(value, blockedOperation);
+	const final = canonical(value, blockedOperation);
 	const bindings = await client.bindings();
 	const entries = references(value).flatMap((entry) => (entry.type === "custom" ? [entry.data] : []));
 	await value.runtime.dispose();
@@ -278,7 +313,7 @@ async function failedProjectionRefresh(kind: RefreshFailure) {
 	const events: string[] = [];
 	const acquired: string[] = [];
 	const closed: string[] = [];
-	const renamed: string[] = [];
+	const commits: OperationKey[] = [];
 	const native = new KernelLocks();
 	let observed = false;
 	let armed = false;
@@ -344,10 +379,6 @@ async function failedProjectionRefresh(kind: RefreshFailure) {
 	const value = await fixture({
 		store: { locks },
 		create: {
-			rename: (from, to) => {
-				renamed.push(to);
-				nodeAtomicMetadataIo.rename(from, to);
-			},
 			drafts: {
 				destinationIo: {
 					createDirectory: blocked.createDirectory,
@@ -372,26 +403,32 @@ async function failedProjectionRefresh(kind: RefreshFailure) {
 	target = root.operationPaths(operation).lock;
 	lease = join(root.paths.leases, `runtime-${root.leaseId}.lock`);
 	const deferral: { failure?: Error } = {};
+	const publications = root.publications.bind(root);
+	vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const commit = queries.commitCreate.bind(queries);
+		queries.commitCreate = async (...args) => {
+			try {
+				const committed = await commit(...args);
+				commits.push(committed.operation);
+				return committed;
+			} catch (error) {
+				deferral.failure = errorCause(error);
+				throw deferral.failure;
+			}
+		};
+		return queries;
+	});
 	let compatibleReference = false;
 	observed = true;
 	const creating = Promise.allSettled([client.create(request, { operationId })]);
 	await materialising.promise;
-	const reservation = await canonical(value, operationId);
+	const reservation = canonical(value, operationId);
 	const firstId = newOperationId();
 	const first = await client.create(request, { operationId: firstId });
-	const recorded = await canonical(value, firstId);
+	const recorded = canonical(value, firstId);
 	const [reference] = references(value);
 	assert.ok(reference);
-	const write = vi.spyOn(PublicationNamespace.prototype, "write");
-	write.mockImplementationOnce(async function observeGate(this: PublicationNamespace, record, scope, finalise) {
-		write.mockRestore();
-		try {
-			await this.write(record, scope, finalise);
-		} catch (error) {
-			deferral.failure = errorCause(error);
-			throw error;
-		}
-	});
 	const projector = value.projector();
 	const realProject = projector.project.bind(projector);
 	const project = vi.spyOn(projector, "project");
@@ -441,8 +478,8 @@ async function failedProjectionRefresh(kind: RefreshFailure) {
 		Error.isError(actualFailure) &&
 		(kind === "revoked-projection" ? actualFailure.cause === failure : actualFailure === primary);
 	const causePreserved = Error.isError(actualFailure) && actualFailure.cause === originalCause;
-	const final = await canonical(value, operationId);
-	const retained = await canonical(value, firstId);
+	const final = canonical(value, operationId);
+	const retained = canonical(value, firstId);
 	const entries = references(value).flatMap((entry) => (entry.type === "custom" ? [entry.data] : []));
 	await value.runtime.dispose();
 	const fencePaths = [...new Set(acquired)];
@@ -454,10 +491,10 @@ async function failedProjectionRefresh(kind: RefreshFailure) {
 			identityPreserved,
 			causePreserved,
 			compatibleReference,
-			deferred: gateFailure instanceof AtomicFileError && gateFailure.cause instanceof BindingCreateConflictError,
+			deferred: gateFailure instanceof BindingCreateConflictError,
 			final,
 			retained,
-			renamed,
+			commits,
 			entries,
 			events,
 			closed: closed.toSorted(),
@@ -482,7 +519,7 @@ async function failedProjectionRefresh(kind: RefreshFailure) {
 			deferred: true,
 			final: reservation,
 			retained: recorded,
-			renamed: [root.operationPaths(recorded.operation).record],
+			commits: [recorded.operation],
 			entries: [{ schemaVersion: 1, kind: "create", operation: recorded.operation, recordId: first.registry.recordId }],
 			events: [
 				"operation-acquired",
@@ -888,7 +925,7 @@ describe("live CREATE review regressions", () => {
 			throw leftCause;
 		});
 		const left = await value.active().connect("companion").create(request, { operationId: newOperationId() });
-		const leftRecord = await canonical(value, left.operationId);
+		const leftRecord = canonical(value, left.operationId);
 		await value.runtime.session.navigateTree(common);
 		manager.appendCustomEntry("Restored right", {});
 		const rightCause = new Error("Keep right CREATE pending before reload");
@@ -896,7 +933,7 @@ describe("live CREATE review regressions", () => {
 			throw rightCause;
 		});
 		const right = await value.active().connect("companion").create(request, { operationId: newOperationId() });
-		const rightRecord = await canonical(value, right.operationId);
+		const rightRecord = canonical(value, right.operationId);
 		initialAppend.mockRestore();
 		await value.runtime.session.reload();
 		const root = activeRoot(value);
@@ -1034,12 +1071,10 @@ describe("live CREATE review regressions", () => {
 	it("allows fresh idle explicit recovery after the original committed agent admission aborted", async () => {
 		vi.useFakeTimers();
 		const control: { abort?: () => Promise<void>; stopping?: Promise<void> | undefined } = {};
-		const value = await fixture({
-			create: {
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
-					control.stopping = control.abort?.();
-				},
+		const value = await fixture();
+		observeCreates(activeRoot(value), {
+			afterCommit: () => {
+				control.stopping = control.abort?.();
 			},
 		});
 		const client = value.active().connect("companion");
@@ -1118,7 +1153,7 @@ describe("live CREATE review regressions", () => {
 			});
 			const operationId = newOperationId();
 			const receipt = await client.create(request, { operationId });
-			const record = await canonical(value, operationId);
+			const record = canonical(value, operationId);
 			const caller = new AbortController();
 			const explicitCause = new Error("Explicit retry append unavailable");
 			append.mockImplementationOnce(() => {
@@ -1204,12 +1239,10 @@ describe("live CREATE review regressions", () => {
 		async ({ progress }) => {
 			vi.useFakeTimers();
 			const caller = new AbortController();
-			const value = await fixture({
-				create: {
-					rename: (source, destination) => {
-						nodeAtomicMetadataIo.rename(source, destination);
-						caller.abort();
-					},
+			const value = await fixture();
+			observeCreates(activeRoot(value), {
+				afterCommit: () => {
+					caller.abort();
 				},
 			});
 			const root = activeRoot(value);
@@ -1217,7 +1250,7 @@ describe("live CREATE review regressions", () => {
 			const append = vi.spyOn(value.runtime.session.sessionManager, "appendCustomEntry");
 			const operationId = newOperationId();
 			const receipt = await client.create(request, { operationId, signal: caller.signal });
-			const record = await canonical(value, operationId);
+			const record = canonical(value, operationId);
 			const recordId = bindingMutationRecordId("create", record.operation);
 			const pending = {
 				operationId,
@@ -1311,7 +1344,7 @@ describe("live CREATE review regressions", () => {
 		const creating = client.create(request, { operationId });
 		const settled = Promise.allSettled([creating]);
 		await entered.promise;
-		const record = await canonical(value, operationId);
+		const record = canonical(value, operationId);
 		const recordId = bindingMutationRecordId("create", record.operation);
 		await stopOriginal();
 		const stopLater = await start(value, setBeforeAgent);
@@ -1390,7 +1423,7 @@ describe("live CREATE review regressions", () => {
 		gate.arm();
 		const second = Promise.allSettled([client.create(request, { operationId })]);
 		await gate.entered.promise;
-		const record = await canonical(value, operationId);
+		const record = canonical(value, operationId);
 		const recordId = bindingMutationRecordId("create", record.operation);
 		const append = vi.spyOn(manager, "appendCustomEntry");
 		const recording = vi.spyOn(PiBindingMutationRegistryAppend.prototype, "record");
@@ -1456,33 +1489,29 @@ describe("live CREATE review regressions", () => {
 	it.each([
 		{
 			admission: "committed reconcile",
-			options: {},
 			prepare: () => Promise.resolve(),
 			original: createOperation,
 			readmit: reconcileOperation,
 		},
 		{
 			admission: "committed CREATE replay",
-			options: {},
 			prepare: () => Promise.resolve(),
 			original: createOperation,
 			readmit: createOperation,
 		},
 		{
 			admission: "reserved reconcile",
-			options: { create: { recordIo: interruptedReservation() } },
 			prepare: reserveOperation,
 			original: reconcileOperation,
 			readmit: reconcileOperation,
 		},
 	])(
 		"preserves fresh $admission retry after the originating CREATE finishes late",
-		async ({ options, prepare, original, readmit }) => {
+		async ({ prepare, original, readmit }) => {
 			vi.useFakeTimers();
 			const entered = Promise.withResolvers<void>();
 			const release = releaseBarrier();
 			const value = await fixture({
-				...options,
 				store: {
 					locks: committedCreateDrain(() => {
 						entered.resolve();
@@ -1492,14 +1521,14 @@ describe("live CREATE review regressions", () => {
 			const root = activeRoot(value);
 			const client = value.active().connect("companion");
 			const operationId = newOperationId();
-			await prepare(client, operationId);
+			await prepare(client, operationId, root);
 			const stopOriginal = await startAgent(value, "Older originating admission", (handler) => {
 				value.controls.beforeAgent = handler;
 			});
 			const creating = Promise.allSettled([original(client, operationId)]);
 			await entered.promise;
 			await stopOriginal();
-			const record = await canonical(value, operationId);
+			const record = canonical(value, operationId);
 			const recordId = bindingMutationRecordId("create", record.operation);
 			const cause = new Error("Fresh explicit append unavailable");
 			const append = vi.spyOn(value.runtime.session.sessionManager, "appendCustomEntry");
@@ -1597,7 +1626,7 @@ describe("live CREATE review regressions", () => {
 		});
 		const operationId = newOperationId();
 		const receipt = await older.create(request, { operationId });
-		const record = await canonical(value, operationId);
+		const record = canonical(value, operationId);
 		gate.arm();
 		const replay = Promise.allSettled([older.create(request, { operationId, signal: caller.signal })]);
 		await gate.entered.promise;
@@ -1655,7 +1684,7 @@ describe("live CREATE review regressions", () => {
 		expect({
 			fresh,
 			operation,
-			canonical: await canonical(value, operationId),
+			canonical: canonical(value, operationId),
 			results: append.mock.results.map((result) => result.type),
 			causes: value.diagnostics.map((error) => error.cause),
 			entries: references(value).flatMap((entry) => (entry.type === "custom" ? [entry.data] : [])),
@@ -1736,7 +1765,7 @@ describe("live CREATE review regressions", () => {
 			throw freshCause;
 		});
 		const fresh = await client.reconcile(operationId);
-		const record = await canonical(value, operationId);
+		const record = canonical(value, operationId);
 		const recordId = bindingMutationRecordId("create", record.operation);
 		const base = { operationId, binding: record.result.binding };
 		await newer.abort();
@@ -1836,7 +1865,7 @@ describe("live CREATE review regressions", () => {
 			throw new Error("Keep right CREATE unrecorded");
 		});
 		const right = await rightClient.create(request, { operationId: newOperationId() });
-		const rightRecord = await canonical(value, right.operationId);
+		const rightRecord = canonical(value, right.operationId);
 		const rightInventory = await rightClient.bindings();
 		await value.runtime.session.navigateTree(leftLeaf);
 		const client = value.active().connect("companion");
@@ -1872,13 +1901,9 @@ describe("live CREATE review regressions", () => {
 		const project = vi.spyOn(projector, "project");
 		project.mockImplementationOnce(async (branch, scope) => {
 			const projected = await realProject(branch, scope);
-			const directory = vi.spyOn(PublicationNamespace.prototype, "directory");
-			directory.mockImplementationOnce(async function inventoryScan(this: PublicationNamespace) {
-				directory.mockRestore();
-				const opened = await this.directory();
+			afterNextPage(root, async () => {
 				scanEntered.resolve();
 				await scanRelease.promise;
-				return opened;
 			});
 			return projected;
 		});
@@ -2022,39 +2047,30 @@ describe("live CREATE review regressions", () => {
 			},
 		});
 		const cause = new Error("Namespace read unavailable");
-		vi.spyOn(PublicationNamespace.prototype, "directory").mockRejectedValueOnce(cause);
+		afterNextPage(activeRoot(value), () => {
+			throw cause;
+		});
 		await vi.advanceTimersByTimeAsync(0);
 		await expect(reported.promise).resolves.toBe(cause);
 		expect(value.diagnostics).toStrictEqual([cause]);
 	});
 
-	it("drains a held native record read after a sibling failure before releasing the namespace fence and lease", async () => {
+	it("drains a failed SQLite page read before releasing the namespace fence and lease", async () => {
 		vi.useFakeTimers();
 		const value = await fixture();
 		const root = activeRoot(value);
 		const client = value.active().connect("companion");
 		await client.create(request, { operationId: newOperationId() });
-		const second = await client.create(request, { operationId: newOperationId() });
-		const record = await canonical(value, second.operationId);
 		const held = Promise.withResolvers<void>();
-		const failed = Promise.withResolvers<void>();
 		const release = releaseBarrier();
-		const cause = new Error("Sibling read failed");
-		const read = vi.spyOn(PublicationNamespace.prototype, "readName");
-		read.mockImplementationOnce(async () => {
-			await held.promise;
-			failed.resolve();
-			throw cause;
-		});
-		read.mockImplementationOnce(async () => {
-			const handle = await open(root.operationPaths(record.operation).record, "r");
+		const cause = new Error("Receipt page failed");
+		afterNextPage(root, async () => {
 			held.resolve();
 			await release.promise;
-			await handle.close();
-			return record;
+			throw cause;
 		});
 		const operation = Promise.allSettled([client.operations()]);
-		await failed.promise;
+		await held.promise;
 		const revoked = Promise.withResolvers<void>();
 		client.signal.addEventListener(
 			"abort",
@@ -2085,7 +2101,9 @@ describe("live CREATE review regressions", () => {
 		const fault = synchronousNamespaceCloseFailure(cleanup);
 		const value = await fixture({ store: { locks: fault.locks } });
 		fault.arm();
-		vi.spyOn(PublicationNamespace.prototype, "directory").mockRejectedValueOnce(primary);
+		afterNextPage(activeRoot(value), () => {
+			throw primary;
+		});
 		const [result] = await Promise.allSettled([value.active().connect("companion").operations()]);
 		assert.ok(result?.status === "rejected");
 		const failure: unknown = result.reason;
@@ -2119,7 +2137,7 @@ describe("live CREATE review regressions", () => {
 		await gate.entered.promise;
 		gate.release.resolve();
 		const receipts = await settled;
-		const record = await canonical(value, operationId);
+		const record = canonical(value, operationId);
 		expect(receipts[0]).toStrictEqual(receipts[1]);
 		expect(recording.mock.calls.map((call) => call[1])).toStrictEqual([record.origin, record.origin]);
 		expect(references(value)).toHaveLength(1);
@@ -2147,7 +2165,7 @@ describe("live CREATE review regressions", () => {
 		const operationId = newOperationId();
 		const creating = Promise.allSettled([client.create(request, { operationId })]);
 		await entered.promise;
-		const record = await canonical(value, operationId);
+		const record = canonical(value, operationId);
 		value.runtime.session.dispose();
 		expect({
 			state: record.state,
@@ -2206,17 +2224,19 @@ describe("live CREATE review regressions", () => {
 	it("retains canonical committed metadata when subsequent namespace reads fail", async () => {
 		vi.useFakeTimers();
 		const readFailure = new Error("Later namespace read failed");
-		const value = await fixture({
-			create: {
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
-					vi.spyOn(PublicationNamespace.prototype, "read").mockRejectedValue(readFailure);
-				},
+		const value = await fixture();
+		const beforeRead = vi.fn<() => void>();
+		observeCreates(activeRoot(value), {
+			beforeRead,
+			afterCommit: () => {
+				beforeRead.mockImplementation(() => {
+					throw readFailure;
+				});
 			},
 		});
 		const client = value.active().connect("companion");
 		const receipt = await client.create(request, { operationId: newOperationId() });
-		const record = await canonical(value, receipt.operationId);
+		const record = canonical(value, receipt.operationId);
 		expect(receipt).toStrictEqual({
 			operationId: record.operation.operationId,
 			binding: record.result.binding,

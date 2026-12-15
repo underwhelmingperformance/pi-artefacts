@@ -9,14 +9,14 @@ import { describe, expect, it } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { CommittedAttachment } from "../../src/domain/reference-attachment.ts";
 import { ownReferenceAttachment, ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
-import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { createInput, interruptedReservation } from "./binding-create-fixtures.ts";
+import { interruptAttachment, replaceAttachment } from "./attachment-evidence.ts";
+import { createEvidence, corruptCreateRecord, createInput } from "./binding-create-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -193,8 +193,8 @@ describe("reference attachment initial admission recovery", () => {
 					ref: { ...input, request: { ...input.request, ref: { ...input.request.ref, version: 2 } } },
 				};
 				const record = await attachmentRecord(root, input);
-				const path = root.operationPaths(record.operation).record;
-				const protectedRecord = await readFile(path, "utf8");
+
+				const protectedRecord = createEvidence(root, record.operation);
 				const leaf = new Error("Original native cause");
 				const nested = new Error("Native acquisition context", { cause: leaf });
 				const primary = acquisitionError(kind, nested);
@@ -211,7 +211,7 @@ describe("reference attachment initial admission recovery", () => {
 				expect({
 					causes,
 					record: await attachmentRecord(root, input),
-					text: await readFile(path, "utf8"),
+					text: createEvidence(root, record.operation),
 				}).toStrictEqual({
 					causes: {
 						kind: "operation",
@@ -302,12 +302,12 @@ describe("reference attachment initial admission recovery", () => {
 				const gate = new AttachmentProtocol();
 				const prepare = {
 					absent: () => Promise.resolve(),
-					reserved: () =>
-						expect(
-							root.run((scope) =>
-								new ReferenceAttachments(root, gate, { recordIo: interruptedReservation() }).attach(input, scope),
-							),
-						).rejects.toBeInstanceOf(AtomicFileError),
+					reserved: () => {
+						const interrupted = interruptAttachment(root);
+						return expect(root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope))).rejects.toBe(
+							interrupted,
+						);
+					},
 				};
 				await prepare[state]();
 				const failure = new Error("No confirmed commit", { cause: new Error("Native lock failure") });
@@ -330,9 +330,9 @@ describe("reference attachment initial admission recovery", () => {
 			const input = attachmentInput(source.version.ref);
 			await root.run((scope) => new ReferenceAttachments(root, new AttachmentProtocol()).attach(input, scope));
 			const record = await attachmentRecord(root, input);
-			const path = root.operationPaths(record.operation).record;
+
 			const primary = new Error("Initial acquisition unavailable");
-			await chmod(path, 0o644);
+			corruptCreateRecord(root, record.operation);
 			try {
 				const error = await combinedFailure(
 					withInitialFailure(root, "acquire", primary, (admitted) =>
@@ -341,9 +341,9 @@ describe("reference attachment initial admission recovery", () => {
 				);
 				const cause: unknown = error.cause;
 				const errors: readonly unknown[] = error.errors;
-				expect({ cause, errors }).toStrictEqual({ cause: primary, errors: [primary, new UnsafeStoreEntryError(path)] });
+				expect({ cause, errors }).toStrictEqual({ cause: primary, errors: [primary, expect.any(StorageRecordError)] });
 			} finally {
-				await chmod(path, 0o600);
+				replaceAttachment(root, record.operation, record);
 			}
 		});
 	});

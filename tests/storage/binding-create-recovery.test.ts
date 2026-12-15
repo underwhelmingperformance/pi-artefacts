@@ -3,23 +3,22 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { bindingCreateOwner, ownBindingCreate } from "../../src/domain/binding-create.ts";
+import { bindingCreateOwner, BindingCreateConflictError } from "../../src/domain/binding-create.ts";
 import { DraftConflictError } from "../../src/domain/draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
+import type { BindingCreateGate } from "../../src/storage/binding-creates.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import {
 	createInput,
 	createRecord,
-	commitStage,
-	commitRenameFault,
-	corruptingCommitIo,
+	pauseCreateCommit,
+	observeCreates,
+	corruptCreateRecord,
+	replaceCreateRecord,
 	CreateProtocol,
-	interruptedReservation,
 	draftTree,
 } from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -36,16 +35,22 @@ async function aggregateFailure(pending: Promise<unknown>): Promise<AggregateErr
 	throw new Error("Expected a combined commit and recovery failure");
 }
 
+async function interruptCreate(root: StoreRoot, gate: BindingCreateGate, input: ReturnType<typeof createInput>) {
+	const failure = new Error("Database reserved the operation before reporting failure");
+	observeCreates(root, {
+		afterReserve: () => {
+			throw failure;
+		},
+	});
+	await expect(root.run((scope) => new BindingCreates(root, gate).create(input, scope))).rejects.toBe(failure);
+}
+
 describe("binding create recovery", () => {
-	it("reuses IDs after a reservation rename reports failure, before exposing or materialising a draft", async () => {
+	it("reuses IDs after a lost reservation reply, before exposing or materialising a draft", async () => {
 		await withReferenceStore(async (root) => {
 			const input = createInput();
 			const gate = new CreateProtocol();
-			await expect(
-				root.run((scope) =>
-					new BindingCreates(root, gate, { recordIo: interruptedReservation() }).create(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			await interruptCreate(root, gate, input);
 			const reserved = await createRecord(root, input);
 			expect({
 				state: reserved.state,
@@ -70,16 +75,14 @@ describe("binding create recovery", () => {
 				const input = createInput();
 				const gate = new CreateProtocol();
 				const abort = new AbortController();
-				const staged = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
-				const recordIo = commitStage(staged.resolve, release.promise);
-				const pending = root.run(
-					(scope) => new BindingCreates(root, gate, { recordIo }).create(input, scope),
-					abort.signal,
-				);
+				const staged = pauseCreateCommit(root);
+				const pending = root.run((scope) => new BindingCreates(root, gate).create(input, scope), abort.signal);
 				void Promise.allSettled([pending]);
-				await staged.promise;
+				await staged.entered;
 				const reserved = await createRecord(root, input);
+				const cancelled = new Error("Before binding installation");
+				const conflict = new BindingCreateConflictError("origin");
+				const errors = { ancestry: conflict, lifetime: conflict, cancelled };
 				const changes = {
 					ancestry: () => {
 						gate.anchor = "other";
@@ -88,12 +91,12 @@ describe("binding create recovery", () => {
 						gate.active = false;
 					},
 					cancelled: () => {
-						abort.abort(new Error("Before binding installation"));
+						abort.abort(cancelled);
 					},
 				};
 				changes[fault]();
-				release.resolve();
-				await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+				staged.release();
+				await expect(pending).rejects.toStrictEqual(errors[fault]);
 				expect({ record: await createRecord(root, input), consumed: gate.consumed }).toStrictEqual({
 					record: reserved,
 					consumed: [],
@@ -120,13 +123,23 @@ describe("binding create recovery", () => {
 				const input = createInput();
 				const gate = new CreateProtocol();
 				const abort = new AbortController();
-				const rename = commitRenameFault(fault, () => {
+				const cancel = () => {
 					abort.abort(new Error("After commit"));
-				});
-				const result = await root.run(
-					(scope) => new BindingCreates(root, gate, { rename }).create(input, scope),
-					abort.signal,
-				);
+				};
+				const failure = new Error("Committed before reporting failure");
+				const fail = () => {
+					throw failure;
+				};
+				const faults = {
+					throw: fail,
+					cancel,
+					"cancel-and-throw": () => {
+						cancel();
+						fail();
+					},
+				};
+				observeCreates(root, { afterCommit: faults[fault] });
+				const result = await root.run((scope) => new BindingCreates(root, gate).create(input, scope), abort.signal);
 				const committed = await createRecord(root, input);
 				expect({ state: committed.state, result: committed.result, consumed: gate.consumed }).toStrictEqual({
 					state: "committed",
@@ -143,19 +156,18 @@ describe("binding create recovery", () => {
 
 	it("keeps original typed primary-first causes when the installed record cannot be decoded", async () => {
 		await withReferenceStore(async (root) => {
-			const primary = new Error("Corrupt commit rename reported failure");
+			const commitError = new Error("Commit reply failed");
 			const input = createInput();
-			const recordIo = corruptingCommitIo();
-			const rename = (source: string, destination: string) => {
-				nodeAtomicMetadataIo.rename(source, destination);
-				throw primary;
-			};
+			observeCreates(root, {
+				afterCommit: (record) => {
+					corruptCreateRecord(root, record.operation);
+					throw commitError;
+				},
+			});
 			const error = await aggregateFailure(
-				root.run((scope) => new BindingCreates(root, new CreateProtocol(), { recordIo, rename }).create(input, scope)),
+				root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(input, scope)),
 			);
 			const errors: readonly unknown[] = error.errors;
-			const owned = ownBindingCreate(input, root.identity.storageId);
-			const commitError = new AtomicFileError("io", root.operationPaths(owned.operation).record, { cause: primary });
 			const cause: unknown = error.cause;
 			expect({ cause, errors }).toStrictEqual({
 				cause: commitError,
@@ -170,11 +182,7 @@ describe("binding create recovery", () => {
 			await withReferenceStore(async (root) => {
 				const input = createInput();
 				const gate = new CreateProtocol();
-				await expect(
-					root.run((scope) =>
-						new BindingCreates(root, gate, { recordIo: interruptedReservation() }).create(input, scope),
-					),
-				).rejects.toBeInstanceOf(AtomicFileError);
+				await interruptCreate(root, gate, input);
 				const record = await createRecord(root, input);
 				const generation = join(root.paths.drafts, record.result.binding.draft.id);
 				const setups = {
@@ -228,12 +236,11 @@ describe("binding create recovery", () => {
 					},
 				},
 			};
-			const path = root.operationPaths(record.operation).record;
-			await writeFile(path, JSON.stringify(changed));
+			replaceCreateRecord(root, changed);
 			await expect(root.run((scope) => new BindingCreates(root, gate).create(input, scope))).rejects.toBeInstanceOf(
 				StorageRecordError,
 			);
-			await expect(readFile(path, "utf8")).resolves.toBe(JSON.stringify(changed));
+			await expect(createRecord(root, input)).resolves.toStrictEqual(changed);
 		});
 	});
 
@@ -241,11 +248,7 @@ describe("binding create recovery", () => {
 		await withReferenceStore(async (root) => {
 			const input = createInput();
 			const gate = new CreateProtocol();
-			await expect(
-				root.run((scope) =>
-					new BindingCreates(root, gate, { recordIo: interruptedReservation() }).create(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			await interruptCreate(root, gate, input);
 			const record = await createRecord(root, input);
 			await root.run((scope) =>
 				new Drafts(root).create(
@@ -271,11 +274,7 @@ describe("binding create recovery", () => {
 		await withReferenceStore(async (root) => {
 			const input = createInput();
 			const gate = new CreateProtocol();
-			await expect(
-				root.run((scope) =>
-					new BindingCreates(root, gate, { recordIo: interruptedReservation() }).create(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			await interruptCreate(root, gate, input);
 			const record = await createRecord(root, input);
 			const owner = bindingCreateOwner(record);
 			await root.run((scope) =>

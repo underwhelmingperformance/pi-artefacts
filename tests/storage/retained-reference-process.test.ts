@@ -15,11 +15,15 @@ import { LibraryBundles, libraryBundleInfo } from "../../src/storage/library-bun
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { SealedCaptures, sealedCaptureInfo } from "../../src/storage/sealed-captures.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopes } from "../../src/storage/version-envelopes.ts";
 import { allocation } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
-import { pendingReference, referenceOperation, withReferenceStore } from "./retained-reference-fixtures.ts";
+import {
+	allocateReference,
+	pendingReference,
+	referenceOperation,
+	withReferenceStore,
+} from "./retained-reference-fixtures.ts";
 import { envelopeIo } from "./version-envelope-fixtures.ts";
 
 interface Owner {
@@ -98,7 +102,7 @@ describe("retained reference native process fencing", () => {
 	it("admits exactly one of two different IDs racing for the real default final slot", async () => {
 		await withReferenceStore(async (root) => {
 			const operation = referenceOperation(root);
-			await root.run((scope) => new VersionAllocations(root).allocate(allocation.ref.artefactId, operation, scope));
+			await root.run((scope) => allocateReference(root, operation, scope));
 			const request = pendingReference(operation);
 			const ledger = new RetainedReferences(root);
 			const receipt = await root.run((scope) => ledger.run(scope, (fence) => fence.retainPendingPublication(request)));
@@ -174,27 +178,23 @@ describe("retained reference native process fencing", () => {
 						);
 						const prepared = await envelopes.prepare(capture, admission);
 						const ledger = new RetainedReferences(root);
-						const allocations = new VersionAllocations(root);
-						const pending = await ledger.run(admission, (fence, fenceScope) =>
-							allocations.run(allocation.ref.artefactId, operation, fenceScope, (claim) =>
-								fence.retainPendingPublication({
-									id: "install",
-									operation,
-									ref: claim.ref,
-									inventoryDigest: sealedCaptureInfo(capture).digest,
-									libraryBundleId: bundleInventory.digest,
-								}),
-							),
+						const claim = await allocateReference(root, operation, admission, {
+							text: "content",
+							libraryText: "runtime",
+						});
+						const pending = await ledger.run(admission, (fence) =>
+							fence.retainPendingPublication({
+								id: "install",
+								operation,
+								ref: claim.ref,
+								inventoryDigest: sealedCaptureInfo(capture).digest,
+								libraryBundleId: bundleInventory.digest,
+							}),
 						);
 						await expect(readdir(root.paths.libraries)).resolves.toStrictEqual([]);
 						const bundle = await new LibraryBundles(root).ensure(libraryInput, admission);
 						expect(libraryBundleInfo(bundle).id).toBe(pending.record.target.libraryBundleId);
-						const installing = allocations.run(
-							allocation.ref.artefactId,
-							operation,
-							admission,
-							(claim, _paths, scope) => envelopes.install(prepared, claim, scope),
-						);
+						const installing = envelopes.install(prepared, claim, admission);
 						await gate.entered;
 						const contender = startOwner(root, pending.record.target.ref, "tombstone");
 						try {

@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -6,15 +6,14 @@ import { describe, expect, it } from "vitest";
 import { copyAttachmentOwner } from "../../src/domain/copy-attachment.ts";
 import { DraftConflictError } from "../../src/domain/draft.ts";
 import { operationKeyDigest } from "../../src/domain/storage-model.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { LeaseClosedError, LockCancelledError } from "../../src/storage/errors.ts";
 import { ReferenceProtectionError, RetainedReferences } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { blockedDraftClose, closingCreateLocks, interruptedReservation } from "./binding-create-fixtures.ts";
+import { withoutPublishedVersion, observeAttachments, interruptAttachment } from "./attachment-evidence.ts";
+import { blockedDraftClose, closingCreateLocks } from "./binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -66,20 +65,11 @@ describe("copy attachment lifecycle", () => {
 						},
 					],
 				});
-				const manifestPath = root.artefactPaths(input.request.ref.artefactId).manifest;
-				const manifest = await readFile(manifestPath);
-				try {
+				await withoutPublishedVersion(root, source.operation, async () => {
 					await expect(
-						root.run((scope) =>
-							ledger.run(scope, async (fence) => {
-								await rm(manifestPath);
-								return fence.tombstoneUnretained(input.request.ref);
-							}),
-						),
+						root.run((scope) => ledger.run(scope, (fence) => fence.tombstoneUnretained(input.request.ref))),
 					).rejects.toStrictEqual(new ReferenceProtectionError("retained", input.request.ref));
-				} finally {
-					await writeFile(manifestPath, manifest);
-				}
+				});
 				await expect(root.locks.probe(join(root.paths.locks, "references.lock"))).resolves.toBe("free");
 			} finally {
 				release.resolve();
@@ -92,11 +82,10 @@ describe("copy attachment lifecycle", () => {
 		await withReferenceStore(async (root) => {
 			const source = await seedReferenceVersion(root);
 			const input = copyInput(source.version.ref);
-			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, copyGate(), { recordIo: interruptedReservation() }).attach(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const interrupted = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope))).rejects.toBe(
+				interrupted,
+			);
 			const record = await copyRecord(root, input);
 			await root.run((scope) =>
 				new Drafts(root).copyVersionReserved(
@@ -227,10 +216,8 @@ describe("copy attachment lifecycle", () => {
 	});
 
 	it.each([
-		["binding", "close"],
 		["operation", "close"],
 		["namespace", "close"],
-		["binding", "post-check"],
 		["operation", "post-check"],
 		["namespace", "post-check"],
 	])("returns actual commit through %s lock %s errors", async (target, phase) => {
@@ -243,14 +230,12 @@ describe("copy attachment lifecycle", () => {
 			try {
 				const input = copyInput(source.version.ref);
 				const gate = copyGate();
-				const result = await admitted.run((scope) =>
-					new CopyAttachments(admitted, gate, {
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							committed = true;
-						},
-					}).attach(input, scope),
-				);
+				observeAttachments(admitted, {
+					afterCommit: () => {
+						committed = true;
+					},
+				});
+				const result = await admitted.run((scope) => new CopyAttachments(admitted, gate).attach(input, scope));
 				const record = await copyRecord(admitted, input);
 				expect({ state: record.state, result: record.result, consumed: gate.consumed }).toStrictEqual({
 					state: "committed",

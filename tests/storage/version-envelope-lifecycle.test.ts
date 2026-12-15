@@ -11,9 +11,9 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { SealedCaptures, sealedCaptureInfo } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopes, versionPreparationInfo } from "../../src/storage/version-envelopes.ts";
 import { allocation } from "../domain/storage-model-fixtures.ts";
+import { allocateReference } from "./retained-reference-fixtures.ts";
 import { closingHandle, envelopeIo, envelopeWriter } from "./version-envelope-fixtures.ts";
 
 async function withStore(use: (root: StoreRoot) => Promise<void>): Promise<void> {
@@ -155,12 +155,11 @@ describe("version envelope lifetime and failures", () => {
 			const controlled = gatedIo("intent.json");
 			const envelopes = new VersionEnvelopes(root, undefined, { destination: controlled.io });
 			const prepared = await root.run((scope) => envelopes.prepare(capture, scope));
-			const pending = root.run((admission) =>
-				new VersionAllocations(root).run(allocation.ref.artefactId, key, admission, (claim, _paths, scope) => {
-					void envelopes.install(prepared, claim, scope);
-					return Promise.resolve("early");
-				}),
-			);
+			const pending = root.run(async (scope) => {
+				const claim = await allocateReference(root, key, scope);
+				void envelopes.install(prepared, claim, scope);
+				return "early";
+			});
 			await controlled.entered;
 			const closing = root.close();
 			const { lock } = root.artefactPaths(allocation.ref.artefactId);
@@ -209,21 +208,10 @@ describe("version envelope lifetime and failures", () => {
 			const controller = new AbortController();
 			const envelopes = new VersionEnvelopes(root, undefined, { destination: cancellingIo(controller) });
 			const prepared = await root.run((scope) => envelopes.prepare(capture, scope));
-			const allocations = new VersionAllocations(root);
-			const claim = await root.run((scope) => allocations.allocate(allocation.ref.artefactId, key, scope));
-			const pending = root.run(
-				(admission) =>
-					allocations.run(allocation.ref.artefactId, key, admission, (current, _paths, scope) =>
-						envelopes.install(prepared, current, scope),
-					),
-				controller.signal,
-			);
+			const claim = await root.run((scope) => allocateReference(root, key, scope));
+			const pending = root.run((scope) => envelopes.install(prepared, claim, scope), controller.signal);
 			await expect(pending).rejects.toStrictEqual(new LockCancelledError(root.versionPath(claim.ref)));
-			const installed = await root.run((admission) =>
-				allocations.run(allocation.ref.artefactId, key, admission, (current, _paths, scope) =>
-					envelopes.install(prepared, current, scope),
-				),
-			);
+			const installed = await root.run((scope) => envelopes.install(prepared, claim, scope));
 			await expect(readFile(join(installed.directory, "files/index"), "utf8")).resolves.toBe("original");
 		});
 	});
@@ -236,13 +224,8 @@ describe("version envelope lifetime and failures", () => {
 			const envelopes = new VersionEnvelopes(root, undefined, { writer: controlled.writer });
 			const prepared = await root.run((scope) => envelopes.prepare(capture, scope));
 			const duplicate = await root.run((scope) => envelopes.prepare(capture, scope));
-			const allocations = new VersionAllocations(root);
-			const install = (value: unknown) =>
-				root.run((admission) =>
-					allocations.run(allocation.ref.artefactId, key, admission, (claim, _paths, scope) =>
-						envelopes.install(value, claim, scope),
-					),
-				);
+			const claim = await root.run((scope) => allocateReference(root, key, scope));
+			const install = (value: unknown) => root.run((scope) => envelopes.install(value, claim, scope));
 			const installed = await install(prepared);
 			controlled.arm(versionPreparationInfo(duplicate).directory);
 			await expect(install(duplicate)).rejects.toBe(failure);

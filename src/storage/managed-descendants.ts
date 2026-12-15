@@ -126,6 +126,14 @@ export class ManagedDirectory {
 		);
 	}
 
+	get root(): ManagedDirectory {
+		const [root] = this.#entries;
+		if (!root) {
+			throw new UnsafeStoreEntryError(this.path);
+		}
+		return new ManagedDirectory([root], root.path, this.#io);
+	}
+
 	async verify(): Promise<void> {
 		const results = await Promise.allSettled(this.#entries.map((entry) => verify(entry, this.#io)));
 		for (const result of results) {
@@ -189,6 +197,23 @@ export class ManagedDirectory {
 			}
 			throw error;
 		}
+	}
+
+	async contains(name: string, beforeIo?: () => void): Promise<boolean> {
+		const path = this.#childPath(name);
+		beforeIo?.();
+		await this.verify();
+		beforeIo?.();
+		try {
+			await this.#io.lstat(path);
+		} catch (error) {
+			if (!hasFileErrorCode(error, "ENOENT")) {
+				throw new StorageIoError(path, errorCause(error));
+			}
+			await this.verify();
+			return false;
+		}
+		return true;
 	}
 
 	async names(maximum: number, checkCancellation?: () => void): Promise<readonly string[]> {

@@ -22,7 +22,7 @@ import {
 } from "../../src/domain/copy-attachment.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
-import { OwnedFiles } from "../../src/domain/owned-files.ts";
+import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
 	ownDraftPublication,
 	ownPublication,
@@ -33,11 +33,8 @@ import {
 import type { StoredPublicationRecord } from "../../src/domain/publication.ts";
 import { ownReferenceAttachment, ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import {
-	DEFAULT_STORAGE_MODEL_LIMITS,
-	decodeStorageIdentity,
-	operationKeyDigest,
-} from "../../src/domain/storage-model.ts";
+import { decodeStorageIdentity, operationKeyDigest } from "../../src/domain/storage-model.ts";
+import { PublicationFailurePersistenceError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
@@ -86,7 +83,7 @@ function proposal(current: BindingSnapshot = binding, base = current.selectedVer
 			},
 		},
 		identity.storageId,
-		DEFAULT_STORAGE_MODEL_LIMITS,
+		DEFAULT_FILE_INPUT_LIMITS,
 	);
 	const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(owned.files));
 	const successor = parseIdentifier("generation", `generation_${crypto.randomUUID()}`);
@@ -229,7 +226,7 @@ function draftProposal(directory: string, initialSession = "session") {
 			request: { ...input.request, source: { kind: "draft", draftId } },
 		},
 		identity.storageId,
-		DEFAULT_STORAGE_MODEL_LIMITS,
+		DEFAULT_FILE_INPUT_LIMITS,
 	);
 	const { version, generation } = proposal();
 	const { sha256, files, ...metadata } = version;
@@ -387,7 +384,7 @@ describe("publication history in SQLite", () => {
 	it.each([
 		"DELETE FROM operation WHERE version = 2",
 		"UPDATE operation SET receipt = receipt || ' ' WHERE version = 2",
-	])("rejects both a reference and a catalogue entry with a damaged base after %s", (damage) => {
+	])("rejects references and pages with a damaged base after %s", (damage) => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);
 		const first = publish(store, proposal());
@@ -395,6 +392,8 @@ describe("publication history in SQLite", () => {
 		const last = publish(store, proposal(middle.result.successorBinding));
 		database.prepare(damage).run();
 		expect(() => store.publishedReference(last.result.version.ref)).toThrow(StorageRecordError);
+		expect(() => store.versions({ artefactId: last.binding.artefactId })).toThrow(StorageRecordError);
+		expect(() => store.operations(operationScope, {})).toThrow(StorageRecordError);
 		expect(() => store.catalogue(1)).toThrow(StorageRecordError);
 	});
 
@@ -620,7 +619,7 @@ describe("publication history in SQLite", () => {
 		const owned = ownPublication(
 			{ ...input, request: { ...input.request, source } },
 			identity.storageId,
-			DEFAULT_STORAGE_MODEL_LIMITS,
+			DEFAULT_FILE_INPUT_LIMITS,
 		);
 		const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(owned.files));
 		const original = proposal();
@@ -838,6 +837,35 @@ describe("publication history in SQLite", () => {
 });
 
 describe("checkout reservations in SQLite", () => {
+	it.each(["DELETE FROM operation WHERE version=1", "UPDATE operation SET receipt=receipt || ' ' WHERE version=1"])(
+		"refuses to commit a checkout after its source changes with %s",
+		(damage) => {
+			using database = new DatabaseSync(":memory:");
+			const store = new SqlitePublications(database, identity);
+			const first = publish(store, proposal());
+			const gate = new PublicationProtocol();
+			gate.binding = first.result.successorBinding;
+			const checkout = store.reserveCheckout(checkoutProposal(gate.binding));
+			database.prepare(damage).run();
+			expect(() => store.commitCheckout(checkout, gate)).toThrow(StorageRecordError);
+			expect(database.prepare("SELECT state FROM operation WHERE kind='checkout'").get()?.["state"]).toBe("reserved");
+		},
+	);
+
+	it("rejects a checkout whose feedback belongs to another session", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const first = publish(store, proposal());
+		const checkout = checkoutProposal(first.result.successorBinding);
+		const foreign = {
+			...checkout,
+			operation: { ...checkout.operation, sessionId: "other" },
+			origin: { ...checkout.origin, sessionId: "other" },
+		};
+		expect(() => store.reserveCheckout(foreign)).toThrow(StorageRecordError);
+		expect(store.read(foreign.operation)).toBeUndefined();
+	});
+
 	it("reserves only a committed version and preserves the original draft across retries", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);
@@ -1218,7 +1246,7 @@ describe("binding creation in SQLite", () => {
 				},
 			},
 			identity.storageId,
-			DEFAULT_STORAGE_MODEL_LIMITS,
+			DEFAULT_FILE_INPUT_LIMITS,
 		);
 		const publication = {
 			state: "draft-reserved",
@@ -1596,9 +1624,42 @@ describe("publication worker", () => {
 		assert.ok(firstRow);
 		const page = await writer.catalogue(1);
 		expect(page).toStrictEqual({ items: [firstRow], nextCursor: firstRow.id });
-		await expect(writer.catalogue(1, page.nextCursor)).resolves.toStrictEqual({ items: [secondRow] });
+		expect([
+			await writer.catalogue(1, page.nextCursor),
+			await writer.catalogue(2, page.nextCursor, "inclusive"),
+		]).toStrictEqual([{ items: [secondRow] }, { items: rows }]);
 		await expect(writer.catalogue(0)).rejects.toThrow(InputValidationError);
 		await expect(writer.catalogue(1, "bad")).rejects.toThrow(InputValidationError);
+	});
+
+	it("changes the catalogue generation only when a publication or creation commits", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-catalogue-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const empty = await writer.catalogueGeneration();
+		const first = proposal();
+		const branch = new Branch();
+		await writer.reserve(first);
+		await expect(writer.catalogueGeneration()).resolves.toBe(empty);
+		const capture = await writer.capture(await writer.reserve(first), first.version);
+		await writer.commit(capture, branch);
+		const initial = await writer.catalogueGeneration();
+		expect(initial).not.toBe(empty);
+		branch.binding = capture.result.successorBinding;
+		await writer.reserve(proposal(branch.binding));
+		const next = proposal(branch.binding);
+		const latest = await writer.capture(await writer.reserve(next), next.version);
+		await expect(writer.catalogueGeneration()).resolves.toBe(initial);
+		await writer.commit(latest, branch);
+		const published = await writer.catalogueGeneration();
+		expect(published).not.toBe(initial);
+		const input = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		const created = await writer.reserveCreate(input);
+		await writer.commitCreate(created, { revision: 1, signal: undefined, validate: () => true });
+		await expect(writer.catalogueGeneration()).resolves.not.toBe(published);
 	});
 
 	it("pages through committed checkouts and publications for the same expected binding generation", async () => {
@@ -1624,6 +1685,55 @@ describe("publication worker", () => {
 		await expect(writer.committedPredecessors(other, 1)).resolves.toStrictEqual({ items: [] });
 		await expect(writer.committedPredecessors(current, 0)).rejects.toThrow(InputValidationError);
 		await expect(writer.committedPredecessors(current, 1, "bad")).rejects.toThrow(InputValidationError);
+	});
+
+	it("pages committed binding changes without returning inventories or pending and failed operations", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, gate, prior, capture, checkout } = await competitors(resources);
+		await writer.fail(capture, "conflict");
+		await writer.reserve(proposal(gate.binding));
+		const next = await writer.commitCheckout(checkout, gate);
+		const expected = [
+			{
+				kind: prior.kind,
+				operation: prior.operation,
+				origin: prior.origin,
+				expected: prior.binding,
+				binding: prior.result.successorBinding,
+			},
+			{
+				kind: next.kind,
+				operation: next.operation,
+				origin: next.origin,
+				expected: next.expectedBinding,
+				binding: next.result.binding,
+			},
+		].toSorted((left, right) => operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)));
+		const first = await writer.bindingChanges("session", 1);
+		assert.ok(first.nextCursor !== undefined);
+		expect([
+			first.items,
+			await writer.bindingChanges("session", 1, first.nextCursor),
+			await writer.bindingChanges("other", 1),
+		]).toStrictEqual([expected.slice(0, 1), { items: expected.slice(1) }, { items: [] }]);
+	});
+
+	it("finds a committed creation only in its original session and binding", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer } = await competitors(resources);
+		const input = createProposal({
+			id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
+			artefactId: draftIdentifier("artefact", `artefact_${crypto.randomUUID()}`),
+		});
+		const reserved = await writer.reserveCreate(input);
+		const { id } = input.result.binding;
+		await expect(writer.bindingCreation("session", id)).resolves.toBeUndefined();
+		const created = await writer.commitCreate(reserved, { revision: 1, signal: undefined, validate: () => true });
+		expect([
+			await writer.bindingCreation("session", id),
+			await writer.bindingCreation("other", id),
+			await writer.bindingCreation("session", binding.id),
+		]).toStrictEqual([created, undefined, undefined]);
 	});
 
 	it("pages mixed receipts by operation digest and counts their UTF-8 bytes", async () => {
@@ -1858,6 +1968,47 @@ describe("publication worker", () => {
 		await expect(store.operations(operationScope, filter)).rejects.toThrow(PublicationCursorError);
 	});
 
+	it.each([
+		["UPDATE", "IMMEDIATE"],
+		["COMMIT", "DEFERRED"],
+	] as const)("preserves the head conflict when SQLite rejects the receipt at %s", async (_, timing) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		await using writer = await PublicationConnection.open(directory, identity);
+		const input = proposal();
+		const capture = await writer.capture(await writer.reserve(input), input.version);
+		const winner = proposal();
+		const gate = new Branch();
+		const committed = await writer.commit(await writer.capture(await writer.reserve(winner), winner.version), gate);
+		const path = join(scratch.path, "artefacts.sqlite");
+		{
+			using database = new DatabaseSync(path);
+			database.exec(`
+				CREATE TABLE rejected_receipt (store_id TEXT REFERENCES store(id) DEFERRABLE INITIALLY ${timing});
+				CREATE TRIGGER reject_failure AFTER UPDATE ON operation WHEN NEW.state = 'failed'
+				BEGIN
+					INSERT INTO rejected_receipt VALUES ('missing');
+				END;
+			`);
+		}
+		const failure: unknown = await writer.commit(capture, gate).catch((error: unknown) => error);
+		assert.ok(failure instanceof PublicationFailurePersistenceError);
+		const errors: readonly unknown[] = failure.errors;
+		const [primary, secondary] = errors;
+		assert.ok(primary instanceof PublicationConflictError);
+		assert.ok(secondary instanceof StorageIoError);
+		expect(failure.cause).toBe(primary);
+		expect({ kind: primary.kind, path: secondary.path, errors }).toStrictEqual({
+			kind: "head",
+			path,
+			errors: [primary, secondary],
+		});
+		expect([await writer.read(input.operation), await writer.head(binding.artefactId)]).toStrictEqual([
+			capture,
+			committed.result.version,
+		]);
+	});
+
 	it("checks Pi authority on the host and drains an admitted commit before shutdown", async () => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
 		const directory = await ManagedDirectory.admit(scratch.path);
@@ -1971,6 +2122,22 @@ describe("publication worker", () => {
 		await expect(store.read(input.operation)).resolves.toStrictEqual(capture);
 	});
 
+	it("finishes all SQLite sidecar checks before reporting an unsafe database", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const journal = join(scratch.path, "artefacts.sqlite-journal");
+		const wal = join(scratch.path, "artefacts.sqlite-wal");
+		await symlink("missing", journal);
+		await symlink("missing", wal);
+		const [result] = await Promise.allSettled([PublicationConnection.open(directory, identity)]);
+		assert.equal(result?.status, "rejected");
+		assert.ok(result.reason instanceof AggregateError);
+		expect(new Set(result.reason.errors)).toStrictEqual(
+			new Set([new UnsafeStoreEntryError(journal), new UnsafeStoreEntryError(wal)]),
+		);
+		await expect(directory.file("artefacts.sqlite")).resolves.toBeUndefined();
+	});
+
 	it("rejects an aliased lock before creating the publication database", async () => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-worker-"));
 		const directory = await ManagedDirectory.admit(scratch.path);
@@ -1995,7 +2162,7 @@ describe("publication worker", () => {
 				return native.acquire(path, options);
 			},
 		};
-		const opening = PublicationConnection.open(directory, identity, DEFAULT_STORAGE_MODEL_LIMITS, locks);
+		const opening = PublicationConnection.open(directory, identity, DEFAULT_FILE_INPUT_LIMITS, locks);
 		await expect(opening.then((store) => store.close())).rejects.toStrictEqual(new UnsafeStoreEntryError(lock));
 		await expect(native.probe(lock)).resolves.toBe("free");
 		await expect(directory.file("artefacts.sqlite")).resolves.toBeUndefined();

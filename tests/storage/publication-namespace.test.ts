@@ -1,17 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
+import { Buffer } from "node:buffer";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { BindingSnapshot } from "../../src/api/types.ts";
-import { ownBindingCreate } from "../../src/domain/binding-create.ts";
 import { decodePublicationRecord, ownPublication } from "../../src/domain/publication.ts";
 import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { ManagedLockEvidenceUnavailableError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -21,8 +18,10 @@ import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../.
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
+import { observePublications } from "./publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
-import { withReferenceStore } from "./retained-reference-fixtures.ts";
+import { referenceOperation, reserveReference, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 function withoutOwnedIdentity(locks: KernelLockProvider, path: string): KernelLockProvider {
 	return {
@@ -72,18 +71,17 @@ function pauseLockAcquisition(locks: KernelLockProvider, path: string) {
 	return { provider, entered: entered.promise, resume: resume.resolve };
 }
 
-function createBinding(root: StoreRoot, input = createInput()) {
-	return root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(input, scope));
+function createBinding(root: StoreRoot) {
+	return root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(createInput(), scope));
 }
 
 async function attemptPresentation(
 	root: StoreRoot,
 	binding: BindingSnapshot,
 	releasedPath: string,
-	io?: AtomicFileIo,
 	signal?: Readonly<AbortSignal>,
 ) {
-	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, io);
+	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
 	const presentations: unknown[] = [];
 	const [outcome] = await Promise.allSettled([
 		root.run(
@@ -97,56 +95,21 @@ async function attemptPresentation(
 	return { outcome, presentations, released: await root.locks.probe(releasedPath) };
 }
 
-function pauseRecordIo(phase: string) {
-	const paused = Promise.withResolvers<void>();
-	const resume = Promise.withResolvers<void>();
-	const closing = Promise.withResolvers<void>();
-	const finishClose = Promise.withResolvers<void>();
-	const actions: string[] = [];
-	const pause = async (at: string) => {
-		if (at === phase) {
-			paused.resolve();
-			await resume.promise;
-		}
-	};
-	const io: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		lstat: async (entry) => {
-			actions.push("lstat");
-			const info = await nodeAtomicFileIo.lstat(entry);
-			await pause("lstat");
-			return info;
-		},
-		open: async (entry, flags, mode) => {
-			actions.push("open");
-			const handle = await nodeAtomicFileIo.open(entry, flags, mode);
-			await pause("open");
-			return {
-				...handle,
-				stat: async () => {
-					actions.push("stat");
-					const info = await handle.stat();
-					await pause("stat");
-					return info;
-				},
-				read: async (buffer, offset, length, position) => {
-					const result = await handle.read(buffer, offset, length, position);
-					actions.push(result.bytesRead === 0 ? "eof" : `read:${position}`);
-					await pause("read");
-					return result;
-				},
-				close: async () => {
-					actions.push("close");
-					closing.resolve();
-					await pause("close");
-					await finishClose.promise;
-					await handle.close();
-					actions.push("closed");
-				},
-			};
-		},
-	};
-	return { paused, resume, closing, finishClose, actions, io };
+function observeAdvances(root: StoreRoot, afterRead: () => Promise<void> | void) {
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const committedPredecessors = queries.committedPredecessors.bind(queries);
+		queries.committedPredecessors = async (...args) => {
+			const page = await committedPredecessors(...args);
+			await afterRead();
+			return page;
+		};
+		return queries;
+	});
+	onTestFinished(() => {
+		spy.mockRestore();
+	});
 }
 
 function pauseDirectoryMetadata(turn: number) {
@@ -178,9 +141,7 @@ describe("publication namespace readName", () => {
 		{ phase: "operations directory probe", turn: 4 },
 	])("drains $phase without starting the next read after cancellation", async ({ turn }) => {
 		await withReferenceStore(async (root) => {
-			const input = createInput();
-			await createBinding(root, input);
-			const { operation } = ownBindingCreate(input, root.identity.storageId);
+			const operation = referenceOperation(root);
 			const paths = root.operationPaths(operation);
 			const { io, reads, paused, resume, drained } = pauseDirectoryMetadata(turn);
 			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, undefined, io);
@@ -215,82 +176,65 @@ describe("publication namespace binding advance presentation", () => {
 			const path = join(root.paths.locks, "operations.lock");
 			const controller = new AbortController();
 			const cancellation = new Error("Cancelled before listing operations");
-			const locks = interceptAcquisition(root.locks, path, async () => {
-				// The original directory no longer verifies, so even attempting to list it would fail.
-				await rename(root.paths.operations, `${root.paths.operations}.prior`);
-				await mkdir(root.paths.operations, { mode: 0o700 });
+			const locks = interceptAcquisition(root.locks, path, () => {
 				controller.abort(cancellation);
+				return Promise.resolve();
 			});
 			const observer = await StoreRoot.open(root.path, { locks });
+			const read = vi.fn<() => void>();
+			observeAdvances(observer, read);
 			try {
-				await expect(attemptPresentation(observer, binding, path, undefined, controller.signal)).resolves.toStrictEqual(
-					{
-						outcome: { status: "rejected", reason: cancellation },
-						presentations: [],
-						released: "free",
-					},
-				);
+				await expect(attemptPresentation(observer, binding, path, controller.signal)).resolves.toStrictEqual({
+					outcome: { status: "rejected", reason: cancellation },
+					presentations: [],
+					released: "free",
+				});
+				expect(read).not.toHaveBeenCalled();
 			} finally {
 				await observer.close();
 			}
 		});
 	});
 
-	it.each([
-		{ phase: "lstat", expected: ["lstat"], closeFence: "no handle" },
-		{ phase: "open", expected: ["lstat", "open", "close", "closed"], closeFence: "held" },
-		{ phase: "stat", expected: ["lstat", "open", "stat", "close", "closed"], closeFence: "held" },
-		{ phase: "read", expected: ["lstat", "open", "stat", "read:0", "close", "closed"], closeFence: "held" },
-		{ phase: "close", expected: ["lstat", "open", "stat", "read:0", "eof", "close", "closed"], closeFence: "held" },
-	])(
-		"drains operation record $phase without starting further I/O except close",
-		async ({ phase, expected, closeFence }) => {
-			await withReferenceStore(async (root) => {
-				const input = createInput();
-				const { binding } = await createBinding(root, input);
-				const { operation } = ownBindingCreate(input, root.identity.storageId);
-				const { record } = root.operationPaths(operation);
-				const path = join(root.paths.locks, "operations.lock");
-				const controller = new AbortController();
-				const cancellation = new Error(`Cancelled during operation record ${phase}`);
-				const { paused, resume, closing, finishClose, actions, io } = pauseRecordIo(phase);
-				const pending = attemptPresentation(root, binding, path, io, controller.signal);
-				try {
-					await expect(Promise.race([paused.promise.then(() => "paused"), pending])).resolves.toBe("paused");
-					controller.abort(cancellation);
-					await expect(root.locks.probe(path)).resolves.toBe("held");
-					resume.resolve();
-					await expect(
-						Promise.race([closing.promise.then(() => root.locks.probe(path)), pending.then(() => "no handle")]),
-					).resolves.toBe(closeFence);
-				} finally {
-					resume.resolve();
-					finishClose.resolve();
-					await pending;
-				}
-				expect({ result: await pending, actions }).toStrictEqual({
-					result: {
-						outcome: { status: "rejected", reason: new AtomicFileError("cancelled", record, { cause: cancellation }) },
-						presentations: [],
-						released: "free",
-					},
-					actions: expected,
-				});
+	it("drains a cancelled SQLite predecessor query before releasing the writer fence", async () => {
+		await withReferenceStore(async (root) => {
+			const { binding } = await createBinding(root);
+			const path = join(root.paths.locks, "operations.lock");
+			const controller = new AbortController();
+			const cancellation = new Error("Cancelled during the predecessor query");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			observeAdvances(root, () => {
+				entered.resolve();
+				return release.promise;
 			});
-		},
-	);
+			const pending = attemptPresentation(root, binding, path, controller.signal);
+			try {
+				await expect(Promise.race([entered.promise.then(() => "entered"), pending])).resolves.toBe("entered");
+				controller.abort(cancellation);
+				await expect(root.locks.probe(path)).resolves.toBe("held");
+			} finally {
+				release.resolve();
+				await pending;
+			}
+			await expect(pending).resolves.toStrictEqual({
+				outcome: { status: "rejected", reason: cancellation },
+				presentations: [],
+				released: "free",
+			});
+		});
+	});
 
 	it("does not scan when the acquired operations lock supplies no owned descriptor identity", async () => {
 		await withReferenceStore(async (root) => {
 			const { binding } = await createBinding(root);
 			const path = join(root.paths.locks, "operations.lock");
 			const observer = await StoreRoot.open(root.path, { locks: withoutOwnedIdentity(root.locks, path) });
-			const io: AtomicFileIo = {
-				...nodeAtomicFileIo,
-				open: () => Promise.reject(new Error("Read attempted without owned lock evidence")),
-			};
+			const read = vi.fn<() => void>();
+			observeAdvances(observer, read);
 			try {
-				const result = await attemptPresentation(observer, binding, path, io);
+				const result = await attemptPresentation(observer, binding, path);
+				expect(read).not.toHaveBeenCalled();
 				expect(result).toStrictEqual({
 					outcome: { status: "rejected", reason: new ManagedLockEvidenceUnavailableError(path) },
 					presentations: [],
@@ -359,7 +303,7 @@ describe("publication namespace binding advance presentation", () => {
 		});
 	});
 
-	it("does not scan a replacement operations directory installed while lock acquisition awaits", async () => {
+	it("reads predecessors from SQLite independently of unrelated files in the operations directory", async () => {
 		await withReferenceStore(async (root) => {
 			const { binding } = await createBinding(root);
 			const path = join(root.paths.locks, "operations.lock");
@@ -369,13 +313,11 @@ describe("publication namespace binding advance presentation", () => {
 			const pending = attemptPresentation(observer, binding, path);
 			try {
 				await Promise.race([entered, pending]);
-				await rename(directory, `${directory}.prior`);
-				await mkdir(directory, { mode: 0o700 });
 				await writeFile(join(directory, `${"a".repeat(64)}.json`), "invalid replacement record", { mode: 0o600 });
 				resume();
 				await expect(pending).resolves.toStrictEqual({
-					outcome: { status: "rejected", reason: new UnsafeStoreEntryError(directory) },
-					presentations: [],
+					outcome: { status: "fulfilled", value: undefined },
+					presentations: [[]],
 					released: "free",
 				});
 			} finally {
@@ -411,19 +353,14 @@ describe("publication namespace binding advance presentation", () => {
 	});
 });
 
-function pauseProjectionFenceClose(root: StoreRoot, operations: string, target: string, closingTurn: number) {
+function pauseProjectionFenceClose(root: StoreRoot, operations: string) {
 	const closing = Promise.withResolvers<void>();
 	const finishClose = Promise.withResolvers<void>();
-	const attempts: string[] = [];
-	let turns = 0;
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
-			if (path === operations || path === target) {
-				attempts.push(path);
-			}
 			const lock = await root.locks.acquire(path, options);
-			if (path !== operations || ++turns !== closingTurn) {
+			if (path !== operations) {
 				return lock;
 			}
 			return {
@@ -436,27 +373,18 @@ function pauseProjectionFenceClose(root: StoreRoot, operations: string, target: 
 			};
 		},
 	};
-	return { closing, finishClose, attempts, locks };
+	return { closing, finishClose, locks };
 }
 
 describe("publication proof admission", () => {
-	it.each([
-		{ fence: "canonical record", closingTurn: 1, nextLock: (operations: string) => operations },
-		{ fence: "publication namespace", closingTurn: 2, nextLock: (_operations: string, operation: string) => operation },
-	])("does not admit the next fence after cancellation during $fence close", async ({ closingTurn, nextLock }) => {
+	it("does not start a second SQLite query after cancellation during the projection fence close", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
 			const protocol = new PublicationProtocol();
 			await root.run((scope) => new Publications(root, protocol).publish(input, scope));
 			const { operation } = ownPublication(input, root.identity.storageId, root.modelLimits);
 			const operations = join(root.paths.locks, "operations.lock");
-			const target = nextLock(operations, root.operationPaths(operation).lock);
-			const { closing, finishClose, attempts, locks } = pauseProjectionFenceClose(
-				root,
-				operations,
-				target,
-				closingTurn,
-			);
+			const { closing, finishClose, locks } = pauseProjectionFenceClose(root, operations);
 			const observer = await StoreRoot.open(root.path, { locks });
 			const reads = new BindingOperationReads(observer, new Publications(observer, protocol));
 			const controller = new AbortController();
@@ -464,28 +392,17 @@ describe("publication proof admission", () => {
 			const result = Promise.allSettled([
 				observer.run((scope) => reads.read({ kind: "publish", operation }, scope, { signal: controller.signal })),
 			]);
-			const prior = `${target}.prior`;
 			try {
 				await expect(Promise.race([closing.promise.then(() => "closing"), result])).resolves.toBe("closing");
 				await expect(root.locks.probe(operations)).resolves.toBe("held");
-				// Pathname admission would now reject before even consulting the native provider.
-				await rename(target, prior);
-				try {
-					await mkdir(target, { mode: 0o700 });
-					try {
-						controller.abort(cancellation);
-						finishClose.resolve();
-						const [failure] = await result;
-						expect(failure).toStrictEqual({ status: "rejected", reason: cancellation });
-						assert.ok(failure.status === "rejected");
-						expect(failure.reason).toBe(cancellation);
-					} finally {
-						await rmdir(target);
-					}
-				} finally {
-					await rename(prior, target);
-				}
-				expect(attempts).toStrictEqual(Array.from({ length: closingTurn }, () => operations));
+				const read = vi.fn<() => void>();
+				observePublications(observer, { beforeRead: read });
+				controller.abort(cancellation);
+				finishClose.resolve();
+				const [failure] = await result;
+				assert.ok(failure.status === "rejected");
+				expect(failure.reason).toBe(cancellation);
+				expect(read).not.toHaveBeenCalled();
 				await expect(root.locks.probe(operations)).resolves.toBe("free");
 			} finally {
 				finishClose.resolve();
@@ -497,72 +414,48 @@ describe("publication proof admission", () => {
 });
 
 describe("publication namespace record I/O", () => {
-	it("reads canonical records through its own I/O without sharing controls with other or default instances", async () => {
+	it("isolates receipt read failures to a single store connection", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
 			await root.run((scope) => new Publications(root, new PublicationProtocol()).publish(input, scope));
 			const { operation } = ownPublication(input, root.identity.storageId, root.modelLimits);
-			const paths = root.operationPaths(operation);
-			const raw: unknown = JSON.parse(await readFile(paths.record, "utf8"));
+			const raw = new CatalogueReceipt(root, operation).read();
 			const expected = decodePublicationRecord(raw, operation, root.modelLimits);
 			const failure = new Error("Instance-owned canonical read failure");
-			let controlledOpen = nodeAtomicFileIo.open;
-			const opened: string[] = [];
-			const otherOpened: string[] = [];
-			const io: AtomicFileIo = {
-				...nodeAtomicFileIo,
-				open: (path, flags, mode) => {
-					opened.push(path);
-					return controlledOpen(path, flags, mode);
-				},
-			};
-			const otherIo: AtomicFileIo = {
-				...nodeAtomicFileIo,
-				open: (path, flags, mode) => {
-					otherOpened.push(path);
-					return nodeAtomicFileIo.open(path, flags, mode);
-				},
-			};
-			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, io);
-			const other = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, otherIo);
-			const defaults = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-			const lock = await root.locks.acquire(paths.lock);
+			const observer = await StoreRoot.open(root.path);
 			try {
-				await lock.run(async () => {
-					expect({ record: await namespace.read(operation), opened }).toStrictEqual({
-						record: expected,
-						opened: [paths.record],
-					});
-					controlledOpen = () => Promise.reject(failure);
-					expect({
-						other: await other.read(operation),
-						defaults: await defaults.read(operation),
-						opened,
-						otherOpened,
-					}).toStrictEqual({
-						other: expected,
-						defaults: expected,
-						opened: [paths.record],
-						otherOpened: [paths.record],
-					});
-					const [failed] = await Promise.allSettled([namespace.read(operation)]);
-					expect(failed).toStrictEqual({
-						status: "rejected",
-						reason: new AtomicFileError("io", paths.record, { cause: failure }),
-					});
-					assert.ok(failed.status === "rejected");
-					assert.ok(failed.reason instanceof AtomicFileError);
-					expect(failed.reason.cause).toBe(failure);
-					controlledOpen = nodeAtomicFileIo.open;
-					expect({ record: await namespace.read(operation), opened, otherOpened }).toStrictEqual({
-						record: expected,
-						opened: [paths.record, paths.record, paths.record],
-						otherOpened: [paths.record],
-					});
+				const namespace = new PublicationNamespace(observer, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+				const other = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+				const restore = observePublications(observer, {
+					beforeRead: () => {
+						throw failure;
+					},
 				});
+				await expect(observer.run((scope) => namespace.read(operation, scope))).rejects.toBe(failure);
+				await expect(root.run((scope) => other.read(operation, scope))).resolves.toStrictEqual(expected);
+				restore();
+				await expect(observer.run((scope) => namespace.read(operation, scope))).resolves.toStrictEqual(expected);
 			} finally {
-				await lock.close();
+				await observer.close();
 			}
+		});
+	});
+});
+
+describe("operation receipts", () => {
+	it("reads reservations from SQLite without allocating an operation file", async () => {
+		await withReferenceStore(async (root) => {
+			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+			await root.run(async (scope) => {
+				const key = referenceOperation(root);
+				const reserved = await reserveReference(root, key, scope);
+				await expect(namespace.read(key, scope)).resolves.toStrictEqual(reserved);
+				const entries: unknown[] = [];
+				await namespace.visitReceipts(scope, (item) => {
+					entries.push(item);
+				});
+				expect(entries).toStrictEqual([{ record: reserved, bytes: Buffer.byteLength(JSON.stringify(reserved)) }]);
+			});
 		});
 	});
 });

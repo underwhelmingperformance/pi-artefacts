@@ -5,33 +5,17 @@ import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 
 import { CopyAttachmentConflictError, ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
-import { DraftConflictError, DraftSourceChangedError } from "../../src/domain/draft.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { DraftSourceChangedError } from "../../src/domain/draft.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { draftCopyGate, draftCopyRecord, draftCopyRecordIo, draftCopySource } from "./draft-copy-fixtures.ts";
-import type { DraftCopyInput } from "./draft-copy-fixtures.ts";
+import { interruptAttachment, observeAttachments, replaceAttachment } from "./attachment-evidence.ts";
+import { draftCopyGate, draftCopyRecord, draftCopySource } from "./draft-copy-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
-
-function commitBarrier(root: StoreRoot, input: DraftCopyInput, entered: () => void, release: Promise<void>) {
-	return draftCopyRecordIo(root, input, async (phase) => {
-		if (phase === "committed") {
-			entered();
-			await release;
-		}
-	});
-}
-
-function reservationFailure(root: StoreRoot, input: DraftCopyInput) {
-	return draftCopyRecordIo(root, input, (phase) =>
-		phase === "reservation" ? Promise.reject(new Error("No reservation")) : Promise.resolve(),
-	);
-}
 
 function nativeFailure(kind: "foreign" | "poisoned" | "revoked"): Error {
 	if (kind === "foreign") {
@@ -108,32 +92,21 @@ function failingFinalGate(failure: Readonly<Error>) {
 	};
 }
 
-async function atomicFailureFacts(pending: Promise<unknown>, expected: Readonly<Error>) {
-	try {
-		await pending;
-	} catch (error) {
-		try {
-			if (Error.isError(error) && error instanceof AtomicFileError) {
-				return { atomic: true, originalCause: error.cause === expected };
-			}
-		} catch {
-			// Hostile prototypes must not replace the observed failure.
-		}
-		return { atomic: false, originalCause: error === expected };
-	}
-	throw new Error("Expected final origin failure");
-}
-
 describe("unpublished COPY lifetime and lock handoff", () => {
 	it("does not capture or create per-operation inodes before successful reservation", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);
 			const before = await readdir(root.paths.locks);
 			let reads = 0;
+			const fault = new Error("No reservation");
+			observeAttachments(root, {
+				beforeReserve: () => {
+					throw fault;
+				},
+			});
 			await expect(
 				root.run((scope) =>
 					new CopyAttachments(root, draftCopyGate(), {
-						recordIo: reservationFailure(root, input),
 						drafts: {
 							sourceIo: {
 								...nodeDraftSourceIo,
@@ -145,10 +118,10 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 						},
 					}).attachDraft(input, scope),
 				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			).rejects.toBe(fault);
 			expect({ reads, locks: await readdir(root.paths.locks) }).toStrictEqual({ reads: 0, locks: before });
 			const owned = ownDraftCopyAttachment(input, root.identity.storageId);
-			await expect(readFile(root.operationPaths(owned.operation).record)).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(root.run((scope) => root.publications(scope).read(owned.operation))).resolves.toBeUndefined();
 		});
 	});
 
@@ -203,27 +176,30 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 			const abort = new AbortController();
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const pending = root.run(
-				(scope) =>
-					new CopyAttachments(root, gate, {
-						recordIo: commitBarrier(root, input, entered.resolve, release.promise),
-					}).attachDraft(input, scope),
-				abort.signal,
-			);
+			observeAttachments(root, {
+				beforeCommit: () => {
+					entered.resolve();
+					return release.promise;
+				},
+			});
+			const pending = root.run((scope) => new CopyAttachments(root, gate).attachDraft(input, scope), abort.signal);
 			void Promise.allSettled([pending]);
 			await entered.promise;
 			const record = await draftCopyRecord(root, input);
+			const cancelled = new Error("Before commit");
 			const invalidate = {
 				origin: () => {
 					gate.active = false;
 				},
 				cancelled: () => {
-					abort.abort(new Error("Before commit"));
+					abort.abort(cancelled);
 				},
 			};
 			invalidate[fault]();
 			release.resolve();
-			await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+			await expect(pending).rejects.toStrictEqual(
+				{ origin: new CopyAttachmentConflictError("origin"), cancelled }[fault],
+			);
 			expect({ record: await draftCopyRecord(root, input), consumed: gate.consumed }).toStrictEqual({
 				record,
 				consumed: [],
@@ -239,19 +215,17 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 		});
 	});
 
-	it("returns an actual committed binding after rename failure without rerouting into a changed lifetime", async () => {
+	it("returns an actual committed binding after losing the commit reply without rerouting into a changed lifetime", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);
 			const gate = draftCopyGate();
-			const copied = await root.run((scope) =>
-				new CopyAttachments(root, gate, {
-					rename: (from, to) => {
-						nodeAtomicMetadataIo.rename(from, to);
-						gate.active = false;
-						throw new Error("Actual commit won");
-					},
-				}).attachDraft(input, scope),
-			);
+			observeAttachments(root, {
+				afterCommit: () => {
+					gate.active = false;
+					throw new Error("Lost commit reply");
+				},
+			});
+			const copied = await root.run((scope) => new CopyAttachments(root, gate).attachDraft(input, scope));
 			const record = await draftCopyRecord(root, input);
 			expect({ copied, record: record.result, consumed: gate.consumed }).toStrictEqual({
 				copied,
@@ -270,10 +244,7 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 				const pending = root.run((scope) =>
 					new CopyAttachments(root, failingFinalGate(failure)).attachDraft(input, scope),
 				);
-				await expect(atomicFailureFacts(pending, failure)).resolves.toStrictEqual({
-					atomic: true,
-					originalCause: true,
-				});
+				await expect(pending).rejects.toBe(failure);
 			});
 		},
 	);
@@ -281,15 +252,10 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 	it("rejects a changed canonical allocation after waiting for the operation lock", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);
+			const interrupted = interruptAttachment(root, "beforeCommit");
 			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, draftCopyGate(), {
-						rename: () => {
-							throw new Error("Reserve only");
-						},
-					}).attachDraft(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+				root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
+			).rejects.toBe(interrupted);
 			const record = await draftCopyRecord(root, input);
 			const paths = root.operationPaths(record.operation);
 			const waiting = Promise.withResolvers<void>();
@@ -308,7 +274,7 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 						binding: { ...record.result.binding, generation: `generation_${crypto.randomUUID()}` },
 					},
 				};
-				await writeFile(paths.record, JSON.stringify(changed));
+				replaceAttachment(root, record.operation, changed);
 				await held.close();
 				await expect(pending).rejects.toStrictEqual(new CopyAttachmentConflictError("operation"));
 				await expect(draftCopyRecord(root, input)).resolves.toStrictEqual(changed);
@@ -336,7 +302,7 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 		});
 	});
 
-	it("checks canonical birth ownership under the collection lock before reading bytes", async () => {
+	it("rejects an owner that disagrees with the committed source before collection", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);
 			const mismatched = {
@@ -348,7 +314,7 @@ describe("unpublished COPY lifetime and lock handoff", () => {
 			};
 			await expect(
 				root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(mismatched, scope)),
-			).rejects.toStrictEqual(new DraftConflictError(input.request.source.id));
+			).rejects.toBeInstanceOf(StorageRecordError);
 		});
 	});
 });

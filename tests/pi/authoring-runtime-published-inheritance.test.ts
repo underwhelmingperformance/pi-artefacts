@@ -12,13 +12,13 @@ import { BindingCheckoutConflictError } from "../../src/domain/binding-checkout.
 import { decodeReferenceAttachmentRecord } from "../../src/domain/reference-attachment.ts";
 import { PUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { attachmentEvidence } from "../storage/attachment-evidence.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
-import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+import { authoringRuntimeFixture, withAttachmentHooks } from "./authoring-runtime-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
@@ -119,17 +119,16 @@ function observeRetryDelay() {
 }
 
 function failFirstCommit(failure: Readonly<Error>) {
-	const target: { path?: string } = {};
+	const target: { operationId?: string } = {};
 	let active = true;
 	let attempts = 0;
 	return {
-		rename: (temporary: string, destination: string) => {
-			target.path ??= destination;
-			if (active && target.path === destination) {
+		beforeCommit: (operationId: string) => {
+			target.operationId ??= operationId;
+			if (active && target.operationId === operationId) {
 				attempts += 1;
 				throw errorCause(failure);
 			}
-			nodeAtomicMetadataIo.rename(temporary, destination);
 		},
 		release: () => {
 			active = false;
@@ -144,10 +143,10 @@ function causedBy(error: Readonly<Error>, cause: Readonly<Error>): boolean {
 
 async function failingAdoption() {
 	const diagnose = vi.fn<(error: Readonly<Error>) => Promise<void>>().mockResolvedValue();
-	const rename = vi.fn<(temporary: string, destination: string) => void>(nodeAtomicMetadataIo.rename);
-	const source = await sourceFixture({ create: { rename }, onDiagnostic: diagnose });
+	const beforeCommit = vi.fn<(operationId: string) => void>();
+	const source = await sourceFixture({ composition: withAttachmentHooks({ beforeCommit }), onDiagnostic: diagnose });
 	const fault = failFirstCommit(new Error("Inherited commit remains unavailable"));
-	rename.mockImplementation(fault.rename);
+	beforeCommit.mockImplementation(fault.beforeCommit);
 	await source.host.runtime.fork(source.leaf, { position: "at" });
 	return { ...source, diagnose };
 }
@@ -182,10 +181,10 @@ function holdFailureRefresh(
 }
 
 async function pendingAdoption(mode: string) {
-	const rename = vi.fn<typeof nodeAtomicMetadataIo.rename>(nodeAtomicMetadataIo.rename);
-	const source = await sourceFixture({ create: { rename } });
+	const beforeCommit = vi.fn<(operationId: string) => void>();
+	const source = await sourceFixture({ composition: withAttachmentHooks({ beforeCommit }) });
 	if (mode === "reserved") {
-		rename.mockImplementationOnce(() => {
+		beforeCommit.mockImplementationOnce(() => {
 			throw new Error("Keep inherited attachment reserved");
 		});
 	} else {
@@ -204,7 +203,7 @@ async function pendingAdoption(mode: string) {
 		consumerId: PUBLISHED_INHERITANCE_CONSUMER,
 		operationId: inspection.operationId,
 	};
-	const record = decodeReferenceAttachmentRecord(await host.referenceNamespace().read(operation), operation);
+	const record = decodeReferenceAttachmentRecord(attachmentEvidence(source.root, operation), operation);
 	return { ...source, admission, operation, binding: record.result.binding, state: record.state };
 }
 
@@ -494,9 +493,9 @@ describe("live Pi published-binding inheritance", () => {
 
 	it("recovers an incomplete inherited attachment and backs off without replacing its reserved draft", async () => {
 		const failure = new Error("Interrupt inherited attachment before its canonical commit");
-		const rename = vi.fn<typeof nodeAtomicMetadataIo.rename>(nodeAtomicMetadataIo.rename);
-		const { host, leaf } = await sourceFixture({ create: { rename } });
-		rename.mockImplementationOnce(() => {
+		const beforeCommit = vi.fn<(operationId: string) => void>();
+		const { host, leaf } = await sourceFixture({ composition: withAttachmentHooks({ beforeCommit }) });
+		beforeCommit.mockImplementationOnce(() => {
 			throw failure;
 		});
 		await host.runtime.fork(leaf, { position: "at" });
@@ -511,7 +510,7 @@ describe("live Pi published-binding inheritance", () => {
 			consumerId: PUBLISHED_INHERITANCE_CONSUMER,
 			operationId: pending.operationId,
 		};
-		const reserved = decodeReferenceAttachmentRecord(await host.referenceNamespace().read(operation), operation);
+		const reserved = decodeReferenceAttachmentRecord(attachmentEvidence(root, operation), operation);
 		expect({ status: pending.status, state: reserved.state }).toStrictEqual({ status: "pending", state: "reserved" });
 		const { binding } = reserved.result;
 		await writeFile(join(binding.draft.directory, "index.html"), "Edited reserved destination");
@@ -538,7 +537,7 @@ describe("live Pi published-binding inheritance", () => {
 	it.each(["committed", "reserved"])(
 		"keeps a %s adoption inside its original labelled destination ancestry",
 		async (mode) => {
-			const { host, admission, operation, binding, state, leaf } = await pendingAdoption(mode);
+			const { host, root, admission, operation, binding, state, leaf } = await pendingAdoption(mode);
 			await writeFile(join(binding.draft.directory, "index.html"), "Destination edits before navigation");
 			const appends = host.appendCalls.length;
 			const attach = vi.spyOn(host.service(), "attach");
@@ -546,7 +545,7 @@ describe("live Pi published-binding inheritance", () => {
 			const wrongBranch = observePass(host);
 			await vi.advanceTimersByTimeAsync(0);
 			await expect(wrongBranch).resolves.toBe(false);
-			const unchanged = decodeReferenceAttachmentRecord(await host.referenceNamespace().read(operation), operation);
+			const unchanged = decodeReferenceAttachmentRecord(attachmentEvidence(root, operation), operation);
 			expect({
 				bindings: await host.active().connect("companion").bindings(),
 				appends: host.appendCalls.length,
@@ -559,7 +558,7 @@ describe("live Pi published-binding inheritance", () => {
 			const validBranch = observePass(host);
 			await vi.advanceTimersByTimeAsync(0);
 			await expect(validBranch).resolves.toBe(false);
-			const recovered = decodeReferenceAttachmentRecord(await host.referenceNamespace().read(operation), operation);
+			const recovered = decodeReferenceAttachmentRecord(attachmentEvidence(root, operation), operation);
 			expect({
 				bindings: await host.active().connect("companion").bindings(),
 				origin: recovered.origin,
@@ -579,13 +578,13 @@ describe("live Pi published-binding inheritance", () => {
 	);
 
 	it("isolates persistent inherited commit failure from later sources and ordinary pending work", async () => {
-		const rename = vi.fn<(temporary: string, destination: string) => void>(nodeAtomicMetadataIo.rename);
+		const beforeCommit = vi.fn<(operationId: string) => void>();
 		const diagnosticRelease = Promise.withResolvers<void>();
 		releases.push(() => {
 			diagnosticRelease.resolve();
 		});
 		const { host, source, client } = await sourceFixture({
-			create: { rename },
+			composition: withAttachmentHooks({ beforeCommit }),
 			onDiagnostic: () => diagnosticRelease.promise,
 		});
 		await client.attach(
@@ -596,7 +595,7 @@ describe("live Pi published-binding inheritance", () => {
 		assert.ok(leaf !== null);
 		const failure = new Error("First inherited attachment cannot commit");
 		const fault = failFirstCommit(failure);
-		rename.mockImplementation(fault.rename);
+		beforeCommit.mockImplementation(fault.beforeCommit);
 		host.controls.persistentAppendFailure = new Error("Keep independently committed references pending");
 		await host.runtime.fork(leaf, { position: "at" });
 		const inherited = host.active().connect(PUBLISHED_INHERITANCE_CONSUMER);
@@ -611,7 +610,7 @@ describe("live Pi published-binding inheritance", () => {
 			consumerId: PUBLISHED_INHERITANCE_CONSUMER,
 			operationId: pending.operationId,
 		};
-		const reserved = decodeReferenceAttachmentRecord(await host.referenceNamespace().read(operation), operation);
+		const reserved = decodeReferenceAttachmentRecord(attachmentEvidence(root, operation), operation);
 		const { binding: first } = reserved.result;
 		await writeFile(join(first.draft.directory, "index.html"), "Dirty failed inheritance destination");
 		const ordinary = host.active().connect("companion");

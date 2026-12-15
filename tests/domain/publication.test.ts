@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
-import { OwnedFiles } from "../../src/domain/owned-files.ts";
+import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
 	decodePublicationRecord,
 	decodeStoredPublicationRecord,
@@ -15,12 +15,12 @@ import {
 	publicationRecordId,
 } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { decodeBindingSnapshot, DEFAULT_STORAGE_MODEL_LIMITS } from "../../src/domain/storage-model.ts";
+import { decodeBindingSnapshot } from "../../src/domain/storage-model.ts";
 import { publicationInput } from "../storage/publication-fixtures.ts";
-import { binding, identity, publishedManifest } from "./storage-model-fixtures.ts";
+import { binding, identity, publishedVersion } from "./storage-model-fixtures.ts";
 
 const input = publicationInput();
-const limits = DEFAULT_STORAGE_MODEL_LIMITS;
+const limits = DEFAULT_FILE_INPUT_LIMITS;
 const nullValue: unknown = JSON.parse("null");
 function own(value: unknown) {
 	return ownPublication(value, identity.storageId, limits);
@@ -104,7 +104,7 @@ describe("publication registry outcomes", () => {
 	});
 
 	it.each([0, -1, 1.5, undefined])("rejects an invalid retained base assertion %s", (base) => {
-		const [version] = publishedManifest().versions;
+		const version = publishedVersion();
 		const record = {
 			schemaVersion: 1,
 			kind: "publish",
@@ -131,7 +131,7 @@ describe("publication registry outcomes", () => {
 
 function terminalRecord(code: "conflict" | "source_changed" = "conflict") {
 	const { operation } = own(input);
-	const [version] = publishedManifest().versions;
+	const version = publishedVersion();
 	return {
 		schemaVersion: 1,
 		kind: "publish",
@@ -271,7 +271,7 @@ describe("publication entry validation", () => {
 
 function currentRecord() {
 	const owned = own(input);
-	const [version] = publishedManifest().versions;
+	const version = publishedVersion();
 	return {
 		schemaVersion: 1,
 		kind: "publish",
@@ -626,7 +626,7 @@ function draftReservation() {
 		limits,
 	);
 	const current = { ...binding, draft: { id: draftId, directory: "/draft/files", entryFile: "index.html" } };
-	const [published] = publishedManifest().versions;
+	const published = publishedVersion();
 	const { files: _files, sha256: _sha256, ...metadata } = published;
 	return {
 		schemaVersion: 1,

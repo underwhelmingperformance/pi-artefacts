@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
 	ArtefactId,
+	BindingId,
 	BindingSnapshot,
 	DraftId,
 	Generation,
@@ -30,6 +31,8 @@ import {
 } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
+import type { FileInputLimits } from "../domain/owned-files.ts";
 import {
 	committedOperation,
 	decodePublicationRegistry,
@@ -59,23 +62,13 @@ import {
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
-import {
-	decodeBindingSnapshot,
-	decodeStorageIdentity,
-	DEFAULT_STORAGE_MODEL_LIMITS,
-	operationKeyDigest,
-} from "../domain/storage-model.ts";
-import type {
-	AllocationClaim,
-	OperationKey,
-	PublicationEvidence,
-	StorageIdentity,
-	StorageModelLimits,
-} from "../domain/storage-model.ts";
-import { isCopyAttachment, isReferenceAttachment } from "../domain/stored-operation.ts";
+import { decodeBindingSnapshot, decodeStorageIdentity, operationKeyDigest } from "../domain/storage-model.ts";
+import type { AllocationClaim, OperationKey, PublicationEvidence, StorageIdentity } from "../domain/storage-model.ts";
+import { bindingChange, isCopyAttachment, isReferenceAttachment } from "../domain/stored-operation.ts";
+import type { BindingChange } from "../domain/stored-operation.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
-import { errorCause } from "./errors.ts";
+import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
 import type { CommittedPredecessor } from "./publication-namespace.ts";
 import { publicationListingDigest, PublicationPage } from "./publication-pages.ts";
 import type { PublicationGate } from "./publications.ts";
@@ -97,7 +90,7 @@ export interface PublishedReference {
 	readonly previousRef: VersionRef | undefined;
 }
 
-type ProposedPublication = Pick<
+export type ProposedPublication = Pick<
 	PublicationRecord,
 	"operation" | "requestDigest" | "binding" | "origin" | "base_version" | "initialArtefact"
 > & {
@@ -138,7 +131,8 @@ type Connection = Readonly<Pick<DatabaseSync, "isTransaction" | "exec" | "prepar
 const schema = `
 	CREATE TABLE IF NOT EXISTS store (
 		id TEXT PRIMARY KEY,
-		singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1)
+		singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1),
+		catalogue_revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(32))))
 	) STRICT;
 	CREATE TABLE IF NOT EXISTS operation (
 		operation_key TEXT PRIMARY KEY,
@@ -191,10 +185,15 @@ const schema = `
 	CREATE UNIQUE INDEX IF NOT EXISTS created_artefact ON operation(artefact) WHERE kind IN ('create', 'attach');
 	CREATE INDEX IF NOT EXISTS catalogue_entry ON operation(artefact, version)
 		WHERE state = 'committed' AND artefact IS NOT NULL;
+	CREATE TRIGGER IF NOT EXISTS catalogue_changed AFTER UPDATE OF receipt ON operation
+	WHEN NEW.state = 'committed' AND OLD.state <> NEW.state AND NEW.artefact IS NOT NULL BEGIN
+		UPDATE store SET catalogue_revision = lower(hex(randomblob(32)));
+	END;
 	CREATE INDEX IF NOT EXISTS published_version ON operation(artefact, version)
 		WHERE kind = 'publish' AND state = 'committed';
 	CREATE INDEX IF NOT EXISTS operation_scope ON operation(session_id, consumer_id, operation_key);
 	CREATE INDEX IF NOT EXISTS operation_session ON operation(session_id, operation_key);
+	CREATE INDEX IF NOT EXISTS committed_session ON operation(session_id, operation_key) WHERE state = 'committed';
 	CREATE INDEX IF NOT EXISTS publication_scope ON operation(session_id, consumer_id, operation_key)
 		WHERE kind = 'publish';
 	CREATE INDEX IF NOT EXISTS publication_status ON operation(session_id, consumer_id, status, operation_key)
@@ -320,15 +319,20 @@ export class SqlitePublications {
 		return this.#session.database;
 	}
 	readonly #storageId: string;
-	readonly #limits: StorageModelLimits;
+	readonly #limits: FileInputLimits;
 
-	constructor(database: Connection, identity: StorageIdentity, limits = DEFAULT_STORAGE_MODEL_LIMITS) {
+	constructor(database: Connection, identity: StorageIdentity, limits = DEFAULT_FILE_INPUT_LIMITS, initialise = true) {
 		this.#session = { state: "active", database };
 		this.#storageId = decodeStorageIdentity(identity).storageId;
 		this.#limits = limits;
 		this.#transaction("write", () => {
-			database.exec(schema);
-			database.prepare("INSERT INTO store(id) VALUES (?) ON CONFLICT(singleton) DO NOTHING").run(this.#storageId);
+			if (!database.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+				if (!initialise) {
+					invalid("The publication database is empty");
+				}
+				database.exec(schema);
+				database.prepare("INSERT INTO store(id) VALUES (?)").run(this.#storageId);
+			}
 			if (database.prepare("SELECT id FROM store").get()?.["id"] !== this.#storageId) {
 				invalid("The database belongs to another store");
 			}
@@ -422,8 +426,7 @@ export class SqlitePublications {
 	}
 
 	#decodeCopy(value: unknown): CopyAttachmentRecord {
-		const { files, versionBytes } = this.#limits;
-		return decodeCopyAttachmentRecord(value, undefined, { files, versionBytes });
+		return decodeCopyAttachmentRecord(value, undefined, this.#limits);
 	}
 
 	#creation(source: BindingSnapshot | ArtefactId): Creation | undefined {
@@ -507,13 +510,51 @@ export class SqlitePublications {
 
 	#checkedReceipt(row: Row): Receipt {
 		const record = this.#decode(row);
+		if (record.kind === "publish" && record.state === "committed") {
+			this.#history(committed(record));
+		}
+		if (record.kind === "checkout" && record.state === "reserved") {
+			this.#requireCheckoutSource(record);
+		}
 		if (record.kind === "attach" && record.state === "reserved") {
 			this.#requireAttachmentSource(record);
 		}
 		return record;
 	}
 
+	bindingCreation(sessionId: string, binding: BindingId): Creation | undefined {
+		parsePublicationScope({ sessionId, consumerId: "recovery" });
+		if (!parseIdentifier("binding", binding).ok) {
+			throw new InputValidationError("Invalid binding identifier");
+		}
+		const row = this.#database
+			.prepare(`
+				SELECT operation_key, receipt, checksum FROM operation
+				WHERE kind IN ('create', 'attach') AND binding = ? AND session_id = ? AND state = 'committed'
+			`)
+			.get(binding, sessionId);
+		if (!row) {
+			return undefined;
+		}
+		const record = this.#checkedReceipt(row);
+		return record.kind === "create" || isCopyAttachment(record) ? record : undefined;
+	}
+
+	bindingChanges(sessionId: string, limit: number, after?: string): Page<BindingChange> {
+		return this.#receiptPage(limit, after, { sessionId }, "committed", bindingChange);
+	}
+
 	receipts(limit: number, after?: string, scope?: ReceiptScope): Page<StoredReceipt> {
+		return this.#receiptPage(limit, after, scope, "all", (record, bytes) => ({ record, bytes }));
+	}
+
+	#receiptPage<Item>(
+		limit: number,
+		after: string | undefined,
+		scope: ReceiptScope | undefined,
+		selection: "all" | "committed",
+		project: (record: Receipt, bytes: number) => Item,
+	): Page<Item> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
 			throw new InputValidationError("Invalid receipt page limit");
 		}
@@ -531,6 +572,9 @@ export class SqlitePublications {
 			conditions.push("consumer_id = ?");
 			parameters.push(filter.consumerId);
 		}
+		if (selection === "committed") {
+			conditions.push("state = 'committed'");
+		}
 		const rows = this.#database
 			.prepare(`
 				SELECT operation_key, receipt, checksum, octet_length(receipt) AS bytes FROM operation
@@ -538,17 +582,19 @@ export class SqlitePublications {
 				ORDER BY operation_key LIMIT ?
 			`)
 			.iterate(...parameters, limit + 1);
-		const items: StoredReceipt[] = [];
+		const items: Item[] = [];
+		let last: OperationKey | undefined = undefined;
 		for (const row of rows) {
-			const last = items.at(-1);
 			if (items.length === limit && last) {
-				return { items, nextCursor: operationKeyDigest(last.record.operation) };
+				return { items, nextCursor: operationKeyDigest(last) };
 			}
 			const { bytes } = row;
 			if (typeof bytes !== "number") {
 				return invalid("Missing operation receipt size");
 			}
-			items.push({ record: this.#checkedReceipt(row), bytes });
+			const record = this.#checkedReceipt(row);
+			last = record.operation;
+			items.push(project(record, bytes));
 		}
 		return { items };
 	}
@@ -847,12 +893,18 @@ export class SqlitePublications {
 			if (this.#allocationUsed(record.result.binding)) {
 				throw new BindingCheckoutConflictError("binding");
 			}
-			if (!this.version(record.request.ref)) {
-				return invalid("Checkout requires a committed source version");
-			}
+			this.#requireCheckoutSource(record);
 			this.#insert(record);
 			return record;
 		});
+	}
+
+	#requireCheckoutSource(record: BindingCheckoutRecord): void {
+		const target = this.#committedVersion(record.request.ref);
+		if (!target) {
+			return invalid("Checkout requires a committed source version");
+		}
+		this.#history(target);
 	}
 
 	#current(expected: StoredPublicationRecord): StoredPublicationRecord {
@@ -890,7 +942,7 @@ export class SqlitePublications {
 	#requireInventory(inventory: Pick<VersionInfo, "files" | "sha256">): void {
 		const captured = parseCaptureInventory(
 			inventory.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
-			{ files: this.#limits.files, versionBytes: this.#limits.versionBytes },
+			this.#limits,
 		);
 		if (captured.digest !== inventory.sha256 || !captured.files.some((file) => file.path === "index.html")) {
 			invalid("The publication requires index.html and a matching inventory digest");
@@ -931,39 +983,48 @@ export class SqlitePublications {
 	}
 
 	commit(capture: Captured, authority: Pick<PublicationGate, "eligible" | "validate">): Committed {
-		const result = this.#transaction("publish", () => {
-			const record = this.#current(capture);
-			if (record.state === "committed") {
-				return committed(record);
+		let conflict: PublicationConflictError | undefined = undefined;
+		try {
+			const result = this.#transaction("publish", () => {
+				const record = this.#current(capture);
+				if (record.state === "committed") {
+					return committed(record);
+				}
+				if (record.state !== "capturing") {
+					throw new PublicationConflictError("operation");
+				}
+				const head = this.head(record.binding.artefactId);
+				if (!publicationFollowsHead(record, head?.ref.version)) {
+					conflict = new PublicationConflictError("head");
+					this.#replace(record, failed(record, "conflict"));
+					return conflict;
+				}
+				if (!head) {
+					requireCreation(record, this.#creation(record.binding));
+				}
+				const expectedAppData = record.draftSource?.request.appData ?? record.requestedAppData ?? head?.appData;
+				if (record.result.version.appData !== expectedAppData) {
+					return invalid("Reserved application data access disagrees with the request or its base version");
+				}
+				if (this.#advanced(record.binding, authority)) {
+					throw new PublicationConflictError("generation");
+				}
+				const current = authority.validate(record.origin);
+				if (!current || !isDeepStrictEqual(record.binding, decodeBindingSnapshot(current))) {
+					throw new PublicationConflictError("generation");
+				}
+				return committed(this.#replace(record, { ...record, state: "committed" }));
+			});
+			if (result instanceof PublicationConflictError) {
+				throw result;
 			}
-			if (record.state !== "capturing") {
-				throw new PublicationConflictError("operation");
+			return result;
+		} catch (error) {
+			if (conflict !== undefined && error !== conflict) {
+				throw new PublicationFailurePersistenceError(conflict, error);
 			}
-			const head = this.head(record.binding.artefactId);
-			if (!publicationFollowsHead(record, head?.ref.version)) {
-				this.#replace(record, failed(record, "conflict"));
-				return new PublicationConflictError("head");
-			}
-			if (!head) {
-				requireCreation(record, this.#creation(record.binding));
-			}
-			const expectedAppData = record.draftSource?.request.appData ?? record.requestedAppData ?? head?.appData;
-			if (record.result.version.appData !== expectedAppData) {
-				return invalid("Reserved application data access disagrees with the request or its base version");
-			}
-			if (this.#advanced(record.binding, authority)) {
-				throw new PublicationConflictError("generation");
-			}
-			const current = authority.validate(record.origin);
-			if (!current || !isDeepStrictEqual(record.binding, decodeBindingSnapshot(current))) {
-				throw new PublicationConflictError("generation");
-			}
-			return committed(this.#replace(record, { ...record, state: "committed" }));
-		});
-		if (result instanceof PublicationConflictError) {
-			throw result;
+			throw error;
 		}
-		return result;
 	}
 
 	#advanced(binding: BindingSnapshot, authority: Pick<PublicationGate, "eligible">): boolean {
@@ -979,7 +1040,7 @@ export class SqlitePublications {
 			`)
 			.iterate(binding.id, binding.generation, after);
 		for (const row of advances) {
-			const record = this.#decode(row);
+			const record = this.#checkedReceipt(row);
 			if (record.kind === "create" || record.kind === "attach") {
 				invalid("Binding creation cannot consume a generation");
 			}
@@ -1102,21 +1163,32 @@ export class SqlitePublications {
 
 	#publishedReference(record: Committed, head: VersionRef): PublishedReference {
 		const { ref } = record.result.version;
+		const { previousRef, first } = this.#history(record);
+		return {
+			version: record.result.version,
+			publication: { operation: record.operation, requestDigest: record.requestDigest, ref },
+			initialArtefact: first,
+			head,
+			previousRef,
+		};
+	}
+
+	#history(record: Committed) {
+		const { ref } = record.result.version;
 		const [previousRef] = this.earlierReferences(ref.artefactId, ref.version - 1, 1);
 		if (!publicationFollowsHead(record, previousRef?.version)) {
 			return invalid("The publication base disagrees with its preceding committed version");
+		}
+		const requested = record.draftSource?.request.appData ?? record.requestedAppData;
+		const inherited = previousRef && this.#committedVersion(previousRef)?.result.version.appData;
+		if (record.result.version.appData !== (requested ?? inherited)) {
+			return invalid("Application data access disagrees with the request or its base version");
 		}
 		const first = previousRef ? this.#firstInOrder(ref.artefactId, "ASC") : record;
 		if (!first?.initialArtefact || first.base_version !== undefined) {
 			return invalid("The publication history requires a creation record and a head");
 		}
-		return {
-			version: record.result.version,
-			publication: { operation: record.operation, requestDigest: record.requestDigest, ref },
-			initialArtefact: first.initialArtefact,
-			head,
-			previousRef,
-		};
+		return { previousRef, first: first.initialArtefact };
 	}
 
 	earlierReferences(artefactId: ArtefactId, throughVersion: number, limit: number): readonly VersionRef[] {
@@ -1134,7 +1206,15 @@ export class SqlitePublications {
 		return Array.from(rows, (row) => committed(this.#publication(row)).result.version.ref);
 	}
 
-	catalogue(limit: number, after?: string): Page<CatalogueEntry> {
+	catalogueGeneration(): string {
+		const revision = this.#database.prepare("SELECT catalogue_revision FROM store").get()?.["catalogue_revision"];
+		if (typeof revision !== "string" || !/^[a-f\d]{64}$/u.test(revision)) {
+			return invalid("Missing or invalid catalogue revision");
+		}
+		return revision;
+	}
+
+	catalogue(limit: number, after?: string, anchor: "inclusive" | "exclusive" = "exclusive"): Page<CatalogueEntry> {
 		PublicationPage.input({ limit });
 		if (after !== undefined && !parseIdentifier("artefact", after).ok) {
 			throw new InputValidationError("Invalid catalogue continuation");
@@ -1143,7 +1223,7 @@ export class SqlitePublications {
 			const rows = this.#database
 				.prepare(`
 				SELECT artefact, count(version) AS versions FROM operation
-				WHERE state = 'committed' AND artefact > ?
+				WHERE state = 'committed' AND artefact ${anchor === "inclusive" ? ">=" : ">"} ?
 				GROUP BY artefact ORDER BY artefact LIMIT ?
 			`)
 				.all(after ?? "", limit + 1);
@@ -1175,6 +1255,14 @@ export class SqlitePublications {
 		return { id, initialArtefact, head: version, versionCount };
 	}
 
+	#listedPublication(row: Row): StoredPublicationRecord {
+		const record = this.#checkedReceipt(row);
+		if (record.kind !== "publish") {
+			return invalid("Expected a publication");
+		}
+		return record;
+	}
+
 	operations(scopeValue: unknown, filter: unknown): Page<PublicationOperation> {
 		const scope = parsePublicationScope(scopeValue);
 		const page = new PublicationPage(this.#storageId, scope, filter);
@@ -1200,7 +1288,7 @@ export class SqlitePublications {
 				`)
 						.all(...parameters, after, count)
 						.map((row) => {
-							const record = this.#publication(row);
+							const record = this.#listedPublication(row);
 							const operation =
 								record.state === "committed" ? committedOperation(record, record.result) : uncommittedOperation(record);
 							return { key: operationKeyDigest(record.operation), operation };
@@ -1223,7 +1311,7 @@ export class SqlitePublications {
 				ORDER BY version LIMIT ?
 			`)
 						.all(page.artefactId, after, count)
-						.map((row) => committed(this.#publication(row)).result.version),
+						.map((row) => committed(this.#listedPublication(row)).result.version),
 			),
 		);
 	}

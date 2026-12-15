@@ -16,7 +16,7 @@ export function startPublicationOwner(
 			stdio: ["ignore", "ignore", "inherit", "ipc"],
 		}),
 	);
-	const exit = once(child, "exit");
+	const exit: Promise<readonly unknown[]> = once(child, "exit");
 	const queue: unknown[] = [];
 	const waiters: ((value: unknown) => void)[] = [];
 	child.on("message", (value: unknown) => {
@@ -35,7 +35,13 @@ export function startPublicationOwner(
 			}
 			const waiter = Promise.withResolvers<unknown>();
 			waiters.push(waiter.resolve);
-			return waiter.promise;
+			return Promise.race([
+				waiter.promise,
+				(async () => {
+					const [code, signal] = await exit;
+					throw new Error(`Publication owner exited before replying (code ${String(code)}, signal ${String(signal)})`);
+				})(),
+			]);
 		},
 		stop: async () => {
 			await stopOwner(child, exit);

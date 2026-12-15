@@ -15,6 +15,7 @@ import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelopes.ts";
 import { allocation } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
+import { allocateReference } from "./retained-reference-fixtures.ts";
 import { withEnvelopeFixture } from "./version-envelope-fixtures.ts";
 
 interface Owner {
@@ -42,6 +43,9 @@ function startOwner(root: StoreRoot, operation: OperationKey, phase: string): Ow
 		),
 	);
 	const exited = exitInfo(child);
+	const unexpectedExit = async (): Promise<never> => {
+		throw new Error("The installer exited before reporting its progress", { cause: await exited });
+	};
 	const queue: unknown[] = [];
 	const waiters: ((value: unknown) => void)[] = [];
 	child.on("message", (value: unknown) => {
@@ -61,7 +65,7 @@ function startOwner(root: StoreRoot, operation: OperationKey, phase: string): Ow
 			}
 			const waiter = Promise.withResolvers<unknown>();
 			waiters.push(waiter.resolve);
-			return waiter.promise;
+			return Promise.race([waiter.promise, unexpectedExit()]);
 		},
 		stop: async () => {
 			if (child.exitCode === null && child.signalCode === null) {
@@ -131,6 +135,7 @@ describe("version envelope process crashes and contention", () => {
 	it("serialises independent process installers under the existing artefact lock", async () => {
 		await withEnvelopeFixture(async ({ root, key, captures, capture, admission }) => {
 			const second = { ...key, operationId: newOperationId() };
+			await allocateReference(root, second, admission);
 			const secondCapture = await captures.create(
 				second,
 				[{ path: "index", content: { kind: "utf8", text: "second" } }],

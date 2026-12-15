@@ -1,17 +1,16 @@
-import { readFile } from "node:fs/promises";
-
 import { describe, expect, it } from "vitest";
 
 import { decodePublicationRecord, ownPublication } from "../../src/domain/publication.ts";
 import type { PublicationRecord } from "../../src/domain/publication.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { Publications } from "../../src/storage/publications.ts";
+import { storedRecord } from "../service/binding-operation-read-fixtures.ts";
+import { observePublications } from "./publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
-function reportRename(mode: string): void {
+function reportCommit(mode: string): void {
 	if (mode === "reported-failure") {
-		throw new Error("Committed rename reported failure");
+		throw new Error("Commit acknowledgement failed");
 	}
 }
 
@@ -23,28 +22,24 @@ describe("publication canonical commitment records", () => {
 				const input = publicationInput();
 				const protocol = new PublicationProtocol();
 				const observed: PublicationRecord[] = [];
-				const publisher = new Publications(
-					root,
-					{
-						eligible: (candidate) => protocol.eligible(candidate),
-						validate: (origin) => protocol.validate(origin),
-						consume: (origin, result) => {
-							protocol.consume(origin, result);
-						},
-						committed: (record) => {
-							observed.push(record);
-						},
+				observePublications(root, {
+					afterCommit: () => {
+						reportCommit(mode);
 					},
-					{
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							reportRename(mode);
-						},
+				});
+				const publisher = new Publications(root, {
+					eligible: (candidate) => protocol.eligible(candidate),
+					validate: (origin) => protocol.validate(origin),
+					consume: (origin, result) => {
+						protocol.consume(origin, result);
 					},
-				);
+					committed: (record) => {
+						observed.push(record);
+					},
+				});
 				const result = await root.run((scope) => publisher.publish(input, scope));
 				const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
-				const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+				const raw = await storedRecord(root, owned.operation);
 				const canonical = decodePublicationRecord(raw, owned.operation, root.modelLimits);
 				expect(observed.length).toBeGreaterThan(0);
 				expect(observed).toStrictEqual(observed.map(() => canonical));

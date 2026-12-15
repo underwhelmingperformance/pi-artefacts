@@ -11,7 +11,6 @@ import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { CaptureCleanupBirthTimeUnavailableError } from "../storage/capture-cleanup-birth-time.ts";
 import { CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
-import { PublicationOperationLimitError } from "../storage/publication-namespace.ts";
 import type { AdmittedCaptureCleanup } from "./authoring-runtime.ts";
 import { confirmCaptureCleanup } from "./capture-cleanup-confirmation.ts";
 
@@ -82,12 +81,6 @@ function failureMessage(error: unknown): string {
 	}
 	if (hasBirthTimeFailure(error)) {
 		return birthTimePrerequisite;
-	}
-	if (error instanceof PublicationOperationLimitError && error.kind === "entries") {
-		return (
-			`The store's operation slot limit (${error.maximum}) leaves no room for capture cleanup. ` +
-			"Ask the host operator to increase the configured limit."
-		);
 	}
 	return "Retired draft COPY capture cleanup could not be completed.";
 }

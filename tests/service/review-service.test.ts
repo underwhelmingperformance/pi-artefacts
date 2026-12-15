@@ -26,12 +26,14 @@ import { ReviewService } from "../../src/service/review-service.ts";
 import type { ReviewAdmission } from "../../src/service/review-service.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { CheckedJsonRecordReader } from "../../src/storage/checked-json-record.ts";
 import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation, binding } from "../domain/storage-model-fixtures.ts";
-import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
+import { CheckoutProtocol, checkoutSource } from "../storage/binding-checkout-fixtures.ts";
+import { removePublication, seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 import {
 	expectedReview,
 	reviewFixture,
@@ -51,6 +53,7 @@ function admissionFor(fixture: ReadonlyDeep<ReviewFixture>, patch: Partial<Revie
 	const owner = { ...fixture.admission.owner, ...patch };
 	return {
 		owner,
+		eligible: fixture.admission.eligible,
 		validate: () => ({
 			...binding,
 			id: owner.bindingId,
@@ -177,7 +180,7 @@ const unpublishedActions = [
 	},
 ];
 
-const lostManifestActions = [
+const lostReceiptActions = [
 	{
 		name: "read",
 		prepare: () => Promise.resolve(),
@@ -400,10 +403,10 @@ describe("private whole-document review service", () => {
 			const paths = root.artefactPaths(allocation.ref.artefactId);
 			await mkdir(paths.directory, { mode: 0o700 });
 			await mkdir(paths.versions, { mode: 0o700 });
-			await mkdir(paths.allocations, { mode: 0o700 });
 			const service = new ReviewService(root);
 			const admission = {
 				owner: { sessionId: "session", workspaceId: "workspace", branchId: "concrete-leaf", bindingId: binding.id },
+				eligible: () => true,
 				validate: () => action.binding,
 			};
 			const inspect = () => root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.inspect()));
@@ -416,19 +419,19 @@ describe("private whole-document review service", () => {
 		});
 	});
 
-	it.each(lostManifestActions)(
-		"rejects $name with a lost manifest and installed-version evidence without recursive locking",
+	it.each(lostReceiptActions)(
+		"rejects $name when an installed version has lost its publication receipt without recursive locking",
 		async (action) => {
 			await withNonRecursiveReviewStore(async (root) => {
 				const fixture = await reviewFixture(root);
 				await action.prepare(fixture);
 				const inspect = () => root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.inspect()));
 				const before = await inspect();
-				await rm(root.artefactPaths(fixture.version.ref.artefactId).manifest);
+				removePublication(root, fixture.version.ref);
 				await expect(action.execute(fixture.service, fixture)).rejects.toStrictEqual(
 					new StorageRecordError(
 						"published reference",
-						new InputValidationError("Missing manifest with version installation evidence"),
+						new InputValidationError("Installed version has no publication reservation"),
 					),
 				);
 				await expect(fixture.service.readDraft(fixture.admission)).resolves.toStrictEqual(
@@ -793,6 +796,39 @@ describe("private whole-document review service", () => {
 		});
 	});
 
+	it("rejects a review after checkout commits before the session observes the new binding", async () => {
+		await withReferenceStore(async (root) => {
+			const source = await checkoutSource(root);
+			const gate = new CheckoutProtocol(source.binding);
+			const { sessionId, anchorEntryId } = source.input.origin;
+			const admission: ReviewAdmission = {
+				owner: {
+					sessionId,
+					branchId: anchorEntryId,
+					workspaceId: source.input.workspaceId,
+					bindingId: source.binding.id,
+				},
+				validate: () => source.binding,
+				eligible: (candidate) => gate.eligible(candidate),
+			};
+			const save = {
+				operationId: newOperationId(),
+				expectedRevision: 0,
+				ref: source.second.version.ref,
+				expectedBindingGeneration: source.binding.generation,
+				userComment: "Private comment",
+			};
+			const service = new ReviewService(root);
+			await root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
+			await expect(service.saveDraft(save, admission)).rejects.toStrictEqual(new ReviewConflictError("binding"));
+			gate.anchor = "sibling-leaf";
+			await expect(service.saveDraft(save, admission)).resolves.toStrictEqual({
+				operationId: save.operationId,
+				revision: 1,
+			});
+		});
+	});
+
 	it("serialises competing saves with independent review CAS without losing the winner", async () => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
@@ -980,11 +1016,16 @@ describe("private whole-document review service", () => {
 			const pending = service.saveDraft(fixture.save, fixture.admission);
 			await staged.promise;
 			const closing = root.close();
-			await expect(root.locks.probe(root.artefactPaths(fixture.version.ref.artefactId).lock)).resolves.toBe("held");
+			const locks = [
+				root.artefactPaths(fixture.version.ref.artefactId).lock,
+				join(root.paths.locks, "operations.lock"),
+			];
+			const probe = () => Promise.all(locks.map((path) => root.locks.probe(path)));
+			const staging = await probe();
 			release.resolve();
 			await expect(pending).resolves.toStrictEqual({ operationId: fixture.save.operationId, revision: 1 });
 			await closing;
-			await expect(root.locks.probe(root.artefactPaths(fixture.version.ref.artefactId).lock)).resolves.toBe("free");
+			expect({ staging, closed: await probe() }).toStrictEqual({ staging: ["held", "held"], closed: ["free", "free"] });
 			const reopened = await StoreRoot.open(root.path);
 			try {
 				await expect(new ReviewService(reopened).readDraft(fixture.admission)).resolves.toStrictEqual({

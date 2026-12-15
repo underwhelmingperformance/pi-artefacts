@@ -2,31 +2,25 @@ import { Buffer } from "node:buffer";
 import { constants } from "node:fs";
 import { basename, join } from "node:path";
 
-import type { BindingSnapshot, OperationOrigin, VersionInfo } from "../api/types.ts";
-import { decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
-import { decodeBindingCreateRecord } from "../domain/binding-create.ts";
+import pMap from "p-map";
+
+import type { BindingId, BindingSnapshot, DraftSnapshot, OperationOrigin, Page } from "../api/types.ts";
 import { bindCaptureCleanupProposal, decodeCaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import type { CaptureCleanupProposal, CaptureCleanupRecord, PendingCaptureCleanup } from "../domain/capture-cleanup.ts";
-import { decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
-import { dataFields, fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
-import { decodeStoredPublicationRecord, PublicationConflictError } from "../domain/publication.ts";
-import type { StoredPublicationRecord } from "../domain/publication.ts";
-import { decodeReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
-import { sameReference } from "../domain/retained-reference.ts";
+import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
-import type { ArtefactManifest, OperationKey } from "../domain/storage-model.ts";
-import type { StoredOperation } from "../domain/stored-operation.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
+import type { BindingChange, StoredOperation } from "../domain/stored-operation.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicFileIo } from "./atomic-file-io.ts";
 import type { AtomicFileHandle, AtomicFileIo } from "./atomic-file-io.ts";
-import { finaliseAtomicText, finaliseReservedAtomicText, readAtomicText, replaceAtomicText } from "./atomic-file.ts";
+import { finaliseAtomicText, finaliseReservedAtomicText, readAtomicText } from "./atomic-file.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { ManagedDirectoryIo } from "./managed-descendants.ts";
-import { PublicationCommitReads, publicationCommitVersionDigest } from "./publication-commit.ts";
 import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
 import { checkTreeCancellation } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
@@ -82,23 +76,17 @@ interface CaptureCleanupCommit {
 }
 
 export interface PublicationOperationLimits {
-	readonly entries: number;
 	readonly recordBytes: number;
 }
 
 export const DEFAULT_PUBLICATION_OPERATION_LIMITS: PublicationOperationLimits = Object.freeze({
-	entries: 4096,
 	recordBytes: 1_048_576,
 });
 
 export function parsePublicationOperationLimits(value: unknown): PublicationOperationLimits {
-	const fields = fixedDataFields(value, [["entries", "recordBytes"]]);
-	const entries = fields.get("entries");
+	const fields = fixedDataFields(value, [["recordBytes"]]);
 	const recordBytes = fields.get("recordBytes");
 	if (
-		typeof entries !== "number" ||
-		!Number.isSafeInteger(entries) ||
-		entries < 3 ||
 		typeof recordBytes !== "number" ||
 		!Number.isSafeInteger(recordBytes) ||
 		recordBytes === Number.MAX_SAFE_INTEGER ||
@@ -106,7 +94,7 @@ export function parsePublicationOperationLimits(value: unknown): PublicationOper
 	) {
 		throw new InputValidationError("Invalid publication operation limits");
 	}
-	return { entries, recordBytes };
+	return { recordBytes };
 }
 
 export class PublicationOperationMissingError extends Error {
@@ -120,17 +108,6 @@ export class PublicationPartialOperationError extends Error {
 	override readonly name = "PublicationPartialOperationError";
 	constructor() {
 		super("Unreserved operation content is preserved and cannot be adopted");
-	}
-}
-
-export class PublicationOperationLimitError extends Error {
-	override readonly name = "PublicationOperationLimitError";
-	readonly kind: "entries" | "recordBytes";
-	readonly maximum: number;
-	constructor(kind: PublicationOperationLimitError["kind"], maximum: number, options?: Readonly<ErrorOptions>) {
-		super("Publication operation capacity is full", options);
-		this.kind = kind;
-		this.maximum = maximum;
 	}
 }
 
@@ -196,6 +173,18 @@ function isStorageRecordError(value: unknown): value is StorageRecordError {
 	}
 }
 
+async function visitPages<Item>(
+	read: (cursor?: string) => Promise<Page<Item>>,
+	visit: (item: Item) => void | Promise<void>,
+	cursor?: string,
+): Promise<void> {
+	const page = await read(cursor);
+	await pMap(page.items, visit, { concurrency: 1 });
+	if (page.nextCursor !== undefined) {
+		await visitPages(read, visit, page.nextCursor);
+	}
+}
+
 /** Read under the operation lock or namespace fence; mutate only under the common namespace fence. */
 export class PublicationNamespace {
 	readonly #root: StoreRoot;
@@ -219,46 +208,117 @@ export class PublicationNamespace {
 		return ancestor.child("operations", false, beforeIo);
 	}
 
-	async admit(operation: OperationKey): Promise<void> {
-		const directory = await this.directory();
-		const names = await directory.names(this.#limits.entries);
+	async admit(operation: OperationKey, scope: LockScope, conflict: () => Error): Promise<void> {
+		const check = () => scope.signal?.throwIfAborted();
+		const directory = await this.directory(check);
 		const digest = operationKeyDigest(operation);
-		if (names.includes(`${digest}.capture`) || names.includes(captureCleanupCompletionName(digest))) {
+		const names = [`${digest}.json`, `${digest}.capture`, captureCleanupCompletionName(digest)];
+		const existing = await mapDrained(names, (name) => directory.contains(name, check));
+		if (existing[0] === true && (await this.#readNamedRecord(directory, `${digest}.json`, operation, scope.signal))) {
+			throw conflict();
+		}
+		if (existing.includes(true)) {
 			throw new PublicationPartialOperationError();
 		}
-		this.#checkCapacity(names, digest);
 	}
 
-	#checkCapacity(names: readonly string[], digest: string, ownStagingName?: string): void {
-		const roots = new Set<string>([digest]);
-		const companionRoots = new Set<string>();
-		let additionalEntries = 0;
-		for (const name of names) {
-			if (name === ownStagingName) {
-				continue;
-			}
-			const match = /^(?<digest>[a-f\d]{64})\.(?<type>json|capture)$/u.exec(name);
-			const completion = captureCleanupCompletionDigest(name);
-			const root = match?.groups?.["digest"] ?? completion;
-			if (root === undefined) {
-				additionalEntries += 1;
-				continue;
-			}
-			roots.add(root);
-			if (completion !== undefined || match?.groups?.["type"] === "capture") {
-				// A reserve and a capture at the same digest cannot share the operation's companion slot.
-				additionalEntries += Number(companionRoots.has(root));
-				companionRoots.add(root);
-			}
+	async read(operation: OperationKey, scope: LockScope): Promise<StoredOperation | undefined> {
+		const receipt = await this.#root.publications(scope).read(operation);
+		if (receipt) {
+			this.#verifyDraft(receipt);
+			return receipt;
 		}
-		// One shared sibling-temp slot is sufficient because record replacements use the common fence.
-		if (roots.size * 2 + additionalEntries + 1 > this.#limits.entries) {
-			throw new PublicationOperationLimitError("entries", this.#limits.entries);
+		// Cleanup must recover an exact intent even if cancellation arrived during the locked target read.
+		return this.readName(basename(this.#root.operationPaths(operation).record), operation);
+	}
+
+	#verifyDraft(record: StoredOperation): void {
+		if (record.kind === "create" || record.kind === "attach" || record.kind === "checkout") {
+			this.#verifyDraftDirectory(record.result.binding.draft);
 		}
 	}
 
-	read(operation: OperationKey, signal?: Readonly<AbortSignal>): Promise<StoredOperation | undefined> {
-		return this.readName(basename(this.#root.operationPaths(operation).record), operation, signal);
+	#verifyDraftDirectory(draft: DraftSnapshot | undefined): void {
+		if (!draft || draft.directory !== join(this.#root.paths.drafts, draft.id, "files")) {
+			throw new StorageRecordError(
+				"binding operation",
+				new InputValidationError("Reserved draft path disagrees with its store"),
+			);
+		}
+	}
+
+	async bindingCreation(scope: LockScope, sessionId: string, id: BindingId) {
+		const creation = await this.#root.publications(scope).bindingCreation(sessionId, id);
+		scope.signal?.throwIfAborted();
+		if (creation) {
+			this.#verifyDraft(creation);
+		}
+		return creation;
+	}
+
+	async bindingChanges(scope: LockScope, sessionId: string): Promise<readonly BindingChange[]> {
+		const db = this.#root.publications(scope);
+		const changes: BindingChange[] = [];
+		await visitPages(
+			(cursor) => db.bindingChanges(sessionId, 100, cursor),
+			(change) => {
+				scope.signal?.throwIfAborted();
+				if (change.kind !== "publish") {
+					this.#verifyDraftDirectory(change.binding.draft);
+				}
+				changes.push(change);
+			},
+		);
+		return changes;
+	}
+
+	async visitAuthoring(
+		scope: LockScope,
+		filter: { readonly sessionId: string; readonly consumerId?: string },
+		visit: (record: Exclude<StoredOperation, CaptureCleanupRecord>) => void,
+	): Promise<void> {
+		const db = this.#root.publications(scope);
+		await visitPages(
+			(cursor) => db.receipts(100, cursor, filter),
+			(item) => {
+				scope.signal?.throwIfAborted();
+				this.#verifyDraft(item.record);
+				visit(item.record);
+			},
+		);
+	}
+
+	async visitReceipts(
+		scope: LockScope,
+		visit: (entry: { readonly record: StoredOperation; readonly bytes: number }) => Promise<void> | void,
+	): Promise<void> {
+		const db = this.#root.publications(scope);
+		await visitPages(
+			(cursor) => db.receipts(100, cursor),
+			async (item) => {
+				scope.signal?.throwIfAborted();
+				this.#verifyDraft(item.record);
+				await visit(item);
+			},
+		);
+		const directory = await this.directory(() => scope.signal?.throwIfAborted());
+		await directory.inspectEntries(
+			Number.MAX_SAFE_INTEGER,
+			async (name) => {
+				if (!/^[a-f\d]{64}\.json$/u.test(name)) {
+					return;
+				}
+				const item = await this.#readNamedRecord(directory, name, undefined, scope.signal);
+				if (!item) {
+					throw new PublicationOperationMissingError();
+				}
+				if (await db.read(item.record.operation)) {
+					throw new StorageRecordError("capture cleanup", new InputValidationError("Duplicate operation identity"));
+				}
+				await visit(item);
+			},
+			scope.signal,
+		);
 	}
 
 	async readName(
@@ -273,13 +333,6 @@ export class PublicationNamespace {
 			});
 		const stored = await this.#readNamedRecord(await this.directory(beforeIo), name, expected, signal);
 		return stored?.record;
-	}
-
-	async readNamedRecord(
-		name: string,
-		expected?: OperationKey,
-	): Promise<{ readonly record: StoredOperation; readonly bytes: number } | undefined> {
-		return this.#readNamedRecord(await this.directory(), name, expected);
 	}
 
 	async #readNamedRecord(
@@ -309,30 +362,9 @@ export class PublicationNamespace {
 		}
 		try {
 			const value: unknown = JSON.parse(stored.text);
-			const kind = dataFields(value).get("kind");
-			let record: StoredOperation | undefined = undefined;
-			if (kind === "create") {
-				record = decodeBindingCreateRecord(value, expected);
-			} else if (kind === "checkout") {
-				record = decodeBindingCheckoutRecord(value, expected);
-			} else if (kind === "attach") {
-				record =
-					dataFields(dataFields(value).get("request")).get("mode") === "copy"
-						? decodeCopyAttachmentRecord(value, expected, this.#root.fileLimits)
-						: decodeReferenceAttachmentRecord(value, expected);
-			} else if (kind === "capture-cleanup") {
-				record = decodeCaptureCleanupRecord(value, expected, this.#root.fileLimits);
-			} else {
-				record = decodeStoredPublicationRecord(value, expected, this.#root.modelLimits);
-			}
+			const record = decodeCaptureCleanupRecord(value, expected, this.#root.fileLimits);
 			if (basename(this.#root.operationPaths(record.operation).record) !== name) {
 				throw new InputValidationError("Operation filename disagrees with scope");
-			}
-			if (
-				(record.kind === "create" || record.kind === "attach" || record.kind === "checkout") &&
-				record.result.binding.draft.directory !== join(this.#root.paths.drafts, record.result.binding.draft.id, "files")
-			) {
-				throw new InputValidationError("Reserved draft path disagrees with its store");
 			}
 			return { record, bytes: stored.bytes };
 		} catch (error) {
@@ -343,46 +375,14 @@ export class PublicationNamespace {
 		}
 	}
 
-	/** Check an exact manifest member against the canonical writer's record without taking another lock. */
-	async requirePublicationMember(
-		manifest: ArtefactManifest,
-		version: VersionInfo,
-		scope: LockScope,
-		requireAdmission?: () => void,
-	): Promise<void> {
-		const member = manifest.publications.find((entry) => sameReference(entry.ref, version.ref));
-		if (!member) {
-			throw new StorageRecordError("publication commit", new InputValidationError("Missing publication evidence"));
-		}
-		const directory = this.#root.managedDirectory("operations", this.#directoryIo);
-		const record = await this.#publication(member.operation, async (name, expected) => {
-			const stored = await this.#readNamedRecord(directory, name, expected, scope.signal, requireAdmission);
-			return stored?.record;
-		});
-		PublicationCommitReads.prove(record, {
-			requestDigest: member.requestDigest,
-			versionDigest: publicationCommitVersionDigest(version),
-		});
-	}
-
-	/** Keep the namespace fence acquired until the final commit uses these original operation facts. */
-	async committedPredecessors(
-		binding: BindingSnapshot,
-		operation: OperationKey,
-		scope: LockScope,
-	): Promise<readonly CommittedPredecessor[]> {
-		return this.#committedAdvances(await this.directory(), binding, scope, { exclude: operationKeyDigest(operation) });
-	}
-
 	/** Use exact-generation evidence under the canonical writer fence. Only removal may try a data fence without waiting. */
-	async withCommittedBindingAdvances(
+	async withCommittedBindingAdvances<Value>(
 		binding: BindingSnapshot,
 		admission: LockScope,
-		use: (advances: readonly CommittedPredecessor[], scope: LockScope) => void | Promise<void>,
+		use: (advances: readonly CommittedPredecessor[], scope: LockScope) => Value | Promise<Value>,
 		requireAdmission?: () => void,
 		onReleaseFailure?: (error: Readonly<Error>) => void,
-	): Promise<void> {
-		const directory = this.#root.managedDirectory("operations", this.#directoryIo);
+	): Promise<Value> {
 		const locks = this.#root.managedDirectory("locks");
 		const path = join(locks.path, "operations.lock");
 		const verify = await locks.file("operations.lock", requireAdmission);
@@ -395,10 +395,17 @@ export class PublicationNamespace {
 					await verify?.();
 					requireAdmission?.();
 					this.#root.verifyHeldManagedLock(path, lock);
-					const advances = await this.#committedAdvances(directory, binding, scope, {
-						consumer: scope,
-						...(requireAdmission === undefined ? {} : { requireAdmission }),
+					const advances: CommittedPredecessor[] = [];
+					const db = this.#root.publications(scope);
+					const read = (cursor?: string) => {
+						requireAdmission?.();
+						scope.signal?.throwIfAborted();
+						return db.committedPredecessors(binding, 100, cursor);
+					};
+					await visitPages(read, (advance) => {
+						advances.push(advance);
 					});
+					requireAdmission?.();
 					scope.signal?.throwIfAborted();
 					return use(advances, scope);
 				}, admission.signal),
@@ -421,78 +428,7 @@ export class PublicationNamespace {
 		if (work.status === "rejected") {
 			throw errorCause(work.reason);
 		}
-	}
-
-	async #committedAdvances(
-		directory: ManagedDirectory,
-		binding: BindingSnapshot,
-		scope: LockScope,
-		{
-			exclude,
-			consumer,
-			requireAdmission,
-		}: {
-			readonly exclude?: string;
-			readonly consumer?: Pick<LockScope, "signal">;
-			readonly requireAdmission?: () => void;
-		},
-	): Promise<readonly CommittedPredecessor[]> {
-		const signal = consumer?.signal;
-		const beforeIo = () => {
-			signal?.throwIfAborted();
-			requireAdmission?.();
-		};
-		beforeIo();
-		const names = await directory.names(this.#limits.entries, consumer === undefined ? undefined : beforeIo);
-		const readName = async (name: string, expected?: OperationKey) => {
-			if (consumer === undefined) {
-				return this.readName(name, expected);
-			}
-			const stored = await this.#readNamedRecord(directory, name, expected, signal, requireAdmission);
-			return stored?.record;
-		};
-		const publications = new PublicationCommitReads(this.#root, (key) => this.#publication(key, readName));
-		const predecessors = await mapDrained(
-			names.filter((entry) => /^[a-f\d]{64}\.json$/u.test(entry)).toSorted(),
-			async (name): Promise<CommittedPredecessor | undefined> => {
-				const record = await readName(name);
-				if (!record) {
-					throw new PublicationOperationMissingError();
-				}
-				if (
-					(record.kind !== "checkout" && record.kind !== "publish") ||
-					(exclude !== undefined && operationKeyDigest(record.operation) === exclude)
-				) {
-					return undefined;
-				}
-				const expected = record.kind === "checkout" ? record.expectedBinding : record.binding;
-				if (expected.id !== binding.id || expected.generation !== binding.generation) {
-					return undefined;
-				}
-				beforeIo();
-				const committed =
-					record.kind === "checkout"
-						? record.state === "committed"
-						: (await publications.read(record, scope)) !== undefined;
-				return committed ? structuredClone({ operation: record.operation, origin: record.origin }) : undefined;
-			},
-		);
-		return predecessors.filter((record) => record !== undefined);
-	}
-
-	async #publication(
-		operation: OperationKey,
-		readName: (name: string, expected: OperationKey) => Promise<StoredOperation | undefined>,
-	): Promise<StoredPublicationRecord> {
-		const name = basename(this.#root.operationPaths(operation).record);
-		const record = await readName(name, operation);
-		if (!record) {
-			throw new PublicationOperationMissingError();
-		}
-		if (record.kind !== "publish") {
-			throw new PublicationConflictError("operation");
-		}
-		return record;
+		return work.value;
 	}
 
 	async installCaptureCleanup(
@@ -509,8 +445,7 @@ export class PublicationNamespace {
 		const reserve = join(directory.path, reserveName);
 		const stagingName = `${captureCleanupStagePrefix}${digest}${captureCleanupStageSuffix}`;
 		const staging = join(directory.path, stagingName);
-		const names = await directory.names(this.#limits.entries);
-		if (names.includes(basename(capture))) {
+		if (await directory.contains(basename(capture))) {
 			throw new PublicationPartialOperationError();
 		}
 		const options = scope.signal ? { signal: scope.signal } : {};
@@ -540,7 +475,6 @@ export class PublicationNamespace {
 			if (!intent.opened || staged.status !== "found" || staged.text !== JSON.stringify(bound)) {
 				throw new PublicationPartialOperationError();
 			}
-			this.#checkCapacity(names, digest, stagingName);
 			await directory.file(name);
 			await verifyCleanupStage(verifyCompletion, opened);
 			await verifyCleanupStage(verifyStaging, intent.opened);
@@ -550,10 +484,9 @@ export class PublicationNamespace {
 			await directory.verify();
 			return bound;
 		}
-		if (names.includes(reserveName)) {
+		if (await directory.contains(reserveName)) {
 			throw new PublicationPartialOperationError();
 		}
-		this.#checkCapacity(names, digest);
 		await directory.file(name);
 		const io = this.#io ?? nodeAtomicFileIo;
 		const handle = await io.open(
@@ -763,47 +696,6 @@ export class PublicationNamespace {
 				this.#io,
 			),
 		);
-		await directory.verify();
-	}
-
-	prepareWrite(record: StoredPublicationRecord): (scope: LockScope) => Promise<void> {
-		const text = this.#recordText(record);
-		return (scope) => this.#writeText(record.operation, text, scope);
-	}
-
-	async write(
-		record: Exclude<StoredOperation, CaptureCleanupRecord>,
-		scope: LockScope,
-		finalise?: (temporary: string, path: string) => void,
-	): Promise<void> {
-		const text = this.#recordText(record);
-		await this.#writeText(record.operation, text, scope, finalise);
-	}
-
-	#recordText(record: Exclude<StoredOperation, CaptureCleanupRecord>): string {
-		const text = JSON.stringify(record);
-		if (Buffer.byteLength(text) > this.#limits.recordBytes) {
-			throw new PublicationOperationLimitError("recordBytes", this.#limits.recordBytes);
-		}
-		return text;
-	}
-
-	async #writeText(
-		operation: OperationKey,
-		text: string,
-		scope: LockScope,
-		finalise?: (temporary: string, path: string) => void,
-	): Promise<void> {
-		const directory = await this.directory();
-		const name = basename(this.#root.operationPaths(operation).record);
-		const digest = operationKeyDigest(operation);
-		const names = await directory.names(this.#limits.entries);
-		const options = scope.signal ? { signal: scope.signal } : {};
-		this.#checkCapacity(names, digest);
-		await directory.file(name);
-		await (finalise
-			? finaliseAtomicText(directory.path, name, text, finalise, options, this.#io)
-			: replaceAtomicText(directory.path, name, text, options, this.#io));
 		await directory.verify();
 	}
 }

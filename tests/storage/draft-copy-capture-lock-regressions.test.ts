@@ -1,21 +1,25 @@
-import { readFile, readdir, rename, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { readdir, rename } from "node:fs/promises";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import type { CommittedBinding } from "../../src/domain/binding-create.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
-import { decodeCopyAttachmentRecord, ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { CaptureEvidenceError, SealedCaptures, sealedCaptureInfo } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { draftTree, interruptedReservation } from "./binding-create-fixtures.ts";
-import { draftCopyGate, draftCopyRecord, draftCopyRecordIo, draftCopySource } from "./draft-copy-fixtures.ts";
+import {
+	replaceAttachment,
+	observeAttachments,
+	interruptAttachment,
+	attachmentEvidence,
+} from "./attachment-evidence.ts";
+import { draftTree } from "./binding-create-fixtures.ts";
+import { draftCopyGate, draftCopyRecord, draftCopySource } from "./draft-copy-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 function amendmentBarrier(root: StoreRoot, entered: () => void, release: Promise<void>): KernelLockProvider {
@@ -39,7 +43,7 @@ describe("unpublished COPY canonical capture regressions", () => {
 	it("retains the committed receipt before consumption makes the operations directory unavailable", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);
-			const owned = ownDraftCopyAttachment(input, root.identity.storageId);
+
 			const unavailable = `${root.paths.operations}.unavailable`;
 			const consumed: CommittedBinding[] = [];
 			try {
@@ -53,10 +57,7 @@ describe("unpublished COPY canonical capture regressions", () => {
 					}).attachDraft(input, scope),
 				);
 				const outcomes = await Promise.allSettled([pending]);
-				const recordPath = root.operationPaths(owned.operation).record;
-				const unavailableRecord = join(unavailable, basename(recordPath));
-				const raw: unknown = JSON.parse(await readFile(unavailableRecord, "utf8"));
-				const record = decodeCopyAttachmentRecord(raw, owned.operation, root.fileLimits);
+				const record = await draftCopyRecord(root, input);
 				expect({ state: record.state, consumed }).toStrictEqual({ state: "committed", consumed: [record.result] });
 				expect(outcomes).toStrictEqual([{ status: "fulfilled", value: record.result }]);
 			} finally {
@@ -91,7 +92,11 @@ describe("unpublished COPY canonical capture regressions", () => {
 				const canonical = { ...record, capture: inventory };
 				const fence = await root.locks.acquire(join(root.paths.locks, "operations.lock"));
 				try {
-					await fence.run(() => writeFile(paths.record, JSON.stringify(canonical)));
+					await fence.run(() =>
+						Promise.try(() => {
+							replaceAttachment(root, record.operation, canonical);
+						}),
+					);
 				} finally {
 					await fence.close();
 				}
@@ -120,34 +125,43 @@ describe("unpublished COPY canonical capture regressions", () => {
 			const reopened = await StoreRoot.open(root.path, {
 				locks: amendmentBarrier(root, entered.resolve, release.promise),
 			});
-			const writes: number[] = [];
+			const writes: string[] = [];
+			observeAttachments(reopened, {
+				afterReserve: () => {
+					writes.push("reserve");
+				},
+				beforeCapture: () => {
+					writes.push("capture");
+				},
+				afterCommit: () => {
+					writes.push("commit");
+				},
+			});
 			try {
 				const pending = reopened.run((scope) =>
-					new CopyAttachments(reopened, draftCopyGate(), {
-						recordIo: draftCopyRecordIo(reopened, input, () => {
-							writes.push(writes.length + 1);
-							return Promise.resolve();
-						}),
-					}).attachDraft(input, scope),
+					new CopyAttachments(reopened, draftCopyGate()).attachDraft(input, scope),
 				);
 				void Promise.allSettled([pending]);
 				await entered.promise;
 				const record = await draftCopyRecord(root, input);
-				const paths = root.operationPaths(record.operation);
 				const info = sealedCaptureInfo(
 					await root.run((scope) => new SealedCaptures(root).open(record.operation, scope)),
 				);
 				const canonical = { ...record, capture: parseCaptureInventory(info.files, root.fileLimits) };
 				const fence = await root.locks.acquire(join(root.paths.locks, "operations.lock"));
 				try {
-					await fence.run(() => writeFile(paths.record, JSON.stringify(canonical)));
+					await fence.run(() =>
+						Promise.try(() => {
+							replaceAttachment(root, record.operation, canonical);
+						}),
+					);
 				} finally {
 					await fence.close();
 				}
 				release.resolve();
 				await expect(pending).resolves.toStrictEqual(record.result);
 				expect({ writes, record: await draftCopyRecord(root, input) }).toStrictEqual({
-					writes: [1, 2],
+					writes: ["reserve", "commit"],
 					record: { ...canonical, state: "committed" },
 				});
 			} finally {
@@ -160,11 +174,10 @@ describe("unpublished COPY canonical capture regressions", () => {
 	it("rejects a verified seal for the wrong format without amending the readable reservation", async () => {
 		await withReferenceStore(async (root) => {
 			const { input, original } = await draftCopySource(root);
+			const interrupted = interruptAttachment(root, "afterReserve");
 			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, draftCopyGate(), { recordIo: interruptedReservation() }).attachDraft(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+				root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
+			).rejects.toBe(interrupted);
 			const record = await draftCopyRecord(root, input);
 			const paths = root.operationPaths(record.operation);
 			const lock = await root.locks.acquire(paths.lock);
@@ -182,7 +195,7 @@ describe("unpublished COPY canonical capture regressions", () => {
 				await lock.close();
 			}
 			const before = {
-				journal: await readFile(paths.record),
+				journal: attachmentEvidence(root, record.operation),
 				seal: await draftTree(paths.capture),
 				source: await draftTree(join(root.paths.drafts, original.binding.draft.id)),
 			};
@@ -190,7 +203,7 @@ describe("unpublished COPY canonical capture regressions", () => {
 				root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
 			).rejects.toBeInstanceOf(InputValidationError);
 			expect({
-				journal: await readFile(paths.record),
+				journal: attachmentEvidence(root, record.operation),
 				seal: await draftTree(paths.capture),
 				source: await draftTree(join(root.paths.drafts, original.binding.draft.id)),
 			}).toStrictEqual(before);

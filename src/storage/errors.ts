@@ -112,6 +112,16 @@ export function errorCause(value: unknown): Error {
 	return Error.isError(value) ? value : new Error("Non-error thrown by filesystem operation", { cause: value });
 }
 
+export class PublicationFailurePersistenceError extends AggregateError {
+	override readonly name = "PublicationFailurePersistenceError";
+	constructor(primaryFailure: unknown, writeFailure: unknown) {
+		const primary = errorCause(primaryFailure);
+		super([primary, errorCause(writeFailure)], "Publication failed and its terminal outcome could not be confirmed", {
+			cause: primary,
+		});
+	}
+}
+
 export class NativeLockUnavailableError extends Error {
 	override readonly name = "NativeLockUnavailableError";
 	override readonly cause: Error;

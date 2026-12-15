@@ -34,7 +34,6 @@ import {
 	checkPermanentReferenceClaim,
 	checkUnlistedReferenceMetadata,
 	readPermanentReferenceClaim,
-	readReferenceManifest,
 } from "./retained-reference-metadata.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -106,14 +105,16 @@ export class RetainedReferences {
 				this.#root,
 				(scope) =>
 					withReferenceMethods(
+						this.#root,
 						scope,
 						(invoke): ReferenceFence =>
 							Object.freeze({
 								retainPublished: (input: unknown, requireAuthority?: () => void) =>
-									invoke(() => this.#retainPublished(input, scope, requireAuthority)),
-								retainPendingPublication: (input: unknown) => invoke(() => this.#retainPending(input, scope)),
-								inspect: () => invoke(() => this.#inspect(scope)),
-								tombstoneUnretained: (ref: unknown) => invoke(() => this.#tombstone(ref, scope)),
+									invoke((methodScope) => this.#retainPublished(input, methodScope, requireAuthority)),
+								retainPendingPublication: (input: unknown) =>
+									invoke((methodScope) => this.#retainPending(input, methodScope)),
+								inspect: () => invoke((methodScope) => this.#inspect(methodScope)),
+								tombstoneUnretained: (ref: unknown) => invoke((methodScope) => this.#tombstone(ref, methodScope)),
 							}),
 						use,
 					),
@@ -269,8 +270,7 @@ export class RetainedReferences {
 		}
 		await assertNoActiveUses(this.#root, ref, scope, this.#activeUseLimits);
 		const claim = await readPermanentReferenceClaim(this.#root, ref, scope);
-		const manifest = await readReferenceManifest(this.#root, ref, scope);
-		if (manifest?.versions.some((entry) => sameReference(entry.ref, ref)) === true) {
+		if (await this.#root.publications(scope).publishedReference(ref)) {
 			throw new ReferenceProtectionError("published", ref);
 		}
 		if (state.references.records.some((entry) => sameReference(entry.target.ref, ref))) {

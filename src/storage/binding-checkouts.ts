@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type { BindingSnapshot, OperationOrigin } from "../api/types.ts";
 import {
@@ -13,14 +14,12 @@ import { draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { decodeBindingSnapshot, operationKeyDigest } from "../domain/storage-model.ts";
-import { isAtomicFileFailure } from "./atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
-import { errorCause, LockCancelledError } from "./errors.ts";
+import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
-import { ManagedDirectory } from "./managed-descendants.ts";
+import { acquireManagedLock } from "./managed-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	parsePublicationOperationLimits,
@@ -28,11 +27,13 @@ import {
 	PublicationOperationMissingError,
 } from "./publication-namespace.ts";
 import type { CommittedPredecessor, PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
-import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
+import { withClosedHandle } from "./sealed-tree-io.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface BindingCheckoutGate {
+	readonly revision?: number;
+	readonly beforeCommit?: () => void;
 	/** Original branch eligibility, independent of the predecessor's current generation. */
 	readonly eligible: (candidate: CommittedPredecessor) => boolean;
 	/** Actual active membership, current session/workspace and runtime lifetime, checked synchronously without mutation. */
@@ -45,7 +46,6 @@ export interface BindingCheckoutOptions {
 	readonly operationLimits?: PublicationOperationLimits;
 	readonly recordIo?: AtomicFileIo;
 	readonly drafts?: DraftsOptions;
-	readonly rename?: (temporary: string, path: string) => void;
 }
 
 class BindingCheckoutRecoveryError extends AggregateError {
@@ -63,13 +63,6 @@ function matchesCheckout(input: BindingCheckoutInput, record: StoredOperation): 
 		record.kind === "checkout" &&
 		record.requestDigest === input.requestDigest &&
 		record.workspaceId === input.workspaceId
-	);
-}
-
-function sameReservation(previous: BindingCheckoutRecord, current: BindingCheckoutRecord): boolean {
-	return (
-		!(previous.state === "committed" && current.state === "reserved") &&
-		JSON.stringify({ ...current, state: previous.state }) === JSON.stringify(previous)
 	);
 }
 
@@ -92,179 +85,147 @@ export class BindingCheckouts {
 
 	checkout(value: unknown, admission: LockScope): Promise<BindingCheckoutRecord> {
 		const input = ownBindingCheckout(value, this.#root.identity.storageId);
-		const known: { record?: BindingCheckoutRecord } = {};
-		const operation = async (): Promise<BindingCheckoutRecord> => {
-			const recovery: {
-				record?: BindingCheckoutRecord;
-				failure?: Error;
-			} = {};
-			const complete = (record: BindingCheckoutRecord): BindingCheckoutRecord => {
-				if (known.record) {
-					return structuredClone(known.record);
+		const gate = this.#gate;
+		let reserved: BindingCheckoutRecord | undefined = undefined;
+		let committed: BindingCheckoutRecord | undefined = undefined;
+		let canRecover = true;
+
+		const complete = (record: BindingCheckoutRecord) => {
+			committed = record;
+			this.#consume(record);
+			return record;
+		};
+
+		const terminal = (failure: Readonly<Error>) => {
+			if (committed) {
+				return committed;
+			}
+			throw errorCause(failure);
+		};
+
+		const run = async (scope: LockScope) => {
+			const database = this.#root.publications(scope);
+			const read = async (cause?: Readonly<Error>): Promise<BindingCheckoutRecord | undefined> => {
+				const record = await database.read(input.operation);
+				if (!record) {
+					return undefined;
 				}
-				known.record = structuredClone(record);
-				this.#consume(record);
-				return structuredClone(known.record);
+				if (!matchesCheckout(input, record)) {
+					canRecover = false;
+					throw new BindingCheckoutConflictError("operation", cause ? { cause } : undefined);
+				}
+				this.#checkReservation(record, reserved);
+				return record;
 			};
-			const operationConflict = (): BindingCheckoutConflictError => {
-				const failure = new BindingCheckoutConflictError("operation");
-				recovery.failure = failure;
-				return failure;
+
+			const recover = async (failure: unknown) => {
+				const primary = errorCause(failure);
+				if (committed || !canRecover) {
+					return terminal(primary);
+				}
+				const recovered = await read(primary).catch((error: unknown) => {
+					if (!canRecover) {
+						throw errorCause(error);
+					}
+					canRecover = false;
+					throw new BindingCheckoutRecoveryError(primary, error);
+				});
+				canRecover = false;
+				if (recovered?.state !== "committed") {
+					throw primary;
+				}
+				return complete(recovered);
 			};
-			const recover = async (primary: unknown): Promise<BindingCheckoutRecord> => {
-				if (known.record) {
-					return structuredClone(known.record);
-				}
-				const failure = errorCause(primary);
-				if (recovery.failure) {
-					throw failure;
-				}
-				let stored: StoredOperation | undefined = undefined;
-				try {
-					stored = await this.#namespace.read(input.operation);
-				} catch (error) {
-					recovery.failure = new BindingCheckoutRecoveryError(failure, error);
-					throw recovery.failure;
-				}
-				if (stored && !matchesCheckout(input, stored)) {
-					recovery.failure = new BindingCheckoutConflictError("operation", { cause: failure });
-					throw recovery.failure;
-				}
-				if (recovery.record && stored && !sameReservation(recovery.record, stored)) {
-					recovery.failure = new BindingCheckoutRecoveryError(
-						failure,
-						new StorageRecordError("checkout commit", new InputValidationError("Reservation and binding disagree")),
-					);
-					throw recovery.failure;
-				}
-				if (stored) {
-					recovery.record = stored;
-				}
-				if (stored?.state !== "committed") {
-					throw failure;
-				}
-				return complete(stored);
+
+			const locked = async (path: string, use: (child: LockScope) => Promise<BindingCheckoutRecord>) => {
+				const lock = await acquireManagedLock(this.#root, path, scope.signal ? { signal: scope.signal } : {});
+				return withClosedHandle(lock.native, async () => {
+					const result = await lock.native.run((child) => use(child).catch(recover), scope.signal);
+					await lock.verify();
+					return result;
+				});
 			};
+
 			try {
-				const recovered = await this.#locked<BindingCheckoutRecord | false>(
-					join(this.#root.paths.locks, "operations.lock"),
-					admission,
-					async (scope): Promise<BindingCheckoutRecord | false> => {
-						const existing = await this.#namespace.read(input.operation);
-						if (existing && !matchesCheckout(input, existing)) {
-							throw operationConflict();
-						}
-						if (existing?.kind === "checkout") {
-							recovery.record = existing;
-							if (existing.state === "committed") {
-								return complete(existing);
-							}
-							return false;
-						}
-						const binding = this.#requireBinding(input);
-						await this.#namespace.admit(input.operation);
-						recovery.record = await this.#reservation(input, binding, scope);
-						await this.#namespace.write(recovery.record, scope);
-						return false;
-					},
-					recover,
-				);
-				if (recovered !== false) {
-					return recovered;
+				const namespaceLock = join(this.#root.paths.locks, "operations.lock");
+				const admitted = await locked(namespaceLock, async (child) => {
+					const existing = await read();
+					if (existing) {
+						reserved = existing;
+						return existing.state === "committed" ? complete(existing) : existing;
+					}
+					const binding = this.#requireBinding(input);
+					await this.#namespace.admit(input.operation, child, () => new BindingCheckoutConflictError("operation"));
+					reserved = await this.#reservation(input, binding, child);
+					const record = await database.reserveCheckout(reserved);
+					this.#checkReservation(record, reserved);
+					return record.state === "committed" ? complete(record) : record;
+				});
+				if (admitted.state === "committed") {
+					return admitted;
 				}
-				return await this.#locked(
-					this.#root.operationPaths(input.operation).lock,
-					admission,
-					async (scope) => {
-						const record = await this.#requireRecord(input, recovery.record, operationConflict);
-						recovery.record = record;
-						if (record.state === "committed") {
-							return complete(record);
-						}
-						this.#requireBinding(record, record.expectedBinding);
-						const draft = await new Drafts(this.#root, this.#options.drafts).cloneVersionReserved(
-							{
-								id: record.result.binding.draft.id,
-								owner: checkoutOwner(record),
-								ref: record.request.ref,
+				return await locked(this.#root.operationPaths(input.operation).lock, async (child) => {
+					const record = await read();
+					if (!record) {
+						throw new PublicationOperationMissingError();
+					}
+					if (record.state === "committed") {
+						return complete(record);
+					}
+					this.#requireBinding(record, record.expectedBinding);
+					await this.#materialise(record, child);
+					return locked(namespaceLock, async (commitScope) => {
+						const result = await database.commitCheckout(record, {
+							get revision() {
+								return gate.revision ?? 0;
 							},
-							scope,
-						);
-						if (JSON.stringify(draft) !== JSON.stringify(record.result.binding.draft)) {
-							throw new StorageRecordError(
-								"checkout draft",
-								new InputValidationError("Materialised draft disagrees with reservation"),
-							);
-						}
-						return this.#locked(
-							join(this.#root.paths.locks, "operations.lock"),
-							scope,
-							async (namespaceScope) => {
-								const observed = await this.#requireRecord(input, recovery.record, operationConflict);
-								recovery.record = observed;
-								if (observed.state === "committed") {
-									return complete(observed);
-								}
-								return this.#locked(
-									join(this.#root.paths.locks, `binding-${observed.result.binding.id}.lock`),
-									namespaceScope,
-									async (commitScope) => {
-										const current = await this.#requireRecord(input, recovery.record, operationConflict);
-										recovery.record = current;
-										if (current.state === "committed") {
-											return complete(current);
-										}
-										const predecessors = await this.#namespace.committedPredecessors(
-											current.expectedBinding,
-											current.operation,
-											commitScope,
-										);
-										const committed: BindingCheckoutRecord = { ...current, state: "committed" };
-										const attempt: { conflict?: BindingCheckoutConflictError } = {};
-										try {
-											await this.#namespace.write(committed, commitScope, (temporary, path) => {
-												try {
-													if (commitScope.signal?.aborted === true) {
-														throw new LockCancelledError(path);
-													}
-													if (predecessors.some((candidate) => this.#gate.eligible(structuredClone(candidate)))) {
-														attempt.conflict = new BindingCheckoutConflictError("binding");
-														throw attempt.conflict;
-													}
-													this.#requireBinding(current, current.expectedBinding);
-													(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
-													recovery.record = committed;
-													complete(committed);
-												} catch (error) {
-													throw errorCause(error);
-												}
-											});
-										} catch (error) {
-											if (attempt.conflict !== undefined && isAtomicFileFailure(error, attempt.conflict)) {
-												throw attempt.conflict;
-											}
-											throw error;
-										}
-										return structuredClone(committed);
-									},
-									recover,
-								);
+							signal: commitScope.signal,
+							eligible: (candidate) => gate.eligible(candidate),
+							validate: () => {
+								const binding = this.#requireBinding(record, record.expectedBinding);
+								gate.beforeCommit?.();
+								return binding;
 							},
-							recover,
-						);
-					},
-					recover,
-				);
+						});
+						return complete(result);
+					});
+				});
 			} catch (error) {
 				return recover(error);
 			}
 		};
-		return this.#root.track(admission, operation, (failure) => {
-			if (known.record) {
-				return structuredClone(known.record);
-			}
-			throw errorCause(failure);
-		});
+
+		return this.#root.track(admission, run, terminal);
+	}
+
+	#checkReservation(record: BindingCheckoutRecord, original?: BindingCheckoutRecord): void {
+		const { draft } = record.result.binding;
+		if (
+			draft.directory !== join(this.#root.paths.drafts, draft.id, "files") ||
+			(original && !isDeepStrictEqual(record, { ...original, state: record.state }))
+		) {
+			throw new StorageRecordError(
+				"checkout reservation",
+				new InputValidationError("Reservation and binding disagree"),
+			);
+		}
+	}
+
+	async #materialise(record: BindingCheckoutRecord, scope: LockScope): Promise<void> {
+		const draft = await new Drafts(this.#root, this.#options.drafts).cloneVersionReserved(
+			{
+				id: record.result.binding.draft.id,
+				owner: checkoutOwner(record),
+				ref: record.request.ref,
+			},
+			scope,
+		);
+		if (!isDeepStrictEqual(draft, record.result.binding.draft)) {
+			throw new StorageRecordError(
+				"checkout draft",
+				new InputValidationError("Materialised draft disagrees with reservation"),
+			);
+		}
 	}
 
 	#reservation(
@@ -278,9 +239,9 @@ export class BindingCheckouts {
 				owner: { kind: "operation", operation: input.operation },
 				ref: input.request.ref,
 			});
-			const manifest = await readReferenceManifest(this.#root, input.request.ref, referenceScope);
-			if (!manifest) {
-				throw new StorageRecordError("checkout source", new InputValidationError("Missing source manifest"));
+			const source = await this.#root.publications(referenceScope).publishedReference(input.request.ref);
+			if (!source) {
+				throw new StorageRecordError("checkout source", new InputValidationError("Missing source publication"));
 			}
 			const generation = draftIdentifier("generation", `generation_${randomUUID()}`);
 			const draftId = draftIdentifier("draft", `draft_${randomUUID()}`);
@@ -299,7 +260,7 @@ export class BindingCheckouts {
 							draft: {
 								id: draftId,
 								directory: join(this.#root.paths.drafts, draftId, "files"),
-								entryFile: draftEntry(manifest.format),
+								entryFile: draftEntry(source.initialArtefact.format),
 								sourceVersion: input.request.ref,
 							},
 						},
@@ -320,7 +281,7 @@ export class BindingCheckouts {
 			binding.id !== input.request.bindingId ||
 			binding.generation !== input.request.expectedBindingGeneration ||
 			binding.artefactId !== input.request.ref.artefactId ||
-			(expected !== undefined && JSON.stringify(binding) !== JSON.stringify(expected))
+			(expected !== undefined && !isDeepStrictEqual(binding, expected))
 		) {
 			throw new BindingCheckoutConflictError("binding");
 		}
@@ -330,78 +291,11 @@ export class BindingCheckouts {
 	#consume(record: BindingCheckoutRecord): void {
 		try {
 			const current = this.#gate.validate(structuredClone(record.origin), record.workspaceId);
-			if (current && JSON.stringify(decodeBindingSnapshot(current)) === JSON.stringify(record.expectedBinding)) {
+			if (current && isDeepStrictEqual(decodeBindingSnapshot(current), record.expectedBinding)) {
 				this.#gate.consume(structuredClone(record));
 			}
 		} catch {
 			// Notification cannot revoke an independently committed binding.
 		}
-	}
-
-	async #requireRecord(
-		input: BindingCheckoutInput,
-		previous: BindingCheckoutRecord | undefined,
-		operationConflict: () => BindingCheckoutConflictError,
-	): Promise<BindingCheckoutRecord> {
-		const record = await this.#namespace.read(input.operation);
-		if (!record) {
-			throw new PublicationOperationMissingError();
-		}
-		if (!matchesCheckout(input, record)) {
-			throw operationConflict();
-		}
-		if (previous && !sameReservation(previous, record)) {
-			throw new StorageRecordError(
-				"checkout reservation",
-				new InputValidationError("Reservation changed or regressed while awaiting its lock"),
-			);
-		}
-		return record;
-	}
-
-	async #locked<Output>(
-		path: string,
-		admission: LockScope,
-		use: (scope: LockScope) => Promise<Output>,
-		recover: (failure: unknown) => Promise<Output>,
-	): Promise<Output> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		const locks = await ancestor.child("locks");
-		const before = await locks.file(basename(path));
-		const lock = await this.#root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
-		const [result] = await Promise.allSettled([
-			Promise.try(async () => {
-				await before?.();
-				const verify = await locks.file(basename(path));
-				if (!verify) {
-					throw new InputValidationError("Missing checkout lock");
-				}
-				const output = await lock.run(async (scope) => {
-					try {
-						return await use(scope);
-					} catch (error) {
-						return recover(error);
-					}
-				}, admission.signal);
-				await verify();
-				await locks.verify();
-				return output;
-			}),
-		]);
-		const [released] = await Promise.allSettled([Promise.try(() => lock.close())]);
-		if (released.status === "rejected") {
-			const primary = result.status === "rejected" ? errorCause(result.reason) : errorCause(released.reason);
-			return recover(
-				result.status === "rejected"
-					? new AggregateError([primary, errorCause(released.reason)], "Checkout and lock release failed", {
-							cause: primary,
-						})
-					: primary,
-			);
-		}
-		if (result.status === "rejected") {
-			return recover(result.reason);
-		}
-		return result.value;
 	}
 }

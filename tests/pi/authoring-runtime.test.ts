@@ -16,12 +16,11 @@ import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritan
 import { bindingMutationRecordId, BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/binding-mutation-registry.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { commitStage, interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import { observeCreates } from "../storage/binding-create-fixtures.ts";
+import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
 
 const request = { format: "html", title: "Title", description: "Description", feedback: "consumer" } as const;
@@ -51,7 +50,7 @@ function recorded(receipt: Readonly<BindingReceipt>) {
 	};
 }
 
-async function canonical(host: ReadonlyDeep<Fixture>, receipt: Readonly<BindingReceipt>, consumerId = "companion") {
+function canonical(host: ReadonlyDeep<Fixture>, receipt: Readonly<BindingReceipt>, consumerId = "companion") {
 	const root = rootOf(host);
 	const key = {
 		storageId: root.identity.storageId,
@@ -59,7 +58,7 @@ async function canonical(host: ReadonlyDeep<Fixture>, receipt: Readonly<BindingR
 		consumerId,
 		operationId: receipt.operationId,
 	};
-	const value: unknown = JSON.parse(await readFile(root.operationPaths(key).record, "utf8"));
+	const value = new CatalogueReceipt(root, key).read();
 	return decodeBindingCreateRecord(value, key);
 }
 
@@ -68,7 +67,7 @@ async function canonicalRuntimeCreate(value: ReadonlyDeep<Fixture>, runtime: Rea
 	const client = runtime.connect("companion");
 	const operationId = newOperationId();
 	const receipt = await client.create(request, { operationId });
-	const record = await canonical(value, receipt);
+	const record = canonical(value, receipt);
 	const entries = referenceEntries(value);
 	const manager = activeManager(value);
 	const branch = { sessionId: manager.getSessionId(), leafId: manager.getLeafId(), entries: manager.getBranch() };
@@ -283,7 +282,7 @@ describe("live Pi CREATE authoring", () => {
 			});
 			const operationId = newOperationId();
 			const pending = await client.create(request, { operationId });
-			const record = await canonical(value, pending);
+			const record = canonical(value, pending);
 			const recordId = bindingMutationRecordId("create", record.operation);
 			const pass = observePass(value);
 			runtime.requestReconciliation();
@@ -398,7 +397,7 @@ describe("live Pi CREATE authoring", () => {
 		const create = vi.spyOn(value.service(), "create");
 		const operationId = newOperationId();
 		const receipt = await client.create(request, { operationId });
-		const record = await canonical(value, receipt);
+		const record = canonical(value, receipt);
 		const entries = referenceEntries(value);
 		const file = activeManager(value).getSessionFile();
 		assert.ok(file !== undefined);
@@ -455,7 +454,7 @@ describe("live Pi CREATE authoring", () => {
 			}).toStrictEqual({
 				bindings: [receipt.binding],
 				content: "<h1>Dirty</h1>",
-				operation: { ...(await clientInspection(value, receipt)), receipt },
+				operation: { ...clientInspection(value, receipt), receipt },
 			});
 			expect(value.errors).toStrictEqual([]);
 		},
@@ -760,7 +759,7 @@ describe("live Pi CREATE authoring", () => {
 		await expect(current.bindings()).resolves.toStrictEqual([]);
 		expect(client.signal.aborted).toBe(true);
 		await expect(current.operation(receipt.operationId)).resolves.toStrictEqual({
-			...(await clientInspection(value, receipt)),
+			...clientInspection(value, receipt),
 			receipt: {
 				...receipt,
 				registry: { status: "pending", recordId: receipt.registry.recordId, reason: "unrecorded" },
@@ -773,12 +772,12 @@ describe("live Pi CREATE authoring", () => {
 		"retries canonical pending CREATE after %s navigation with no agent turn",
 		async (mode) => {
 			const navigationStart: { begin?: () => void } = {};
-			const value = await fixture({
-				create: {
-					rename: (source, destination) => {
-						nodeAtomicMetadataIo.rename(source, destination);
-						navigationStart.begin?.();
-					},
+			const value = await fixture();
+			const creationStore = value.roots.at(-1);
+			assert.ok(creationStore);
+			observeCreates(creationStore, {
+				afterCommit: () => {
+					navigationStart.begin?.();
 				},
 			});
 			const manager = activeManager(value);
@@ -806,7 +805,7 @@ describe("live Pi CREATE authoring", () => {
 				recordId: receipt.registry.recordId,
 				reason: "transition",
 			});
-			const record = await canonical(value, receipt);
+			const record = canonical(value, receipt);
 			expect({ state: record.state, origin: record.origin, binding: record.result.binding }).toStrictEqual({
 				state: "committed",
 				origin: { sessionId: manager.getSessionId(), consumerId: "companion", anchorEntryId: anchor },
@@ -840,11 +839,13 @@ describe("live Pi CREATE authoring", () => {
 	it("checks the actual session again at commit before a lifecycle handler can revoke the client", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = releaseBarrier();
-		const value = await fixture({
-			create: {
-				recordIo: commitStage(() => {
-					entered.resolve();
-				}, release.promise),
+		const value = await fixture();
+		const creationStore = value.roots.at(-1);
+		assert.ok(creationStore);
+		observeCreates(creationStore, {
+			beforeCommit: () => {
+				entered.resolve();
+				return release.promise;
 			},
 		});
 		const client = value.active().connect("companion");
@@ -857,8 +858,7 @@ describe("live Pi CREATE authoring", () => {
 		const [stopped] = await settled;
 		assert.ok(stopped?.status === "rejected");
 		const failure: unknown = stopped.reason;
-		assert.ok(failure instanceof AtomicFileError);
-		expect(failure.cause).toBeInstanceOf(BindingCreateConflictError);
+		expect(failure).toBeInstanceOf(BindingCreateConflictError);
 		expect(() => client.bindings()).toThrow(AuthoringAdmissionError);
 		expect(referenceEntries(value)).toStrictEqual([]);
 	});
@@ -890,7 +890,7 @@ describe("live Pi CREATE authoring", () => {
 		await run;
 		drain.resolve();
 		const receipt = await pending;
-		const record = await canonical(value, receipt);
+		const record = canonical(value, receipt);
 		expect(receipt).toStrictEqual({
 			operationId: receipt.operationId,
 			binding: record.result.binding,
@@ -923,14 +923,14 @@ describe("live Pi CREATE authoring", () => {
 		await vi.advanceTimersByTimeAsync(0);
 		await expect(pass).resolves.toBe(false);
 		await expect(client.operation(cancelled.operationId)).resolves.toStrictEqual({
-			...(await clientInspection(value, cancelled)),
+			...clientInspection(value, cancelled),
 			receipt: {
 				...cancelled,
 				registry: { status: "pending", recordId: cancelled.registry.recordId, reason: "unrecorded" },
 			},
 		});
 		await expect(client.operation(active.operationId)).resolves.toStrictEqual({
-			...(await clientInspection(value, active)),
+			...clientInspection(value, active),
 			receipt: recorded(active),
 		});
 	});
@@ -960,8 +960,8 @@ describe("live Pi CREATE authoring", () => {
 		const operations = await current.operations();
 		expect(new Map(operations.map((operation) => [operation.operationId, operation]))).toStrictEqual(
 			new Map([
-				[first.operationId, { ...(await clientInspection(value, first)), receipt: recorded(first) }],
-				[second.operationId, { ...(await clientInspection(value, second)), receipt: recorded(second) }],
+				[first.operationId, { ...clientInspection(value, first), receipt: recorded(first) }],
+				[second.operationId, { ...clientInspection(value, second), receipt: recorded(second) }],
 			]),
 		);
 		expect({
@@ -974,11 +974,13 @@ describe("live Pi CREATE authoring", () => {
 	it("revokes synchronously and drains entered native CREATE before releasing the runtime lease", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = releaseBarrier();
-		const value = await fixture({
-			create: {
-				recordIo: commitStage(() => {
-					entered.resolve();
-				}, release.promise),
+		const value = await fixture();
+		const creationStore = value.roots.at(-1);
+		assert.ok(creationStore);
+		observeCreates(creationStore, {
+			beforeCommit: () => {
+				entered.resolve();
+				return release.promise;
 			},
 		});
 		const client = value.active().connect("companion");
@@ -1003,8 +1005,7 @@ describe("live Pi CREATE authoring", () => {
 		const [stopped] = await settled;
 		assert.ok(stopped?.status === "rejected");
 		const failure: unknown = stopped.reason;
-		assert.ok(failure instanceof AtomicFileError);
-		expect(failure.kind).toBe("cancelled");
+		expect(failure).toStrictEqual(new AuthoringAdmissionError("stale_runtime"));
 		await closing;
 		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
 	});
@@ -1041,7 +1042,7 @@ describe("live Pi CREATE authoring", () => {
 		await closing;
 		const [finished] = result;
 		assert.ok(finished?.status === "fulfilled");
-		const record = await canonical(value, finished.value);
+		const record = canonical(value, finished.value);
 		expect({
 			receipt: finished.value,
 			revoked: client.signal.aborted,
@@ -1062,11 +1063,19 @@ describe("live Pi CREATE authoring", () => {
 	});
 
 	it("recovers an interrupted reservation through the same canonical CREATE path", async () => {
-		const value = await fixture({ create: { recordIo: interruptedReservation() } });
+		const value = await fixture();
+		const interrupted = new Error("Interrupted after reservation");
+		const creationStore = value.roots.at(-1);
+		assert.ok(creationStore);
+		observeCreates(creationStore, {
+			afterReserve: () => {
+				throw interrupted;
+			},
+		});
 		const client = value.active().connect("companion");
 		const origin = admissionOrigin(value);
 		const operationId = newOperationId();
-		await expect(client.create(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+		await expect(client.create(request, { operationId })).rejects.toBe(interrupted);
 		const [pending] = await client.operations();
 		assert.ok(pending?.status === "pending");
 		expect(pending).toStrictEqual({
@@ -1080,7 +1089,7 @@ describe("live Pi CREATE authoring", () => {
 		const committed = await client.reconcile(operationId);
 		assert.ok(committed.status === "committed");
 		assert.ok(committed.kind === "create");
-		const record = await canonical(value, committed.receipt);
+		const record = canonical(value, committed.receipt);
 		expect(committed).toStrictEqual({
 			operationId,
 			origin: record.origin,
@@ -1114,7 +1123,7 @@ describe("live Pi CREATE authoring", () => {
 		const label = manager.appendLabelChange(target, "Authoring");
 		const client = value.active().connect("companion");
 		const receipt = await client.create(request, { operationId: newOperationId() });
-		const record = await canonical(value, receipt);
+		const record = canonical(value, receipt);
 		assert.ok(receipt.binding.draft);
 		const entryFile = join(receipt.binding.draft.directory, "index.html");
 		await writeFile(entryFile, "Original dirty draft");
@@ -1203,7 +1212,7 @@ describe("live Pi CREATE authoring", () => {
 		const result = client.create(input, { operationId: newOperationId() });
 		Object.assign(input, { title: "Changed" });
 		const receipt = await result;
-		const record = await canonical(value, receipt);
+		const record = canonical(value, receipt);
 		expect(record.result.initialArtefact.title).toBe("Title");
 		expect(() => client.create({ ...request, extra: true }, { operationId: newOperationId() })).toThrow(
 			InputValidationError,
@@ -1268,8 +1277,8 @@ function navigate(
 	return value.runtime.switchSession("/not-opened-after-cancellation.jsonl");
 }
 
-async function clientInspection(value: ReadonlyDeep<Fixture>, receipt: Readonly<BindingReceipt>) {
-	const record = await canonical(value, receipt);
+function clientInspection(value: ReadonlyDeep<Fixture>, receipt: Readonly<BindingReceipt>) {
+	const record = canonical(value, receipt);
 	return {
 		operationId: receipt.operationId,
 		origin: record.origin,

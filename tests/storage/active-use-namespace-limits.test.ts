@@ -19,8 +19,12 @@ import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
-import { referenceOperation, seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
+import {
+	allocateReference,
+	referenceOperation,
+	seedReferenceVersion,
+	withReferenceStore,
+} from "./retained-reference-fixtures.ts";
 
 const raised = { ...DEFAULT_RETAINED_REFERENCE_LIMITS, records: 4098, namespaceEntries: 68 };
 type Namespace = "pins" | "tombstones";
@@ -33,7 +37,7 @@ interface Fixture {
 }
 
 function allocate(root: StoreRoot, ref: VersionRef) {
-	return root.run((scope) => new VersionAllocations(root).allocate(ref.artefactId, referenceOperation(root), scope));
+	return root.run((scope) => allocateReference(root, referenceOperation(root), scope, { artefactId: ref.artefactId }));
 }
 
 async function fixture(root: StoreRoot, namespace: Namespace, count: number): Promise<Fixture> {

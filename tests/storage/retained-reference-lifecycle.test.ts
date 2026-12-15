@@ -15,13 +15,16 @@ import type { ReferenceFence } from "../../src/storage/retained-references.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRoot as Root } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
-import { allocation } from "../domain/storage-model-fixtures.ts";
-import { pendingReference, referenceOperation, withReferenceStore } from "./retained-reference-fixtures.ts";
+import {
+	allocateReference,
+	pendingReference,
+	referenceOperation,
+	withReferenceStore,
+} from "./retained-reference-fixtures.ts";
 
 async function prepare(root: Root) {
 	const operation = referenceOperation(root);
-	await root.run((scope) => new VersionAllocations(root).allocate(allocation.ref.artefactId, operation, scope));
+	await root.run((scope) => allocateReference(root, operation, scope));
 	return pendingReference(operation);
 }
 

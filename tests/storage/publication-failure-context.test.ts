@@ -1,25 +1,19 @@
-import { open, readFile, readdir, rm } from "node:fs/promises";
-import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import { readAtomicText } from "../../src/storage/atomic-file.ts";
 import { StorageIoError } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
+import { observePublications } from "./publication-evidence.ts";
+import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
-
-vi.mock(import("node:fs/promises"), { spy: true });
-vi.mock(import("../../src/storage/atomic-file.ts"), { spy: true });
 
 async function rejected(pending: Promise<unknown>): Promise<{ readonly error: Error }> {
 	const [outcome] = await Promise.allSettled([pending]);
@@ -78,9 +72,9 @@ function opaqueAttemptFailure(kind: string, capturePath: string): Error {
 	return failure;
 }
 
-function acquisitionCause(kind: string): Error {
+function attemptCause(kind: string): Error {
 	if (kind === "foreign") {
-		const failure: unknown = runInNewContext('new Error("Foreign acquisition failed")');
+		const failure: unknown = runInNewContext('new Error("Foreign attempt failed")');
 		if (!Error.isError(failure)) {
 			throw new TypeError("Expected genuine foreign native error");
 		}
@@ -89,79 +83,57 @@ function acquisitionCause(kind: string): Error {
 	if (kind === "poisoned") {
 		return opaqueAttemptFailure("revoked prototype", "unused");
 	}
-	return kind === "older conflict" ? new PublicationConflictError("head") : new Error("Acquisition failed");
+	return kind === "older conflict" ? new PublicationConflictError("head") : new Error("Attempt failed");
 }
 
-async function conflictEvidence(
-	root: StoreRoot,
-	kind: string,
-	detached: boolean,
-): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
+async function recoveryEvidence(root: StoreRoot, kind: string, detached: boolean) {
 	const input = publicationInput();
-	const protocol = new PublicationProtocol();
-	await root.run((scope) => new Publications(root, protocol).publish(input, scope));
-	const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
-	const paths = root.operationPaths(owned.operation);
-	await rm(paths.capture, { recursive: true });
-	const record = await readFile(paths.record, "utf8");
-	const primary = acquisitionCause(kind);
-	const older = new PublicationConflictError("head");
-	let armed = false;
-	const locks: KernelLockProvider = {
-		probe: (path) => root.locks.probe(path),
-		acquire: (path, options) => {
-			if (armed) {
-				armed = false;
-				if (kind === "unavailable older conflict") {
-					vi.mocked(readAtomicText).mockRejectedValueOnce(older);
-				}
-				return Promise.reject(primary);
+	const gate = new PublicationProtocol();
+	const primary = attemptCause(kind);
+	const proof = new PublicationConflictError("operation");
+	const replay: { pending?: Promise<CommittedPublication> } = {};
+	let attempted = false;
+	observePublications(root, {
+		beforeRead: () => {
+			if (attempted) {
+				throw proof;
 			}
-			return root.locks.acquire(path, options);
+		},
+		beforeCommit: () => {
+			attempted = true;
+			throw primary;
+		},
+	});
+	const { error: drained } = await rejected(
+		root.run<CommittedPublication | void>((scope) => {
+			replay.pending = new Publications(root, gate).publish(input, scope);
+			void Promise.allSettled([replay.pending]);
+			return detached ? Promise.resolve() : replay.pending;
+		}),
+	);
+	if (!replay.pending) {
+		throw new Error("Expected publication admission");
+	}
+	const { error } = await rejected(replay.pending);
+	const members: readonly unknown[] = error instanceof AggregateError ? error.errors : [];
+	return {
+		actual: {
+			sameFailure: drained === error,
+			kind: error.name,
+			causeIsAttempt: error.cause === primary,
+			members: members.map((item) => (item === primary ? "attempt" : item)),
+			proofIdentity: members[1] === proof,
+			consumed: gate.consumed,
+		},
+		expected: {
+			sameFailure: true,
+			kind: "PublicationRecoveryError",
+			causeIsAttempt: true,
+			members: ["attempt", proof],
+			proofIdentity: true,
+			consumed: [],
 		},
 	};
-	const admitted = await StoreRoot.open(root.path, { locks });
-	const replay: { pending?: Promise<CommittedPublication> } = {};
-	try {
-		const { error: drained } = await rejected(
-			admitted.run<CommittedPublication | void>((scope) => {
-				armed = true;
-				const retry = { ...input, request: { ...input.request, versionDescription: "Independent conflicting reuse" } };
-				replay.pending = new Publications(admitted, protocol).publish(retry, scope);
-				return detached ? Promise.resolve() : replay.pending;
-			}),
-		);
-		if (!replay.pending) {
-			throw new Error("Expected publication admission");
-		}
-		const { error: failure } = await rejected(replay.pending);
-		const unavailable = kind === "unavailable older conflict";
-		return {
-			actual: {
-				nativePrimary: Error.isError(primary),
-				sameDrainedFailure: drained === failure,
-				localConflict: failure instanceof PublicationConflictError,
-				kind: failure instanceof PublicationConflictError ? failure.kind : undefined,
-				causeIsAcquisition: failure.cause === primary,
-				distinctFromOlder: failure !== older && failure !== primary,
-				members: failure instanceof AggregateError ? failure.errors : [],
-				record: await readFile(paths.record, "utf8"),
-			},
-			expected: {
-				nativePrimary: true,
-				sameDrainedFailure: true,
-				localConflict: !unavailable,
-				kind: unavailable ? undefined : "operation",
-				causeIsAcquisition: true,
-				distinctFromOlder: true,
-				members: unavailable ? [primary, older] : [],
-				record,
-			},
-		};
-	} finally {
-		vi.mocked(readAtomicText).mockReset();
-		await admitted.close();
-	}
 }
 
 async function opaqueSettlementEvidence(
@@ -174,26 +146,23 @@ async function opaqueSettlementEvidence(
 	const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 	const paths = root.operationPaths(owned.operation);
 	const primary = opaqueAttemptFailure(kind, paths.capture);
-	const target = join(root.paths.locks, `binding-${protocol.binding.id}.lock`);
+	const receipt = new CatalogueReceipt(root, owned.operation);
 	let before = "";
 	let faults = 0;
-	const locks: KernelLockProvider = {
-		probe: (path) => root.locks.probe(path),
-		acquire: async (path, options) => {
-			if (path === target) {
-				before = await readFile(paths.record, "utf8");
-				faults += 1;
-				throw primary;
-			}
-			return root.locks.acquire(path, options);
+	const admitted = await StoreRoot.open(root.path);
+	observePublications(admitted, {
+		beforeCommit: () => {
+			before = receipt.text();
+			faults += 1;
+			throw primary;
 		},
-	};
-	const admitted = await StoreRoot.open(root.path, { locks });
+	});
 	const replay: { pending?: Promise<CommittedPublication> } = {};
 	try {
 		const { error: drained } = await rejected(
 			admitted.run<CommittedPublication | void>((scope) => {
 				replay.pending = new Publications(admitted, protocol).publish(input, scope);
+				void Promise.allSettled([replay.pending]);
 				return detached ? Promise.resolve() : replay.pending;
 			}),
 		);
@@ -201,16 +170,16 @@ async function opaqueSettlementEvidence(
 			throw new Error("Expected publication admission");
 		}
 		const { error: publication } = await rejected(replay.pending);
-		const names = await readdir(root.artefactPaths(protocol.binding.artefactId).directory);
+		const head = await root.run((scope) => root.publications(scope).head(protocol.binding.artefactId));
 		return {
 			actual: {
 				native: Error.isError(primary),
 				publicationIsPrimary: publication === primary,
 				drainedIsPrimary: drained === primary,
 				faults,
-				record: await readFile(paths.record, "utf8"),
+				record: receipt.text(),
 				consumed: protocol.consumed,
-				manifestPresent: names.includes("manifest.json"),
+				head,
 			},
 			expected: {
 				native: true,
@@ -219,7 +188,7 @@ async function opaqueSettlementEvidence(
 				faults: 1,
 				record: before,
 				consumed: [],
-				manifestPresent: false,
+				head: undefined,
 			},
 		};
 	} finally {
@@ -235,24 +204,11 @@ async function cleanupFailureEvidence(
 ): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
 	const input = publicationInput();
 	const protocol = new PublicationProtocol();
-	const previous =
-		kind === "persistence"
-			? await root.run((scope) => new Publications(root, protocol).publish(input, scope))
-			: undefined;
-	let retry = input;
-	if (previous) {
-		const next = nextPublication(input, previous);
-		const { base_version: _base, ...request } = next.request;
-		retry = { ...next, request };
-	}
-	const owned = ownPublication(retry, root.identity.storageId, root.modelLimits);
-	const manifestPath = root.artefactPaths(protocol.binding.artefactId).manifest;
-	const recordPath = root.operationPaths(owned.operation).record;
-	const target =
-		kind === "persistence"
-			? root.operationPaths(owned.operation).lock
-			: root.artefactPaths(protocol.binding.artefactId).lock;
-	const primary = new Error("Original manifest attempt failed");
+	const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+	const paths = root.operationPaths(owned.operation);
+	const target = paths.lock;
+	const primary =
+		kind === "persistence" ? new CaptureEvidenceError("mismatch", paths.capture) : new Error("Commit reply lost");
 	const proof = new Error("Commit proof unavailable");
 	const write = new Error("Terminal write failed");
 	const cleanup = new Error("Independent descriptor close failed");
@@ -261,11 +217,10 @@ async function cleanupFailureEvidence(
 	let armed = false;
 	let failed = false;
 	let closes = 0;
-	let opensAtClose = 0;
-	let writes = 0;
+	let readsAtClose = 0;
+	let reads = 0;
 	let retained: unknown = undefined;
 	let closedBeforeReport = false;
-	const manifestOpens = () => vi.mocked(open).mock.calls.filter(([path]) => path === manifestPath).length;
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
@@ -298,7 +253,7 @@ async function cleanupFailureEvidence(
 				close: () => {
 					if (preclosed && closes === 0) {
 						closes += 1;
-						opensAtClose = manifestOpens();
+						readsAtClose = reads;
 						closedBeforeReport = preclosed;
 						throw cleanup;
 					}
@@ -309,7 +264,7 @@ async function cleanupFailureEvidence(
 						}
 						if (path === target && failed && closes === 0) {
 							closes += 1;
-							opensAtClose = manifestOpens();
+							readsAtClose = reads;
 							closedBeforeReport = true;
 							throw cleanup;
 						}
@@ -319,32 +274,36 @@ async function cleanupFailureEvidence(
 		},
 	};
 	const admitted = await StoreRoot.open(root.path, { locks });
-	const publisher = new Publications(admitted, protocol, {
-		recordIo: {
-			...nodeAtomicFileIo,
-			rename: async (source, destination) => {
-				writes += 1;
-				if (kind === "persistence" && writes === 2) {
-					failed = true;
-					throw write;
-				}
-				await nodeAtomicFileIo.rename(source, destination);
-			},
+	const publisher = new Publications(admitted, protocol);
+	observePublications(admitted, {
+		beforeRead: () => {
+			reads += 1;
+			if (failed) {
+				throw proof;
+			}
 		},
-		rename: (source, destination) => {
-			nodeAtomicMetadataIo.rename(source, destination);
+		afterCapture: () => {
+			if (kind === "persistence") {
+				throw primary;
+			}
+		},
+		beforeFail: () => {
 			failed = true;
-			vi.mocked(open).mockRejectedValueOnce(proof);
+			throw write;
+		},
+		afterCommit: () => {
+			failed = true;
 			throw primary;
 		},
 	});
 	const replay: { pending?: Promise<CommittedPublication> } = {};
-	vi.mocked(open).mockClear();
+
 	try {
 		const { error: drained } = await rejected(
 			admitted.run<CommittedPublication | void>((scope) => {
 				armed = true;
-				replay.pending = publisher.publish(retry, scope);
+				replay.pending = publisher.publish(input, scope);
+				void Promise.allSettled([replay.pending]);
 				return detached ? Promise.resolve() : replay.pending;
 			}),
 		);
@@ -354,11 +313,7 @@ async function cleanupFailureEvidence(
 		const { error: failure } = await rejected(replay.pending);
 		const outer: readonly unknown[] = failure instanceof AggregateError ? failure.errors : [];
 		const first: unknown = outer[0];
-		const attempt =
-			kind === "persistence"
-				? new PublicationConflictError("head")
-				: new AtomicFileError("io", manifestPath, { cause: primary });
-		const secondary = kind === "persistence" ? new AtomicFileError("io", recordPath, { cause: write }) : proof;
+		const secondary = kind === "persistence" ? write : proof;
 		return {
 			actual: {
 				sameDrained: drained === failure,
@@ -369,7 +324,7 @@ async function cleanupFailureEvidence(
 				members: first instanceof AggregateError ? first.errors : [],
 				closes,
 				closedBeforeReport,
-				laterOpens: manifestOpens() - opensAtClose,
+				laterReads: reads - readsAtClose,
 				closed: closed.toSorted(),
 			},
 			expected: {
@@ -377,30 +332,29 @@ async function cleanupFailureEvidence(
 				outerCauseIsRetained: true,
 				outer: ["retained recovery", cleanup],
 				kind: kind === "persistence" ? "PublicationFailurePersistenceError" : "PublicationRecoveryError",
-				cause: attempt,
-				members: [attempt, secondary],
+				cause: primary,
+				members: [primary, secondary],
 				closes: 1,
 				closedBeforeReport: true,
-				laterOpens: 0,
+				laterReads: 0,
 				closed: acquired.toSorted(),
 			},
 		};
 	} finally {
 		armed = false;
-		vi.mocked(open).mockReset();
 		await admitted.close();
 	}
 }
 
 describe("publication failure context", () => {
 	it.each(
-		["native", "foreign", "poisoned", "older conflict", "unavailable older conflict"].flatMap((kind) => [
+		["native", "foreign", "poisoned", "older conflict"].flatMap((kind) => [
 			{ kind, detached: false },
 			{ kind, detached: true },
 		]),
-	)("preserves acquisition provenance for $kind conflict (detached: $detached)", async ({ kind, detached }) => {
+	)("preserves the $kind attempt and the recovery conflict (detached: $detached)", async ({ kind, detached }) => {
 		await withReferenceStore(async (root) => {
-			const { actual, expected } = await conflictEvidence(root, kind, detached);
+			const { actual, expected } = await recoveryEvidence(root, kind, detached);
 			expect(actual).toStrictEqual(expected);
 		});
 	});

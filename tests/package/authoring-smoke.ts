@@ -38,6 +38,7 @@ const context: AuthoringContext = {
 	consume: () => {},
 	bindings: () => Promise.resolve([]),
 	admitRecording: () => {},
+	recordedOperations: () => (registry.status === "recorded" ? [owned.operation] : []),
 	record: (record, mode) => {
 		assert.deepStrictEqual(record.operation, owned.operation);
 		if (mode !== "inspect") {
@@ -72,9 +73,9 @@ async function attachmentService(created: BindingReceipt): Promise<void> {
 					},
 				},
 				initialArtefact: {
-					format: "html",
-					title: "Source",
-					description: "Source",
+					format: request.format,
+					title: request.title,
+					description: request.description,
 					workspaceId: "packed",
 					sessionId: origin.sessionId,
 				},
@@ -114,8 +115,8 @@ async function attachmentService(created: BindingReceipt): Promise<void> {
 					assert.ok("initialArtefact" in record.result);
 					assert.deepStrictEqual(record.result.initialArtefact, {
 						format: "html",
-						title: "Source",
-						description: "Source",
+						title: request.title,
+						description: request.description,
 						workspaceId: "packed",
 						sessionId: origin.sessionId,
 					});
@@ -142,7 +143,10 @@ async function attachmentService(created: BindingReceipt): Promise<void> {
 		if (attachmentMode === "copy") {
 			assert.notStrictEqual(attached.binding.artefactId, published.version.ref.artefactId);
 			assert.notStrictEqual(attached.binding.draft.id, created.binding.draft?.id);
-			await assert.rejects(readFile(root.artefactPaths(attached.binding.artefactId).manifest), { code: "ENOENT" });
+			assert.strictEqual(
+				await root.run((scope) => root.publications(scope).head(attached.binding.artefactId)),
+				undefined,
+			);
 		}
 		const entry = join(attached.binding.draft.directory, "index.html");
 		assert.strictEqual(await readFile(entry, "utf8"), "Immutable service source");

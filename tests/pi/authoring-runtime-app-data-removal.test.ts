@@ -236,7 +236,7 @@ function uncertainRemovalIo() {
 function unavailableRemovalAuthorityScan() {
 	const entered = Promise.withResolvers<void>();
 	const release = barrier();
-	const failure = new Error("Could not read private operation records");
+	const failure = new Error("Could not check the selected publication");
 	let armed = false;
 	return {
 		entered: entered.promise,
@@ -253,14 +253,14 @@ function unavailableRemovalAuthorityScan() {
 					appDataInspection: {
 						directoryIo: {
 							...nodeManagedDirectoryIo,
-							opendir: async (path, directoryOptions) => {
-								if (armed && path.endsWith("/operations")) {
+							lstat: async (path) => {
+								if (armed && path.endsWith("/artefacts")) {
 									armed = false;
 									entered.resolve();
 									await release.promise;
 									throw failure;
 								}
-								return nodeManagedDirectoryIo.opendir(path, directoryOptions);
+								return nodeManagedDirectoryIo.lstat(path);
 							},
 						},
 					},
@@ -1374,7 +1374,7 @@ describe("authoring runtime removeAppData", () => {
 					new AtomicFileError("io", value.path, { cause: renameFailure }),
 					new AtomicFileError("io", value.path, { cause: proofFailure }),
 				),
-				new StorageIoError(value.root.paths.operations, scan.failure),
+				new StorageIoError(value.root.paths.artefacts, scan.failure),
 			]);
 			const retry = controlledPresentation();
 			await value.remove(withoutForm(retry.presentation), {
@@ -1401,7 +1401,7 @@ describe("authoring runtime removeAppData", () => {
 		scan.resume();
 		await done;
 		expect(removalNotices(presenter.received)).toStrictEqual([neutralRetryNotice]);
-		expect(value.host.diagnostics).toStrictEqual([new StorageIoError(value.root.paths.operations, scan.failure)]);
+		expect(value.host.diagnostics).toStrictEqual([new StorageIoError(value.root.paths.artefacts, scan.failure)]);
 		const retry = controlledPresentation();
 		await value.remove(withoutForm(retry.presentation), { ...value.selection, operationId: form.display.operationId });
 		expect(retry.received).toStrictEqual(["replayed"]);

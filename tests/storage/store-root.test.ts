@@ -23,6 +23,8 @@ import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import { readAtomicText } from "../../src/storage/atomic-file.ts";
+import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import {
 	ForeignRuntimeAdmissionError,
 	LeaseClosedError,
@@ -33,10 +35,12 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLock, KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { withClosedHandle } from "../../src/storage/sealed-tree-io.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRootDirectoryIo } from "../../src/storage/store-root.ts";
 import { allocation, operation } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
+import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
 import { storageIoFailure } from "./kernel-lock-fixtures.ts";
 
 class ControlledStoreRootDirectoryIo implements StoreRootDirectoryIo {
@@ -794,9 +798,7 @@ describe("admitted store roots", () => {
 				const key = { ...operation, storageId: root.identity.storageId };
 				expect(root.artefactPaths(allocation.ref.artefactId)).toStrictEqual({
 					directory: join(root.paths.artefacts, allocation.ref.artefactId),
-					manifest: join(root.paths.artefacts, allocation.ref.artefactId, "manifest.json"),
 					versions: join(root.paths.artefacts, allocation.ref.artefactId, "versions"),
-					allocations: join(root.paths.artefacts, allocation.ref.artefactId, "allocations"),
 					lock: join(root.paths.locks, `artefact-${allocation.ref.artefactId}.lock`),
 				});
 				expect(root.operationPaths(key)).toStrictEqual(root.operationPaths({ ...key }));
@@ -874,6 +876,35 @@ describe("admitted store roots", () => {
 		});
 	});
 
+	it("recovers when the first database open failed before the schema transaction committed", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			try {
+				await writeFile(join(root.paths.database, "artefacts.sqlite"), "", { mode: 0o600 });
+				await expect(root.run((scope) => root.publications(scope).receipts(1))).resolves.toStrictEqual({ items: [] });
+			} finally {
+				await root.close();
+			}
+		});
+	});
+
+	it("preserves receipts if the database marker disappears", async () => {
+		await temporaryDirectory(async (directory) => {
+			const root = await StoreRoot.open(directory);
+			const input = createInput();
+			const create = (store: StoreRoot) =>
+				store.run((scope) => new BindingCreates(store, new CreateProtocol()).create(input, scope));
+			const original = await withClosedHandle(root, () => create(root));
+			await rm(join(directory, "database.ready"));
+			const reopened = await StoreRoot.open(directory);
+			try {
+				await expect(create(reopened)).resolves.toStrictEqual(original);
+			} finally {
+				await reopened.close();
+			}
+		});
+	});
+
 	it("requires a live admission from the same store before starting the database", async () => {
 		await temporaryDirectory(async (directory) => {
 			const root = await StoreRoot.open(directory);
@@ -892,6 +923,39 @@ describe("admitted store roots", () => {
 			}
 		});
 	});
+
+	it.each([
+		{ kind: "missing file", damage: (path: string) => rm(path), error: UnsafeStoreEntryError },
+		{
+			kind: "missing directory",
+			damage: (path: string) => rm(dirname(path), { recursive: true }),
+			error: UnsafeStoreEntryError,
+		},
+		{ kind: "truncated file", damage: (path: string) => writeFile(path, ""), error: StorageRecordError },
+	])(
+		"refuses to initialise a replacement publication database after reopening with a $kind",
+		async ({ damage, error }) => {
+			await temporaryDirectory(async (directory) => {
+				const root = await StoreRoot.open(directory);
+				const file = join(root.paths.database, "artefacts.sqlite");
+				try {
+					await root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(createInput(), scope));
+				} finally {
+					await root.close();
+				}
+				await damage(file);
+				const contents = () => readAtomicText(root.paths.database, "artefacts.sqlite", 0);
+				const before = await contents();
+				const reopened = await StoreRoot.open(directory);
+				try {
+					await expect(reopened.run((scope) => reopened.publications(scope).receipts(1))).rejects.toBeInstanceOf(error);
+					await expect(contents()).resolves.toStrictEqual(before);
+				} finally {
+					await reopened.close();
+				}
+			});
+		},
+	);
 
 	it("rejects a replacement database file between admissions", async () => {
 		await temporaryDirectory(async (directory) => {

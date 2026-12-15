@@ -23,10 +23,7 @@ import type {
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import {
-	checkedSelectedPublishedReference,
-	checkedSelectedPublishedReferenceEvidence,
-} from "../storage/retained-reference-metadata.ts";
+import { checkedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
 import { ReviewJournals } from "../storage/review-journals.ts";
 import type {
@@ -223,7 +220,7 @@ export class DocumentAnnotations {
 					throw new ReviewConflictError("revision");
 				}
 				return this.#retained.run(journalScope, async (_fence, fenceScope) => {
-					await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
+					await checkedPublishedReference(this.#root, ref, fenceScope);
 					requireCurrent();
 					this.#continuations = { requested, next: page.next };
 					present?.(result);
@@ -284,7 +281,7 @@ export class DocumentAnnotations {
 					throw new ReviewConflictError("revision");
 				}
 				return this.#retained.run(journalScope, async (_fence, fenceScope) => {
-					await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
+					await checkedPublishedReference(this.#root, ref, fenceScope);
 					requireCurrent();
 					this.#earlierContinuation = next;
 					present?.(result);
@@ -306,16 +303,13 @@ export class DocumentAnnotations {
 		const history: { refs?: readonly VersionRef[] } = {};
 		await useBinding((bindingScope) =>
 			this.#retained.run(bindingScope, async (_fence, fenceScope) => {
-				const { manifest } = await checkedSelectedPublishedReferenceEvidence(
-					this.#root,
-					this.#selection.key.ref,
-					fenceScope,
-				);
+				const { ref } = this.#selection.key;
+				await checkedPublishedReference(this.#root, ref, fenceScope);
 				requireCurrent();
-				history.refs = manifest.versions
-					.filter(({ ref }) => ref.version <= position.throughVersion)
-					.map(({ ref }) => ref)
-					.toSorted((left, right) => right.version - left.version);
+				history.refs = await this.#root
+					.publications(fenceScope)
+					.earlierReferences(ref.artefactId, position.throughVersion, earlierVersionLimit + 1);
+				requireCurrent();
 			}),
 		);
 		const { refs } = history;
@@ -490,7 +484,7 @@ export class DocumentAnnotations {
 			await this.#retained.run(
 				journalScope,
 				async (fence, fenceScope) => {
-					await checkedSelectedPublishedReference(this.#root, ref, fenceScope);
+					await checkedPublishedReference(this.#root, ref, fenceScope);
 					requireCurrent();
 					if (operation !== undefined) {
 						if (operation.action !== "submit" || operation.digest !== digest) {

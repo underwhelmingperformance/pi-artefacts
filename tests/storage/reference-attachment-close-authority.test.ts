@@ -2,19 +2,17 @@
 
 import { join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { errorCause } from "../../src/storage/errors.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { commitStage } from "./binding-create-fixtures.ts";
+import { observeAttachments } from "./attachment-evidence.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type CloseReport = "local-origin" | "atomic-wrapper" | "successful-close";
+type CloseReport = "local-origin" | "successful-close";
 
 async function referenceCloseAuthority(report: CloseReport): Promise<void> {
 	await withReferenceStore(async (root) => {
@@ -23,28 +21,9 @@ async function referenceCloseAuthority(report: CloseReport): Promise<void> {
 		const gate = new AttachmentProtocol();
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const observed: { callback?: Error; local?: Error; close?: Error } = {};
+		const observed: { local?: Error; close?: Error } = {};
 		const refreshed: unknown[] = [];
 		let injected = false;
-		const recordIo = commitStage(entered.resolve, release.promise);
-		const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, recordIo);
-		const write = namespace.write.bind(namespace);
-		const spy = vi.spyOn(PublicationNamespace.prototype, "write").mockImplementation(async (...args) => {
-			try {
-				await write(...args);
-			} catch (error) {
-				const failure = errorCause(error);
-				if (
-					failure instanceof AtomicFileError &&
-					failure.cause instanceof ReferenceAttachmentConflictError &&
-					failure.cause.kind === "origin"
-				) {
-					observed.callback = failure;
-					observed.local = failure.cause;
-				}
-				throw failure;
-			}
-		});
 		const admitted = await StoreRoot.open(root.path, {
 			locks: {
 				probe: (path) => root.locks.probe(path),
@@ -55,21 +34,24 @@ async function referenceCloseAuthority(report: CloseReport): Promise<void> {
 						run: (use, signal) => lock.run(use, signal),
 						close: async () => {
 							await lock.close();
-							if (
-								!path.startsWith(join(root.paths.locks, "binding-")) ||
-								injected ||
-								report === "successful-close" ||
-								!observed.callback ||
-								!observed.local
-							) {
+							if (!path.endsWith("/operations.lock") || injected || report === "successful-close" || !observed.local) {
 								return;
 							}
 							injected = true;
-							observed.close = report === "local-origin" ? observed.local : observed.callback;
+							observed.close = observed.local;
 							throw observed.close;
 						},
 					};
 				},
+			},
+		});
+		observeAttachments(admitted, {
+			beforeCommit: () => {
+				entered.resolve();
+				return release.promise;
+			},
+			onDenied: (error) => {
+				observed.local = errorCause(error);
 			},
 		});
 		const fences = async () => {
@@ -81,21 +63,17 @@ async function referenceCloseAuthority(report: CloseReport): Promise<void> {
 				draft: await root.locks.probe(join(root.paths.locks, `draft-${record.result.binding.draft.id}.lock`)),
 			};
 		};
-		const attachments = new ReferenceAttachments(
-			admitted,
-			{
-				validate: (origin) => gate.validate(origin),
-				consume: (origin, result) => {
-					gate.consume(origin, result);
-				},
-				refresh: async (origin) => {
-					refreshed.push({ origin, ...(await fences()) });
-					gate.active = true;
-					return true;
-				},
+		const attachments = new ReferenceAttachments(admitted, {
+			validate: (origin) => gate.validate(origin),
+			consume: (origin, result) => {
+				gate.consume(origin, result);
 			},
-			{ recordIo },
-		);
+			refresh: async (origin) => {
+				refreshed.push({ origin, ...(await fences()) });
+				gate.active = true;
+				return true;
+			},
+		});
 		const attaching = Promise.allSettled([admitted.run((scope) => attachments.attachRecord(input, scope))]);
 		try {
 			const phase = await Promise.race([
@@ -109,15 +87,11 @@ async function referenceCloseAuthority(report: CloseReport): Promise<void> {
 			const [outcome] = await attaching;
 			const successful = report === "successful-close";
 			expect({
-				callbackCaptured: observed.callback instanceof AtomicFileError,
 				localCaptured: observed.local instanceof ReferenceAttachmentConflictError,
-				localIdentity: observed.callback?.cause === observed.local,
-				closeIdentity: observed.close === (report === "local-origin" ? observed.local : observed.callback),
+				closeIdentity: observed.close === observed.local,
 				injected,
 			}).toStrictEqual({
-				callbackCaptured: true,
 				localCaptured: true,
-				localIdentity: true,
 				closeIdentity: !successful,
 				injected: !successful,
 			});
@@ -141,14 +115,14 @@ async function referenceCloseAuthority(report: CloseReport): Promise<void> {
 		} finally {
 			release.resolve();
 			await attaching;
-			spy.mockRestore();
+
 			await admitted.close();
 		}
 	});
 }
 
 describe("reference attachment provider close authority", () => {
-	it.each<CloseReport>(["local-origin", "atomic-wrapper", "successful-close"])(
+	it.each<CloseReport>(["local-origin", "successful-close"])(
 		"only refreshes after successful provider close settlement: %s",
 		async (report) => {
 			await expect(referenceCloseAuthority(report)).resolves.toBeUndefined();

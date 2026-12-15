@@ -10,16 +10,13 @@ import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { PublicationConflictError } from "../../src/domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
-import {
-	PublicationOperationLimitError,
-	PublicationPartialOperationError,
-} from "../../src/storage/publication-namespace.ts";
+import { PublicationPartialOperationError } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
-import { createInput, CreateProtocol, interruptedReservation } from "./binding-create-fixtures.ts";
+import { interruptAttachment } from "./attachment-evidence.ts";
+import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentSource } from "./reference-attachment-fixtures.ts";
@@ -144,15 +141,14 @@ describe("copy attachment namespace", () => {
 		},
 	);
 
-	it("shares namespace capacity and preserves unknown operation partials", async () => {
+	it("allows further attachments and preserves unknown operation partials", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await attachmentSource(root);
 			const input = copyInput(source.first.version.ref);
-			const copies = new CopyAttachments(root, copyGate(), { operationLimits: { entries: 7, recordBytes: 1_048_576 } });
-			await root.run((scope) => copies.attach(input, scope));
-			await expect(
-				root.run((scope) => copies.attach({ ...input, operationId: newOperationId() }, scope)),
-			).rejects.toStrictEqual(new PublicationOperationLimitError("entries", 7));
+			const copies = new CopyAttachments(root, copyGate());
+			const first = await root.run((scope) => copies.attach(input, scope));
+			const second = await root.run((scope) => copies.attach({ ...input, operationId: newOperationId() }, scope));
+			expect(second.binding.id).not.toBe(first.binding.id);
 			const unknown = { ...input, operationId: newOperationId() };
 			const owned = ownCopyAttachment(unknown, root.identity.storageId);
 			await mkdir(root.operationPaths(owned.operation).capture);
@@ -179,11 +175,10 @@ describe("copy attachment namespace", () => {
 		await withReferenceStore(async (root) => {
 			const source = await attachmentSource(root);
 			const input = copyInput(source.first.version.ref);
-			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, copyGate(), { recordIo: interruptedReservation() }).attach(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const interrupted = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope))).rejects.toBe(
+				interrupted,
+			);
 			const record = await copyRecord(root, input);
 			const directory = join(root.paths.drafts, record.result.binding.draft.id);
 			await mkdir(directory, { mode: 0o700 });

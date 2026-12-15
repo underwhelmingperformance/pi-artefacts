@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -6,15 +6,14 @@ import { describe, expect, it } from "vitest";
 import { DraftConflictError } from "../../src/domain/draft.ts";
 import { attachmentOwner, ownReferenceAttachment } from "../../src/domain/reference-attachment.ts";
 import { operationKeyDigest } from "../../src/domain/storage-model.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { ForeignRuntimeAdmissionError, LeaseClosedError, LockCancelledError } from "../../src/storage/errors.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { ReferenceProtectionError, RetainedReferences } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { blockedDraftClose, closingCreateLocks, interruptedReservation } from "./binding-create-fixtures.ts";
+import { withoutPublishedVersion, observeAttachments, interruptAttachment } from "./attachment-evidence.ts";
+import { blockedDraftClose, closingCreateLocks } from "./binding-create-fixtures.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -57,15 +56,13 @@ describe("reference attachment lifetime and fences", () => {
 			const { operation } = ownReferenceAttachment(input, root.identity.storageId);
 			const lock = await root.locks.acquire(root.operationPaths(operation).lock);
 			const reserved = Promise.withResolvers<void>();
-			const recordIo = {
-				...nodeAtomicFileIo,
-				rename: async (from: string, to: string) => {
-					await nodeAtomicFileIo.rename(from, to);
+			observeAttachments(root, {
+				afterReserve: () => {
 					reserved.resolve();
 				},
-			};
+			});
 			const pending = root.run((scope) =>
-				new ReferenceAttachments(root, new AttachmentProtocol(), { recordIo }).attach(input, scope),
+				new ReferenceAttachments(root, new AttachmentProtocol()).attach(input, scope),
 			);
 			void Promise.allSettled([pending]);
 			try {
@@ -100,43 +97,45 @@ describe("reference attachment lifetime and fences", () => {
 			);
 			void Promise.allSettled([pending]);
 			await entered.promise;
-			const record = await attachmentRecord(root, input);
-			const { binding } = record.result;
-			const during = await root.run((scope) => ledger.run(scope, (fence) => fence.inspect()));
-			const target = { kind: "published", ref: input.request.ref, libraryBundleId: source.version.libraryBundleId };
-			expect(during).toStrictEqual({
-				...before,
-				revision: before.revision + 2,
-				records: [
-					...before.records,
-					{
-						id: `attachment:${operationKeyDigest(record.operation)}:${input.request.ref.artefactId}:${input.request.ref.version}`,
-						owner: { kind: "operation", operation: record.operation },
-						target,
-					},
-					{
-						id: `draft:${binding.draft.id}`,
-						owner: {
-							kind: "draft",
-							sessionId: input.origin.sessionId,
-							draftId: binding.draft.id,
-							generation: binding.generation,
-							recordId: binding.id,
+			try {
+				const record = await attachmentRecord(root, input);
+				const { binding } = record.result;
+				const during = await root.run((scope) => ledger.run(scope, (fence) => fence.inspect()));
+				const target = { kind: "published", ref: input.request.ref, libraryBundleId: source.version.libraryBundleId };
+				expect(during).toStrictEqual({
+					...before,
+					revision: before.revision + 2,
+					records: [
+						...before.records,
+						{
+							id: `attachment:${operationKeyDigest(record.operation)}:${input.request.ref.artefactId}:${input.request.ref.version}`,
+							owner: { kind: "operation", operation: record.operation },
+							target,
 						},
-						target,
-					},
-				],
-			});
-			await expect(
-				root.run((scope) =>
-					ledger.run(scope, async (fence) => {
-						await rm(root.artefactPaths(binding.artefactId).manifest);
-						return fence.tombstoneUnretained(input.request.ref);
-					}),
-				),
-			).rejects.toStrictEqual(new ReferenceProtectionError("retained", input.request.ref));
-			release.resolve();
-			await expect(pending).resolves.toStrictEqual(record.result);
+						{
+							id: `draft:${binding.draft.id}`,
+							owner: {
+								kind: "draft",
+								sessionId: input.origin.sessionId,
+								draftId: binding.draft.id,
+								generation: binding.generation,
+								recordId: binding.id,
+							},
+							target,
+						},
+					],
+				});
+				await withoutPublishedVersion(root, source.operation, async () => {
+					await expect(
+						root.run((scope) => ledger.run(scope, (fence) => fence.tombstoneUnretained(input.request.ref))),
+					).rejects.toStrictEqual(new ReferenceProtectionError("retained", input.request.ref));
+				});
+				release.resolve();
+				await expect(pending).resolves.toStrictEqual(record.result);
+			} finally {
+				release.resolve();
+				await Promise.allSettled([pending]);
+			}
 		});
 	});
 
@@ -145,11 +144,10 @@ describe("reference attachment lifetime and fences", () => {
 			const source = await seedReferenceVersion(root);
 			const input = attachmentInput(source.version.ref);
 			const gate = new AttachmentProtocol();
-			await expect(
-				root.run((scope) =>
-					new ReferenceAttachments(root, gate, { recordIo: interruptedReservation() }).attach(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const interrupted = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope))).rejects.toBe(
+				interrupted,
+			);
 			const record = await attachmentRecord(root, input);
 			await root.run((scope) =>
 				new Drafts(root).cloneVersion(
@@ -282,10 +280,8 @@ describe("reference attachment lifetime and fences", () => {
 	});
 
 	it.each([
-		["binding", "close"],
 		["operation", "close"],
 		["namespace", "close"],
-		["binding", "post-check"],
 		["operation", "post-check"],
 		["namespace", "post-check"],
 	])("returns actual binding through %s lock %s errors", async (target, phase) => {
@@ -298,14 +294,12 @@ describe("reference attachment lifetime and fences", () => {
 			try {
 				const input = attachmentInput(source.version.ref);
 				const gate = new AttachmentProtocol();
-				const result = await admitted.run((scope) =>
-					new ReferenceAttachments(admitted, gate, {
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							committed = true;
-						},
-					}).attach(input, scope),
-				);
+				observeAttachments(admitted, {
+					afterCommit: () => {
+						committed = true;
+					},
+				});
+				const result = await admitted.run((scope) => new ReferenceAttachments(admitted, gate).attach(input, scope));
 				const record = await attachmentRecord(admitted, input);
 				expect({ state: record.state, result: record.result, consumed: gate.consumed }).toStrictEqual({
 					state: "committed",

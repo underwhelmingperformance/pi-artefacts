@@ -30,7 +30,6 @@ import {
 } from "../../src/domain/publication.ts";
 import type { InitialArtefact } from "../../src/domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { OFFLINE_LIBRARY_ENTRYPOINTS } from "../../src/offline-libraries/assets.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
@@ -47,9 +46,8 @@ import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VERSION_ALLOCATION_LIMITS, VersionAllocations } from "../../src/storage/version-allocations.ts";
-import { VersionEnvelopeError } from "../../src/storage/version-envelope-evidence.ts";
 import { CreateProtocol } from "../storage/binding-create-fixtures.ts";
+import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { publicationInput, PublicationProtocol } from "../storage/publication-fixtures.ts";
 import { withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
@@ -129,22 +127,15 @@ async function fixture(storageRoot?: string, locks?: KernelLockProvider, workspa
 		unassignedOperationJournalBytes,
 		checkedAppDataStateBytes,
 	});
-	const operationPath = (operationId: BindingReceipt["operationId"]) =>
-		root.operationPaths({
+	const receipt = (operationId: BindingReceipt["operationId"]) =>
+		new CatalogueReceipt(root, {
 			storageId: root.identity.storageId,
 			sessionId: host.runtime.session.sessionManager.getSessionId(),
 			consumerId: "usage-consumer",
 			operationId,
-		}).record;
-	const journalBytes = async (...receipts: readonly BindingReceipt[]) => {
-		const sizes = await Promise.all(
-			receipts.map(async ({ operationId }) => {
-				const contents = await readFile(operationPath(operationId));
-				return contents.length;
-			}),
-		);
-		return sizes.reduce((sum, bytes) => sum + bytes, 0);
-	};
+		});
+	const journalBytes = (...receipts: readonly BindingReceipt[]) =>
+		receipts.reduce((sum, { operationId }) => sum + receipt(operationId).bytes(), 0);
 	const inventory = async () => ({
 		catalogue: await client.list({ scope: "global" }),
 		gallery: await new AuthoringService(root).readGallery(
@@ -164,7 +155,7 @@ async function fixture(storageRoot?: string, locks?: KernelLockProvider, workspa
 		publish,
 		publishDraft,
 		expected,
-		operationPath,
+		receipt,
 		journalBytes,
 		inventory,
 		changeLibrary: (text: string) => {
@@ -203,7 +194,7 @@ async function seedAppData(root: StoreRoot, artefactId: ArtefactId, deleteDocume
 	return join(root.paths.appData, `${artefactId}.json`);
 }
 
-function pauseUsageLock(entered: () => void, release: Promise<void>) {
+function pauseUsageLock(entered: () => void, release: Promise<void>, stage: "acquired" | "released" = "acquired") {
 	const native = new KernelLocks();
 	let pausedPath = "";
 	const locks: KernelLockProvider = {
@@ -216,11 +207,19 @@ function pauseUsageLock(entered: () => void, release: Promise<void>) {
 			const { ownedFileIdentity } = lock;
 			return {
 				...(ownedFileIdentity ? { ownedFileIdentity: () => ownedFileIdentity.call(lock) } : {}),
-				close: () => lock.close(),
-				run: (use, signal) =>
-					lock.run(async (scope) => {
+				close: async () => {
+					await lock.close();
+					if (stage === "released") {
 						entered();
 						await release;
+					}
+				},
+				run: (use, signal) =>
+					lock.run(async (scope) => {
+						if (stage === "acquired") {
+							entered();
+							await release;
+						}
 						return use(scope);
 					}, signal),
 			};
@@ -255,7 +254,7 @@ describe("released Pi published content usage", () => {
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
 	});
 
-	it("counts all manifest-listed payloads and each distinct referenced library bundle within the scope", async () => {
+	it("counts all committed payloads and each distinct referenced library bundle within the scope", async () => {
 		const source = await fixture();
 		await expect(source.client.publishedContentUsage({ scope: "session" })).resolves.toStrictEqual(
 			source.expected("session", 0, 0),
@@ -265,7 +264,7 @@ describe("released Pi published content usage", () => {
 		source.changeLibrary("newer");
 		const second = await source.publish(first, "<h1>Later</h1>", 1);
 		const unpublished = await source.create();
-		const sourceBytes = await source.journalBytes(created, first, second, unpublished);
+		const sourceBytes = source.journalBytes(created, first, second, unpublished);
 		await mkdir(join(source.root.paths.libraries, "0".repeat(64)), { mode: 0o700 });
 		const target = await fixture(source.root.path);
 		const reference = await target.client.attach(
@@ -274,18 +273,18 @@ describe("released Pi published content usage", () => {
 		);
 		// REFERENCE does not transfer the published version, but creates its own editable draft.
 		await expect(target.client.publishedContentUsage({ scope: "session" })).resolves.toStrictEqual(
-			target.expected("session", 0, 0, 0, 1, 11, await target.journalBytes(reference)),
+			target.expected("session", 0, 0, 0, 1, 11, target.journalBytes(reference)),
 		);
 		const copy = await target.client.attach(
 			{ mode: "copy", ref: first.version.ref, feedback: "consumer" },
 			{ operationId: newOperationId() },
 		);
-		// COPY adds another draft but no manifest-listed version until it is published.
+		// COPY adds another draft but no committed version until it is published.
 		await expect(target.client.publishedContentUsage({ scope: "session" })).resolves.toStrictEqual(
-			target.expected("session", 0, 0, 0, 2, 22, await target.journalBytes(reference, copy)),
+			target.expected("session", 0, 0, 0, 2, 22, target.journalBytes(reference, copy)),
 		);
 		const publishedCopy = await target.publish(copy, "<h1>£</h1>");
-		const targetBytes = await target.journalBytes(reference, copy, publishedCopy);
+		const targetBytes = target.journalBytes(reference, copy, publishedCopy);
 		const sourceState = await seedAppData(source.root, first.binding.artefactId, true);
 		const whitespace = `\n${await readFile(sourceState, "utf8")}  \n`;
 		await writeFile(sourceState, whitespace);
@@ -376,15 +375,14 @@ describe("released Pi published content usage", () => {
 		const notCreated = await target.create();
 		assert.ok(notCreated.binding.draft);
 		await rm(join(target.root.paths.drafts, notCreated.binding.draft.id), { recursive: true });
-		const reservation = target.operationPath(notCreated.operationId);
-		const journal = await jsonObject(reservation);
-		const reserved = `${JSON.stringify({ ...journal, state: "reserved" }, undefined, 2)}\n`;
-		await writeFile(reservation, reserved);
+		const reservation = target.receipt(notCreated.operationId);
+		const reserved = { ...reservation.read(), state: "reserved" };
+		reservation.replace(reserved);
 		await writeFile(join(target.root.paths.operations, ".atomic-unused.tmp"), "not a canonical record");
-		const originalBytes = await source.journalBytes(created, first);
-		const laterBytes = await target.journalBytes(reference, later, laterDraft);
-		const copyBytes = await target.journalBytes(copy);
-		const unassignedBytes = await target.journalBytes(notCreated);
+		const originalBytes = source.journalBytes(created, first);
+		const laterBytes = target.journalBytes(reference, later, laterDraft);
+		const copyBytes = target.journalBytes(copy);
+		const unassignedBytes = target.journalBytes(notCreated);
 		const path = await seedAppData(target.root, laterDraft.binding.artefactId);
 		const { byteLength: dataBytes } = await readFile(path);
 		expect({
@@ -408,36 +406,31 @@ describe("released Pi published content usage", () => {
 				dataBytes,
 			),
 		});
-		await writeFile(reservation, "invalid JSON");
+		reservation.damage();
 		await expect(target.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		await writeFile(reservation, reserved);
-		await rm(source.root.artefactPaths(created.binding.artefactId).manifest);
+		reservation.replace(reserved);
+		source.receipt(first.operationId).remove();
 		await expect(target.client.publishedContentUsage({ scope: "workspace" })).rejects.toBeInstanceOf(
 			StorageRecordError,
 		);
 	});
 
-	it("requires the allocated artefact directory of an uncommitted first PUBLISH, not a manifest", async () => {
-		const { client, root, create, publish, expected, operationPath, journalBytes } = await fixture();
+	it("charges an uncommitted first PUBLISH to the workspace only while its creation exists", async () => {
+		const { client, create, publish, expected, receipt, journalBytes } = await fixture();
 		const created = await create();
 		const operationId = newOperationId();
 		await expect(publish(created, "first", 99, operationId)).rejects.toBeInstanceOf(PublicationConflictError);
-		const { length: bytes } = await readFile(operationPath(operationId));
+		const bytes = receipt(operationId).bytes();
 		await expect(client.publishedContentUsage({ scope: "workspace" })).resolves.toStrictEqual(
-			expected("workspace", 0, 0, 0, 1, 0, (await journalBytes(created)) + bytes),
+			expected("workspace", 0, 0, 0, 1, 0, journalBytes(created) + bytes),
 		);
-		const createPath = operationPath(created.operationId);
-		const creation = await readFile(createPath);
-		await rm(createPath);
+		receipt(created.operationId).remove();
 		await expect(client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
 			expected("global", 0, 0, 0, 1, 0, bytes, bytes),
 		);
 		await expect(client.publishedContentUsage({ scope: "workspace" })).resolves.toStrictEqual(
 			expected("workspace", 0, 0, 0, 1, 0),
 		);
-		await writeFile(createPath, creation, { mode: 0o600 });
-		await rm(root.artefactPaths(created.binding.artefactId).directory, { recursive: true });
-		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
 	const birthCases = [
@@ -459,24 +452,16 @@ describe("released Pi published content usage", () => {
 
 	it("attributes a losing first complete-file CAS reservation to the winning workspace", async () => {
 		await withReferenceStore(async (root) => {
-			const initial = publicationInput();
-			const loser = { ...initial, initialArtefact: { ...initial.initialArtefact, sessionId: "losing-birth" } };
+			const loser = publicationInput();
 			const winner = publicationInput();
-			// The winning birth session does not have to be the session that wrote the PUBLISH journal.
-			const winningInput = {
-				...winner,
-				initialArtefact: { ...winner.initialArtefact, workspaceId: "workspace-b", sessionId: "winning-birth" },
-			};
-			const losingPath = root.operationPaths(
-				ownPublication(loser, root.identity.storageId, root.modelLimits).operation,
-			);
-			const winningPath = root.operationPaths(
-				ownPublication(winningInput, root.identity.storageId, root.modelLimits).operation,
-			);
+			const winningInput = { ...winner, initialArtefact: { ...winner.initialArtefact, workspaceId: "workspace-b" } };
+			const losingOperation = ownPublication(loser, root.identity.storageId, root.modelLimits).operation;
+			const winningOperation = ownPublication(winningInput, root.identity.storageId, root.modelLimits).operation;
+			const namespaceLock = join(root.paths.locks, "operations.lock");
 			const reached = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const barrier = pauseUsageLock(reached.resolve, release.promise);
-			barrier.pause(losingPath.lock);
+			const barrier = pauseUsageLock(reached.resolve, release.promise, "released");
+			barrier.pause(namespaceLock);
 			const losingRoot = await StoreRoot.open(root.path, { locks: barrier.locks });
 			const pending = losingRoot.run((scope) =>
 				new Publications(losingRoot, new PublicationProtocol()).publish(loser, scope),
@@ -495,11 +480,9 @@ describe("released Pi published content usage", () => {
 						{ scope: "workspace" },
 					);
 				const expectUsage = async () => {
-					const [usageA, usageB, losingJournal, winningJournal] = await Promise.all([
+					const [usageA, usageB] = await Promise.all([
 						usage(loser.initialArtefact.workspaceId),
 						usage(winningInput.initialArtefact.workspaceId),
-						readFile(losingPath.record),
-						readFile(winningPath.record),
 					]);
 					const empty = {
 						label: "Artefact content usage",
@@ -521,7 +504,9 @@ describe("released Pi published content usage", () => {
 							versionCount: 1,
 							declaredPayloadBytes: Buffer.byteLength(winner.request.source.files[0].content.text),
 							checkedLibraryBundleBytes: Buffer.byteLength(winner.bundle.files[0].content.text),
-							checkedOperationJournalBytes: losingJournal.length + winningJournal.length,
+							checkedOperationJournalBytes:
+								new CatalogueReceipt(root, losingOperation).bytes() +
+								new CatalogueReceipt(root, winningOperation).bytes(),
 						},
 					]);
 				};
@@ -542,147 +527,21 @@ describe("released Pi published content usage", () => {
 	it.each([
 		{ state: "failed", base: 99 },
 		{ state: "committed", base: undefined },
-	])("requires the exact permanent allocation of a $state PUBLISH", async ({ state, base }) => {
+	])("rejects a damaged $state PUBLISH receipt", async ({ state, base }) => {
 		const source = await fixture();
 		const created = await source.create();
 		const operationId = newOperationId();
 		await Promise.allSettled([source.publish(created, "first", base, operationId)]);
-		const record = decodePublicationRecord(
-			await jsonObject(source.operationPath(operationId)),
-			undefined,
-			source.root.modelLimits,
-		);
+		const record = decodePublicationRecord(source.receipt(operationId).read(), undefined, source.root.modelLimits);
 		expect(record.state).toBe(state);
-		const path = source.root.allocationPath(record.result.version.ref);
-		const claim = await jsonObject(path);
+		const saved = source.receipt(operationId);
 		const usage = () => source.client.publishedContentUsage({ scope: "global" });
 		const before = await usage();
-		await writeFile(
-			path,
-			JSON.stringify({ ...claim, operation: { ...record.operation, operationId: newOperationId() } }),
-		);
-		await expect(usage()).rejects.toStrictEqual(new VersionEnvelopeError("mismatch", path));
-		await rm(path);
-		await expect(usage()).rejects.toStrictEqual(new VersionEnvelopeError("ambiguous", path));
-		await writeFile(path, JSON.stringify(claim), { mode: 0o600 });
+		saved.damage();
+		await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
+		saved.replace(record);
 		await expect(usage()).resolves.toStrictEqual(before);
 	});
-
-	it("applies the allocation reader's 8 KiB claim limit to usage", async () => {
-		const source = await fixture();
-		const published = await source.publish(await source.create(), "first");
-		const path = source.root.allocationPath(published.version.ref);
-		const claim = await readFile(path, "utf8");
-		const usage = () => source.client.publishedContentUsage({ scope: "global" });
-		const before = await usage();
-		const maximum = claim.padEnd(VERSION_ALLOCATION_LIMITS.claimBytes, " ");
-		await writeFile(path, maximum);
-		await expect(usage()).resolves.toStrictEqual(before);
-		await writeFile(path, `${maximum} `);
-		await expect(usage()).rejects.toBeInstanceOf(AtomicFileError);
-	});
-
-	it("bounds usage allocation entries across artefacts, including orphan claims", async () => {
-		const source = await fixture(undefined, undefined, "workspace-a");
-		const other = await fixture(source.root.path, undefined, "workspace-b");
-		const created = await source.create();
-		const otherCreated = await other.create();
-		const first = await source.publish(created, "first");
-		const second = await other.publish(otherCreated, "second");
-		const { root } = source;
-		const { origin } = source.expected("session", 0, 0);
-		const context = { ...origin, signal: new AbortController().signal };
-		const service = new AuthoringService(root, { operationLimits: { entries: 8, recordBytes: 1_048_576 } });
-		const usage = (scope: Scope) => service.publishedContentUsage(context, { scope });
-		const list = () => service.list(context, { scope: "global" });
-		const allocations = new VersionAllocations(root);
-		const allocateOrphan = ({ version: { ref } }: PublicationReceipt) =>
-			root.run((scope) =>
-				allocations.allocate(
-					ref.artefactId,
-					{
-						storageId: root.identity.storageId,
-						sessionId: origin.sessionId,
-						consumerId: "usage-consumer",
-						operationId: newOperationId(),
-					},
-					scope,
-				),
-			);
-		const seedOrphans = async (publication: PublicationReceipt) => {
-			await allocateOrphan(publication);
-			await allocateOrphan(publication);
-			await allocateOrphan(publication);
-		};
-		await seedOrphans(first);
-		await seedOrphans(second);
-		const firstBytes = await source.journalBytes(created, first);
-		const secondBytes = await other.journalBytes(otherCreated, second);
-		const global = source.expected("global", 2, 11, 2, 2, 0, firstBytes + secondBytes);
-		await expect(usage("global")).resolves.toStrictEqual(global);
-		await expect(usage("session")).resolves.toStrictEqual(source.expected("session", 1, 5, 2, 1, 0, firstBytes));
-		await expect(usage("workspace")).resolves.toStrictEqual(source.expected("workspace", 1, 5, 2, 1, 0, firstBytes));
-		const catalogue = await list();
-		const excess = await allocateOrphan(second);
-		const expectOverBudget = async (scope: Scope) => {
-			await expect(usage(scope)).rejects.toStrictEqual(
-				new StorageRecordError(
-					"allocation claims",
-					new InputValidationError("Allocation entries exceed the usage inspection limit"),
-				),
-			);
-			await expect(root.locks.probe(join(root.paths.locks, "operations.lock"))).resolves.toBe("free");
-		};
-		await expectOverBudget("global");
-		await expectOverBudget("session");
-		await expectOverBudget("workspace");
-		await expect(list()).resolves.toStrictEqual(catalogue);
-		await rm(root.allocationPath(excess.ref));
-		await expect(usage("global")).resolves.toStrictEqual(global);
-	});
-
-	it("rejects duplicate operation claims for usage without hiding the catalogue's published version", async () => {
-		const source = await fixture();
-		const published = await source.publish(await source.create(), "first");
-		const { ref } = published.version;
-		const claim = await jsonObject(source.root.allocationPath(ref));
-		const list = (query = "") => source.client.list({ scope: "global", query });
-		const catalogue = await list();
-		const search = await list("first");
-		assert.equal(search.items.length, 1);
-		const duplicate = { ...ref, version: ref.version + 1 };
-		await writeFile(source.root.allocationPath(duplicate), JSON.stringify({ ...claim, ref: duplicate }), {
-			mode: 0o600,
-		});
-		await expect(list()).resolves.toStrictEqual(catalogue);
-		await expect(list("first")).resolves.toStrictEqual(search);
-		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-	});
-
-	it.each(["losing", "committed"] as const)(
-		"lists the inventory when a %s publication lacks its claim",
-		async (kind) => {
-			const source = await fixture();
-			const first = await source.publish(await source.create(), "first");
-			const operationId = newOperationId();
-			await expect(source.publish(first, "abandoned", 99, operationId)).rejects.toBeInstanceOf(
-				PublicationConflictError,
-			);
-			const record = decodePublicationRecord(
-				await jsonObject(source.operationPath(operationId)),
-				undefined,
-				source.root.modelLimits,
-			);
-			const before = await source.inventory();
-			const ref = { losing: record.result.version.ref, committed: first.version.ref }[kind];
-			const missing = source.root.allocationPath(ref);
-			await rm(missing);
-			await expect(source.inventory()).resolves.toStrictEqual(before);
-			await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toStrictEqual(
-				new VersionEnvelopeError("ambiguous", missing),
-			);
-		},
-	);
 
 	it.each(birthCases)(
 		"checks the original $kind draft birth after a successor draft is selected",
@@ -719,8 +578,8 @@ describe("released Pi published content usage", () => {
 			const created = await birth(source);
 			const operationId = newOperationId();
 			await expect(source.publishDraft(created, 99, operationId)).rejects.toBeInstanceOf(PublicationConflictError);
-			const path = source.operationPath(operationId);
-			const record = decodeStoredPublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
+			const stored = source.receipt(operationId);
+			const record = decodeStoredPublicationRecord(stored.read(), undefined, source.root.modelLimits);
 			assert.equal(record.state, "draft-failed");
 			const contradictoryBirth = {
 				...record.draftSource,
@@ -729,9 +588,9 @@ describe("released Pi published content usage", () => {
 			const usage = () => source.client.publishedContentUsage({ scope: "global" });
 			const checkContradiction = async () => {
 				const before = await usage();
-				await writeFile(path, JSON.stringify({ ...record, draftSource: contradictoryBirth }));
+				stored.replace({ ...record, draftSource: contradictoryBirth });
 				await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
-				await writeFile(path, JSON.stringify(record));
+				stored.replace(record);
 				await expect(usage()).resolves.toStrictEqual(before);
 			};
 			await checkContradiction();
@@ -751,49 +610,40 @@ describe("released Pi published content usage", () => {
 		assert.ok(first.binding.draft);
 		await writeFile(join(first.binding.draft.directory, first.binding.draft.entryFile), "later");
 		const later = await source.publishDraft(first, 1);
-		const path = source.operationPath(later.operationId);
-		const original = await readFile(path, "utf8");
-		const record = decodePublicationRecord(JSON.parse(original), undefined, source.root.modelLimits);
+		const stored = source.receipt(later.operationId);
+		const original = stored.read();
+		const record = decodePublicationRecord(original, undefined, source.root.modelLimits);
 		assert.ok(record.draftSource);
-		assert.ok(record.initialArtefact);
+
 		assert.ok(record.binding.draft);
+		const creation = decodePublicationRecord(
+			source.receipt(first.operationId).read(),
+			undefined,
+			source.root.modelLimits,
+		);
+		assert.ok(creation.initialArtefact);
+		const initialArtefact = { ...creation.initialArtefact };
 		const draft = { ...record.binding.draft, id: foreignDraft.id };
 		const request = { ...record.draftSource.request, source: { kind: "draft", draftId: draft.id } };
 		const requestDigest = fingerprintOperation("publish", {
 			origin: { ...record.origin },
 			request,
 			bundleDigest: record.result.version.libraryBundleId,
-			initialArtefact: { ...record.initialArtefact },
+			initialArtefact,
 		});
-		const { manifest } = source.root.artefactPaths(created.binding.artefactId);
-		const beforeManifest = await readFile(manifest, "utf8");
-		const data = decodeArtefactManifest(
-			JSON.parse(beforeManifest),
-			source.root.identity.storageId,
-			created.binding.artefactId,
-			source.root.modelLimits,
-		);
 		const usage = () => source.client.publishedContentUsage({ scope: "global" });
 		const before = { usage: await usage(), inventory: await source.inventory() };
-		await writeFile(
-			path,
-			JSON.stringify({
-				...record,
-				binding: { ...record.binding, draft },
-				result: { ...record.result, successorBinding: { ...record.result.successorBinding, draft } },
-				draftSource: { ...record.draftSource, request },
-				requestDigest,
-			}),
-		);
-		const [initial, member] = data.publications;
-		assert.ok(initial);
-		assert.ok(member);
-		assert.equal(member.ref.version, later.version.ref.version);
-		await writeFile(manifest, JSON.stringify({ ...data, publications: [initial, { ...member, requestDigest }] }));
+		stored.replace({
+			...record,
+			initialArtefact,
+			binding: { ...record.binding, draft },
+			result: { ...record.result, successorBinding: { ...record.result.successorBinding, draft } },
+			draftSource: { ...record.draftSource, request },
+			requestDigest,
+		});
 		await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
-		await expect(source.inventory()).resolves.toStrictEqual(before.inventory);
-		await writeFile(path, original);
-		await writeFile(manifest, beforeManifest);
+		await expect(source.inventory()).rejects.toBeInstanceOf(StorageRecordError);
+		stored.replace(original);
 		expect({ usage: await usage(), inventory: await source.inventory() }).toStrictEqual(before);
 	});
 
@@ -831,146 +681,112 @@ describe("released Pi published content usage", () => {
 		const failed = newOperationId();
 		await expect(source.publishDraft(retained, 99, failed)).rejects.toBeInstanceOf(PublicationConflictError);
 		const later = await source.publishDraft(retained, 1);
-		const failedPath = source.operationPath(failed);
-		const { length: failedBytes } = await readFile(failedPath);
+		const failedReceipt = source.receipt(failed);
+		const failedBytes = failedReceipt.bytes();
 		const usage = () => source.client.publishedContentUsage({ scope: "global" });
 		const list = () => source.client.list({ scope: "global" });
 		const catalogue = await list();
-		const journalBytes = (await source.journalBytes(created, first, retained, later)) + failedBytes;
+		const journalBytes = source.journalBytes(created, first, retained, later) + failedBytes;
 		const installed = source.expected("global", 2, 10, 2, 2, 5, journalBytes);
 		const detached = source.expected("global", 2, 10, 2, 1, 0, journalBytes);
 		await expect(usage()).resolves.toStrictEqual(installed);
 
-		const contradict = async (path: string) => {
-			const original = await readFile(path, "utf8");
-			const record = decodeStoredPublicationRecord(JSON.parse(original), undefined, source.root.modelLimits);
+		const contradict = (stored: CatalogueReceipt) => {
+			const original = stored.read();
+			const record = decodeStoredPublicationRecord(original, undefined, source.root.modelLimits);
 			assert.ok(record.draftSource);
 			assert.equal(record.draftSource.request.source.draftId, draft.id);
 			expect(record.draftSource.birthOwner).toStrictEqual(birthOwner);
 			const draftSource = { ...record.draftSource, birthOwner: { ...birthOwner, workspaceId: "other-workspace" } };
-			await writeFile(path, JSON.stringify({ ...record, draftSource }));
-			return () => writeFile(path, original);
+			stored.replace({ ...record, draftSource });
+			return () => {
+				stored.replace(original);
+			};
 		};
-		const checkContradiction = async (path: string, expected: PublishedContentUsage) => {
-			const restore = await contradict(path);
-			await expect(list()).resolves.toStrictEqual(catalogue);
+		const checkContradiction = async (
+			stored: CatalogueReceipt,
+			expected: PublishedContentUsage,
+			checkCatalogue: () => Promise<void>,
+		) => {
+			const restore = contradict(stored);
+			await checkCatalogue();
 			await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
-			await restore();
+			restore();
 			await expect(usage()).resolves.toStrictEqual(expected);
 			await expect(list()).resolves.toStrictEqual(catalogue);
 		};
-		const publishedPath = source.operationPath(later.operationId);
-		await checkContradiction(failedPath, installed);
-		await checkContradiction(publishedPath, installed);
+		const publishedReceipt = source.receipt(later.operationId);
+		const unchanged = async () => {
+			await expect(list()).resolves.toStrictEqual(catalogue);
+		};
+		const damaged = async () => {
+			await expect(list()).rejects.toBeInstanceOf(StorageRecordError);
+		};
+		await checkContradiction(failedReceipt, installed, unchanged);
+		await checkContradiction(publishedReceipt, installed, damaged);
 
 		await rm(join(source.root.paths.drafts, draft.id), { recursive: true });
 		await expect(usage()).resolves.toStrictEqual(detached);
-		await checkContradiction(failedPath, detached);
-		await checkContradiction(publishedPath, detached);
+		await checkContradiction(failedReceipt, detached, unchanged);
+		await checkContradiction(publishedReceipt, detached, damaged);
 
-		const producer = source.operationPath(retained.operationId);
-		const committed = await jsonObject(producer);
-		await writeFile(producer, JSON.stringify({ ...committed, state: "reserved" }));
-		const witnessOnly = {
-			...detached,
-			checkedOperationJournalBytes: (await source.journalBytes(created, first, retained, later)) + failedBytes,
-		};
-		await expect(usage()).resolves.toStrictEqual(witnessOnly);
-
-		await checkContradiction(publishedPath, witnessOnly);
-
-		await rm(failedPath);
-		await contradict(publishedPath);
-		expect({ usage: await usage(), catalogue: await list() }).toStrictEqual({
-			usage: {
-				...witnessOnly,
-				checkedOperationJournalBytes: await source.journalBytes(created, first, retained, later),
-			},
-			catalogue,
-		});
+		const producer = source.receipt(retained.operationId);
+		producer.replace({ ...producer.read(), state: "reserved" });
+		await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
-	it.each(versionDraftCases)(
-		"checks captured COPY source birth against detached $kind evidence",
-		async ({ retain }) => {
-			const source = await fixture();
-			const published = await source.publish(await source.create(), "first");
-			const retained = await retain(source, published);
-			const { draft } = retained.binding;
-			assert.ok(draft);
-			const { birthOwner, format } = await source.root.run((scope) =>
-				new Drafts(source.root).inspect({ id: draft.id }, scope),
-			);
-			const input = {
-				operationId: newOperationId(),
-				origin: { sessionId: "copier", consumerId: "copier", anchorEntryId: "anchor" },
-				workspaceId: "destination",
-				request: {
-					mode: "copy",
-					feedback: "consumer",
-					source: { kind: "draft", id: draft.id, birthOwner, format, title: "Usage", description: "Description" },
-				},
-			} as const;
-			const copied = await source.root.run((scope) =>
+	it.each(versionDraftCases)("rejects a draft COPY from a $kind binding", async ({ retain }) => {
+		const source = await fixture();
+		const published = await source.publish(await source.create(), "first");
+		const retained = await retain(source, published);
+		const { draft } = retained.binding;
+		assert.ok(draft);
+		const { birthOwner, format } = await source.root.run((scope) =>
+			new Drafts(source.root).inspect({ id: draft.id }, scope),
+		);
+		const input = {
+			operationId: newOperationId(),
+			origin: { sessionId: "copier", consumerId: "copier", anchorEntryId: "anchor" },
+			workspaceId: "destination",
+			request: {
+				mode: "copy",
+				feedback: "consumer",
+				source: { kind: "draft", id: draft.id, birthOwner, format, title: "Usage", description: "Description" },
+			},
+		} as const;
+		await expect(
+			source.root.run((scope) =>
 				new CopyAttachments(source.root, new CreateProtocol()).attachDraftRecord(input, scope),
-			);
-			assert.ok(copied.capture);
-			const path = source.root.operationPaths(copied.operation).record;
-			const original = await readFile(path, "utf8");
-			await rm(join(source.root.paths.drafts, draft.id), { recursive: true });
-			const usage = () => source.client.publishedContentUsage({ scope: "global" });
-			const list = () => source.client.list({ scope: "global" });
-			const before = { usage: await usage(), catalogue: await list() };
-			const contradictory = ownDraftCopyAttachment(
-				{
-					...input,
-					request: {
-						...input.request,
-						source: {
-							...input.request.source,
-							birthOwner: { ...birthOwner, workspaceId: "other-workspace" },
-						},
-					},
-				},
-				source.root.identity.storageId,
-			);
-			await writeFile(path, JSON.stringify({ ...copied, ...contradictory }));
-			await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
-			await expect(list()).resolves.toStrictEqual(before.catalogue);
-			await writeFile(path, original);
-			expect({ usage: await usage(), catalogue: await list() }).toStrictEqual(before);
-		},
-	);
+			),
+		).rejects.toBeInstanceOf(StorageRecordError);
+	});
 
-	it("uses manifest birth provenance rather than a later draft PUBLISH's input metadata", async () => {
+	it("uses the birth workspace for a later draft PUBLISH", async () => {
 		const source = await fixture();
 		const created = await source.create();
 		const first = await source.publish(created, "first");
 		const operationId = newOperationId();
 		await expect(source.publishDraft(first, 99, operationId)).rejects.toBeInstanceOf(PublicationConflictError);
-		const path = source.operationPath(operationId);
-		const record = decodeStoredPublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
+		const stored = source.receipt(operationId);
+		const record = decodeStoredPublicationRecord(stored.read(), undefined, source.root.modelLimits);
 		assert.equal(record.state, "draft-failed");
-		assert.ok(record.initialArtefact);
-		const initialArtefact = { ...record.initialArtefact, workspaceId: "other" };
+		const creation = decodePublicationRecord(
+			source.receipt(first.operationId).read(),
+			undefined,
+			source.root.modelLimits,
+		);
+		assert.ok(creation.initialArtefact);
+		const initialArtefact = { ...creation.initialArtefact, workspaceId: "other" };
 		const requestDigest = fingerprintOperation("publish", {
 			origin: { ...record.origin },
 			request: { ...record.draftSource.request },
 			bundleDigest: record.result.version.libraryBundleId,
 			initialArtefact,
 		});
-		const evidence = JSON.stringify({ ...record, requestDigest, initialArtefact });
-		await writeFile(path, evidence);
+		const evidence = { ...record, requestDigest, initialArtefact };
+		stored.replace(evidence);
 		await expect(source.client.publishedContentUsage({ scope: "workspace" })).resolves.toStrictEqual(
-			source.expected(
-				"workspace",
-				1,
-				5,
-				2,
-				1,
-				0,
-				(await source.journalBytes(created, first)) + Buffer.byteLength(evidence),
-			),
+			source.expected("workspace", 1, 5, 2, 1, 0, source.journalBytes(created, first) + stored.bytes()),
 		);
 	});
 
@@ -979,55 +795,24 @@ describe("released Pi published content usage", () => {
 		{ field: "session", change: { sessionId: "other-session" } },
 	];
 
-	it.each(birthCases.flatMap((birthCase) => birthOriginCases.map((origin) => ({ ...birthCase, ...origin }))))(
-		"rejects a manifest whose birth $field contradicts committed $kind",
-		async ({ birth, change }) => {
-			const source = await fixture();
-			const created = await birth(source);
-			const first = await source.publish(created, "first");
-			const path = source.operationPath(first.operationId);
-			const record = decodePublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
-			assert.ok(record.initialArtefact);
-			const { manifest } = source.root.artefactPaths(created.binding.artefactId);
-			const contents = await jsonObject(manifest);
-			await writeFile(manifest, JSON.stringify({ ...contents, ...change }));
-			// Keep the first PUBLISH in agreement with the manifest to isolate committed CREATE/COPY evidence.
-			await writeFile(path, JSON.stringify({ ...record, initialArtefact: { ...record.initialArtefact, ...change } }));
-			await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		},
-	);
+	it.each(
+		birthCases.flatMap((birthCase) =>
+			birthOriginCases.map(({ field, change }) => ({ kind: birthCase.kind, birth: birthCase.birth, field, change })),
+		),
+	)("rejects a first publication whose birth $field contradicts committed $kind", async ({ birth, change }) => {
+		const source = await fixture();
+		const created = await birth(source);
+		const first = await source.publish(created, "first");
+		const stored = source.receipt(first.operationId);
+		const record = decodePublicationRecord(stored.read(), undefined, source.root.modelLimits);
+		assert.ok(record.initialArtefact);
+		stored.replace({ ...record, initialArtefact: { ...record.initialArtefact, ...change } });
+		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
+	});
 
-	it.each(birthOriginCases)(
-		"rejects a first committed complete-file PUBLISH whose birth $field contradicts the manifest",
-		async ({ change }) => {
-			const source = await fixture();
-			const first = await source.publish(await source.create(), "first");
-			const path = source.operationPath(first.operationId);
-			const record = decodePublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
-			assert.ok(record.initialArtefact);
-			await writeFile(path, JSON.stringify({ ...record, initialArtefact: { ...record.initialArtefact, ...change } }));
-			await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		},
-	);
-
-	it.each([
-		{
-			state: "committed",
-			authority: "CREATE journal",
-			firstRemoval: "draft metadata",
-			remainingDrafts: 1,
-			unassigned: 0,
-		},
-		{
-			state: "reserved",
-			authority: "draft metadata",
-			firstRemoval: "CREATE journal",
-			remainingDrafts: 2,
-			unassigned: 1,
-		},
-	] as const)(
-		"checks the exact source of a captured $state draft COPY against $authority without attributing by witness",
-		async ({ state, authority, firstRemoval, remainingDrafts, unassigned }) => {
+	it.each(["committed", "reserved"] as const)(
+		"checks a %s draft COPY against its source even after the draft is removed",
+		async (state) => {
 			const source = await fixture();
 			const created = await source.create();
 			const { draft } = created.binding;
@@ -1050,17 +835,11 @@ describe("released Pi published content usage", () => {
 				new CopyAttachments(source.root, new CreateProtocol()).attachDraftRecord(input, scope),
 			);
 			assert.ok(copied.capture);
-			const path = source.root.operationPaths(copied.operation).record;
-			const paths = {
-				"draft metadata": join(source.root.paths.drafts, draft.id),
-				"CREATE journal": source.operationPath(created.operationId),
-			};
-			await rm(paths[firstRemoval], { recursive: true });
-			await writeFile(path, JSON.stringify({ ...copied, state }));
+			const stored = new CatalogueReceipt(source.root, copied.operation);
+			await rm(join(source.root.paths.drafts, draft.id), { recursive: true });
+			stored.replace({ ...copied, state });
 			const usage = () => source.client.publishedContentUsage({ scope: "global" });
 			const before = await usage();
-			expect(before.draftCount).toBe(remainingDrafts);
-
 			const contradictory = ownDraftCopyAttachment(
 				{
 					...input,
@@ -1077,20 +856,10 @@ describe("released Pi published content usage", () => {
 				},
 				source.root.identity.storageId,
 			);
-			const { capture, ...reservation } = copied;
-			await writeFile(path, JSON.stringify({ ...reservation, ...contradictory, state: "reserved" }));
-			const uncaptured = await usage();
-			expect(uncaptured.draftCount).toBe(remainingDrafts);
-			const evidence = JSON.stringify({ ...reservation, ...contradictory, capture, state });
-			await writeFile(path, evidence);
+			stored.replace({ ...copied, ...contradictory, state });
 			await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
-
-			await rm(paths[authority], { recursive: true });
-			const bytes = Buffer.byteLength(evidence);
-			await expect(usage()).resolves.toStrictEqual(source.expected("global", 0, 0, 0, 1, 5, bytes, unassigned * bytes));
-			await expect(source.client.publishedContentUsage({ scope: "workspace" })).resolves.toStrictEqual(
-				source.expected("workspace", 0, 0),
-			);
+			stored.replace({ ...copied, state });
+			await expect(usage()).resolves.toStrictEqual(before);
 		},
 	);
 
@@ -1101,18 +870,14 @@ describe("released Pi published content usage", () => {
 		await expect(source.publish(created, "abandoned", 99, abandoned)).rejects.toBeInstanceOf(PublicationConflictError);
 		const first = await source.publish(created, "first");
 		assert.equal(first.version.ref.version, 2);
-		const path = source.operationPath(first.operationId);
-		const { initialArtefact, ...record } = decodePublicationRecord(
-			await jsonObject(path),
-			undefined,
-			source.root.modelLimits,
-		);
+		const stored = source.receipt(first.operationId);
+		const { initialArtefact, ...record } = decodePublicationRecord(stored.read(), undefined, source.root.modelLimits);
 		assert.ok(initialArtefact);
-		const { length: failedBytes } = await readFile(source.operationPath(abandoned));
+		const failedBytes = source.receipt(abandoned).bytes();
 		await expect(source.client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
-			source.expected("global", 1, 5, 2, 1, 0, (await source.journalBytes(created, first)) + failedBytes),
+			source.expected("global", 1, 5, 2, 1, 0, source.journalBytes(created, first) + failedBytes),
 		);
-		await writeFile(path, JSON.stringify(record));
+		stored.replace(record);
 		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
@@ -1134,8 +899,8 @@ describe("released Pi published content usage", () => {
 		await writeFile(join(detached.directory, "index.html"), "detached");
 		const target = await fixture(source.root.path);
 		const created = await target.create();
-		const sourceBytes = await source.journalBytes(input);
-		const targetBytes = await target.journalBytes(created);
+		const sourceBytes = source.journalBytes(input);
+		const targetBytes = target.journalBytes(created);
 		expect({
 			source: await source.client.publishedContentUsage({ scope: "session" }),
 			target: await target.client.publishedContentUsage({ scope: "session" }),
@@ -1182,14 +947,13 @@ describe("released Pi published content usage", () => {
 		await expect(readdir(root.paths.locks)).resolves.toStrictEqual(before);
 	});
 
-	it("refuses a manifest publication without its canonical journal, even outside the requested scope", async () => {
+	it("refuses a damaged historical receipt even outside the requested scope", async () => {
 		const source = await fixture();
 		const first = await source.publish(await source.create(), "first");
 		const second = await source.publish(first, "second", 1);
 		const other = await fixture(source.root.path);
-		const before = await source.inventory();
-		await rm(source.operationPath(second.operationId));
-		await expect(source.inventory()).resolves.toStrictEqual(before);
+		await source.publish(second, "third", 2);
+		source.receipt(second.operationId).damage();
 		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 		await expect(other.client.publishedContentUsage({ scope: "session" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
@@ -1206,31 +970,25 @@ describe("released Pi published content usage", () => {
 	])("refuses missing exact published provenance for a surviving $kind journal", async ({ retain }) => {
 		const source = await fixture();
 		const first = await source.publish(await source.create(), "first");
-		const { manifest } = source.root.artefactPaths(first.binding.artefactId);
-		const earlier = await readFile(manifest);
 		const second = await source.publish(first, "second", 1);
 		const retained = await retain(source, second);
-		const journal = source.operationPath(retained.operationId);
-		const evidence = await readFile(journal);
-		await rm(source.operationPath(second.operationId));
-		await writeFile(manifest, earlier);
+		const journal = source.receipt(retained.operationId);
+		const evidence = journal.text();
+		source.receipt(second.operationId).remove();
 		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		await expect(readFile(journal)).resolves.toStrictEqual(evidence);
+		expect(journal.text()).toBe(evidence);
 	});
 
 	it("requires CHECKOUT's prior selected version even when its requested target is still published", async () => {
 		const source = await fixture();
 		const first = await source.publish(await source.create(), "first");
-		const { manifest } = source.root.artefactPaths(first.binding.artefactId);
-		const earlier = await readFile(manifest);
 		const second = await source.publish(first, "second", 1);
 		const checkout = await source.client.checkout(
 			{ bindingId: second.binding.id, expectedBindingGeneration: second.binding.generation, ref: first.version.ref },
 			{ operationId: newOperationId() },
 		);
 		assert.deepEqual(checkout.binding.selectedVersion, first.version.ref);
-		await rm(source.operationPath(second.operationId));
-		await writeFile(manifest, earlier);
+		source.receipt(second.operationId).remove();
 		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
@@ -1238,13 +996,13 @@ describe("released Pi published content usage", () => {
 		{ kind: "missing", base: undefined },
 		{ kind: "stale", base: 1 },
 		{ kind: "self-referential", base: 3 },
-	])("rejects manifest commitment with a $kind PUBLISH base", async ({ base }) => {
+	])("rejects a committed publication with a $kind PUBLISH base", async ({ base }) => {
 		const source = await fixture();
 		const first = await source.publish(await source.create(), "first");
 		const second = await source.publish(first, "second", 1);
 		const third = await source.publish(second, "third", 2);
-		const path = source.operationPath(third.operationId);
-		await writeFile(path, JSON.stringify({ ...(await jsonObject(path)), base_version: base }));
+		const stored = source.receipt(third.operationId);
+		stored.replace({ ...stored.read(), base_version: base });
 		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
@@ -1252,25 +1010,23 @@ describe("released Pi published content usage", () => {
 		{ kind: "a selection without a predecessor head", publicationIndex: 0, selectionIndex: 0 },
 		{ kind: "a self-selection after the first publication", publicationIndex: 1, selectionIndex: 1 },
 		{ kind: "a future selection", publicationIndex: 1, selectionIndex: 2 },
-	] as const)("rejects manifest commitment with $kind", async ({ publicationIndex, selectionIndex }) => {
+	] as const)("rejects a committed publication with $kind", async ({ publicationIndex, selectionIndex }) => {
 		const source = await fixture();
 		const first = await source.publish(await source.create(), "first");
 		const second = await source.publish(first, "second", 1);
 		const third = await source.publish(second, "third", 2);
 		const publications = [first, second, third] as const;
-		const path = source.operationPath(publications[publicationIndex].operationId);
+		const stored = source.receipt(publications[publicationIndex].operationId);
 		const { ref } = publications[selectionIndex].version;
-		const original = await readFile(path, "utf8");
-		const record = decodePublicationRecord(JSON.parse(original), undefined, source.root.modelLimits);
-		const inventory = await source.inventory();
+		const original = stored.read();
+		const record = decodePublicationRecord(original, undefined, source.root.modelLimits);
 		const usage = () => source.client.publishedContentUsage({ scope: "global" });
 		const before = await usage();
-		const evidence = JSON.stringify({ ...record, binding: { ...record.binding, selectedVersion: ref } });
-		await writeFile(path, evidence);
-		await expect(source.inventory()).resolves.toStrictEqual(inventory);
+		const evidence = { ...record, binding: { ...record.binding, selectedVersion: ref } };
+		stored.replace(evidence);
 		await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
-		await expect(readFile(path, "utf8")).resolves.toStrictEqual(evidence);
-		await writeFile(path, original);
+		expect(stored.read()).toStrictEqual(evidence);
+		stored.replace(original);
 		await expect(usage()).resolves.toStrictEqual(before);
 	});
 
@@ -1287,10 +1043,10 @@ describe("released Pi published content usage", () => {
 			{ operationId: newOperationId() },
 		);
 		const fourth = await source.publish(checkout, "fourth", 3);
-		const path = source.operationPath(fourth.operationId);
-		const record = decodePublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
+		const stored = source.receipt(fourth.operationId);
+		const record = decodePublicationRecord(stored.read(), undefined, source.root.modelLimits);
 		expect(record.binding.selectedVersion).toStrictEqual(first.version.ref);
-		const { length: failedBytes } = await readFile(source.operationPath(abandoned));
+		const failedBytes = source.receipt(abandoned).bytes();
 		const usage = () => source.client.publishedContentUsage({ scope: "global" });
 		await expect(usage()).resolves.toStrictEqual(
 			source.expected(
@@ -1300,12 +1056,12 @@ describe("released Pi published content usage", () => {
 				2,
 				2,
 				5,
-				(await source.journalBytes(created, first, third, checkout, fourth)) + failedBytes,
+				source.journalBytes(created, first, third, checkout, fourth) + failedBytes,
 			),
 		);
 		const inventory = await source.inventory();
 		const gap = { ...first.version.ref, version: 2 };
-		await writeFile(path, JSON.stringify({ ...record, binding: { ...record.binding, selectedVersion: gap } }));
+		stored.replace({ ...record, binding: { ...record.binding, selectedVersion: gap } });
 		await expect(source.inventory()).resolves.toStrictEqual(inventory);
 		await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
 	});
@@ -1318,112 +1074,10 @@ describe("released Pi published content usage", () => {
 		await expect(source.publish(first, "abandoned", 99, abandoned)).rejects.toBeInstanceOf(PublicationConflictError);
 		const third = await source.publish(first, "third", 1);
 		assert.equal(third.version.ref.version, 3);
-		const { manifest } = source.root.artefactPaths(first.binding.artefactId);
-		const data = decodeArtefactManifest(
-			await jsonObject(manifest),
-			source.root.identity.storageId,
-			first.binding.artefactId,
-			source.root.modelLimits,
-		);
-		await writeFile(
-			manifest,
-			JSON.stringify({ ...data, versions: data.versions.toReversed(), publications: data.publications.toReversed() }),
-		);
-		const { length: failedBytes } = await readFile(source.operationPath(abandoned));
+		const failedBytes = source.receipt(abandoned).bytes();
 		await expect(source.client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
-			source.expected("global", 2, 10, 2, 1, 0, (await source.journalBytes(created, first, third)) + failedBytes),
+			source.expected("global", 2, 10, 2, 1, 0, source.journalBytes(created, first, third) + failedBytes),
 		);
-	});
-
-	it.each([
-		{
-			state: "failed",
-			attempt: (
-				source: Readonly<Pick<Awaited<ReturnType<typeof fixture>>, "publish">>,
-				first: PublicationReceipt,
-				id: BindingReceipt["operationId"],
-			) => source.publish(first, "abandoned", 99, id),
-		},
-		{
-			state: "draft-failed",
-			attempt: (
-				source: Readonly<Pick<Awaited<ReturnType<typeof fixture>>, "publishDraft">>,
-				first: PublicationReceipt,
-				id: BindingReceipt["operationId"],
-			) => source.publishDraft(first, 99, id),
-		},
-	])("rejects a nonmember $state PUBLISH claiming a manifest version", async ({ state, attempt }) => {
-		const source = await fixture();
-		const created = await source.create();
-		const first = await source.publish(created, "first");
-		const abandoned = newOperationId();
-		await expect(attempt(source, first, abandoned)).rejects.toBeInstanceOf(PublicationConflictError);
-		const path = source.operationPath(abandoned);
-		const record = decodeStoredPublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
-		assert.equal(record.state, state);
-		assert.equal(record.result.version.ref.version, 2);
-		const { length: failedBytes } = await readFile(path);
-		await expect(source.client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
-			source.expected("global", 1, 5, 2, 1, 0, (await source.journalBytes(created, first)) + failedBytes),
-		);
-		const catalogue = await source.client.list({ scope: "global" });
-		const { ref } = first.version;
-		await writeFile(
-			path,
-			JSON.stringify({
-				...record,
-				result: {
-					version: { ...record.result.version, ref },
-					successorBinding: { ...record.result.successorBinding, selectedVersion: ref },
-				},
-			}),
-		);
-		await expect(source.client.list({ scope: "global" })).resolves.toStrictEqual(catalogue);
-		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-	});
-
-	it("honours matching manifest commitment over a full failed PUBLISH journal without repairing it", async () => {
-		const source = await fixture();
-		const created = await source.create();
-		const first = await source.publish(created, "first");
-		const path = source.operationPath(first.operationId);
-		const record = decodePublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
-		const operation = await source.client.operation(first.operationId);
-		const catalogue = await source.client.list({ scope: "global" });
-		const { registry: _registry, ...core } = record;
-		const failed = { ...core, state: "failed", failure: publicationFailureOutcome(record.operation, "conflict") };
-		const evidence = JSON.stringify(failed);
-		await writeFile(path, evidence);
-		const appends = [...source.host.appendCalls];
-		await expect(source.client.operation(first.operationId)).resolves.toStrictEqual(operation);
-		await expect(source.client.list({ scope: "global" })).resolves.toStrictEqual(catalogue);
-		await expect(source.client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
-			source.expected("global", 1, 5, 2, 1, 0, await source.journalBytes(created, first)),
-		);
-		expect({ journal: await readFile(path, "utf8"), appends: source.host.appendCalls }).toStrictEqual({
-			journal: evidence,
-			appends,
-		});
-	});
-
-	it.each([
-		{ field: "request digest", change: () => ({ requestDigest: "0".repeat(64) }) },
-		{
-			field: "version",
-			change: ({ result }: ReturnType<typeof decodePublicationRecord>) => ({
-				result: { ...result, version: { ...result.version, title: "Different version" } },
-			}),
-		},
-	])("rejects a full failed PUBLISH journal whose $field conflicts with the manifest", async ({ change }) => {
-		const source = await fixture();
-		const first = await source.publish(await source.create(), "first");
-		const path = source.operationPath(first.operationId);
-		const record = decodePublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
-		const { registry: _registry, ...core } = record;
-		const failure = publicationFailureOutcome(record.operation, "conflict");
-		await writeFile(path, JSON.stringify({ ...core, state: "failed", failure, ...change(record) }));
-		await expect(source.client.list({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
 	it.each([
@@ -1436,58 +1090,33 @@ describe("released Pi published content usage", () => {
 			kind: "conflicting session",
 			change: (initial: InitialArtefact) => ({ initialArtefact: { ...initial, sessionId: "other" } }),
 		},
-		{
-			kind: "conflicting manifest session",
-			change: (initial: InitialArtefact) => ({ initialArtefact: initial }),
-			manifestChange: { sessionId: "other" },
-		},
-	])(
-		"rejects a first committed draft PUBLISH with $kind initial birth evidence",
-		async ({ change, manifestChange }) => {
-			const source = await fixture();
-			const created = await source.create();
-			const { draft } = created.binding;
-			assert.ok(draft);
-			await writeFile(join(draft.directory, draft.entryFile), "draft");
-			const first = await source.publishDraft(created);
-			const path = source.operationPath(first.operationId);
-			const { initialArtefact, ...record } = decodePublicationRecord(
-				await jsonObject(path),
-				undefined,
-				source.root.modelLimits,
-			);
-			assert.ok(initialArtefact);
-			assert.ok(record.draftSource);
-			const metadata = change(initialArtefact);
-			const requestDigest = fingerprintOperation("publish", {
-				origin: { ...record.origin },
-				request: { ...record.draftSource.request },
-				bundleDigest: record.result.version.libraryBundleId,
-				...metadata,
-			});
-			const { manifest } = source.root.artefactPaths(first.binding.artefactId);
-			const data = decodeArtefactManifest(
-				await jsonObject(manifest),
-				source.root.identity.storageId,
-				first.binding.artefactId,
-				source.root.modelLimits,
-			);
-			const usage = () => source.client.publishedContentUsage({ scope: "global" });
-			await expect(usage()).resolves.toStrictEqual(
-				source.expected("global", 1, 5, 2, 1, 5, await source.journalBytes(created, first)),
-			);
-			await writeFile(path, JSON.stringify({ ...record, ...metadata, requestDigest }));
-			const [member] = data.publications;
-			assert.ok(member);
-			await writeFile(
-				manifest,
-				JSON.stringify({ ...data, ...manifestChange, publications: [{ ...member, requestDigest }] }),
-			);
-			await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
-		},
-	);
+	])("rejects a first committed draft PUBLISH with $kind initial birth evidence", async ({ change }) => {
+		const source = await fixture();
+		const created = await source.create();
+		const { draft } = created.binding;
+		assert.ok(draft);
+		await writeFile(join(draft.directory, draft.entryFile), "draft");
+		const first = await source.publishDraft(created);
+		const stored = source.receipt(first.operationId);
+		const { initialArtefact, ...record } = decodePublicationRecord(stored.read(), undefined, source.root.modelLimits);
+		assert.ok(initialArtefact);
+		assert.ok(record.draftSource);
+		const metadata = change(initialArtefact);
+		const requestDigest = fingerprintOperation("publish", {
+			origin: { ...record.origin },
+			request: { ...record.draftSource.request },
+			bundleDigest: record.result.version.libraryBundleId,
+			...metadata,
+		});
+		const usage = () => source.client.publishedContentUsage({ scope: "global" });
+		await expect(usage()).resolves.toStrictEqual(
+			source.expected("global", 1, 5, 2, 1, 5, source.journalBytes(created, first)),
+		);
+		stored.replace({ ...record, ...metadata, requestDigest });
+		await expect(usage()).rejects.toBeInstanceOf(StorageRecordError);
+	});
 
-	it("does not prove a manifest member from draft-only PUBLISH evidence", async () => {
+	it("counts only the draft and receipts for uncommitted draft publication states", async () => {
 		const source = await fixture();
 		const created = await source.create();
 		const { draft } = created.binding;
@@ -1495,54 +1124,33 @@ describe("released Pi published content usage", () => {
 		await writeFile(join(draft.directory, draft.entryFile), "draft");
 		const first = await source.publishDraft(created);
 		await expect(source.client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
-			source.expected("global", 1, 5, 2, 1, 5, await source.journalBytes(created, first)),
+			source.expected("global", 1, 5, 2, 1, 5, source.journalBytes(created, first)),
 		);
-		const path = source.operationPath(first.operationId);
-		const record = decodePublicationRecord(await jsonObject(path), undefined, source.root.modelLimits);
+		const stored = source.receipt(first.operationId);
+		const record = decodePublicationRecord(stored.read(), undefined, source.root.modelLimits);
 		const reservation = publicationReservationProjection(record);
-		await writeFile(path, JSON.stringify({ ...reservation, state: "draft-reserved" }));
-		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		const failure = publicationFailureOutcome(record.operation, "conflict");
-		await writeFile(path, JSON.stringify({ ...reservation, state: "draft-failed", failure }));
-		await expect(source.client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
+		const checkPending = async (state: object) => {
+			stored.replace({ ...reservation, ...state });
+			await expect(source.client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
+				source.expected("global", 0, 0, 0, 1, 5, source.journalBytes(created, first)),
+			);
+		};
+		await checkPending({ state: "draft-reserved" });
+		await checkPending({ state: "draft-failed", failure: publicationFailureOutcome(record.operation, "conflict") });
 	});
 
 	it("requires the selected published version but not an uncommitted PUBLISH's proposed base", async () => {
-		const { client, root, create, publish, expected, operationPath, journalBytes } = await fixture();
+		const { client, create, publish, expected, receipt, journalBytes } = await fixture();
 		const created = await create();
 		const first = await publish(created, "first");
-		const { manifest } = root.artefactPaths(first.binding.artefactId);
-		const earlier = await readFile(manifest);
 		const second = await publish(first, "second", 1);
 		const pending = newOperationId();
 		await expect(publish(second, "third", 99, pending)).rejects.toBeInstanceOf(PublicationConflictError);
-		const { length: pendingBytes } = await readFile(operationPath(pending));
+		const pendingBytes = receipt(pending).bytes();
 		await expect(client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
-			expected("global", 2, 11, 2, 1, 0, (await journalBytes(created, first, second)) + pendingBytes),
+			expected("global", 2, 11, 2, 1, 0, journalBytes(created, first, second) + pendingBytes),
 		);
-		await rm(operationPath(second.operationId));
-		await writeFile(manifest, earlier);
-		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-	});
-
-	it("recognises manifest commitment while the journal remains reserved without repairing or appending", async () => {
-		const { host, client, root, create, publish, expected, operationPath, journalBytes } = await fixture();
-		const created = await create();
-		const publication = await publish(created, "<h1>£</h1>");
-		const path = operationPath(publication.operationId);
-		const record = await jsonObject(path);
-		const reserved = JSON.stringify({ ...record, state: "reserved" });
-		await writeFile(path, reserved);
-		const appends = [...host.appendCalls];
-		await expect(client.publishedContentUsage({ scope: "global" })).resolves.toStrictEqual(
-			expected("global", 1, 11, 2, 1, 0, await journalBytes(created, publication)),
-		);
-		expect({ journal: await readFile(path, "utf8"), appends: host.appendCalls }).toStrictEqual({
-			journal: reserved,
-			appends,
-		});
-		await writeFile(path, JSON.stringify(record));
-		await writeFile(root.artefactPaths(publication.binding.artefactId).manifest, "invalid JSON");
+		receipt(second.operationId).remove();
 		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
@@ -1645,7 +1253,7 @@ describe("released Pi published content usage", () => {
 		const published = await publish(created, "first");
 		const state = await seedAppData(root, published.binding.artefactId);
 		const { byteLength } = await readFile(state);
-		const report = expected("global", 1, 5, 2, 1, 0, await journalBytes(created, published), 0, byteLength);
+		const report = expected("global", 1, 5, 2, 1, 0, journalBytes(created, published), 0, byteLength);
 		const { signal } = new AbortController();
 		pause(join(root.paths.locks, "operations.lock"));
 		const pending = new AuthoringService(root).publishedContentUsage({ ...report.origin, signal }, { scope: "global" });
@@ -1664,28 +1272,33 @@ describe("released Pi published content usage", () => {
 		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
 	});
 
-	it("creates neither application data nor locks on an admitted empty store", async () => {
-		await withReferenceStore(async (root) => {
-			const service = new AuthoringService(root);
-			const context = { sessionId: "session", workspaceId: "workspace", signal: new AbortController().signal };
-			await expect(readdir(root.paths.locks)).resolves.toStrictEqual([]);
-			await expect(service.publishedContentUsage(context, { scope: "global" })).resolves.toStrictEqual({
-				label: "Artefact content usage",
-				scope: "global",
-				origin: { sessionId: "session", workspaceId: "workspace" },
-				draftCount: 0,
-				checkedDraftPayloadBytes: 0,
-				versionCount: 0,
-				declaredPayloadBytes: 0,
-				checkedLibraryBundleBytes: 0,
-				checkedOperationJournalBytes: 0,
-				unassignedOperationJournalBytes: 0,
-				checkedAppDataStateBytes: 0,
+	it.each([{ locks: [] }, { locks: ["operations.lock"] }])(
+		"leaves an empty store unchanged with locks $locks",
+		async ({ locks }) => {
+			await withReferenceStore(async (root) => {
+				await Promise.all(locks.map((lock) => writeFile(join(root.paths.locks, lock), "", { mode: 0o600 })));
+				const service = new AuthoringService(root);
+				const context = { sessionId: "session", workspaceId: "workspace", signal: new AbortController().signal };
+				await expect(readdir(root.paths.locks)).resolves.toStrictEqual(locks);
+				await expect(service.publishedContentUsage(context, { scope: "global" })).resolves.toStrictEqual({
+					label: "Artefact content usage",
+					scope: "global",
+					origin: { sessionId: "session", workspaceId: "workspace" },
+					draftCount: 0,
+					checkedDraftPayloadBytes: 0,
+					versionCount: 0,
+					declaredPayloadBytes: 0,
+					checkedLibraryBundleBytes: 0,
+					checkedOperationJournalBytes: 0,
+					unassignedOperationJournalBytes: 0,
+					checkedAppDataStateBytes: 0,
+				});
+				await expect(readdir(root.paths.locks)).resolves.toStrictEqual(locks);
+				await expect(readdir(root.paths.appData)).resolves.toStrictEqual([]);
+				await expect(readdir(root.paths.database)).resolves.toStrictEqual([]);
 			});
-			await expect(readdir(root.paths.locks)).resolves.toStrictEqual([]);
-			await expect(readdir(root.paths.appData)).resolves.toStrictEqual([]);
-		});
-	});
+		},
+	);
 
 	it.each([
 		{
@@ -1844,29 +1457,14 @@ describe("released Pi published content usage", () => {
 		expect(() => client.publishedContentUsage({ scope: "global" })).toThrow(AuthoringAdmissionError);
 	});
 
-	it("rejects an operation record beyond its read budget rather than substituting zero", async () => {
-		const { root, create } = await fixture();
-		await create();
-		const service = new AuthoringService(root, { operationLimits: { entries: 4096, recordBytes: 1 } });
+	it("counts SQLite receipt bytes independently of cleanup file limits and unrelated directory entries", async () => {
+		const { root, create, expected, journalBytes } = await fixture();
+		const created = await create();
+		const service = new AuthoringService(root, { operationLimits: { recordBytes: 1 } });
+		await Promise.all([1, 2, 3, 4].map((index) => writeFile(join(root.paths.operations, `unknown-${index}`), "")));
+		const report = expected("global", 0, 0, 0, 1, 0, journalBytes(created));
 		await expect(
-			service.publishedContentUsage(
-				{ signal: new AbortController().signal, sessionId: "session", workspaceId: "workspace" },
-				{ scope: "global" },
-			),
-		).rejects.toBeInstanceOf(AtomicFileError);
-	});
-
-	it("charges unknown operation entries to the existing bounded scan instead of reporting a prefix", async () => {
-		const { root, create } = await fixture();
-		await create();
-		const service = new AuthoringService(root, { operationLimits: { entries: 2, recordBytes: 1_048_576 } });
-		await writeFile(join(root.paths.operations, "unknown-one"), "");
-		await writeFile(join(root.paths.operations, "unknown-two"), "");
-		await expect(
-			service.publishedContentUsage(
-				{ signal: new AbortController().signal, sessionId: "session", workspaceId: "workspace" },
-				{ scope: "global" },
-			),
-		).rejects.toBeInstanceOf(ManagedEntryLimitError);
+			service.publishedContentUsage({ signal: new AbortController().signal, ...report.origin }, { scope: "global" }),
+		).resolves.toStrictEqual(report);
 	});
 });

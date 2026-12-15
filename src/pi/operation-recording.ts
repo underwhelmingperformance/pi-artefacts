@@ -4,13 +4,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import type { BindingId, BindingSnapshot } from "../api/types.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
-import { publicationRecordId } from "../domain/publication.ts";
+import { isDraftReservation, publicationRecordId } from "../domain/publication.ts";
 import type { PublicationRecord } from "../domain/publication.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import { authoringBinding } from "../service/authoring-service.ts";
 import type { AuthoringContext, AuthoringRecord, AuthoringRecordingMode } from "../service/authoring-service.ts";
 import { errorCause } from "../storage/errors.ts";
-import { isDraftReservation } from "../storage/publication-commit.ts";
 import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
 import { PiPublicationRegistryAppend } from "./publication-registry.ts";
 import type { PiRegistryAttempt, PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";

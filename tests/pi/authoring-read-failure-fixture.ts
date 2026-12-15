@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
+
+import { onTestFinished, vi } from "vitest";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
-import { decodeAllocationClaim, decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
+import { replaceOperation, storedRecord } from "../service/binding-operation-read-fixtures.ts";
+import { corruptCreateRecord } from "../storage/binding-create-fixtures.ts";
+import { allocateReference, referenceOperation, removePublication } from "../storage/retained-reference-fixtures.ts";
 
 export const absentReadTargets = [
 	"absent-artefact",
@@ -15,13 +18,13 @@ export const absentReadTargets = [
 	"unpublished-version",
 	"absent-version",
 ] as const;
-export const invalidReadEvidence = ["lost-manifest", "inconsistent-metadata", "corrupt-metadata"] as const;
+export const invalidReadEvidence = ["lost-reservation", "inconsistent-metadata", "corrupt-metadata"] as const;
 
 type ReadFailureState =
 	| (typeof absentReadTargets)[number]
 	| (typeof invalidReadEvidence)[number]
 	| "missing-envelope"
-	| "missing-claim"
+	| "missing-envelope-intent"
 	| "unsafe-artefact"
 	| "missing-parent";
 
@@ -40,52 +43,50 @@ export async function prepareReadFailure(
 			ref.artefactId = id.value;
 			break;
 		}
-		case "unpublished-artefact":
-		case "unpublished-version": {
+		case "unpublished-artefact": {
 			const created = await client.create(
 				{ format: "html", title: "Unpublished", description: "", feedback: "pi" },
 				{ operationId: newOperationId() },
 			);
 			ref.artefactId = created.binding.artefactId;
-			if (state === "unpublished-version") {
-				const evidence = await readFile(root.allocationPath(published), "utf8");
-				const claim = decodeAllocationClaim(JSON.parse(evidence), root.identity.storageId, published);
-				const allocated = await root.run((scope) =>
-					new VersionAllocations(root).allocate(
-						ref.artefactId,
-						{ ...claim.operation, operationId: newOperationId() },
-						scope,
-					),
-				);
-				ref.version = allocated.ref.version;
-			}
 			break;
+		}
+		case "unpublished-version": {
+			const allocated = await root.run((scope) => allocateReference(root, referenceOperation(root), scope));
+			return allocated.ref;
 		}
 		case "absent-version": {
 			ref.version = 99;
 			break;
 		}
-		case "lost-manifest": {
-			await rm(join(artefact, "manifest.json"));
+		case "lost-reservation": {
+			removePublication(root, ref);
 			break;
 		}
 		case "inconsistent-metadata":
 		case "corrupt-metadata": {
-			const path = join(artefact, "manifest.json");
-			const manifest = decodeArtefactManifest(
-				JSON.parse(await readFile(path, "utf8")),
-				root.identity.storageId,
-				ref.artefactId,
-			);
-			await writeFile(path, state === "corrupt-metadata" ? "{" : JSON.stringify({ ...manifest, publications: [] }));
+			const evidence = await root.run((scope) => root.publications(scope).publishedReference(ref));
+			assert.ok(evidence);
+			const { operation } = evidence.publication;
+			if (state === "corrupt-metadata") {
+				corruptCreateRecord(root, operation);
+				break;
+			}
+			const record = await storedRecord(root, operation);
+			assert.ok(record.kind === "publish" && record.state === "committed");
+			const { result } = record;
+			replaceOperation(root, operation, {
+				...record,
+				result: { ...result, version: { ...result.version, sha256: "0".repeat(64) } },
+			});
 			break;
 		}
 		case "missing-envelope": {
 			await rm(root.versionPath(ref), { recursive: true });
 			break;
 		}
-		case "missing-claim": {
-			await rm(root.allocationPath(ref));
+		case "missing-envelope-intent": {
+			await rm(join(root.versionPath(ref), "intent.json"));
 			break;
 		}
 		case "unsafe-artefact": {
@@ -99,4 +100,27 @@ export async function prepareReadFailure(
 		}
 	}
 	return ref;
+}
+
+export function pauseVersionPage(root: StoreRoot) {
+	const entered = Promise.withResolvers<Readonly<AbortSignal> | undefined>();
+	const release = Promise.withResolvers<void>();
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const database = publications(scope);
+		const versions = database.versions.bind(database);
+		database.versions = async (...args) => {
+			const page = await versions(...args);
+			entered.resolve(scope.signal);
+			await release.promise;
+			return page;
+		};
+		return database;
+	});
+	const resume = () => {
+		spy.mockRestore();
+		release.resolve();
+	};
+	onTestFinished(resume);
+	return { entered: entered.promise, resume };
 }

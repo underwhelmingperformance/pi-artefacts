@@ -7,11 +7,9 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import { BindingCheckoutConflictError, checkoutOwner } from "../../src/domain/binding-checkout.ts";
 import { draftIdentifier } from "../../src/domain/draft.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
-import { checkoutRecord, checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
-import { commitStage } from "./binding-create-fixtures.ts";
+import { checkoutRecord, checkoutSource, CheckoutProtocol, pauseCheckoutCommit } from "./binding-checkout-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 describe("binding checkouts", () => {
@@ -22,8 +20,7 @@ describe("binding checkouts", () => {
 				const source = await checkoutSource(root, feedback);
 				const gate = new CheckoutProtocol(source.binding);
 				await writeFile(join(source.binding.draft.directory, source.entry), "old dirty draft");
-				const manifestPath = root.artefactPaths(source.binding.artefactId).manifest;
-				const manifest = await readFile(manifestPath, "utf8");
+				const head = () => root.run((scope) => root.publications(scope).head(source.binding.artefactId));
 				const { result } = await root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
 				expect(result).toStrictEqual({
 					binding: {
@@ -47,8 +44,12 @@ describe("binding checkouts", () => {
 				expect({
 					files: OwnedFiles.filesOf(files),
 					old: await readFile(join(source.binding.draft.directory, source.entry), "utf8"),
-					manifest: await readFile(manifestPath, "utf8"),
-				}).toStrictEqual({ files: OwnedFiles.filesOf(new OwnedFiles(source.files)), old: "old dirty draft", manifest });
+					head: await head(),
+				}).toStrictEqual({
+					files: OwnedFiles.filesOf(new OwnedFiles(source.files)),
+					old: "old dirty draft",
+					head: source.second.version,
+				});
 				expect(checkoutOwner(record)).toStrictEqual({
 					artefactId: source.binding.artefactId,
 					bindingId: source.binding.id,
@@ -64,22 +65,16 @@ describe("binding checkouts", () => {
 		await withReferenceStore(async (root) => {
 			const source = await checkoutSource(root);
 			const gate = new CheckoutProtocol(source.binding);
-			const staged = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const pending = root.run((scope) =>
-				new BindingCheckouts(root, gate, { recordIo: commitStage(staged.resolve, release.promise) }).checkout(
-					source.input,
-					scope,
-				),
-			);
+			const barrier = pauseCheckoutCommit(root);
+			const pending = root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
 			void Promise.allSettled([pending]);
-			await staged.promise;
+			await barrier.entered;
 			gate.binding = {
 				...source.binding,
 				generation: draftIdentifier("generation", "generation_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
 			};
-			release.resolve();
-			await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+			barrier.release();
+			await expect(pending).rejects.toBeInstanceOf(BindingCheckoutConflictError);
 			const record = await checkoutRecord(root, source.input);
 			expect({
 				state: record.state,

@@ -13,14 +13,14 @@ import { InputValidationError } from "../../src/domain/input-errors.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { bindingMutationRecordId } from "../../src/pi/binding-mutation-registry.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import { observeCheckouts } from "../storage/binding-checkout-fixtures.ts";
+import { blockedDraftClose } from "../storage/binding-create-fixtures.ts";
+import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
 
@@ -134,13 +134,6 @@ async function assertPredecessorOutcome(
 		},
 	};
 	await outcomes[branch]();
-}
-async function atomicCheckoutConflict(pending: Promise<BindingReceipt>) {
-	const [settled] = await Promise.allSettled([pending]);
-	assert.ok(settled.status === "rejected");
-	const error: unknown = settled.reason;
-	assert.ok(error instanceof AtomicFileError && error.cause instanceof BindingCheckoutConflictError);
-	return { atomic: error.kind, conflict: error.cause.kind };
 }
 async function completedCheckout(pending: Promise<BindingReceipt>, complete: () => void) {
 	const receipt = await pending;
@@ -296,26 +289,22 @@ describe("native Pi authoring CHECKOUT", () => {
 	);
 
 	it("inspects and explicitly recovers the original reserved checkout without appending on inspection", async () => {
-		let io = nodeAtomicFileIo;
-		const { host, root, client, request } = await fixture({
-			create: {
-				recordIo: {
-					...nodeAtomicFileIo,
-					rename: (from, to) => io.rename(from, to),
-				},
+		const { host, root, client, request } = await fixture();
+		const interrupted = new Error("Checkout reservation interrupted");
+		observeCheckouts(root, {
+			afterReserve: () => {
+				throw interrupted;
 			},
 		});
-		io = interruptedReservation();
 		const operationId = newOperationId();
-		await expect(client.checkout(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
-		io = nodeAtomicFileIo;
+		await expect(client.checkout(request, { operationId })).rejects.toBe(interrupted);
 		const key = {
 			storageId: root.identity.storageId,
 			sessionId: host.runtime.session.sessionManager.getSessionId(),
 			consumerId: "checkout-consumer",
 			operationId,
 		};
-		const raw: unknown = JSON.parse(await readFile(root.operationPaths(key).record, "utf8"));
+		const raw = new CatalogueReceipt(root, key).read();
 		const reserved = decodeBindingCheckoutRecord(raw, key);
 		const inspection = await client.operation(operationId);
 		expect({ inspection, appends: host.appendCalls.length }).toStrictEqual({
@@ -380,7 +369,7 @@ describe("native Pi authoring CHECKOUT", () => {
 		const navigation = host.runtime.session.navigateTree(other);
 		await treeEntered.promise;
 		release.resolve();
-		await expect(atomicCheckoutConflict(pending)).resolves.toStrictEqual({ atomic: "io", conflict: "binding" });
+		await expect(pending).rejects.toStrictEqual(new BindingCheckoutConflictError("binding"));
 		expect(() => client.checkout(request, { operationId: newOperationId() })).toThrow(AuthoringAdmissionError);
 		treeRelease.resolve();
 		await navigation;

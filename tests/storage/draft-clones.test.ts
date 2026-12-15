@@ -12,6 +12,7 @@ import { FileTreeCollisionError } from "../../src/storage/file-tree-errors.ts";
 import type { FileTreeIo } from "../../src/storage/file-tree.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceProtectionError, RetainedReferences } from "../../src/storage/retained-references.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
 import { draftAccess, draftId, draftOwner } from "./draft-fixtures.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -104,8 +105,11 @@ describe("version-addressed isolated draft clones", () => {
 
 	it("durably retains sourceVersion before exposing editable files, fencing a later deletion", async () => {
 		await withReferenceStore(async (root) => {
+			const input = publicationInput();
+			const { operation } = ownPublication(input, root.identity.storageId, root.modelLimits);
+			const receipt = new CatalogueReceipt(root, operation);
 			const published = await root.run((scope) =>
-				new Publications(root, new PublicationProtocol()).publish(publicationInput(), scope),
+				new Publications(root, new PublicationProtocol()).publish(input, scope),
 			);
 			const ledger = new RetainedReferences(root);
 			const before = await root.run((scope) => ledger.run(scope, (fence) => fence.inspect()));
@@ -148,8 +152,8 @@ describe("version-addressed isolated draft clones", () => {
 				],
 			});
 			const deletion = root.run((scope) =>
-				ledger.run(scope, async (fence) => {
-					await rm(root.artefactPaths(published.version.ref.artefactId).manifest);
+				ledger.run(scope, (fence) => {
+					receipt.replace({ ...receipt.read(), state: "capturing" });
 					return fence.tombstoneUnretained(published.version.ref);
 				}),
 			);

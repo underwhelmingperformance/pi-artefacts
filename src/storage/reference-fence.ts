@@ -68,23 +68,24 @@ export function referenceOptions(admission: LockScope, options: LockOptions): Lo
 
 /** Close method admission at callback return, independently of registered native-scope work draining. */
 export async function withReferenceMethods<Value, Methods>(
+	root: StoreRoot,
 	scope: LockScope,
-	build: (invoke: <Result>(operation: () => Promise<Result>) => Promise<Result>) => Methods,
+	build: (invoke: <Result>(operation: (scope: LockScope) => Promise<Result>) => Promise<Result>) => Methods,
 	use: (methods: Methods, scope: LockScope) => Promise<Value>,
 ): Promise<Value> {
 	let open = true;
 	let busy = false;
-	const invoke = <Result>(operation: () => Promise<Result>): Promise<Result> => {
+	const invoke = <Result>(operation: (scope: LockScope) => Promise<Result>): Promise<Result> => {
 		if (!open) {
 			return Promise.reject(new LeaseClosedError());
 		}
-		return scope.track(async () => {
+		return root.track(scope, async (methodScope) => {
 			if (busy) {
 				throw new InputValidationError("Reference fence methods must be awaited sequentially");
 			}
 			busy = true;
 			try {
-				return await operation();
+				return await operation(methodScope);
 			} finally {
 				busy = false;
 			}

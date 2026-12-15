@@ -28,10 +28,9 @@ import { ReferenceProtectionError } from "../../src/storage/reference-protection
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
 import { reviewFixture, reviewReleaseFailureLocks, submitFixture } from "../service/review-service-fixtures.ts";
-import { referenceOperation, withReferenceStore } from "./retained-reference-fixtures.ts";
+import { allocateReference, referenceOperation, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const corruptRecords = ["{", JSON.stringify({ schemaVersion: 2 }), " ".repeat(131_073)];
 const missingHeadEvidence = [
@@ -793,7 +792,7 @@ describe("checked review journal storage", () => {
 		await withReferenceStore(async (root) => {
 			const fixture = await reviewFixture(root);
 			const { ref } = await root.run((scope) =>
-				new VersionAllocations(root).allocate(fixture.version.ref.artefactId, referenceOperation(root), scope),
+				allocateReference(root, referenceOperation(root), scope, { artefactId: fixture.version.ref.artefactId }),
 			);
 			await root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.tombstoneUnretained(ref)));
 			const admission = { ...fixture.admission, validate: () => ({ ...binding, selectedVersion: ref }) };

@@ -9,18 +9,13 @@ import { close, makeUnsafe, provide } from "effect/Scope";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import { DEFAULT_FILE_INPUT_LIMITS, parseFileInputLimits } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
 import { sameRuntimeLeaseFile } from "../domain/runtime-lease.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { InvalidStorePathError, StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import {
-	decodeStorageIdentity,
-	DEFAULT_STORAGE_MODEL_LIMITS,
-	operationKeyDigest,
-	parseOperationKey,
-	parseStorageModelLimits,
-} from "../domain/storage-model.ts";
-import type { StorageIdentity, StorageModelLimits } from "../domain/storage-model.ts";
+import { decodeStorageIdentity, operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
+import type { StorageIdentity } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
@@ -38,7 +33,7 @@ import { KernelLocks } from "./kernel-lock.ts";
 import type { KernelLock, KernelLockProvider, LockOptions, LockScope, PostDrainRecovery } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import type { ManagedDirectoryIo } from "./managed-descendants.ts";
-import { PublicationConnection } from "./publication-connection.ts";
+import { databaseMarker, PublicationConnection } from "./publication-connection.ts";
 import { RuntimeLease } from "./runtime-lease.ts";
 
 export interface StoreRootDirectoryIo {
@@ -64,7 +59,7 @@ export interface StoreRootOptions extends LockOptions {
 	readonly probe?: FilesystemProbe;
 	readonly identityIo?: AtomicFileIo;
 	readonly directoryIo?: StoreRootDirectoryIo;
-	readonly modelLimits?: StorageModelLimits;
+	readonly modelLimits?: FileInputLimits;
 	readonly openPublications?: typeof PublicationConnection.open;
 }
 
@@ -89,9 +84,7 @@ export interface StorePaths {
 
 export interface ArtefactPaths {
 	readonly directory: string;
-	readonly manifest: string;
 	readonly versions: string;
-	readonly allocations: string;
 	readonly lock: string;
 }
 
@@ -336,6 +329,7 @@ async function validateNamespace(
 			}
 			if (
 				name === "identity.json" ||
+				(hasIdentity && name === databaseMarker) ||
 				name === "bootstrap.lock" ||
 				/^\.atomic-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.tmp$/u.test(name)
 			) {
@@ -439,7 +433,7 @@ export class StoreRoot {
 	readonly path: string;
 	readonly paths: StorePaths;
 	readonly locks: KernelLockProvider;
-	readonly modelLimits: StorageModelLimits;
+	readonly modelLimits: FileInputLimits;
 	readonly #identity: StorageIdentity;
 	readonly #lease: RuntimeLease;
 	readonly #directories: readonly DirectoryIdentity[];
@@ -459,7 +453,7 @@ export class StoreRoot {
 		lease: RuntimeLease,
 		directories: readonly DirectoryIdentity[],
 		appData: AppDataDirectoryAdmission,
-		modelLimits: StorageModelLimits,
+		modelLimits: FileInputLimits,
 		directoryIo: StoreRootDirectoryIo,
 		openPublications: typeof PublicationConnection.open,
 	) {
@@ -476,7 +470,7 @@ export class StoreRoot {
 	}
 
 	static async open(path: unknown, options: StoreRootOptions = {}): Promise<StoreRoot> {
-		const modelLimits = parseStorageModelLimits(options.modelLimits ?? DEFAULT_STORAGE_MODEL_LIMITS);
+		const modelLimits = parseFileInputLimits(options.modelLimits ?? DEFAULT_FILE_INPUT_LIMITS);
 		const absolute = absolutePath(path);
 		const probe = options.probe ?? probeFilesystem;
 		const locks = options.locks ?? new KernelLocks(probe);
@@ -512,7 +506,7 @@ export class StoreRoot {
 	}
 
 	get fileLimits(): FileInputLimits {
-		return { files: this.modelLimits.files, versionBytes: this.modelLimits.versionBytes };
+		return this.modelLimits;
 	}
 
 	get identity(): StorageIdentity {
@@ -662,9 +656,7 @@ export class StoreRoot {
 		const directory = join(this.paths.artefacts, parsed.value);
 		return {
 			directory,
-			manifest: join(directory, "manifest.json"),
 			versions: join(directory, "versions"),
-			allocations: join(directory, "allocations"),
 			lock: join(this.paths.locks, `artefact-${parsed.value}.lock`),
 		};
 	}
@@ -675,14 +667,6 @@ export class StoreRoot {
 			throw new StorageRecordError("version path", new InputValidationError("Invalid version reference"));
 		}
 		return join(this.artefactPaths(parsed.value.artefactId).versions, String(parsed.value.version));
-	}
-
-	allocationPath(value: unknown): string {
-		const parsed = parseVersionRef(value);
-		if (!parsed.ok) {
-			throw new StorageRecordError("allocation path", new InputValidationError("Invalid version reference"));
-		}
-		return join(this.artefactPaths(parsed.value.artefactId).allocations, `${parsed.value.version}.json`);
 	}
 
 	operationPaths(value: unknown): OperationPaths {

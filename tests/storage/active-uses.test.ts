@@ -14,7 +14,7 @@ import { StoreRoot } from "../../src/storage/store-root.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 describe("lease-owned active uses", () => {
-	it("pins an exact non-head version and its own manifest bundle without locking bulk I/O", async () => {
+	it("pins an exact non-head version and its own library bundle without locking bulk I/O", async () => {
 		await withReferenceStore(async (root) => {
 			const first = await seedReferenceVersion(root, "first");
 			const second = await seedReferenceVersion(root, "second");
@@ -48,6 +48,29 @@ describe("lease-owned active uses", () => {
 				revision: 2,
 				records: [],
 			});
+		});
+	});
+
+	it("skips uncommitted versions when the reader requests a predecessor", async () => {
+		await withReferenceStore(async (root) => {
+			const first = await seedReferenceVersion(root, "first");
+			await seedReferenceVersion(root, "pending", "installed");
+			const selected = await seedReferenceVersion(root, "selected");
+			await seedReferenceVersion(root, "head");
+			const uses = new ActiveUses(root);
+			const read = (includePreviousRef: boolean) =>
+				root.run((admission) =>
+					uses.use(
+						admission,
+						selected.version.ref,
+						(record, _scope, previousRef) => Promise.resolve({ ref: record.ref, previousRef }),
+						{ includePreviousRef },
+					),
+				);
+			expect([await read(false), await read(true)]).toStrictEqual([
+				{ ref: selected.version.ref, previousRef: undefined },
+				{ ref: selected.version.ref, previousRef: first.version.ref },
+			]);
 		});
 	});
 
@@ -130,7 +153,7 @@ describe("lease-owned active uses", () => {
 		});
 	});
 
-	it("rejects unlisted and CONTROLLED protocol tombstoned manifest members", async () => {
+	it("rejects unpublished versions and tombstoned publications", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const uses = new ActiveUses(root);

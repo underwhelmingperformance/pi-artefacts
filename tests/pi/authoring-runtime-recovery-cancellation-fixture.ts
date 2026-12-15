@@ -1,8 +1,11 @@
+import { onTestFinished, vi } from "vitest";
+
+import type { BindingSnapshot } from "../../src/api/types.ts";
+import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import type { PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
 import type { AuthoringContext } from "../../src/service/authoring-service.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -71,103 +74,52 @@ export function namespaceAdmissionBarrier() {
 	return { ...barrier, locks, composition: admission.composition };
 }
 
-/** Cancels after the page guard, so real journal/manifest evidence observes the aborted admission. */
-export function publicationEvidenceCancellation(action: "bindings" | "operations") {
+export function publicationEvidenceCancellation() {
+	const admission = recoveryPageAdmission();
 	const barrier = recoveryBarrier();
-	const native = new KernelLocks();
-	const cancellation: { pending?: () => void } = {};
-	const admission: { signal?: Readonly<AbortSignal> } = {};
-	let projected = false;
-	let inspecting = false;
-	const nativeFailure: { error?: Error } = {};
-	const cancel = () => {
-		const { pending } = cancellation;
-		delete cancellation.pending;
-		pending?.();
-	};
-	const composition: PiAuthoringComposition = {
-		createService: (root, options) =>
-			new (class extends AuthoringService {
-				override bindingsPage(context: AuthoringContext & { readonly recoveryClientId: string }, input?: unknown) {
-					({ signal: admission.signal } = context);
-					return super.bindingsPage(
-						{
-							...context,
-							bindings: async (scope) => {
-								const result = await context.bindings(scope);
-								projected = true;
-								return result;
-							},
-						},
-						input,
-					);
-				}
-				override operationsPage(context: AuthoringContext & { readonly recoveryClientId: string }, input?: unknown) {
-					({ signal: admission.signal } = context);
-					return super.operationsPage(
-						{
-							...context,
-							requireAdmission: () => {
-								context.requireAdmission?.();
-								if (inspecting && cancellation.pending) {
-									// Let the synchronous page guard finish before cancellation reaches native evidence.
-									queueMicrotask(cancel);
-								}
-							},
-						},
-						input,
-					);
-				}
-			})(root, { loadLibraries: loadOfflineLibraries, ...options }),
-	};
-	const locks: KernelLockProvider = {
-		probe: (path) => native.probe(path),
-		acquire: async (path, options) => {
-			const lock = await native.acquire(path, options);
-			let target = false;
-			return {
-				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
-				run: (use, signal) =>
-					lock.run(async (scope) => {
-						if (
-							cancellation.pending &&
-							scope.signal !== undefined &&
-							admission.signal === scope.signal &&
-							path.endsWith("/operations.lock") &&
-							(action === "operations" || projected)
-						) {
-							target = true;
-							inspecting = true;
-							if (action === "bindings") {
-								cancel();
-							}
-						}
-						const [outcome] = await Promise.allSettled([use(scope)]);
-						if (outcome.status === "rejected") {
-							if (target) {
-								nativeFailure.error = errorCause(outcome.reason);
-							}
-							throw errorCause(outcome.reason);
-						}
-						return outcome.value;
-					}, signal),
-				close: async () => {
-					await lock.close();
-					if (target) {
-						barrier.entered.resolve();
-						await barrier.release.promise;
-					}
-				},
-			};
-		},
-	};
+	const inspected: (CommittedPublication | BindingSnapshot)[] = [];
 	return {
 		...barrier,
-		composition,
-		locks,
-		nativeFailure: () => nativeFailure.error,
-		arm: (pending: () => void) => {
-			cancellation.pending = pending;
+		composition: admission.composition,
+		inspected,
+		arm: (root: StoreRoot) => {
+			const publications = root.publications.bind(root);
+			const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+				const queries = publications(scope);
+				if (!admission.includes(scope.signal)) {
+					return queries;
+				}
+				const receipts = queries.receipts.bind(queries);
+				queries.receipts = async (...args) => {
+					spy.mockRestore();
+					const page = await receipts(...args);
+					for (const { record } of page.items) {
+						if (record.kind === "publish" && record.state === "committed") {
+							inspected.push(record.result);
+						}
+					}
+					barrier.entered.resolve();
+					await barrier.release.promise;
+					return page;
+				};
+				const bindingChanges = queries.bindingChanges.bind(queries);
+				queries.bindingChanges = async (...args) => {
+					spy.mockRestore();
+					const page = await bindingChanges(...args);
+					for (const change of page.items) {
+						if (change.kind === "publish") {
+							inspected.push(change.binding);
+						}
+					}
+					barrier.entered.resolve();
+					await barrier.release.promise;
+					return page;
+				};
+				return queries;
+			});
+			onTestFinished(() => {
+				spy.mockRestore();
+			});
 		},
 	};
 }
@@ -210,30 +162,6 @@ export function namespaceFailureBarrier(primary: Readonly<Error>, cleanup?: Read
 		composition: admission.composition,
 		arm: () => {
 			armed = true;
-		},
-	};
-}
-
-export function interruptedPublicationJournal() {
-	let committed = false;
-	let interruptedWrites = 0;
-	return {
-		interruptedWrites: () => interruptedWrites,
-		options: {
-			rename: (source: string, destination: string) => {
-				nodeAtomicMetadataIo.rename(source, destination);
-				committed = true;
-			},
-			recordIo: {
-				...nodeAtomicFileIo,
-				rename: (source: string, destination: string) => {
-					if (committed) {
-						interruptedWrites += 1;
-						throw new Error("Journal completion interrupted after manifest commitment");
-					}
-					return nodeAtomicFileIo.rename(source, destination);
-				},
-			},
 		},
 	};
 }

@@ -1,8 +1,8 @@
 /// <reference lib="esnext.error" />
 
 import { randomUUID } from "node:crypto";
-import { readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { rename, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -18,16 +18,15 @@ import type {
 	ReferenceAttachmentRecord,
 } from "../../src/domain/reference-attachment.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { draftTree } from "./binding-create-fixtures.ts";
+import { replaceAttachment, observeAttachments } from "./attachment-evidence.ts";
+import { createEvidence, draftTree } from "./binding-create-fixtures.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type Handoff = "operation" | "namespace" | "binding";
+type Handoff = "operation" | "namespace" | "commit";
 type Substitution =
 	| "feedback"
 	| "binding"
@@ -38,7 +37,7 @@ type Substitution =
 	| "regressed-original";
 type Input = ReturnType<typeof attachmentInput>;
 
-const handoffs = ["operation", "namespace", "binding"] as const;
+const handoffs = ["operation", "namespace", "commit"] as const;
 const substitutions = [
 	"feedback",
 	"binding",
@@ -64,8 +63,7 @@ function pausedHandoff(root: StoreRoot, input: Input, handoff: Handoff) {
 		acquire: async (path, options) => {
 			const pause =
 				(handoff === "operation" && path === operationLock) ||
-				(handoff === "namespace" && path === namespaceLock && reserved) ||
-				(handoff === "binding" && path.startsWith(join(root.paths.locks, "binding-")));
+				(handoff === "namespace" && path === namespaceLock && reserved);
 			if (pause) {
 				entered.resolve();
 				await release.promise;
@@ -73,14 +71,20 @@ function pausedHandoff(root: StoreRoot, input: Input, handoff: Handoff) {
 			return root.locks.acquire(path, options);
 		},
 	};
-	const recordIo = {
-		...nodeAtomicFileIo,
-		rename: async (from: string, to: string) => {
-			await nodeAtomicFileIo.rename(from, to);
+	return {
+		entered: entered.promise,
+		release: release.resolve,
+		locks,
+		afterReserve: () => {
 			reserved = true;
 		},
+		beforeCommit: async () => {
+			if (handoff === "commit") {
+				entered.resolve();
+				await release.promise;
+			}
+		},
 	};
-	return { entered: entered.promise, release: release.resolve, locks, recordIo };
 }
 
 function earlyRecoveryHandoff(root: StoreRoot, input: Input) {
@@ -189,11 +193,7 @@ async function installSubstitution(
 		await writeFile(join(original.result.binding.draft.directory, "index.html"), "committed edit");
 	}
 	const replacement = substitutedRecord(root, input, original, substitution);
-	await replaceAtomicText(
-		root.paths.operations,
-		basename(root.operationPaths(original.operation).record),
-		JSON.stringify(replacement),
-	);
+	replaceAttachment(root, original.operation, replacement);
 	return replacement;
 }
 
@@ -205,7 +205,11 @@ function rejectionKind(error: unknown): "operation" | "reservation" | "unexpecte
 		if (error instanceof ReferenceAttachmentConflictError && error.kind === "operation") {
 			return "operation";
 		}
-		if (error instanceof AggregateError && Error.isError(error.cause) && error.cause instanceof StorageRecordError) {
+		if (
+			error instanceof AggregateError &&
+			error.errors[1] instanceof StorageRecordError &&
+			(error.cause instanceof StorageRecordError || error.cause instanceof ReferenceAttachmentConflictError)
+		) {
 			return "reservation";
 		}
 	} catch {
@@ -271,8 +275,8 @@ describe("reference attachment reservation identity", () => {
 			try {
 				const next = await Promise.race([paused.entered.then(() => "operation"), settled.then(() => "settled")]);
 				const replacement = await installSubstitution(root, input, "operation", "committed-allocation", original);
-				const path = root.operationPaths(original.operation).record;
-				const protectedRecord = await readFile(path, "utf8");
+
+				const protectedRecord = createEvidence(root, original.operation);
 				paused.release();
 				const result = await settled;
 				expect({
@@ -280,7 +284,7 @@ describe("reference attachment reservation identity", () => {
 					result,
 					consumed,
 					record: await attachmentRecord(root, input),
-					text: await readFile(path, "utf8"),
+					text: createEvidence(root, original.operation),
 					drafts: await draftTree(root.paths.drafts),
 				}).toStrictEqual({
 					next: "settled",
@@ -309,9 +313,8 @@ describe("reference attachment reservation identity", () => {
 				const paused = pausedHandoff(root, input, handoff);
 				const admitted = await StoreRoot.open(root.path, { locks: paused.locks });
 				const gate = new AttachmentProtocol();
-				const pending = admitted.run((scope) =>
-					new ReferenceAttachments(admitted, gate, { recordIo: paused.recordIo }).attach(input, scope),
-				);
+				observeAttachments(admitted, paused);
+				const pending = admitted.run((scope) => new ReferenceAttachments(admitted, gate).attach(input, scope));
 				const settled = outcome(pending);
 				try {
 					const phase = await Promise.race([paused.entered.then(() => "waiting"), settled.then(() => "settled")]);
@@ -319,14 +322,14 @@ describe("reference attachment reservation identity", () => {
 					const original = await attachmentRecord(root, input);
 					const replacement = await installSubstitution(root, input, handoff, substitution, original);
 					const protectedDrafts = await draftTree(root.paths.drafts);
-					const path = root.operationPaths(original.operation).record;
-					const protectedRecord = await readFile(path, "utf8");
+
+					const protectedRecord = createEvidence(root, original.operation);
 					paused.release();
 					const result = await settled;
 					expect({
 						outcome: result,
 						record: await attachmentRecord(root, input),
-						text: await readFile(path, "utf8"),
+						text: createEvidence(root, original.operation),
 						drafts: await draftTree(root.paths.drafts),
 						consumed: gate.consumed,
 					}).toStrictEqual({

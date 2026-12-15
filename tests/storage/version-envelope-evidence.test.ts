@@ -10,6 +10,7 @@ import { errorCause, StorageIoError } from "../../src/storage/errors.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionEnvelopeError, VersionEnvelopes, versionPreparationInfo } from "../../src/storage/version-envelopes.ts";
+import { allocateReference } from "./retained-reference-fixtures.ts";
 import { installationEvidence, withEnvelopeFixture, withRejectedEnvelope } from "./version-envelope-fixtures.ts";
 
 async function bytesAt(directory: string): Promise<object> {
@@ -165,15 +166,11 @@ describe("version envelope evidence", () => {
 		});
 	});
 
-	it("checks the permanent claim rather than trusting the callback record", async () => {
+	it("rejects a claim for a version reserved by another operation", async () => {
 		await withRejectedEnvelope(async ({ root, envelopes, prepared }, claim, scope) => {
-			await writeFile(
-				root.allocationPath(claim.ref),
-				JSON.stringify({ ...claim, operation: { ...claim.operation, operationId: newOperationId() } }),
-				{ mode: 0o600 },
-			);
-			const expected = new VersionEnvelopeError("mismatch", root.allocationPath(claim.ref));
-			await expect(envelopes.install(prepared, claim, scope)).rejects.toStrictEqual(expected);
+			const other = await allocateReference(root, { ...claim.operation, operationId: newOperationId() }, scope);
+			const expected = new VersionEnvelopeError("mismatch", root.versionPath(other.ref));
+			await expect(envelopes.install(prepared, { ...claim, ref: other.ref }, scope)).rejects.toStrictEqual(expected);
 			return expected;
 		});
 	});

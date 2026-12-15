@@ -85,7 +85,7 @@ const scopeOwners = new WeakMap<LockScope, LockScopeOwner>();
 
 class IoScope implements LockScope {
 	readonly signal: Readonly<AbortSignal> | undefined;
-	readonly #pending: Promise<unknown>[] = [];
+	readonly #pending = new Set<Promise<unknown>>();
 	readonly #owner: LockScopeOwner | undefined;
 	#closing = false;
 
@@ -119,10 +119,17 @@ class IoScope implements LockScope {
 			return Promise.reject(new LeaseClosedError());
 		}
 		const pending = execute(operation);
-		this.#pending.push(pending);
-		// Attach handlers immediately, including when the caller does not await the I/O.
-		void Promise.allSettled([pending]);
+		this.#pending.add(pending);
+		void this.#forgetSuccess(pending);
 		return pending;
+	}
+
+	async #forgetSuccess(pending: Promise<unknown>): Promise<void> {
+		// Retain failures in admission order for drain, but release completed pages immediately.
+		const [result] = await Promise.allSettled([pending]);
+		if (result.status === "fulfilled") {
+			this.#pending.delete(pending);
+		}
 	}
 
 	async drain(): Promise<readonly Error[]> {

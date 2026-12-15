@@ -1,13 +1,19 @@
 import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { BindingCreateConflictError } from "../../src/domain/binding-create.ts";
 import type { CommittedBinding, CreateOrigin } from "../../src/domain/binding-create.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
-import { commitStage, createInput, createRecord, CreateProtocol } from "./binding-create-fixtures.ts";
+import {
+	observeCreates,
+	pauseCreateCommit,
+	createInput,
+	createRecord,
+	CreateProtocol,
+} from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 class UnavailableCreateProtocol extends CreateProtocol {
@@ -38,17 +44,17 @@ function invokeCreate(
 
 describe("binding create post-commit eligibility", () => {
 	it.each(["awaited", "detached"] as const)(
-		"returns confirmed storage facts after rename failure and throwing validation for %s calls",
+		"returns confirmed storage facts after a lost commit reply and throwing validation for %s calls",
 		async (mode) => {
 			await withReferenceStore(async (root) => {
 				const input = createInput();
 				const gate = new UnavailableCreateProtocol();
-				const renameFailure = new Error("Rename committed before reporting failure");
-				const creates = new BindingCreates(root, gate, {
-					rename: (source, destination) => {
-						nodeAtomicMetadataIo.rename(source, destination);
+				const commitFailure = new Error("Database committed before reporting failure");
+				const creates = new BindingCreates(root, gate);
+				observeCreates(root, {
+					afterCommit: () => {
 						gate.unavailable = true;
-						throw renameFailure;
+						throw commitFailure;
 					},
 				});
 				const output = await invokeCreate(root, creates, input, mode);
@@ -88,32 +94,93 @@ describe("binding create post-commit eligibility", () => {
 				gate.failure,
 			);
 			expect({
-				operations: await readdir(root.paths.operations),
+				operations: await root.run((scope) => root.publications(scope).receipts(1)),
 				drafts: await readdir(root.paths.drafts),
 				consumed: gate.consumed,
-			}).toStrictEqual({ operations: [], drafts: [], consumed: [] });
+			}).toStrictEqual({ operations: { items: [] }, drafts: [], consumed: [] });
 		});
 	});
 
-	it("preserves a thrown final pre-commit validation failure as the actual atomic error cause", async () => {
+	it("preserves a thrown final pre-commit validation failure during database approval", async () => {
 		await withReferenceStore(async (root) => {
 			const input = createInput();
 			const gate = new UnavailableCreateProtocol();
-			const staged = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const creates = new BindingCreates(root, gate, { recordIo: commitStage(staged.resolve, release.promise) });
+			const staged = pauseCreateCommit(root);
+			const creates = new BindingCreates(root, gate);
 			const pending = root.run((scope) => creates.create(input, scope));
 			void Promise.allSettled([pending]);
-			await staged.promise;
+			await staged.entered;
 			const record = await createRecord(root, input);
 			gate.unavailable = true;
-			release.resolve();
-			await expect(pending).rejects.toStrictEqual(
-				new AtomicFileError("io", root.operationPaths(record.operation).record, { cause: gate.failure }),
-			);
+			staged.release();
+			await expect(pending).rejects.toBe(gate.failure);
 			expect({ record: await createRecord(root, input), consumed: gate.consumed }).toStrictEqual({
 				record,
 				consumed: [],
+			});
+		});
+	});
+});
+
+describe("binding create worker approval", () => {
+	it("refuses a change of revision during commit approval", async () => {
+		await withReferenceStore(async (root) => {
+			const input = createInput();
+			const gate = new CreateProtocol();
+			let revision = 0;
+			const creates = new BindingCreates(root, {
+				get revision() {
+					return revision;
+				},
+				validate: (origin) => gate.validate(origin),
+				beforeCommit: () => {
+					revision += 1;
+				},
+				consume: (origin, result) => {
+					gate.consume(origin, result);
+				},
+			});
+			await expect(root.run((scope) => creates.create(input, scope))).rejects.toBeInstanceOf(
+				BindingCreateConflictError,
+			);
+			const record = await createRecord(root, input);
+			expect({ state: record.state, consumed: gate.consumed }).toStrictEqual({ state: "reserved", consumed: [] });
+		});
+	});
+
+	it("retries a deferred worker approval after releasing both locks", async () => {
+		await withReferenceStore(async (root) => {
+			const input = createInput();
+			const gate = new CreateProtocol();
+			const staged = pauseCreateCommit(root);
+			const locks: string[] = [];
+			const creates = new BindingCreates(root, {
+				validate: (origin) => gate.validate(origin),
+				refresh: async (origin, scope) => {
+					const reserved = await createRecord(root, input);
+					locks.push(
+						await root.locks.probe(root.operationPaths(reserved.operation).lock),
+						await root.locks.probe(join(root.paths.locks, "operations.lock")),
+					);
+					await expect(root.publications(scope).read(reserved.operation)).resolves.toStrictEqual(reserved);
+					gate.active = true;
+					return gate.validate(origin);
+				},
+				consume: (origin, result) => {
+					gate.consume(origin, result);
+				},
+			});
+			const pending = root.run((scope) => creates.create(input, scope));
+			void Promise.allSettled([pending]);
+			await staged.entered;
+			const reservation = await createRecord(root, input);
+			gate.active = false;
+			staged.release();
+			const result = await pending;
+			expect({ locks, record: await createRecord(root, input), consumed: gate.consumed }).toStrictEqual({
+				locks: ["free", "free"],
+				record: { ...reservation, state: "committed", result },
+				consumed: [{ origin: input.origin, result }],
 			});
 		});
 	});

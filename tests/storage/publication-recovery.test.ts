@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -6,34 +6,17 @@ import { describe, expect, it } from "vitest";
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
-import { ownPublication, decodePublicationRecord } from "../../src/domain/publication.ts";
+import { ownPublication, decodePublicationRecord, PublicationConflictError } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { operationKeyDigest } from "../../src/domain/storage-model.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
+import { observePublications } from "./publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
-
-function stagedIo(afterClose: () => Promise<void>): AtomicFileIo {
-	return {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			return {
-				...handle,
-				close: async () => {
-					await handle.close();
-					await afterClose();
-				},
-			};
-		},
-	};
-}
 
 async function missing(path: string): Promise<boolean> {
 	try {
@@ -45,66 +28,6 @@ async function missing(path: string): Promise<boolean> {
 		}
 		throw error;
 	}
-}
-
-function renameFault(fault: string, abort: () => void) {
-	return (source: string, destination: string) => {
-		nodeAtomicMetadataIo.rename(source, destination);
-		if (fault !== "throw") {
-			abort();
-		}
-		if (fault !== "abort") {
-			throw new Error("Rename completed before reporting failure");
-		}
-	};
-}
-
-function interruptedRecordIo(at: number, afterRename: boolean): AtomicFileIo {
-	let writes = 0;
-	return {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			writes += 1;
-			if (afterRename) {
-				await nodeAtomicFileIo.rename(source, destination);
-			}
-			if (writes === at) {
-				throw new Error("Interrupted operation record write");
-			}
-			if (!afterRename) {
-				await nodeAtomicFileIo.rename(source, destination);
-			}
-		},
-	};
-}
-
-function captureNotification(notify: () => void): AtomicFileIo {
-	return {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			await nodeAtomicFileIo.rename(source, destination);
-			const stored = await readFile(destination, "utf8");
-			if (stored.includes('"state":"capturing"')) {
-				notify();
-			}
-		},
-	};
-}
-
-function corruptingManifestIo(): AtomicFileIo {
-	return {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			return {
-				...handle,
-				write: (buffer, offset, length, position) => {
-					const corrupt = new TextEncoder().encode("{}".padEnd(buffer.byteLength, " "));
-					return handle.write(corrupt, offset, length, position);
-				},
-			};
-		},
-	};
 }
 
 async function aggregateFailure(pending: Promise<unknown>): Promise<AggregateError> {
@@ -119,6 +42,29 @@ async function aggregateFailure(pending: Promise<unknown>): Promise<AggregateErr
 	throw new Error("Expected publication and recovery failure");
 }
 
+function interruptResponse(fault: string, abort: () => void) {
+	if (fault !== "throw") {
+		abort();
+	}
+	if (fault !== "abort") {
+		throw new Error("Lost commit acknowledgement");
+	}
+}
+
+function notifyOnLock(root: StoreRoot, target: string, notify: () => void) {
+	return StoreRoot.open(root.path, {
+		locks: {
+			probe: (path) => root.locks.probe(path),
+			acquire: (path, options) => {
+				if (path === target) {
+					notify();
+				}
+				return root.locks.acquire(path, options);
+			},
+		},
+	});
+}
+
 function otherGeneration() {
 	const result = parseIdentifier("generation", "generation_22222222-2222-4222-8222-222222222222");
 	if (!result.ok) {
@@ -130,36 +76,41 @@ function otherGeneration() {
 describe("publication commit recovery", () => {
 	it("keeps actual primary-first error causes when commit recovery is also unavailable", async () => {
 		await withReferenceStore(async (root) => {
-			const primary = new Error("Rename reported failure after committing corrupt metadata");
+			const primary = new Error("No acknowledgement after commit");
 			const input = publicationInput();
-			const publisher = new Publications(root, new PublicationProtocol(), {
-				manifestIo: corruptingManifestIo(),
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
+			const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
+			observePublications(root, {
+				afterCommit: () => {
+					new CatalogueReceipt(root, owned.operation).damage();
 					throw primary;
 				},
 			});
+			const publisher = new Publications(root, new PublicationProtocol());
 			const error = await aggregateFailure(root.run((scope) => publisher.publish(input, scope)));
 			const errors: readonly unknown[] = error.errors;
-			const commitError = new AtomicFileError("io", root.artefactPaths(binding.artefactId).manifest, {
-				cause: primary,
-			});
+			expect(error.cause).toBe(primary);
 			expect({ cause: error.cause, errors }).toStrictEqual({
-				cause: commitError,
-				errors: [commitError, expect.any(StorageRecordError)],
+				cause: primary,
+				errors: [primary, expect.any(StorageRecordError)],
 			});
 		});
 	});
 
-	it("replays identities reserved by an operation-record rename that subsequently throws", async () => {
+	it("replays a reservation whose acknowledgement was lost", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
-			const recordIo = interruptedRecordIo(1, true);
+			const failure = new Error("Reservation acknowledged too late");
+			const restore = observePublications(root, {
+				afterReserve: () => {
+					throw failure;
+				},
+			});
 			await expect(
-				root.run((scope) => new Publications(root, new PublicationProtocol(), { recordIo }).publish(input, scope)),
-			).rejects.toBeInstanceOf(AtomicFileError);
+				root.run((scope) => new Publications(root, new PublicationProtocol()).publish(input, scope)),
+			).rejects.toBe(failure);
+			restore();
 			const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
-			const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+			const raw = new CatalogueReceipt(root, owned.operation).read();
 			const record = decodePublicationRecord(raw, owned.operation, root.modelLimits);
 			await expect(
 				root.run((scope) =>
@@ -173,35 +124,35 @@ describe("publication commit recovery", () => {
 		});
 	});
 
-	it.each(["throw", "abort", "abort-and-throw"])(
-		"recovers the actual metadata rename followed by %s",
-		async (fault) => {
-			await withReferenceStore(async (root) => {
-				const request = publicationInput();
-				const abort = new AbortController();
-				const gate = new PublicationProtocol();
-				const rename = renameFault(fault, () => {
-					abort.abort(new Error("After commit"));
-				});
-				const publisher = new Publications(root, gate, { rename });
-				const result = await root.run((scope) => publisher.publish(request, scope), abort.signal);
-				expect(gate.consumed).toStrictEqual([{ origin: request.origin, result }]);
-				await expect(root.run((scope) => new Publications(root, gate).publish(request, scope))).resolves.toStrictEqual(
-					result,
-				);
+	it.each(["throw", "abort", "abort-and-throw"])("recovers a durable commit followed by %s", async (fault) => {
+		await withReferenceStore(async (root) => {
+			const request = publicationInput();
+			const abort = new AbortController();
+			const gate = new PublicationProtocol();
+			const restore = observePublications(root, {
+				afterCommit: () => {
+					interruptResponse(fault, () => {
+						abort.abort(new Error("After commit"));
+					});
+				},
 			});
-		},
-	);
+			const publisher = new Publications(root, gate);
+			const result = await root.run((scope) => publisher.publish(request, scope), abort.signal);
+			restore();
+			expect(gate.consumed).toStrictEqual([{ origin: request.origin, result }]);
+			await expect(root.run((scope) => new Publications(root, gate).publish(request, scope))).resolves.toStrictEqual(
+				result,
+			);
+		});
+	});
 
-	it("recovers manifest membership after operation completion fails and after restart without capture", async () => {
+	it("recovers a committed version after restart without its capture", async () => {
 		await withReferenceStore(async (root) => {
 			const request = publicationInput();
 			const owned = ownPublication(request, root.identity.storageId, root.modelLimits);
-			const recordPath = root.operationPaths(owned.operation).record;
-			const recordIo = interruptedRecordIo(3, false);
 			const gate = new PublicationProtocol();
-			const result = await root.run((scope) => new Publications(root, gate, { recordIo }).publish(request, scope));
-			const raw: unknown = JSON.parse(await readFile(recordPath, "utf8"));
+			const result = await root.run((scope) => new Publications(root, gate).publish(request, scope));
+			const raw = new CatalogueReceipt(root, owned.operation).read();
 			expect(decodePublicationRecord(raw, owned.operation, root.modelLimits)).toStrictEqual({
 				schemaVersion: 1,
 				kind: "publish",
@@ -210,7 +161,7 @@ describe("publication commit recovery", () => {
 				origin: request.origin,
 				binding,
 				initialArtefact: request.initialArtefact,
-				state: "capturing",
+				state: "committed",
 				result,
 			});
 			await rm(root.operationPaths(owned.operation).capture, { recursive: true });
@@ -225,8 +176,8 @@ describe("publication commit recovery", () => {
 		});
 	});
 
-	it.each(["navigation", "generation", "abort"])(
-		"rechecks %s after asynchronous staging and before the synchronous rename",
+	it.each(["navigation", "generation", "abort"] as const)(
+		"rechecks %s during approval of a prepared publication",
 		async (fault) => {
 			await withReferenceStore(async (root) => {
 				const request = publicationInput();
@@ -234,14 +185,17 @@ describe("publication commit recovery", () => {
 				const abort = new AbortController();
 				const staged = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
-				const manifestIo = stagedIo(async () => {
-					staged.resolve();
-					await release.promise;
+				const restore = observePublications(root, {
+					beforeCommit: async () => {
+						staged.resolve();
+						await release.promise;
+					},
 				});
-				const publisher = new Publications(root, gate, { manifestIo });
+				const publisher = new Publications(root, gate);
 				const pending = root.run((scope) => publisher.publish(request, scope), abort.signal);
 				void Promise.allSettled([pending]);
-				await staged.promise;
+				await Promise.race([staged.promise, pending]);
+				const cancellation = new Error("Before commit");
 				const changes: Record<string, () => void> = {
 					navigation: () => {
 						gate.anchor = "other";
@@ -250,19 +204,25 @@ describe("publication commit recovery", () => {
 						gate.binding = { ...gate.binding, generation: otherGeneration() };
 					},
 					abort: () => {
-						abort.abort(new Error("Before commit"));
+						abort.abort(cancellation);
 					},
 				};
 				changes[fault]?.();
 				release.resolve();
-				await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
-				await expect(missing(root.artefactPaths(binding.artefactId).manifest)).resolves.toBe(true);
+				const expected = {
+					navigation: new PublicationConflictError("generation"),
+					generation: new PublicationConflictError("generation"),
+					abort: cancellation,
+				};
+				await expect(pending).rejects.toStrictEqual(expected[fault]);
+				restore();
+				await expect(root.run((scope) => root.publications(scope).head(binding.artefactId))).resolves.toBeUndefined();
 				expect(gate.consumed).toStrictEqual([]);
 				gate.anchor = "anchor";
 				gate.binding = binding;
 				const replay = await root.run((scope) => new Publications(root, gate).publish(request, scope));
 				const owned = ownPublication(request, root.identity.storageId, root.modelLimits);
-				const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+				const raw = new CatalogueReceipt(root, owned.operation).read();
 				expect(decodePublicationRecord(raw, owned.operation, root.modelLimits).result).toStrictEqual(replay);
 			});
 		},
@@ -273,14 +233,18 @@ describe("publication commit recovery", () => {
 			const request = publicationInput();
 			const lock = await root.locks.acquire(join(root.paths.locks, `library-${request.bundle.digest}.lock`));
 			const pendingRef = Promise.withResolvers<void>();
-			const recordsIo = captureNotification(pendingRef.resolve);
+			const admitted = await notifyOnLock(
+				root,
+				join(root.paths.locks, `library-${request.bundle.digest}.lock`),
+				pendingRef.resolve,
+			);
 			const requestOwned = ownPublication(request, root.identity.storageId, root.modelLimits);
-			const pending = root.run((scope) =>
-				new Publications(root, new PublicationProtocol(), { recordIo: recordsIo }).publish(request, scope),
+			const pending = admitted.run((scope) =>
+				new Publications(admitted, new PublicationProtocol()).publish(request, scope),
 			);
 			void Promise.allSettled([pending]);
 			try {
-				await pendingRef.promise;
+				await Promise.race([pendingRef.promise, pending]);
 				const ledger = await readFile(join(root.paths.references, "ledger.json"), "utf8");
 				await expect(missing(root.versionPath({ artefactId: binding.artefactId, version: 1 }))).resolves.toBe(true);
 				expect(JSON.parse(ledger)).toStrictEqual({
@@ -306,6 +270,7 @@ describe("publication commit recovery", () => {
 			} finally {
 				await lock.close();
 				await Promise.allSettled([pending]);
+				await admitted.close();
 			}
 		});
 	});
@@ -315,10 +280,16 @@ describe("publication commit recovery", () => {
 			const request = publicationInput();
 			const owned = ownPublication(request, root.identity.storageId, root.modelLimits);
 			const path = root.operationPaths(owned.operation);
-			const recordIo = interruptedRecordIo(2, true);
+			const failure = new Error("Stopped before writing files");
+			const restore = observePublications(root, {
+				afterCapture: () => {
+					throw failure;
+				},
+			});
 			await expect(
-				root.run((scope) => new Publications(root, new PublicationProtocol(), { recordIo }).publish(request, scope)),
-			).rejects.toBeInstanceOf(AtomicFileError);
+				root.run((scope) => new Publications(root, new PublicationProtocol()).publish(request, scope)),
+			).rejects.toBe(failure);
+			restore();
 			const prepare: Record<string, () => Promise<void>> = {
 				missing: () => Promise.resolve(),
 				partial: () => mkdir(path.capture, { mode: 0o700 }),
@@ -327,7 +298,7 @@ describe("publication commit recovery", () => {
 			await expect(
 				root.run((scope) => new Publications(root, new PublicationProtocol()).publish(request, scope)),
 			).rejects.toBeInstanceOf(CaptureEvidenceError);
-			await expect(missing(root.artefactPaths(binding.artefactId).manifest)).resolves.toBe(true);
+			await expect(root.run((scope) => root.publications(scope).head(binding.artefactId))).resolves.toBeUndefined();
 		});
 	});
 
@@ -336,7 +307,7 @@ describe("publication commit recovery", () => {
 			const request = publicationInput();
 			const owned = ownPublication(request, root.identity.storageId, root.modelLimits);
 			await root.run((scope) => new Publications(root, new PublicationProtocol()).publish(request, scope));
-			await writeFile(root.operationPaths(owned.operation).record, "{}", { mode: 0o600 });
+			new CatalogueReceipt(root, owned.operation).damage();
 			await expect(
 				root.run((scope) => new Publications(root, new PublicationProtocol()).publish(request, scope)),
 			).rejects.toBeInstanceOf(StorageRecordError);

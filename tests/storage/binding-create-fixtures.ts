@@ -1,13 +1,17 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
-import { vi } from "vitest";
+import { onTestFinished, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { Format } from "../../src/api/types.ts";
 import { decodeBindingCreateRecord, ownBindingCreate } from "../../src/domain/binding-create.ts";
-import type { CommittedBinding, CreateOrigin } from "../../src/domain/binding-create.ts";
+import type { BindingCreateRecord, CommittedBinding, CreateOrigin } from "../../src/domain/binding-create.ts";
+import { operationKeyDigest } from "../../src/domain/storage-model.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import type { BindingCreateGate } from "../../src/storage/binding-creates.ts";
@@ -49,10 +53,86 @@ export class CreateProtocol implements BindingCreateGate {
 	}
 }
 
-export async function createRecord(root: StoreRoot, input: ReturnType<typeof createInput>) {
-	const owned = ownBindingCreate(input, root.identity.storageId);
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
-	return decodeBindingCreateRecord(raw, owned.operation);
+export function createEvidence(root: StoreRoot, operation: OperationKey) {
+	using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"), { readOnly: true });
+	return database
+		.prepare("SELECT receipt, checksum FROM operation WHERE operation_key = ?")
+		.get(operationKeyDigest(operation));
+}
+
+export function createRecord(root: StoreRoot, input: ReturnType<typeof createInput>) {
+	return Promise.try(() => {
+		const { operation } = ownBindingCreate(input, root.identity.storageId);
+		const text = createEvidence(root, operation)?.["receipt"];
+		if (typeof text !== "string") {
+			throw new TypeError("Expected a binding creation receipt");
+		}
+		return decodeBindingCreateRecord(JSON.parse(text), operation);
+	});
+}
+
+export function replaceCreateRecord(root: StoreRoot, record: BindingCreateRecord) {
+	using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+	const text = JSON.stringify(record);
+	const checksum = createHash("sha256").update(text).digest("hex");
+	database
+		.prepare("INSERT OR REPLACE INTO operation(receipt, checksum, operation_key) VALUES (?, ?, ?)")
+		.run(text, checksum, operationKeyDigest(record.operation));
+}
+
+export function corruptCreateRecord(root: StoreRoot, operation: OperationKey) {
+	using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+	database
+		.prepare("UPDATE operation SET receipt = receipt || ' ' WHERE operation_key = ?")
+		.run(operationKeyDigest(operation));
+}
+
+interface CreateHooks {
+	readonly beforeCommit?: () => Promise<void> | void;
+	readonly afterCommit?: (record: BindingCreateRecord) => void;
+	readonly afterReserve?: (record: BindingCreateRecord) => void;
+	readonly beforeRead?: () => void;
+}
+
+export function observeCreates(root: StoreRoot, hooks: CreateHooks) {
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const commit = queries.commitCreate.bind(queries);
+		const reserve = queries.reserveCreate.bind(queries);
+		const read = queries.read.bind(queries);
+		queries.read = (...args) => {
+			hooks.beforeRead?.();
+			return read(...args);
+		};
+		queries.reserveCreate = async (...args) => {
+			const record = await reserve(...args);
+			hooks.afterReserve?.(record);
+			return record;
+		};
+		queries.commitCreate = async (...args) => {
+			await hooks.beforeCommit?.();
+			const record = await commit(...args);
+			hooks.afterCommit?.(record);
+			return record;
+		};
+		return queries;
+	});
+	onTestFinished(() => {
+		spy.mockRestore();
+	});
+}
+
+export function pauseCreateCommit(root: StoreRoot) {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	observeCreates(root, {
+		beforeCommit: () => {
+			entered.resolve();
+			return release.promise;
+		},
+	});
+	return { entered: entered.promise, release: release.resolve };
 }
 
 export function commitStage(entered: () => void, release: Promise<void>): AtomicFileIo {

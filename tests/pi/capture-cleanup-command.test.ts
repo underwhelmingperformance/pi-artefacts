@@ -33,15 +33,14 @@ import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	isCaptureCleanupStagingName,
 	isCopyAttachment,
 	PublicationNamespace,
-	PublicationOperationLimitError,
 } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { createEvidence } from "../storage/binding-create-fixtures.ts";
 import { draftCopyGate, draftCopySource } from "../storage/draft-copy-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
@@ -58,7 +57,7 @@ type PiDialogHost = readonly [
 const dialogHost: { value?: PiDialogHost; close?: () => Promise<void> } = {};
 
 async function fixture(
-	createOptions?: Pick<AuthoringOptions, "operationLimits" | "recordIo">,
+	createOptions?: Pick<AuthoringOptions, "recordIo">,
 	store?: { readonly name?: string; readonly locks?: KernelLockProvider },
 ) {
 	const state: { root?: StoreRoot; ui?: ExtensionUIContext } = {};
@@ -102,7 +101,7 @@ async function fixture(
 			consumerId: scoped.origin.consumerId,
 			operationId: scoped.operationId,
 		};
-		const copy = await new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS).read(operation);
+		const copy = await root.run((lock) => root.publications(lock).read(operation));
 		assert.ok(copy && isCopyAttachment(copy));
 		const paths = root.operationPaths(operation);
 		const command = (extra?: { readonly sessionId: string }) =>
@@ -171,9 +170,8 @@ async function cleanupReceipt(root: StoreRoot, receipt: unknown) {
 		"digest",
 		"deletion",
 	]);
-	const stored = await new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS).read(
-		parseOperationKey(fields.get("operation")),
-	);
+	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+	const stored = await root.run((scope) => namespace.read(parseOperationKey(fields.get("operation")), scope));
 	assert.ok(stored?.kind === "capture-cleanup");
 	const { operation, target, root: store, bytes, captureDigest, digest, deletion } = stored;
 	return { operation, target, root: store, bytes, captureDigest, digest, deletion };
@@ -605,7 +603,8 @@ describe("native capture cleanup command", () => {
 		const { root, session, seed, notices, tui } = await fixture();
 		const { paths, copy, copied, command } = await seed();
 		const before = await captureState(paths.capture);
-		const journal = await readFile(paths.record);
+		const journal = createEvidence(root, copy.operation);
+		assert.ok(journal);
 		const draftPath = join(copied.binding.draft.directory, copied.binding.draft.entryFile);
 		const draft = await readFile(draftPath);
 		const branch = session.sessionManager.getBranch();
@@ -639,7 +638,7 @@ describe("native capture cleanup command", () => {
 			deletion,
 			confirmations,
 			capture: await captureState(paths.capture),
-			journal: await readFile(paths.record),
+			journal: createEvidence(root, copy.operation),
 			draft: await readFile(draftPath),
 			branch: session.sessionManager.getBranch(),
 		}).toStrictEqual({
@@ -1980,105 +1979,8 @@ describe("native capture cleanup command", () => {
 		]);
 	});
 
-	it("reports the operation slot limit without changing the full namespace or the capture", async () => {
+	it("requires fresh consent and reuses the scoped intent and reserve before the tombstone", async () => {
 		const { root, session, seed, notices, tui } = await fixture({
-			// Source CREATE and retired COPY already account for four slots, plus the shared staging slot.
-			operationLimits: { ...DEFAULT_PUBLICATION_OPERATION_LIMITS, entries: 5 },
-		});
-		const { paths, copied, command } = await seed();
-		const snapshot = async () => {
-			const entries = await sortedEntries(root.paths.operations);
-			return {
-				entries,
-				journals: await Promise.all(
-					entries.filter((name) => name.endsWith(".json")).map((name) => readFile(join(root.paths.operations, name))),
-				),
-				capture: await captureState(paths.capture),
-				entry: await readFile(join(paths.capture, "files", copied.binding.draft.entryFile)),
-			};
-		};
-		const before = await snapshot();
-		expect(before.journals).toHaveLength(2);
-		let confirmations = 0;
-		await session.bindExtensions({
-			mode: "tui",
-			uiContext: tui(() => {
-				confirmations += 1;
-				return Promise.resolve(true);
-			}),
-		});
-		await session.prompt(command());
-		expect({ confirmations, state: await snapshot(), notices }).toStrictEqual({
-			confirmations: 1,
-			state: before,
-			notices: [
-				{
-					message:
-						"The store's operation slot limit (5) leaves no room for capture cleanup. Ask the host operator to increase the configured limit.",
-					type: "error",
-				},
-			],
-		});
-	});
-
-	it("reports the operation slot limit when recovery reopens an over-limit store", async () => {
-		const operationLimits = { ...DEFAULT_PUBLICATION_OPERATION_LIMITS };
-		const { root, host, session, seed, notices, tui } = await fixture({ operationLimits });
-		const { copy, paths, copied, command } = await seed();
-		await seed();
-		const snapshot = async () => ({
-			entries: await sortedEntries(root.paths.operations),
-			journal: await readFile(paths.record),
-			capture: await captureState(paths.capture),
-			entry: await readFile(join(paths.capture, "files", copied.binding.draft.entryFile)),
-		});
-		const before = await snapshot();
-		const previousRuntime = host.active();
-		operationLimits.entries = 3;
-		expect(before.entries.length).toBeGreaterThan(operationLimits.entries);
-		await session.reload();
-		expect(host.active()).not.toBe(previousRuntime);
-		let confirmations = 0;
-		await session.bindExtensions({
-			mode: "tui",
-			uiContext: tui(() => {
-				confirmations += 1;
-				return Promise.resolve(true);
-			}),
-		});
-
-		await session.prompt(command());
-		expect({ confirmations, state: await snapshot(), notices }).toStrictEqual({
-			confirmations: 0,
-			state: before,
-			notices: [
-				{
-					message:
-						"The store's operation slot limit (3) leaves no room for capture cleanup. Ask the host operator to increase the configured limit.",
-					type: "error",
-				},
-			],
-		});
-		const admission = host.active().admitCaptureCleanup(session.extensionRunner.createCommandContext());
-		const [result] = await Promise.allSettled([
-			admission.run(copy.operation.operationId, () => assert.fail("Recovery must not ask for approval")),
-		]);
-		assert.ok(result?.status === "rejected");
-		const reason: unknown = result.reason;
-		assert.ok(reason instanceof PublicationOperationLimitError);
-		const { kind, maximum, cause } = reason;
-		assert.ok(cause instanceof ManagedEntryLimitError);
-		expect({ kind, maximum, cause }).toStrictEqual({
-			kind: "entries",
-			maximum: operationLimits.entries,
-			cause: new ManagedEntryLimitError(root.paths.operations),
-		});
-	});
-
-	it("requires fresh consent and reuses the scoped intent and reserve at capacity before the tombstone", async () => {
-		const { root, session, seed, notices, tui } = await fixture({
-			// Source CREATE, retired COPY and cleanup, with one shared staging slot.
-			operationLimits: { ...DEFAULT_PUBLICATION_OPERATION_LIMITS, entries: 7 },
 			recordIo: strandCleanupIntent(),
 		});
 		const { copy, paths, command } = await seed();
@@ -2170,9 +2072,8 @@ describe("native capture cleanup command", () => {
 		expect(completed.ino).toBe(reserved.ino);
 	});
 
-	it("reports the exact pending receipt and a working retry command at capacity after the tombstone", async () => {
+	it("reports the exact pending receipt and a working retry command after the tombstone", async () => {
 		const { root, session, seed, notices, tui } = await fixture({
-			operationLimits: { ...DEFAULT_PUBLICATION_OPERATION_LIMITS, entries: 7 },
 			recordIo: failFirstCleanupCompletion(),
 		});
 		const { copy, command } = await seed();

@@ -1,82 +1,66 @@
-import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
-import { parseIdentifier } from "../api/identifiers.ts";
-import type { BindingSnapshot, OperationOrigin, Page, PublishInput, RegistryStatus } from "../api/types.ts";
+import type { BindingSnapshot, OperationOrigin, Page, RegistryStatus } from "../api/types.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
-import { DraftConflictError, DraftSourceChangedError } from "../domain/draft.ts";
+import { DraftConflictError, draftIdentifier, DraftSourceChangedError } from "../domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { OwnedFiles } from "../domain/owned-files.ts";
 import {
 	committedOperation,
-	decodePublicationRecord,
-	decodeStoredPublicationRecord,
 	ownDraftPublication,
 	decodePublicationRegistry,
 	ownPublication,
 	parsePublicationScope,
-	publicationFailureOutcome,
 	publicationFollowsHead,
+	publicationRecordContinues,
 	publicationRecordId,
 	requirePendingFilePublicationRequest,
 	PublicationConflictError,
 	PublicationFailedError,
-	PublicationLimitError,
 	uncommittedOperation,
 } from "../domain/publication.ts";
 import type {
 	CommittedPublication,
 	DraftPublicationInput,
-	DraftPublicationReservation,
 	StoredPublicationRecord,
 	PublicationInput,
-	PublicationFailure,
 	PublicationOperation,
 	PublicationRecord,
 } from "../domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import {
-	decodeArtefactManifest,
-	decodeBindingSnapshot,
-	operationKeyDigest,
-	parseOperationKey,
-} from "../domain/storage-model.ts";
-import type { ArtefactManifest, OperationKey } from "../domain/storage-model.ts";
-import { hasFileErrorCode, isAtomicFileFailure } from "./atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "./atomic-file-io.ts";
+import { decodeBindingSnapshot, parseOperationKey } from "../domain/storage-model.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
+import { hasFileErrorCode } from "./atomic-errors.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
-import { finaliseAtomicText } from "./atomic-file.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
-import { errorCause, LockCancelledError, StorageIoError } from "./errors.ts";
-import type { KernelLock, LockScope } from "./kernel-lock.ts";
+import { errorCause, LockCancelledError, PublicationFailurePersistenceError, StorageIoError } from "./errors.ts";
+import type { LockScope } from "./kernel-lock.ts";
 import { LibraryBundles } from "./library-bundles.ts";
-import { ManagedDirectory, ManagedEntryLimitError } from "./managed-descendants.ts";
-import { isDraftReservation, PublicationCommitReads, requirePublicationContinuation } from "./publication-commit.ts";
-import type { PublicationInventory } from "./publication-commit.ts";
+import { ManagedEntryLimitError } from "./managed-descendants.ts";
+import { acquireManagedLock } from "./managed-lock.ts";
+import type { AcquiredManagedLock } from "./managed-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
-	isCaptureCleanupStagingName,
 	parsePublicationOperationLimits,
 	PublicationNamespace,
 	PublicationOperationMissingError,
 } from "./publication-namespace.ts";
-import type { CommittedPredecessor, PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
-import { PublicationPage, publicationListingDigest } from "./publication-pages.ts";
-import { readArtefactManifest, readReferenceManifest } from "./retained-reference-metadata.ts";
+import type { CommittedPredecessor, PublicationOperationLimits } from "./publication-namespace.ts";
 import { RetainedReferences } from "./retained-references.ts";
 import { CaptureEvidenceError, SealedCaptures, sealedCaptureInfo } from "./sealed-captures.ts";
 import type { SealedCapture } from "./sealed-captures.ts";
+import { withClosedHandle } from "./sealed-tree-io.ts";
 import { TreeVerificationError } from "./sealed-tree.ts";
 import type { TreeReadIo } from "./sealed-tree.ts";
+import type { ProposedPublication } from "./sqlite-publications.ts";
 import type { StoreRoot } from "./store-root.ts";
-import { VERSION_ALLOCATION_LIMITS, VersionAllocations } from "./version-allocations.ts";
 import { VersionEnvelopes } from "./version-envelopes.ts";
 
 export interface PublicationGate {
-	/** Receives only canonical records proven by the manifest or the synchronous commit rename. Must not throw. */
+	readonly revision?: number;
+	readonly beforeCommit?: () => void;
 	readonly committed?: (record: PublicationRecord & { readonly state: "committed" }) => void;
 	/** Original branch eligibility, independent of the predecessor's current generation. */
 	readonly eligible: (candidate: CommittedPredecessor) => boolean;
@@ -95,44 +79,14 @@ export interface PublicationOptions {
 	readonly now?: () => Date;
 	readonly operationLimits?: PublicationOperationLimits;
 	readonly recordIo?: AtomicFileIo;
-	readonly manifestIo?: AtomicFileIo;
 	readonly captureReadIo?: TreeReadIo;
 	readonly drafts?: DraftsOptions;
-	readonly rename?: (temporary: string, path: string) => void;
 }
-
-interface AcquiredPublicationLock {
-	readonly native: KernelLock;
-	readonly directory: ManagedDirectory;
-	readonly prior: (() => Promise<void>) | undefined;
-}
-
-function publicationFailure(primaryFailure: unknown, secondaryFailure: unknown, message: string): AggregateError {
-	const primary = errorCause(primaryFailure);
-	return new AggregateError([primary, errorCause(secondaryFailure)], message, {
-		cause: primary,
-	});
-}
-
-function rejectUnreservedPublication<Output>(failure: unknown): Promise<Output> {
-	return Promise.reject(errorCause(failure));
-}
-
 class PublicationRecoveryError extends AggregateError {
 	override readonly name = "PublicationRecoveryError";
 	constructor(primaryFailure: unknown, recoveryFailure: unknown) {
 		const primary = errorCause(primaryFailure);
 		super([primary, errorCause(recoveryFailure)], "Publication failed and commit recovery was unavailable", {
-			cause: primary,
-		});
-	}
-}
-
-class PublicationFailurePersistenceError extends AggregateError {
-	override readonly name = "PublicationFailurePersistenceError";
-	constructor(primaryFailure: unknown, writeFailure: unknown) {
-		const primary = errorCause(primaryFailure);
-		super([primary, errorCause(writeFailure)], "Publication failed and its terminal outcome could not be confirmed", {
 			cause: primary,
 		});
 	}
@@ -178,15 +132,6 @@ function primaryAttemptFailure(failure: unknown): unknown {
 		}
 	}
 	return current;
-}
-
-function headConflict(failure: unknown): boolean {
-	const primary = primaryAttemptFailure(failure);
-	try {
-		return isPublicationError(primary, PublicationConflictError) && primary.kind === "head";
-	} catch {
-		return false;
-	}
 }
 
 function draftSourceChanged(failure: unknown, draftPath: string): boolean {
@@ -265,12 +210,6 @@ function captureSourceChanged(failure: unknown, capturePath: string): boolean {
 	return inspectSource(failure);
 }
 
-function samePublicationReservation(first: StoredPublicationRecord, current: StoredPublicationRecord): boolean {
-	const { state: _firstState, failure: _firstFailure, registry: _firstRegistry, ...firstCore } = first;
-	const { state: _currentState, failure: _currentFailure, registry: _currentRegistry, ...currentCore } = current;
-	return JSON.stringify(firstCore) === JSON.stringify(currentCore);
-}
-
 function mediaType(path: string): string {
 	const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
 	const types: Readonly<Record<string, string>> = {
@@ -295,375 +234,49 @@ function mediaType(path: string): string {
 	return types[extension] ?? "application/octet-stream";
 }
 
-/** Commits content and reserves a pending successor. Registry attempts require an explicit protocol gate. */
+type Submission = PublicationInput | DraftPublicationInput;
+type Committed = PublicationRecord & { readonly state: "committed" };
+
+function inventoryOf(capture: ReturnType<typeof parseCaptureInventory>) {
+	return {
+		sha256: capture.digest,
+		files: capture.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256, mediaType: mediaType(path) })),
+	};
+}
+
 export class Publications {
 	readonly #root: StoreRoot;
 	readonly #gate: PublicationGate;
 	readonly #options: PublicationOptions;
 	readonly #namespace: PublicationNamespace;
-	readonly #operationLimits: PublicationOperationLimits;
 	constructor(root: StoreRoot, gate: PublicationGate, options: PublicationOptions = {}) {
 		this.#root = root;
 		this.#gate = gate;
 		this.#options = options;
-		this.#operationLimits = parsePublicationOperationLimits(
-			options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+		this.#namespace = new PublicationNamespace(
+			root,
+			parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS),
+			options.recordIo,
 		);
-		this.#namespace = new PublicationNamespace(root, this.#operationLimits, options.recordIo);
 	}
-
 	publish(value: unknown, admission: LockScope): Promise<CommittedPublication> {
-		const input = ownPublication(value, this.#root.identity.storageId, this.#root.modelLimits);
-		const recovery: {
-			record?: PublicationRecord;
-			committed?: CommittedPublication;
-			outcome?: Promise<CommittedPublication>;
-			recordFailure?: PublicationConflictError;
-			headConflict?: Readonly<PublicationConflictError>;
-			primaryOnly: boolean;
-		} = { primaryOnly: false };
-		const remember = (result: CommittedPublication): void => {
-			recovery.committed = structuredClone(result);
-		};
-		const validateRecord: (
-			record: StoredPublicationRecord,
-			primary?: unknown,
-		) => asserts record is PublicationRecord = (record, primary) => {
-			if (
-				isDraftReservation(record) ||
-				operationKeyDigest(record.operation) !== operationKeyDigest(input.operation) ||
-				record.requestDigest !== input.requestDigest ||
-				record.draftSource !== undefined ||
-				(recovery.record && !samePublicationReservation(recovery.record, record))
-			) {
-				const failure = new PublicationConflictError(
-					"operation",
-					primary === undefined ? undefined : { cause: errorCause(primary) },
-				);
-				recovery.recordFailure = failure;
-				throw failure;
-			}
-		};
-		const onHeadConflict = (failure: Readonly<PublicationConflictError>): void => {
-			recovery.headConflict = failure;
-		};
-		return this.#root.track(
-			admission,
-			async () => {
-				let inspect = (failure: unknown): Promise<CommittedPublication> =>
-					this.#recoverExisting(input, failure, remember);
-				const recover = (failure: unknown): Promise<CommittedPublication> => {
-					if (recovery.committed) {
-						return Promise.resolve(structuredClone(recovery.committed));
-					}
-					if (recovery.recordFailure || recovery.outcome) {
-						return rejectUnreservedPublication(failure);
-					}
-					const primary = errorCause(failure);
-					recovery.outcome = Promise.try(async () => {
-						try {
-							return await inspect(primary);
-						} catch (error) {
-							// Retain later cleanup causes and terminal settlement when recovery only returns its primary.
-							recovery.primaryOnly = error === primary;
-							throw error;
-						}
-					});
-					return recovery.outcome;
-				};
-				try {
-					const recovered = await this.#namespaceLock<CommittedPublication | void>(
-						admission,
-						async (scope) => {
-							// Once entered, the authoritative record read owns its failures; do not retry a rejected read.
-							inspect = rejectUnreservedPublication;
-							const existing = await this.#namespace.read(input.operation);
-							if (
-								existing &&
-								(existing.kind !== "publish" ||
-									existing.requestDigest !== input.requestDigest ||
-									isDraftReservation(existing) ||
-									existing.draftSource !== undefined)
-							) {
-								throw new PublicationConflictError("operation");
-							}
-							if (!existing) {
-								await this.#namespace.admit(input.operation);
-							}
-							recovery.record =
-								existing?.kind === "publish" && !isDraftReservation(existing)
-									? existing
-									: await this.#reserve(input, scope);
-							inspect = async (failure: unknown): Promise<CommittedPublication> => {
-								if (!recovery.record) {
-									throw errorCause(failure);
-								}
-								const result = await this.#recoverCommit(recovery.record, failure);
-								remember(result);
-								this.#consumeIfEligible(recovery.record);
-								return result;
-							};
-						},
-						(failure) => recover(failure),
-					);
-					if (recovered) {
-						return recovered;
-					}
-					return await this.#locked(
-						this.#root.operationPaths(input.operation).lock,
-						admission,
-						async (scope) => {
-							const record = await this.#requireRecord(input.operation);
-							validateRecord(record);
-							try {
-								return await this.#publish(input, record, scope, recover, remember, onHeadConflict);
-							} catch (error) {
-								if (recovery.committed || recovery.recordFailure || (recovery.outcome && !recovery.primaryOnly)) {
-									return recover(error);
-								}
-								try {
-									const result = await this.#settleFailure(
-										record,
-										error,
-										scope,
-										validateRecord,
-										(failure) =>
-											recovery.headConflict !== undefined && primaryAttemptFailure(failure) === recovery.headConflict,
-									);
-									if (result) {
-										remember(result);
-										this.#consumeIfEligible(record);
-										return result;
-									}
-								} catch (settlementError) {
-									recovery.primaryOnly = false;
-									recovery.outcome = rejectUnreservedPublication(settlementError);
-									return recovery.outcome;
-								}
-								throw errorCause(error);
-							}
-						},
-						recover,
-					);
-				} catch (error) {
-					return recover(error);
-				}
-			},
-			(failure) => {
-				if (recovery.committed) {
-					return structuredClone(recovery.committed);
-				}
-				throw errorCause(failure);
-			},
-		);
+		return this.#submit(ownPublication(value, this.#root.identity.storageId, this.#root.modelLimits), admission);
 	}
-
-	/** Journals the immutable selector and allocation before reading any editable source bytes. */
 	publishDraft(value: unknown, admission: LockScope): Promise<CommittedPublication> {
-		const input = ownDraftPublication(value, this.#root.identity.storageId, this.#root.modelLimits);
-		const recovery: {
-			record?: StoredPublicationRecord;
-			inventory?: PublicationInventory;
-			committed?: CommittedPublication;
-			outcome?: Promise<CommittedPublication>;
-			recordFailure?: Error;
-			headConflict?: Readonly<PublicationConflictError>;
-			primaryOnly: boolean;
-		} = { primaryOnly: false };
-		const remember = (result: CommittedPublication): void => {
-			recovery.committed = structuredClone(result);
-		};
-		const validateRecord = (record: StoredPublicationRecord, primary?: unknown): void => {
-			try {
-				if (
-					record.requestDigest !== input.requestDigest ||
-					!record.draftSource ||
-					operationKeyDigest(record.operation) !== operationKeyDigest(input.operation)
-				) {
-					throw new PublicationConflictError(
-						"operation",
-						primary === undefined ? undefined : { cause: errorCause(primary) },
-					);
-				}
-				if (recovery.record) {
-					requirePublicationContinuation(recovery.record, record, recovery.inventory);
-				}
-			} catch (error) {
-				recovery.recordFailure = errorCause(error);
-				throw recovery.recordFailure;
-			}
-		};
-		const adopt = (record: StoredPublicationRecord, primary?: unknown): void => {
-			validateRecord(record, primary);
-			recovery.record = record;
-		};
-		const rememberCapture = (record: PublicationRecord): void => {
-			recovery.inventory = { sha256: record.result.version.sha256, files: record.result.version.files };
-		};
-		const onHeadConflict = (failure: Readonly<PublicationConflictError>): void => {
-			recovery.headConflict = failure;
-		};
-		return this.#root.track(
-			admission,
-			async () => {
-				let inspect = (failure: unknown): Promise<CommittedPublication> =>
-					this.#recoverExisting(input, failure, remember, adopt);
-				const inspectRecord = async (failure: unknown): Promise<CommittedPublication> => {
-					if (!recovery.record) {
-						throw errorCause(failure);
-					}
-					const result = await this.#recoverCommit(recovery.record, failure, adopt);
-					remember(result);
-					this.#consumeIfEligible(recovery.record);
-					return result;
-				};
-				const recover = (failure: unknown): Promise<CommittedPublication> => {
-					if (recovery.committed) {
-						return Promise.resolve(structuredClone(recovery.committed));
-					}
-					if (recovery.recordFailure || recovery.outcome) {
-						return rejectUnreservedPublication(failure);
-					}
-					const primary = errorCause(failure);
-					recovery.outcome = Promise.try(async () => {
-						try {
-							return await inspect(primary);
-						} catch (error) {
-							recovery.primaryOnly = error === primary;
-							throw error;
-						}
-					});
-					return recovery.outcome;
-				};
-				const settle = async (
-					record: StoredPublicationRecord,
-					failure: unknown,
-					scope: LockScope,
-				): Promise<CommittedPublication> => {
-					if (recovery.committed || recovery.recordFailure || (recovery.outcome && !recovery.primaryOnly)) {
-						return recover(failure);
-					}
-					try {
-						const result = await this.#settleFailure(
-							record,
-							failure,
-							scope,
-							validateRecord,
-							(error) => recovery.headConflict !== undefined && primaryAttemptFailure(error) === recovery.headConflict,
-						);
-						if (result) {
-							remember(result);
-							this.#consumeIfEligible(recovery.record ?? record);
-							return result;
-						}
-					} catch (error) {
-						recovery.primaryOnly = false;
-						recovery.outcome = rejectUnreservedPublication(error);
-						return recovery.outcome;
-					}
-					throw errorCause(failure);
-				};
-				const ownership: { lock?: AcquiredPublicationLock } = {};
-				const operationLock = this.#root.operationPaths(input.operation).lock;
-				let fresh = false;
-				const recoverRecord = async (failure: unknown): Promise<StoredPublicationRecord> => {
-					await recover(failure);
-					if (!recovery.record) {
-						throw errorCause(failure);
-					}
-					return recovery.record;
-				};
-				try {
-					await this.#namespaceLock<StoredPublicationRecord | void>(
-						admission,
-						async (scope) => {
-							inspect = rejectUnreservedPublication;
-							const existing = await this.#namespace.read(input.operation);
-							if (existing && existing.kind !== "publish") {
-								throw new PublicationConflictError("operation");
-							}
-							if (!existing) {
-								await this.#namespace.admit(input.operation);
-							}
-							adopt(existing ?? (await this.#reserveDraft(input, scope)));
-							inspect = inspectRecord;
-							if (!existing) {
-								// Existing owners need this fence; only a fresh reserver may acquire its operation lock here.
-								ownership.lock = await this.#acquireLock(operationLock, scope);
-								fresh = true;
-							}
-						},
-						recoverRecord,
-					);
-					if (recovery.committed) {
-						return structuredClone(recovery.committed);
-					}
-					const acquired = ownership.lock;
-					delete ownership.lock;
-					return await this.#locked(
-						operationLock,
-						admission,
-						async (scope) => {
-							let record = await this.#namespaceLock(
-								scope,
-								async () => {
-									inspect = rejectUnreservedPublication;
-									const current = await this.#requireRecord(input.operation);
-									adopt(current);
-									inspect = inspectRecord;
-									return current;
-								},
-								recoverRecord,
-							);
-							if (recovery.committed) {
-								return structuredClone(recovery.committed);
-							}
-							try {
-								if (record.state === "draft-failed") {
-									throw new PublicationFailedError(record.failure);
-								}
-								if (record.state === "draft-reserved") {
-									const reservation = record;
-									await this.#namespaceLock(scope, async (namespaceScope) => {
-										this.#requireBinding(reservation.origin, reservation.binding);
-										const manifest = await readReferenceManifest(
-											this.#root,
-											reservation.result.version.ref,
-											namespaceScope,
-										);
-										this.#checkHead(reservation, manifest, onHeadConflict);
-										await this.#checkPendingAppData(reservation, manifest, namespaceScope);
-									});
-									record = await this.#captureDraft(reservation, scope, fresh, rememberCapture);
-									adopt(record);
-								}
-								return await this.#publish(input, record, scope, recover, remember, onHeadConflict);
-							} catch (error) {
-								return settle(record, error, scope);
-							}
-						},
-						recover,
-						acquired,
-					);
-				} catch (error) {
-					if (ownership.lock) {
-						const [closed] = await Promise.allSettled([Promise.try(() => ownership.lock?.native.close())]);
-						if (closed.status === "rejected") {
-							return recover(publicationFailure(error, closed.reason, "Publication admission and lock release failed"));
-						}
-					}
-					return recover(error);
-				}
-			},
-			(failure) => {
-				if (recovery.committed) {
-					return structuredClone(recovery.committed);
-				}
-				throw errorCause(failure);
-			},
-		);
+		return this.#submit(ownDraftPublication(value, this.#root.identity.storageId, this.#root.modelLimits), admission);
 	}
-
+	#submit(input: Submission, admission: LockScope): Promise<CommittedPublication> {
+		return this.#root.track(admission, async (scope) => {
+			const result = await this.#attempt(input.operation, scope, input);
+			if (result.status === "committed") {
+				return result.result;
+			}
+			if (result.status === "failed") {
+				throw new PublicationFailedError(result.error);
+			}
+			throw new PublicationConflictError("operation");
+		});
+	}
 	operation(
 		scopeValue: unknown,
 		id: unknown,
@@ -671,380 +284,501 @@ export class Publications {
 		consumer?: Pick<LockScope, "signal">,
 	): Promise<PublicationOperation> {
 		const key = this.#operationKey(scopeValue, id);
-		const recovery: {
-			record?: StoredPublicationRecord;
-			committed?: Extract<PublicationOperation, { readonly status: "committed" }>;
-			attempted: boolean;
-		} = { attempted: false };
-		const adopt = (record: StoredPublicationRecord): void => {
-			if (recovery.record) {
-				requirePublicationContinuation(recovery.record, record);
-			}
-			recovery.record = record;
-		};
-		const recover = async (failure: unknown): Promise<PublicationOperation> => {
-			if (recovery.committed) {
-				return structuredClone(recovery.committed);
-			}
-			if (!recovery.record || recovery.attempted || consumer?.signal?.aborted === true) {
-				throw errorCause(failure);
-			}
-			recovery.attempted = true;
-			const result = await this.#recoverCommit(recovery.record, failure, adopt, consumer);
-			recovery.committed = committedOperation(recovery.record, result);
-			return structuredClone(recovery.committed);
-		};
+		let receipt: PublicationOperation | undefined = undefined;
 		return this.#root.track(
 			admission,
-			async () => {
+			async (scope) => {
 				consumer?.signal?.throwIfAborted();
-				await this.#namespaceLock(admission, async () => {
-					adopt(await this.#requireRecord(key, consumer?.signal));
-				});
+				const record = await this.#read(key, scope);
 				consumer?.signal?.throwIfAborted();
-				return this.#locked(
-					this.#root.operationPaths(key).lock,
-					admission,
-					async () => {
-						const record = await this.#requireRecord(key, consumer?.signal);
-						adopt(record);
-						const inspection = await this.#inspect(record, adopt, consumer).catch((error: unknown) => {
-							recovery.attempted = true;
-							throw error;
-						});
-						if (inspection.status === "committed") {
-							recovery.committed = structuredClone(inspection);
-						}
-						return inspection;
-					},
-					recover,
-				);
+				if (!record) {
+					throw new PublicationOperationMissingError();
+				}
+				if (record.state === "committed") {
+					receipt = committedOperation(record, record.result);
+					return receipt;
+				}
+				return uncommittedOperation(record);
 			},
 			(failure) => {
-				if (recovery.committed) {
-					return structuredClone(recovery.committed);
+				consumer?.signal?.throwIfAborted();
+				if (receipt) {
+					return receipt;
 				}
 				throw errorCause(failure);
 			},
 		);
 	}
-
 	operations(scopeValue: unknown, filter: unknown, admission: LockScope): Promise<Page<PublicationOperation>> {
-		const originScope = parsePublicationScope(scopeValue);
-		const page = new PublicationPage(this.#root.identity.storageId, originScope, filter);
-		return this.#root.track(admission, () =>
-			this.#namespaceLock(admission, async () => {
-				const directory = await this.#namespace.directory();
-				await directory.inspectEntries(this.#operationLimits.entries, async (name) => {
-					if (!/^[a-f\d]{64}\.json$/u.test(name)) {
-						if (!isCaptureCleanupStagingName(name)) {
-							page.add(name);
-						}
-						return;
-					}
-					const record = await this.#namespace.readName(name);
-					if (!record) {
-						throw new PublicationOperationMissingError();
-					}
-					if (record.kind === "capture-cleanup") {
-						return;
-					}
-					const matches =
-						record.operation.sessionId === originScope.sessionId &&
-						record.operation.consumerId === originScope.consumerId;
-					const inspection = matches && record.kind === "publish" ? await this.#inspect(record) : undefined;
-					page.add(name, publicationListingDigest([record, inspection]), inspection);
-				});
-				return page.finish();
-			}),
-		);
+		return this.#root.publications(admission).operations(scopeValue, filter);
 	}
-
-	/** Inspects the actual commit first. Uncommitted sources are not recaptured without their original owned input. */
 	reconcile(scopeValue: unknown, id: unknown, admission: LockScope): Promise<PublicationOperation> {
-		const key = this.#operationKey(scopeValue, id);
-		const recovery: {
-			record?: StoredPublicationRecord;
-			inventory?: PublicationInventory;
-			committed?: Extract<PublicationOperation, { readonly status: "committed" }>;
-			outcome?: Promise<CommittedPublication>;
-			headConflict?: Readonly<PublicationConflictError>;
-			primaryOnly: boolean;
-		} = { primaryOnly: false };
-		const remember = (result: CommittedPublication): void => {
-			if (recovery.record) {
-				recovery.committed = committedOperation(recovery.record, result);
-			}
-		};
-		const onHeadConflict = (failure: Readonly<PublicationConflictError>): void => {
-			recovery.headConflict = failure;
-		};
-		const isHeadConflict = (failure: unknown): boolean =>
-			recovery.headConflict !== undefined && primaryAttemptFailure(failure) === recovery.headConflict;
-		const validateRecord = (record: StoredPublicationRecord): void => {
-			if (recovery.record) {
-				requirePublicationContinuation(recovery.record, record, recovery.inventory);
-			}
-		};
-		const adopt = (record: StoredPublicationRecord): void => {
-			validateRecord(record);
-			recovery.record = record;
-		};
-		const rememberCapture = (record: PublicationRecord): void => {
-			recovery.inventory = { sha256: record.result.version.sha256, files: record.result.version.files };
-		};
-		return this.#root.track(
-			admission,
-			async () => {
-				let inspect = async (failure: unknown): Promise<CommittedPublication> => {
-					const record = await this.#requireRecord(key)
-						.then((candidate) => {
-							adopt(candidate);
-							return candidate;
-						})
-						.catch((error: unknown) => {
-							throw new PublicationRecoveryError(failure, error);
-						});
-					return this.#recoverCommit(record, failure, adopt);
-				};
-				const recoverCommit = (failure: unknown): Promise<CommittedPublication> => {
-					if (recovery.committed) {
-						return Promise.resolve(structuredClone(recovery.committed.result));
-					}
-					if (recovery.outcome) {
-						return rejectUnreservedPublication(failure);
-					}
-					const primary = errorCause(failure);
-					recovery.outcome = Promise.try(async () => {
-						try {
-							const result = await inspect(primary);
-							remember(result);
-							return result;
-						} catch (error) {
-							recovery.primaryOnly = error === primary;
-							throw error;
-						}
-					});
-					return recovery.outcome;
-				};
-				const recover = async (failure: unknown): Promise<PublicationOperation> => {
-					await recoverCommit(failure);
-					if (!recovery.committed) {
-						throw errorCause(failure);
-					}
-					return structuredClone(recovery.committed);
-				};
-				const settle = async (
-					record: StoredPublicationRecord,
-					failure: unknown,
-					scope: LockScope,
-				): Promise<CommittedPublication | undefined> => {
-					if (recovery.committed || (recovery.outcome && !recovery.primaryOnly)) {
-						return recoverCommit(failure);
-					}
-					try {
-						const result = await this.#settleFailure(record, failure, scope, validateRecord, isHeadConflict);
-						if (result) {
-							remember(result);
-						} else if (isPublicationError(failure, AggregateError) && isHeadConflict(failure)) {
-							throw failure;
-						}
-						return result;
-					} catch (error) {
-						recovery.primaryOnly = false;
-						recovery.outcome = rejectUnreservedPublication(error);
-						return recovery.outcome;
-					}
-				};
-				try {
-					await this.#namespaceLock(admission, async () => {
-						inspect = rejectUnreservedPublication;
-						adopt(await this.#requireRecord(key));
-						inspect = (failure) => {
-							if (!recovery.record) {
-								return rejectUnreservedPublication(failure);
-							}
-							return this.#recoverCommit(recovery.record, failure, adopt);
-						};
-					});
-					return await this.#locked(
-						this.#root.operationPaths(key).lock,
-						admission,
-						async (scope) => {
-							let record = await this.#requireRecord(key);
-							adopt(record);
-							const committed = await this.#committed(record, scope, adopt).catch((error: unknown) => {
-								recovery.outcome = rejectUnreservedPublication(error);
-								return recovery.outcome;
-							});
-							if (committed) {
-								remember(committed);
-								if (record.state !== "committed") {
-									await this.#complete(record, scope, recoverCommit);
-								}
-							} else {
-								const resumed = await this.#reconcilePending(
-									record,
-									scope,
-									recoverCommit,
-									remember,
-									(failure) => settle(record, failure, scope),
-									onHeadConflict,
-									rememberCapture,
-								);
-								if (!resumed) {
-									const current = await this.#requireRecord(key);
-									adopt(current);
-									return uncommittedOperation(current);
-								}
-							}
-							if (isDraftReservation(record)) {
-								record = await this.#requireCapturedRecord(key);
-								adopt(record);
-							}
-							this.#consumeIfEligible(record);
-							if (!this.#gate.record || record.registry?.status === "recorded") {
-								return committedOperation(record, record.result);
-							}
-							return this.#namespaceLock(scope, async (namespaceScope) => {
-								try {
-									if (namespaceScope.signal?.aborted === true) {
-										throw new LockCancelledError(this.#root.operationPaths(key).record);
-									}
-									const registry = decodePublicationRegistry(
-										this.#gate.record?.(
-											structuredClone(record.origin),
-											publicationRecordId(key),
-											structuredClone(record.result),
-										),
-										key,
-									);
-									const { failure: _failure, ...core } = record;
-									const completed: PublicationRecord = { ...core, state: "committed", registry };
-									recovery.record = completed;
-									remember(completed.result);
-									await this.#namespace.write(completed, namespaceScope);
-									return committedOperation(completed, completed.result);
-								} catch (error) {
-									return recover(error);
-								}
-							});
-						},
-						recover,
-					);
-				} catch (error) {
-					return recover(error);
-				}
-			},
-			(failure) => {
-				if (recovery.committed) {
-					return structuredClone(recovery.committed);
-				}
-				throw errorCause(failure);
-			},
-		);
+		return this.#attempt(this.#operationKey(scopeValue, id), admission);
+	}
+	async #read(key: OperationKey, scope: LockScope): Promise<StoredPublicationRecord | undefined> {
+		const value = await this.#root.publications(scope).read(key);
+		if (value && value.kind !== "publish") {
+			throw new PublicationConflictError("operation");
+		}
+		return value;
+	}
+	#locked<Value>(
+		lock: AcquiredManagedLock,
+		scope: LockScope,
+		use: (child: LockScope) => Promise<Value>,
+	): Promise<Value> {
+		return withClosedHandle(lock.native, async () => {
+			const result = await lock.native.run(use, scope.signal);
+			await lock.verify();
+			return result;
+		});
+	}
+	async #fenced<Value>(scope: LockScope, use: (child: LockScope) => Promise<Value>): Promise<Value> {
+		const path = join(this.#root.paths.locks, "operations.lock");
+		const lock = await acquireManagedLock(this.#root, path, scope.signal ? { signal: scope.signal } : {});
+		return this.#locked(lock, scope, use);
 	}
 
+	async #writerLock(
+		path: string,
+		scope: LockScope,
+		key: OperationKey,
+		input?: Submission,
+		original?: StoredPublicationRecord,
+	): Promise<AcquiredManagedLock | Committed> {
+		try {
+			return await acquireManagedLock(this.#root, path, scope.signal ? { signal: scope.signal } : {});
+		} catch (error) {
+			const concurrent = await this.#selected(key, scope, input, errorCause(error));
+			if (concurrent?.state === "committed" && (!original || publicationRecordContinues(original, concurrent))) {
+				return { ...concurrent, state: "committed" };
+			}
+			throw errorCause(error);
+		}
+	}
+
+	async #admit(
+		input: Submission,
+		scope: LockScope,
+	): Promise<{ readonly record: StoredPublicationRecord; readonly owner?: AcquiredManagedLock }> {
+		this.#submissionBinding(input);
+		const key = input.operation;
+		const namespace = await this.#writerLock(join(this.#root.paths.locks, "operations.lock"), scope, key, input);
+		if ("state" in namespace) {
+			return { record: namespace };
+		}
+		const handoff: { lock?: AcquiredManagedLock } = {};
+		try {
+			return await this.#locked(namespace, scope, async (child) => {
+				const existing = await this.#selected(key, child, input);
+				if (existing) {
+					return { record: existing };
+				}
+				const proposal = await this.#proposal(input, child);
+				if (proposal.state === "draft-reserved") {
+					// Only the fresh reserver may collect the draft. An existing owner may need the namespace lock.
+					handoff.lock = await acquireManagedLock(
+						this.#root,
+						this.#root.operationPaths(key).lock,
+						child.signal ? { signal: child.signal } : {},
+					);
+					this.#requireBinding(input.origin, proposal.binding);
+				}
+				const record = await this.#root.publications(child).reserve(proposal);
+				if ((record.state === "failed" || record.state === "draft-failed") && record.failure.code === "conflict") {
+					throw new PublicationConflictError("head");
+				}
+				return handoff.lock ? { record, owner: handoff.lock } : { record };
+			});
+		} catch (error) {
+			if (handoff.lock) {
+				return withClosedHandle(handoff.lock.native, () => Promise.reject(errorCause(error)));
+			}
+			throw error;
+		}
+	}
+	#attempt(key: OperationKey, admission: LockScope, input?: Submission): Promise<PublicationOperation> {
+		let receipt: PublicationOperation | undefined = undefined;
+		let handled: { failure: unknown; result: PublicationOperation } | undefined = undefined;
+		const remember = (record: Committed) => {
+			receipt = committedOperation(record, record.result);
+			this.#gate.committed?.(structuredClone(record));
+			this.#consumeIfEligible(record);
+			return receipt;
+		};
+		const afterDrain = (failure: Readonly<Error>) => {
+			if (receipt) {
+				return receipt;
+			}
+			if (handled?.failure === failure) {
+				return handled.result;
+			}
+			throw errorCause(failure);
+		};
+		const attempt = async (scope: LockScope) => {
+			const first = await this.#selected(key, scope, input);
+			const admitted = !first && input ? await this.#admit(input, scope) : { record: first, owner: undefined };
+			const initial = admitted.record;
+			if (!initial) {
+				throw new PublicationOperationMissingError();
+			}
+			if (initial.state === "committed" && (input || !this.#gate.record || initial.registry?.status === "recorded")) {
+				return remember({ ...initial, state: "committed" });
+			}
+			const owner =
+				admitted.owner ?? (await this.#writerLock(this.#root.operationPaths(key).lock, scope, key, input, initial));
+			if ("state" in owner) {
+				return remember(owner);
+			}
+			return this.#locked(owner, scope, async (child) => {
+				const reservation = admitted.owner ? initial : await this.#selected(key, child, input);
+				if (!reservation || !publicationRecordContinues(initial, reservation)) {
+					throw new PublicationConflictError("operation");
+				}
+				if (reservation.state === "failed" || reservation.state === "draft-failed") {
+					return uncommittedOperation(reservation);
+				}
+				const resume = async (): Promise<StoredPublicationRecord> => {
+					if (reservation.state === "committed") {
+						remember({ ...reservation, state: "committed" });
+						return reservation;
+					}
+					const [attempted] = await Promise.allSettled([
+						this.#resume(reservation, child, input, admitted.owner !== undefined, remember),
+					]);
+					if (attempted.status === "fulfilled") {
+						const resumed = attempted.value;
+						if (resumed && "unavailable" in resumed) {
+							return this.#recover(reservation, child, resumed.unavailable);
+						}
+						return resumed ?? reservation;
+					}
+					const error: unknown = attempted.reason;
+					if (receipt) {
+						throw errorCause(error);
+					}
+					const recovered = await this.#recover(reservation, child, error);
+					if (recovered.state === "committed") {
+						remember({ ...recovered, state: "committed" });
+						return recovered;
+					}
+					if (
+						!input &&
+						!isPublicationError(error, AggregateError) &&
+						(recovered.state === "failed" ||
+							recovered.state === "draft-failed" ||
+							(isPublicationError(error, PublicationConflictError) && error.kind === "generation"))
+					) {
+						handled = { failure: error, result: uncommittedOperation(recovered) };
+						return recovered;
+					}
+					throw errorCause(error);
+				};
+				const record = await resume();
+				if (record.state !== "committed") {
+					return uncommittedOperation(record);
+				}
+				const committed = { ...record, state: "committed" } as const;
+				const recordRegistry = this.#gate.record?.bind(this.#gate);
+				if (input || !recordRegistry || committed.registry?.status === "recorded") {
+					return committedOperation(committed, committed.result);
+				}
+				return this.#fenced(child, async (commitScope) => {
+					commitScope.signal?.throwIfAborted();
+					const registry = decodePublicationRegistry(
+						recordRegistry(
+							structuredClone(committed.origin),
+							publicationRecordId(key),
+							structuredClone(committed.result),
+						),
+						key,
+					);
+					receipt = committedOperation({ ...committed, registry }, committed.result);
+					commitScope.signal?.throwIfAborted();
+					const updated = await this.#root.publications(commitScope).recordRegistry(committed, registry);
+					receipt = committedOperation(updated, updated.result);
+					return receipt;
+				});
+			});
+		};
+		return this.#root.track(admission, attempt, afterDrain);
+	}
+
+	async #selected(
+		key: OperationKey,
+		scope: LockScope,
+		input?: Submission,
+		primary?: Readonly<Error>,
+	): Promise<StoredPublicationRecord | undefined> {
+		const existing = await this.#root
+			.publications(scope)
+			.read(key)
+			.catch((error: unknown) => {
+				if (primary) {
+					throw new PublicationRecoveryError(primary, error);
+				}
+				throw error;
+			});
+		if (!existing && !input) {
+			throw new PublicationOperationMissingError();
+		}
+		if (
+			existing &&
+			(existing.kind !== "publish" ||
+				(input &&
+					(existing.requestDigest !== input.requestDigest ||
+						"files" in input !== (existing.draftSource === undefined))))
+		) {
+			throw new PublicationConflictError("operation", primary ? { cause: primary } : undefined);
+		}
+		return existing;
+	}
+
+	#submissionBinding(input: Submission): BindingSnapshot {
+		const binding = this.#requireBinding(input.origin);
+		if (
+			binding.id !== input.request.bindingId ||
+			binding.generation !== input.request.expectedBindingGeneration ||
+			(!("files" in input) && binding.draft?.id !== input.request.source.draftId)
+		) {
+			throw new PublicationConflictError("generation");
+		}
+		return binding;
+	}
+
+	async #proposal(input: Submission, scope: LockScope): Promise<ProposedPublication> {
+		const binding = this.#submissionBinding(input);
+		const { operation, origin, requestDigest, request } = input;
+		await this.#namespace.admit(operation, scope, () => new PublicationConflictError("operation"));
+		const database = this.#root.publications(scope);
+		const head = await database.head(binding.artefactId);
+		const published = head ? await database.publishedReference(head.ref) : undefined;
+		const metadata = published?.initialArtefact ?? input.initialArtefact;
+		if (!metadata) {
+			throw new InputValidationError("First publication requires initial artefact metadata");
+		}
+		const base = {
+			operation,
+			origin,
+			requestDigest,
+			binding,
+			...(request.base_version === undefined ? {} : { base_version: request.base_version }),
+			...(head && ("files" in input || !input.initialArtefact)
+				? {}
+				: { initialArtefact: input.initialArtefact ?? metadata }),
+			generation: draftIdentifier("generation", `generation_${randomUUID()}`),
+		};
+		const version = {
+			title: request.title ?? head?.title ?? metadata.title,
+			versionDescription: request.versionDescription,
+			createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
+			libraryBundleId: input.bundleDigest,
+		};
+		if ("files" in input) {
+			const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(input.files), this.#root.fileLimits);
+			if (!inventory.files.some((file) => file.path === "index.html")) {
+				throw new InputValidationError("Missing format entry file");
+			}
+			return {
+				...base,
+				state: "reserved",
+				version: { ...version, ...inventoryOf(inventory) },
+				...(request.appData === undefined ? {} : { requestedAppData: request.appData }),
+			};
+		}
+		const id = input.request.source.draftId;
+		const inspected = await new Drafts(this.#root, this.#options.drafts).inspect({ id }, scope);
+		const owner = inspected.birthOwner;
+		if (
+			JSON.stringify(inspected.draft) !== JSON.stringify(binding.draft) ||
+			owner.artefactId !== binding.artefactId ||
+			owner.bindingId !== binding.id ||
+			owner.sessionId !== origin.sessionId ||
+			metadata.format !== inspected.format ||
+			(!head && (metadata.workspaceId !== owner.workspaceId || metadata.sessionId !== owner.sessionId))
+		) {
+			throw new DraftConflictError(id);
+		}
+		this.#requireBinding(origin, binding);
+		return {
+			...base,
+			state: "draft-reserved",
+			draftSource: { request: input.request, birthOwner: owner },
+			version,
+		};
+	}
+	async #resume(
+		reservation: StoredPublicationRecord,
+		scope: LockScope,
+		input: Submission | undefined,
+		fresh: boolean,
+		remember: (record: Committed) => PublicationOperation,
+	): Promise<Committed | { readonly unavailable: Error } | undefined> {
+		const { operation, binding, origin } = reservation;
+		this.#requireBinding(origin, binding);
+		const database = this.#root.publications(scope);
+		const head = await database.head(binding.artefactId);
+		if (!publicationFollowsHead(reservation, head?.ref.version)) {
+			const conflict = new PublicationConflictError("head");
+			try {
+				await this.#fenced(scope, (child) => this.#root.publications(child).fail(reservation, "conflict"));
+			} catch (error) {
+				throw new PublicationFailurePersistenceError(conflict, error);
+			}
+			throw conflict;
+		}
+		const requested = reservation.draftSource?.request.appData ?? reservation.requestedAppData;
+		if (reservation.result.version.appData !== (requested ?? head?.appData)) {
+			throw new StorageRecordError(
+				"pending publication",
+				new InputValidationError("Application data access disagrees with the request or its base version"),
+			);
+		}
+		if (!input && reservation.state === "reserved") {
+			return undefined;
+		}
+		const evidence = await this.#capture(reservation, scope, input, fresh);
+		if ("unavailable" in evidence) {
+			return evidence;
+		}
+		const { record, capture } = evidence;
+		await this.#retainPending(record, scope);
+		const bundles = new LibraryBundles(this.#root);
+		if (input) {
+			await bundles.ensure(input.bundleFiles, scope);
+		} else {
+			const id = record.result.version.libraryBundleId;
+			if (!(await this.#root.managedDirectory("libraries").contains(id))) {
+				return undefined;
+			}
+			await bundles.open(id, scope);
+		}
+		const claim = { schemaVersion: 1 as const, operation, ref: record.result.version.ref };
+		const envelopes = new VersionEnvelopes(this.#root, this.#root.fileLimits);
+		const installed = await envelopes.inspect(capture, claim, scope);
+		if (installed.status !== "installed") {
+			const prepared = await envelopes.prepare(capture, scope);
+			await envelopes.install(prepared, claim, scope);
+		}
+		const gate = this.#gate;
+		return this.#fenced(scope, async (child) => {
+			const committed = await this.#root.publications(child).commit(record, {
+				get revision() {
+					return gate.revision ?? 0;
+				},
+				signal: child.signal,
+				eligible: (candidate) => gate.eligible(candidate),
+				validate: (current) => {
+					const result = this.#requireBinding(current, binding);
+					gate.beforeCommit?.();
+					return result;
+				},
+			});
+			remember(committed);
+			return committed;
+		});
+	}
+	async #capture(
+		reservation: StoredPublicationRecord,
+		scope: LockScope,
+		input: Submission | undefined,
+		fresh: boolean,
+	) {
+		const { operation } = reservation;
+		const captures = new SealedCaptures(this.#root, this.#root.fileLimits, undefined, this.#options.captureReadIo);
+		const read = async () => {
+			const inspected = await captures.inspect(operation, scope);
+			if (inspected.ok) {
+				return inspected.capture;
+			}
+			if (input || captureSourceChanged(inspected.error, this.#root.operationPaths(operation).capture)) {
+				throw inspected.error;
+			}
+			return { unavailable: inspected.error };
+		};
+		if (reservation.state === "draft-reserved") {
+			const { request, birthOwner } = reservation.draftSource;
+			const capture = fresh
+				? await captures.create(
+						operation,
+						await new Drafts(this.#root, this.#options.drafts).collect(
+							{ id: request.source.draftId, owner: birthOwner },
+							scope,
+						),
+						scope,
+					)
+				: await read();
+			if ("unavailable" in capture) {
+				return capture;
+			}
+			const inventory = inventoryOf(sealedCaptureInfo(capture));
+			const record = await this.#fenced(scope, (child) =>
+				this.#root.publications(child).capture(reservation, inventory),
+			);
+			return { capture, record };
+		}
+		if (reservation.state !== "reserved" && reservation.state !== "capturing") {
+			throw new PublicationConflictError("operation");
+		}
+		if (!reservation.draftSource) {
+			requirePendingFilePublicationRequest(reservation);
+		}
+		const create =
+			reservation.state === "reserved" &&
+			!(await this.#root
+				.managedDirectory("operations")
+				.contains(basename(this.#root.operationPaths(operation).capture)));
+		const record =
+			reservation.state === "capturing"
+				? { ...reservation, state: "capturing" as const }
+				: await this.#fenced(scope, (child) =>
+						this.#root.publications(child).capture(reservation, reservation.result.version),
+					);
+		const capture =
+			create && input && "files" in input ? await captures.create(operation, input.files, scope) : await read();
+		if ("unavailable" in capture) {
+			return capture;
+		}
+		this.#checkCapture(record, capture);
+		return { capture, record };
+	}
+
+	async #recover(
+		reservation: StoredPublicationRecord,
+		scope: LockScope,
+		failure: unknown,
+	): Promise<StoredPublicationRecord> {
+		const { operation } = reservation;
+		const current = await this.#read(operation, scope).catch((error: unknown) => {
+			throw new PublicationRecoveryError(failure, error);
+		});
+		if (!current || !publicationRecordContinues(reservation, current)) {
+			throw new PublicationRecoveryError(failure, new PublicationConflictError("operation"));
+		}
+		if (current.state === "committed" || current.state === "failed" || current.state === "draft-failed") {
+			return current;
+		}
+		const draftChanged =
+			current.state === "draft-reserved" &&
+			draftSourceChanged(failure, join(this.#root.paths.drafts, current.draftSource.request.source.draftId));
+		const captureChanged =
+			(current.state === "capturing" || current.state === "draft-reserved") &&
+			captureSourceChanged(failure, this.#root.operationPaths(operation).capture);
+		if (!draftChanged && !captureChanged) {
+			return current;
+		}
+		try {
+			return await this.#fenced(scope, (child) => this.#root.publications(child).fail(current, "source_changed"));
+		} catch (error) {
+			throw new PublicationFailurePersistenceError(failure, error);
+		}
+	}
 	#operationKey(scopeValue: unknown, operationId: unknown): OperationKey {
 		return parseOperationKey({
 			storageId: this.#root.identity.storageId,
 			...parsePublicationScope(scopeValue),
 			operationId,
 		});
-	}
-
-	async #requireRecord(key: OperationKey, signal?: Readonly<AbortSignal>): Promise<StoredPublicationRecord> {
-		const record = await this.#namespace.read(key, signal);
-		if (!record) {
-			throw new PublicationOperationMissingError();
-		}
-		if (record.kind !== "publish") {
-			throw new PublicationConflictError("operation");
-		}
-		return record;
-	}
-
-	async #requireCapturedRecord(key: OperationKey): Promise<PublicationRecord> {
-		const record = await this.#requireRecord(key);
-		if (isDraftReservation(record)) {
-			throw new StorageRecordError("publication operation", new InputValidationError("Expected captured publication"));
-		}
-		return record;
-	}
-
-	async #inspect(
-		record: StoredPublicationRecord,
-		validateRecord?: (record: StoredPublicationRecord) => void,
-		consumer?: Pick<LockScope, "signal">,
-	): Promise<PublicationOperation> {
-		const result = await this.#committed(record, {}, validateRecord, consumer);
-		return result ? committedOperation(record, result) : uncommittedOperation(record);
-	}
-
-	async #acquireLock(path: string, admission: LockScope): Promise<AcquiredPublicationLock> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		const directory = await ancestor.child("locks");
-		const prior = await directory.file(basename(path));
-		const native = await this.#root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
-		return { native, directory, prior };
-	}
-
-	async #locked<Output>(
-		path: string,
-		admission: LockScope,
-		use: (scope: LockScope) => Promise<Output>,
-		recover: (failure: unknown) => Promise<Output>,
-		acquired?: AcquiredPublicationLock,
-	): Promise<Output> {
-		const [ownership] = await Promise.allSettled([Promise.try(() => acquired ?? this.#acquireLock(path, admission))]);
-		if (ownership.status === "rejected") {
-			return recover(ownership.reason);
-		}
-		const { native: lock, directory: locks, prior: before } = ownership.value;
-		const [result] = await Promise.allSettled([
-			Promise.try(async () => {
-				await before?.();
-				const verify = await locks.file(basename(path));
-				if (!verify) {
-					throw new InputValidationError("Missing publication lock");
-				}
-				const output = await lock.run(async (scope) => {
-					try {
-						return await use(scope);
-					} catch (error) {
-						// Resolve committed descendants before their native child scope can retain a rejection.
-						return recover(error);
-					}
-				}, admission.signal);
-				await verify();
-				await locks.verify();
-				return output;
-			}),
-		]);
-		const [released] = await Promise.allSettled([Promise.try(() => lock.close())]);
-		if (released.status === "rejected") {
-			const failure: unknown =
-				result.status === "rejected"
-					? publicationFailure(result.reason, released.reason, "Publication and lock release failed")
-					: released.reason;
-			return recover(failure);
-		}
-		if (result.status === "rejected") {
-			return recover(result.reason);
-		}
-		return result.value;
-	}
-
-	#namespaceLock<Output>(
-		admission: LockScope,
-		use: (scope: LockScope) => Promise<Output>,
-		recover: (failure: unknown) => Promise<Output> = rejectUnreservedPublication<Output>,
-	): Promise<Output> {
-		return this.#locked(join(this.#root.paths.locks, "operations.lock"), admission, use, recover);
-	}
-
-	#write(record: StoredPublicationRecord, scope: LockScope): Promise<void> {
-		return this.#namespaceLock(scope, (namespaceScope) => this.#namespace.write(record, namespaceScope));
 	}
 
 	#currentBinding(origin: OperationOrigin): BindingSnapshot | undefined {
@@ -1071,257 +805,10 @@ export class Publications {
 		return current;
 	}
 
-	#consumeIfEligible(record: StoredPublicationRecord): void {
-		if (isDraftReservation(record)) {
-			return;
-		}
+	#consumeIfEligible(record: Committed): void {
 		const current = this.#currentBinding(record.origin);
 		if (current && JSON.stringify(current) === JSON.stringify(record.binding)) {
 			this.#gate.consume(record.origin, structuredClone(record.result));
-		}
-	}
-
-	/** Keep the operations fence from the manifest read through the predecessor journal proof. */
-	async #publicationAppData(
-		appData: boolean | undefined,
-		baseVersion: number | undefined,
-		manifest: ArtefactManifest | undefined,
-		scope: LockScope,
-	): Promise<Pick<PublishInput, "appData">> {
-		if (appData !== undefined) {
-			return { appData };
-		}
-		if (!manifest?.head || manifest.head.version !== baseVersion) {
-			return {};
-		}
-		const head = manifest.versions.find((version) => version.ref.version === manifest.head?.version);
-		if (!head) {
-			throw new StorageRecordError("publication commit", new InputValidationError("Missing head metadata"));
-		}
-		await this.#namespace.requirePublicationMember(manifest, head, scope);
-		return head.appData === undefined ? {} : { appData: head.appData };
-	}
-
-	async #checkPendingAppData(
-		record: StoredPublicationRecord,
-		manifest: ArtefactManifest | undefined,
-		scope: LockScope,
-	): Promise<void> {
-		const requested = record.draftSource?.request.appData ?? record.requestedAppData;
-		const { appData } = await this.#publicationAppData(requested, record.base_version, manifest, scope);
-		if (record.result.version.appData !== appData) {
-			throw new StorageRecordError(
-				"publication operation",
-				new InputValidationError("Reserved application data setting disagrees with the request or predecessor"),
-			);
-		}
-	}
-
-	async #reserveDraft(input: DraftPublicationInput, scope: LockScope): Promise<DraftPublicationReservation> {
-		const binding = this.#requireBinding(input.origin);
-		if (
-			binding.id !== input.request.bindingId ||
-			binding.generation !== input.request.expectedBindingGeneration ||
-			binding.draft?.id !== input.request.source.draftId
-		) {
-			throw new PublicationConflictError("generation");
-		}
-		const inspected = await new Drafts(this.#root, this.#options.drafts).inspect(
-			{ id: input.request.source.draftId },
-			scope,
-		);
-		const owner = inspected.birthOwner;
-		if (
-			JSON.stringify(inspected.draft) !== JSON.stringify(binding.draft) ||
-			owner.artefactId !== binding.artefactId ||
-			owner.bindingId !== binding.id ||
-			owner.sessionId !== input.origin.sessionId
-		) {
-			throw new DraftConflictError(inspected.draft.id);
-		}
-		const manifest = await readArtefactManifest(this.#root, binding.artefactId, scope);
-		const appData = await this.#publicationAppData(input.request.appData, input.request.base_version, manifest, scope);
-		const metadata = manifest ?? input.initialArtefact;
-		if (
-			!metadata ||
-			metadata.format !== inspected.format ||
-			(!manifest && (metadata.workspaceId !== owner.workspaceId || metadata.sessionId !== owner.sessionId))
-		) {
-			throw new DraftConflictError(inspected.draft.id);
-		}
-		const generation = parseIdentifier("generation", `generation_${randomUUID()}`);
-		if (!generation.ok) {
-			throw new InputValidationError("Invalid generated binding generation");
-		}
-		const { record, write } = await new VersionAllocations(this.#root).prepareReservation(
-			binding.artefactId,
-			input.operation,
-			scope,
-			(claim) => {
-				const reservation = decodeStoredPublicationRecord(
-					{
-						schemaVersion: 1,
-						kind: "publish",
-						operation: input.operation,
-						origin: input.origin,
-						binding,
-						requestDigest: input.requestDigest,
-						...(input.request.base_version === undefined ? {} : { base_version: input.request.base_version }),
-						...(input.initialArtefact ? { initialArtefact: input.initialArtefact } : {}),
-						draftSource: { request: input.request, birthOwner: owner },
-						state: "draft-reserved",
-						result: {
-							version: {
-								ref: claim.ref,
-								title: input.request.title ?? metadata.title,
-								versionDescription: input.request.versionDescription,
-								createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
-								libraryBundleId: input.bundleDigest,
-								...appData,
-							},
-							successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
-						},
-					},
-					input.operation,
-					this.#root.modelLimits,
-				);
-				if (reservation.state !== "draft-reserved") {
-					throw new InputValidationError("Expected draft reservation");
-				}
-				return { record: reservation, write: this.#namespace.prepareWrite(reservation) };
-			},
-		);
-		await write(scope);
-		return record;
-	}
-
-	async #captureDraft(
-		record: DraftPublicationReservation,
-		scope: LockScope,
-		fresh: boolean,
-		rememberCapture?: (record: PublicationRecord) => void,
-	): Promise<PublicationRecord> {
-		const captures = new SealedCaptures(this.#root, this.#root.fileLimits, undefined, this.#options.captureReadIo);
-		let capture: SealedCapture | undefined = undefined;
-		if (fresh) {
-			const files = await new Drafts(this.#root, this.#options.drafts).collect(
-				{ id: record.draftSource.request.source.draftId, owner: record.draftSource.birthOwner },
-				scope,
-			);
-			capture = await captures.create(record.operation, files, scope);
-		} else {
-			const inspected = await captures.inspect(record.operation, scope);
-			if (!inspected.ok) {
-				throw inspected.error;
-			}
-			({ capture } = inspected);
-		}
-		const inventory = sealedCaptureInfo(capture);
-		const captured = decodePublicationRecord(
-			{
-				...record,
-				state: "capturing",
-				result: {
-					...record.result,
-					version: {
-						...record.result.version,
-						sha256: inventory.digest,
-						files: inventory.files.map(({ path, bytes, sha256 }) => ({
-							path,
-							bytes,
-							sha256,
-							mediaType: mediaType(path),
-						})),
-					},
-				},
-			},
-			record.operation,
-			this.#root.modelLimits,
-		);
-		rememberCapture?.(captured);
-		await this.#write(captured, scope);
-		return captured;
-	}
-
-	async #reserve(input: PublicationInput, scope: LockScope): Promise<PublicationRecord> {
-		const binding = this.#requireBinding(input.origin);
-		if (binding.id !== input.request.bindingId || binding.generation !== input.request.expectedBindingGeneration) {
-			throw new PublicationConflictError("generation");
-		}
-		const manifest = await readArtefactManifest(this.#root, binding.artefactId, scope);
-		const appData = await this.#publicationAppData(input.request.appData, input.request.base_version, manifest, scope);
-		const metadata = manifest ?? input.initialArtefact;
-		if (!metadata) {
-			throw new InputValidationError("First publication requires initial artefact metadata");
-		}
-		const entry = "index.html";
-		const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(input.files), this.#root.fileLimits);
-		if (!inventory.files.some((file) => file.path === entry)) {
-			throw new InputValidationError("Missing format entry file");
-		}
-		const generation = parseIdentifier("generation", `generation_${randomUUID()}`);
-		if (!generation.ok) {
-			throw new InputValidationError("Invalid generated binding generation");
-		}
-		const { record, write } = await new VersionAllocations(this.#root).prepareReservation(
-			binding.artefactId,
-			input.operation,
-			scope,
-			(claim) => {
-				const result: CommittedPublication = {
-					version: {
-						ref: claim.ref,
-						title: input.request.title ?? metadata.title,
-						versionDescription: input.request.versionDescription,
-						createdAt: (this.#options.now?.() ?? new Date()).toISOString(),
-						sha256: inventory.digest,
-						files: inventory.files.map(({ path, bytes, sha256 }) => ({
-							path,
-							bytes,
-							sha256,
-							mediaType: mediaType(path),
-						})),
-						libraryBundleId: input.bundleDigest,
-						...appData,
-					},
-					successorBinding: { ...binding, generation: generation.value, selectedVersion: claim.ref },
-				};
-				const reservation = decodePublicationRecord(
-					{
-						schemaVersion: 1,
-						kind: "publish",
-						operation: input.operation,
-						...(input.request.base_version === undefined ? {} : { base_version: input.request.base_version }),
-						...(input.request.appData === undefined ? {} : { requestedAppData: input.request.appData }),
-						origin: input.origin,
-						binding,
-						...(manifest ? {} : { initialArtefact: metadata }),
-						requestDigest: input.requestDigest,
-						state: "reserved",
-						result,
-					},
-					input.operation,
-					this.#root.modelLimits,
-				);
-				return { record: reservation, write: this.#namespace.prepareWrite(reservation) };
-			},
-		);
-		await write(scope);
-		return record;
-	}
-
-	#checkHead(
-		record: StoredPublicationRecord,
-		manifest: ArtefactManifest | undefined,
-		onConflict?: (failure: Readonly<PublicationConflictError>) => void,
-	): void {
-		if (!publicationFollowsHead(record, manifest?.head?.version)) {
-			const failure = new PublicationConflictError("head");
-			onConflict?.(failure);
-			throw failure;
-		}
-		if ((manifest?.versions.length ?? 0) >= this.#root.modelLimits.versions) {
-			throw new PublicationLimitError(this.#root.modelLimits.versions);
 		}
 	}
 
@@ -1339,260 +826,6 @@ export class Publications {
 		}
 	}
 
-	async #reconcilePending(
-		reservation: StoredPublicationRecord,
-		scope: LockScope,
-		recover: (failure: unknown) => Promise<CommittedPublication>,
-		remember: (result: CommittedPublication) => void,
-		settle: (failure: unknown) => Promise<CommittedPublication | undefined>,
-		onHeadConflict: (failure: Readonly<PublicationConflictError>) => void,
-		rememberCapture?: (record: PublicationRecord) => void,
-	): Promise<CommittedPublication | undefined> {
-		if (reservation.state === "failed" || reservation.state === "draft-failed") {
-			return undefined;
-		}
-		let preliminaryFailure: Error | undefined = undefined;
-		let preliminaryConflict: Readonly<PublicationConflictError> | undefined = undefined;
-		const checked = await this.#namespaceLock(scope, async (namespaceScope) => {
-			const [head] = await Promise.allSettled([
-				Promise.try(async () => {
-					this.#requireBinding(reservation.origin, reservation.binding);
-					const manifest = await readReferenceManifest(this.#root, reservation.result.version.ref, namespaceScope);
-					this.#checkHead(reservation, manifest, (failure) => {
-						preliminaryConflict = failure;
-						onHeadConflict(failure);
-					});
-					return manifest;
-				}),
-			]);
-			if (head.status === "rejected") {
-				// Settlement can take the same fence, so retain the failure through native drainage.
-				preliminaryFailure = errorCause(head.reason);
-				return { status: "blocked" as const, failure: preliminaryFailure };
-			}
-			if (reservation.state === "capturing" && !reservation.draftSource) {
-				// The sealed capture must prove this same inventory before the pending result can commit.
-				requirePendingFilePublicationRequest(reservation);
-			}
-			await this.#checkPendingAppData(reservation, head.value, namespaceScope);
-			return { status: "ready" as const };
-		}).catch((error: unknown) => {
-			if (!preliminaryFailure) {
-				throw errorCause(error);
-			}
-			const failure = publicationFailure(
-				preliminaryFailure,
-				error,
-				"Publication head check and namespace fence failed",
-			);
-			if (preliminaryFailure !== preliminaryConflict) {
-				throw failure;
-			}
-			return { status: "blocked" as const, failure };
-		});
-		if (checked.status === "blocked") {
-			return settle(checked.failure);
-		}
-		let record: StoredPublicationRecord = reservation;
-		try {
-			if (record.state === "draft-reserved") {
-				record = await this.#captureDraft(record, scope, false, rememberCapture);
-			}
-			if (record.state !== "capturing") {
-				return undefined;
-			}
-			const captured = await new SealedCaptures(
-				this.#root,
-				this.#root.fileLimits,
-				undefined,
-				this.#options.captureReadIo,
-			).inspect(record.operation, scope);
-			if (!captured.ok) {
-				throw captured.error;
-			}
-			this.#checkCapture(record, captured.capture);
-			const bundlePath = join(this.#root.paths.libraries, record.result.version.libraryBundleId);
-			const available = await lstat(bundlePath).then(
-				() => true,
-				(error: unknown) => {
-					if (hasFileErrorCode(error, "ENOENT")) {
-						return false;
-					}
-					throw errorCause(error);
-				},
-			);
-			if (!available) {
-				return undefined;
-			}
-			await this.#retainPending(record, scope);
-			await new LibraryBundles(this.#root).open(record.result.version.libraryBundleId, scope);
-			return await this.#installAndCommit(record, captured.capture, scope, recover, remember, onHeadConflict);
-		} catch (error) {
-			return settle(error);
-		}
-	}
-
-	async #settleFailure(
-		record: StoredPublicationRecord,
-		primary: unknown,
-		scope: LockScope,
-		validateRecord?: (record: StoredPublicationRecord, primary?: unknown) => void,
-		isHeadConflict: (failure: unknown) => boolean = headConflict,
-	): Promise<CommittedPublication | undefined> {
-		try {
-			const committed = await this.#committed(record, {}, validateRecord);
-			if (committed) {
-				return committed;
-			}
-		} catch (error) {
-			throw new PublicationRecoveryError(primary, error);
-		}
-		const current = await this.#requireRecord(record.operation)
-			.then((candidate) => {
-				requirePublicationContinuation(record, candidate);
-				return candidate;
-			})
-			.catch((error: unknown) => {
-				throw new PublicationRecoveryError(primary, error);
-			});
-		validateRecord?.(current, primary);
-		if (current.state === "failed" || current.state === "draft-failed") {
-			return undefined;
-		}
-		let code: PublicationFailure["code"] | undefined = undefined;
-		if (
-			current.state === "draft-reserved" &&
-			draftSourceChanged(primary, join(this.#root.paths.drafts, current.draftSource.request.source.draftId))
-		) {
-			code = "source_changed";
-		} else if (isHeadConflict(primary)) {
-			code = "conflict";
-		} else if (
-			(current.state === "capturing" || current.state === "draft-reserved") &&
-			captureSourceChanged(primary, this.#root.operationPaths(record.operation).capture)
-		) {
-			code = "source_changed";
-		}
-		if (!code) {
-			return undefined;
-		}
-		const failure = publicationFailureOutcome(current.operation, code);
-		try {
-			return await this.#namespaceLock<CommittedPublication | undefined>(scope, async (namespaceScope) => {
-				const committed = await this.#committed(current, {}, validateRecord);
-				if (committed) {
-					return committed;
-				}
-				await this.#namespace.write(
-					isDraftReservation(current)
-						? { ...current, state: "draft-failed", failure }
-						: { ...current, state: "failed", failure },
-					namespaceScope,
-				);
-				return committed;
-			});
-		} catch (error) {
-			try {
-				const committed = await this.#committed(current, {}, validateRecord);
-				if (committed) {
-					return committed;
-				}
-			} catch (recoveryError) {
-				throw new PublicationRecoveryError(
-					primary,
-					publicationFailure(error, recoveryError, "Terminal outcome write and commit recovery failed"),
-				);
-			}
-			throw new PublicationFailurePersistenceError(primary, error);
-		}
-	}
-
-	async #committed(
-		record: StoredPublicationRecord,
-		options: { readonly signal?: Readonly<AbortSignal> | undefined } = {},
-		validateRecord?: (record: StoredPublicationRecord) => void,
-		consumer?: Pick<LockScope, "signal">,
-	): Promise<CommittedPublication | undefined> {
-		let canonical = record;
-		const reads = new PublicationCommitReads(this.#root, (operation) =>
-			this.#requireRecord(operation, consumer?.signal),
-		);
-		const result = await reads.read(record, consumer ?? options, (current) => {
-			validateRecord?.(current);
-			canonical = current;
-		});
-		if (result && !isDraftReservation(canonical)) {
-			this.#rememberCommitted(canonical);
-		}
-		return result;
-	}
-
-	#rememberCommitted(record: PublicationRecord): void {
-		const { failure: _failure, ...core } = record;
-		this.#gate.committed?.(structuredClone({ ...core, state: "committed" }));
-	}
-
-	async #publish(
-		input: PublicationInput | DraftPublicationInput,
-		reservation: PublicationRecord,
-		scope: LockScope,
-		recover: (failure: unknown) => Promise<CommittedPublication>,
-		remember: (result: CommittedPublication) => void,
-		onHeadConflict: (failure: Readonly<PublicationConflictError>) => void,
-	): Promise<CommittedPublication> {
-		let record = reservation;
-		const recovered = await this.#committed(record, scope);
-		if (recovered) {
-			remember(recovered);
-			if (record.state !== "committed") {
-				await this.#complete(record, scope, recover);
-			}
-			this.#consumeIfEligible(record);
-			return recovered;
-		}
-		if (record.state === "failed") {
-			throw new PublicationFailedError(record.failure);
-		}
-		await this.#namespaceLock(scope, async (namespaceScope) => {
-			this.#requireBinding(record.origin, record.binding);
-			const manifest = await readReferenceManifest(this.#root, record.result.version.ref, namespaceScope);
-			this.#checkHead(record, manifest, onHeadConflict);
-			if ("files" in input && record.requestedAppData !== input.request.appData) {
-				throw new StorageRecordError(
-					"publication operation",
-					new InputValidationError("Reserved application data request disagrees with the supplied request"),
-				);
-			}
-			await this.#checkPendingAppData(record, manifest, namespaceScope);
-		});
-		await this.#retainPending(record, scope);
-		const captures = new SealedCaptures(this.#root, this.#root.fileLimits, undefined, this.#options.captureReadIo);
-		const captureExists = await lstat(this.#root.operationPaths(input.operation).capture).then(
-			() => true,
-			(error: unknown) => {
-				if (hasFileErrorCode(error, "ENOENT")) {
-					return false;
-				}
-				throw errorCause(error);
-			},
-		);
-		const create = record.state === "reserved" && !captureExists;
-		if (record.state === "reserved") {
-			record = { ...record, state: "capturing" };
-			await this.#write(record, scope);
-		}
-		if (create && !("files" in input)) {
-			throw new PublicationFailedError(publicationFailureOutcome(record.operation, "source_changed"));
-		}
-		const capture =
-			create && "files" in input
-				? await captures.create(input.operation, input.files, scope)
-				: await captures.open(input.operation, scope);
-		this.#checkCapture(record, capture);
-		await new LibraryBundles(this.#root).ensure(input.bundleFiles, scope);
-		return this.#installAndCommit(record, capture, scope, recover, remember, onHeadConflict);
-	}
-
 	async #retainPending(record: PublicationRecord, scope: LockScope): Promise<void> {
 		// Retain original operation dependencies conservatively, including throughout resumed commit attempts.
 		await new RetainedReferences(this.#root).run(scope, (fence) =>
@@ -1603,236 +836,6 @@ export class Publications {
 				inventoryDigest: record.result.version.sha256,
 				libraryBundleId: record.result.version.libraryBundleId,
 			}),
-		);
-	}
-
-	async #installAndCommit(
-		record: PublicationRecord,
-		capture: SealedCapture,
-		scope: LockScope,
-		recover: (failure: unknown) => Promise<CommittedPublication>,
-		remember?: (result: CommittedPublication) => void,
-		onHeadConflict?: (failure: Readonly<PublicationConflictError>) => void,
-	): Promise<CommittedPublication> {
-		const claim = { schemaVersion: 1 as const, operation: record.operation, ref: record.result.version.ref };
-		const envelopes = new VersionEnvelopes(this.#root, this.#root.fileLimits);
-		const allocations = new VersionAllocations(this.#root);
-		const installed = await allocations.run(
-			record.binding.artefactId,
-			record.operation,
-			scope,
-			(allocated, _paths, allocationScope) => {
-				if (allocated.ref.version !== claim.ref.version) {
-					throw new PublicationConflictError("operation");
-				}
-				return envelopes.inspect(capture, claim, allocationScope);
-			},
-		);
-		if (installed.status !== "installed") {
-			const prepared = await envelopes.prepare(capture, scope);
-			await allocations.run(
-				record.binding.artefactId,
-				record.operation,
-				scope,
-				(allocated, _paths, allocationScope) => {
-					if (allocated.ref.version !== claim.ref.version) {
-						throw new PublicationConflictError("operation");
-					}
-					return envelopes.install(prepared, claim, allocationScope);
-				},
-			);
-		}
-		// Pending retention excludes deletion throughout this final commit section.
-		const result = await this.#namespaceLock(
-			scope,
-			(namespaceScope) =>
-				this.#locked(
-					join(this.#root.paths.locks, `binding-${record.binding.id}.lock`),
-					namespaceScope,
-					(bindingScope) =>
-						this.#locked(
-							this.#root.artefactPaths(record.binding.artefactId).lock,
-							bindingScope,
-							(commitScope) => this.#commit(record, commitScope, recover, remember, onHeadConflict),
-							recover,
-						),
-					recover,
-				),
-			recover,
-		);
-		// Namespace allocation can acquire an artefact lock; complete only after the CAS locks are released.
-		await this.#complete(record, scope, recover);
-		return result;
-	}
-
-	async #commit(
-		record: PublicationRecord,
-		scope: LockScope,
-		recover: (failure: unknown) => Promise<CommittedPublication>,
-		remember?: (result: CommittedPublication) => void,
-		onHeadConflict?: (failure: Readonly<PublicationConflictError>) => void,
-	): Promise<CommittedPublication> {
-		const paths = this.#root.artefactPaths(record.binding.artefactId);
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		const artefacts = await ancestor.child("artefacts");
-		const directory = await artefacts.child(record.binding.artefactId);
-		const manifest = await readReferenceManifest(this.#root, record.result.version.ref, scope);
-		this.#checkHead(record, manifest, onHeadConflict);
-		const predecessors = await this.#namespace.committedPredecessors(record.binding, record.operation, scope);
-		const initial = manifest ?? record.initialArtefact;
-		if (!initial) {
-			throw new InputValidationError("Missing initial artefact metadata");
-		}
-		const next = decodeArtefactManifest(
-			{
-				...initial,
-				schemaVersion: 1,
-				storageId: this.#root.identity.storageId,
-				id: record.binding.artefactId,
-				revision: (manifest?.revision ?? 0) + 1,
-				title: record.result.version.title,
-				head: record.result.version.ref,
-				versions: [...(manifest?.versions ?? []), record.result.version],
-				publications: [
-					...(manifest?.publications ?? []),
-					{ operation: record.operation, requestDigest: record.requestDigest, ref: record.result.version.ref },
-				],
-			},
-			this.#root.identity.storageId,
-			record.binding.artefactId,
-			this.#root.modelLimits,
-		);
-		const text = JSON.stringify(next);
-		if (Buffer.byteLength(text) > VERSION_ALLOCATION_LIMITS.manifestBytes) {
-			throw new InputValidationError("Manifest exceeds its byte limit");
-		}
-		await directory.verify();
-		await directory.file("manifest.json");
-		const attempt: { conflict?: PublicationConflictError } = {};
-		try {
-			await finaliseAtomicText(
-				paths.directory,
-				"manifest.json",
-				text,
-				(temporary, path) => {
-					if (scope.signal?.aborted === true) {
-						throw new LockCancelledError(path);
-					}
-					if (predecessors.some((candidate) => this.#gate.eligible(structuredClone(candidate)))) {
-						attempt.conflict = new PublicationConflictError("generation");
-						throw attempt.conflict;
-					}
-					this.#requireBinding(record.origin, record.binding);
-					(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
-					this.#rememberCommitted(record);
-					remember?.(record.result);
-					this.#consumeIfEligible(record);
-				},
-				scope.signal ? { signal: scope.signal } : {},
-				this.#options.manifestIo ?? nodeAtomicFileIo,
-			);
-		} catch (error) {
-			// Read independent of cancellation while native locks and the admitted pipeline remain alive.
-			await recover(
-				attempt.conflict !== undefined && isAtomicFileFailure(error, attempt.conflict) ? attempt.conflict : error,
-			);
-			this.#consumeIfEligible(record);
-		}
-		return structuredClone(record.result);
-	}
-
-	async #recoverExisting(
-		input: PublicationInput | DraftPublicationInput,
-		primaryFailure: unknown,
-		remember: (result: CommittedPublication) => void,
-		adopt?: (record: StoredPublicationRecord, primary?: unknown) => void,
-	): Promise<CommittedPublication> {
-		let existing: StoredOperation | undefined = undefined;
-		try {
-			// The owned key and canonical digest are available even before the first namespace lock callback.
-			existing = await this.#namespace.read(input.operation);
-		} catch (error) {
-			throw new PublicationRecoveryError(primaryFailure, error);
-		}
-		if (
-			existing &&
-			(existing.kind !== "publish" ||
-				existing.requestDigest !== input.requestDigest ||
-				("files" in input
-					? isDraftReservation(existing) || existing.draftSource !== undefined
-					: existing.draftSource === undefined))
-		) {
-			throw new PublicationConflictError("operation", { cause: errorCause(primaryFailure) });
-		}
-		if (!existing) {
-			throw errorCause(primaryFailure);
-		}
-		adopt?.(existing, primaryFailure);
-		const result = await this.#recoverCommit(existing, primaryFailure, adopt);
-		remember(result);
-		this.#consumeIfEligible(existing);
-		return result;
-	}
-
-	#recover(
-		record: StoredPublicationRecord,
-		primaryFailure: unknown,
-		validateRecord?: (record: StoredPublicationRecord) => void,
-	): Promise<CommittedPublication> {
-		// Native descendants must retain the same failed recovery, not retry or wrap it at every boundary.
-		if (
-			isPublicationError(primaryFailure, PublicationRecoveryError) ||
-			isPublicationError(primaryFailure, PublicationFailurePersistenceError)
-		) {
-			throw primaryFailure;
-		}
-		return this.#recoverCommit(record, primaryFailure, validateRecord);
-	}
-
-	async #recoverCommit(
-		record: StoredPublicationRecord,
-		primaryFailure: unknown,
-		validateRecord?: (record: StoredPublicationRecord) => void,
-		consumer?: Pick<LockScope, "signal">,
-	): Promise<CommittedPublication> {
-		let committed: CommittedPublication | undefined = undefined;
-		try {
-			committed = await this.#committed(record, {}, validateRecord, consumer);
-		} catch (error) {
-			throw new PublicationRecoveryError(primaryFailure, error);
-		}
-		if (!committed) {
-			throw errorCause(primaryFailure);
-		}
-		return committed;
-	}
-
-	async #complete(
-		record: StoredPublicationRecord,
-		scope: LockScope,
-		recoverCommit: (failure: unknown) => Promise<CommittedPublication> = (failure) => this.#recover(record, failure),
-	): Promise<void> {
-		if (isDraftReservation(record)) {
-			const captured = await this.#requireCapturedRecord(record.operation);
-			requirePublicationContinuation(record, captured);
-			return this.#complete(captured, scope, recoverCommit);
-		}
-		const { failure: _failure, ...core } = record;
-		const recover = async (error: unknown): Promise<void> => {
-			await recoverCommit(error);
-		};
-		await this.#locked(
-			join(this.#root.paths.locks, "operations.lock"),
-			scope,
-			async (namespaceScope) => {
-				try {
-					await this.#namespace.write({ ...core, state: "committed" }, namespaceScope);
-				} catch (error) {
-					// Recover before the native namespace child can retain a rejection.
-					await recover(error);
-				}
-			},
-			recover,
 		);
 	}
 }

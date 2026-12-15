@@ -18,7 +18,7 @@ import type { CommittedPublication } from "../../src/domain/publication.ts";
 import { publicationRecordId } from "../../src/domain/publication.ts";
 import { decodeBindingSnapshot } from "../../src/domain/storage-model.ts";
 import { PiPublicationRegistryAppend } from "../../src/pi/publication-registry.ts";
-import { binding, operation, publishedManifest } from "../domain/storage-model-fixtures.ts";
+import { binding, operation, publishedVersion } from "../domain/storage-model-fixtures.ts";
 
 export async function registryFixture(persistent = false) {
 	const directory = await mkdtemp(join(tmpdir(), "artefacts-pi-registry-"));
@@ -144,7 +144,7 @@ export async function registryFixture(persistent = false) {
 	if (!generation.ok) {
 		throw new Error("Invalid successor generation");
 	}
-	const [versionInfo] = publishedManifest().versions;
+	const versionInfo = publishedVersion();
 	const result: CommittedPublication = {
 		version: versionInfo,
 		successorBinding: {

@@ -1,12 +1,13 @@
-import { readFile, writeFile } from "node:fs/promises";
-
 import { describe, expect, it } from "vitest";
 
 import { ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { attachmentEvidence, replaceAttachment } from "./attachment-evidence.ts";
+import { corruptCreateRecord } from "./binding-create-fixtures.ts";
 import { rejectNamespaceLocks } from "./copy-attachment-fixtures.ts";
 import { draftCopyGate, draftCopySource } from "./draft-copy-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -31,28 +32,23 @@ function aggregateOf(value: unknown): AggregateError {
 	throw new TypeError("Expected a native aggregate failure", { cause: value });
 }
 
-async function previousInvocationError(root: StoreRoot, input: unknown, record: string) {
-	const original = await readFile(record);
+async function previousInvocationError(root: StoreRoot, input: unknown, record: OperationKey) {
+	const original = attachmentEvidence(root, record);
 	const primary = new Error("Older invocation namespace acquisition failed");
 	const older = await StoreRoot.open(root.path, { locks: rejectNamespaceLocks(root, primary) });
 	try {
-		await writeFile(record, "invalid journal JSON");
+		corruptCreateRecord(root, record);
 		const error = aggregateOf(
 			await captureFailure(older.run((scope) => new CopyAttachments(older, draftCopyGate()).attachDraft(input, scope))),
 		);
 		return { error, primary };
 	} finally {
-		await writeFile(record, original);
+		replaceAttachment(root, record, original);
 		await older.close();
 	}
 }
 
-function restoringCloseLocks(
-	root: StoreRoot,
-	record: string,
-	original: Readonly<Uint8Array>,
-	cleanup: Readonly<Error>,
-) {
+function restoringCloseLocks(root: StoreRoot, record: OperationKey, original: unknown, cleanup: Readonly<Error>) {
 	const observed = { namespaceCloses: 0 };
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
@@ -65,7 +61,7 @@ function restoringCloseLocks(
 					await native.close();
 					if (path.endsWith("/operations.lock")) {
 						observed.namespaceCloses += 1;
-						await writeFile(record, original);
+						replaceAttachment(root, record, original);
 						throw errorCause(cleanup);
 					}
 				},
@@ -98,7 +94,7 @@ describe("unpublished COPY invocation recovery", () => {
 			const { input } = await draftCopySource(root);
 			const result = await root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope));
 			const owned = ownDraftCopyAttachment(input, root.identity.storageId);
-			const { record } = root.operationPaths(owned.operation);
+			const record = owned.operation;
 			const previous = await previousInvocationError(root, input, record);
 			expect({
 				native: Error.isError(previous.error),
@@ -125,14 +121,14 @@ describe("unpublished COPY invocation recovery", () => {
 			const { input } = await draftCopySource(root);
 			await root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope));
 			const owned = ownDraftCopyAttachment(input, root.identity.storageId);
-			const { record } = root.operationPaths(owned.operation);
-			const original = await readFile(record);
+			const record = owned.operation;
+			const original = attachmentEvidence(root, record);
 			const cleanup = new Error("Real namespace close reported failure after release");
 			const fault = restoringCloseLocks(root, record, original, cleanup);
 			const replay = await StoreRoot.open(root.path, { locks: fault.locks });
 			const gate = draftCopyGate();
 			try {
-				await writeFile(record, "invalid journal JSON");
+				corruptCreateRecord(root, record);
 				const error = await captureFailure(
 					replay.run((scope) => new CopyAttachments(replay, gate).attachDraft(input, scope)),
 				);
@@ -149,7 +145,7 @@ describe("unpublished COPY invocation recovery", () => {
 					namespaceCloses: 1,
 					consumed: [],
 				});
-				await expect(readFile(record)).resolves.toStrictEqual(original);
+				expect(attachmentEvidence(root, record)).toStrictEqual(original);
 			} finally {
 				await replay.close();
 			}

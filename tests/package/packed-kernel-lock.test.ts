@@ -262,6 +262,7 @@ describe("packed kernel locks", () => {
 					"version-envelopes-smoke.ts",
 					"library-bundles-smoke.ts",
 					"retained-references-smoke.ts",
+					"publication-fixture.ts",
 					"publications-smoke.ts",
 					"authoring-smoke.ts",
 					"render-smoke.ts",
@@ -408,7 +409,7 @@ describe("packed kernel locks", () => {
 					stderr: "",
 				},
 				envelope: {
-					stdout: `${JSON.stringify({ names: ["files", "installed.json", "intent.json"], files: ["café/binary", "empty", "intent.json"], totalBytes: 11 })}\n`,
+					stdout: `${JSON.stringify({ names: ["files", "installed.json", "intent.json"], files: ["café/binary", "index.html", "intent.json"], totalBytes: 11 })}\n`,
 					stderr: "",
 				},
 			});

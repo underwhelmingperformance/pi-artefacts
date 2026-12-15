@@ -1,16 +1,17 @@
 import { readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 import type { ReadonlyDeep } from "type-fest";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { draftIdentifier, DraftConflictError } from "../../src/domain/draft.ts";
 import type { DraftOwner } from "../../src/domain/draft.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
-	decodeStoredPublicationRecord,
+	ownPublication,
 	ownDraftPublication,
 	publicationFailureOutcome,
 	publicationRecordId,
@@ -24,19 +25,15 @@ import type {
 	StoredPublicationRecord,
 } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
-import { errorCause, StorageIoError } from "../../src/storage/errors.ts";
+import { StorageIoError } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { PublicationOperationLimitError } from "../../src/storage/publication-namespace.ts";
-import type { PublicationOptions } from "../../src/storage/publications.ts";
 import { Publications } from "../../src/storage/publications.ts";
-import { readReferenceManifest } from "../../src/storage/retained-reference-metadata.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
+import { observePublications } from "./publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -85,12 +82,15 @@ async function draftAfterAppDataPredecessor(root: StoreRoot) {
 			expectedBindingGeneration: generation,
 		},
 	};
-	return { input, gate, publisher, predecessor };
+	return { input, gate, publisher, predecessor, original };
 }
 
 async function storedRecord(root: StoreRoot, request: ReturnType<typeof ownDraftPublication>) {
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(request.operation).record, "utf8"));
-	return decodeStoredPublicationRecord(raw, request.operation, root.modelLimits);
+	const record = await root.run((scope) => root.publications(scope).read(request.operation));
+	if (record?.kind !== "publish") {
+		throw new Error("Expected a publication receipt");
+	}
+	return record;
 }
 
 function inspection(record: StoredPublicationRecord, result?: CommittedPublication): PublicationOperation {
@@ -136,18 +136,20 @@ function checkedCaptured(record: StoredPublicationRecord): PublicationRecord {
 	return record;
 }
 
-function interruptedRecordWrite(at: number): AtomicFileIo {
-	let writes = 0;
-	return {
-		...nodeAtomicFileIo,
-		rename: async (source, destination) => {
-			writes += 1;
-			if (writes === at) {
-				throw new Error("Interrupted operation journalling");
-			}
-			await nodeAtomicFileIo.rename(source, destination);
-		},
+async function interruptPublication(root: StoreRoot, attempt: () => Promise<unknown>, state = "capturing") {
+	const interruption = new Error("Interrupted publication");
+	const interrupt = () => {
+		throw interruption;
 	};
+	const restore = observePublications(
+		root,
+		state === "draft-reserved" ? { beforeCapture: interrupt } : { beforeCommit: interrupt },
+	);
+	try {
+		await expect(attempt()).rejects.toBe(interruption);
+	} finally {
+		restore();
+	}
 }
 
 function changedRequest(
@@ -181,10 +183,6 @@ function wrongOwner(field: keyof DraftOwner): Partial<DraftOwner> {
 	return { [field]: "other" };
 }
 
-function interruptManifest(): never {
-	throw new Error("Before commit");
-}
-
 async function damageCapture(path: string, kind: string): Promise<void> {
 	await (kind === "missing" ? rm(path, { recursive: true }) : writeFile(join(path, "sealed.json"), "corrupt evidence"));
 }
@@ -196,112 +194,33 @@ async function checkPreservedCapture(path: string, kind: string): Promise<void> 
 	await expect(readFile(join(path, "sealed.json"), "utf8")).resolves.toBe("corrupt evidence");
 }
 
-function postCommitFailure(kind: string, abort: () => void): PublicationOptions {
-	return {
-		...(kind === "completion" ? { recordIo: interruptedRecordWrite(3) } : {}),
-		rename: (source, destination) => {
-			nodeAtomicMetadataIo.rename(source, destination);
-			if (kind === "cancel") {
-				abort();
-			}
-			if (kind === "throw") {
-				throw new Error("After commit");
-			}
-		},
-	};
-}
-
 function admissionFaults(
 	root: StoreRoot,
 	target: string,
-	kind: string,
+	kind: "operation-acquire" | "operation-close" | "namespace-close" | "none",
 	injected: () => void,
 	failure = new Error("Injected acquisition failure"),
 ): KernelLockProvider {
-	let fences = 0;
+	const fence = join(root.paths.locks, "operations.lock");
 	return {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
-			if (path === join(root.paths.locks, "operations.lock")) {
-				fences += 1;
-			}
-			if (
-				(["first-fence-acquire", "first-fence-acquire-conflict"].includes(kind) &&
-					fences === 1 &&
-					path === join(root.paths.locks, "operations.lock")) ||
-				(kind === "operation-acquire" && path === target) ||
-				(kind === "second-fence-acquire" && fences === 2 && path !== target)
-			) {
+			if (path === target && kind === "operation-acquire") {
 				injected();
-				throw kind === "first-fence-acquire-conflict" ? new PublicationConflictError("operation") : failure;
+				throw failure;
 			}
 			const lock = await root.locks.acquire(path, options);
-			const failClose =
-				path === join(root.paths.locks, "operations.lock") &&
-				((kind === "namespace-close" && fences === 1) || (kind === "second-fence-close" && fences === 2));
+			if (!((path === fence && kind === "namespace-close") || (path === target && kind === "operation-close"))) {
+				return lock;
+			}
 			return {
 				run: (use, signal) => lock.run(use, signal),
 				close: async () => {
 					await lock.close();
-					if (failClose) {
-						injected();
-						throw new Error("Injected fence release failure");
-					}
+					injected();
+					throw new Error("Injected fence release failure");
 				},
 			};
-		},
-	};
-}
-
-function collectorHandoff(
-	root: StoreRoot,
-	target: string,
-	enter: () => void,
-	release: Promise<void>,
-): KernelLockProvider {
-	return {
-		probe: (path) => root.locks.probe(path),
-		acquire: async (path, options) => {
-			const lock = await root.locks.acquire(path, options);
-			return {
-				run: (use, signal) =>
-					lock.run(async (scope) => {
-						if (path === target) {
-							enter();
-							await release;
-						}
-						return use(scope);
-					}, signal),
-				close: () => lock.close(),
-			};
-		},
-	};
-}
-
-function pausedAdmission(
-	root: StoreRoot,
-	target: string,
-	enter: () => void,
-	queued: () => void,
-	release: Promise<void>,
-): KernelLockProvider {
-	let paused = false;
-	let fences = 0;
-	return {
-		probe: (path) => root.locks.probe(path),
-		acquire: async (path, options) => {
-			if (path === join(root.paths.locks, "operations.lock")) {
-				fences += 1;
-				if (fences === 2) {
-					queued();
-				}
-			}
-			if (path === target && !paused) {
-				paused = true;
-				enter();
-				await release;
-			}
-			return root.locks.acquire(path, options);
 		},
 	};
 }
@@ -327,17 +246,7 @@ function rejectedDraft(request: ReadonlyDeep<Awaited<ReturnType<typeof draftPubl
 	};
 }
 
-function competingDraft(request: ReadonlyDeep<Awaited<ReturnType<typeof draftPublication>>["request"]>, kind: string) {
-	return kind === "identical" ? request : { ...request, operationId: newOperationId() };
-}
-
-function competingDraftOutcome(result: CommittedPublication, kind: string) {
-	return kind === "identical"
-		? [{ status: "fulfilled", value: result }]
-		: [{ status: "rejected", reason: new PublicationOperationLimitError("entries", 3) }];
-}
-
-async function firstFenceFailureState(root: StoreRoot, kind: string) {
+async function acquisitionFailureState(root: StoreRoot, kind: string) {
 	const fixture = await draftPublication(root);
 	const { request, gate } = fixture;
 	const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
@@ -362,11 +271,16 @@ async function firstFenceFailureState(root: StoreRoot, kind: string) {
 		);
 		return fixture;
 	}
-	const publisher = new Publications(root, gate, kind === "reserved" ? { recordIo: interruptedRecordWrite(2) } : {});
+	const publisher = new Publications(root, gate);
 	if (kind === "reserved") {
-		await assertReservedInterruption(root.run((scope) => publisher.publishDraft(request, scope)));
+		await interruptPublication(
+			root,
+			() => root.run((scope) => publisher.publishDraft(request, scope)),
+			"draft-reserved",
+		);
 		return fixture;
 	}
+	const original = structuredClone(gate.binding);
 	await root.run((scope) => publisher.publishDraft(request, scope));
 	if (kind === "digest") {
 		return { ...fixture, request: changedRequest(request, "description") };
@@ -375,41 +289,26 @@ async function firstFenceFailureState(root: StoreRoot, kind: string) {
 		return { ...fixture, request: changedRequest(request, "anchor") };
 	}
 	if (kind === "scope") {
+		gate.binding = original;
 		return { ...fixture, request: { ...request, origin: { ...request.origin, consumerId: "other-consumer" } } };
 	}
+	const receipt = new CatalogueReceipt(root, owned.operation);
 	if (kind === "stored-scope") {
 		const record = await storedRecord(root, owned);
-		await writeFile(
-			root.operationPaths(owned.operation).record,
-			JSON.stringify({
-				...record,
-				operation: { ...record.operation, consumerId: "other-consumer" },
-				origin: { ...record.origin, consumerId: "other-consumer" },
-			}),
-		);
+		receipt.replace({
+			...record,
+			operation: { ...record.operation, consumerId: "other-consumer" },
+			origin: { ...record.origin, consumerId: "other-consumer" },
+		});
 	}
 	if (kind === "corrupt") {
-		await writeFile(root.operationPaths(owned.operation).record, "invalid recovery record");
+		receipt.damage();
 	}
-	if (kind === "manifest") {
-		await writeFile(root.artefactPaths(gate.binding.artefactId).manifest, "invalid manifest evidence");
+	if (kind === "history") {
+		const record = await storedRecord(root, owned);
+		receipt.replace({ ...record, result: { ...record.result, version: { ...record.result.version, appData: true } } });
 	}
 	return fixture;
-}
-
-async function assertReservedInterruption(pending: Promise<unknown>): Promise<void> {
-	await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
-}
-
-async function operationRecordBytes(root: StoreRoot) {
-	const entries = await readdir(root.paths.operations);
-	const names = entries.toSorted();
-	return Promise.all(
-		names.map(async (name) => ({
-			name,
-			text: name.endsWith(".json") ? await readFile(join(root.paths.operations, name), "utf8") : undefined,
-		})),
-	);
 }
 
 async function rejectedPublication(pending: Promise<unknown>): Promise<Error> {
@@ -420,60 +319,54 @@ async function rejectedPublication(pending: Promise<unknown>): Promise<Error> {
 	throw new Error("Expected an actual publication failure");
 }
 
-function firstFenceFailureEvidence(failure: Readonly<Error>, kind: string) {
-	if (["missing", "reserved", "scope"].includes(kind)) {
-		return { primary: failure };
+function storedEvidence(root: StoreRoot, owned: ReturnType<typeof ownDraftPublication>, kind: string) {
+	if (["missing", "scope"].includes(kind)) {
+		return root.run((scope) => root.publications(scope).read(owned.operation));
 	}
-	if (failure instanceof PublicationConflictError) {
-		return { primary: failure.cause, conflict: failure.kind };
-	}
-	if (!(failure instanceof AggregateError)) {
-		throw new Error("Expected ambiguous recovery to retain both failures", { cause: failure });
-	}
-	return { primary: failure.cause, errors: failure.errors };
+	return Promise.resolve(new CatalogueReceipt(root, owned.operation).text());
 }
 
-function expectedFirstFenceFailure(original: Readonly<Error>, kind: string) {
+function expectedAcquisitionFailure(original: Readonly<Error>, kind: string) {
 	if (["missing", "reserved", "scope"].includes(kind)) {
-		return { primary: original };
+		return { failure: original, acquired: true };
 	}
 	if (["kind", "digest", "origin"].includes(kind)) {
-		return { primary: original, conflict: "operation" };
+		return { failure: new PublicationConflictError("operation"), acquired: false };
 	}
-	const secondary: unknown = expect.any(StorageRecordError);
-	return { primary: original, errors: [original, secondary] };
-}
-
-function assertFirstFenceFailure(failure: Readonly<Error>, original: Readonly<Error>, kind: string): void {
-	const evidence = firstFenceFailureEvidence(failure, kind);
-	expect(evidence.primary).toBe(original);
-	expect(evidence).toStrictEqual(expectedFirstFenceFailure(original, kind));
+	const failure: unknown = expect.any(StorageRecordError);
+	return { failure, acquired: false };
 }
 
 async function retainedRecoveryFailure(kind: string): Promise<Error> {
 	const retained: { failure?: Error } = {};
 	await withReferenceStore(async (root) => {
-		if (kind === "persistence") {
-			const { request, gate } = await draftPublication(root);
-			const publisher = new Publications(root, gate, { recordIo: interruptedRecordWrite(2) });
-			retained.failure = await rejectedPublication(
-				root.run((scope) =>
-					publisher.publishDraft({ ...request, request: { ...request.request, base_version: 99 } }, scope),
-				),
-			);
-			return;
-		}
-		const { request, gate } = await firstFenceFailureState(root, "corrupt");
-		const input = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
-		const admitted = await StoreRoot.open(root.path, {
-			locks: admissionFaults(root, root.operationPaths(input.operation).lock, "first-fence-acquire", () => {}),
+		const { request, gate, draft } = await draftPublication(root);
+		let reserved = false;
+		observePublications(root, {
+			afterReserve: () => {
+				reserved = true;
+			},
+			beforeRead: () => {
+				if (reserved && kind === "recovery") {
+					throw new Error("Recovery inspection failed");
+				}
+			},
+			beforeFail: () => {
+				throw new Error("Failure persistence failed");
+			},
 		});
-		try {
-			const publisher = new Publications(admitted, gate);
-			retained.failure = await rejectedPublication(admitted.run((scope) => publisher.publishDraft(request, scope)));
-		} finally {
-			await admitted.close();
-		}
+		const publisher = new Publications(root, gate, {
+			drafts: {
+				sourceIo: {
+					...nodeDraftSourceIo,
+					openRead: async (path) => {
+						await writeFile(join(draft.directory, draft.entryFile), "Changed draft length");
+						return nodeDraftSourceIo.openRead(path);
+					},
+				},
+			},
+		});
+		retained.failure = await rejectedPublication(root.run((scope) => publisher.publishDraft(request, scope)));
 	});
 	if (!retained.failure) {
 		throw new Error("Expected a retained publication failure");
@@ -481,161 +374,172 @@ async function retainedRecoveryFailure(kind: string): Promise<Error> {
 	return retained.failure;
 }
 
-function countedReadFailure(path: string, original: Readonly<Error>, cancel = false) {
-	const { open } = nodeAtomicFileIo;
+async function failedRead(root: StoreRoot, kind: string) {
+	const { request, gate } = await draftPublication(root);
+	const input = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
+	const original = new Error("Injected current-call read failure");
+	const admitted = await StoreRoot.open(root.path, {
+		locks: admissionFaults(
+			root,
+			root.operationPaths(input.operation).lock,
+			kind === "close-error" ? "namespace-close" : "none",
+			() => {},
+		),
+	});
 	const abort = new AbortController();
 	let reads = 0;
-	const mock = vi.spyOn(nodeAtomicFileIo, "open").mockImplementation((candidate, flags, mode) => {
-		if (candidate === path) {
+	observePublications(admitted, {
+		beforeRead: () => {
 			reads += 1;
-			if (reads === 1) {
-				if (cancel) {
-					abort.abort();
-				}
-				throw errorCause(original);
+			if (kind === "close-error" && reads === 1) {
+				return;
 			}
-		}
-		return open(candidate, flags, mode);
-	});
-	return {
-		reads: () => reads,
-		signal: abort.signal,
-		restore: () => {
-			mock.mockRestore();
+			if (kind === "cancelled") {
+				abort.abort();
+			}
+			throw original;
 		},
-	};
+	});
+	try {
+		const publisher = new Publications(admitted, gate);
+		const failure = await rejectedPublication(
+			admitted.run((scope) => publisher.publishDraft(request, scope), abort.signal),
+		);
+		const combined = failure instanceof AggregateError;
+		return {
+			actual: {
+				reads,
+				primary: (combined ? failure.cause : failure) === original,
+				errors: combined ? failure.errors : [],
+			},
+			expected: {
+				reads: kind === "close-error" ? 2 : 1,
+				primary: true,
+				errors: kind === "close-error" ? [original, new Error("Injected fence release failure")] : [],
+			},
+		};
+	} finally {
+		await admitted.close();
+	}
 }
 
-function assertCurrentRecoveryFailure(failure: Readonly<Error>, primary: Readonly<Error>, kind: string): void {
-	const current: unknown = kind === "close-error" ? failure.cause : failure;
-	if (!(current instanceof AtomicFileError)) {
-		throw new Error("Expected the first authoritative read failure", { cause: failure });
+function failAfterCommit(root: StoreRoot, gate: ReadonlyDeep<PublicationProtocol>, kind: string) {
+	const abort = new AbortController();
+	let injected = false;
+	if (kind === "completion") {
+		observePublications(root, {
+			afterCommit: () => {
+				injected = true;
+				throw new Error("Lost acknowledgement");
+			},
+		});
 	}
-	const combined = failure instanceof AggregateError;
-	expect({
-		primary: current.cause,
-		samePrimary: current.cause === primary,
-		cause: combined ? failure.cause : undefined,
-		errors: combined ? failure.errors : [],
-		sameRead: failure === current,
-	}).toStrictEqual({
-		primary,
-		samePrimary: true,
-		cause: kind === "close-error" ? current : undefined,
-		errors: kind === "close-error" ? [current, new Error("Injected fence release failure")] : [],
-		sameRead: kind !== "close-error",
+	const publisher = new Publications(root, {
+		eligible: (candidate) => gate.eligible(candidate),
+		validate: (origin) => gate.validate(origin),
+		consume: (origin, result) => {
+			gate.consume(origin, result);
+			if (kind === "completion") {
+				return;
+			}
+			injected = true;
+			if (kind === "cancel") {
+				abort.abort();
+				return;
+			}
+			throw new Error("After commit");
+		},
 	});
+	return { publisher, abort, injected: () => injected };
 }
 
 describe("draft publication admission and committed replay", () => {
 	it("rejects an over-budget draft reservation before creating a claim or capture", async () => {
 		await withReferenceStore(async (root) => {
 			const { request, gate } = await draftPublication(root);
-			const publisher = new Publications(root, gate, { operationLimits: { entries: 16, recordBytes: 1 } });
-
-			await expect(root.run((scope) => publisher.publishDraft(request, scope))).rejects.toStrictEqual(
-				new PublicationOperationLimitError("recordBytes", 1),
+			const publisher = new Publications(root, gate);
+			const oversized = { ...request, request: { ...request.request, versionDescription: "é".repeat(32_769) } };
+			await expect(root.run((scope) => publisher.publishDraft(oversized, scope))).rejects.toBeInstanceOf(
+				InputValidationError,
 			);
 			await expect(readdir(root.paths.operations)).resolves.toStrictEqual([]);
-			await expect(readdir(root.artefactPaths(gate.binding.artefactId).allocations)).resolves.toStrictEqual([]);
+			await expect(
+				root.run((scope) => root.publications(scope).claim({ artefactId: gate.binding.artefactId, version: 1 })),
+			).resolves.toBeUndefined();
 		});
 	});
 
-	it.each([
-		{ kind: "normal", fault: "none" },
-		{ kind: "close-error", fault: "namespace-close" },
-		{ kind: "cancelled", fault: "none" },
-	])("does not retry a failed authoritative read after $kind unwinding", async ({ kind, fault }) => {
-		await withReferenceStore(async (root) => {
-			const { request, gate } = await firstFenceFailureState(root, "corrupt");
-			const input = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
-			const path = root.operationPaths(input.operation).record;
-			const original = new Error("Injected current-call read failure");
-			const admitted = await StoreRoot.open(root.path, {
-				locks: admissionFaults(root, root.operationPaths(input.operation).lock, fault, () => {}),
-			});
-			const mock = countedReadFailure(path, original, kind === "cancelled");
-			try {
-				const publisher = new Publications(admitted, gate);
-				const failure = await rejectedPublication(
-					admitted.run((scope) => publisher.publishDraft(request, scope), mock.signal),
-				);
-				assertCurrentRecoveryFailure(failure, original, kind);
-				expect(mock.reads()).toBe(1);
-			} finally {
-				mock.restore();
-				await admitted.close();
-			}
-		});
-	});
-
-	it.each([
-		{ kind: "recovery", errorName: "PublicationRecoveryError" },
-		{ kind: "persistence", errorName: "PublicationFailurePersistenceError" },
-	])(
-		"inspects actual commit evidence when first acquisition throws an older $kind error",
-		async ({ kind, errorName }) => {
+	it.each(["normal", "close-error", "cancelled"])(
+		"does not retry a failed authoritative read after %s unwinding",
+		async (kind) => {
 			await withReferenceStore(async (root) => {
-				const retained = await retainedRecoveryFailure(kind);
-				expect(retained.name).toBe(errorName);
-				const { request, ...fixture } = await draftPublication(root);
-				const original = await root.run((scope) => new Publications(root, fixture.gate).publishDraft(request, scope));
-				const input = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
-				const before = await operationRecordBytes(root);
-				const manifestPath = root.artefactPaths(fixture.gate.binding.artefactId).manifest;
-				const manifest = await readFile(manifestPath, "utf8");
-				const consumed = structuredClone(fixture.gate.consumed);
-				const admitted = await StoreRoot.open(root.path, {
-					locks: admissionFaults(
-						root,
-						root.operationPaths(input.operation).lock,
-						"first-fence-acquire",
-						() => {},
-						retained,
-					),
-				});
-				try {
-					const publisher = new Publications(admitted, fixture.gate);
-					await expect(admitted.run((scope) => publisher.publishDraft(request, scope))).resolves.toStrictEqual(
-						original,
-					);
-					expect({
-						records: await operationRecordBytes(root),
-						manifest: await readFile(manifestPath, "utf8"),
-						consumed: fixture.gate.consumed,
-					}).toStrictEqual({ records: before, manifest, consumed });
-				} finally {
-					await admitted.close();
-				}
+				const { actual, expected } = await failedRead(root, kind);
+				expect(actual).toStrictEqual(expected);
 			});
 		},
 	);
 
-	it.each(["missing", "reserved", "kind", "digest", "origin", "scope", "stored-scope", "corrupt", "manifest"])(
-		"does not turn %s evidence into success after first-fence acquisition fails",
+	it.each([
+		{ kind: "recovery", errorName: "PublicationRecoveryError" },
+		{ kind: "persistence", errorName: "PublicationFailurePersistenceError" },
+	])("preserves the committed result when notification throws an older $kind error", async ({ kind, errorName }) => {
+		await withReferenceStore(async (root) => {
+			const retained = await retainedRecoveryFailure(kind);
+			expect(retained.name).toBe(errorName);
+			const { request, ...fixture } = await draftPublication(root);
+			const original = await root.run((scope) => new Publications(root, fixture.gate).publishDraft(request, scope));
+			const input = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
+			const receipt = new CatalogueReceipt(root, input.operation);
+			const before = receipt.text();
+			const consumed = structuredClone(fixture.gate.consumed);
+			let notified = false;
+			const publisher = new Publications(
+				root,
+				Object.assign(fixture.gate, {
+					committed: () => {
+						notified = true;
+						throw retained;
+					},
+				}),
+			);
+			await expect(root.run((scope) => publisher.publishDraft(request, scope))).resolves.toStrictEqual(original);
+			expect({ notified, records: receipt.text(), consumed: fixture.gate.consumed }).toStrictEqual({
+				notified: true,
+				records: before,
+				consumed,
+			});
+		});
+	});
+
+	it.each(["missing", "reserved", "kind", "digest", "origin", "scope", "stored-scope", "corrupt", "history"])(
+		"rejects %s evidence while the operation lock is unavailable",
 		async (kind) => {
 			await withReferenceStore(async (root) => {
-				const { request, gate } = await firstFenceFailureState(root, kind);
+				const { request, gate } = await acquisitionFailureState(root, kind);
 				const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
-				const before = await operationRecordBytes(root);
+				const evidence = () => storedEvidence(root, owned, kind);
+				const before = await evidence();
 				const consumed = structuredClone(gate.consumed);
 				const nativeFailure = Object.assign(new Error("Injected native acquisition failure"), { code: "EIO" });
-				const original = new StorageIoError(join(root.paths.locks, "operations.lock"), nativeFailure);
+				const original = new StorageIoError(root.operationPaths(owned.operation).lock, nativeFailure);
+				let acquired = false;
 				const admitted = await StoreRoot.open(root.path, {
 					locks: admissionFaults(
 						root,
 						root.operationPaths(owned.operation).lock,
-						"first-fence-acquire",
-						() => {},
+						"operation-acquire",
+						() => {
+							acquired = true;
+						},
 						original,
 					),
 				});
 				try {
 					const publisher = new Publications(admitted, gate);
 					const failure = await rejectedPublication(admitted.run((scope) => publisher.publishDraft(request, scope)));
-					assertFirstFenceFailure(failure, original, kind);
+					expect({ failure, acquired }).toStrictEqual(expectedAcquisitionFailure(original, kind));
 					expect(original.cause).toBe(nativeFailure);
-					expect({ records: await operationRecordBytes(root), consumed: gate.consumed }).toStrictEqual({
+					expect({ records: await evidence(), consumed: gate.consumed }).toStrictEqual({
 						records: before,
 						consumed,
 					});
@@ -651,7 +555,7 @@ describe("draft publication admission and committed replay", () => {
 		async (kind) => {
 			await withReferenceStore(async (root) => {
 				const { request, gate } = await draftPublication(root);
-				const publisher = new Publications(root, gate, { operationLimits: { entries: 3, recordBytes: 1_048_576 } });
+				const publisher = new Publications(root, gate);
 				await root.run((scope) => publisher.operations(originScope, {}, scope));
 				const before = await readdir(root.paths.locks);
 				const requests = [rejectedDraft(request, kind), rejectedDraft(request, kind), rejectedDraft(request, kind)];
@@ -671,97 +575,89 @@ describe("draft publication admission and committed replay", () => {
 		},
 	);
 
-	it.each(["identical", "different"])(
-		"durably reserves the last slot before native lock acquisition for %s IDs",
-		async (kind) => {
+	it("keeps the earlier reservation when a different operation wins the head race", async () => {
+		await withReferenceStore(async (root) => {
+			const { request, gate, owner } = await draftPublication(root);
+			const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const publisher = new Publications(root, gate, {
+				drafts: {
+					sourceIo: {
+						...nodeDraftSourceIo,
+						openDirectory: async (path) => {
+							entered.resolve();
+							await release.promise;
+							return nodeDraftSourceIo.openDirectory(path);
+						},
+					},
+				},
+			});
+			const first = root.run((scope) => publisher.publishDraft(request, scope));
+			const observed = Promise.allSettled([first]);
+			try {
+				await Promise.race([entered.promise, first]);
+				const reservation = checkedReservation(await storedRecord(root, owned), owned, owner);
+				const competitor = new PublicationProtocol();
+				competitor.binding = structuredClone(gate.binding);
+				const winner = await root.run((scope) => new Publications(root, competitor).publish(publicationInput(), scope));
+				release.resolve();
+				const outcomes = await observed;
+				expect({ outcomes, version: winner.version.ref.version }).toStrictEqual({
+					outcomes: [{ status: "rejected", reason: new PublicationConflictError("head") }],
+					version: 2,
+				});
+				await expect(
+					root.run((scope) => publisher.operation(originScope, request.operationId, scope)),
+				).resolves.toStrictEqual(failedInspection(reservation, "conflict"));
+			} finally {
+				release.resolve();
+				await observed;
+			}
+		});
+	});
+
+	it.each(["detached", "advanced", "original"] as const)(
+		"replays the committed result on the %s branch without taking the operation lock",
+		async (branch) => {
 			await withReferenceStore(async (root) => {
 				const { request, gate } = await draftPublication(root);
+				const predecessor = gate.binding;
+				const original = await root.run((scope) => new Publications(root, gate).publishDraft(request, scope));
+				const replayGate = new PublicationProtocol();
+				replayGate.binding = { original: predecessor, detached: predecessor, advanced: gate.binding }[branch];
+				replayGate.active = branch !== "detached";
+				const consumption = { original: [{ origin: request.origin, result: original }], detached: [], advanced: [] };
 				const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
-				const entered = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
-				const queued = Promise.withResolvers<void>();
+				let injected = false;
 				const admitted = await StoreRoot.open(root.path, {
-					locks: pausedAdmission(
-						root,
-						root.operationPaths(owned.operation).lock,
-						entered.resolve,
-						queued.resolve,
-						release.promise,
-					),
+					locks: admissionFaults(root, root.operationPaths(owned.operation).lock, "operation-acquire", () => {
+						injected = true;
+					}),
 				});
 				try {
-					const publisher = new Publications(admitted, gate, {
-						operationLimits: { entries: 3, recordBytes: 1_048_576 },
+					const replay = await admitted.run((scope) =>
+						new Publications(admitted, replayGate).publishDraft(request, scope),
+					);
+					expect({
+						replay,
+						injected,
+						consumed: replayGate.consumed,
+						operationLock: await root.locks.probe(root.operationPaths(owned.operation).lock),
+						namespaceLock: await root.locks.probe(join(root.paths.locks, "operations.lock")),
+					}).toStrictEqual({
+						replay: original,
+						injected: false,
+						consumed: consumption[branch],
+						operationLock: "free",
+						namespaceLock: "free",
 					});
-					const first = admitted.run((scope) => publisher.publishDraft(request, scope));
-					void Promise.allSettled([first]);
-					await entered.promise;
-					const record = await storedRecord(root, owned);
-					const before = await readdir(root.paths.locks);
-					const operationLock = basename(root.operationPaths(owned.operation).lock);
-					expect({ state: record.state, operationLockCreated: before.includes(operationLock) }).toStrictEqual({
-						state: "draft-reserved",
-						operationLockCreated: false,
-					});
-					const secondRequest = competingDraft(request, kind);
-					const second = admitted.run((scope) => publisher.publishDraft(secondRequest, scope));
-					void Promise.allSettled([second]);
-					await queued.promise;
-					release.resolve();
-					const result = await first;
-					const outcomes = await Promise.allSettled([second]);
-					expect(outcomes).toStrictEqual(competingDraftOutcome(result, kind));
-					const secondOwned = ownDraftPublication(secondRequest, root.identity.storageId, root.modelLimits);
-					const after = await readdir(root.paths.locks);
-					const secondLock = basename(root.operationPaths(secondOwned.operation).lock);
-					expect(after.includes(secondLock)).toBe(kind === "identical");
 				} finally {
-					release.resolve();
 					await admitted.close();
 				}
 			});
 		},
 	);
-
-	it.each([
-		"first-fence-acquire",
-		"first-fence-acquire-conflict",
-		"namespace-close",
-		"operation-acquire",
-		"second-fence-acquire",
-		"second-fence-close",
-	])("recovers committed replay after %s without a rejected native descendant", async (kind) => {
-		await withReferenceStore(async (root) => {
-			const { request, gate } = await draftPublication(root);
-			const original = await root.run((scope) => new Publications(root, gate).publishDraft(request, scope));
-			gate.active = false;
-			const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
-			let injected = false;
-			const admitted = await StoreRoot.open(root.path, {
-				locks: admissionFaults(root, root.operationPaths(owned.operation).lock, kind, () => {
-					injected = true;
-				}),
-			});
-			try {
-				const replay = await admitted.run((scope) => new Publications(admitted, gate).publishDraft(request, scope));
-				expect({
-					replay,
-					injected,
-					consumed: gate.consumed,
-					operationLock: await root.locks.probe(root.operationPaths(owned.operation).lock),
-					namespaceLock: await root.locks.probe(join(root.paths.locks, "operations.lock")),
-				}).toStrictEqual({
-					replay: original,
-					injected: true,
-					consumed: [{ origin: request.origin, result: original }],
-					operationLock: "free",
-					namespaceLock: "free",
-				});
-			} finally {
-				await admitted.close();
-			}
-		});
-	});
 
 	it("closes the first collector's acquired lock when reservation-fence release fails", async () => {
 		await withReferenceStore(async (root) => {
@@ -842,6 +738,8 @@ describe("draft publications", () => {
 			const original = structuredClone(request);
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
+			const selected = Promise.withResolvers<void>();
+			const selection: { observed?: () => void } = {};
 			let reads = 0;
 			const publisher = new Publications(root, gate, {
 				drafts: {
@@ -853,19 +751,12 @@ describe("draft publications", () => {
 						},
 					},
 				},
-				manifestIo: {
-					...nodeAtomicFileIo,
-					open: async (path, flags, mode) => {
-						const handle = await nodeAtomicFileIo.open(path, flags, mode);
-						return {
-							...handle,
-							close: async () => {
-								await handle.close();
-								entered.resolve();
-								await release.promise;
-							},
-						};
-					},
+			});
+			observePublications(root, {
+				afterRead: () => selection.observed?.(),
+				beforeCommit: async () => {
+					entered.resolve();
+					await release.promise;
 				},
 			});
 			const pending = root.run((scope) => {
@@ -875,10 +766,11 @@ describe("draft publications", () => {
 			});
 			void Promise.allSettled([pending]);
 			try {
-				await entered.promise;
+				await Promise.race([entered.promise, pending]);
 				await writeFile(join(draft.directory, draft.entryFile), "Edited draft");
+				selection.observed = selected.resolve;
 				const duplicate = root.run((scope) => publisher.publishDraft(original, scope));
-				void Promise.allSettled([duplicate]);
+				await Promise.race([selected.promise, duplicate]);
 				release.resolve();
 				const first = await pending;
 				await expect(duplicate).resolves.toStrictEqual(first);
@@ -945,8 +837,12 @@ describe("draft publications", () => {
 	it("recovers sealed bytes when capture journalling was interrupted, without adopting later draft edits", async () => {
 		await withReferenceStore(async (root) => {
 			const { request, gate, draft } = await draftPublication(root);
-			const publisher = new Publications(root, gate, { recordIo: interruptedRecordWrite(2) });
-			await expect(root.run((scope) => publisher.publishDraft(request, scope))).rejects.toBeInstanceOf(AtomicFileError);
+			const publisher = new Publications(root, gate);
+			await interruptPublication(
+				root,
+				() => root.run((scope) => publisher.publishDraft(request, scope)),
+				"draft-reserved",
+			);
 			const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
 			const record = await storedRecord(root, owned);
 			expect(record.state).toBe("draft-reserved");
@@ -1033,70 +929,59 @@ describe("draft publications", () => {
 		});
 	});
 
-	it("rejects a non-advancing allocation when another binding publishes the requested base during collector handoff", async () => {
+	it("keeps a failed allocation when another binding subsequently publishes the requested base", async () => {
 		await withReferenceStore(async (root) => {
 			const { request: initial, gate } = await draftPublication(root);
 			const request = { ...initial, request: { ...initial.request, base_version: 2 } };
 			const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
-			const target = root.operationPaths(owned.operation).lock;
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const locks = collectorHandoff(root, target, entered.resolve, release.promise);
-			const admitted = await StoreRoot.open(root.path, { locks });
-			const publisher = new Publications(admitted, gate);
-			const pending = admitted.run((scope) => publisher.publishDraft(request, scope));
-			const observed = Promise.allSettled([pending]);
-			try {
-				await entered.promise;
-				const original = await storedRecord(root, owned);
-				const otherGate = new PublicationProtocol();
-				const bindingId = draftIdentifier("binding", "binding_22222222-2222-4222-8222-222222222222");
-				otherGate.binding = {
-					...otherGate.binding,
-					id: bindingId,
-					feedback: { ...otherGate.binding.feedback, bindingId },
-				};
-				const input = publicationInput();
-				const winner = await root.run((scope) =>
-					new Publications(root, otherGate).publish(
-						{
-							...input,
-							origin: { ...input.origin, bindingId },
-							request: { ...input.request, bindingId },
-						},
-						scope,
-					),
-				);
-				release.resolve();
-				const outcomes = await observed;
-				expect({
-					candidate: original.result.version.ref.version,
-					base: original.base_version,
-					winner: winner.version.ref.version,
-					outcomes,
-					consumed: gate.consumed,
-				}).toStrictEqual({
-					candidate: 1,
-					base: 2,
-					winner: 2,
-					outcomes: [{ status: "rejected", reason: new PublicationConflictError("head") }],
-					consumed: [],
-				});
-				const failed = failedInspection(original, "conflict");
-				await expect(storedRecord(root, owned)).resolves.toStrictEqual({
-					...original,
-					state: "draft-failed",
-					failure: failed.error,
-				});
-				await expect(
-					admitted.run((scope) => publisher.operation(originScope, request.operationId, scope)),
-				).resolves.toStrictEqual(failed);
-				await expect(root.locks.probe(root.artefactPaths(gate.binding.artefactId).lock)).resolves.toBe("free");
-			} finally {
-				release.resolve();
-				await observed;
-				await admitted.close();
-			}
+			const publisher = new Publications(root, gate);
+			const outcomes = await Promise.allSettled([root.run((scope) => publisher.publishDraft(request, scope))]);
+			const original = await storedRecord(root, owned);
+			const otherGate = new PublicationProtocol();
+			const bindingId = draftIdentifier("binding", "binding_22222222-2222-4222-8222-222222222222");
+			const generation = draftIdentifier("generation", "generation_22222222-2222-4222-8222-222222222222");
+			otherGate.binding = {
+				...otherGate.binding,
+				id: bindingId,
+				generation,
+				feedback: { ...otherGate.binding.feedback, bindingId },
+			};
+			const input = publicationInput();
+			const winner = await root.run((scope) =>
+				new Publications(root, otherGate).publish(
+					{
+						...input,
+						origin: { ...input.origin, bindingId, bindingGeneration: generation },
+						request: { ...input.request, bindingId, expectedBindingGeneration: generation },
+					},
+					scope,
+				),
+			);
+			expect({
+				candidate: original.result.version.ref.version,
+				base: original.base_version,
+				winner: winner.version.ref.version,
+				outcomes,
+				consumed: gate.consumed,
+			}).toStrictEqual({
+				candidate: 1,
+				base: 2,
+				winner: 2,
+				outcomes: [{ status: "rejected", reason: new PublicationConflictError("head") }],
+				consumed: [],
+			});
+			const failed = failedInspection(original, "conflict");
+			await expect(storedRecord(root, owned)).resolves.toStrictEqual({
+				...original,
+				state: "draft-failed",
+				failure: failed.error,
+			});
+			await expect(
+				root.run((scope) => publisher.operation(originScope, request.operationId, scope)),
+			).resolves.toStrictEqual(failed);
+			await expect(
+				root.run((scope) => publisher.reconcile(originScope, request.operationId, scope)),
+			).resolves.toStrictEqual(failed);
 		});
 	});
 
@@ -1107,9 +992,11 @@ describe("draft publications", () => {
 			);
 			const gate = new PublicationProtocol();
 			const bindingId = draftIdentifier("binding", "binding_22222222-2222-4222-8222-222222222222");
+			const generation = draftIdentifier("generation", "generation_22222222-2222-4222-8222-222222222222");
 			gate.binding = {
 				...gate.binding,
 				id: bindingId,
+				generation,
 				feedback: { kind: "pi", sessionId: "other-session", bindingId },
 			};
 			const owner = {
@@ -1125,10 +1012,11 @@ describe("draft publications", () => {
 			const { initialArtefact: _initialArtefact, ...input } = publicationInput();
 			const request = {
 				...input,
-				origin: { ...input.origin, sessionId: owner.sessionId, bindingId },
+				origin: { ...input.origin, sessionId: owner.sessionId, bindingId, bindingGeneration: generation },
 				request: {
 					...input.request,
 					bindingId,
+					expectedBindingGeneration: generation,
 					base_version: first.version.ref.version,
 					source: { kind: "draft", draftId: draft.id },
 				},
@@ -1143,55 +1031,49 @@ describe("draft publications", () => {
 
 	it("rejects draft inheritance before allocating when the head disagrees with its canonical commit", async () => {
 		await withReferenceStore(async (root) => {
-			const { input, publisher, predecessor } = await draftAfterAppDataPredecessor(root);
-			const manifest = await root.run((scope) => readReferenceManifest(root, predecessor.version.ref, scope));
-			const paths = root.artefactPaths(predecessor.version.ref.artefactId);
-			const claim = root.allocationPath(predecessor.version.ref);
-			const claimBytes = await readFile(claim, "utf8");
-			const forged = JSON.stringify({ ...manifest, versions: [{ ...predecessor.version, appData: true }] });
-			await writeFile(paths.manifest, forged);
+			const { input, publisher, predecessor, original } = await draftAfterAppDataPredecessor(root);
+			const { operation } = ownPublication(original, root.identity.storageId, root.modelLimits);
+			const receipt = new CatalogueReceipt(root, operation);
+			const forged = {
+				...receipt.read(),
+				result: { ...predecessor, version: { ...predecessor.version, appData: true } },
+			};
+			receipt.replace(forged);
 			const owned = ownDraftPublication(input, root.identity.storageId, root.modelLimits);
 			await expect(root.run((scope) => publisher.publishDraft(input, scope))).rejects.toBeInstanceOf(
 				StorageRecordError,
 			);
-			await expect(readFile(paths.manifest, "utf8")).resolves.toStrictEqual(forged);
-			await expect(readFile(root.operationPaths(owned.operation).record, "utf8")).rejects.toMatchObject({
-				code: "ENOENT",
-			});
-			await expect(readdir(paths.allocations)).resolves.toStrictEqual([basename(claim)]);
-			await expect(readFile(claim, "utf8")).resolves.toStrictEqual(claimBytes);
+			expect(receipt.read()).toStrictEqual(forged);
+			await expect(root.run((scope) => root.publications(scope).read(owned.operation))).resolves.toBeUndefined();
+			await expect(
+				root.run((scope) => root.publications(scope).claim({ ...predecessor.version.ref, version: 2 })),
+			).resolves.toBeUndefined();
 		});
 	});
 
-	it.each([
-		{ state: "draft-reserved", interrupt: (): PublicationOptions => ({ recordIo: interruptedRecordWrite(2) }) },
-		{ state: "capturing", interrupt: (): PublicationOptions => ({ rename: interruptManifest }) },
-	])(
-		"preserves the $state draft journal when opt-in disagrees with the checked predecessor",
-		async ({ state, interrupt }) => {
+	it.each(["draft-reserved", "capturing"])(
+		"preserves the %s draft journal when opt-in disagrees with the checked predecessor",
+		async (state) => {
 			await withReferenceStore(async (root) => {
-				const { input, gate, publisher } = await draftAfterAppDataPredecessor(root);
-				const interrupted = new Publications(root, gate, interrupt());
-				await assertReservedInterruption(root.run((scope) => interrupted.publishDraft(input, scope)));
+				const { input, publisher, predecessor } = await draftAfterAppDataPredecessor(root);
+				await interruptPublication(root, () => root.run((scope) => publisher.publishDraft(input, scope)), state);
 				const owned = ownDraftPublication(input, root.identity.storageId, root.modelLimits);
 				const record = await storedRecord(root, owned);
 				expect(record.state).toBe(state);
-				const { record: operation } = root.operationPaths(owned.operation);
-				const { manifest } = root.artefactPaths(record.binding.artefactId);
-				const before = await readFile(manifest, "utf8");
-				const inconsistent = JSON.stringify({
+				const receipt = new CatalogueReceipt(root, owned.operation);
+				const inconsistent = {
 					...record,
 					result: { ...record.result, version: { ...record.result.version, appData: true } },
-				});
-				await writeFile(operation, inconsistent);
+				};
+				receipt.replace(inconsistent);
 				const reconcile = () =>
 					root.run((scope) => publisher.reconcile(originScope, owned.operation.operationId, scope));
 				const unchanged = async () => {
 					expect({
-						manifest: await readFile(manifest, "utf8"),
-						journal: await readFile(operation, "utf8"),
+						head: await root.run((scope) => root.publications(scope).head(predecessor.version.ref.artefactId)),
+						journal: receipt.read(),
 					}).toStrictEqual({
-						manifest: before,
+						head: predecessor.version,
 						journal: inconsistent,
 					});
 				};
@@ -1201,8 +1083,7 @@ describe("draft publications", () => {
 					StorageRecordError,
 				);
 				await unchanged();
-
-				await writeFile(operation, JSON.stringify(record));
+				receipt.replace(record);
 				const source = new OwnedFiles([{ path: "index.html", content: { kind: "utf8", text: "Original draft" } }]);
 				const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(source));
 				await expect(reconcile()).resolves.toStrictEqual(
@@ -1227,10 +1108,8 @@ describe("draft publications", () => {
 	it("reconciles captured original bytes only on the eligible branch", async () => {
 		await withReferenceStore(async (root) => {
 			const { request, gate, draft } = await draftPublication(root);
-			const interrupted = new Publications(root, gate, { rename: interruptManifest });
-			await expect(root.run((scope) => interrupted.publishDraft(request, scope))).rejects.toBeInstanceOf(
-				AtomicFileError,
-			);
+			const interrupted = new Publications(root, gate);
+			await interruptPublication(root, () => root.run((scope) => interrupted.publishDraft(request, scope)));
 			const record = await storedRecord(root, ownDraftPublication(request, root.identity.storageId, root.modelLimits));
 			await writeFile(join(draft.directory, draft.entryFile), "Edited draft");
 			gate.active = false;
@@ -1254,10 +1133,8 @@ describe("draft publications", () => {
 		async (kind) => {
 			await withReferenceStore(async (root) => {
 				const { request, gate } = await draftPublication(root);
-				const interrupted = new Publications(root, gate, { rename: interruptManifest });
-				await expect(root.run((scope) => interrupted.publishDraft(request, scope))).rejects.toBeInstanceOf(
-					AtomicFileError,
-				);
+				const interrupted = new Publications(root, gate);
+				await interruptPublication(root, () => root.run((scope) => interrupted.publishDraft(request, scope)));
 				const owned = ownDraftPublication(request, root.identity.storageId, root.modelLimits);
 				const record = await storedRecord(root, owned);
 				const { capture } = root.operationPaths(owned.operation);
@@ -1272,23 +1149,19 @@ describe("draft publications", () => {
 		},
 	);
 
-	it.each(["throw", "cancel", "completion"])("returns manifest commit evidence after post-rename %s", async (kind) => {
+	it.each(["throw", "cancel", "completion"])("returns the SQLite receipt after post-commit %s", async (kind) => {
 		await withReferenceStore(async (root) => {
 			const { request, gate } = await draftPublication(root);
-			const abort = new AbortController();
-			const publisher = new Publications(
-				root,
-				gate,
-				postCommitFailure(kind, () => {
-					abort.abort();
-				}),
-			);
+			const { publisher, abort, injected } = failAfterCommit(root, gate, kind);
 			const result = await root.run((scope) => publisher.publishDraft(request, scope), abort.signal);
 			const record = await storedRecord(root, ownDraftPublication(request, root.identity.storageId, root.modelLimits));
 			await expect(
 				root.run((scope) => publisher.operation(originScope, request.operationId, scope)),
 			).resolves.toStrictEqual(inspection(record, result));
-			expect(gate.consumed).toStrictEqual([{ origin: request.origin, result }]);
+			expect({ injected: injected(), consumed: gate.consumed }).toStrictEqual({
+				injected: true,
+				consumed: [{ origin: request.origin, result }],
+			});
 		});
 	});
 });

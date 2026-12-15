@@ -8,20 +8,17 @@ import type { BindingSnapshot, OperationOrigin } from "../../src/api/types.ts";
 import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRoot as Root } from "../../src/storage/store-root.ts";
-import { checkoutRecord, checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
 import {
-	closingCreateLocks,
-	commitRenameFault,
-	commitStage,
-	corruptingCommitIo,
-	interruptedReservation,
-} from "./binding-create-fixtures.ts";
+	checkoutRecord,
+	checkoutSource,
+	CheckoutProtocol,
+	observeCheckouts,
+	pauseCheckoutCommit,
+} from "./binding-checkout-fixtures.ts";
+import { closingCreateLocks, corruptCreateRecord, createEvidence } from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 async function initialFailure<Value>(
@@ -68,48 +65,6 @@ async function aggregateFailure(pending: Promise<unknown>): Promise<AggregateErr
 	throw new Error("Expected primary-first recovery failure");
 }
 
-function pausePredecessorReads(paths: readonly string[]) {
-	const entered = new Map(paths.map((path) => [path, Promise.withResolvers<void>()]));
-	const release = Promise.withResolvers<void>();
-	const finished = new Set<string>();
-	const closed = new Set<string>();
-	const io: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			const reading = entered.get(path);
-			if (!reading) {
-				return handle;
-			}
-			return {
-				...handle,
-				read: async (buffer, offset, length, position) => {
-					const result = await handle.read(buffer, offset, length, position);
-					if (position === 0) {
-						reading.resolve();
-						await release.promise;
-					}
-					if (result.bytesRead === 0) {
-						finished.add(path);
-					}
-					return result;
-				},
-				close: async () => {
-					await handle.close();
-					closed.add(path);
-				},
-			};
-		},
-	};
-	return {
-		io,
-		entered: Promise.all(Array.from(entered.values(), ({ promise }) => promise)),
-		release: release.resolve,
-		finished,
-		closed,
-	};
-}
-
 class UnavailableCheckoutProtocol extends CheckoutProtocol {
 	committed = false;
 	readonly fault: "consume" | "unavailable" | "revoked";
@@ -134,11 +89,15 @@ describe("binding checkout recovery", () => {
 			const source = await checkoutSource(root);
 			const gate = new CheckoutProtocol(source.binding);
 			const before = await readdir(root.paths.drafts);
-			await expect(
-				root.run((scope) =>
-					new BindingCheckouts(root, gate, { recordIo: interruptedReservation() }).checkout(source.input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const failure = new Error("Reservation acknowledgement failed");
+			observeCheckouts(root, {
+				afterReserve: () => {
+					throw failure;
+				},
+			});
+			await expect(root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope))).rejects.toBe(
+				failure,
+			);
 			const record = await checkoutRecord(root, source.input);
 			expect({ state: record.state, drafts: await readdir(root.paths.drafts), consumed: gate.consumed }).toStrictEqual({
 				state: "reserved",
@@ -156,51 +115,67 @@ describe("binding checkout recovery", () => {
 		});
 	});
 
-	it("drains in-flight predecessor record reads before cancelling at the checkout record", async () => {
+	it.each(["cancellation", "revision"] as const)(
+		"rolls back after a change to %s during predecessor approval",
+		async (change) => {
+			await withReferenceStore(async (root) => {
+				const source = await checkoutSource(root);
+				await root.run((scope) =>
+					new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
+				);
+				const input = { ...source.input, operationId: newOperationId() };
+				const gate = new CheckoutProtocol(source.binding);
+				const abort = new AbortController();
+				const reason = new Error("Cancelled during predecessor approval");
+				let revision = 1;
+				const checkout = new BindingCheckouts(root, {
+					get revision() {
+						return revision;
+					},
+					eligible: () => {
+						const invalidate = {
+							cancellation: () => {
+								abort.abort(reason);
+							},
+							revision: () => {
+								revision++;
+							},
+						};
+						invalidate[change]();
+						return false;
+					},
+					validate: gate.validate.bind(gate),
+					consume: gate.consume.bind(gate),
+				});
+				const pending = root.run((scope) => checkout.checkout(input, scope), abort.signal);
+				const errors = { cancellation: reason, revision: new BindingCheckoutConflictError("binding") };
+				await expect(pending).rejects.toStrictEqual(errors[change]);
+				const reserved = await checkoutRecord(root, input);
+				expect({
+					state: reserved.state,
+					consumed: gate.consumed,
+					lock: await root.locks.probe(join(root.paths.locks, "operations.lock")),
+				}).toStrictEqual({ state: "reserved", consumed: [], lock: "free" });
+			});
+		},
+	);
+
+	it("requires final recording approval before changing the binding", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await checkoutSource(root);
 			const gate = new CheckoutProtocol(source.binding);
-			const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
-			const names = await readdir(root.paths.operations);
-			const predecessors = names
-				.filter((name) => name.endsWith(".json"))
-				.map((name) => join(root.paths.operations, name));
-			expect(predecessors.length).toBeGreaterThan(1);
-			const { io: recordIo, entered, release, finished, closed } = pausePredecessorReads(predecessors);
-			const abort = new AbortController();
-			const reason = new Error("Cancelled during checkout predecessor reads");
-			const pending = Promise.allSettled([
-				root.run((scope) => new BindingCheckouts(root, gate, { recordIo }).checkout(source.input, scope), abort.signal),
-			]);
-			const fence = join(root.paths.locks, "operations.lock");
-			try {
-				await expect(Promise.race([entered.then(() => "reading"), pending])).resolves.toBe("reading");
-				abort.abort(reason);
-				await expect(root.locks.probe(fence)).resolves.toBe("held");
-			} finally {
-				release();
-				await pending;
-			}
-			const reserved = await checkoutRecord(root, source.input);
-			expect({
-				outcome: await pending,
-				finished,
-				closed,
-				reserved: reserved.state,
-				consumed: gate.consumed,
-			}).toStrictEqual({
-				outcome: [
-					{
-						status: "rejected",
-						reason: new AtomicFileError("cancelled", root.operationPaths(operation).record, { cause: reason }),
-					},
-				],
-				finished: new Set(predecessors),
-				closed: new Set(predecessors),
-				reserved: "reserved",
-				consumed: [],
+			const failure = new Error("Recording is unavailable");
+			const checkout = new BindingCheckouts(root, {
+				eligible: gate.eligible.bind(gate),
+				validate: gate.validate.bind(gate),
+				consume: gate.consume.bind(gate),
+				beforeCommit: () => {
+					throw failure;
+				},
 			});
-			await expect(root.locks.probe(fence)).resolves.toBe("free");
+			await expect(root.run((scope) => checkout.checkout(source.input, scope))).rejects.toBe(failure);
+			const reserved = await checkoutRecord(root, source.input);
+			expect({ state: reserved.state, consumed: gate.consumed }).toStrictEqual({ state: "reserved", consumed: [] });
 			await expect(
 				root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope)),
 			).resolves.toStrictEqual({ ...reserved, state: "committed" });
@@ -214,18 +189,14 @@ describe("binding checkout recovery", () => {
 				const source = await checkoutSource(root);
 				const gate = new CheckoutProtocol(source.binding);
 				const abort = new AbortController();
-				const staged = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
+				const barrier = pauseCheckoutCommit(root);
+				const reason = new Error("Before checkout commit");
 				const pending = root.run(
-					(scope) =>
-						new BindingCheckouts(root, gate, { recordIo: commitStage(staged.resolve, release.promise) }).checkout(
-							source.input,
-							scope,
-						),
+					(scope) => new BindingCheckouts(root, gate).checkout(source.input, scope),
 					abort.signal,
 				);
 				void Promise.allSettled([pending]);
-				await staged.promise;
+				await barrier.entered;
 				const record = await checkoutRecord(root, source.input);
 				const changes = {
 					ancestry: () => {
@@ -235,7 +206,7 @@ describe("binding checkout recovery", () => {
 						gate.active = false;
 					},
 					cancelled: () => {
-						abort.abort(new Error("Before checkout commit"));
+						abort.abort(reason);
 					},
 					route: () => {
 						gate.binding = {
@@ -245,8 +216,10 @@ describe("binding checkout recovery", () => {
 					},
 				};
 				changes[fault]();
-				release.resolve();
-				await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+				barrier.release();
+				const conflict = new BindingCheckoutConflictError("binding");
+				const errors = { ancestry: conflict, lifetime: conflict, cancelled: reason, route: conflict };
+				await expect(pending).rejects.toStrictEqual(errors[fault]);
 				await writeFile(join(record.result.binding.draft.directory, "index.html"), "reserved edit");
 				await expect(checkoutRecord(root, source.input)).resolves.toStrictEqual(record);
 				gate.anchor = "attached-anchor";
@@ -263,19 +236,31 @@ describe("binding checkout recovery", () => {
 	);
 
 	it.each(["throw", "cancel", "cancel-and-throw"] as const)(
-		"recovers committed rename followed by %s",
+		"returns the committed checkout after %s",
 		async (fault) => {
 			await withReferenceStore(async (root) => {
 				const source = await checkoutSource(root);
 				const gate = new CheckoutProtocol(source.binding);
 				const abort = new AbortController();
+				const cancel = () => {
+					abort.abort(new Error("After checkout commit"));
+				};
+				const acknowledgement = new Error("Checkout acknowledgement failed");
+				const fail = () => {
+					throw acknowledgement;
+				};
+				observeCheckouts(root, {
+					afterCommit: {
+						throw: fail,
+						cancel,
+						"cancel-and-throw": () => {
+							cancel();
+							fail();
+						},
+					}[fault],
+				});
 				const { result } = await root.run(
-					(scope) =>
-						new BindingCheckouts(root, gate, {
-							rename: commitRenameFault(fault, () => {
-								abort.abort(new Error("After checkout commit"));
-							}),
-						}).checkout(source.input, scope),
+					(scope) => new BindingCheckouts(root, gate).checkout(source.input, scope),
 					abort.signal,
 				);
 				const record = await checkoutRecord(root, source.input);
@@ -302,15 +287,13 @@ describe("binding checkout recovery", () => {
 				},
 			};
 
-			const { result } = await root.run((scope) =>
-				new BindingCheckouts(root, gate, {
-					rename: (from, to) => {
-						nodeAtomicMetadataIo.rename(from, to);
-						gate.committed = true;
-						failures[fault]();
-					},
-				}).checkout(source.input, scope),
-			);
+			observeCheckouts(root, {
+				afterCommit: () => {
+					gate.committed = true;
+					failures[fault]();
+				},
+			});
+			const { result } = await root.run((scope) => new BindingCheckouts(root, gate).checkout(source.input, scope));
 			const record = await checkoutRecord(root, source.input);
 			expect({ state: record.state, result: record.result, consumed: gate.consumed }).toStrictEqual({
 				state: "committed",
@@ -323,10 +306,8 @@ describe("binding checkout recovery", () => {
 	it.each([
 		{ target: "namespace", phase: "post-check" },
 		{ target: "operation", phase: "post-check" },
-		{ target: "binding", phase: "post-check" },
 		{ target: "namespace", phase: "close" },
 		{ target: "operation", phase: "close" },
-		{ target: "binding", phase: "close" },
 	] as const)("recovers $target lock $phase failures", async ({ target, phase }) => {
 		await withReferenceStore(async (root) => {
 			const source = await checkoutSource(root);
@@ -335,13 +316,13 @@ describe("binding checkout recovery", () => {
 				locks: closingCreateLocks(root, target, phase, () => committed),
 			});
 			try {
+				observeCheckouts(admitted, {
+					afterCommit: () => {
+						committed = true;
+					},
+				});
 				const { result } = await admitted.run((scope) =>
-					new BindingCheckouts(admitted, new CheckoutProtocol(source.binding), {
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							committed = true;
-						},
-					}).checkout(source.input, scope),
+					new BindingCheckouts(admitted, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 				);
 				const record = await checkoutRecord(root, source.input);
 				expect({ state: record.state, result: record.result }).toStrictEqual({ state: "committed", result });
@@ -385,28 +366,29 @@ describe("binding checkout recovery", () => {
 	it("preserves corrupt committed data and primary-first causes instead of returning an unconfirmed result", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await checkoutSource(root);
-			const native = new Error("Committed rename failed after corrupt write");
+			const native = new Error("Checkout acknowledgement failed");
+			const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
+			const evidence: { corrupt?: ReturnType<typeof createEvidence> } = {};
+			observeCheckouts(root, {
+				afterCommit: () => {
+					corruptCreateRecord(root, operation);
+					evidence.corrupt = createEvidence(root, operation);
+					throw native;
+				},
+			});
 			const failure = await aggregateFailure(
 				root.run((scope) =>
-					new BindingCheckouts(root, new CheckoutProtocol(source.binding), {
-						recordIo: corruptingCommitIo(),
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							throw native;
-						},
-					}).checkout(source.input, scope),
+					new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 				),
 			);
 			const errors: readonly unknown[] = failure.errors;
 			expect({
 				primaryFirst: errors[0] === failure.cause,
-				atomic: failure.cause instanceof AtomicFileError,
+				native: failure.cause === native,
 				secondary: errors[1] instanceof StorageRecordError,
 				count: errors.length,
-			}).toStrictEqual({ primaryFirst: true, atomic: true, secondary: true, count: 2 });
-			const owned = ownBindingCheckout(source.input, root.identity.storageId);
-			const text = await readFile(root.operationPaths(owned.operation).record, "utf8");
-			expect(text.trim()).toBe("{}");
+			}).toStrictEqual({ primaryFirst: true, native: true, secondary: true, count: 2 });
+			expect(createEvidence(root, operation)).toStrictEqual(evidence.corrupt);
 		});
 	});
 

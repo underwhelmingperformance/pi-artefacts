@@ -8,12 +8,12 @@ import { captureCleanupPayloadLayout, captureCleanupProofSlots, retiredDraftCopy
 import type { CaptureCleanupRecord } from "../domain/capture-cleanup.ts";
 import { copyAttachmentOwner } from "../domain/copy-attachment.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
-import { parsePublicationScope, publicationFields, publicationFollowsHead } from "../domain/publication.ts";
-import type { StoredPublicationRecord } from "../domain/publication.ts";
+import { parsePublicationScope, publicationFields } from "../domain/publication.ts";
 import { attachmentOwner } from "../domain/reference-attachment.ts";
-import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
-import type { AllocationClaim, ArtefactManifest } from "../domain/storage-model.ts";
+import { isCopyAttachment, isReferenceAttachment } from "../domain/stored-operation.ts";
+import type { StoredOperation } from "../domain/stored-operation.ts";
 import {
 	HEAD_TEXT_POLICY,
 	HEAD_TEXT_SOURCE_BYTES,
@@ -25,19 +25,11 @@ import { DraftOwnerCorroboration } from "./draft-owner-corroboration.ts";
 import { LockCancelledError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { DEFAULT_LIBRARY_BUNDLE_LIMITS } from "./library-bundles.ts";
-import { ManagedDirectory } from "./managed-descendants.ts";
-import { PublicationCommitReads, publicationCommitVersionDigest } from "./publication-commit.ts";
-import type { PublicationCommitEvidence } from "./publication-commit.ts";
-import { isCopyAttachment, isReferenceAttachment, PublicationOperationMissingError } from "./publication-namespace.ts";
-import type { PublicationNamespace, PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
+import { PublicationConnection } from "./publication-connection.ts";
+import type { PublicationNamespace } from "./publication-namespace.ts";
 import { publicationListingDigest } from "./publication-pages.ts";
-import { readArtefactManifest, readArtefactManifestInDirectory } from "./retained-reference-metadata.ts";
 import { mapDrained } from "./sealed-tree-io.ts";
 import type { StoreRoot } from "./store-root.ts";
-import { readAllocationClaims } from "./version-allocations.ts";
-import { VersionEnvelopeError } from "./version-envelope-evidence.ts";
-
-const MAX_USAGE_ALLOCATION_ENTRIES = 4096;
 
 export interface CatalogueOrigin {
 	readonly sessionId: string;
@@ -60,7 +52,6 @@ export class CataloguePage {
 	readonly #limit: number;
 	readonly #cursor: { readonly generation: string; readonly after: string } | undefined;
 	readonly #items: ArtefactSummary[] = [];
-	readonly #generation: string[] = [];
 	#foundCursor = false;
 
 	constructor(storageId: string, origin: CatalogueOrigin, value: unknown) {
@@ -150,8 +141,15 @@ export class CataloguePage {
 		);
 	}
 
-	add(summary: ArtefactSummary, generation: string, bodyText = ""): void {
-		this.#generation.push(publicationListingDigest([summary.id, generation]));
+	get anchor(): string | undefined {
+		return this.#cursor?.after;
+	}
+
+	get full(): boolean {
+		return this.#items.length > this.#limit;
+	}
+
+	add(summary: ArtefactSummary, bodyText = ""): void {
 		if (
 			!this.eligible(summary) ||
 			![summary.title, summary.description, bodyText].some((text) => normaliseCatalogueText(text).includes(this.#query))
@@ -172,7 +170,7 @@ export class CataloguePage {
 		this.#items.splice(this.#limit + 1);
 	}
 
-	finish(generation = publicationListingDigest(this.#generation.toSorted())): Page<ArtefactSummary> {
+	finish(generation: string): Page<ArtefactSummary> {
 		if (this.#cursor && (this.#cursor.generation !== generation || !this.#foundCursor || this.#items.length === 0)) {
 			throw new CatalogueCursorError();
 		}
@@ -189,41 +187,22 @@ export class CataloguePage {
 	}
 }
 
-function publishedSummary(manifest: ArtefactManifest): ArtefactSummary {
-	return {
-		id: manifest.id,
-		format: manifest.format,
-		title: manifest.title,
-		description: manifest.description,
-		workspaceId: manifest.workspaceId,
-		sessionId: manifest.sessionId,
-		versionCount: manifest.versions.length,
-		...(manifest.head ? { head: manifest.head } : {}),
-	};
-}
-
 export async function readCatalogue(
 	root: StoreRoot,
-	namespace: PublicationNamespace,
-	limits: PublicationOperationLimits,
 	page: CataloguePage,
 	scope: LockScope,
 ): Promise<Page<ArtefactSummary>> {
+	const generation = await root.publications(scope).catalogueGeneration();
 	await readCatalogueInventory(
 		root,
-		namespace,
-		limits,
-		{
-			unpublished: (summary, generation) => {
-				page.add(summary, generation);
-			},
-			published: (manifest) => {
-				page.add(publishedSummary(manifest), publicationListingDigest(manifest));
-			},
-		},
 		scope,
+		(summary) => {
+			page.add(summary);
+			return !page.full;
+		},
+		page.anchor,
 	);
-	return page.finish();
+	return page.finish(generation);
 }
 
 export interface CatalogueTextEntry {
@@ -231,22 +210,21 @@ export interface CatalogueTextEntry {
 	readonly version?: VersionInfo;
 }
 
-/** Detached, bounded search work; no payload I/O is performed under the inventory fence. */
 export class CatalogueTextSnapshot {
 	readonly entries: CatalogueTextEntry[] = [];
-	readonly #generation: string[] = [];
 	readonly #page: CataloguePage;
 	#snapshotBytes = 0;
 	#checkedBytes = 0;
 	#heads = 0;
 
-	constructor(page: CataloguePage) {
+	readonly generation: string;
+
+	constructor(page: CataloguePage, generation: string) {
+		this.generation = generation;
 		this.#page = page;
 	}
 
-	add(summary: ArtefactSummary, generation: string, version?: VersionInfo): void {
-		this.#snapshotBytes += 64;
-		this.#generation.push(publicationListingDigest([summary.id, generation]));
+	add(summary: ArtefactSummary, version?: VersionInfo): void {
 		if (this.#page.eligible(summary)) {
 			const entry = { summary, ...(version ? { version } : {}) };
 			this.#snapshotBytes += Buffer.byteLength(JSON.stringify(entry));
@@ -281,73 +259,19 @@ export class CatalogueTextSnapshot {
 			throw new HeadTextLimitError();
 		}
 	}
-
-	get generation(): string {
-		return publicationListingDigest(this.#generation.toSorted());
-	}
 }
 
 export async function readCatalogueTextSnapshot(
 	root: StoreRoot,
-	namespace: PublicationNamespace,
-	limits: PublicationOperationLimits,
 	page: CataloguePage,
 	scope: LockScope,
 ): Promise<CatalogueTextSnapshot> {
-	const snapshot = new CatalogueTextSnapshot(page);
-	await readCatalogueInventory(
-		root,
-		namespace,
-		limits,
-		{
-			unpublished: (summary, generation) => {
-				snapshot.add(summary, generation);
-			},
-			published: (manifest) => {
-				const version = manifest.versions.find((member) => member.ref.version === manifest.head?.version);
-				if (!version) {
-					throw new StorageRecordError("catalogue head", new InputValidationError("Missing head member"));
-				}
-				snapshot.add(publishedSummary(manifest), publicationListingDigest(manifest), version);
-			},
-		},
-		scope,
-	);
+	const snapshot = new CatalogueTextSnapshot(page, await root.publications(scope).catalogueGeneration());
+	await readCatalogueInventory(root, scope, (summary, head) => {
+		snapshot.add(summary, head);
+		return true;
+	});
 	return snapshot;
-}
-
-interface CatalogueInventoryConsumer {
-	readonly unpublished: (summary: ArtefactSummary, generation: string) => void;
-	readonly published: (manifest: ArtefactManifest) => void;
-}
-
-interface CatalogueUsageInventoryConsumer {
-	readonly published: (manifest: ArtefactManifest) => void;
-	readonly operationUsage: (sessionId: string, bytes: number, workspaceId: string | undefined) => void;
-}
-
-interface CataloguePublicationEvidence extends PublicationCommitEvidence {
-	readonly operationDigest: string;
-	readonly previousPublishedVersion: number | undefined;
-	checked: boolean;
-}
-
-interface CatalogueArtefactEvidence {
-	readonly directory?: ManagedDirectory;
-	readonly published?: CatalogueOrigin & { readonly versions: ReadonlyMap<number, CataloguePublicationEvidence> };
-	publicationClaims?: AllocationClaim[];
-	creationWorkspaceId?: string;
-	pendingOperations?: { readonly sessionId: string; readonly bytes: number }[];
-}
-
-interface CleanupCopyEvidence extends Pick<CaptureCleanupRecord, "copyDigest" | "captureDigest" | "bytes"> {
-	// One marker per path component or proof identity keeps layout evidence within the journal entry and byte limits.
-	readonly payloadSlots: string;
-}
-
-interface CatalogueCleanupEvidence extends CleanupCopyEvidence {
-	readonly sessionId: string;
-	readonly journalBytes: number;
 }
 
 function requireInventoryActive(root: StoreRoot, scope: LockScope): void {
@@ -356,123 +280,76 @@ function requireInventoryActive(root: StoreRoot, scope: LockScope): void {
 	}
 }
 
-function isCanonicalOperationName(name: string): boolean {
-	return /^[a-f\d]{64}\.json$/u.test(name);
+function cataloguePages(root: StoreRoot, scope: LockScope, anchor?: string) {
+	const store = root.publications(scope);
+	type Entries = Awaited<ReturnType<typeof store.catalogue>>["items"];
+	return {
+		[Symbol.asyncIterator]: () => {
+			let cursor = anchor;
+			let inclusive = true;
+			return {
+				next: async (): Promise<IteratorResult<Entries>> => {
+					if (!inclusive && cursor === undefined) {
+						return { done: true, value: undefined };
+					}
+					requireInventoryActive(root, scope);
+					const page = await store.catalogue(100, cursor, inclusive ? "inclusive" : "exclusive");
+					cursor = page.nextCursor;
+					inclusive = false;
+					return { done: false, value: page.items };
+				},
+			};
+		},
+	};
 }
 
-async function inspectCatalogueArtefacts(
-	root: StoreRoot,
-	limits: PublicationOperationLimits,
-	scope: LockScope,
-	inspect: (id: ArtefactId, directory: ManagedDirectory) => Promise<void>,
-): Promise<void> {
-	const ancestor = await ManagedDirectory.admit(root.path);
-	const artefacts = await ancestor.child("artefacts");
-	await artefacts.inspectEntries(limits.entries, async (name) => {
-		requireInventoryActive(root, scope);
-		const id = parseIdentifier("artefact", name);
-		if (!id.ok) {
-			throw new UnsafeStoreEntryError(artefacts.path);
-		}
-		await inspect(id.value, await artefacts.child(name));
-	});
-}
-
-/** Caller retains the operations fence. Passive readers check surviving canonical operations, not usage provenance. */
 async function readCatalogueInventory(
 	root: StoreRoot,
-	namespace: PublicationNamespace,
-	limits: PublicationOperationLimits,
-	consumer: CatalogueInventoryConsumer,
 	scope: LockScope,
+	visit: (summary: ArtefactSummary, head?: VersionInfo) => boolean,
+	anchor?: string,
 ): Promise<void> {
-	const creations = new Set<ArtefactId>();
-	const publications = new PublicationCommitReads(root, async (operation) => {
-		const record = await namespace.read(operation);
-		if (record?.kind !== "publish") {
-			throw new PublicationOperationMissingError();
-		}
-		return record;
-	});
-	const operations = await namespace.directory();
-	await operations.inspectEntries(limits.entries, async (name) => {
+	for await (const items of cataloguePages(root, scope, anchor)) {
 		requireInventoryActive(root, scope);
-		if (!isCanonicalOperationName(name)) {
-			return;
+		for (const { id, initialArtefact, head, versionCount } of items) {
+			const summary = { id, ...initialArtefact, versionCount, ...(head ? { title: head.title, head: head.ref } : {}) };
+			if (!visit(summary, head)) {
+				return;
+			}
 		}
-		const record = await namespace.readName(name);
-		if (!record) {
-			throw new StorageRecordError("catalogue operation", new InputValidationError("Operation disappeared"));
-		}
-		if (record.kind === "publish") {
-			await publications.read(record, scope);
-			return;
-		}
-		if (record.state !== "committed" || (record.kind !== "create" && !isCopyAttachment(record))) {
-			return;
-		}
-		const { binding, initialArtefact } = record.result;
-		const { artefactId } = binding;
-		if (creations.has(artefactId)) {
-			throw new StorageRecordError("catalogue creation", new InputValidationError("Duplicate artefact lineage"));
-		}
-		creations.add(artefactId);
-		const manifest = await readArtefactManifest(root, artefactId, scope);
-		if (!manifest?.head) {
-			consumer.unpublished(
-				{ id: artefactId, ...initialArtefact, versionCount: 0 },
-				publicationListingDigest(initialArtefact),
-			);
-		}
-	});
-	await inspectCatalogueArtefacts(root, limits, scope, async (id, directory) => {
-		const manifest = await readArtefactManifestInDirectory(root, id, directory, scope);
-		if (manifest?.head) {
-			consumer.published(manifest);
-		}
-	});
-	requireInventoryActive(root, scope);
+	}
 }
 
-/** Before finding the fence, check only for evidence of writers, not relationships between their records. */
+interface CatalogueUsageInventoryConsumer {
+	readonly published: (
+		entry: CatalogueOrigin & { readonly id: ArtefactId; readonly versions: readonly VersionInfo[] },
+	) => void;
+	readonly operationUsage: (sessionId: string, bytes: number, workspaceId: string | undefined) => void;
+}
+
 export async function catalogueInventoryExists(
 	root: StoreRoot,
 	namespace: PublicationNamespace,
-	limits: PublicationOperationLimits,
 	scope: LockScope,
 ): Promise<boolean> {
-	let exists = false;
-	const operations = await namespace.directory();
-	await operations.inspectEntries(limits.entries, (name) => {
-		requireInventoryActive(root, scope);
-		exists ||= isCanonicalOperationName(name);
-	});
-	await inspectCatalogueArtefacts(root, limits, scope, async (_id, directory) => {
-		exists ||= (await directory.file("manifest.json")) !== undefined;
-	});
 	requireInventoryActive(root, scope);
+	if (await PublicationConnection.exists(root.managedDirectory("database"))) {
+		const { items } = await root.publications(scope).receipts(1);
+		if (items.length > 0) {
+			return true;
+		}
+	}
+	return hasCleanupReceipt(root, namespace, scope);
+}
+
+async function hasCleanupReceipt(root: StoreRoot, namespace: PublicationNamespace, scope: LockScope): Promise<boolean> {
+	const directory = await namespace.directory();
+	let exists = false;
+	await directory.inspectEntries(Number.MAX_SAFE_INTEGER, (name) => {
+		requireInventoryActive(root, scope);
+		exists ||= /^[a-f\d]{64}\.json$/u.test(name);
+	});
 	return exists;
-}
-
-function requireCatalogueBirthOrigin(known: CatalogueOrigin | undefined, birth: CatalogueOrigin): void {
-	if (!known) {
-		return;
-	}
-	if (known.workspaceId !== birth.workspaceId) {
-		throw new StorageRecordError("catalogue creation", new InputValidationError("Artefact birth workspaces disagree"));
-	}
-	if (known.sessionId !== birth.sessionId) {
-		throw new StorageRecordError("catalogue creation", new InputValidationError("Artefact birth sessions disagree"));
-	}
-}
-
-function requireInitialCatalogueBirth(record: StoredPublicationRecord, published?: CatalogueOrigin): void {
-	const { initialArtefact, draftSource } = record;
-	if (!initialArtefact) {
-		throw new StorageRecordError("catalogue creation", new InputValidationError("Missing initial artefact metadata"));
-	}
-	requireCatalogueBirthOrigin(published, initialArtefact);
-	requireCatalogueBirthOrigin(draftSource?.birthOwner, initialArtefact);
 }
 
 function requiredPublishedRefs(record: StoredOperation): readonly (VersionRef | undefined)[] {
@@ -485,148 +362,104 @@ function requiredPublishedRefs(record: StoredOperation): readonly (VersionRef | 
 	return record.kind === "publish" ? [record.binding.selectedVersion] : [];
 }
 
-/** Caller retains the common operations fence, which serialises canonical journal and manifest writes. */
+async function cleanupWorkspace(
+	namespace: PublicationNamespace,
+	record: CaptureCleanupRecord,
+	scope: LockScope,
+): Promise<string | undefined> {
+	const target = await namespace.read(record.target, scope);
+	if (!target) {
+		return undefined;
+	}
+	if (!isCopyAttachment(target)) {
+		throw new StorageRecordError(
+			"catalogue operation",
+			new InputValidationError("Expected a COPY receipt for cleanup"),
+		);
+	}
+	const retired = retiredDraftCopy(target);
+	if (
+		!retired ||
+		record.copyDigest !== retired.digest ||
+		record.captureDigest !== retired.inventory.digest ||
+		record.bytes !== retired.inventory.totalBytes ||
+		captureCleanupProofSlots(record.proof) !== captureCleanupPayloadLayout(retired.inventory).slots
+	) {
+		throw new StorageRecordError(
+			"catalogue operation",
+			new InputValidationError("Capture cleanup target disagrees with its COPY receipt"),
+		);
+	}
+	return target.result.initialArtefact.workspaceId;
+}
+
 export async function readCatalogueUsageInventory(
 	root: StoreRoot,
 	namespace: PublicationNamespace,
-	limits: PublicationOperationLimits,
 	consumer: CatalogueUsageInventoryConsumer,
 	scope: LockScope,
 ): Promise<DraftOwnerCorroboration> {
-	const artefacts = new Map<ArtefactId, CatalogueArtefactEvidence>();
 	const draftOwners = new DraftOwnerCorroboration();
-	const { operationUsage } = consumer;
-	let uncheckedPublications = 0;
-	// Keep only compact evidence; load each checked manifest and canonical record once.
-	await inspectCatalogueArtefacts(root, limits, scope, async (id, directory) => {
-		const manifest = await readArtefactManifestInDirectory(root, id, directory, scope);
-		if (!manifest?.head) {
-			artefacts.set(id, { directory });
-			return;
-		}
-		uncheckedPublications += manifest.publications.length;
-		if (uncheckedPublications > limits.entries) {
-			throw new StorageRecordError(
-				"publication commit",
-				new InputValidationError("Manifest publications exceed the canonical operation entry limit"),
-			);
-		}
-		const versionDigests = new Map(
-			manifest.versions.map((version) => [version.ref.version, publicationCommitVersionDigest(version)]),
-		);
-		const versions = new Map<number, CataloguePublicationEvidence>();
-		// Commitment only advances the head; allocation gaps and manifest array order do not define predecessors.
-		const ordered = manifest.publications.toSorted((first, second) => first.ref.version - second.ref.version);
-		for (const [index, { operation, requestDigest, ref }] of ordered.entries()) {
-			const versionDigest = versionDigests.get(ref.version);
-			if (versionDigest === undefined) {
-				throw new StorageRecordError("publication commit", new InputValidationError("Missing manifest version"));
-			}
-			versions.set(ref.version, {
-				operationDigest: operationKeyDigest(operation),
-				requestDigest,
-				versionDigest,
-				previousPublishedVersion: ordered[index - 1]?.ref.version,
-				checked: false,
-			});
-		}
-		artefacts.set(id, {
-			directory,
-			published: { workspaceId: manifest.workspaceId, sessionId: manifest.sessionId, versions },
-		});
-		consumer.published(manifest);
+	if (
+		!(await PublicationConnection.exists(root.managedDirectory("database"))) &&
+		!(await hasCleanupReceipt(root, namespace, scope))
+	) {
+		return draftOwners;
+	}
+	const artefacts = new Map<ArtefactId, CatalogueOrigin & { readonly published: boolean }>();
+	await readCatalogueInventory(root, scope, ({ id, sessionId, workspaceId, head }) => {
+		artefacts.set(id, { sessionId, workspaceId, published: head !== undefined });
+		return true;
 	});
-
-	const cleanups = new Map<string, CatalogueCleanupEvidence>();
-	const cleanupTargets = new Map<string, (CleanupCopyEvidence & { readonly workspaceId: string }) | undefined>();
-	const operations = await namespace.directory();
-	await operations.inspectEntries(limits.entries, async (name) => {
+	const cleanupTargets = new Set<string>();
+	const store = root.publications(scope);
+	await namespace.visitReceipts(scope, async ({ record, bytes }) => {
 		requireInventoryActive(root, scope);
-		if (!isCanonicalOperationName(name)) {
-			return;
-		}
-		const stored = await namespace.readNamedRecord(name);
-		if (!stored) {
-			throw new StorageRecordError("catalogue operation", new InputValidationError("Operation disappeared"));
-		}
-		const { record, bytes } = stored;
-		const digest = name.slice(0, -".json".length);
-		cleanupTargets.set(digest, undefined);
+		const { sessionId } = record.operation;
 		if (record.kind === "capture-cleanup") {
-			if (record.root !== root.path) {
+			const target = operationKeyDigest(record.target);
+			if (record.root !== root.path || cleanupTargets.has(target)) {
 				throw new StorageRecordError(
 					"catalogue operation",
-					new InputValidationError("Capture cleanup root disagrees with its store"),
+					new InputValidationError("Invalid cleanup root or duplicate target"),
 				);
 			}
-			const targetDigest = operationKeyDigest(record.target);
-			if (cleanups.has(targetDigest)) {
-				throw new StorageRecordError(
-					"catalogue operation",
-					new InputValidationError("Duplicate capture cleanup target"),
-				);
-			}
-			cleanups.set(targetDigest, {
-				sessionId: record.operation.sessionId,
-				journalBytes: bytes,
-				copyDigest: record.copyDigest,
-				captureDigest: record.captureDigest,
-				bytes: record.bytes,
-				payloadSlots: captureCleanupProofSlots(record.proof),
-			});
+			cleanupTargets.add(target);
+			consumer.operationUsage(sessionId, bytes, await cleanupWorkspace(namespace, record, scope));
 			return;
 		}
 		const { artefactId } = record.kind === "publish" ? record.binding : record.result.binding;
-		const artefact = artefacts.get(artefactId) ?? {};
-		artefacts.set(artefactId, artefact);
-		const hasPublishedProvenance = requiredPublishedRefs(record).every(
-			(ref) => !ref || artefacts.get(ref.artefactId)?.published?.versions.has(ref.version) === true,
+		const origin = artefacts.get(artefactId);
+		await mapDrained(
+			requiredPublishedRefs(record),
+			async (ref) => {
+				if (ref && !(await store.version(ref))) {
+					throw new StorageRecordError("catalogue operation", new InputValidationError("Missing published provenance"));
+				}
+			},
+			1,
 		);
 		if (record.kind === "publish") {
-			const { published } = artefact;
-			const { ref } = record.result.version;
-			const claim = { schemaVersion: 1, ref, operation: record.operation } satisfies AllocationClaim;
-			const publication = published?.versions.get(ref.version);
-			const member = publication?.operationDigest === digest ? publication : undefined;
-			if (publication && !member) {
-				throw new StorageRecordError(
-					"publication commit",
-					new InputValidationError("Publication version belongs to a different manifest operation"),
-				);
+			if (!record.initialArtefact && origin?.published !== true) {
+				throw new StorageRecordError("catalogue operation", new InputValidationError("Missing published provenance"));
 			}
-			PublicationCommitReads.prove(record, member);
-			if (member) {
-				if (member.checked) {
-					throw new StorageRecordError("publication commit", new InputValidationError("Duplicate canonical journal"));
-				}
-				if (!publicationFollowsHead(record, member.previousPublishedVersion)) {
+			if (record.state === "committed") {
+				const { version } = record.result;
+				const selected = record.binding.selectedVersion;
+				if (origin?.published !== true || (selected && selected.version >= version.ref.version)) {
 					throw new StorageRecordError(
 						"publication commit",
-						new InputValidationError("Publication base does not match the previous published head"),
+						new InputValidationError("Invalid publication or selected version"),
 					);
 				}
-				const selectedVersion = record.binding.selectedVersion?.version;
-				if (
-					selectedVersion !== undefined &&
-					(member.previousPublishedVersion === undefined || selectedVersion > member.previousPublishedVersion)
-				) {
-					throw new StorageRecordError(
-						"publication commit",
-						new InputValidationError("Selected version did not exist at the previous published head"),
-					);
-				}
-				// Only the first manifest member used its proposed initial metadata to establish birth.
-				if (member.previousPublishedVersion === undefined) {
-					requireInitialCatalogueBirth(record, published);
-				}
-				member.checked = true;
-				uncheckedPublications -= 1;
+				consumer.published({
+					id: artefactId,
+					sessionId: origin.sessionId,
+					workspaceId: origin.workspaceId,
+					versions: [version],
+				});
 			}
-			(artefact.publicationClaims ??= []).push(claim);
 			if (record.draftSource) {
-				if (!published) {
-					requireInitialCatalogueBirth(record);
-				}
 				const { request, birthOwner } = record.draftSource;
 				draftOwners.addSourceWitness(request.source.draftId, "PUBLISH", birthOwner);
 			}
@@ -634,125 +467,23 @@ export async function readCatalogueUsageInventory(
 		if (isCopyAttachment(record) && record.capture && "source" in record.request) {
 			const { id, birthOwner } = record.request.source;
 			draftOwners.addSourceWitness(id, "COPY", birthOwner);
-			const retired = retiredDraftCopy(record);
-			if (retired) {
-				cleanupTargets.set(digest, {
-					copyDigest: retired.digest,
-					captureDigest: retired.inventory.digest,
-					bytes: retired.inventory.totalBytes,
-					payloadSlots: captureCleanupPayloadLayout(retired.inventory).slots,
-					workspaceId: record.result.initialArtefact.workspaceId,
-				});
-			}
 		}
 		if (record.state === "committed") {
 			if (record.kind === "create" || isCopyAttachment(record)) {
-				if (artefact.creationWorkspaceId !== undefined) {
-					throw new StorageRecordError("catalogue creation", new InputValidationError("Duplicate artefact lineage"));
-				}
-				const { binding, initialArtefact } = record.result;
-				requireCatalogueBirthOrigin(artefact.published, initialArtefact);
-				artefact.creationWorkspaceId = initialArtefact.workspaceId;
-				if (hasPublishedProvenance) {
-					draftOwners.addCommittedOwner(
-						binding.draft.id,
-						record.kind === "create" ? bindingCreateOwner(record) : copyAttachmentOwner(record),
-					);
-				}
-			} else if (hasPublishedProvenance && record.kind === "checkout") {
+				const { binding } = record.result;
+				draftOwners.addCommittedOwner(
+					binding.draft.id,
+					record.kind === "create" ? bindingCreateOwner(record) : copyAttachmentOwner(record),
+				);
+			} else if (record.kind === "checkout") {
 				draftOwners.addCommittedOwner(record.result.binding.draft.id, checkoutOwner(record));
-			} else if (hasPublishedProvenance && isReferenceAttachment(record)) {
+			} else if (isReferenceAttachment(record)) {
 				draftOwners.addCommittedOwner(record.result.binding.draft.id, attachmentOwner(record));
 			}
 		}
-		// PUBLISH needs a manifest to reserve if no initial metadata was recorded.
-		if (!hasPublishedProvenance || (record.kind === "publish" && !record.initialArtefact && !artefact.published)) {
-			throw new StorageRecordError("catalogue operation", new InputValidationError("Missing published provenance"));
-		}
-		const workspaceId = artefact.published?.workspaceId ?? artefact.creationWorkspaceId;
-		const { sessionId } = record.operation;
-		if (workspaceId === undefined) {
-			(artefact.pendingOperations ??= []).push({ sessionId, bytes });
-		} else {
-			operationUsage(sessionId, bytes, workspaceId);
-		}
+		consumer.operationUsage(sessionId, bytes, origin?.workspaceId);
 	});
 	requireInventoryActive(root, scope);
-	if (uncheckedPublications !== 0) {
-		throw new StorageRecordError(
-			"publication commit",
-			new InputValidationError("Manifest publication lacks a canonical journal"),
-		);
-	}
-	let remainingAllocationEntries = Math.min(limits.entries, MAX_USAGE_ALLOCATION_ENTRIES);
-	const chargeEntry = (): void => {
-		if (remainingAllocationEntries === 0) {
-			throw new StorageRecordError(
-				"allocation claims",
-				new InputValidationError("Allocation entries exceed the usage inspection limit"),
-			);
-		}
-		remainingAllocationEntries -= 1;
-	};
-	// Group expected claims by artefact so one bounded scan serves all of its journals.
-	await mapDrained(
-		[...artefacts],
-		([id, { directory, publicationClaims }]) =>
-			checkUsageAllocationClaims(root, id, directory, publicationClaims, scope, chargeEntry),
-		1,
-	);
-	for (const { creationWorkspaceId, pendingOperations } of artefacts.values()) {
-		for (const { sessionId, bytes } of pendingOperations ?? []) {
-			operationUsage(sessionId, bytes, creationWorkspaceId);
-		}
-	}
-	// Canonical filenames are unrelated to lineage order, so compare witnesses after collecting all owners.
 	draftOwners.checkJournalWitnesses();
-	for (const [targetDigest, cleanup] of cleanups) {
-		const target = cleanupTargets.get(targetDigest);
-		if (
-			cleanupTargets.has(targetDigest) &&
-			(target?.copyDigest !== cleanup.copyDigest ||
-				target.captureDigest !== cleanup.captureDigest ||
-				target.bytes !== cleanup.bytes ||
-				target.payloadSlots !== cleanup.payloadSlots)
-		) {
-			throw new StorageRecordError(
-				"catalogue operation",
-				new InputValidationError("Capture cleanup target disagrees with its COPY journal"),
-			);
-		}
-		operationUsage(cleanup.sessionId, cleanup.journalBytes, target?.workspaceId);
-	}
 	return draftOwners;
-}
-
-async function checkUsageAllocationClaims(
-	root: StoreRoot,
-	id: ArtefactId,
-	directory: ManagedDirectory | undefined,
-	publicationClaims: readonly AllocationClaim[] | undefined,
-	scope: LockScope,
-	chargeEntry: () => void,
-): Promise<void> {
-	requireInventoryActive(root, scope);
-	if (!publicationClaims) {
-		return;
-	}
-	if (!directory) {
-		throw new StorageRecordError(
-			"catalogue operation",
-			new InputValidationError("Missing allocated artefact directory"),
-		);
-	}
-	const claims = await readAllocationClaims(root, id, await directory.child("allocations"), scope, { chargeEntry });
-	for (const { ref, operation } of publicationClaims) {
-		const stored = claims.get(ref.version);
-		if (!stored) {
-			throw new VersionEnvelopeError("ambiguous", root.allocationPath(ref));
-		}
-		if (operationKeyDigest(stored.operation) !== operationKeyDigest(operation)) {
-			throw new VersionEnvelopeError("mismatch", root.allocationPath(ref));
-		}
-	}
 }

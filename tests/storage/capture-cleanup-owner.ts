@@ -5,11 +5,10 @@ import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { nodeCaptureCleanupTreeIo } from "../../src/storage/capture-cleanup-tree.ts";
 import { CaptureCleanup } from "../../src/storage/capture-cleanup.ts";
 import { errorCause } from "../../src/storage/errors.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 
-const [directory, encoded, phase, entries] = process.argv.slice(2);
-if (directory === undefined || encoded === undefined || phase === undefined || entries === undefined || !process.send) {
+const [directory, encoded, phase] = process.argv.slice(2);
+if (directory === undefined || encoded === undefined || phase === undefined || !process.send) {
 	throw new Error("Expected a storage root, cleanup plan, checkpoint phase and IPC channel");
 }
 const value: unknown = JSON.parse(encoded);
@@ -27,7 +26,6 @@ function checkpoint(): Promise<void> {
 }
 let writes = 0;
 const cleanup = new CaptureCleanup(root, {
-	operationLimits: { ...DEFAULT_PUBLICATION_OPERATION_LIMITS, entries: Number(entries) },
 	recordIo: {
 		...nodeAtomicFileIo,
 		open: async (path, flags, mode) => {

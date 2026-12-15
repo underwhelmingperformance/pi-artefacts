@@ -140,6 +140,7 @@ export function decodeBindingCheckoutRecord(value: unknown, expected?: Operation
 			operationKeyDigest(operation) !== operationKeyDigest(input.operation) ||
 			(expected !== undefined && operationKeyDigest(operation) !== operationKeyDigest(expected)) ||
 			fields.get("requestDigest") !== input.requestDigest ||
+			expectedBinding.feedback.sessionId !== input.origin.sessionId ||
 			expectedBinding.id !== input.request.bindingId ||
 			expectedBinding.generation !== input.request.expectedBindingGeneration ||
 			expectedBinding.artefactId !== input.request.ref.artefactId ||

@@ -12,23 +12,16 @@ import {
 import { DraftConflictError } from "../../src/domain/draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { createInput, draftTree, interruptedReservation } from "./binding-create-fixtures.ts";
+import { interruptAttachment } from "./attachment-evidence.ts";
+import { createInput, draftTree } from "./binding-create-fixtures.ts";
 import { copyInput, rejectNamespaceLocks } from "./copy-attachment-fixtures.ts";
-import { draftCopyGate, draftCopyRecord, draftCopyRecordIo, draftCopySource } from "./draft-copy-fixtures.ts";
-import type { DraftCopyInput, DraftCopyWritePhase } from "./draft-copy-fixtures.ts";
+import { draftCopyGate, draftCopyRecord, draftCopySource } from "./draft-copy-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
-
-function failWrite(root: StoreRoot, input: DraftCopyInput, target: DraftCopyWritePhase) {
-	return draftCopyRecordIo(root, input, (phase) =>
-		phase === target ? Promise.reject(new Error("Interrupted journal write")) : Promise.resolve(),
-	);
-}
 
 describe("unpublished draft COPY recovery", () => {
 	it.each(["edit", "delete"] as const)(
@@ -36,13 +29,10 @@ describe("unpublished draft COPY recovery", () => {
 		async (change) => {
 			await withReferenceStore(async (root) => {
 				const { input, original } = await draftCopySource(root);
+				const interrupted = interruptAttachment(root, "beforeCapture");
 				await expect(
-					root.run((scope) =>
-						new CopyAttachments(root, draftCopyGate(), {
-							recordIo: failWrite(root, input, "capture-amendment"),
-						}).attachDraft(input, scope),
-					),
-				).rejects.toBeInstanceOf(AtomicFileError);
+					root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
+				).rejects.toBe(interrupted);
 				const reserved = await draftCopyRecord(root, input);
 				expect({ capture: reserved.capture, state: reserved.state }).toStrictEqual({
 					capture: undefined,
@@ -68,11 +58,10 @@ describe("unpublished draft COPY recovery", () => {
 	it("never recollects an interrupted uncaptured reservation", async () => {
 		await withReferenceStore(async (root) => {
 			const { input, original } = await draftCopySource(root);
+			const interrupted = interruptAttachment(root, "afterReserve");
 			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, draftCopyGate(), { recordIo: interruptedReservation() }).attachDraft(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+				root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
+			).rejects.toBe(interrupted);
 			const before = await draftCopyRecord(root, input);
 			await writeFile(join(original.binding.draft.directory, "index.html"), "later source");
 			const owned = ownDraftCopyAttachment(input, root.identity.storageId);
@@ -93,14 +82,10 @@ describe("unpublished draft COPY recovery", () => {
 		async (fault) => {
 			await withReferenceStore(async (root) => {
 				const { input } = await draftCopySource(root);
+				const interrupted = interruptAttachment(root, "beforeCommit");
 				await expect(
-					root.run((scope) =>
-						new CopyAttachments(root, draftCopyGate(), { recordIo: failWrite(root, input, "committed") }).attachDraft(
-							input,
-							scope,
-						),
-					),
-				).rejects.toBeInstanceOf(AtomicFileError);
+					root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
+				).rejects.toBe(interrupted);
 				const record = await draftCopyRecord(root, input);
 				const { capture } = root.operationPaths(record.operation);
 				const mutations = {
@@ -124,13 +109,10 @@ describe("unpublished draft COPY recovery", () => {
 		async (fault) => {
 			await withReferenceStore(async (root) => {
 				const { input } = await draftCopySource(root);
+				const interrupted = interruptAttachment(root, "beforeCapture");
 				await expect(
-					root.run((scope) =>
-						new CopyAttachments(root, draftCopyGate(), {
-							recordIo: failWrite(root, input, "capture-amendment"),
-						}).attachDraft(input, scope),
-					),
-				).rejects.toBeInstanceOf(AtomicFileError);
+					root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
+				).rejects.toBe(interrupted);
 				const record = await draftCopyRecord(root, input);
 				const { id } = record.result.binding.draft;
 				const path = join(root.paths.drafts, id);

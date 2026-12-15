@@ -15,11 +15,10 @@ import { SealedCaptures, sealedCaptureInfo } from "../../src/storage/sealed-capt
 import type { SealedCapture } from "../../src/storage/sealed-captures.ts";
 import type { TreeReadIo } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import type { VersionEnvelopeWriter } from "../../src/storage/version-envelope-io.ts";
 import { VersionEnvelopes } from "../../src/storage/version-envelopes.ts";
 import type { PreparedVersion, VersionEnvelopeDependencies } from "../../src/storage/version-envelopes.ts";
-import { allocation } from "../domain/storage-model-fixtures.ts";
+import { allocateReference } from "./retained-reference-fixtures.ts";
 
 export { closingHandle } from "./version-envelope-handle.ts";
 
@@ -56,6 +55,8 @@ export async function withEnvelopeFixture(
 				admission,
 			);
 			const prepared = await envelopes.prepare(capture, admission);
+			const claim = await allocateReference(root, key, admission);
+			await mkdir(root.artefactPaths(claim.ref.artefactId).versions, { recursive: true, mode: 0o700 });
 			await use({
 				root,
 				key,
@@ -64,10 +65,7 @@ export async function withEnvelopeFixture(
 				capture,
 				prepared,
 				admission,
-				run: (useClaim) =>
-					new VersionAllocations(root).run(allocation.ref.artefactId, key, admission, (claim, _paths, scope) =>
-						useClaim(claim, scope),
-					),
+				run: (useClaim) => useClaim(claim, admission),
 			});
 		});
 	} finally {

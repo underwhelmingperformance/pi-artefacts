@@ -4,10 +4,6 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { VersionInfo } from "../../src/api/types.ts";
-import { InputValidationError } from "../../src/domain/input-errors.ts";
-import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
 import { PublishedReferenceMissingError } from "../../src/storage/retained-reference-metadata.ts";
 import {
@@ -16,10 +12,10 @@ import {
 	RetainedReferences,
 } from "../../src/storage/retained-references.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelopes.ts";
-import { allocation, binding, emptyManifest } from "../domain/storage-model-fixtures.ts";
+import { allocation, binding } from "../domain/storage-model-fixtures.ts";
 import {
+	allocateReference,
 	pendingReference,
 	referenceOperation,
 	seedReferenceVersion,
@@ -57,12 +53,20 @@ function checkedFixtureOwner(owner: { readonly kind: string }, operation: unknow
 }
 
 async function corruptAuthority(root: StoreRoot, version: VersionInfo, fault: string): Promise<Error> {
-	if (fault === "claim") {
-		await writeFile(
-			root.allocationPath(version.ref),
-			JSON.stringify({ schemaVersion: 1, ref: version.ref, operation: referenceOperation(root) }),
-		);
-		return new VersionEnvelopeError("mismatch", root.allocationPath(version.ref));
+	if (fault === "claim" || fault === "wrong-store") {
+		const directory = root.versionPath(version.ref);
+		const path = join(directory, "intent.json");
+		const record = await readFile(path, "utf8");
+		const claim = await root.run((scope) => root.publications(scope).claim(version.ref));
+		if (!claim) {
+			throw new Error("Expected a permanent publication claim");
+		}
+		const changed =
+			fault === "claim"
+				? record.replace(claim.operation.operationId, referenceOperation(root).operationId)
+				: record.replace(root.identity.storageId, allocation.operation.storageId);
+		await writeFile(path, changed);
+		return new VersionEnvelopeError(fault === "claim" ? "mismatch" : "corrupt", directory);
 	}
 	if (fault === "intent" || fault === "installed") {
 		await writeFile(join(root.versionPath(version.ref), `${fault}.json`), "{}");
@@ -78,20 +82,7 @@ async function corruptAuthority(root: StoreRoot, version: VersionInfo, fault: st
 		}
 		return new LibraryBundleEvidenceError("corrupt", join(root.paths.libraries, version.libraryBundleId));
 	}
-	const paths = root.artefactPaths(version.ref.artefactId);
-	const manifest: unknown = JSON.parse(await readFile(paths.manifest, "utf8"));
-	const checked = decodeArtefactManifest(manifest, root.identity.storageId, version.ref.artefactId);
-	const value =
-		fault === "unlisted"
-			? { ...checked, head: undefined, versions: [], publications: [] }
-			: { ...checked, storageId: allocation.operation.storageId };
-	await replaceAtomicText(paths.directory, "manifest.json", JSON.stringify(value));
-	return fault === "unlisted"
-		? new PublishedReferenceMissingError(version.ref)
-		: new StorageRecordError(
-				"artefact manifest",
-				new InputValidationError("Manifest scope or format does not match its location"),
-			);
+	throw new Error("Unexpected publication fault");
 }
 
 function inspect(root: StoreRoot) {
@@ -200,11 +191,10 @@ describe("retained references", () => {
 			const request = pendingReference(operation);
 			const ledger = new RetainedReferences(root);
 			const record = await root.run((admission) =>
-				ledger.run(admission, (fence, scope) =>
-					new VersionAllocations(root).run(allocation.ref.artefactId, operation, scope, () =>
-						fence.retainPendingPublication(request),
-					),
-				),
+				ledger.run(admission, async (fence, scope) => {
+					await allocateReference(root, operation, scope);
+					return fence.retainPendingPublication(request);
+				}),
 			);
 			const expected = {
 				revision: 1,
@@ -237,9 +227,7 @@ describe("retained references", () => {
 	it("permanently excludes pending and published acquisitions after tombstoning", async () => {
 		await withReferenceStore(async (root) => {
 			const operation = referenceOperation(root);
-			const claim = await root.run((scope) =>
-				new VersionAllocations(root).allocate(allocation.ref.artefactId, operation, scope),
-			);
+			const claim = await root.run((scope) => allocateReference(root, operation, scope));
 			const tombstone = (store: StoreRoot) =>
 				store.run((scope) => new RetainedReferences(store).run(scope, (fence) => fence.tombstoneUnretained(claim.ref)));
 			await expect(tombstone(root)).resolves.toStrictEqual({ revision: 1, ref: claim.ref });
@@ -267,7 +255,7 @@ describe("retained references", () => {
 		});
 	});
 
-	it.each(["claim", "intent", "installed", "bundle", "bundle-id", "unlisted", "wrong-store"])(
+	it.each(["claim", "intent", "installed", "bundle", "bundle-id", "wrong-store"])(
 		"rejects inconsistent %s authority",
 		async (fault) => {
 			await withReferenceStore(async (root) => {
@@ -281,21 +269,21 @@ describe("retained references", () => {
 		},
 	);
 
+	it("rejects a version installed before publication", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root, "original", "installed");
+			const request = { id: "history", owner: owners[0], ref: version.ref };
+			await expect(
+				root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.retainPublished(request))),
+			).rejects.toStrictEqual(new PublishedReferenceMissingError(version.ref));
+		});
+	});
+
 	it("tombstones an unretained installed staging version without deleting its content", async () => {
 		await withReferenceStore(async (root) => {
-			const { version, operation } = await seedReferenceVersion(root);
+			const { version } = await seedReferenceVersion(root, "original", "installed");
 			const receipt = await root.run((admission) =>
-				new RetainedReferences(root).run(admission, (fence, scope) =>
-					new VersionAllocations(root).run(version.ref.artefactId, operation, scope, async (_claim, paths) => {
-						const manifest = decodeArtefactManifest(
-							{ ...emptyManifest, storageId: root.identity.storageId },
-							root.identity.storageId,
-							version.ref.artefactId,
-						);
-						await replaceAtomicText(paths.directory, "manifest.json", JSON.stringify(manifest));
-						return fence.tombstoneUnretained(version.ref);
-					}),
-				),
+				new RetainedReferences(root).run(admission, (fence) => fence.tombstoneUnretained(version.ref)),
 			);
 			expect(receipt).toStrictEqual({ revision: 1, ref: version.ref });
 			const payload = join(root.versionPath(version.ref), "files/index.html");
@@ -327,16 +315,14 @@ describe("retained references", () => {
 
 	it("rejects a pending claim from another operation and keeps the ledger empty", async () => {
 		await withReferenceStore(async (root) => {
-			await root.run((scope) =>
-				new VersionAllocations(root).allocate(allocation.ref.artefactId, referenceOperation(root), scope),
-			);
+			await root.run((scope) => allocateReference(root, referenceOperation(root), scope));
 			await expect(
 				root.run((scope) =>
 					new RetainedReferences(root).run(scope, (fence) =>
 						fence.retainPendingPublication(pendingReference(referenceOperation(root))),
 					),
 				),
-			).rejects.toStrictEqual(new VersionEnvelopeError("mismatch", root.allocationPath(allocation.ref)));
+			).rejects.toStrictEqual(new VersionEnvelopeError("mismatch", root.versionPath(allocation.ref)));
 			await expect(inspect(root)).resolves.toStrictEqual({
 				schemaVersion: 1,
 				storageId: root.identity.storageId,

@@ -117,31 +117,31 @@ unselected or detached drafts. `checkedDraftPayloadBytes` sums the logical sizes
 historical captures. Attachments and selection do not change existing attribution. An editable draft installed for an
 attachment counts for its own birth owner, not for its source.
 
-`versionCount` counts every manifest-listed version in the selected creation scope, including historical versions.
-`declaredPayloadBytes` sums the logical file sizes declared in checked manifests. Published copies count separately even
-when their hashes match. Reference attachments do not change the source artefact's provenance. Unpublished artefacts
+`versionCount` counts every committed version in the selected creation scope, including historical versions.
+`declaredPayloadBytes` sums the file sizes from the checked version records. Published copies count separately even when
+their hashes match. Reference attachments do not change the source artefact's provenance. Unpublished artefacts
 contribute no published versions or published payload bytes.
 
 `checkedLibraryBundleBytes` sums the file bytes in distinct sealed library bundles referenced by those versions. Each
 bundle counts once per report, regardless of the number of versions or artefacts that reference it. Unreferenced bundles
 are not measured. Shared bundles can contribute to multiple scope totals; do not add those totals together.
 
-`checkedOperationJournalBytes` sums the logical on-disk bytes of checked canonical operation JSON records, including
-reservations. It does not count captures, temporary siblings or other metadata. Session scope uses each record's
-original operation session. Workspace scope uses the linked artefact's checked birth workspace, from its published
-manifest or committed creation record. For example, a later publication made from workspace B on an artefact born in
-workspace A counts for A, not B. A capture cleanup intent uses the birth workspace of its checked committed draft-source
-COPY destination, not that of the source draft. This does not infer the operation's original workspace. Usage requires
-cleanup journals to specify the exact active store root and allows only one cleanup journal per target, even if the COPY
-journal is absent. Global scope counts every checked canonical record and reports `unassignedOperationJournalBytes` as
-the subset with no checked artefact provenance (for example, a creation reservation without a committed artefact or a
-cleanup intent whose target journal is absent). The unassigned field is zero outside global scope. Unreadable, corrupt
-or contradictory evidence fails the report; it is not treated as unassigned.
+`checkedOperationJournalBytes` sums the encoded sizes of checked operation records, including reservations. It does not
+count captures, temporary siblings or other metadata. Session scope uses each record's original operation session.
+Workspace scope uses the linked artefact's checked birth workspace, from the committed publication or creation record.
+For example, a later publication made from workspace B on an artefact born in workspace A counts for A, not B. A capture
+cleanup intent uses the birth workspace of its checked committed draft-source COPY destination, not that of the source
+draft. This does not infer the operation's original workspace. Usage requires cleanup journals to specify the exact
+active store root and allows only one cleanup journal per target, even if the COPY journal is absent. Global scope
+counts every checked canonical record and reports `unassignedOperationJournalBytes` as the subset with no checked
+artefact provenance (for example, a creation reservation without a committed artefact or a cleanup intent whose target
+journal is absent). The unassigned field is zero outside global scope. Unreadable, corrupt or contradictory evidence
+fails the report; it is not treated as unassigned.
 
 `checkedAppDataStateBytes` sums the exact logical bytes of checked canonical application data JSON, including operation
 receipts even after the last document is deleted. It counts each artefact's state once using the session and workspace
-of its checked headed manifest, not a current binding or later publisher. Backups and their stages do not contribute to
-this total. The command reports only the aggregate; it neither exposes application data nor grants access to it.
+from its publication history. Backups and their stages do not contribute to this total. The command reports only the
+aggregate; it neither exposes application data nor grants access to it.
 
 TUI mode shows the totals and exclusions. JSON and RPC modes send one `pi-artefacts:published-content-usage` custom
 message with `triggerTurn: false`. On success, its `details` and JSON `content` specify `schemaVersion: 1`, `ok: true`,
@@ -157,14 +157,11 @@ CREATE, COPY, CHECKOUT or reference ATTACH evidence and with installed draft met
 draft alone is not a contradiction. Draft evidence does not assign journal bytes. Outside editors do not take draft
 locks, and detected changes fail the report.
 
-The command reads the published inventory and canonical journal bytes together under the operations fence. It uses the
-existing namespace limits of 4,096 entries and 1 MiB per operation record by default. For artefacts with PUBLISH
-journals, it checks permanent allocations once per artefact, using the allocation reader's limits of 4,096 entries and 8
-KiB per claim. The report also caps allocation inspection at 4,096 entries across artefacts (or the operation entry
-limit when lower), including claims without journals and temporary staging files, even for narrower scopes. Application
-data discovery admits up to 4,096 directory entries, including scratch and unrelated names, and up to 128 canonical
-states across all origins. Each state is at most 256 KiB, plus up to 234 bytes for a first retirement with no live
-incarnation. Each discovered state needs a checked headed manifest and an existing application data lock, including
+The command reads the published inventory and canonical journal bytes together under the operations fence. It reads
+SQLite receipts in pages and checks each cleanup record against the configured byte limit (1 MiB by default).
+Application data discovery admits up to 4,096 directory entries, including scratch and unrelated names, and up to 128
+canonical states across all origins. Each state is at most 256 KiB, plus up to 234 bytes for a first retirement with no
+live incarnation. Each discovered state needs a checked published head and an existing application data lock, including
 outside a narrower scope. Only canonical state contributes bytes. The scan creates no state or locks and leaves scratch
 untouched. Discovery checks the directory pathname before and after enumeration. Supported writers do not replace the
 app-data directory, and the scan does not authenticate the enumeration handle. State reads, draft scans and bundle scans
@@ -300,20 +297,19 @@ record evidence replays; conflicting identity reuse fails. There is no expiry, g
 protection when histories are unavailable. Inspection reports history coverage as unknown. Receipts report the current
 snapshot revision and contain detached data.
 
-`retainPublished({ id, owner, ref })` checks the actual manifest member, publication operation, permanent claim,
-installed envelope metadata and local bundle seal. It derives the bundle from that member, including non-head versions.
-These bounded metadata checks use the existing default manifest, file and bundle budgets; they do not verify payload
-content or grant a published-read capability. Full content verification stays outside common commit locks.
+`retainPublished({ id, owner, ref })` checks the committed version in SQLite, the installed envelope metadata and the
+local bundle seal. It derives the library bundle from the selected version, including historical versions. The caller
+still needs to verify the payload outside the lock before using the content.
 
-`retainPendingPublication({ id, operation, ref, inventoryDigest, libraryBundleId })` checks the actual permanent claim
-without relocking it. Call it inside a fence-owned allocator callback, before bundle ensure or version installation.
-Release the fence and artefact locks before those content operations. Pending evidence protects uninstalled content
-conservatively after failure or restart; it never establishes publication.
+`retainPendingPublication({ id, operation, ref, inventoryDigest, libraryBundleId })` checks the version reservation in
+SQLite. A publisher retains the dependencies of the captured version before installing its bundle or content. The
+reference continues to protect those dependencies after failure or restart. Only a committed publication makes the
+version available to readers.
 
-`tombstoneUnretained(ref)` installs permanent version-only tombstones under the same fence. Manifest membership, durable
-records, active-use pins and pending publication protection block it. Tombstones reject later retention. Unknown target
-metadata fails closed. There is no physical deletion, library tombstone, force bypass, cleanup confirmation or operation
-retirement here.
+`tombstoneUnretained(ref)` installs permanent version-only tombstones under the same fence. Committed publications,
+durable records, active-use pins and pending publication protection block it. Tombstones reject later retention. Unknown
+target metadata fails closed. There is no physical deletion, library tombstone, force bypass, cleanup confirmation or
+operation retirement here.
 
 Defaults per snapshot are 4096 records, 8 MiB of UTF-8 JSON and 64 namespace entries, configurable through the
 constructor. Replacements reserve a sibling temporary-file slot even for existing snapshots. An empty namespace needs
@@ -323,7 +319,7 @@ cancellation after rename does not conceal it. No fsync, power-loss or privilege
 
 ## Lease-owned active uses
 
-`ActiveUses` in `src/storage/active-uses.ts` protects an exact published version and its manifest-derived bundle
+`ActiveUses` in `src/storage/active-uses.ts` protects an exact published version and its recorded library bundle
 dependency, including non-head versions. It uses a separate private `active-uses/pins.json` snapshot, not a sixth
 durable reference kind. Each record includes the checked storage identity, a stable unique pin ID and the raw runtime
 process-instance nonce. It also records the original lease device/inode as checked decimal strings, preserving native
@@ -351,12 +347,12 @@ belongs to the requested root. Native operation scopes and tracked child scopes 
 complete work to the originating lifetime, including detached descendants. An independently entered runtime establishes
 its own scope ownership.
 
-`use` registers the whole acquire/use/release lifecycle once with the incoming admission. Acquisition checks manifest
-membership, publication operation, permanent claim, installed envelope and bundle metadata under the same native
-`references.lock` fence as tombstones. It releases that fence before calling the bulk read/render/export callback.
-Metadata admission does not hash payloads or implement a reader, renderer or exporter. The callback promise and any
-registered child work drain before pin removal; removal also drains before the runtime lease can close. Cancellation
-does not skip removal. Uncommitted cleanup failure preserves pin evidence; failures preserve actual error causes.
+`use` registers the whole acquire/use/release lifecycle once with the incoming admission. Acquisition checks the
+publication receipt, installed envelope and bundle metadata under the same native `references.lock` fence as tombstones.
+It releases that fence before calling the bulk read/render/export callback. Metadata admission does not hash payloads or
+implement a reader, renderer or exporter. The callback promise and any registered child work drain before pin removal;
+removal also drains before the runtime lease can close. Cancellation does not skip removal. Uncommitted cleanup failure
+preserves pin evidence; failures preserve actual error causes.
 
 For storage protocol integration, `prepare(ref)` creates a private-branded runtime/store-bound capability, and
 `fenced(admission, callback)` exposes sequential scoped `acquire`, `release`, `inspect`, `reap` and `assertUnpinned`
@@ -397,11 +393,14 @@ consistency, not power-loss durability or protection against privileged local ta
 
 ## Publication operation inspection
 
-`Publications` in `src/storage/publications.ts` commits complete-file and associated-draft publications with a native
-operation lock, a permanent version allocation, sealed content, head CAS and a pending successor binding. The manifest
-replacement is the content commit point. One operation record retains the original admission, explicit `base_version`
-assertion, allocated result and optional checked registry outcome; manifests retain content facts and the scoped
-operation/digest/ref. No second receipt store is used.
+`Publications` in `src/storage/publications.ts` reserves a version number in SQLite before capturing files or an
+associated draft. The publisher installs the sealed content before committing the operation. The SQLite transaction
+checks the expected head and binding generation, then records the published version and its successor binding together.
+Readers can only select committed versions. An interrupted reservation can leave a gap in the version numbers.
+
+The operation record includes the original request, the explicit `base_version` assertion and the allocated result. Pi
+can record the successor binding after the transaction commits. The same operation record then stores the registry
+outcome.
 
 Supply an existing `StoreRoot` admission to the internal inspection methods:
 
@@ -415,22 +414,21 @@ const reconciled = await root.run((admission) => publications.reconcile(scope, o
 Inspection is scoped by storage identity, originating session and consumer, including inactive branch origins. It
 recovers actual committed content without caller files, captures or the current head. Internal `PublicationOperation`
 exposes that committed core even before a registry attempt exists; its optional public `PublicationReceipt` is
-constructed only from a validated registry outcome. The current invocation retains that outcome if journal replacement
-fails; later inspection reads the stored journal state. Normal publish replays keep the original core. Explicit
-reconciliation can complete interrupted records and advance registry outcomes through an optional synchronous
-`PublicationGate.record` protocol. That protocol must freshly check the original ancestry/session and complete expected
-successor binding, including feedback routing, immediately before recording; inspection alone grants no branch
-authority. The opt-in `PiPublicationRegistryAppend` provides a Pi append adapter, not automatic lifecycle or wiring;
-lifecycle ownership, authority projection and production wiring remain the caller's responsibility. Recorded means
-checked session-managed recording, not session-file flush.
+constructed only from a validated registry outcome. The current invocation retains that outcome if the database update
+fails. Later inspection reads the stored outcome. Normal publish replays keep the original core. Explicit reconciliation
+can complete interrupted records and advance registry outcomes through an optional synchronous `PublicationGate.record`
+protocol. That protocol must freshly check the original ancestry/session and complete expected successor binding,
+including feedback routing, immediately before recording; inspection alone grants no branch authority. The opt-in
+`PiPublicationRegistryAppend` provides a Pi append adapter, not automatic lifecycle or wiring; lifecycle ownership,
+authority projection and production wiring remain the caller's responsibility. Recorded means checked session-managed
+recording, not session-file flush.
 
 Admitted publications durably fail on head-CAS conflict (`conflict`) or irrecoverably missing, corrupt or mismatching
 captures after the capture checkpoint (`source_changed`). The same operation record stores the serialised failure
 result. Initial calls preserve their actual typed errors and causes; later publish replays throw
 `PublicationFailedError` containing the stored failure DTO. Inspection and `status: "failed"` listing return that same
-outcome without caller input or current branch authority. Manifest membership is checked first: an actual commit always
-wins over failure, cancellation or completion interruption. A failed outcome write preserves primary/secondary errors
-and does not claim durability.
+outcome without caller input or current branch authority. A committed receipt takes precedence over cancellation or an
+interrupted acknowledgement. A failed outcome write preserves primary/secondary errors and does not claim durability.
 
 Transient I/O, cancellation, temporary branch/runtime/generation ineligibility and configurable capacity leave admitted
 operations pending. Capture inspection preserves actual typed errors and causes; wrapped I/O remains transient, and
@@ -444,17 +442,13 @@ retries fail with `source_changed`; they never recollect editable content. Libra
 Original pending references remain conservatively retained even after a result; retirement and cleanup are not
 implemented.
 
-The common native `locks/operations.lock` fence serialises namespace admission and record replacement, not content
-capture. It reserves the authoritative record before any per-ID operation lock is created. A new draft reservation
-acquires its first collector's operation lock under that fence; existing operations wait for their lock only after
-releasing the fence. Collection and staging run outside the namespace fence. Missing queries also precheck under the
-common fence before per-ID acquisition. Schema, pre-admission authority and namespace-capacity rejection do not
-accumulate per-ID locks. Defaults are 4096 namespace entries and 1 MiB per record. Every operation reserves
-record/capture slots plus one shared atomic temporary-file slot; unknown entries and partial roots consume capacity and
-are preserved, never adopted. Exact committed or failed replay needs no new slot. Configure cooperating publishers and
-inspectors with the same `operationLimits`. Directory inspection is streaming and bounded; pages retain at most 101
-matching results and return at most 100. Cursors bind storage/session/consumer, status filter and the current listing
-generation. There is no persistent secondary index or implicit expiry.
+The native `locks/operations.lock` fence serialises admission and record replacement. For a fresh draft reservation, the
+first collector acquires the operation lock under that fence. Existing operations wait for their lock only after
+releasing the fence. Collection and staging run outside the namespace fence. Missing queries check for a record before
+acquiring a per-ID lock. Admission rejects occupied paths for the requested operation and preserves unrelated entries.
+The number of existing operations does not limit admission. Cooperating publishers and inspectors should use the same
+`operationLimits.recordBytes` for cleanup records (1 MiB by default). Publication pages return up to 100 results.
+Cursors bind the storage ID, session, consumer, status filter and current listing generation.
 
 ## Recoverable reference attachments
 
@@ -469,8 +463,7 @@ One schema-version-1 `attach` record in the existing operation namespace reserve
 origin, new workspace and fresh binding/generation/draft IDs before materialisation. It is also the committed binding
 record; there is no secondary binding index or receipt store. Identical scoped requests replay that record without
 recopying edited committed drafts. Changed semantics or workspace, and operation IDs already used by create or publish,
-conflict. Cooperating callers share the existing namespace limits and native fences. Publication inspection remains
-publication-only.
+conflict. Cooperating callers share the native fences. Publication inspection remains publication-only.
 
 The operation and reserved clone retain the exact published source and its library bundle in the existing reference
 ledger. `Drafts.cloneVersionReserved` requires a reserved ID, resumes only a complete owner/source-matching clone, and
@@ -528,7 +521,7 @@ document forms `.xhtml`, `.xht`, `.mhtml`, `.mht` and `.hta` are explicitly reje
 External editors do not participate in the native draft lock: this detects changes, not a transactional snapshot of
 arbitrary writers or a privileged-tamper sandbox. Complete-byte input guarantees remain separate. The complete-file
 publisher accepts collected bytes. Internal `Publications.publishDraft` checks the current binding's draft association,
-journals the selector and allocation before collection with the checked birth owner, and reuses sealed bytes on retry.
+records the selector, version reservation and checked birth owner before collection, and reuses sealed bytes on retry.
 Interrupted uncaptured draft retries fail closed without recollection. The public draft-source service/adapter and
 branch mutation orchestration remain pending. Draft creation syncs its new files/directories, but the retained-reference
 ledger's existing process-crash consistency does not provide a whole-store power-loss guarantee. Drafts do not invoke
@@ -553,11 +546,6 @@ same COPY operation ID from the originating session to resume the committed clea
 receipt was shown. A pending receipt includes the retry command. Cleanup does not remove the copied draft or append to
 the conversation.
 
-A fresh cleanup needs two operation slots (the record and its completion reserve) in addition to the shared staging
-slot. If the configured slot limit leaves no room, ask the host operator to increase it. An uncommitted attempt,
-including one with a staged intent, still requires fresh approval. A committed cleanup reuses its reserved slots and can
-resume when the namespace is at capacity.
-
 `CaptureCleanup` in `src/storage/capture-cleanup.ts` retires the retained payload of a committed draft-source COPY.
 Cleanup requires filesystem-reported birth times for the store root and every checked entry. On Linux, the current
 backend requires glibc's `libc.so.6` with the `statx` symbol, and `statx` must report `STATX_BTIME`. On macOS, the
@@ -572,11 +560,10 @@ The pending cleanup record, including its physical identities, must fit the conf
 larger custom file or path budgets, a COPY can succeed but cleanup planning can reject its proof as too large.
 
 Every pending cleanup record binds an empty private completion reserve named `<operation digest>.cleanup` before any
-payload removal. The reserve occupies the operation's second namespace slot even before intent is written, but is not a
-journal and does not affect publication cursors. Replay verifies the binding on the opened file and reconstructs the
-completion record after verifying payload removal. An interrupted write to the bound file can be retried without
-confirmation. These checks coordinate cooperating store writers; they do not isolate the store from privileged or
-non-cooperating writers.
+payload removal. The reserve is separate from the journal and does not affect publication cursors. Replay verifies the
+binding on the opened file and reconstructs the completion record after verifying payload removal. An interrupted write
+to the bound file can be retried without confirmation. These checks coordinate cooperating store writers; they do not
+isolate the store from privileged or non-cooperating writers.
 
 Before the pending record is committed, an exact initial stage still needs fresh approval. A reserve without an intent
 stage, or an incomplete or unrelated stage, is preserved and blocks that operation without removing any payload or
@@ -959,8 +946,8 @@ the original inert URL usable. Startup cancellation still drains owned viewer wo
 
 `startNodeInertPreview` in `src/server/node-inert-preview.ts` remains the lower-level starter. It takes an exact
 `VersionRef` and a narrow checked published reader. Earlier source is not exposed unless the caller also supplies a
-predecessor from the checked manifest and an admitted reader for its entry file. The following adapter checks each read
-but does not itself retain the version after startup; direct callers must own the pin and listener lifetime as the
+predecessor from the publication history and an admitted reader for its entry file. The following adapter checks each
+read but does not itself retain the version after startup; direct callers must own the pin and listener lifetime as the
 native runtime does:
 
 ```ts
@@ -975,15 +962,14 @@ const preview = await startNodeInertPreview(ref, {
 await preview.close();
 ```
 
-The reader must verify actual published manifest membership and snapshot bytes; drafts, selected-head substitution and
-arbitrary file reads are not valid adapters. The consumer requests one complete snapshot with an explicit 16 MiB byte
-limit, checking the complete immutable version metadata under the existing 200-file/16 MiB limits. Each member must
-match its exact metadata, byte length and digest. A different version, invalid metadata, truncation, missing or
-duplicate members and shared byte buffers fail closed before listening. The concrete `PublishedReads` adapter verifies
-the entire opening version and library bundle during startup, including unsupported members. The consumer detaches and
-checks all bytes before transforming the same snapshot. Only detached metadata, bounded escaped supported text and the
-static rendition are retained for the opening version. File selection within that version requires no further storage
-reads.
+The reader must verify the publication receipt and snapshot bytes. Drafts, selected-head substitution and arbitrary file
+reads are not valid adapters. The consumer requests one complete snapshot with an explicit 16 MiB byte limit, checking
+the complete immutable version metadata under the existing 200-file/16 MiB limits. Each member must match its exact
+metadata, byte length and digest. A different version, invalid metadata, truncation, missing or duplicate members and
+shared byte buffers fail closed before listening. The concrete `PublishedReads` adapter verifies the entire opening
+version and library bundle during startup, including unsupported members. The consumer detaches and checks all bytes
+before transforming the same snapshot. Only detached metadata, bounded escaped supported text and the static rendition
+are retained for the opening version. File selection within that version requires no further storage reads.
 
 The default URL still shows `index.html`. A labelled file navigation list uses ordinary keyboard-accessible links and
 marks the current file. Text HTML, CSS, JavaScript, Markdown, plain text, JSON and SVG members display only escaped
@@ -999,12 +985,12 @@ general limitations notice. A transform refusal is labelled and leaves exact sou
 corrupt checked reads still fail before listening. No last-good substitute is shown.
 
 For native opens by exact `version`, the runtime selects the greatest published version number below the opening version
-from the same checked manifest evidence used to acquire the opening pin. An allocation gap is not a publication. The
-earlier-source control is absent if no predecessor exists or the viewer was opened by `binding`. With JavaScript, a
-button reads earlier source inline. Without JavaScript, an ordinary link opens the earlier entry as escaped source on a
-separate page with no rendition. Both controls request only the earlier `index.html` on demand. The read checks current
-branch admission, pins the earlier publication during the read and verifies its snapshot before returning escaped
-source. A failed read reports that the source is unavailable without substituting another version.
+from the checked publication history. The lookup skips uncommitted reservations. The earlier-source control is absent if
+no predecessor exists or the viewer was opened by `binding`. With JavaScript, a button reads earlier source inline.
+Without JavaScript, an ordinary link opens the earlier entry as escaped source on a separate page with no rendition.
+Both controls request only the earlier `index.html` on demand. The read checks current branch admission, pins the
+earlier publication during the read and verifies its snapshot before returning escaped source. A failed read reports
+that the source is unavailable without substituting another version.
 
 Inline comparison uses the same source region and does not change the URL, history, selected file link or rendition.
 Returning to the opening version restores its selected file and reading position. File navigation, including Back and

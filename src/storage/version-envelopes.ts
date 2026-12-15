@@ -5,21 +5,22 @@ import type { CaptureInventory } from "../domain/capture-inventory.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, parseFileInputLimits } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
-import { decodeAllocationClaim, operationKeyDigest } from "../domain/storage-model.ts";
+import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { AllocationClaim, OperationKey } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import { errorCause, StorageIoError } from "./errors.ts";
 import { FileTreeDestination } from "./file-tree.ts";
 import type { FileTreeIo } from "./file-tree.ts";
 import type { LockScope } from "./kernel-lock.ts";
-import { ManagedDirectory, ManagedEntryLimitError } from "./managed-descendants.ts";
+import { ManagedDirectory } from "./managed-descendants.ts";
+import { acquireManagedLock } from "./managed-lock.ts";
+import { checkPermanentReferenceClaim } from "./retained-reference-metadata.ts";
 import { SealedCaptures, sealedCaptureInfo } from "./sealed-captures.ts";
 import type { SealedCaptureInfo } from "./sealed-captures.ts";
 import { byteDigest, mapDrained, readBounded, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
 import { checkTreeCancellation, requireSameFile, TreeVerificationError, verifySealedTree } from "./sealed-tree.ts";
 import type { TreeReadIo } from "./sealed-tree.ts";
 import type { StoreRoot } from "./store-root.ts";
-import { VERSION_ALLOCATION_LIMITS } from "./version-allocations.ts";
 import {
 	checkEnvelopeEvidence,
 	ENVELOPE_EVIDENCE_BYTES,
@@ -95,32 +96,6 @@ export type VersionEnvelopeInspection =
 	| { readonly status: "missing" }
 	| { readonly status: "intent" | "payload" | "installed"; readonly info: VersionInstallationInfo };
 
-async function versionsDirectory(root: StoreRoot, claim: AllocationClaim): Promise<ManagedDirectory> {
-	const ancestor = await ManagedDirectory.admit(root.path);
-	const artefacts = await ancestor.child(basename(root.paths.artefacts));
-	const artefact = await artefacts.child(claim.ref.artefactId);
-	return artefact.child("versions");
-}
-
-async function checkPermanentClaim(
-	root: StoreRoot,
-	claim: AllocationClaim,
-	scope: LockScope,
-	records: EnvelopeRecordReader,
-): Promise<void> {
-	const ancestor = await ManagedDirectory.admit(root.path);
-	const artefacts = await ancestor.child(basename(root.paths.artefacts));
-	const artefact = await artefacts.child(claim.ref.artefactId);
-	const allocations = await artefact.child("allocations");
-	const name = basename(root.allocationPath(claim.ref));
-	const record = await records.read(allocations, name, scope);
-	const stored = decodeAllocationClaim(record.value, root.identity.storageId, claim.ref);
-	await record.verify();
-	if (operationKeyDigest(stored.operation) !== operationKeyDigest(claim.operation)) {
-		throw new VersionEnvelopeError("mismatch", root.allocationPath(claim.ref));
-	}
-}
-
 function expectedEvidence(info: VersionPreparationInfo, claim: AllocationClaim): EnvelopeEvidence {
 	if (operationKeyDigest(info.operation) !== operationKeyDigest(claim.operation)) {
 		throw new VersionEnvelopeError("mismatch", info.directory);
@@ -175,8 +150,7 @@ export interface VersionEnvelopeDependencies {
 
 /**
  * The caller retains this store's lifetime admission and operation serialisation throughout.
- * Call prepare() outside global, binding and artefact commit locks. Call install() and inspect() only inside
- * VersionAllocations.run with the matching claim, after acquiring any required outer locks in order.
+ * Call prepare() outside global, binding and artefact commit locks. Installation and inspection acquire the artefact lock.
  * This component does not enter lifetime admission, acquire outer locks, publish versions or call fsync.
  * A crash after exclusive mkdir but before a complete intent.json leaves an ambiguous root. It is never adopted or removed.
  */
@@ -220,7 +194,7 @@ export class VersionEnvelopes {
 		if (data.byteLength > ENVELOPE_EVIDENCE_BYTES) {
 			throw new InputLimitError("canonicalBytes", ENVELOPE_EVIDENCE_BYTES, data.byteLength);
 		}
-		return scope.track(() => this.#install(source, claim, expected, data, scope));
+		return this.#withClaim(claim, scope, (versions, locked) => this.#install(source, versions, expected, data, locked));
 	}
 
 	inspect(capture: unknown, value: unknown, scope: LockScope): Promise<VersionEnvelopeInspection> {
@@ -229,9 +203,31 @@ export class VersionEnvelopes {
 		parseCaptureInventory(info.files, this.#limits);
 		const claim = envelopeClaim(value, this.#root.identity.storageId);
 		const expected = expectedEvidence(info, claim);
-		return scope.track(async () => {
-			await checkPermanentClaim(this.#root, claim, scope, this.#records);
-			return this.#inspect(await versionsDirectory(this.#root, claim), expected, scope);
+		return this.#withClaim(claim, scope, (versions, locked) => this.#inspect(versions, expected, locked));
+	}
+
+	#withClaim<Value>(
+		claim: AllocationClaim,
+		admission: LockScope,
+		use: (versions: ManagedDirectory, scope: LockScope) => Promise<Value>,
+	): Promise<Value> {
+		return this.#root.track(admission, async () => {
+			const { signal } = admission;
+			const path = this.#root.artefactPaths(claim.ref.artefactId).lock;
+			const lock = await acquireManagedLock(this.#root, path, signal ? { signal } : {});
+			return withClosedHandle(lock.native, () =>
+				lock.native.run(async (scope) => {
+					await lock.verify();
+					await checkPermanentReferenceClaim(this.#root, claim, scope);
+					const artefacts = this.#root.managedDirectory("artefacts");
+					const artefact = await artefacts.child(claim.ref.artefactId, true);
+					const versions = await artefact.child("versions", true);
+					const result = await use(versions, scope);
+					await versions.verify();
+					await lock.verify();
+					return result;
+				}, signal),
+			);
 		});
 	}
 
@@ -337,20 +333,14 @@ export class VersionEnvelopes {
 
 	async #install(
 		source: ManagedDirectory,
-		claim: AllocationClaim,
+		versions: ManagedDirectory,
 		expected: EnvelopeEvidence,
 		data: Readonly<Uint8Array>,
 		scope: LockScope,
 	): Promise<VersionInstallationInfo> {
-		await checkPermanentClaim(this.#root, claim, scope, this.#records);
-		const versions = await versionsDirectory(this.#root, claim);
-		const path = this.#root.versionPath(claim.ref);
+		const path = this.#root.versionPath(expected.ref);
 		let inspection = await this.#inspect(versions, expected, scope);
 		if (inspection.status === "missing") {
-			const entries = await versions.names(VERSION_ALLOCATION_LIMITS.entries);
-			if (entries.length === VERSION_ALLOCATION_LIMITS.entries) {
-				throw new ManagedEntryLimitError(versions.path);
-			}
 			// Never rename onto this root: Node rename can replace an existing empty directory.
 			await Promise.try(() => this.#writer.createEnvelope(path)).catch((error: unknown) => {
 				if (hasFileErrorCode(error, "EEXIST")) {
@@ -358,13 +348,13 @@ export class VersionEnvelopes {
 				}
 				throw new StorageIoError(path, errorCause(error));
 			});
-			const directory = await versions.child(String(claim.ref.version));
+			const directory = await versions.child(String(expected.ref.version));
 			await this.#writeEvidence(directory, "intent.json", data, scope);
 			inspection = await this.#inspect(versions, expected, scope);
 		}
 		if (inspection.status === "intent") {
 			await verifySealedTree(source, expected.files, this.#limits, scope.signal, this.#payloadRead);
-			const directory = await versions.child(String(claim.ref.version));
+			const directory = await versions.child(String(expected.ref.version));
 			const names = await directory.names(4);
 			if (names.length !== 1 || names[0] !== "intent.json") {
 				throw new VersionEnvelopeError("ambiguous", path);
@@ -374,7 +364,7 @@ export class VersionEnvelopes {
 			inspection = await this.#inspect(versions, expected, scope);
 		}
 		if (inspection.status === "payload") {
-			const directory = await versions.child(String(claim.ref.version));
+			const directory = await versions.child(String(expected.ref.version));
 			await this.#writeEvidence(directory, "installed.json", data, scope);
 			inspection = await this.#inspect(versions, expected, scope);
 		}

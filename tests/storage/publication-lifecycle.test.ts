@@ -3,31 +3,13 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 
 import { ownPublication } from "../../src/domain/publication.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { ForeignRuntimeAdmissionError, LeaseClosedError } from "../../src/storage/errors.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
+import { observePublications } from "./publication-evidence.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
-
-function blockingStage(enter: () => void, release: Promise<void>): AtomicFileIo {
-	return {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			return {
-				...handle,
-				close: async () => {
-					await handle.close();
-					enter();
-					await release;
-				},
-			};
-		},
-	};
-}
 
 describe("publication lifetime admission", () => {
 	it("owns raw mutable bytes synchronously before an operation-lock queue", async () => {
@@ -71,7 +53,13 @@ describe("publication lifetime admission", () => {
 			const release = Promise.withResolvers<void>();
 			const input = publicationInput();
 			const gate = new PublicationProtocol();
-			const publisher = new Publications(root, gate, { manifestIo: blockingStage(entered.resolve, release.promise) });
+			observePublications(root, {
+				beforeCommit: () => {
+					entered.resolve();
+					return release.promise;
+				},
+			});
+			const publisher = new Publications(root, gate);
 			const pending = root.run((scope) => {
 				void publisher.publish(input, scope);
 				return Promise.resolve("callback returned");

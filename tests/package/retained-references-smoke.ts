@@ -2,133 +2,81 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
-import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
-import { OwnedFiles } from "../../src/domain/owned-files.ts";
-import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
+import { newOperationId } from "../../src/api/identifiers.ts";
+import { PublicationConflictError } from "../../src/domain/publication.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
-import { LibraryBundles, libraryBundleInfo } from "../../src/storage/library-bundles.ts";
+import { Publications } from "../../src/storage/publications.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
-import { SealedCaptures, sealedCaptureInfo } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
-import { VersionEnvelopes } from "../../src/storage/version-envelopes.ts";
+import { packedPublication } from "./publication-fixture.ts";
 
 const [directory] = process.argv.slice(2);
-const artefact = parseIdentifier("artefact", "artefact_11111111-1111-4111-8111-111111111111");
-const binding = parseIdentifier("binding", "binding_11111111-1111-4111-8111-111111111111");
-const generation = parseIdentifier("generation", "generation_11111111-1111-4111-8111-111111111111");
-if (directory === undefined || !artefact.ok || !binding.ok || !generation.ok) {
-	throw new Error("Expected temporary storage and valid fixture identifiers");
+if (directory === undefined) {
+	throw new Error("Expected a temporary storage directory");
 }
+const { initial, input } = packedPublication("offline");
 const root = await StoreRoot.open(join(directory, "references"));
 try {
+	let current = initial;
+	const publisher = new Publications(root, {
+		eligible: () => true,
+		validate: () => current,
+		consume: (_origin, result) => {
+			current = result.successorBinding;
+		},
+	});
+	const ledger = new RetainedReferences(root);
 	await root.run(async (admission) => {
-		const operation = {
-			storageId: root.identity.storageId,
-			sessionId: "packed",
-			consumerId: "smoke",
-			operationId: newOperationId(),
-		};
-		const operationLock = await root.locks.acquire(root.operationPaths(operation).lock);
-		try {
-			await operationLock.run(async () => {
-				const ledger = new RetainedReferences(root);
-				const allocations = new VersionAllocations(root);
-				const envelopes = new VersionEnvelopes(root);
-				const capture = await new SealedCaptures(root).create(
-					operation,
-					[{ path: "index.html", content: { kind: "utf8", text: "offline" } }],
-					admission,
-				);
-				const inventory = sealedCaptureInfo(capture);
-				const prepared = await envelopes.prepare(capture, admission);
-				const libraries = [{ path: "runtime.js", content: { kind: "utf8", text: "runtime" } }];
-				const libraryBundleId = parseCaptureInventory(OwnedFiles.inventoryOf(new OwnedFiles(libraries))).digest;
-				const pending = await ledger.run(admission, (fence, scope) =>
-					allocations.run(artefact.value, operation, scope, (claim) =>
-						fence.retainPendingPublication({
-							id: "pending",
-							operation,
-							ref: claim.ref,
-							inventoryDigest: inventory.digest,
-							libraryBundleId,
-						}),
-					),
-				);
-				assert.equal(
-					libraryBundleInfo(await new LibraryBundles(root).ensure(libraries, admission)).id,
-					libraryBundleId,
-				);
-				const installed = await allocations.run(artefact.value, operation, admission, (claim, _paths, scope) =>
-					envelopes.install(prepared, claim, scope),
-				);
-				const { ref } = installed;
-				await ledger.run(admission, (fence, scope) =>
-					allocations.run(artefact.value, operation, scope, async (_claim, paths) => {
-						const manifest = decodeArtefactManifest(
-							{
-								schemaVersion: 1,
-								storageId: root.identity.storageId,
-								id: artefact.value,
-								revision: 1,
-								format: "html",
-								title: "Packed",
-								description: "Offline smoke",
-								workspaceId: "packed",
-								sessionId: "packed",
-								head: ref,
-								versions: [
-									{
-										ref,
-										title: "Packed",
-										versionDescription: "First",
-										createdAt: "2026-07-01T00:00:00.000Z",
-										sha256: inventory.digest,
-										files: installed.files.map(({ path, bytes, sha256 }) => ({
-											path,
-											bytes,
-											sha256,
-											mediaType: "text/html",
-										})),
-										libraryBundleId,
-									},
-								],
-								publications: [
-									{
-										operation,
-										requestDigest: "a".repeat(64),
-										ref,
-									},
-								],
-							},
-							root.identity.storageId,
-							artefact.value,
-						);
-						await replaceAtomicText(paths.directory, "manifest.json", JSON.stringify(manifest));
-						const receipt = await fence.retainPublished({
-							id: "history",
-							owner: {
-								kind: "history",
-								sessionId: "packed",
-								bindingId: binding.value,
-								generation: generation.value,
-								recordId: "packed-record",
-							},
-							ref,
-						});
-						assert.equal(receipt.record.target.libraryBundleId, pending.record.target.libraryBundleId);
-					}),
-				);
-				const unusedOperation = { ...operation, operationId: newOperationId() };
-				await ledger.run(admission, (fence, scope) =>
-					allocations.run(artefact.value, unusedOperation, scope, (claim) => fence.tombstoneUnretained(claim.ref)),
-				);
+		const { version } = await publisher.publish(input, admission);
+		const { ref } = version;
+		const database = root.publications(admission);
+		assert.deepStrictEqual(await database.head(initial.artefactId), version);
+		await ledger.run(admission, async (fence) => {
+			const {
+				records: [pending],
+			} = await fence.inspect();
+			assert.ok(pending);
+			const receipt = await fence.retainPublished({
+				id: "history",
+				owner: {
+					kind: "history",
+					sessionId: "packed",
+					bindingId: initial.id,
+					generation: initial.generation,
+					recordId: "packed-record",
+				},
+				ref,
 			});
-		} finally {
-			await operationLock.close();
-		}
+			assert.equal(receipt.record.target.libraryBundleId, pending.target.libraryBundleId);
+			assert.equal(receipt.record.target.libraryBundleId, input.bundle.digest);
+		});
+	});
+	const stale = {
+		...input,
+		operationId: newOperationId(),
+		origin: { ...input.origin, bindingGeneration: current.generation },
+		request: { ...input.request, expectedBindingGeneration: current.generation },
+	};
+	await assert.rejects(
+		root.run((scope) => publisher.publish(stale, scope)),
+		new PublicationConflictError("head"),
+	);
+	await root.run(async (admission) => {
+		const database = root.publications(admission);
+		const unused = { artefactId: initial.artefactId, version: 2 };
+		const claim = await database.claim(unused);
+		assert.deepStrictEqual(claim, {
+			schemaVersion: 1,
+			ref: unused,
+			operation: {
+				storageId: root.identity.storageId,
+				sessionId: stale.origin.sessionId,
+				consumerId: stale.origin.consumerId,
+				operationId: stale.operationId,
+			},
+		});
+		assert.equal(await database.publishedReference(unused), undefined);
+		await ledger.run(admission, (fence) => fence.tombstoneUnretained(unused));
 	});
 } finally {
 	await root.close();
@@ -139,7 +87,7 @@ try {
 		new RetainedReferences(restarted).run(scope, (fence) => fence.inspect()),
 	);
 	assert.equal(snapshot.revision, 2);
-	assert.deepStrictEqual(snapshot.tombstones, { revision: 1, refs: [{ artefactId: artefact.value, version: 2 }] });
+	assert.deepStrictEqual(snapshot.tombstones, { revision: 1, refs: [{ artefactId: initial.artefactId, version: 2 }] });
 	const [reference] = snapshot.records;
 	if (!reference) {
 		throw new Error("Expected smoke publication reference");

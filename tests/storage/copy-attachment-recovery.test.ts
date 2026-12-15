@@ -10,13 +10,11 @@ import {
 } from "../../src/domain/copy-attachment.ts";
 import { DraftConflictError } from "../../src/domain/draft.ts";
 import { ReferenceConflictError } from "../../src/domain/retained-reference.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { commitRenameFault, commitStage, interruptedReservation } from "./binding-create-fixtures.ts";
+import { commitReplyFault, observeAttachments, interruptAttachment } from "./attachment-evidence.ts";
 import { copyGate, copyInput, copyRecord, rejectNamespaceLocks } from "./copy-attachment-fixtures.ts";
 import { attachmentSource } from "./reference-attachment-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -62,11 +60,10 @@ describe("copy attachment recovery", () => {
 		await withReferenceStore(async (root) => {
 			const source = await attachmentSource(root);
 			const input = copyInput(source.first.version.ref);
-			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, copyGate(), { recordIo: interruptedReservation() }).attach(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const interrupted = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope))).rejects.toBe(
+				interrupted,
+			);
 			const record = await copyRecord(root, input);
 			const drafts = new Drafts(root);
 			const allocated = { id: record.result.binding.draft.id, owner: copyAttachmentOwner(record) };
@@ -96,11 +93,10 @@ describe("copy attachment recovery", () => {
 		await withReferenceStore(async (root) => {
 			const source = await attachmentSource(root);
 			const input = copyInput(source.first.version.ref);
-			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, copyGate(), { recordIo: interruptedReservation() }).attach(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const interrupted = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope))).rejects.toBe(
+				interrupted,
+			);
 			const record = await copyRecord(root, input);
 			expect({ state: record.state, drafts: await readdir(root.paths.drafts) }).toStrictEqual({
 				state: "reserved",
@@ -127,17 +123,17 @@ describe("copy attachment recovery", () => {
 				const abort = new AbortController();
 				const staged = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
-				const pending = root.run(
-					(scope) =>
-						new CopyAttachments(root, gate, { recordIo: commitStage(staged.resolve, release.promise) }).attach(
-							input,
-							scope,
-						),
-					abort.signal,
-				);
+				observeAttachments(root, {
+					beforeCommit: () => {
+						staged.resolve();
+						return release.promise;
+					},
+				});
+				const pending = root.run((scope) => new CopyAttachments(root, gate).attach(input, scope), abort.signal);
 				void Promise.allSettled([pending]);
 				await staged.promise;
 				const record = await copyRecord(root, input);
+				const cancelled = new Error("Before binding commit");
 				const changes = {
 					ancestry: () => {
 						gate.anchor = "other";
@@ -146,12 +142,18 @@ describe("copy attachment recovery", () => {
 						gate.active = false;
 					},
 					cancelled: () => {
-						abort.abort(new Error("Before binding commit"));
+						abort.abort(cancelled);
 					},
 				};
 				changes[fault]();
 				release.resolve();
-				await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+				await expect(pending).rejects.toStrictEqual(
+					{
+						ancestry: new CopyAttachmentConflictError("origin"),
+						lifetime: new CopyAttachmentConflictError("origin"),
+						cancelled,
+					}[fault],
+				);
 				expect({ record: await copyRecord(root, input), consumed: gate.consumed }).toStrictEqual({
 					record,
 					consumed: [],
@@ -170,22 +172,19 @@ describe("copy attachment recovery", () => {
 	);
 
 	it.each(["throw", "cancel", "cancel-and-throw"] as const)(
-		"returns actual commit after rename reports %s",
+		"recovers a committed attachment after %s",
 		async (fault) => {
 			await withReferenceStore(async (root) => {
 				const source = await attachmentSource(root);
 				const input = copyInput(source.first.version.ref);
 				const gate = copyGate();
 				const abort = new AbortController();
-				const result = await root.run(
-					(scope) =>
-						new CopyAttachments(root, gate, {
-							rename: commitRenameFault(fault, () => {
-								abort.abort(new Error("After commit"));
-							}),
-						}).attach(input, scope),
-					abort.signal,
-				);
+				observeAttachments(root, {
+					afterCommit: commitReplyFault(fault, () => {
+						abort.abort(new Error("After commit"));
+					}),
+				});
+				const result = await root.run((scope) => new CopyAttachments(root, gate).attach(input, scope), abort.signal);
 				const record = await copyRecord(root, input);
 				expect({ state: record.state, result: record.result, consumed: gate.consumed }).toStrictEqual({
 					state: "committed",
@@ -201,22 +200,18 @@ describe("copy attachment recovery", () => {
 			const source = await attachmentSource(root);
 			const input = copyInput(source.first.version.ref);
 			let closing = Promise.resolve();
+			observeAttachments(root, {
+				afterCommit: () => {
+					closing = root.close();
+				},
+			});
 			const result = await root.run((scope) =>
-				new CopyAttachments(
-					root,
-					{
-						validate: () => true,
-						consume: () => {
-							throw poisonedNativeError();
-						},
+				new CopyAttachments(root, {
+					validate: () => true,
+					consume: () => {
+						throw poisonedNativeError();
 					},
-					{
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							closing = root.close();
-						},
-					},
-				).attach(input, scope),
+				}).attach(input, scope),
 			);
 			await closing;
 			const reopened = await StoreRoot.open(root.path);
@@ -261,11 +256,10 @@ describe("copy attachment recovery", () => {
 		await withReferenceStore(async (root) => {
 			const source = await attachmentSource(root);
 			const input = copyInput(source.first.version.ref);
-			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, copyGate(), { recordIo: interruptedReservation() }).attach(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const interrupted = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope))).rejects.toBe(
+				interrupted,
+			);
 			const record = await copyRecord(root, input);
 			const failure = poisonedNativeError();
 			await expect(
@@ -287,11 +281,8 @@ describe("copy attachment recovery", () => {
 			const source = await attachmentSource(root);
 			const input = copyInput(source.first.version.ref);
 			const gate = copyGate();
-			await expect(
-				root.run((scope) =>
-					new CopyAttachments(root, gate, { recordIo: interruptedReservation() }).attach(input, scope),
-				),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const interrupted = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => new CopyAttachments(root, gate).attach(input, scope))).rejects.toBe(interrupted);
 			gate.anchor = "other";
 			await expect(
 				root.run((scope) =>

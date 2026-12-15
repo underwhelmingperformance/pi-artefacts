@@ -1,6 +1,5 @@
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { FileInfo, VersionInfo } from "../../src/api/types.ts";
-import type { PublicationEvidence } from "../../src/domain/storage-model.ts";
 
 function identifier<Kind extends "artefact" | "binding" | "generation" | "operation">(kind: Kind) {
 	const result = parseIdentifier(kind, `${kind}_11111111-1111-4111-8111-111111111111`);
@@ -28,42 +27,15 @@ export const binding = {
 	generation: identifier("generation"),
 	feedback: { kind: "pi" as const, sessionId: "session", bindingId: identifier("binding") },
 };
-export const emptyManifest = {
-	schemaVersion: 1,
-	storageId: identity.storageId,
-	id: identifier("artefact"),
-	revision: 0,
-	format: "html",
-	title: "Title",
-	description: "Description",
-	workspaceId: "workspace",
-	sessionId: "session",
-	versions: [],
-	publications: [],
-};
 
-export function publishedManifest() {
+export function publishedVersion() {
 	return {
-		...emptyManifest,
-		revision: 1,
-		head: { ...allocation.ref },
-		versions: [
-			{
-				ref: { ...allocation.ref },
-				title: "Title",
-				versionDescription: "First publication",
-				createdAt: "2026-07-01T00:00:00.000Z",
-				sha256: "a".repeat(64),
-				files: [{ path: "index.html", mediaType: "text/html", bytes: 10, sha256: "b".repeat(64) }] satisfies [FileInfo],
-				libraryBundleId: "c".repeat(64),
-			},
-		] satisfies [VersionInfo],
-		publications: [
-			{
-				operation: { ...operation },
-				requestDigest: "d".repeat(64),
-				ref: { ...allocation.ref },
-			},
-		] satisfies [PublicationEvidence],
-	};
+		ref: { ...allocation.ref },
+		title: "Title",
+		versionDescription: "First publication",
+		createdAt: "2026-07-01T00:00:00.000Z",
+		sha256: "a".repeat(64),
+		files: [{ path: "index.html", mediaType: "text/html", bytes: 10, sha256: "b".repeat(64) }] satisfies [FileInfo],
+		libraryBundleId: "c".repeat(64),
+	} satisfies VersionInfo;
 }

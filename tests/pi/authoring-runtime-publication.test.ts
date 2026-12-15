@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { constants } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -9,27 +8,30 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { PublicationReceipt } from "../../src/api/types.ts";
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { DraftDirectoryLimitError } from "../../src/domain/draft.ts";
-import { OwnedFiles } from "../../src/domain/owned-files.ts";
+import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-files.ts";
 import {
 	decodePublicationRecord,
 	PublicationConflictError,
 	publicationRecordId,
 } from "../../src/domain/publication.ts";
-import { DEFAULT_STORAGE_MODEL_LIMITS } from "../../src/domain/storage-model.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE, bindingMutationRecordId } from "../../src/pi/binding-mutation-registry.ts";
 import { PUBLICATION_REFERENCE_TYPE } from "../../src/pi/publication-registry.ts";
-import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
+import {
+	AuthoringAdmissionError,
+	AuthoringCallCancelledError,
+	AuthoringService,
+} from "../../src/service/authoring-service.ts";
 import type { AuthoringContext } from "../../src/service/authoring-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
-import { LockCancelledError } from "../../src/storage/errors.ts";
+import { errorCause, LockCancelledError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
+import { observePublications } from "../storage/publication-evidence.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
 
@@ -305,28 +307,11 @@ async function verifyPublicationDrainage(mode: "cancel" | "shutdown") {
 async function verifyStalePublicationNavigation() {
 	const entered = Promise.withResolvers<void>();
 	const release = barrier();
-	let blocked = false;
-	const { host, client, created } = await fixture({
-		create: {
-			publication: {
-				manifestIo: {
-					...nodeAtomicFileIo,
-					open: async (path, flags, mode) => {
-						const handle = await nodeAtomicFileIo.open(path, flags, mode);
-						return {
-							...handle,
-							close: async () => {
-								await handle.close();
-								if (!blocked) {
-									blocked = true;
-									entered.resolve();
-									await release.promise;
-								}
-							},
-						};
-					},
-				},
-			},
+	const { host, client, created, root } = await fixture();
+	observePublications(root, {
+		beforeCommit: () => {
+			entered.resolve();
+			return release.promise;
 		},
 	});
 	const manager = host.runtime.session.sessionManager;
@@ -338,27 +323,23 @@ async function verifyStalePublicationNavigation() {
 	await entered.promise;
 	manager.branch(earlier.id);
 	release.resolve();
-	await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+	await expect(pending).rejects.toStrictEqual(new PublicationConflictError("generation"));
 	expect(() => client.publish(filesRequest(created.binding), { operationId: newOperationId() })).toThrow(
 		AuthoringAdmissionError,
 	);
 	expect(host.appendCalls).toHaveLength(1);
 }
 
-async function verifyRenameCommitment(fault: "throw" | "cancel") {
+async function verifyCommitment(fault: "throw" | "cancel") {
 	const controller = new AbortController();
-	const { client, created } = await fixture({
-		create: {
-			publication: {
-				rename: (from, to) => {
-					nodeAtomicMetadataIo.rename(from, to);
-					if (fault === "cancel") {
-						controller.abort();
-					} else {
-						throw new Error("Committed rename reported failure");
-					}
-				},
-			},
+	const { client, created, root } = await fixture();
+	observePublications(root, {
+		afterCommit: () => {
+			if (fault === "cancel") {
+				controller.abort();
+				return;
+			}
+			throw new Error("Commit reply lost");
 		},
 	});
 	const receipt = await client.publish(filesRequest(created.binding), {
@@ -464,28 +445,15 @@ async function verifyCanonicalPredecessor(branch: "active" | "inactive" | "aband
 }
 
 async function verifyNoPostCommitReopen(kind: "files" | "draft") {
-	let committed = false;
-	const forbiddenReads: string[] = [];
-	const io = {
-		...nodeAtomicFileIo,
-		open: (path: string, flags: number, mode?: number) => {
-			if (committed && (flags & constants.O_WRONLY) === 0) {
-				forbiddenReads.push(path);
+	const { client, created, draft, root } = await fixture();
+	const beforeRead = vi.fn<() => void>();
+	observePublications(root, {
+		beforeRead,
+		afterCommit: () => {
+			beforeRead.mockClear();
+			beforeRead.mockImplementation(() => {
 				throw new Error("Post-commit operation read is unavailable");
-			}
-			return nodeAtomicFileIo.open(path, flags, mode);
-		},
-	};
-	const { client, created, draft } = await fixture({
-		create: {
-			recordIo: io,
-			publication: {
-				recordIo: io,
-				rename: (from, to) => {
-					nodeAtomicMetadataIo.rename(from, to);
-					committed = true;
-				},
-			},
+			});
 		},
 	});
 	const receipt = await client.publish(
@@ -495,7 +463,7 @@ async function verifyNoPostCommitReopen(kind: "files" | "draft") {
 		},
 		{ operationId: newOperationId() },
 	);
-	expect({ registry: receipt.registry, forbiddenReads }).toStrictEqual({
+	expect({ registry: receipt.registry, forbiddenReads: beforeRead.mock.calls }).toStrictEqual({
 		registry: { status: "recorded", recordId: receipt.registry.recordId, persistence: "session-managed" },
 		forbiddenReads: [],
 	});
@@ -557,33 +525,18 @@ async function verifyPostCommitNativeFailure(failure: "child" | "release") {
 }
 
 async function verifySealedDraftReconciliation() {
-	let io = nodeAtomicFileIo;
-	const { host, client, created, draft } = await fixture({
-		create: {
-			publication: {
-				recordIo: {
-					...nodeAtomicFileIo,
-					rename: (from, to) => io.rename(from, to),
-				},
-			},
+	const { host, client, created, draft, root } = await fixture();
+	const interrupted = new Error("Capture reply lost");
+	const restore = observePublications(root, {
+		afterCapture: () => {
+			restore();
+			throw interrupted;
 		},
 	});
-	let writes = 0;
-	io = {
-		...nodeAtomicFileIo,
-		rename: async (from, to) => {
-			await nodeAtomicFileIo.rename(from, to);
-			writes += 1;
-			if (writes === 2) {
-				throw new Error("Captured reservation reported failure");
-			}
-		},
-	};
 	const operationId = newOperationId();
 	const request = { ...filesRequest(created.binding), source: { kind: "draft", draftId: draft.id } };
 	await writeFile(join(draft.directory, draft.entryFile), "<h1>Reserved source</h1>");
-	await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
-	io = nodeAtomicFileIo;
+	await expect(client.publish(request, { operationId })).rejects.toBe(interrupted);
 	const pending = await client.operation(operationId);
 	assert.ok(pending.kind === "publish" && pending.status === "pending");
 	expect({ phase: pending.phase, appends: host.appendCalls.length }).toStrictEqual({ phase: "capturing", appends: 1 });
@@ -678,6 +631,17 @@ async function verifyOriginalBundleReplay(kind: "files" | "draft", catalogue: "c
 	expect(loads).toBe(1);
 }
 
+function interruptPublication(root: StoreRoot) {
+	const failure = new Error("Publication interrupted before commit");
+	const restore = observePublications(root, {
+		beforeCommit: () => {
+			restore();
+			throw failure;
+		},
+	});
+	return failure;
+}
+
 async function verifyOriginalBundleRecovery(
 	kind: "files" | "draft",
 	catalogue: "changed" | "failed",
@@ -689,7 +653,7 @@ async function verifyOriginalBundleRecovery(
 		files: new OwnedFiles([{ path: "changed.js", content: { kind: "utf8", text: "Changed catalogue" } }]),
 	};
 	let loads = 0;
-	let interrupt = true;
+
 	const failure = new Error("Current catalogue failed");
 	const { host, root, client, created, draft } = await fixture({
 		create: {
@@ -703,33 +667,17 @@ async function verifyOriginalBundleRecovery(
 				}
 				return Promise.resolve(changed);
 			},
-			publication: {
-				manifestIo: {
-					...nodeAtomicFileIo,
-					open: async (path, flags, mode) => {
-						const handle = await nodeAtomicFileIo.open(path, flags, mode);
-						return {
-							...handle,
-							close: async () => {
-								await handle.close();
-								if (interrupt) {
-									interrupt = false;
-									throw new Error("Manifest staging interrupted");
-								}
-							},
-						};
-					},
-				},
-			},
 		},
 	});
+	const interrupted = interruptPublication(root);
+
 	await writeFile(join(draft.directory, draft.entryFile), "<h1>Sealed original</h1>");
 	const operationId = newOperationId();
 	const request = {
 		...filesRequest(created.binding),
 		source: kind === "draft" ? { kind, draftId: draft.id } : filesRequest(created.binding).source,
 	};
-	await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+	await expect(client.publish(request, { operationId })).rejects.toBe(interrupted);
 	const pending = await client.operation(operationId);
 	assert.ok(pending.status === "pending" && pending.kind === "publish");
 	await writeFile(join(draft.directory, draft.entryFile), "<h1>Do not recapture</h1>");
@@ -769,7 +717,7 @@ async function verifyUnavailableOriginalBundle(kind: "files" | "draft", catalogu
 	};
 	const failure = new Error("Current catalogue failed");
 	let loads = 0;
-	let interrupt = true;
+
 	const { host, root, client, created, draft } = await fixture({
 		create: {
 			loadLibraries: () => {
@@ -782,32 +730,16 @@ async function verifyUnavailableOriginalBundle(kind: "files" | "draft", catalogu
 				}
 				return Promise.resolve(changed);
 			},
-			publication: {
-				manifestIo: {
-					...nodeAtomicFileIo,
-					open: async (path, flags, mode) => {
-						const handle = await nodeAtomicFileIo.open(path, flags, mode);
-						return {
-							...handle,
-							close: async () => {
-								await handle.close();
-								if (interrupt) {
-									interrupt = false;
-									throw new Error("Manifest staging interrupted");
-								}
-							},
-						};
-					},
-				},
-			},
 		},
 	});
+	const interrupted = interruptPublication(root);
+
 	const operationId = newOperationId();
 	const request = {
 		...filesRequest(created.binding),
 		source: kind === "draft" ? { kind, draftId: draft.id } : filesRequest(created.binding).source,
 	};
-	await expect(client.publish(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+	await expect(client.publish(request, { operationId })).rejects.toBe(interrupted);
 	const bundleId = parseCaptureInventory(OwnedFiles.inventoryOf(original.files)).digest;
 	await rm(join(root.paths.libraries, bundleId), { recursive: true });
 	const before = await client.operation(operationId);
@@ -1019,7 +951,7 @@ async function verifyRecordedReplayDuringBranchAdvance() {
 
 async function verifyFingerprintBudgetFallback() {
 	const { client, root, created } = await fixture({
-		store: { modelLimits: { ...DEFAULT_STORAGE_MODEL_LIMITS, files: 1601 } },
+		store: { modelLimits: { ...DEFAULT_FILE_INPUT_LIMITS, files: 1601 } },
 	});
 	const request = filesRequest(created.binding);
 	const operationId = newOperationId();
@@ -1034,22 +966,12 @@ async function verifyFingerprintBudgetFallback() {
 	await expect(client.publish(expanded, { operationId })).rejects.toBeInstanceOf(LibraryBundleEvidenceError);
 }
 
-async function verifyRecordedIncompleteJournal() {
-	let writes = 0;
-	const { client, root, created, host } = await fixture({
-		create: {
-			publication: {
-				recordIo: {
-					...nodeAtomicFileIo,
-					rename: async (from, to) => {
-						writes += 1;
-						if (writes === 3) {
-							throw new Error("Interrupted completion before journal rename");
-						}
-						await nodeAtomicFileIo.rename(from, to);
-					},
-				},
-			},
+async function verifyRecordedLostReply() {
+	const { client, root, created, host } = await fixture();
+	const restore = observePublications(root, {
+		afterCommit: () => {
+			restore();
+			throw new Error("Commit reply lost");
 		},
 	});
 	const request = filesRequest(created.binding);
@@ -1060,21 +982,20 @@ async function verifyRecordedIncompleteJournal() {
 		consumerId: "publication-consumer",
 		operationId,
 	};
-	const readJournal = async () => {
-		const raw: unknown = JSON.parse(await readFile(root.operationPaths(key).record, "utf8"));
-		return decodePublicationRecord(raw, key, root.modelLimits);
-	};
+	const stored = new CatalogueReceipt(root, key);
 	const receipt = await client.publish(request, { operationId });
-	const before = await readJournal();
-	expect(receipt.registry.status).toBe("recorded");
-	expect(before.state).toBe("capturing");
+	const before = decodePublicationRecord(stored.read(), key, root.modelLimits);
+	expect({ status: receipt.registry.status, state: before.state }).toStrictEqual({
+		status: "recorded",
+		state: "committed",
+	});
 	const appends = structuredClone(host.appendCalls);
 	const replay = await client.publish(request, { operationId });
-	expect({ replay, journal: await readJournal(), appends: host.appendCalls }).toStrictEqual({
-		replay: receipt,
-		journal: { ...before, state: "committed" },
-		appends,
-	});
+	expect({
+		replay,
+		stored: decodePublicationRecord(stored.read(), key, root.modelLimits),
+		appends: host.appendCalls,
+	}).toStrictEqual({ replay: receipt, stored: before, appends });
 }
 
 async function verifyUnrecordedBundleFallback() {
@@ -1121,6 +1042,30 @@ describe("native Pi authoring publication", () => {
 		vi.restoreAllMocks();
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
 	});
+
+	it.each([new Error("Cancelled"), "Cancelled"])(
+		"reports caller cancellation before approving a resumed publication with reason %s",
+		async (reason) => {
+			const { client, created, root } = await fixture();
+			const operationId = newOperationId();
+			const failure = interruptPublication(root);
+			await expect(client.publish(filesRequest(created.binding), { operationId })).rejects.toBe(failure);
+
+			const caller = new AbortController();
+			const restore = observePublications(root, {
+				beforeCommit: () => {
+					caller.abort(reason);
+				},
+			});
+			const [result] = await Promise.allSettled([client.reconcile(operationId, { signal: caller.signal })]);
+			restore();
+			assert.equal(result?.status, "rejected");
+			assert.ok(result.reason instanceof AuthoringCallCancelledError);
+			expect(result.reason.cause).toStrictEqual(errorCause(reason));
+			const retry = await client.reconcile(operationId);
+			expect(retry.status).toBe("committed");
+		},
+	);
 
 	it.each(["files", "draft"] as const)(
 		"publishes %s through a verified Pi reference and preserves its original replay origin",
@@ -1176,12 +1121,12 @@ describe("native Pi authoring publication", () => {
 		},
 	);
 
-	it("rejects stale navigation before manifest commit", async () => {
+	it("rejects stale navigation before publication commit", async () => {
 		await expect(verifyStalePublicationNavigation()).resolves.toBeUndefined();
 	});
 
-	it.each(["throw", "cancel"] as const)("returns manifest commitment when its rename reports %s", async (fault) => {
-		await expect(verifyRenameCommitment(fault)).resolves.toBeUndefined();
+	it.each(["throw", "cancel"] as const)("returns the committed publication after a post-commit %s", async (fault) => {
+		await expect(verifyCommitment(fault)).resolves.toBeUndefined();
 	});
 
 	it.each(["active", "inactive", "abandoned"] as const)(
@@ -1265,8 +1210,8 @@ describe("native Pi authoring publication", () => {
 		await expect(verifyFingerprintBudgetFallback()).resolves.toBeUndefined();
 	});
 
-	it("completes an interrupted journal on an already recorded publication retry", async () => {
-		await expect(verifyRecordedIncompleteJournal()).resolves.toBeUndefined();
+	it("replays a recorded publication after a lost commit reply without another append", async () => {
+		await expect(verifyRecordedLostReply()).resolves.toBeUndefined();
 	});
 
 	it("leaves committed but unrecorded publication retries on the existing recovery path", async () => {

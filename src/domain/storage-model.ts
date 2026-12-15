@@ -6,12 +6,10 @@ import { isAbsolute } from "node:path";
 
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type {
-	ArtefactId,
 	BindingSnapshot,
 	DraftSnapshot,
 	FeedbackDestination,
 	FileInfo,
-	Format,
 	IdentifierTypes,
 	OperationId,
 	VersionInfo,
@@ -19,6 +17,7 @@ import type {
 } from "../api/types.ts";
 import { normaliseFilePath } from "./file-path.ts";
 import { arrayValues, fixedDataFields, InputValidationError, requireWellFormedText } from "./input-errors.ts";
+import type { FileInputLimits } from "./owned-files.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "./owned-files.ts";
 import { StorageRecordError } from "./storage-errors.ts";
 
@@ -45,32 +44,6 @@ export interface PublicationEvidence {
 	readonly requestDigest: string;
 	readonly ref: VersionRef;
 }
-
-export interface ArtefactManifest {
-	readonly schemaVersion: 1;
-	readonly storageId: string;
-	readonly id: ArtefactId;
-	readonly revision: number;
-	readonly format: Format;
-	readonly title: string;
-	readonly description: string;
-	readonly workspaceId: string;
-	readonly sessionId: string;
-	readonly head?: VersionRef;
-	readonly versions: readonly VersionInfo[];
-	readonly publications: readonly PublicationEvidence[];
-}
-
-export interface StorageModelLimits {
-	readonly files: number;
-	readonly versionBytes: number;
-	readonly versions: number;
-}
-
-export const DEFAULT_STORAGE_MODEL_LIMITS: StorageModelLimits = Object.freeze({
-	...DEFAULT_FILE_INPUT_LIMITS,
-	versions: 20,
-});
 
 function invalid(message: string): never {
 	throw new InputValidationError(message);
@@ -222,7 +195,7 @@ export function decodeAllocationClaim(
 	});
 }
 
-function fileInventory(value: unknown, limits: StorageModelLimits): readonly FileInfo[] {
+function fileInventory(value: unknown, limits: FileInputLimits): readonly FileInfo[] {
 	const entries = arrayValues(value, limits.files);
 	if (entries.length === 0) {
 		return invalid("Published versions require a nonempty file inventory");
@@ -264,10 +237,7 @@ function fileInventory(value: unknown, limits: StorageModelLimits): readonly Fil
 	});
 }
 
-export function decodeVersionInfo(
-	value: unknown,
-	limits: StorageModelLimits = DEFAULT_STORAGE_MODEL_LIMITS,
-): VersionInfo {
+export function decodeVersionInfo(value: unknown, limits: FileInputLimits = DEFAULT_FILE_INPUT_LIMITS): VersionInfo {
 	const record = fields(
 		value,
 		["ref", "title", "versionDescription", "createdAt", "sha256", "files", "libraryBundleId"],
@@ -347,110 +317,4 @@ export function decodeBindingSnapshot(value: unknown): BindingSnapshot {
 		...(selectedVersion ? { selectedVersion } : {}),
 		...(draft ? { draft } : {}),
 	};
-}
-
-function publicationEvidence(value: unknown, expectedStorageId: string): PublicationEvidence {
-	const record = fields(value, ["operation", "requestDigest", "ref"]);
-	const operation = parseOperationKey(record.get("operation"));
-	const ref = versionRef(record.get("ref"));
-	if (operation.storageId !== expectedStorageId) {
-		return invalid("Publication evidence has inconsistent scope or selection");
-	}
-	return {
-		operation,
-		requestDigest: digest(record.get("requestDigest")),
-		ref,
-	};
-}
-
-export function parseStorageModelLimits(value: StorageModelLimits): StorageModelLimits {
-	const record = fields(value, ["files", "versionBytes", "versions"]);
-	return {
-		files: integer(record.get("files"), 1),
-		versionBytes: integer(record.get("versionBytes"), 1),
-		versions: integer(record.get("versions"), 1),
-	};
-}
-
-export function decodeArtefactManifest(
-	value: unknown,
-	expectedStorageId: string,
-	expectedArtefactId: ArtefactId,
-	limits: StorageModelLimits = DEFAULT_STORAGE_MODEL_LIMITS,
-): ArtefactManifest {
-	return checked("artefact manifest", () => {
-		const bounded = parseStorageModelLimits(limits);
-		const record = fields(
-			value,
-			[
-				"schemaVersion",
-				"storageId",
-				"id",
-				"revision",
-				"format",
-				"title",
-				"description",
-				"workspaceId",
-				"sessionId",
-				"versions",
-				"publications",
-			],
-			["head"],
-		);
-		const id = identifier("artefact", record.get("id"));
-		const store = storageId(record.get("storageId"));
-		const format = record.get("format");
-		if (
-			id !== identifier("artefact", expectedArtefactId) ||
-			store !== storageId(expectedStorageId) ||
-			format !== "html"
-		) {
-			return invalid("Manifest scope or format does not match its location");
-		}
-		const versions = arrayValues(record.get("versions"), bounded.versions).map((entry) =>
-			decodeVersionInfo(entry, bounded),
-		);
-		const publications = arrayValues(record.get("publications"), bounded.versions).map((entry) =>
-			publicationEvidence(entry, store),
-		);
-		const head = record.has("head") ? versionRef(record.get("head")) : undefined;
-		const title = text(record.get("title"));
-		const numbers = new Set(versions.map((version) => version.ref.version));
-		const operations = new Set(publications.map((publication) => operationKeyDigest(publication.operation)));
-		const published = new Set(publications.map((publication) => publication.ref.version));
-		if (
-			numbers.size !== versions.length ||
-			published.size !== versions.length ||
-			operations.size !== publications.length ||
-			publications.length !== versions.length ||
-			versions.some((version) => version.ref.artefactId !== id) ||
-			publications.some((publication) => publication.ref.artefactId !== id || !numbers.has(publication.ref.version))
-		) {
-			return invalid("Manifest versions and permanent operation evidence disagree");
-		}
-		if (
-			(versions.length === 0 && head !== undefined) ||
-			(versions.length > 0 &&
-				(!head ||
-					head.artefactId !== id ||
-					head.version !== Math.max(...numbers) ||
-					versions.find((version) => sameRef(version.ref, head))?.title !== title))
-		) {
-			return invalid("Manifest head does not match published versions");
-		}
-		return {
-			schemaVersion: schema(record.get("schemaVersion")),
-			storageId: store,
-			id,
-			revision: integer(record.get("revision"), 0),
-			format,
-			title,
-			description: text(record.get("description")),
-			workspaceId: scope(record.get("workspaceId")),
-			sessionId: scope(record.get("sessionId")),
-			...(head ? { head } : {}),
-			versions,
-			publications,
-		};
-	});
 }

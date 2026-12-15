@@ -690,8 +690,8 @@ describe("local tracker app data service", () => {
 	it("persists across root close and reopen without publishing, and replays the original scoped receipt", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root, "<h1>Tracker</h1>");
-			const { manifest } = root.artefactPaths(version.ref.artefactId);
-			const published = await readFile(manifest);
+			const publication = () => root.run((scope) => root.publications(scope).publishedReference(version.ref));
+			const published = await publication();
 			const admission = trackerAdmission(version.ref);
 			const firstRoot = await StoreRoot.open(root.path);
 			const value = { title: "First task", done: false };
@@ -726,7 +726,7 @@ describe("local tracker app data service", () => {
 					original,
 				);
 				await expect(service.create(input)).rejects.toStrictEqual(new AppDataConflictError("operation"));
-				await expect(readFile(manifest)).resolves.toStrictEqual(published);
+				await expect(publication()).resolves.toStrictEqual(published);
 			} finally {
 				await reopened.close();
 			}

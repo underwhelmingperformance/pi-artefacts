@@ -136,13 +136,13 @@ export async function recordedCreateRebuildFixture(
 		new Publications(root, { eligible: () => false, validate: (): undefined => {}, consume: () => {} }),
 		undefined,
 		{
-			read: (operation) => {
+			read: (operation, scope) => {
 				if (readFaultArmed) {
 					readFaultArmed = false;
 					fault.events.push("read-failed");
 					return Promise.reject(errorCause(primary));
 				}
-				return namespace.read(operation);
+				return namespace.read(operation, scope);
 			},
 		},
 	);

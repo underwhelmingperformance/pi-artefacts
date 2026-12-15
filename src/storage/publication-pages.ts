@@ -27,8 +27,6 @@ export class PublicationPage {
 	readonly #limit: number;
 	readonly status: PublicationOperation["status"] | undefined;
 	readonly #cursor: { readonly generation: string; readonly after: string } | undefined;
-	readonly #items: PublicationItem[] = [];
-	readonly #generation: string[] = [];
 
 	static input(value: unknown): OperationsInput & { readonly limit: number } {
 		const fields = publicationFields(value, [], ["status", "cursor", "limit"]);
@@ -83,29 +81,6 @@ export class PublicationPage {
 				throw new PublicationCursorError();
 			}
 		}
-	}
-
-	add(name: string, recordDigest?: string, operation?: PublicationOperation): void {
-		this.#generation.push(JSON.stringify([name, recordDigest]));
-		const key = name.slice(0, -".json".length);
-		if (
-			!operation ||
-			(this.status !== undefined && operation.status !== this.status) ||
-			(this.#cursor !== undefined && key <= this.#cursor.after)
-		) {
-			return;
-		}
-		this.#items.push({ key, operation });
-		this.#items.sort((first, second) => first.key.localeCompare(second.key));
-		this.#items.splice(this.#limit + 1);
-	}
-
-	finish(): Page<PublicationOperation> {
-		const generation = publicationListingDigest(this.#generation.toSorted());
-		if (this.#cursor && this.#cursor.generation !== generation) {
-			throw new PublicationCursorError();
-		}
-		return this.#result(generation, this.#items);
 	}
 
 	select(

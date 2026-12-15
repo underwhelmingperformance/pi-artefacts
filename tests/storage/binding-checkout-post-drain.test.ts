@@ -1,23 +1,21 @@
-import { mkdir, rename, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
 import { ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
-import type { OperationKey } from "../../src/domain/storage-model.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
+import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { checkoutRecord, checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
+import { checkoutRecord, checkoutSource, CheckoutProtocol, observeCheckouts } from "./binding-checkout-fixtures.ts";
+import { corruptCreateRecord } from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type DrainMode = "committed" | "cancelled" | "reported-rename" | "precommit" | "parent" | "sibling";
+type DrainMode = "committed" | "cancelled" | "reported-commit" | "precommit" | "parent" | "sibling";
 
 function aggregateMembers(value: unknown): readonly unknown[] {
 	if (!Error.isError(value)) {
@@ -30,17 +28,6 @@ function aggregateMembers(value: unknown): readonly unknown[] {
 	}
 }
 
-function atomicCause(value: unknown): unknown {
-	if (!Error.isError(value)) {
-		return undefined;
-	}
-	try {
-		return value instanceof AtomicFileError ? value.cause : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 async function nativeFailure(path: string): Promise<Error> {
 	try {
 		await stat(path);
@@ -48,12 +35,6 @@ async function nativeFailure(path: string): Promise<Error> {
 		return errorCause(error);
 	}
 	throw new Error("Expected native missing-path failure");
-}
-
-async function hideEvidence(root: StoreRoot, operation: OperationKey): Promise<void> {
-	const { record } = root.operationPaths(operation);
-	await rename(record, `${record}.proved`);
-	await mkdir(record);
 }
 
 function trackedCheckout(mode: DrainMode, detached: boolean) {
@@ -68,7 +49,7 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 		const events: string[] = [];
 		const acquired: string[] = [];
 		const closed: string[] = [];
-		const target = join(root.paths.locks, `binding-${source.binding.id}.lock`);
+		const target = join(root.paths.locks, "operations.lock");
 		const state: {
 			child?: Error;
 			precommit?: Error;
@@ -118,8 +99,9 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 			},
 		};
 		const admitted = await StoreRoot.open(root.path, { locks });
-		const checkout = new BindingCheckouts(admitted, gate, {
-			rename: (temporary, destination) => {
+		const checkout = new BindingCheckouts(admitted, gate);
+		observeCheckouts(admitted, {
+			beforeCommit: () => {
 				attempted = true;
 				if (mode === "precommit") {
 					try {
@@ -129,9 +111,10 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 						throw state.precommit;
 					}
 				}
-				nodeAtomicMetadataIo.rename(temporary, destination);
-				if (mode === "reported-rename") {
-					nodeAtomicMetadataIo.lstat(join(root.path, "missing-after-rename"));
+			},
+			afterCommit: () => {
+				if (mode === "reported-commit") {
+					nodeAtomicMetadataIo.lstat(join(root.path, "missing-after-commit"));
 				}
 			},
 		});
@@ -161,7 +144,7 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 			expect(first).toBe("child-entered");
 			const record = await checkoutRecord(root, source.input);
 			if (mode !== "precommit") {
-				await hideEvidence(root, operation);
+				corruptCreateRecord(root, operation);
 			}
 			if (mode === "cancelled") {
 				abort.abort();
@@ -179,14 +162,14 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 			const unrelated = mode === "parent" || mode === "sibling";
 			const failure: unknown = checkoutOutcome.status === "rejected" ? checkoutOutcome.reason : undefined;
 			const members = aggregateMembers(failure);
-			const atomic: unknown = expect.any(AtomicFileError);
+
 			expect({
 				before,
 				after: await probeRuntimeLease(admitted.paths.leases, admitted.leaseId),
 				checkout: successful ? checkoutOutcome : checkoutOutcome.status,
 				owner: successful && !unrelated ? outcome : outcome.status,
 				independent: outcome.status === "rejected" && outcome.reason === independent,
-				precommitCause: successful ? undefined : atomicCause(members[0]),
+
 				members: successful ? [] : members,
 				state: record.state,
 				consumed: gate.consumed,
@@ -203,8 +186,8 @@ function trackedCheckout(mode: DrainMode, detached: boolean) {
 						? { status: "fulfilled", value: detached ? "callback returned" : record }
 						: "rejected",
 				independent: unrelated,
-				precommitCause: state.precommit,
-				members: successful ? [] : [atomic, state.child],
+
+				members: successful ? [] : [state.precommit, state.child],
 				state: successful ? "committed" : "reserved",
 				consumed: successful ? [{ origin: source.input.origin, result: record.result }] : [],
 				callbackBeforeDrain: true,
@@ -227,25 +210,16 @@ async function replayAfterFirstRead(later: "close" | "operation", detached: bool
 			new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 		);
 		const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
-		const recordPath = root.operationPaths(operation).record;
+
 		let reads = 0;
 		let operationAcquisitions = 0;
 		const closed: string[] = [];
-		const recordIo: AtomicFileIo = {
-			...nodeAtomicFileIo,
-			open: (path, flags, mode) => {
-				if (path === recordPath) {
-					reads += 1;
-				}
-				return nodeAtomicFileIo.open(path, flags, mode);
-			},
-		};
 		const locks: KernelLockProvider = {
 			probe: (path) => root.locks.probe(path),
 			acquire: async (path, options) => {
 				if (path === root.operationPaths(operation).lock) {
 					operationAcquisitions++;
-					await hideEvidence(root, operation);
+					corruptCreateRecord(root, operation);
 					await stat(join(root.path, "missing-later-operation"));
 				}
 				const lock = await root.locks.acquire(path, options);
@@ -256,7 +230,7 @@ async function replayAfterFirstRead(later: "close" | "operation", detached: bool
 						await lock.close();
 						closed.push(path);
 						if (later === "close" && path === join(root.paths.locks, "operations.lock")) {
-							await hideEvidence(root, operation);
+							corruptCreateRecord(root, operation);
 							await stat(join(root.path, "missing-later-close"));
 						}
 					},
@@ -265,10 +239,15 @@ async function replayAfterFirstRead(later: "close" | "operation", detached: bool
 		};
 		const admitted = await StoreRoot.open(root.path, { locks });
 		const gate = new CheckoutProtocol(source.binding);
+		observeCheckouts(admitted, {
+			beforeRead: () => {
+				reads++;
+			},
+		});
 		const state: { pending?: Promise<BindingCheckoutRecord> } = {};
 		try {
 			const owner = await admitted.run<BindingCheckoutRecord | string>((scope) => {
-				state.pending = new BindingCheckouts(admitted, gate, { recordIo }).checkout(source.input, scope);
+				state.pending = new BindingCheckouts(admitted, gate).checkout(source.input, scope);
 				return detached ? Promise.resolve("callback returned") : state.pending;
 			});
 			if (!state.pending) {
@@ -390,7 +369,7 @@ async function synchronousClose(committed: boolean, detached: boolean) {
 
 describe("binding checkout post-drain outcome", () => {
 	it.each(
-		(["committed", "cancelled", "reported-rename", "precommit", "parent", "sibling"] as const).flatMap((mode) =>
+		(["committed", "cancelled", "reported-commit", "precommit", "parent", "sibling"] as const).flatMap((mode) =>
 			[false, true].map((detached) => ({ mode, detached })),
 		),
 	)("drains native $mode descendants before settlement (detached: $detached)", async ({ mode, detached }) => {

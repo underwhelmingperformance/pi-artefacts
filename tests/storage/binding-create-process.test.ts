@@ -26,7 +26,7 @@ async function failedCreateOwner(root: StoreRoot, mode: "awaited" | "detached") 
 		fork(
 			new URL("binding-create-detached-owner.ts", import.meta.url),
 			[root.path, JSON.stringify(createInput()), mode],
-			{ execArgv: [], env: { ...process.env, NODE_OPTIONS: "" }, stdio: ["ignore", "pipe", "pipe", "ipc"] },
+			{ execArgv: [], env: {}, stdio: ["ignore", "pipe", "pipe", "ipc"] },
 		),
 	);
 	const exited = once(child, "close");
@@ -70,6 +70,7 @@ describe("binding create killed-owner recovery", () => {
 				const child = createTestProcess(() =>
 					fork(new URL("binding-create-owner.ts", import.meta.url), [root.path, JSON.stringify(input)], {
 						execArgv: [],
+						env: {},
 						stdio: ["ignore", "ignore", "inherit", "ipc"],
 					}),
 				);

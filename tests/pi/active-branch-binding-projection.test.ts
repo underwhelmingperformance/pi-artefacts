@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -20,7 +20,8 @@ import { PublicationOperationMissingError } from "../../src/storage/publication-
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { dirtyDraft, reserveOperation, storageCause } from "../service/binding-operation-read-fixtures.ts";
-import { draftTree } from "../storage/binding-create-fixtures.ts";
+import { removeAttachment } from "../storage/attachment-evidence.ts";
+import { corruptCreateRecord, draftTree } from "../storage/binding-create-fixtures.ts";
 import { PublicationProtocol } from "../storage/publication-fixtures.ts";
 import { withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 import {
@@ -222,8 +223,8 @@ describe("pi active-branch binding projection", () => {
 				independentDraft: true,
 			});
 			await expect(
-				readFile(root.artefactPaths(copied.facts.successorBinding.artefactId).manifest),
-			).rejects.toMatchObject({ code: "ENOENT" });
+				root.run((scope) => root.publications(scope).head(copied.facts.successorBinding.artefactId)),
+			).resolves.toBeUndefined();
 			await writeFile(join(draft.directory, draft.entryFile), "<!doctype html><p>Dirty copy</p>");
 			const before = await draftTree(root.paths.drafts);
 			await expect(fixture.project()).resolves.toStrictEqual({
@@ -269,8 +270,8 @@ describe("pi active-branch binding projection", () => {
 				source: undefined,
 			});
 			await expect(
-				readFile(root.artefactPaths(copied.facts.successorBinding.artefactId).manifest),
-			).rejects.toMatchObject({ code: "ENOENT" });
+				root.run((scope) => root.publications(scope).head(copied.facts.successorBinding.artefactId)),
+			).resolves.toBeUndefined();
 			await expect(draftTree(root.paths.drafts)).resolves.toStrictEqual(before);
 		});
 	});
@@ -278,13 +279,13 @@ describe("pi active-branch binding projection", () => {
 	it.each([
 		{
 			name: "missing",
-			damage: (path: string) => rm(path),
+			damage: removeAttachment,
 			normalise: errorCause,
 			error: PublicationOperationMissingError,
 		},
 		{
 			name: "malformed",
-			damage: (path: string) => writeFile(path, "{}"),
+			damage: corruptCreateRecord,
 			normalise: storageCause,
 			error: StorageRecordError,
 		},
@@ -295,8 +296,7 @@ describe("pi active-branch binding projection", () => {
 			const created = await fixture.create();
 			fixture.manager.createBranchedSession(created.entryId);
 			fixture.manager.appendCustomEntry(referenceType(created.reference), created.reference);
-			const path = root.operationPaths(created.facts.operation).record;
-			await damage(path);
+			damage(root, created.facts.operation);
 			await expect(fixture.project().catch(normalise)).resolves.toBeInstanceOf(error);
 		});
 	});
@@ -489,7 +489,7 @@ describe("pi active-branch binding projection", () => {
 			const fixture = projectionFixture(root);
 			await fixture.create();
 			const created = await fixture.create();
-			await rm(root.operationPaths(created.facts.operation).record);
+			removeAttachment(root, created.facts.operation);
 			await expect(fixture.project()).rejects.toStrictEqual(new PublicationOperationMissingError());
 		});
 	});

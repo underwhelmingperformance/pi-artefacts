@@ -248,7 +248,6 @@ describe("version envelope instance IO", () => {
 	});
 
 	it.each([
-		{ name: "allocation", path: (root: StoreRoot, claim: AllocationClaim) => root.allocationPath(claim.ref) },
 		{
 			name: "intent.json",
 			path: (root: StoreRoot, claim: AllocationClaim) => join(root.versionPath(claim.ref), "intent.json"),

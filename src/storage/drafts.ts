@@ -42,7 +42,6 @@ import type { LockScope } from "./kernel-lock.ts";
 import { ManagedDirectory } from "./managed-descendants.ts";
 import { PublishedReads } from "./published-reads.ts";
 import { referenceFailure } from "./reference-fence.ts";
-import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
 import { mapDrained, withClosedHandle, writeComplete } from "./sealed-tree-io.ts";
 import { checkTreeCancellation, requireSameFile, verifySealedTree } from "./sealed-tree.ts";
@@ -197,13 +196,13 @@ export class Drafts {
 					this.#root.fileLimits,
 				);
 				const generation = await new RetainedReferences(this.#root).run(cloneScope, async (fence, referenceScope) => {
-					const manifest = await readReferenceManifest(this.#root, input.ref, referenceScope);
-					if (!manifest) {
-						throw new StorageRecordError("draft source", new InputValidationError("Missing source manifest"));
+					const source = await this.#root.publications(referenceScope).publishedReference(input.ref);
+					if (!source) {
+						throw new StorageRecordError("draft source", new InputValidationError("Missing source publication"));
 					}
 					checkDraftPaths(
 						OwnedFiles.inventoryOf(files).map((file) => file.path),
-						manifest.format,
+						source.initialArtefact.format,
 					);
 					return this.#locked(input.id, referenceScope, async (scope) => {
 						const directory = await this.#newGeneration(input.id, scope);
@@ -218,7 +217,7 @@ export class Drafts {
 							},
 							ref: input.ref,
 						});
-						return { directory, format: manifest.format };
+						return { directory, format: source.initialArtefact.format };
 					});
 				});
 				return this.#locked(input.id, cloneScope, (scope) =>
@@ -262,11 +261,11 @@ export class Drafts {
 						},
 						ref: input.ref,
 					});
-					const manifest = await readReferenceManifest(this.#root, input.ref, referenceScope);
-					if (!manifest) {
-						throw new StorageRecordError("draft source", new InputValidationError("Missing source manifest"));
+					const source = await this.#root.publications(referenceScope).publishedReference(input.ref);
+					if (!source) {
+						throw new StorageRecordError("draft source", new InputValidationError("Missing source publication"));
 					}
-					return { ...input, format: manifest.format, ...(copy ? { copiedFrom: input.ref } : {}) };
+					return { ...input, format: source.initialArtefact.format, ...(copy ? { copiedFrom: input.ref } : {}) };
 				});
 				const resumed = await this.#locked(input.id, cloneScope, (scope) => this.#resumeVersion(reserved, scope));
 				if (resumed) {

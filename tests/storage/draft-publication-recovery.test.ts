@@ -1,7 +1,7 @@
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { DraftSourceChangedError } from "../../src/domain/draft.ts";
@@ -12,12 +12,13 @@ import {
 	PublicationFailedError,
 	decodeStoredPublicationRecord,
 } from "../../src/domain/publication.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
+import { observePublications } from "./publication-evidence.ts";
 import {
 	publicationEnvelopeInstalled,
 	publicationInput,
@@ -110,63 +111,47 @@ async function committedEvidence(
 	kind: string,
 ): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
 	const { input, owned, gate } = await draftFixture(root);
-	const { manifest } = root.artefactPaths(gate.binding.artefactId);
 	if (kind === "proof-notification") {
 		await root.run((scope) => new Publications(root, gate).publishDraft(input, scope));
 	}
-	const { open } = nodeAtomicFileIo;
-	let renamed = false;
+	let acknowledged = false;
 	let reads = 0;
-	let writes = 0;
-	const mock = vi.spyOn(nodeAtomicFileIo, "open").mockImplementation((path, flags, mode) => {
-		if (renamed && path === manifest) {
-			reads += 1;
-			throw new Error("Commit evidence is temporarily unreadable");
-		}
-		return open(path, flags, mode);
+	observePublications(root, {
+		beforeRead: () => {
+			if (acknowledged) {
+				reads += 1;
+				throw new Error("Commit evidence is temporarily unreadable");
+			}
+		},
 	});
-	try {
-		const publisher = new Publications(
-			root,
-			{
-				eligible: (candidate) => gate.eligible(candidate),
-				validate: (origin) => {
-					if ((renamed && kind === "notification-read") || kind === "proof-notification") {
-						throw new Error("Eligibility notification failed");
-					}
-					return gate.validate(origin);
-				},
-				consume: (origin, result) => {
-					gate.consume(origin, result);
-				},
-			},
-			{
-				rename: (source, destination) => {
-					nodeAtomicMetadataIo.rename(source, destination);
-					renamed = true;
-				},
-				recordIo: {
-					...nodeAtomicFileIo,
-					rename: async (source, destination) => {
-						writes += 1;
-						if (kind === "completion-read" && writes === 3) {
-							throw new Error("Completion checkpoint failed");
-						}
-						await nodeAtomicFileIo.rename(source, destination);
-					},
-				},
-			},
-		);
-		const [outcome] = await Promise.allSettled([root.run((scope) => publisher.publishDraft(input, scope))]);
-		const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
-		const record = decodePublicationRecord(raw, owned.operation, root.modelLimits);
-		return {
-			actual: { outcome, reads },
-			expected: { outcome: { status: "fulfilled", value: record.result }, reads: 0 },
-		};
-	} finally {
-		mock.mockRestore();
-	}
+	const publisher = new Publications(root, {
+		eligible: (candidate) => gate.eligible(candidate),
+		committed: () => {
+			acknowledged = true;
+			if (kind === "completion-read") {
+				throw new Error("Completion checkpoint failed");
+			}
+		},
+		validate: (origin) => {
+			if (acknowledged) {
+				throw new Error("Eligibility notification failed");
+			}
+			return gate.validate(origin);
+		},
+		consume: (origin, result) => {
+			gate.consume(origin, result);
+		},
+	});
+	const [outcome] = await Promise.allSettled([root.run((scope) => publisher.publishDraft(input, scope))]);
+	const record = decodePublicationRecord(
+		new CatalogueReceipt(root, owned.operation).read(),
+		owned.operation,
+		root.modelLimits,
+	);
+	return {
+		actual: { outcome, reads, acknowledged },
+		expected: { outcome: { status: "fulfilled", value: record.result }, reads: 0, acknowledged: true },
+	};
 }
 
 async function opaqueEvidence(
@@ -174,49 +159,38 @@ async function opaqueEvidence(
 	kind: string,
 ): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
 	const { input, owned, gate } = await draftFixture(root);
-	const paths = root.operationPaths(owned.operation);
-	const target = join(root.paths.locks, `binding-${gate.binding.id}.lock`);
+	const receipt = new CatalogueReceipt(root, owned.operation);
 	const primary = opaqueFailure(kind);
 	let before = "";
-	const locks: KernelLockProvider = {
-		probe: (path) => root.locks.probe(path),
-		acquire: async (path, options) => {
-			if (path === target) {
-				before = await readFile(paths.record, "utf8");
-				throw primary;
-			}
-			return root.locks.acquire(path, options);
+	observePublications(root, {
+		beforeCommit: () => {
+			before = receipt.text();
+			throw primary;
 		},
+	});
+	const [outcome] = await Promise.allSettled([
+		root.run((scope) => new Publications(root, gate).publishDraft(input, scope)),
+	]);
+	const head = await root.run((scope) => root.publications(scope).head(gate.binding.artefactId));
+	return {
+		actual: {
+			samePrimary: outcome.status === "rejected" && outcome.reason === primary,
+			record: receipt.text(),
+			consumed: gate.consumed,
+			head,
+		},
+		expected: { samePrimary: true, record: before, consumed: [], head: undefined },
 	};
-	const admitted = await StoreRoot.open(root.path, { locks });
-	try {
-		const [outcome] = await Promise.allSettled([
-			admitted.run((scope) => new Publications(admitted, gate).publishDraft(input, scope)),
-		]);
-		const names = await readdir(root.artefactPaths(gate.binding.artefactId).directory);
-		return {
-			actual: {
-				samePrimary: outcome.status === "rejected" && outcome.reason === primary,
-				record: await readFile(paths.record, "utf8"),
-				consumed: gate.consumed,
-				manifestPresent: names.includes("manifest.json"),
-			},
-			expected: { samePrimary: true, record: before, consumed: [], manifestPresent: false },
-		};
-	} finally {
-		await admitted.close();
-	}
 }
 
 async function nestedCloseEvidence(root: StoreRoot): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
 	const { input, owned, gate } = await draftFixture(root);
-	const binding = join(root.paths.locks, `binding-${gate.binding.id}.lock`);
-	const artefact = root.artefactPaths(gate.binding.artefactId).lock;
+	const operation = root.operationPaths(owned.operation).lock;
 	const namespace = join(root.paths.locks, "operations.lock");
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
-	const inner = new Error("Artefact close failed");
-	const outer = new Error("Binding close failed");
+	const inner = new Error("Namespace close failed");
+	const outer = new Error("Operation close failed");
 	let armed = false;
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
@@ -230,14 +204,17 @@ async function nestedCloseEvidence(root: StoreRoot): Promise<{ readonly actual: 
 				armed = true;
 			}
 			const lock = await root.locks.acquire(path, options);
+			if (path !== operation && path !== namespace) {
+				return lock;
+			}
 			return {
 				run: (use, signal) => lock.run(use, signal),
 				close: async () => {
 					await lock.close();
-					if (armed && path === artefact) {
+					if (armed && path === namespace) {
 						throw inner;
 					}
-					if (armed && path === binding) {
+					if (armed && path === operation) {
 						throw outer;
 					}
 				},
@@ -261,7 +238,7 @@ async function nestedCloseEvidence(root: StoreRoot): Promise<{ readonly actual: 
 		}
 		const failures = leaves(outcome.reason);
 		const [primary] = failures;
-		const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+		const raw = new CatalogueReceipt(root, owned.operation).read();
 		const record = decodePublicationRecord(raw, owned.operation, root.modelLimits);
 		return {
 			actual: {
@@ -306,7 +283,7 @@ async function changedSourceEvidence(
 	const [first] = await Promise.allSettled([root.run((scope) => publisher.publishDraft(input, scope))]);
 	await writeFile(join(draft.directory, draft.entryFile), "Original draft");
 	const [retry] = await Promise.allSettled([root.run((scope) => publisher.publishDraft(input, scope))]);
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+	const raw = new CatalogueReceipt(root, owned.operation).read();
 	const record = decodeStoredPublicationRecord(raw, owned.operation, root.modelLimits);
 	return {
 		actual: {
@@ -332,7 +309,7 @@ async function recordedDrainEvidence(
 	root: StoreRoot,
 	method: "operation" | "reconcile",
 ): Promise<{ readonly actual: unknown; readonly expected: unknown }> {
-	const { input, owned, gate: original } = await draftFixture(root);
+	const { input, gate: original } = await draftFixture(root);
 	const gate = new RecordingPublicationProtocol();
 	gate.binding = original.binding;
 	gate.transition = false;
@@ -340,41 +317,22 @@ async function recordedDrainEvidence(
 	await root.run((scope) => publisher.publishDraft(input, scope));
 	const origin = { sessionId: "session", consumerId: "consumer" };
 	const expected = await root.run((scope) => publisher.reconcile(origin, input.operationId, scope));
-	const target = root.operationPaths(owned.operation).lock;
 	let injected = false;
-	const locks: KernelLockProvider = {
-		probe: (path) => root.locks.probe(path),
-		acquire: async (path, options) => {
-			const lock = await root.locks.acquire(path, options);
-			return {
-				close: () => lock.close(),
-				run: (use, signal) =>
-					lock.run(async (scope) => {
-						const result = await use(scope);
-						if (path === target) {
-							injected = true;
-							void scope.track(() => Promise.reject(new Error("Recorded inspection descendant failed")));
-						}
-						return result;
-					}, signal),
-			};
+	observePublications(root, {
+		afterRead: (scope) => {
+			injected = true;
+			void scope.track(() => Promise.reject(new Error("Recorded inspection descendant failed")));
 		},
+	});
+	const received = await root.run((scope) =>
+		method === "operation"
+			? publisher.operation(origin, input.operationId, scope)
+			: publisher.reconcile(origin, input.operationId, scope),
+	);
+	return {
+		actual: { received, injected, attempts: gate.attempts.length, entries: gate.entries.length },
+		expected: { received: expected, injected: true, attempts: 1, entries: 1 },
 	};
-	const admitted = await StoreRoot.open(root.path, { locks });
-	try {
-		const retry = new Publications(admitted, gate);
-		const received = await admitted.run((scope) =>
-			method === "operation"
-				? retry.operation(origin, input.operationId, scope)
-				: retry.reconcile(origin, input.operationId, scope),
-		);
-		return {
-			actual: { received, injected, attempts: gate.attempts.length, entries: gate.entries.length },
-			expected: { received: expected, injected: true, attempts: 1, entries: 1 },
-		};
-	} finally {
-		await admitted.close();
-	}
 }
 
 describe("draft publication invocation recovery", () => {

@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -11,19 +10,13 @@ import {
 	ownDraftCopyAttachment,
 } from "../../src/domain/copy-attachment.ts";
 import { decodeDraftRecord } from "../../src/domain/draft.ts";
-import { fingerprintOperation } from "../../src/domain/fingerprint.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
-import {
-	DEFAULT_PUBLICATION_OPERATION_LIMITS,
-	PublicationOperationLimitError,
-	PublicationPartialOperationError,
-	PublicationNamespace,
-} from "../../src/storage/publication-namespace.ts";
+import { PublicationPartialOperationError } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
+import { interruptAttachment } from "./attachment-evidence.ts";
 import { draftCopyGate, draftCopyRecord, draftCopySource } from "./draft-copy-fixtures.ts";
-import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
+import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 describe("unpublished COPY record admission", () => {
 	it("omits absent capture facts and preserves complete installed capture metadata", async () => {
@@ -61,42 +54,17 @@ describe("unpublished COPY record admission", () => {
 
 	it("reads a private draft reservation through the canonical COPY namespace without a version reference", async () => {
 		await withReferenceStore(async (root) => {
-			const source = await seedReferenceVersion(root);
-			const input = copyInput(source.version.ref);
-			await root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope));
-			const published = await copyRecord(root, input);
-			const request = {
-				mode: "copy",
-				feedback: input.request.feedback,
-				source: {
-					kind: "draft",
-					id: `draft_${randomUUID()}`,
-					birthOwner: {
-						artefactId: source.version.ref.artefactId,
-						bindingId: `binding_${randomUUID()}`,
-						generation: `generation_${randomUUID()}`,
-						sessionId: "source-session",
-						workspaceId: "source-workspace",
-					},
-					format: published.result.initialArtefact.format,
-					title: published.result.initialArtefact.title,
-					description: published.result.initialArtefact.description,
-				},
-			};
-			const reserved = {
-				...published,
-				state: "reserved",
-				request,
-				requestDigest: fingerprintOperation("attach", {
-					request,
-					origin: published.origin,
-					workspaceId: published.workspaceId,
-				}),
-			};
-			await writeFile(root.operationPaths(published.operation).record, JSON.stringify(reserved));
+			const { input } = await draftCopySource(root);
+			const failure = interruptAttachment(root);
 			await expect(
-				new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS).read(published.operation),
-			).resolves.toStrictEqual(reserved);
+				root.run((scope) => new CopyAttachments(root, draftCopyGate()).attachDraft(input, scope)),
+			).rejects.toBe(failure);
+			const record = await draftCopyRecord(root, input);
+			await expect(root.run((scope) => root.publications(scope).read(record.operation))).resolves.toStrictEqual({
+				...record,
+				state: "reserved",
+				request: input.request,
+			});
 		});
 	});
 
@@ -167,18 +135,13 @@ describe("unpublished COPY record admission", () => {
 		});
 	});
 
-	it("shares fenced capacity and preserves unknown unreserved capture content", async () => {
+	it("allows further attachments and preserves unknown unreserved capture content", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);
-			const copies = new CopyAttachments(root, draftCopyGate(), {
-				operationLimits: { entries: 5, recordBytes: 1_048_576 },
-			});
-			await root.run((scope) => copies.attachDraft(input, scope));
-			const before = await readdir(root.paths.locks);
-			await expect(
-				root.run((scope) => copies.attachDraft({ ...input, operationId: newOperationId() }, scope)),
-			).rejects.toStrictEqual(new PublicationOperationLimitError("entries", 5));
-			await expect(readdir(root.paths.locks)).resolves.toStrictEqual(before);
+			const copies = new CopyAttachments(root, draftCopyGate());
+			const first = await root.run((scope) => copies.attachDraft(input, scope));
+			const second = await root.run((scope) => copies.attachDraft({ ...input, operationId: newOperationId() }, scope));
+			expect(second.binding.id).not.toBe(first.binding.id);
 			const unknown = { ...input, operationId: newOperationId() };
 			const owned = ownDraftCopyAttachment(unknown, root.identity.storageId);
 			const { capture } = root.operationPaths(owned.operation);

@@ -2,21 +2,22 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import type { Page, VersionInfo, VersionsInput } from "../api/types.ts";
 import { InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { publicationFields } from "../domain/publication.ts";
-import type { ArtefactManifest } from "../domain/storage-model.ts";
 import { publicationListingDigest } from "./publication-pages.ts";
 
 export class VersionCursorError extends Error {
 	override readonly name = "VersionCursorError";
 	constructor() {
-		super("Version cursor is invalid or its manifest has changed");
+		super("Version cursor is invalid or the publication history has changed");
 	}
 }
 
 /** Publication inventory only: page bounds may change without changing the query context. */
 export class VersionPage {
-	readonly artefactId: VersionsInput["artefactId"];
+	readonly request: VersionsInput & { readonly limit: number };
+	get artefactId() {
+		return this.request.artefactId;
+	}
 	readonly #context: string;
-	readonly #limit: number;
 	readonly #cursor: { readonly generation: string; readonly after: number } | undefined;
 
 	static input(value: unknown): VersionsInput & { readonly limit: number } {
@@ -42,8 +43,7 @@ export class VersionPage {
 
 	constructor(storageId: string, value: unknown) {
 		const input = VersionPage.input(value);
-		this.artefactId = input.artefactId;
-		this.#limit = input.limit;
+		this.request = input;
 		this.#context = publicationListingDigest({ kind: "versions:v1", storageId, artefactId: this.artefactId });
 		if (input.cursor !== undefined) {
 			try {
@@ -68,15 +68,6 @@ export class VersionPage {
 		}
 	}
 
-	finish(manifest: ArtefactManifest | undefined): Page<VersionInfo> {
-		const versions = (manifest?.versions ?? []).toSorted((first, second) => first.ref.version - second.ref.version);
-		return this.select(
-			publicationListingDigest(manifest ?? {}),
-			(number) => versions.some((version) => version.ref.version === number),
-			(after) => versions.filter((version) => version.ref.version > after),
-		);
-	}
-
 	select(
 		generation: string,
 		contains: (version: number) => boolean,
@@ -86,15 +77,15 @@ export class VersionPage {
 		if (cursor && (cursor.generation !== generation || !contains(cursor.after))) {
 			throw new VersionCursorError();
 		}
-		const remaining = fetch(cursor?.after ?? 0, this.#limit + 1);
+		const remaining = fetch(cursor?.after ?? 0, this.request.limit + 1);
 		if (cursor && remaining.length === 0) {
 			throw new VersionCursorError();
 		}
-		const items = remaining.slice(0, this.#limit);
+		const items = remaining.slice(0, this.request.limit);
 		const last = items.at(-1);
 		return structuredClone({
 			items,
-			...(remaining.length > this.#limit && last
+			...(remaining.length > this.request.limit && last
 				? { nextCursor: JSON.stringify({ context: this.#context, generation, after: last.ref.version }) }
 				: {}),
 		});

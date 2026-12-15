@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,12 +10,12 @@ import {
 	ReferenceAttachmentConflictError,
 } from "../../src/domain/reference-attachment.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/binding-mutation-registry.ts";
-import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { attachmentEvidence, observeAttachments } from "../storage/attachment-evidence.ts";
 import { blockedDraftClose } from "../storage/binding-create-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
@@ -51,8 +50,11 @@ function retainsRefreshFailure(
 	if (kind === "admission-projection" || kind === "navigation") {
 		return actual === deferred;
 	}
-	if (kind === "cancel" || kind === "lifetime") {
-		return actual === original;
+	if (kind === "cancel") {
+		return actual instanceof AuthoringCallCancelledError && actual.cause === original;
+	}
+	if (kind === "lifetime") {
+		return actual instanceof AuthoringAdmissionError && actual.reason === "stale_runtime" && actual.cause === original;
 	}
 	if (kind === "revoked-projection" || kind === "spoofed-admission") {
 		return Error.isError(actual) && actual.cause === original;
@@ -173,7 +175,7 @@ async function failedRefresh(kind: RefreshFailure, mode: "reference" | "copy") {
 	const cancellation = new Error("Cancelled during canonical reference refresh");
 	const attaching = Promise.allSettled([client.attach(request, { operationId, signal: abort.signal })]);
 	await materialising.promise;
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(operation).record, "utf8"));
+	const raw: unknown = attachmentEvidence(root, operation);
 	const decode = mode === "copy" ? decodeCopyAttachmentRecord : decodeReferenceAttachmentRecord;
 	const reserved = decode(raw, operation);
 	await client.create(
@@ -186,17 +188,10 @@ async function failedRefresh(kind: RefreshFailure, mode: "reference" | "copy") {
 			.filter((entry) => entry.type === "custom" && entry.customType === BINDING_MUTATION_REFERENCE_TYPE);
 	const recorded = references();
 	const deferral: { failure?: unknown } = {};
-	const namespace = mode === "copy" ? host.copyNamespace() : host.referenceNamespace();
-	const realWrite = namespace.write.bind(namespace);
-	const write = vi.spyOn(namespace, "write");
-	write.mockImplementationOnce(async (...args) => {
-		write.mockRestore();
-		try {
-			await realWrite(...args);
-		} catch (error) {
+	observeAttachments(root, {
+		onDenied: (error) => {
 			deferral.failure = error;
-			throw error;
-		}
+		},
 	});
 	const projector = host.projector();
 	const realProject = projector.project.bind(projector);
@@ -255,7 +250,7 @@ async function failedRefresh(kind: RefreshFailure, mode: "reference" | "copy") {
 		primary = client.signal.reason;
 	}
 	const identityPreserved = retainsRefreshFailure(kind, actualFailure, deferral.failure, primary, cause);
-	const finalRaw: unknown = JSON.parse(await readFile(root.operationPaths(operation).record, "utf8"));
+	const finalRaw: unknown = attachmentEvidence(root, operation);
 	const final = decode(finalRaw, operation);
 	await closing;
 	await host.runtime.dispose();
@@ -266,10 +261,9 @@ async function failedRefresh(kind: RefreshFailure, mode: "reference" | "copy") {
 			status: outcome.status,
 			identityPreserved,
 			deferred:
-				deferral.failure instanceof AtomicFileError &&
-				deferral.failure.cause instanceof
+				deferral.failure instanceof
 					(mode === "copy" ? CopyAttachmentConflictError : ReferenceAttachmentConflictError) &&
-				deferral.failure.cause.kind === "origin",
+				deferral.failure.kind === "origin",
 			final,
 			references: references(),
 			events,

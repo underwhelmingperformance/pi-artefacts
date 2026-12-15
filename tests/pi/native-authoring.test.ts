@@ -14,7 +14,7 @@ import pMap from "p-map";
 import { parse } from "parse5";
 import type { DefaultTreeAdapterTypes } from "parse5";
 import type { JsonObject, ReadonlyDeep } from "type-fest";
-import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, onTestFinished, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationId, VersionRef } from "../../src/api/types.ts";
@@ -47,18 +47,18 @@ import { BindingOperationReads } from "../../src/service/binding-operation-reads
 import { nodeAppDataBackupRename } from "../../src/storage/app-data-backup-rename.ts";
 import type { AppDataBackupRename } from "../../src/storage/app-data-backup-rename.ts";
 import { AppDataStore } from "../../src/storage/app-data-store.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { errorCause, LockCancelledError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
-import type { KernelLockProvider, LockState } from "../../src/storage/kernel-lock.ts";
+import type { KernelLockProvider, LockScope, LockState } from "../../src/storage/kernel-lock.ts";
 import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observePublications } from "../storage/publication-evidence.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
+import { pauseVersionPage } from "./authoring-read-failure-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 import { captureTerminal } from "./interactive-terminal-fixture.ts";
 
@@ -1155,30 +1155,54 @@ function mismatchedBackupStageRead(field: "dev" | "ino") {
 	return { io, reads: () => reads };
 }
 
-function pauseSelectedManifestVerification() {
+function observeAuthorityQueries(
+	root: StoreRoot,
+	hooks: {
+		readonly selected?: () => Promise<void> | void;
+		readonly advances?: (scope: LockScope) => Promise<void> | void;
+	},
+) {
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const database = publications(scope);
+		const selected = database.publishedReference.bind(database);
+		const advances = database.committedPredecessors.bind(database);
+		database.publishedReference = async (...args) => {
+			const result = await selected(...args);
+			await hooks.selected?.();
+			return result;
+		};
+		database.committedPredecessors = async (...args) => {
+			const result = await advances(...args);
+			await hooks.advances?.(scope);
+			return result;
+		};
+		return database;
+	});
+	onTestFinished(() => {
+		spy.mockRestore();
+	});
+}
+
+function pauseSelectionProof(root: StoreRoot, proof: "projection" | "pre-read scan") {
 	const checking = Promise.withResolvers<void>();
 	const resume = Promise.withResolvers<void>();
-	let manifestPath = "";
-	let probes = 0;
-	return {
-		directoryIo: {
-			...nodeManagedDirectoryIo,
-			lstat: async (path: string) => {
-				// After the manifest and snapshot admissions, pause the first post-read identity check.
-				if (path === manifestPath && ++probes === 3) {
-					checking.resolve();
-					await resume.promise;
-				}
-				return nodeManagedDirectoryIo.lstat(path);
-			},
+	let scan = false;
+	const proofs: string[] = [];
+	observeAuthorityQueries(root, {
+		advances: () => {
+			scan = true;
 		},
-		pause: (path: string) => {
-			manifestPath = path;
+		selected: async () => {
+			const phase = scan ? "pre-read scan" : "projection";
+			proofs.push(phase);
+			if (phase === proof) {
+				checking.resolve();
+				await resume.promise;
+			}
 		},
-		checking: checking.promise,
-		probes: () => probes,
-		resume: resume.resolve,
-	};
+	});
+	return { checking: checking.promise, proofs, resume: resume.resolve };
 }
 
 function pauseBindingDirectoryAdmission() {
@@ -1187,7 +1211,7 @@ function pauseBindingDirectoryAdmission() {
 	const resume = Promise.withResolvers<void>();
 	const reads: string[] = [];
 	let drained = false;
-	const operationDirectoryIo = {
+	const artefactDirectoryIo = {
 		...nodeManagedDirectoryIo,
 		lstat: async (path: string) => {
 			if (inspection.getStore() !== true) {
@@ -1204,54 +1228,40 @@ function pauseBindingDirectoryAdmission() {
 			return result;
 		},
 	};
-	return { inspection, paused, resume, reads, drained: () => drained, operationDirectoryIo };
+	return { inspection, paused, resume, reads, drained: () => drained, artefactDirectoryIo };
 }
 
-function pauseBindingRecordReads(concurrentReads: number, skip = 0) {
+function pauseBindingRead(root: StoreRoot, kind: "projection" | "advances", skip = 0) {
 	const inspection = new AsyncLocalStorage<boolean>();
 	const reading = Promise.withResolvers<void>();
 	const resumeRead = Promise.withResolvers<void>();
 	const closing = Promise.withResolvers<void>();
 	const resumeClose = Promise.withResolvers<void>();
-	const readPositions: number[] = [];
-	const opened: string[] = [];
-	const closed: string[] = [];
-	let awaitingRead = 0;
-	let awaitingClose = 0;
-	let opens = 0;
-	const recordIo: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		open: async (path: string, flags: number, mode?: number) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			if (inspection.getStore() !== true || ++opens <= skip) {
-				return handle;
-			}
-			opened.push(path);
-			return {
-				...handle,
-				read: async (buffer, offset, length, position) => {
-					readPositions.push(position);
-					const result = await handle.read(buffer, offset, length, position);
-					if (position === 0) {
-						if (++awaitingRead === concurrentReads) {
-							reading.resolve();
-						}
-						await resumeRead.promise;
-					}
-					return result;
-				},
-				close: async () => {
-					if (++awaitingClose === concurrentReads) {
-						closing.resolve();
-					}
-					await resumeClose.promise;
-					await handle.close();
-					closed.push(path);
-				},
-			};
-		},
+	const reads: number[] = [];
+	const drained: number[] = [];
+	const pause = async (scope: LockScope) => {
+		if (inspection.getStore() !== true) {
+			return;
+		}
+		const index = reads.length;
+		reads.push(index);
+		if (index < skip) {
+			return;
+		}
+		reading.resolve();
+		await resumeRead.promise;
+		void root.track(scope, async () => {
+			closing.resolve();
+			await resumeClose.promise;
+			drained.push(index);
+		});
 	};
-	return { inspection, reading, resumeRead, closing, resumeClose, readPositions, opened, closed, recordIo };
+	if (kind === "projection") {
+		observePublications(root, { afterRead: pause });
+	} else {
+		observeAuthorityQueries(root, { advances: pause });
+	}
+	return { inspection, reading, resumeRead, closing, resumeClose, reads, drained };
 }
 
 function rejectMutationIoInQueries() {
@@ -1272,7 +1282,7 @@ function rejectMutationIoInQueries() {
 }
 
 function pauseFailingAuthorityScan() {
-	const reading = Promise.withResolvers<string>();
+	const reading = Promise.withResolvers<void>();
 	const resume = Promise.withResolvers<Error>();
 	let phase: "idle" | "app-data" | "final-scan" = "idle";
 	const native = new KernelLocks();
@@ -1293,50 +1303,32 @@ function pauseFailingAuthorityScan() {
 			};
 		},
 	};
-	const recordIo: AtomicFileIo = {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			if (phase === "final-scan") {
-				phase = "idle";
-				reading.resolve(path);
-				throw await resume.promise;
-			}
-			return nodeAtomicFileIo.open(path, flags, mode);
-		},
-	};
 	return {
-		recordIo,
 		locks,
-		watchInspection: () => {
+		watchInspection: (root: StoreRoot) => {
 			phase = "app-data";
+			observeAuthorityQueries(root, {
+				advances: async () => {
+					if (phase === "final-scan") {
+						phase = "idle";
+						reading.resolve();
+						throw await resume.promise;
+					}
+				},
+			});
 		},
 		reading: reading.promise,
 		fail: resume.resolve,
 	};
 }
 
-function bindingProjector(root: StoreRoot, recordIo?: AtomicFileIo): PiActiveBranchBindingProjection {
-	const publications = new Publications(
-		root,
-		{ eligible: () => false, validate: (): undefined => {}, consume: () => {} },
-		recordIo === undefined ? undefined : { recordIo },
-	);
-	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, recordIo);
-	return new PiActiveBranchBindingProjection(root, new BindingOperationReads(root, publications, undefined, namespace));
-}
-
-function projectionManifestIo(
-	manifestDirectoryIo: Readonly<ReturnType<typeof pauseSelectedManifestVerification>["directoryIo"]>,
-): NonNullable<NativePiAuthoringOptions["composition"]> {
-	return {
-		createProjector: (root) => {
-			const projector = bindingProjector(root);
-			return {
-				project: (branch, scope, selection) =>
-					projector.project(branch, scope, selection && { ...selection, manifestDirectoryIo }),
-			};
-		},
-	};
+function bindingProjector(root: StoreRoot): PiActiveBranchBindingProjection {
+	const publications = new Publications(root, {
+		eligible: () => false,
+		validate: (): undefined => {},
+		consume: () => {},
+	});
+	return new PiActiveBranchBindingProjection(root, new BindingOperationReads(root, publications));
 }
 
 function pauseInspectionProjection() {
@@ -4367,15 +4359,15 @@ describe("native Pi authoring", () => {
 		const { host, roots } = value;
 		const { session } = host.runtime;
 		const notifications = await observeTui(session, value.ui);
-		const { binding } = await publishForInspection(host);
+		const { binding, version } = await publishForInspection(host);
 		const root = lastRoot(roots);
 		await seedInspectionData(root, binding);
-		const { manifest } = root.artefactPaths(binding.artefactId);
+		const installed = join(root.versionPath(version.ref), "installed.json");
 		fence.pause(join(root.paths.locks, `app-data-${binding.artefactId}.lock`));
 		const running = session.prompt(backupCommand(binding));
 		try {
 			await Promise.race([fence.paused, running.then(() => assert.fail("Backup did not read the application data"))]);
-			await chmod(manifest, 0o644);
+			await chmod(installed, 0o644);
 			fence.resume();
 			await running;
 			await expect(access(join(root.paths.appData, "backups"))).rejects.toMatchObject({ code: "ENOENT" });
@@ -4383,7 +4375,7 @@ describe("native Pi authoring", () => {
 		} finally {
 			fence.resume();
 			await running;
-			await chmod(manifest, 0o600);
+			await chmod(installed, 0o600);
 		}
 		value.unsubscribe();
 	});
@@ -4470,13 +4462,13 @@ describe("native Pi authoring", () => {
 			Object.assign(host.controls, { appendFailure });
 			const publication = await publishGalleryDispatch(client, unrelated, "Unrelated version");
 			expect(publication.registry.status).toBe(registry);
-			const { manifest } = lastRoot(roots).artefactPaths(unrelated.artefactId);
-			await chmod(manifest, 0o644);
+			const installed = join(lastRoot(roots).versionPath(publication.version.ref), "installed.json");
+			await chmod(installed, 0o644);
 			try {
 				await session.prompt(inspectionCommand(binding));
 				expect(notifications).toStrictEqual([{ message: "Application data: missing", type: "info" }]);
 			} finally {
-				await chmod(manifest, 0o600);
+				await chmod(installed, 0o600);
 				value.unsubscribe();
 			}
 		},
@@ -4501,10 +4493,9 @@ describe("native Pi authoring", () => {
 		"keeps paired app data and final scan failures private ($origin origin)",
 		async ({ change, diagnosticCount, notices }) => {
 			const scanIoFailure = new Error("Private final scan failure");
-			const { recordIo, locks, watchInspection, reading, fail } = pauseFailingAuthorityScan();
+			const { locks, watchInspection, reading, fail } = pauseFailingAuthorityScan();
 			const value = await fixture({
 				storeOptions: { locks },
-				composition: { appDataInspection: { recordIo } },
 			});
 			const { host, roots } = value;
 			const { session } = host.runtime;
@@ -4515,12 +4506,11 @@ describe("native Pi authoring", () => {
 			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
 			await seedInspectionData(root, binding);
 			await chmod(dataPath, 0o644);
-			watchInspection();
+			watchInspection(root);
 			const running = session.prompt(inspectionCommand(binding));
-			let recordPath = "";
+
 			try {
-				recordPath = await Promise.race([reading, running.then(() => "finished")]);
-				expect(recordPath).not.toBe("finished");
+				await Promise.race([reading, running.then(() => assert.fail("The final scan did not pause"))]);
 				await expect(root.locks.probe(join(root.paths.locks, "operations.lock"))).resolves.toBe("held");
 				change(session.sessionManager, anchor);
 			} finally {
@@ -4528,7 +4518,7 @@ describe("native Pi authoring", () => {
 				await running;
 			}
 			const readFailure = new UnsafeStoreEntryError(dataPath);
-			const scanFailure = new AtomicFileError("io", recordPath, { cause: scanIoFailure });
+
 			expect({
 				notifications,
 				messages: value.messages,
@@ -4545,7 +4535,7 @@ describe("native Pi authoring", () => {
 				diagnostics: Array.from({ length: diagnosticCount }, () => ({
 					type: AggregateError,
 					cause: readFailure,
-					failures: [readFailure, scanFailure],
+					failures: [readFailure, scanIoFailure],
 				})),
 			});
 			value.unsubscribe();
@@ -4595,19 +4585,12 @@ describe("native Pi authoring", () => {
 		value.unsubscribe();
 	});
 
-	it.each([
-		{ proof: "projection", composition: projectionManifestIo },
-		{ proof: "pre-read scan", composition: (directoryIo) => ({ appDataInspection: { directoryIo } }) },
-	])(
-		"inspects the still-selected version during publication through a second binding ($proof proof)",
-		async ({ composition }) => {
+	it.each(["projection", "pre-read scan"] as const)(
+		"inspects the still-selected version during publication through a second binding (%s proof)",
+		async (proof) => {
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 			const fence = pauseAppDataFence("read");
-			const manifest = pauseSelectedManifestVerification();
-			const value = await fixture({
-				storeOptions: { locks: fence.locks },
-				composition: composition(manifest.directoryIo),
-			});
+			const value = await fixture({ storeOptions: { locks: fence.locks } });
 			const { host, roots } = value;
 			const { session } = host.runtime;
 			const notifications = await observeTui(session, value.ui);
@@ -4623,28 +4606,27 @@ describe("native Pi authoring", () => {
 			const branch = structuredClone(session.sessionManager.getBranch());
 			const dataPath = join(root.paths.appData, `${binding.artefactId}.json`);
 			const before = await readFile(dataPath);
-			manifest.pause(root.artefactPaths(binding.artefactId).manifest);
+			const selection = pauseSelectionProof(root, proof);
 			fence.pause(join(root.paths.locks, `app-data-${binding.artefactId}.lock`));
 			const running = session.prompt(inspectionCommand(binding));
 			const work: { publishing?: ReturnType<typeof publishGalleryDispatch> } = {};
-			const observed: { manifestFence?: LockState; appDataRead?: string } = {};
+			const observed: { selectionFence?: LockState; appDataRead?: string } = {};
 			try {
 				await expect(
 					Promise.race([
-						manifest.checking.then(() => "checking"),
-						fence.paused.then(() => "app data reached before manifest proof"),
+						selection.checking.then(() => "checking"),
+						fence.paused.then(() => "app data reached before the selected version check"),
 						running.then(() => "finished"),
 					]),
 				).resolves.toBe("checking");
-				const manifestFence = await root.locks.probe(join(root.paths.locks, "operations.lock"));
-				observed.manifestFence = manifestFence;
+				const selectionFence = await root.locks.probe(join(root.paths.locks, "operations.lock"));
+				observed.selectionFence = selectionFence;
 				const publishing = publishGalleryDispatch(client, attached, "Cooperative successor");
 				work.publishing = publishing;
 				void Promise.allSettled([publishing]);
-				// Without the fence, let the writer replace the manifest before the reader verifies its snapshot.
-				const beforeManifestResume = { free: publishing, held: Promise.resolve() };
-				await beforeManifestResume[manifestFence];
-				manifest.resume();
+				const beforeSelectionResume = { free: publishing, held: Promise.resolve() };
+				await beforeSelectionResume[selectionFence];
+				selection.resume();
 				observed.appDataRead = await Promise.race([fence.paused.then(() => "paused"), running.then(() => "finished")]);
 				const latest = await publishing;
 				expect({ ref: latest.version.ref, registry: latest.registry.status }).toStrictEqual({
@@ -4652,7 +4634,7 @@ describe("native Pi authoring", () => {
 					registry: "recorded",
 				});
 			} finally {
-				manifest.resume();
+				selection.resume();
 				fence.resume();
 				await Promise.all([running, work.publishing]);
 			}
@@ -4664,7 +4646,7 @@ describe("native Pi authoring", () => {
 				messages: value.messages,
 				errors: host.errors,
 			}).toStrictEqual({
-				manifestFence: "held",
+				selectionFence: "held",
 				appDataRead: "paused",
 				notifications: [
 					{
@@ -4773,10 +4755,10 @@ describe("native Pi authoring", () => {
 		value.unsubscribe();
 	});
 
-	it("drains the first initial binding scan metadata read without further I/O when app data inspection is revoked", async () => {
+	it("drains artefact directory admission when app data inspection is revoked", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const { inspection, operationDirectoryIo, paused, resume, reads, drained } = pauseBindingDirectoryAdmission();
-		const value = await fixture({ composition: { appDataInspection: { directoryIo: operationDirectoryIo } } });
+		const { inspection, artefactDirectoryIo, paused, resume, reads, drained } = pauseBindingDirectoryAdmission();
+		const value = await fixture({ composition: { appDataInspection: { directoryIo: artefactDirectoryIo } } });
 		const { host, roots } = value;
 		const { session } = host.runtime;
 		const notifications = await observeTui(session, value.ui);
@@ -4799,7 +4781,7 @@ describe("native Pi authoring", () => {
 		}
 		await expect(root.locks.probe(fence)).resolves.toBe("free");
 		expect({ reads, drained: drained(), notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
-			reads: [root.path, root.paths.operations],
+			reads: [root.path, root.paths.artefacts],
 			drained: true,
 			notifications: [],
 			messages: [],
@@ -4808,26 +4790,18 @@ describe("native Pi authoring", () => {
 		value.unsubscribe();
 	});
 
-	it("drains the initial bindings reads without starting more records after app data inspection is revoked", async () => {
+	it("drains the binding advance query before releasing the fence on app data revocation", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const concurrentReads = 8;
-		const { inspection, reading, resumeRead, closing, resumeClose, readPositions, opened, closed, recordIo } =
-			pauseBindingRecordReads(concurrentReads);
-		const value = await fixture({ composition: { appDataInspection: { recordIo } } });
+		const value = await fixture();
 		const { host, roots } = value;
 		const { session } = host.runtime;
 		const notifications = await observeTui(session, value.ui);
 		const { binding, client } = await publishForInspection(host);
-		await pMap(
-			Array.from({ length: concurrentReads - 1 }, (_, index) => index),
-			(index) =>
-				client.create(
-					{ format: "html", title: `Draft ${index}`, description: "Additional scan record", feedback: "pi" },
-					{ operationId: newOperationId() },
-				),
-			{ concurrency: 1 },
-		);
 		const root = lastRoot(roots);
+		const { inspection, reading, resumeRead, closing, resumeClose, reads, drained } = pauseBindingRead(
+			root,
+			"advances",
+		);
 		const fence = join(root.paths.locks, "operations.lock");
 		const running = inspection.run(true, () => session.prompt(inspectionCommand(binding)));
 		let rebuilt = Promise.resolve();
@@ -4848,9 +4822,7 @@ describe("native Pi authoring", () => {
 			resumeClose.resolve();
 			await Promise.all([running, rebuilt]);
 		}
-		expect(readPositions).toStrictEqual(Array.from({ length: concurrentReads }, () => 0));
-		expect(opened).toHaveLength(concurrentReads);
-		expect(closed.toSorted()).toStrictEqual(opened.toSorted());
+		expect({ reads, drained }).toStrictEqual({ reads: [0], drained: [0] });
 		await expect(root.locks.probe(fence)).resolves.toBe("free");
 		expect({ notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
 			notifications: [],
@@ -4860,33 +4832,32 @@ describe("native Pi authoring", () => {
 		value.unsubscribe();
 	});
 
-	it("drains the initial projection manifest check under its fence on app data inspection revocation", async () => {
+	it("drains the initial projection version check under its fence on app data inspection revocation", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const manifest = pauseSelectedManifestVerification();
-		const value = await fixture({ composition: projectionManifestIo(manifest.directoryIo) });
+		const value = await fixture();
 		const { host, roots } = value;
 		const { session } = host.runtime;
 		const notifications = await observeTui(session, value.ui);
 		const { binding, client } = await publishForInspection(host);
 		const root = lastRoot(roots);
 		const fence = join(root.paths.locks, "operations.lock");
-		manifest.pause(root.artefactPaths(binding.artefactId).manifest);
+		const selection = pauseSelectionProof(root, "projection");
 		const running = session.prompt(inspectionCommand(binding));
 		let rebuilt = Promise.resolve();
 		try {
 			await expect(
-				Promise.race([manifest.checking.then(() => "checking"), running.then(() => "finished")]),
+				Promise.race([selection.checking.then(() => "checking"), running.then(() => "finished")]),
 			).resolves.toBe("checking");
 			rebuilt = host.active().rebuild();
 			expect(client.signal.aborted).toBe(false);
 			await expect(root.locks.probe(fence)).resolves.toBe("held");
 		} finally {
-			manifest.resume();
+			selection.resume();
 			await Promise.all([running, rebuilt]);
 		}
 		await expect(root.locks.probe(fence)).resolves.toBe("free");
-		expect({ probes: manifest.probes(), notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
-			probes: 3,
+		expect({ proofs: selection.proofs, notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			proofs: ["projection"],
 			notifications: [],
 			messages: [],
 			errors: [],
@@ -4897,18 +4868,19 @@ describe("native Pi authoring", () => {
 	it.each([
 		{ record: "create", skip: 0 },
 		{ record: "publish", skip: 1 },
-	])("drains the initial projection $record chunk on app data inspection revocation", async ({ skip }) => {
+	])("drains the initial projection $record receipt on app data inspection revocation", async ({ skip }) => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const { inspection, reading, resumeRead, closing, resumeClose, readPositions, opened, closed, recordIo } =
-			pauseBindingRecordReads(1, skip);
-		const value = await fixture({
-			composition: { createProjector: (root) => bindingProjector(root, recordIo) },
-		});
+		const value = await fixture();
 		const { host, roots } = value;
 		const { session } = host.runtime;
 		const notifications = await observeTui(session, value.ui);
 		const { binding, client } = await publishForInspection(host);
 		const root = lastRoot(roots);
+		const { inspection, reading, resumeRead, closing, resumeClose, reads, drained } = pauseBindingRead(
+			root,
+			"projection",
+			skip,
+		);
 		const running = inspection.run(true, () => session.prompt(inspectionCommand(binding)));
 		let rebuilt = Promise.resolve();
 		try {
@@ -4929,10 +4901,9 @@ describe("native Pi authoring", () => {
 			resumeClose.resolve();
 			await Promise.all([running, rebuilt]);
 		}
-		expect(opened).toHaveLength(1);
-		expect({ readPositions, closed, notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
-			readPositions: [0],
-			closed: opened,
+		expect({ reads, drained, notifications, messages: value.messages, errors: host.errors }).toStrictEqual({
+			reads: Array.from({ length: skip + 1 }, (_, index) => index),
+			drained: [skip],
 			notifications: [],
 			messages: [],
 			errors: [],
@@ -4963,18 +4934,13 @@ describe("native Pi authoring", () => {
 		const dataPath = join(root.paths.locks, `app-data-${artefactId}.lock`);
 		const held = await native.acquire(dataPath);
 		const inspectionWait = Promise.withResolvers<Readonly<AbortSignal> | undefined>();
-		const clientWait = Promise.withResolvers<void>();
-		const resumeClient = Promise.withResolvers<void>();
+		const query = pauseVersionPage(root);
 		beforeAcquire.set(dataPath, inspectionWait.resolve);
-		beforeAcquire.set(root.artefactPaths(artefactId).lock, () => {
-			clientWait.resolve();
-			return resumeClient.promise;
-		});
 		const clientRead = client.versions({ artefactId });
 		const clientOutcome = Promise.allSettled([clientRead]);
 		const running = session.prompt(inspectionCommand(binding));
 		try {
-			await expect(Promise.race([clientWait.promise.then(() => "waiting"), clientOutcome])).resolves.toBe("waiting");
+			await expect(Promise.race([query.entered.then(() => "waiting"), clientOutcome])).resolves.toBe("waiting");
 			await expect(
 				Promise.race([inspectionWait.promise.then(() => "waiting"), running.then(() => "finished")]),
 			).resolves.toBe("waiting");
@@ -4988,7 +4954,7 @@ describe("native Pi authoring", () => {
 			await running;
 			await expect(native.probe(dataPath)).resolves.toBe("held");
 		} finally {
-			resumeClient.resolve();
+			query.resume();
 			await held.close();
 			await Promise.all([running, clientOutcome]);
 		}

@@ -4,16 +4,15 @@ import { describe, expect, it } from "vitest";
 
 import type { CommittedBinding } from "../../src/domain/binding-create.ts";
 import type { CopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observeAttachments } from "./attachment-evidence.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type DrainMode = "committed" | "cancelled" | "reported-rename" | "precommit" | "parent" | "sibling";
+type DrainMode = "committed" | "cancelled" | "lost-reply" | "precommit" | "parent" | "sibling";
 
 async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boolean, method: "attach" | "attachRecord") {
 	const source = await seedReferenceVersion(root);
@@ -39,7 +38,7 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 			const lock = await root.locks.acquire(path, options);
 			if (observed) {
 				acquired.push(path);
-				if (path.startsWith(join(root.paths.locks, "binding-"))) {
+				if (path === join(root.paths.locks, "operations.lock")) {
 					state.target = path;
 				}
 			}
@@ -78,19 +77,21 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 	};
 	const admitted = await StoreRoot.open(root.path, { locks });
 	state.leasePath = join(admitted.paths.leases, `runtime-${admitted.leaseId}.lock`);
-	const attachments = new CopyAttachments(admitted, gate, {
-		rename: (temporary, destination) => {
+	observeAttachments(admitted, {
+		beforeCommit: () => {
 			attempted = true;
 			if (mode === "precommit") {
 				throw precommit;
 			}
-			nodeAtomicMetadataIo.rename(temporary, destination);
-			events.push("record-renamed");
-			if (mode === "reported-rename") {
-				throw new Error("Successful native rename reported failure");
+		},
+		afterCommit: () => {
+			events.push("committed");
+			if (mode === "lost-reply") {
+				throw new Error("Commit reply lost");
 			}
 		},
 	});
+	const attachments = new CopyAttachments(admitted, gate);
 	const replay: { pending?: Promise<CommittedBinding | CopyAttachmentRecord>; closedAtReceipt?: readonly string[] } =
 		{};
 	const drained = admitted.run<CommittedBinding | CopyAttachmentRecord | string>((scope) => {
@@ -133,7 +134,7 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 		const [attachment] = await Promise.allSettled([replay.pending]);
 		await closing;
 		if (state.target === undefined) {
-			throw new Error("Expected the acquired binding lock");
+			throw new Error("Expected the acquired namespace lock");
 		}
 		const record = await copyRecord(root, input);
 		const committed = method === "attachRecord" ? record : record.result;
@@ -142,7 +143,7 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 		const primary: unknown = members[0];
 		const successful = mode !== "precommit";
 		const unrelated = mode === "parent" || mode === "sibling";
-		const atomic: unknown = expect.any(AtomicFileError);
+
 		return {
 			actual: {
 				before,
@@ -150,7 +151,7 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 				attachment: successful ? attachment : attachment.status,
 				drained: successful && !unrelated ? outcome : outcome.status,
 				independentRetained: outcome.status === "rejected" && outcome.reason === independent,
-				precommitPrimary: primary instanceof AtomicFileError && primary.cause === precommit,
+				precommitPrimary: primary === precommit,
 				precommitMembers: successful ? [] : members,
 				state: record.state,
 				consumed: gate.consumed,
@@ -170,7 +171,7 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 						: "rejected",
 				independentRetained: unrelated,
 				precommitPrimary: !successful,
-				precommitMembers: successful ? [] : [atomic, childFailure],
+				precommitMembers: successful ? [] : [precommit, childFailure],
 				state: successful ? "committed" : "reserved",
 				consumed: successful ? [{ origin: input.origin, result: record.result }] : [],
 				callbackBeforeDrain: true,
@@ -189,7 +190,7 @@ async function nativeCopyDrain(root: StoreRoot, mode: DrainMode, detached: boole
 
 describe("copy attachment post-owner-drain outcome", () => {
 	it.each(
-		(["committed", "cancelled", "reported-rename", "precommit", "parent", "sibling"] as const).flatMap((mode) =>
+		(["committed", "cancelled", "lost-reply", "precommit", "parent", "sibling"] as const).flatMap((mode) =>
 			[false, true].flatMap((detached) =>
 				(["attach", "attachRecord"] as const).map((method) => ({ mode, detached, method })),
 			),

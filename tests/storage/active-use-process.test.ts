@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 
 import type { VersionRef } from "../../src/api/types.ts";
 import type { ReferenceOwner } from "../../src/domain/retained-reference.ts";
-import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { ActiveUses, DEFAULT_ACTIVE_USE_LIMITS } from "../../src/storage/active-uses.ts";
 import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
@@ -28,16 +27,13 @@ function reap(root: StoreRoot) {
 }
 
 async function publishedHistoryOwner(root: StoreRoot, ref: VersionRef): Promise<ReferenceOwner> {
-	const paths = root.artefactPaths(ref.artefactId);
-	const raw: unknown = JSON.parse(await readFile(paths.manifest, "utf8"));
-	const manifest = decodeArtefactManifest(raw, root.identity.storageId, ref.artefactId);
-	const publication = manifest.publications.find((entry) => entry.ref.version === ref.version);
-	if (!publication) {
+	const evidence = await root.run((scope) => root.publications(scope).publishedReference(ref));
+	if (!evidence) {
 		throw new Error("Expected fixture publication");
 	}
 	return {
 		kind: "history",
-		sessionId: publication.operation.sessionId,
+		sessionId: evidence.publication.operation.sessionId,
 		bindingId: binding.id,
 		generation: binding.generation,
 		recordId: "permanent-history",

@@ -31,14 +31,12 @@ import { nodeCaptureCleanupTreeIo, planCaptureTree, removeCapturePayload } from 
 import type { CaptureCleanupTreeIo } from "./capture-cleanup-tree.ts";
 import { errorCause } from "./errors.ts";
 import type { LockScope, PostDrainRecovery } from "./kernel-lock.ts";
-import { ManagedEntryLimitError } from "./managed-descendants.ts";
 import { acquireManagedLock } from "./managed-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	isCopyAttachment,
 	parsePublicationOperationLimits,
 	PublicationNamespace,
-	PublicationOperationLimitError,
 	PublicationOperationMissingError,
 	PublicationPartialOperationError,
 } from "./publication-namespace.ts";
@@ -52,6 +50,15 @@ export class CaptureCleanupConflictError extends Error {
 	constructor(reason: CaptureCleanupConflictError["reason"]) {
 		super("Cannot use capture cleanup evidence for this operation");
 		this.reason = reason;
+	}
+}
+
+export class CaptureCleanupRecordLimitError extends Error {
+	override readonly name = "CaptureCleanupRecordLimitError";
+	readonly maximum: number;
+	constructor(maximum: number) {
+		super(`Capture cleanup record exceeds ${maximum} bytes`);
+		this.maximum = maximum;
 	}
 }
 
@@ -132,7 +139,7 @@ export class CaptureCleanup {
 			signal,
 			async (scope) => {
 				const { copy: retired, committed } = await this.#operations(scope, async (namespaceScope) => {
-					const copy = await this.#copy(target);
+					const copy = await this.#copy(target, namespaceScope);
 					const found: { committed?: CaptureCleanupRecord } = {};
 					await this.#eachCleanupForTarget(operationKeyDigest(target), namespaceScope, (record) => {
 						if (found.committed) {
@@ -262,13 +269,13 @@ export class CaptureCleanup {
 		const sized = bindCaptureCleanupProposal(proposal, "0".repeat(64));
 		decodeCaptureCleanupRecord(sized, request.operation, this.#root.fileLimits);
 		if (Buffer.byteLength(JSON.stringify(sized)) > this.#limits.recordBytes) {
-			throw new PublicationOperationLimitError("recordBytes", this.#limits.recordBytes);
+			throw new CaptureCleanupRecordLimitError(this.#limits.recordBytes);
 		}
 		return proposal;
 	}
 
-	async #copy(target: OperationKey): Promise<RetiredDraftCopy> {
-		const copy = await this.#namespace.read(target);
+	async #copy(target: OperationKey, scope: LockScope): Promise<RetiredDraftCopy> {
+		const copy = await this.#namespace.read(target, scope);
 		const retired = copy && isCopyAttachment(copy) ? retiredDraftCopy(copy) : undefined;
 		if (!retired) {
 			throw new CaptureCleanupConflictError("ineligible");
@@ -283,13 +290,13 @@ export class CaptureCleanup {
 	): Promise<{ readonly copy: RetiredDraftCopy; readonly committed?: CaptureCleanupRecord }> {
 		const path = this.#root.paths.operations;
 		checkTreeCancellation(path, scope.signal);
-		const copy = await this.#copy(request.target);
+		const copy = await this.#copy(request.target, scope);
 		const target = operationKeyDigest(request.target);
 		// Once the locked target read starts, apply can still adopt an exact receipt from its own record.
 		if (!rememberCommitted) {
 			checkTreeCancellation(path, scope.signal);
 		}
-		const named = await this.#namespace.read(request.operation);
+		const named = await this.#namespace.read(request.operation, scope);
 		if (named && (named.kind !== "capture-cleanup" || operationKeyDigest(named.target) !== target)) {
 			throw new CaptureCleanupConflictError("operation");
 		}
@@ -332,8 +339,8 @@ export class CaptureCleanup {
 	): Promise<void> {
 		checkTreeCancellation(this.#root.paths.operations, scope.signal);
 		const directory = await this.#namespace.directory();
-		const scan = directory.inspectEntries(
-			this.#limits.entries,
+		await directory.inspectEntries(
+			Number.MAX_SAFE_INTEGER,
 			async (name) => {
 				if (!/^[\da-f]{64}\.json$/u.test(name) || name === exclude) {
 					return;
@@ -348,12 +355,6 @@ export class CaptureCleanup {
 			},
 			scope.signal,
 		);
-		await scan.catch((error: unknown) => {
-			if (error instanceof ManagedEntryLimitError && error.path === directory.path) {
-				throw new PublicationOperationLimitError("entries", this.#limits.entries, { cause: error });
-			}
-			throw error;
-		});
 	}
 
 	async #finish(
@@ -367,7 +368,7 @@ export class CaptureCleanup {
 			return;
 		}
 		await this.#operations(scope, async () => {
-			if (JSON.stringify(await this.#namespace.read(record.operation)) !== JSON.stringify(record)) {
+			if (JSON.stringify(await this.#namespace.read(record.operation, scope)) !== JSON.stringify(record)) {
 				throw new CaptureCleanupConflictError("operation");
 			}
 			await this.#namespace.verifyCaptureCleanupCompletion(record, this.#identifyStage);
@@ -428,7 +429,7 @@ export class CaptureCleanup {
 					admission,
 					async () => {
 						// Never acquire a lock for a fresh/reserved target; a fresh COPY can acquire its own lock under operations.lock.
-						await this.#copy(target);
+						await this.#copy(target, admission);
 						return this.#locked(lock, admission, use);
 					},
 					recover,

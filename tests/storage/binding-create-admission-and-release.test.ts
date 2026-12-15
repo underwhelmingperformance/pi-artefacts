@@ -1,6 +1,6 @@
 /// <reference lib="esnext.error" />
 
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -11,8 +11,16 @@ import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/stor
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { createInput, createRecord, CreateProtocol, draftTree } from "./binding-create-fixtures.ts";
+import {
+	createEvidence,
+	corruptCreateRecord,
+	createInput,
+	createRecord,
+	CreateProtocol,
+	draftTree,
+} from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 type AdmissionFailure = "conflict" | "record";
@@ -43,7 +51,7 @@ async function previousAdmissionFailure(root: StoreRoot, kind: AdmissionFailure)
 	await root.run((scope) => creates.create(input, scope));
 	if (kind === "record") {
 		const { operation } = ownBindingCreate(input, root.identity.storageId);
-		await writeFile(root.operationPaths(operation).record, "{}");
+		corruptCreateRecord(root, operation);
 	}
 	const requests = { record: input, conflict: { ...input, workspaceId: "other-workspace" } };
 	const errors = { record: StorageRecordError, conflict: BindingCreateConflictError };
@@ -61,8 +69,19 @@ async function installEvidence(root: StoreRoot, input: ReturnType<typeof createI
 	await root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(alternatives[evidence], scope));
 	const record = await createRecord(root, input);
 	if (evidence === "corrupt") {
-		await writeFile(root.operationPaths(record.operation).record, "{}");
+		corruptCreateRecord(root, record.operation);
 	}
+}
+
+function failFirstOpen(): typeof PublicationConnection.open {
+	let opening = true;
+	return (...args) => {
+		if (opening) {
+			opening = false;
+			return Promise.reject(new Error("First database open failed"));
+		}
+		return PublicationConnection.open(...args);
+	};
 }
 
 function acquisitionFault(root: StoreRoot, primary: Readonly<Error>): KernelLockProvider {
@@ -169,8 +188,7 @@ describe("binding create admission provenance and synchronous release", () => {
 			const input = createInput();
 			await installEvidence(root, input, current);
 			const { operation } = ownBindingCreate(input, root.identity.storageId);
-			const path = root.operationPaths(operation).record;
-			const recordText = await readFile(path, "utf8");
+			const recordText = createEvidence(root, operation);
 			const drafts = await draftTree(root.paths.drafts);
 			const admitted = await StoreRoot.open(root.path, { locks: acquisitionFault(root, primary) });
 			try {
@@ -184,7 +202,7 @@ describe("binding create admission provenance and synchronous release", () => {
 					cause: error.cause,
 					errors,
 					primaryCause: primary.cause,
-					record: await readFile(path, "utf8"),
+					record: createEvidence(root, operation),
 					drafts: await draftTree(root.paths.drafts),
 				}).toStrictEqual({
 					cause: primary,
@@ -192,6 +210,24 @@ describe("binding create admission provenance and synchronous release", () => {
 					primaryCause,
 					record: recordText,
 					drafts,
+				});
+			} finally {
+				await admitted.close();
+			}
+		});
+	});
+
+	it("returns a committed receipt when the first database open fails", async () => {
+		await withReferenceStore(async (root) => {
+			const input = createInput();
+			const result = await root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(input, scope));
+			const admitted = await StoreRoot.open(root.path, { openPublications: failFirstOpen() });
+			try {
+				const gate = new CreateProtocol();
+				const replay = await admitted.run((scope) => new BindingCreates(admitted, gate).create(input, scope));
+				expect({ replay, consumed: gate.consumed }).toStrictEqual({
+					replay: result,
+					consumed: [{ origin: input.origin, result }],
 				});
 			} finally {
 				await admitted.close();

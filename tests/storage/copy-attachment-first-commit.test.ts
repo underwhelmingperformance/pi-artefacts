@@ -1,5 +1,4 @@
-import { lstat, mkdir, rename, rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -10,18 +9,17 @@ import {
 	ownCopyAttachment,
 } from "../../src/domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observeAttachments, replaceAttachment, removeAttachment } from "./attachment-evidence.ts";
+import { createEvidence, corruptCreateRecord } from "./binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type FactPoint = "replay" | "operation" | "namespace" | "binding" | "rename";
+type FactPoint = "replay" | "operation" | "namespace" | "commit";
 type Invocation = "awaited" | "detached";
 type ReturnMode = "attach" | "attachRecord";
 type CommittedOutput = CommittedBinding | CopyAttachmentRecord;
@@ -81,14 +79,14 @@ function firstFactBoundary(root: StoreRoot, input: ReturnType<typeof copyInput>,
 	const closing = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const { operation } = ownCopyAttachment(input, root.identity.storageId);
-	const recordPath = root.operationPaths(operation).record;
+
 	const namespacePath = join(root.paths.locks, "operations.lock");
-	const unavailable = `${recordPath}.known-commit`;
+
 	const closeFailure = new Error("Native lock released after first-known commit");
 	const notificationFailure = new Error("Notification validation unavailable after commit");
 	let namespaces = 0;
 	let selected = false;
-	const state = { heldPath: "", closes: 0, renamed: false, notificationChecks: 0 };
+	const state = { heldPath: "", closes: 0, committed: false, notificationChecks: 0 };
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
@@ -100,8 +98,7 @@ function firstFactBoundary(root: StoreRoot, input: ReturnType<typeof copyInput>,
 				replay: path === namespacePath && namespaces === 1,
 				operation: path === root.operationPaths(operation).lock,
 				namespace: path === namespacePath && namespaces === 2,
-				binding: basename(path).startsWith("binding-"),
-				rename: basename(path).startsWith("binding-"),
+				commit: path === namespacePath && namespaces === 2,
 			};
 			if (selected || !matches[point]) {
 				return lock;
@@ -114,10 +111,9 @@ function firstFactBoundary(root: StoreRoot, input: ReturnType<typeof copyInput>,
 				...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
 				run: (use, signal) => lock.run(use, signal),
 				close: async () => {
-					if (point !== "rename") {
-						await rename(recordPath, unavailable);
+					if (point !== "commit") {
+						removeAttachment(root, operation);
 					}
-					await mkdir(recordPath, { mode: 0o700 });
 					closing.resolve();
 					await release.promise;
 					await lock.close();
@@ -139,9 +135,9 @@ function firstFactBoundary(root: StoreRoot, input: ReturnType<typeof copyInput>,
 		release: release.resolve,
 		gate: {
 			validate: (origin: CreateOrigin) => {
-				if (point === "rename" && state.renamed) {
+				if (point === "commit" && state.committed) {
 					state.notificationChecks += 1;
-					nodeAtomicMetadataIo.rename(recordPath, unavailable);
+					removeAttachment(root, operation);
 					throw notificationFailure;
 				}
 				return gate.validate(origin);
@@ -150,9 +146,8 @@ function firstFactBoundary(root: StoreRoot, input: ReturnType<typeof copyInput>,
 				consumed.push(structuredClone({ origin, result }));
 			},
 		},
-		rename: (temporary: string, destination: string) => {
-			nodeAtomicMetadataIo.rename(temporary, destination);
-			state.renamed = true;
+		afterCommit: () => {
+			state.committed = true;
 		},
 	};
 }
@@ -169,7 +164,7 @@ async function progressAtBoundary(
 	point: FactPoint,
 ): Promise<CopyAttachmentRecord> {
 	const record = await copyRecord(root, input);
-	if (point === "rename") {
+	if (point === "commit") {
 		return record;
 	}
 	await root.run((scope) =>
@@ -183,15 +178,11 @@ async function progressAtBoundary(
 		),
 	);
 	const committed = decodeCopyAttachmentRecord({ ...record, state: "committed" }, record.operation);
-	await replaceAtomicText(
-		root.paths.operations,
-		basename(root.operationPaths(record.operation).record),
-		JSON.stringify(committed),
-	);
+	replaceAttachment(root, record.operation, committed);
 	return committed;
 }
 
-function failedInspectionClose(root: StoreRoot, path: string, saved: string) {
+function failedInspectionClose(root: StoreRoot, original: CopyAttachmentRecord) {
 	const closing = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const closeFailure = new Error("Native close restored the record before reporting cleanup failure");
@@ -220,8 +211,7 @@ function failedInspectionClose(root: StoreRoot, path: string, saved: string) {
 					await release.promise;
 					await lock.close();
 					state.closes += 1;
-					await rm(path, { recursive: true });
-					await rename(saved, path);
+					replaceAttachment(root, original.operation, original);
 					throw closeFailure;
 				},
 			};
@@ -260,10 +250,8 @@ describe("copy attachment first committed facts", () => {
 				{ point: "operation", mode: "detached" },
 				{ point: "namespace", mode: "awaited" },
 				{ point: "namespace", mode: "detached" },
-				{ point: "binding", mode: "awaited" },
-				{ point: "binding", mode: "detached" },
-				{ point: "rename", mode: "awaited" },
-				{ point: "rename", mode: "detached" },
+				{ point: "commit", mode: "awaited" },
+				{ point: "commit", mode: "detached" },
 			] as const
 		).flatMap((entry) =>
 			(["attach", "attachRecord"] as const).map((returnMode) => ({ point: entry.point, mode: entry.mode, returnMode })),
@@ -277,24 +265,19 @@ describe("copy attachment first committed facts", () => {
 				await prepareFact(root, input, point);
 				const boundary = firstFactBoundary(root, input, point);
 				const admitted = await StoreRoot.open(root.path, { locks: boundary.locks });
-				const reads = vi.spyOn(PublicationNamespace.prototype, "read");
-				const invocation = invoke(
-					admitted,
-					new CopyAttachments(admitted, boundary.gate, { rename: boundary.rename }),
-					input,
-					mode,
-					returnMode,
-				);
+				const reads = vi.fn<() => void>();
+				observeAttachments(admitted, { beforeRead: reads, afterCommit: boundary.afterCommit });
+				const invocation = invoke(admitted, new CopyAttachments(admitted, boundary.gate), input, mode, returnMode);
 				try {
 					await boundary.entered;
 					const original = await progressAtBoundary(root, input, point);
 					boundary.start();
 					await boundary.closing;
-					const info = await lstat(root.operationPaths(original.operation).record);
+
 					expect({
 						pending: !invocation.state.settled,
 						closes: boundary.state.closes,
-						unavailable: info.isDirectory(),
+						unavailable: createEvidence(root, original.operation) === undefined,
 						held: await root.locks.probe(boundary.state.heldPath),
 					}).toStrictEqual({ pending: true, closes: 0, unavailable: true, held: "held" });
 					reads.mockClear();
@@ -309,10 +292,10 @@ describe("copy attachment first committed facts", () => {
 						replay: consumed,
 						operation: consumed,
 						namespace: consumed,
-						binding: consumed,
-						rename: [],
+
+						commit: [],
 					};
-					const notificationChecks = { replay: 0, operation: 0, namespace: 0, binding: 0, rename: 1 };
+					const notificationChecks = { replay: 0, operation: 0, namespace: 0, commit: 1 };
 					expect({
 						admission,
 						receipt,
@@ -334,7 +317,7 @@ describe("copy attachment first committed facts", () => {
 					boundary.start();
 					boundary.release();
 					await Promise.allSettled([invocation.admission]);
-					reads.mockRestore();
+
 					await admitted.close();
 				}
 			});
@@ -349,13 +332,11 @@ describe("copy attachment first committed facts", () => {
 				const input = copyInput(source.version.ref);
 				await root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope));
 				const original = await copyRecord(root, input);
-				const path = root.operationPaths(original.operation).record;
-				const saved = `${path}.failed-inspection`;
-				await rename(path, saved);
-				await mkdir(path, { mode: 0o700 });
-				const fault = failedInspectionClose(root, path, saved);
+				corruptCreateRecord(root, original.operation);
+				const fault = failedInspectionClose(root, original);
 				const admitted = await StoreRoot.open(root.path, { locks: fault.locks });
-				const reads = vi.spyOn(PublicationNamespace.prototype, "read");
+				const reads = vi.fn<() => void>();
+				observeAttachments(admitted, { beforeRead: reads });
 				const gate = copyGate();
 				const invocation = invoke(admitted, new CopyAttachments(admitted, gate), input, mode);
 				try {
@@ -398,7 +379,7 @@ describe("copy attachment first committed facts", () => {
 				} finally {
 					fault.release();
 					await Promise.allSettled([invocation.admission]);
-					reads.mockRestore();
+
 					await admitted.close();
 				}
 			});

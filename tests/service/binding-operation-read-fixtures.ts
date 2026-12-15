@@ -1,22 +1,20 @@
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import type { ReadonlyDeep } from "type-fest";
+import { onTestFinished, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, Generation } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
-import {
-	decodeStoredPublicationRecord,
-	ownDraftPublication,
-	ownPublication,
-	PublicationConflictError,
-} from "../../src/domain/publication.ts";
+import { ownDraftPublication, ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
 import type { InitialArtefact } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
+import { operationKeyDigest } from "../../src/domain/storage-model.ts";
 import type { CommittedBindingOperation } from "../../src/service/binding-operation-reads.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
@@ -34,7 +32,8 @@ import { checkoutRecord, checkoutSource, CheckoutProtocol } from "../storage/bin
 import {
 	createInput,
 	createRecord,
-	interruptedReservation,
+	observeCreates,
+	corruptCreateRecord,
 	CreateProtocol,
 } from "../storage/binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord } from "../storage/copy-attachment-fixtures.ts";
@@ -181,25 +180,15 @@ export async function interruptedDraftReservation(root: StoreRoot) {
 	const gate = new PublicationProtocol();
 	const { input, owned, binding } = await draftPublicationInput(root, gate);
 	gate.binding = binding;
-	let writes = 0;
-	const failure = new Error("Interrupted captured draft journal write");
-	const publications = new Publications(root, gate, {
-		recordIo: {
-			...nodeAtomicFileIo,
-			rename: async (source, destination) => {
-				writes += 1;
-				if (writes === 2) {
-					throw failure;
-				}
-				await nodeAtomicFileIo.rename(source, destination);
-			},
-		},
-	});
+	interruptPublicationReservation(root);
+	const publications = new Publications(root, gate);
 	return { gate, owned, publications, pending: root.run((scope) => publications.publishDraft(input, scope)) };
 }
 
 export async function storedRecord(root: StoreRoot, operation: OperationKey) {
-	const record = await new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS).read(operation);
+	const record = await root.run((scope) =>
+		new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS).read(operation, scope),
+	);
 	if (!record) {
 		throw new Error("Expected seeded operation");
 	}
@@ -233,65 +222,50 @@ export async function dirtyDraft(binding: BindingSnapshot): Promise<void> {
 
 export async function reserveOperation(root: StoreRoot, expected: ExpectedFacts): Promise<void> {
 	const record = await storedRecord(root, expected.operation);
-	await writeFile(root.operationPaths(expected.operation).record, JSON.stringify({ ...record, state: "reserved" }));
-	if (record.kind === "publish") {
-		await rm(root.artefactPaths(expected.successorBinding.artefactId).manifest);
-	}
+	replaceOperation(root, expected.operation, { ...record, state: "reserved", registry: undefined });
 }
 
-export async function interruptedPublication(
-	root: StoreRoot,
-	state: "reserved" | "capturing",
-	sourceKind: "files" | "draft" = "files",
-) {
-	const gate = new PublicationProtocol();
-	const draft = sourceKind === "draft" ? await draftPublicationInput(root, gate) : undefined;
-	if (draft) {
-		gate.binding = draft.binding;
-	}
-	const input = draft?.input ?? publicationInput();
-	const owned = draft?.owned ?? ownPublication(input, root.identity.storageId, root.modelLimits);
-	const publications = new Publications(root, gate, {
-		recordIo: {
-			...nodeAtomicFileIo,
-			rename: async (source, destination) => {
-				const value: unknown = JSON.parse(await readFile(source, "utf8"));
-				if (decodeStoredPublicationRecord(value, owned.operation, root.modelLimits).state === "committed") {
-					throw new Error("Interrupted journal completion");
-				}
-				await nodeAtomicFileIo.rename(source, destination);
-			},
-		},
+export function replaceOperation(root: StoreRoot, operation: OperationKey, record: unknown): void {
+	using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+	const text = JSON.stringify(record);
+	const checksum = createHash("sha256").update(text).digest("hex");
+	database
+		.prepare("INSERT OR REPLACE INTO operation (receipt, checksum, operation_key) VALUES (?, ?, ?)")
+		.run(text, checksum, operationKeyDigest(operation));
+}
+
+function interruptPublicationReservation(root: StoreRoot) {
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const database = publications(scope);
+		const reserve = database.reserve.bind(database);
+		database.reserve = async (...args) => {
+			await reserve(...args);
+			throw new Error("Publication reservation acknowledgement failed");
+		};
+		return database;
 	});
-	const result = await root.run((scope) =>
-		draft ? publications.publishDraft(input, scope) : publications.publish(input, scope),
-	);
-	gate.active = false;
-	const record = await storedRecord(root, owned.operation);
-	if (record.state !== "capturing") {
-		throw new Error("Expected interrupted completion to leave the captured reservation");
-	}
-	if (state === "reserved") {
-		await writeFile(root.operationPaths(owned.operation).record, JSON.stringify({ ...record, state }));
-	}
-	const expected: ExpectedFacts = {
-		kind: "publish",
-		operation: owned.operation,
-		origin: input.origin,
-		requestDigest: owned.requestDigest,
-		successorBinding: result.successorBinding,
-		expectedBindingGeneration: input.request.expectedBindingGeneration,
-	};
-	return { publications, expected };
+	onTestFinished(() => {
+		spy.mockRestore();
+	});
 }
 
 export function interruptedOperation(root: StoreRoot, kind: "create" | "publish") {
 	const gate = new PublicationProtocol();
-	const publications = new Publications(root, gate, { recordIo: interruptedReservation() });
+	const publications = new Publications(root, gate);
+	if (kind === "create") {
+		observeCreates(root, {
+			afterReserve: () => {
+				throw new Error("Creation reservation acknowledgement failed");
+			},
+		});
+	} else {
+		interruptPublicationReservation(root);
+	}
 	const input = kind === "create" ? createInput() : publicationInput();
 	const pending = root.run(async (scope) => {
 		await (kind === "create"
-			? new BindingCreates(root, new CreateProtocol(), { recordIo: interruptedReservation() }).create(input, scope)
+			? new BindingCreates(root, new CreateProtocol()).create(input, scope)
 			: publications.publish(input, scope));
 	});
 	const operation = {
@@ -303,39 +277,27 @@ export function interruptedOperation(root: StoreRoot, kind: "create" | "publish"
 	return { publications, pending, operation, gate };
 }
 
-export type RecordFault =
-	| "committed-without-manifest"
-	| "corrupt"
-	| "tombstoned"
-	| "unknown-kind"
-	| "wrong-path"
-	| "substituted-scope";
+export type RecordFault = "invalid-request" | "corrupt" | "wrong-path" | "substituted-scope";
 
 export async function damageRecord(root: StoreRoot, expected: ExpectedFacts, fault: RecordFault): Promise<void> {
 	const record = await storedRecord(root, expected.operation);
-	const path = root.operationPaths(expected.operation).record;
-	if (fault === "committed-without-manifest") {
-		await rm(root.artefactPaths(expected.successorBinding.artefactId).manifest);
-	} else if (fault === "corrupt") {
-		await writeFile(path, "{");
-	} else if (fault === "tombstoned") {
-		await writeFile(path, JSON.stringify({ ...record, state: "tombstoned" }));
-	} else if (fault === "unknown-kind") {
-		await writeFile(path, JSON.stringify({ ...record, kind: "future" }));
-	} else if (fault === "substituted-scope") {
-		await writeFile(path, JSON.stringify({ ...record, operation: { ...record.operation, sessionId: "elsewhere" } }));
-	} else if (record.kind === "create") {
-		await writeFile(
-			path,
-			JSON.stringify({
-				...record,
-				result: {
-					...record.result,
-					binding: { ...record.result.binding, draft: { ...record.result.binding.draft, directory: "/wrong" } },
-				},
-			}),
-		);
+	if (fault === "corrupt") {
+		corruptCreateRecord(root, expected.operation);
+		return;
 	}
+	if (record.kind !== "create") {
+		throw new Error("Expected a creation receipt");
+	}
+	const { binding } = record.result;
+	const replacements = {
+		"invalid-request": { ...record, requestDigest: "invalid" },
+		"substituted-scope": { ...record, operation: { ...record.operation, sessionId: "elsewhere" } },
+		"wrong-path": {
+			...record,
+			result: { ...record.result, binding: { ...binding, draft: { ...binding.draft, directory: "/wrong" } } },
+		},
+	};
+	replaceOperation(root, expected.operation, replacements[fault]);
 }
 
 export function storageCause(error: unknown): StorageRecordError {

@@ -259,8 +259,8 @@ describe("released Pi authoring published reads", () => {
 
 	it.each([
 		...invalidReadEvidence.map((state) => ({ state, error: StorageRecordError })),
-		{ state: "missing-envelope", error: StorageIoError },
-		{ state: "missing-claim", error: VersionEnvelopeError },
+		{ state: "missing-envelope", error: VersionEnvelopeError },
+		{ state: "missing-envelope-intent", error: VersionEnvelopeError },
 		{ state: "unsafe-artefact", error: UnsafeStoreEntryError },
 		{ state: "missing-parent", error: StorageIoError },
 	] as const)("does not treat $state as checked exact-version absence", async ({ state, error }) => {
@@ -269,8 +269,8 @@ describe("released Pi authoring published reads", () => {
 		await expect(client.read({ target: { kind: "version", ref } })).rejects.toBeInstanceOf(error);
 	});
 
-	it("preserves independent absent-manifest inspection and artefact-fence release failures", async () => {
-		await expect(verifyAbsentManifestFailures()).resolves.toBeUndefined();
+	it("preserves independent missing reservation and reference fence release failures", async () => {
+		await expect(verifyMissingReservationFailures()).resolves.toBeUndefined();
 	});
 
 	it("rejects inactive binding reads while exact versions remain readable in the admitted client lifetime", async () => {
@@ -361,9 +361,9 @@ describe("released Pi authoring published reads", () => {
 	it.each(["cancel", "shutdown", "branch"] as const)("drains admitted native pin work across %s", verifyDrainage);
 });
 
-async function verifyAbsentManifestFailures() {
+async function verifyMissingReservationFailures() {
 	const native = new KernelLocks();
-	const releaseFailure = new Error("Independent artefact fence release failure");
+	const releaseFailure = new Error("Independent reference fence release failure");
 	const failure: { path?: string } = {};
 	const { client, published, root } = await fixture({
 		store: {
@@ -385,14 +385,14 @@ async function verifyAbsentManifestFailures() {
 			},
 		},
 	});
-	const ref = await prepareReadFailure(client, root, published.version.ref, "lost-manifest");
-	failure.path = root.artefactPaths(ref.artefactId).lock;
+	const ref = await prepareReadFailure(client, root, published.version.ref, "lost-reservation");
+	failure.path = join(root.paths.locks, "references.lock");
 	const primary = new StorageRecordError(
 		"published reference",
-		new InputValidationError("Missing manifest with version installation evidence"),
+		new InputValidationError("Installed version has no publication reservation"),
 	);
 	await expect(client.read({ target: { kind: "version", ref } })).rejects.toStrictEqual(
-		new AggregateError([primary, releaseFailure], "Absent manifest inspection and artefact lock release failed", {
+		new AggregateError([primary, releaseFailure], "Reference fence and release failed", {
 			cause: primary,
 		}),
 	);

@@ -4,10 +4,9 @@ import type { ReadonlyDeep } from "type-fest";
 import { describe, expect, it } from "vitest";
 
 import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { checkoutRecord, checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
+import { checkoutRecord, checkoutSource, CheckoutProtocol, observeCheckouts } from "./binding-checkout-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 async function lateReleaseFixture(root: StoreRoot, gate: ReadonlyDeep<CheckoutProtocol>) {
@@ -44,25 +43,14 @@ async function lateReleaseFixture(root: StoreRoot, gate: ReadonlyDeep<CheckoutPr
 				state.proved = true;
 			},
 		},
-		recordIo: {
-			...nodeAtomicFileIo,
-			open: (path: string, flags: number, permissions?: number) => {
+		hooks: {
+			beforeRead: () => {
 				if (state.proved) {
 					state.rejectedReads += 1;
 					throw lateReadFailure;
 				}
-				return nodeAtomicFileIo.open(path, flags, permissions);
 			},
 		},
-	};
-}
-
-function commitRename(mode: string) {
-	return (from: string, to: string) => {
-		nodeAtomicMetadataIo.rename(from, to);
-		if (mode === "rename-recovery") {
-			throw new Error("Committed rename reported failure");
-		}
 	};
 }
 
@@ -104,7 +92,7 @@ describe("canonical checkout records", () => {
 		});
 	});
 
-	it.each(["normal", "rename-recovery"] as const)(
+	it.each(["normal", "commit-recovery"] as const)(
 		"retains the verified %s record through late native release failure with further reads unavailable",
 		async (mode) => {
 			await withReferenceStore(async (root) => {
@@ -112,11 +100,17 @@ describe("canonical checkout records", () => {
 				const gate = new CheckoutProtocol(source.binding);
 				const fixture = await lateReleaseFixture(root, gate);
 				try {
+					observeCheckouts(fixture.admitted, {
+						...fixture.hooks,
+						afterCommit: {
+							normal: () => {},
+							"commit-recovery": () => {
+								throw new Error("Checkout commit acknowledgement failed");
+							},
+						}[mode],
+					});
 					const returned = await fixture.admitted.run((scope) =>
-						new BindingCheckouts(fixture.admitted, fixture.gate, {
-							recordIo: fixture.recordIo,
-							rename: commitRename(mode),
-						}).checkout(source.input, scope),
+						new BindingCheckouts(fixture.admitted, fixture.gate).checkout(source.input, scope),
 					);
 					const canonical = await checkoutRecord(root, source.input);
 					expect({ returned, state: fixture.state, consumed: gate.consumed }).toStrictEqual({

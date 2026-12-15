@@ -15,15 +15,16 @@ features. Each milestone can include several independently testable commits.
 3. **Domain boundaries and host lifecycle** (in progress). The public extension API has been removed. Effect manages
    static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch selection now
    distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input schemas,
-   describes publication limits and rechecks arguments after hooks. Split the remaining Pi runtime by responsibility and
-   derive result types from the output schemas.
+   describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi records
+   operations and recovers branch associations in separate modules. Continue splitting the remaining runtime by
+   responsibility.
 4. **Storage, review and browser foundations** (in progress). The viewer and document bridge compile from TypeScript.
    Long Pi sessions no longer block private review. A fresh check still reads the whole transcript to detect duplicate
-   entry IDs on other branches. Find a way to avoid that scan without losing the check. Replace JSON metadata with
-   indexed SQLite operations. Exercise crashes, concurrent writers, exact retries and growing histories. Remove the
-   remaining lifetime limits. Model private review and version placement explicitly. Demonstrate a local interactive
-   chart, changing DOM, element annotation and automated inspection in an ordinary browser. Verify enforceable isolation
-   before enabling authored scripts.
+   entry IDs on other branches. Find a way to avoid that scan without losing the check. SQLite now records publication,
+   creation, checkout and attachment operations. Tests cover crashes, concurrent writers, exact retries and growing
+   histories. Move retention and cleanup records into SQLite and remove the remaining lifetime limits. Model private
+   review and version placement explicitly. Demonstrate a local interactive chart, changing DOM, element annotation and
+   automated inspection in an ordinary browser. Verify enforceable isolation before enabling authored scripts.
 5. **Independent architecture review**. Give fresh reviewers only the product requirements and working code once Pi,
    Effect ownership, SQLite publication and recovery, review and the interactive browser demonstration work together.
    Reconsider technology choices in light of the findings.
@@ -63,8 +64,15 @@ and 2.68 seconds for versions 16 to 20. Fetching the first version five times ga
 ms with 1, 10 and 20 versions respectively. The variation makes these measurements unsuitable for estimating a growth
 rate.
 
-The JSON store rejected publication 21. Repeat the same sequence with SQLite, check that version 21 publishes, then page
-back through the history and retry the first operation. The retry must return the original receipt.
+The JSON store rejected publication 21. With SQLite, a disposable Pi session published 25 versions and returned the
+complete history in five pages. All 26 operations appeared across six pages. Retrying creation and the first publication
+returned the original receipts without adding session entries or changing the selected version.
+
+The SQLite run used one Vitest worker on an arm64 Mac with Node 24.21.0. The one-minute load average ranged from 146
+to 186. Pi started in 204 ms after imports and created the artefact in 375 ms. Publication took 1.41 seconds for the
+first version and 1.20 seconds for version 21. The median times for versions 6 to 10, 16 to 20 and 21 to 25 were 2.00
+seconds, 857 ms and 1.18 seconds respectively. Median first-page reads at 1, 10 and 20 versions took 4.9 ms, 1.5 ms and
+4.0 ms. The runs used different worker counts and the measurements varied with machine load.
 
 Routine checks use temporary Pi and browser profiles on the local machine. Reserve a separate Linux environment for
 explicit offline and distribution checks. The offline installation test checks package contents and dependencies.

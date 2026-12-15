@@ -7,24 +7,25 @@ import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../do
 import { BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import { CopyAttachmentConflictError, decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
+import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
 import { parsePublicationScope, PublicationConflictError } from "../domain/publication.ts";
 import { decodeReferenceAttachmentRecord, ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
-import { decodeBindingSnapshot, DEFAULT_STORAGE_MODEL_LIMITS } from "../domain/storage-model.ts";
+import { decodeBindingSnapshot } from "../domain/storage-model.ts";
 import type { StorageIdentity } from "../domain/storage-model.ts";
 import type { BindingCheckoutGate } from "./binding-checkouts.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
-import { errorCause, StorageIoError } from "./errors.ts";
+import { errorCause, PublicationFailurePersistenceError, StorageIoError } from "./errors.ts";
 import { KernelLocks } from "./kernel-lock.ts";
 import type { KernelLockProvider } from "./kernel-lock.ts";
 import type { ManagedDirectory } from "./managed-descendants.ts";
 import { acquireDirectoryLock } from "./managed-lock.ts";
 import { PublicationCursorError, PublicationPage } from "./publication-pages.ts";
-import type { Approval, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
+import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
-import { withClosedHandle } from "./sealed-tree-io.ts";
+import { mapDrained, withClosedHandle } from "./sealed-tree-io.ts";
 import { parseReceiptScope } from "./sqlite-publications.ts";
 import type { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError, VersionPage } from "./version-pages.ts";
@@ -70,9 +71,12 @@ function checkBranch(handler: ApprovalHandler, request: Approval): boolean {
 type Query = Exclude<DatabaseRequest, { readonly close: true }>["query"];
 type Result<Method extends keyof Queries> = ReturnType<SqlitePublications[Method]>;
 
-function failure(reply: Extract<DatabaseResponse<never>, { status: "failed" }>, path: string): Error {
+function failure(reply: DatabaseFailure, path: string): Error {
 	const { error, kind } = reply;
 	switch (kind) {
+		case "persistence": {
+			return new PublicationFailurePersistenceError(failure(reply.primary, path), failure(reply.writeFailure, path));
+		}
 		case "combined": {
 			return new AggregateError(reply.errors, error.message, { cause: error });
 		}
@@ -132,42 +136,38 @@ function failure(reply: Extract<DatabaseResponse<never>, { status: "failed" }>, 
 	}
 }
 
-async function admitDatabase(directory: ManagedDirectory, locks: KernelLockProvider) {
-	// Closing a separate descriptor can drop SQLite's process-wide locks on the same file.
-	// Finish creating and closing the private file before any connection opens it.
-	const lock = await acquireDirectoryLock(directory, "artefacts.sqlite.lock", locks, {
-		requireDescriptorIdentity: true,
-	});
-	return withClosedHandle(lock.native, () =>
-		lock.native.run(async () => {
-			await lock.verify();
-			const database = await prepareDatabase(directory);
-			await lock.verify();
-			return database;
-		}),
-	);
-}
+const file = "artefacts.sqlite";
+export const databaseMarker = "database.ready";
 
-async function prepareDatabase(directory: ManagedDirectory) {
-	const file = "artefacts.sqlite";
-	const path = join(directory.path, file);
-	await directory.verify();
-	await Promise.all(["-journal", "-wal", "-shm"].map((suffix) => directory.file(file + suffix)));
-	const existing = await directory.file(file);
-	if (existing) {
-		return { path, verify: existing };
-	}
+async function createPrivateFile(path: string): Promise<void> {
 	try {
 		const handle = await open(path, "wx", 0o600);
 		await handle.close();
 	} catch (error) {
 		throw new StorageIoError(path, errorCause(error));
 	}
+}
+
+async function prepareDatabase(directory: ManagedDirectory) {
+	const path = join(directory.path, file);
+	await directory.verify();
+	await mapDrained(["-journal", "-wal", "-shm"], (suffix) => directory.file(file + suffix));
+	const ready = await directory.root.file(databaseMarker);
+	const existing = await directory.file(file);
+	if (existing) {
+		return { path, verify: existing, ready };
+	}
+	if (ready) {
+		throw new UnsafeStoreEntryError(path);
+	}
+	// Closing a separate descriptor can drop SQLite's process-wide locks on the same file.
+	// Finish creating and closing the private file before any connection opens it.
+	await createPrivateFile(path);
 	const verify = await directory.file(file);
 	if (!verify) {
 		throw new UnsafeStoreEntryError(path);
 	}
-	return { path, verify };
+	return { path, verify, ready };
 }
 
 type Prepare<Method extends keyof Queries> = () => {
@@ -292,6 +292,14 @@ class PublicationQueries {
 		return this.#send<"read">(() => ({ query: { method: "read", args } }));
 	}
 
+	bindingCreation(...args: Queries["bindingCreation"]["args"]): Promise<Result<"bindingCreation">> {
+		return this.#send<"bindingCreation">(() => ({ query: { method: "bindingCreation", args } }));
+	}
+
+	bindingChanges(...args: Queries["bindingChanges"]["args"]): Promise<Result<"bindingChanges">> {
+		return this.#send<"bindingChanges">(() => ({ query: { method: "bindingChanges", args } }));
+	}
+
 	receipts(...[limit, after, scope]: Queries["receipts"]["args"]): Promise<Result<"receipts">> {
 		return this.#send<"receipts">(() => ({
 			query: { method: "receipts", args: [limit, after, parseReceiptScope(scope)] },
@@ -326,6 +334,10 @@ class PublicationQueries {
 
 	earlierReferences(...args: Queries["earlierReferences"]["args"]): Promise<Result<"earlierReferences">> {
 		return this.#send<"earlierReferences">(() => ({ query: { method: "earlierReferences", args } }));
+	}
+
+	catalogueGeneration(): Promise<Result<"catalogueGeneration">> {
+		return this.#send<"catalogueGeneration">(() => ({ query: { method: "catalogueGeneration", args: [] } }));
 	}
 
 	catalogue(...args: Queries["catalogue"]["args"]): Promise<Result<"catalogue">> {
@@ -400,20 +412,36 @@ export class PublicationConnection extends PublicationQueries implements AsyncDi
 		}, limits);
 	}
 
+	static async exists(directory: ManagedDirectory): Promise<boolean> {
+		return Boolean((await directory.root.file(databaseMarker)) ?? (await directory.file(file)));
+	}
+
 	static async open(
 		directory: ManagedDirectory,
 		identity: StorageIdentity,
-		limits = DEFAULT_STORAGE_MODEL_LIMITS,
+		limits = DEFAULT_FILE_INPUT_LIMITS,
 		locks: KernelLockProvider = new KernelLocks(),
 	): Promise<PublicationConnection> {
-		const { path, verify } = await admitDatabase(directory, locks);
-		const connection = new PublicationConnection(path, verify, limits);
+		const lock = await acquireDirectoryLock(directory, "artefacts.sqlite.lock", locks, {
+			requireDescriptorIdentity: true,
+		});
+		const pending = new AsyncDisposableStack();
 		try {
-			await connection.#request<void>({ method: "open", path, identity, limits });
-			await verify();
-			return connection;
+			return await withClosedHandle(lock.native, () =>
+				lock.native.run(async () => {
+					await lock.verify();
+					const { path, verify, ready } = await prepareDatabase(directory);
+					await lock.verify();
+					const connection = pending.use(new PublicationConnection(path, verify, limits));
+					await connection.#request<void>({ method: "open", path, identity, limits, initialise: !ready });
+					await verify();
+					await lock.verify();
+					await (ready ? ready() : createPrivateFile(join(directory.root.path, databaseMarker)));
+					return connection;
+				}),
+			);
 		} catch (error) {
-			const [closed] = await Promise.allSettled([connection.close()]);
+			const [closed] = await Promise.allSettled([pending.disposeAsync()]);
 			if (closed.status === "rejected" && closed.reason !== error) {
 				throw new AggregateError(
 					[errorCause(error), errorCause(closed.reason)],

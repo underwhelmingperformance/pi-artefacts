@@ -10,10 +10,10 @@ import {
 	HeadTextEvidenceError,
 	HeadTextLimitError,
 } from "../../src/storage/catalogue-head-text.ts";
-import { publishedManifest } from "../domain/storage-model-fixtures.ts";
+import { publishedVersion } from "../domain/storage-model-fixtures.ts";
 
 function snapshot(text: string): ReadSnapshot {
-	const [version] = publishedManifest().versions;
+	const version = publishedVersion();
 	const data = new TextEncoder().encode(text);
 	const sha256 = createHash("sha256").update(data).digest("hex");
 	const info = { path: "index.html", bytes: data.byteLength, sha256, mediaType: "text/html" };

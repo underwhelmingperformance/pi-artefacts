@@ -3,16 +3,15 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { ReferenceAttachmentRecord } from "../../src/domain/reference-attachment.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observeAttachments } from "./attachment-evidence.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type DrainMode = "committed" | "cancelled" | "reported-rename" | "precommit" | "parent" | "sibling";
+type DrainMode = "committed" | "cancelled" | "lost-reply" | "precommit" | "parent" | "sibling";
 
 async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached: boolean) {
 	const source = await seedReferenceVersion(root);
@@ -38,7 +37,7 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 			const lock = await root.locks.acquire(path, options);
 			if (observed) {
 				acquired.push(path);
-				if (path.startsWith(join(root.paths.locks, "binding-"))) {
+				if (path === join(root.paths.locks, "operations.lock")) {
 					state.target = path;
 				}
 			}
@@ -77,19 +76,21 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 	};
 	const admitted = await StoreRoot.open(root.path, { locks });
 	state.leasePath = join(admitted.paths.leases, `runtime-${admitted.leaseId}.lock`);
-	const attachments = new ReferenceAttachments(admitted, gate, {
-		rename: (temporary, destination) => {
+	observeAttachments(admitted, {
+		beforeCommit: () => {
 			attempted = true;
 			if (mode === "precommit") {
 				throw precommit;
 			}
-			nodeAtomicMetadataIo.rename(temporary, destination);
-			events.push("record-renamed");
-			if (mode === "reported-rename") {
-				throw new Error("Successful native rename reported failure");
+		},
+		afterCommit: () => {
+			events.push("committed");
+			if (mode === "lost-reply") {
+				throw new Error("Commit reply lost");
 			}
 		},
 	});
+	const attachments = new ReferenceAttachments(admitted, gate);
 	const replay: { pending?: Promise<ReferenceAttachmentRecord>; closedAtReceipt?: readonly string[] } = {};
 	const drained = admitted.run<ReferenceAttachmentRecord | string>((scope) => {
 		armed = true;
@@ -131,7 +132,7 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 		const [attachment] = await Promise.allSettled([replay.pending]);
 		await closing;
 		if (state.target === undefined) {
-			throw new Error("Expected the acquired binding lock");
+			throw new Error("Expected the acquired namespace lock");
 		}
 		const record = await attachmentRecord(root, input);
 		const failure: unknown = attachment.status === "rejected" ? attachment.reason : undefined;
@@ -139,7 +140,7 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 		const primary: unknown = members[0];
 		const successful = mode !== "precommit";
 		const unrelated = mode === "parent" || mode === "sibling";
-		const atomicError: unknown = expect.any(AtomicFileError);
+
 		return {
 			actual: {
 				before,
@@ -147,7 +148,7 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 				attachment: successful ? attachment : attachment.status,
 				drained: successful && !unrelated ? outcome : outcome.status,
 				independentRetained: outcome.status === "rejected" && outcome.reason === independent,
-				precommitPrimary: primary instanceof AtomicFileError && primary.cause === precommit,
+				precommitPrimary: primary === precommit,
 				precommitMembers: successful ? [] : members,
 				state: record.state,
 				consumed: gate.consumed,
@@ -167,7 +168,7 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 						: "rejected",
 				independentRetained: unrelated,
 				precommitPrimary: !successful,
-				precommitMembers: successful ? [] : [atomicError, childFailure],
+				precommitMembers: successful ? [] : [precommit, childFailure],
 				state: successful ? "committed" : "reserved",
 				consumed: successful ? [{ origin: input.origin, result: record.result }] : [],
 				callbackBeforeDrain: true,
@@ -186,7 +187,7 @@ async function nativeAttachmentDrain(root: StoreRoot, mode: DrainMode, detached:
 
 describe("reference attachment post-drain outcome", () => {
 	it.each(
-		(["committed", "cancelled", "reported-rename", "precommit", "parent", "sibling"] as const).flatMap((mode) =>
+		(["committed", "cancelled", "lost-reply", "precommit", "parent", "sibling"] as const).flatMap((mode) =>
 			[false, true].map((detached) => ({ mode, detached })),
 		),
 	)(

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -23,10 +22,8 @@ import { encodeWireReadSnapshot } from "../../src/api/wire-read.ts";
 import { DraftDirectoryLimitError } from "../../src/domain/draft.ts";
 import { dataFields, InputValidationError } from "../../src/domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-files.ts";
-import { PublicationLimitError } from "../../src/domain/publication.ts";
 import { ReferenceLimitError } from "../../src/domain/retained-reference.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { DEFAULT_STORAGE_MODEL_LIMITS } from "../../src/domain/storage-model.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { registerArtefactTool, ArtefactToolOutputError } from "../../src/pi/artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
@@ -42,10 +39,6 @@ import {
 import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import type { AtomicFileIo } from "../../src/storage/atomic-file-io.ts";
-import type { BindingCreateOptions } from "../../src/storage/binding-creates.ts";
 import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -56,10 +49,15 @@ import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
-import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import { blockedDraftClose, observeCreates } from "../storage/binding-create-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { artefactToolFixture, loadSdkPublicExport } from "./artefact-tool-fixture.ts";
-import { absentReadTargets, invalidReadEvidence, prepareReadFailure } from "./authoring-read-failure-fixture.ts";
+import {
+	absentReadTargets,
+	invalidReadEvidence,
+	pauseVersionPage,
+	prepareReadFailure,
+} from "./authoring-read-failure-fixture.ts";
 import { committedCreateDrain } from "./authoring-runtime-fixture.ts";
 import { namespaceCloseBarrier } from "./authoring-runtime-review-fixture.ts";
 
@@ -408,12 +406,20 @@ function reconcileWaitLocks(entered: () => void) {
 	};
 }
 async function reserveCreate(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>) {
+	const root = value.host.roots.at(-1);
+	assert.ok(root instanceof StoreRoot);
+	const interrupted = new Error("Creation reservation acknowledgement failed");
+	observeCreates(root, {
+		afterReserve: () => {
+			throw interrupted;
+		},
+	});
 	await expect(
 		value.host
 			.active()
 			.connect("artefact-tool")
 			.create({ format: "html", title: "Reserved", description: "", feedback: "pi" }, { operationId: explicitId }),
-	).rejects.toBeInstanceOf(AtomicFileError);
+	).rejects.toBe(interrupted);
 	const pending = await value.host.active().connect("artefact-tool").operation(explicitId);
 	expect(pending.status).toBe("pending");
 }
@@ -598,9 +604,6 @@ function inspectAuthoring(client: Readonly<AuthoringClient>, action: string, opt
 		}
 	}
 }
-function recordingOptions(mode: string): BindingCreateOptions {
-	return mode === "reconcile" ? { recordIo: interruptedReservation() } : {};
-}
 function cancelledDrainOutcome(operation: ReadonlyDeep<OperationReceipt>, action: string) {
 	const { receipt: committed } = committedBindingOperation(operation);
 	const receipt = {
@@ -609,37 +612,28 @@ function cancelledDrainOutcome(operation: ReadonlyDeep<OperationReceipt>, action
 	};
 	return success(action, action === "reconcile" ? { ...operation, receipt } : receipt);
 }
-function blockedJournalStage(stage: string, entered: () => void, release: Promise<void>): AtomicFileIo {
-	let blocked = false;
-	async function pause(phase: string) {
-		if (blocked || phase !== stage) {
-			return;
-		}
-		blocked = true;
-		entered();
-		await release;
-	}
-	return {
-		...nodeAtomicFileIo,
-		open: async (path, flags, mode) => {
-			const handle = await nodeAtomicFileIo.open(path, flags, mode);
-			if ((flags & constants.O_WRONLY) === 0) {
-				return handle;
-			}
-			return {
-				...handle,
-				write: async (...args) => {
-					const result = await handle.write(...args);
-					await pause("write");
-					return result;
-				},
-				close: async () => {
-					await handle.close();
-					await pause("close");
-				},
+function pauseCreate(root: StoreRoot, stage: "reservation" | "commit", entered: () => void, release: Promise<void>) {
+	const publications = root.publications.bind(root);
+	vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const db = publications(scope);
+		const reserve = db.reserveCreate.bind(db);
+		const commit = db.commitCreate.bind(db);
+		if (stage === "reservation") {
+			db.reserveCreate = async (...args) => {
+				const record = await reserve(...args);
+				entered();
+				await release;
+				return record;
 			};
-		},
-	};
+		} else {
+			db.commitCreate = async (...args) => {
+				entered();
+				await release;
+				return commit(...args);
+			};
+		}
+		return db;
+	});
 }
 function parityCall(mode: string, input: ReadonlyDeep<Call["arguments"]>, toolCallId = "parent/opaque|118"): Call {
 	if (mode === "direct") {
@@ -1435,15 +1429,13 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		expect(value.diagnostics[0]?.cause).toBeInstanceOf(InputValidationError);
 	});
 
-	it("cancels a nested versions kernel-lock wait without aborting its parent or native client", async () => {
+	it("cancels a nested versions query without aborting its parent or native client", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const entered = Promise.withResolvers<void>();
-		const waiting = reconcileWaitLocks(entered.resolve);
 		const nested = new AbortController();
 		const state: { client?: Readonly<AuthoringClient> } = {};
 		const value = await fixture({
 			nestedSignal: nested.signal,
-			store: { locks: waiting.locks },
+
 			client: (client) => {
 				state.client = client;
 				return client;
@@ -1452,20 +1444,25 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		const { client, artefactId, first, second } = await publishedVersions(value);
 		const root = value.host.roots.at(-1);
 		assert.ok(root);
-		const path = root.artefactPaths(artefactId).lock;
-		const held = await root.locks.acquire(path);
-		cleanups.push(() => held.close());
-		waiting.arm(path);
+		const query = pauseVersionPage(root);
 		const pending = value.dispatch({
 			id: "cancel-versions",
 			name: "nested_authoring",
 			arguments: { input: { action: "versions", artefactId } },
 		});
 		try {
-			await entered.promise;
-			nested.abort();
-			expect(waiting.cancelled()).toBe(true);
+			const signal = await Promise.race([
+				query.entered,
+				pending.then(() => assert.fail("Version query did not pause")),
+			]);
+			const reason = new Error("Only the nested versions query was cancelled");
+			nested.abort(reason);
+			expect(signal?.aborted).toBe(true);
+			query.resume();
 			const output = await pending;
+			const [error] = value.diagnostics;
+			assert.ok(error instanceof AuthoringCallCancelledError);
+			expect(error.cause).toBe(reason);
 			expect({
 				isError: output.isError,
 				output: output.result.structuredContent,
@@ -1477,9 +1474,8 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				parentAborted: [false],
 				revoked: false,
 			});
-			await expect(root.locks.probe(path)).resolves.toBe("held");
 		} finally {
-			await held.close();
+			query.resume();
 			await pending;
 		}
 		await expect(client.versions({ artefactId })).resolves.toStrictEqual({ items: [first.version, second.version] });
@@ -2018,34 +2014,29 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		},
 	);
 
-	it("returns a non-retryable version-cap failure with the publication identity", async () => {
-		const value = await fixture({ store: { modelLimits: { ...DEFAULT_STORAGE_MODEL_LIMITS, versions: 1 } } });
+	it("publishes a second version of the same artefact", async () => {
+		const value = await fixture();
 		const { binding } = await toolPublicationBinding(value);
 		const client = value.host.active().connect("artefact-tool");
 		const published = await client.publish(nativePublication(wirePublication(binding)), { operationId: explicitId });
-		const toolCallId = "version-cap";
+		const toolCallId = "second-version";
 		const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId });
+		const input = { ...wirePublication(published.binding), base_version: published.version.ref.version };
 		const observed = await value.dispatch({
 			id: toolCallId,
 			name: "artefact",
-			arguments: {
-				action: "publish",
-				...wirePublication(published.binding),
-				base_version: published.version.ref.version,
-			},
+			arguments: { action: "publish", ...input },
 		});
-		const result = failure("limit_exceeded", "Artefact has reached its published version limit.", false, operationId);
-		expect(observed).toStrictEqual({
-			toolCallId,
-			toolName: "artefact",
-			isError: true,
-			result: {
-				content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
-				structuredContent: result,
-				details: { schemaVersion: 1, tool: "artefact", toolCallId, scope: value.scope(), result },
-			},
+		const receipt = await client.publish(nativePublication(input), { operationId });
+		expect({
+			result: observed.result.structuredContent,
+			ref: receipt.version.ref,
+			diagnostics: value.diagnostics,
+		}).toStrictEqual({
+			result: success("publish", receipt),
+			ref: { artefactId: binding.artefactId, version: 2 },
+			diagnostics: [],
 		});
-		expect(value.diagnostics).toStrictEqual([new PublicationLimitError(1)]);
 	});
 
 	it.each([
@@ -2097,7 +2088,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		const files = DEFAULT_FILE_INPUT_LIMITS.files + 2;
 		const largeFileBytes = DEFAULT_FILE_INPUT_LIMITS.versionBytes + 1;
 		const value = await fixture({
-			store: { modelLimits: { ...DEFAULT_STORAGE_MODEL_LIMITS, files, versionBytes: largeFileBytes + files } },
+			store: { modelLimits: { files, versionBytes: largeFileBytes + files } },
 		});
 		const { binding } = await toolPublicationBinding(value);
 		assert.ok(binding.draft);
@@ -2631,7 +2622,6 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		const value = await fixture({
 			nestedSignal: nested.signal,
 			create: {
-				recordIo: interruptedReservation(),
 				drafts: {
 					destinationIo: blockedDraftClose(() => {
 						entered.resolve();
@@ -2666,7 +2656,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		const nested = new AbortController();
 		const value = await fixture({
 			nestedSignal: nested.signal,
-			create: { recordIo: interruptedReservation() },
+
 			store: { locks: waiting.locks },
 		});
 		await reserveCreate(value);
@@ -2704,7 +2694,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		const nested = new AbortController();
 		const value = await fixture({
 			nestedSignal: nested.signal,
-			create: { recordIo: interruptedReservation() },
+
 			store: {
 				locks: committedCreateDrain(() => {
 					entered.resolve();
@@ -2743,7 +2733,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			const nested = new AbortController();
 			const value = await fixture({
 				nestedSignal: nested.signal,
-				create: recordingOptions(mode),
+
 				store: { locks: committedCreateDrain(entered.resolve, release.promise) },
 			});
 			const input = await committedCallInput(value, mode);
@@ -3201,9 +3191,24 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		},
 	);
 
-	it.each(["write", "close"])(
-		"maps actual journal %s cancellation without losing its error or scoped identity",
-		async (stage) => {
+	it.each([
+		{
+			stage: "reservation",
+			check: (error: unknown, reason: Readonly<Error>) => {
+				assert.ok(error instanceof LockCancelledError);
+				assert.ok(error.wasCancelledBy(reason));
+			},
+		},
+		{
+			stage: "commit",
+			check: (error: unknown, reason: Readonly<Error>) => {
+				assert.ok(error instanceof AuthoringCallCancelledError);
+				assert.strictEqual(error.cause, reason);
+			},
+		},
+	] as const)(
+		"maps SQLite $stage cancellation without losing its error or scoped identity",
+		async ({ stage, check }) => {
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			cleanups.push(() => {
@@ -3214,7 +3219,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			const original: unknown[] = [];
 			const value = await fixture({
 				nestedSignal: nested.signal,
-				create: { recordIo: blockedJournalStage(stage, entered.resolve, release.promise) },
+
 				client: (client) => ({
 					...client,
 					create: async (input, options) => {
@@ -3227,13 +3232,16 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 					},
 				}),
 			});
+			const root = value.host.roots.at(-1);
+			assert.ok(root);
+			pauseCreate(root, stage, entered.resolve, release.promise);
 			const pending = value.dispatch({
-				id: "atomic-cancel/opaque|118",
+				id: "database-cancel/opaque|118",
 				name: "nested_authoring",
 				arguments: { input: createInput },
 			});
 			await entered.promise;
-			const reason = new Error("Only this nested journal call was cancelled");
+			const reason = new Error("Only this nested creation was cancelled");
 			nested.abort(reason);
 			release.resolve();
 			const output = await pending;
@@ -3242,7 +3250,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			const { operationId } = resolveToolOperationKey(value.scope(), { toolCallId: call.id });
 			const expected = failure("cancelled", "Artefact operation was cancelled.", true, operationId);
 			expect(output).toStrictEqual({
-				toolCallId: "atomic-cancel/opaque|118",
+				toolCallId: "database-cancel/opaque|118",
 				toolName: "nested_authoring",
 				isError: true,
 				result: {
@@ -3252,12 +3260,8 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				},
 			});
 			const [error] = original;
-			assert.ok(error instanceof AtomicFileError);
-			expect({ kind: error.kind, cause: error.cause, parentAborted: value.parentAborted }).toStrictEqual({
-				kind: "cancelled",
-				cause: reason,
-				parentAborted: [false],
-			});
+			expect(value.parentAborted).toStrictEqual([false]);
+			check(error, reason);
 			expect(value.diagnostics).toHaveLength(1);
 			expect(value.diagnostics[0]).toBe(error);
 		},

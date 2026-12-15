@@ -1,21 +1,27 @@
-import { chmod, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { OperationId } from "../../src/api/types.ts";
+import type { VersionRef, OperationId } from "../../src/api/types.ts";
 import { CopyAttachmentConflictError, ownCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import type { CopyAttachmentRequest } from "../../src/domain/copy-attachment.ts";
 import type { AttachmentOrigin } from "../../src/domain/reference-attachment.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { createInput, CreateProtocol, draftTree } from "./binding-create-fixtures.ts";
+import { observeAttachments, replaceAttachment, attachmentEvidence } from "./attachment-evidence.ts";
+import {
+	createEvidence,
+	corruptCreateRecord,
+	createInput,
+	CreateProtocol,
+	draftTree,
+} from "./binding-create-fixtures.ts";
 import { copyInput, rejectNamespaceLocks } from "./copy-attachment-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentSource } from "./reference-attachment-fixtures.ts";
@@ -101,17 +107,23 @@ async function prepare(root: StoreRoot, change: Change) {
 	const { operation } = ownCopyAttachment(original, root.identity.storageId);
 	return {
 		input: inputs[change],
-		recordPath: root.operationPaths(operation).record,
-		manifestPath: root.artefactPaths(source.first.version.ref.artefactId).manifest,
+		operation,
+		ref: source.first.version.ref,
 	};
 }
 
-async function incomingFailure(root: StoreRoot, input: CopyCall, path: string, kind: IncomingFailure): Promise<Error> {
+async function incomingFailure(
+	root: StoreRoot,
+	input: CopyCall,
+	operation: OperationKey,
+	kind: IncomingFailure,
+): Promise<Error> {
 	if (kind === "ordinary") {
 		return new Error("Current namespace acquisition failed", { cause: new Error("Native acquisition context") });
 	}
 	if (kind === "older-recovery") {
-		await chmod(path, 0o644);
+		const original = attachmentEvidence(root, operation);
+		corruptCreateRecord(root, operation);
 		try {
 			const failure = await captureFailure(
 				root.run((scope) => new CopyAttachments(root, new CreateProtocol()).attach(input, scope)),
@@ -121,7 +133,7 @@ async function incomingFailure(root: StoreRoot, input: CopyCall, path: string, k
 			}
 			return failure;
 		} finally {
-			await chmod(path, 0o600);
+			replaceAttachment(root, operation, original);
 		}
 	}
 	const failure = await captureFailure(
@@ -161,15 +173,20 @@ async function conflictFacts(pending: Promise<unknown>, incoming: Readonly<Error
 	}
 }
 
-async function snapshot(root: StoreRoot, recordPath: string, manifestPath: string) {
+async function snapshot(root: StoreRoot, operation: OperationKey, ref: VersionRef) {
 	return {
-		record: await readFile(recordPath, "utf8"),
+		record: createEvidence(root, operation),
 		drafts: await draftTree(root.paths.drafts),
-		manifest: await readFile(manifestPath, "utf8"),
+		source: await root.run((scope) => root.publications(scope).publishedReference(ref)),
 	};
 }
 
-function nativeConflictCleanup(root: StoreRoot, recordPath: string, synchronous: boolean, incoming?: Readonly<Error>) {
+function nativeConflictCleanup(
+	root: StoreRoot,
+	operation: OperationKey,
+	synchronous: boolean,
+	incoming?: Readonly<Error>,
+) {
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const nested = new Error("Native cleanup context");
@@ -204,7 +221,7 @@ function nativeConflictCleanup(root: StoreRoot, recordPath: string, synchronous:
 						await lock.close();
 						observed.closes += 1;
 						if (!incoming) {
-							await chmod(recordPath, 0o644);
+							corruptCreateRecord(root, operation);
 						}
 					}
 				},
@@ -271,10 +288,11 @@ describe("copy attachment authoritative recovery conflicts", () => {
 	)("classifies $change reuse after $kind acquisition failure for $mode work", async ({ change, kind, mode }) => {
 		await withReferenceStore(async (root) => {
 			const prepared = await prepare(root, change);
-			const incoming = await incomingFailure(root, prepared.input, prepared.recordPath, kind);
-			const before = await snapshot(root, prepared.recordPath, prepared.manifestPath);
+			const incoming = await incomingFailure(root, prepared.input, prepared.operation, kind);
+			const before = await snapshot(root, prepared.operation, prepared.ref);
 			const admitted = await StoreRoot.open(root.path, { locks: rejectNamespaceLocks(root, incoming) });
-			const reads = vi.spyOn(PublicationNamespace.prototype, "read");
+			const reads = vi.fn<() => void>();
+			observeAttachments(admitted, { beforeRead: reads });
 			const gate = new CreateProtocol();
 			try {
 				const outcome = await conflictFacts(
@@ -285,7 +303,7 @@ describe("copy attachment authoritative recovery conflicts", () => {
 					outcome,
 					reads: reads.mock.calls.length,
 					consumed: gate.consumed,
-					after: await snapshot(root, prepared.recordPath, prepared.manifestPath),
+					after: await snapshot(root, prepared.operation, prepared.ref),
 				}).toStrictEqual({
 					outcome: { status: "rejected", conflict: true, kind: "operation", fresh: true, cause: true },
 					reads: 1,
@@ -293,7 +311,6 @@ describe("copy attachment authoritative recovery conflicts", () => {
 					after: before,
 				});
 			} finally {
-				reads.mockRestore();
 				await admitted.close();
 			}
 		});
@@ -306,10 +323,12 @@ describe("copy attachment authoritative recovery conflicts", () => {
 		async ({ synchronous, mode }) => {
 			await withReferenceStore(async (root) => {
 				const prepared = await prepare(root, "workspace");
-				const before = await snapshot(root, prepared.recordPath, prepared.manifestPath);
-				const fault = nativeConflictCleanup(root, prepared.recordPath, synchronous);
+				const before = await snapshot(root, prepared.operation, prepared.ref);
+				const original = attachmentEvidence(root, prepared.operation);
+				const fault = nativeConflictCleanup(root, prepared.operation, synchronous);
 				const admitted = await StoreRoot.open(root.path, { locks: fault.locks });
-				const reads = vi.spyOn(PublicationNamespace.prototype, "read");
+				const reads = vi.fn<() => void>();
+				observeAttachments(admitted, { beforeRead: reads });
 				const gate = new CreateProtocol();
 				const pending = invoke(admitted, new CopyAttachments(admitted, gate), prepared.input, mode);
 				void Promise.allSettled([pending]);
@@ -323,7 +342,7 @@ describe("copy attachment authoritative recovery conflicts", () => {
 					};
 					fault.release();
 					const outcome = await cleanupFacts(pending, fault.observed.conflict, fault.cleanup);
-					await chmod(prepared.recordPath, 0o600);
+					replaceAttachment(root, prepared.operation, original);
 					expect({
 						beforeRelease,
 						outcome,
@@ -332,7 +351,7 @@ describe("copy attachment authoritative recovery conflicts", () => {
 						closes: fault.observed.closes,
 						cleanupCause: fault.cleanup.cause === fault.nested,
 						lock: await root.locks.probe(fault.target),
-						after: await snapshot(root, prepared.recordPath, prepared.manifestPath),
+						after: await snapshot(root, prepared.operation, prepared.ref),
 					}).toStrictEqual({
 						beforeRelease: { reads: 1, conflict: true, closes: 0, lock: "held" },
 						outcome: { aggregate: true, primary: true, first: true, cleanup: true, count: 2 },
@@ -346,8 +365,8 @@ describe("copy attachment authoritative recovery conflicts", () => {
 				} finally {
 					fault.release();
 					await Promise.allSettled([pending]);
-					reads.mockRestore();
-					await chmod(prepared.recordPath, 0o600);
+
+					replaceAttachment(root, prepared.operation, original);
 					await admitted.close();
 				}
 			});
@@ -361,11 +380,12 @@ describe("copy attachment authoritative recovery conflicts", () => {
 		async ({ synchronous, mode }) => {
 			await withReferenceStore(async (root) => {
 				const prepared = await prepare(root, "workspace");
-				const incoming = await incomingFailure(root, prepared.input, prepared.recordPath, "older-conflict");
-				const before = await snapshot(root, prepared.recordPath, prepared.manifestPath);
-				const fault = nativeConflictCleanup(root, prepared.recordPath, synchronous, incoming);
+				const incoming = await incomingFailure(root, prepared.input, prepared.operation, "older-conflict");
+				const before = await snapshot(root, prepared.operation, prepared.ref);
+				const fault = nativeConflictCleanup(root, prepared.operation, synchronous, incoming);
 				const admitted = await StoreRoot.open(root.path, { locks: fault.locks });
-				const reads = vi.spyOn(PublicationNamespace.prototype, "read");
+				const reads = vi.fn<() => void>();
+				observeAttachments(admitted, { beforeRead: reads });
 				const gate = new CreateProtocol();
 				const pending = invoke(admitted, new CopyAttachments(admitted, gate), prepared.input, mode);
 				void Promise.allSettled([pending]);
@@ -386,7 +406,7 @@ describe("copy attachment authoritative recovery conflicts", () => {
 						closes: fault.observed.closes,
 						lock: await root.locks.probe(fault.target),
 						cleanupCause: fault.cleanup.cause === fault.nested,
-						after: await snapshot(root, prepared.recordPath, prepared.manifestPath),
+						after: await snapshot(root, prepared.operation, prepared.ref),
 					}).toStrictEqual({
 						beforeRelease: { reads: 0, closes: 0, lock: "held" },
 						outcome: {
@@ -408,7 +428,7 @@ describe("copy attachment authoritative recovery conflicts", () => {
 				} finally {
 					fault.release();
 					await Promise.allSettled([pending]);
-					reads.mockRestore();
+
 					await admitted.close();
 				}
 			});

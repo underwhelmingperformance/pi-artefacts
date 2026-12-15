@@ -4,11 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import {
-	copyAttachmentOwner,
-	decodeCopyAttachmentRecord,
-	ownCopyAttachment,
-} from "../../src/domain/copy-attachment.ts";
+import { CopyAttachmentConflictError, copyAttachmentOwner } from "../../src/domain/copy-attachment.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
@@ -17,41 +13,56 @@ import { Drafts } from "../../src/storage/drafts.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { CreateProtocol } from "./binding-create-fixtures.ts";
+import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentInput, attachmentSource } from "./reference-attachment-fixtures.ts";
-import { withReferenceStore } from "./retained-reference-fixtures.ts";
+import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 describe("copy attachments", () => {
-	it("forwards COPY reads, admission and both writes to one supplied native namespace", async () => {
+	it("stores the attachment in SQLite after the supplied namespace admits it", async () => {
 		await withReferenceStore(async (root) => {
-			const source = await attachmentSource(root);
-			const original = attachmentInput(source.first.version.ref);
-			const input = { ...original, request: { ...original.request, mode: "copy" } };
+			const source = await seedReferenceVersion(root);
+			const input = copyInput(source.version.ref);
 			const native = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-			const namespace = {
-				read: vi.fn<PublicationNamespace["read"]>(native.read.bind(native)),
-				admit: vi.fn<PublicationNamespace["admit"]>(native.admit.bind(native)),
-				write: vi.fn<PublicationNamespace["write"]>(native.write.bind(native)),
-			};
-			const gate = new CreateProtocol();
-			gate.anchor = input.origin.anchorEntryId;
-			const attachments = new CopyAttachments(root, gate, {}, namespace);
+			const namespace = { admit: vi.fn<PublicationNamespace["admit"]>(native.admit.bind(native)) };
+			const before = await readdir(root.paths.operations);
+			const attachments = new CopyAttachments(root, copyGate(), {}, namespace);
 			const record = await root.run((scope) => attachments.attachRecord(input, scope));
-			const raw: unknown = JSON.parse(await readFile(root.operationPaths(record.operation).record, "utf8"));
 			expect({
 				record,
-				reads: namespace.read.mock.calls,
 				admissions: namespace.admit.mock.calls,
-				writes: namespace.write.mock.calls,
+				files: await readdir(root.paths.operations),
 			}).toStrictEqual({
-				record: decodeCopyAttachmentRecord(raw, record.operation),
-				reads: Array.from({ length: 4 }, () => [record.operation]),
-				admissions: [[record.operation]],
-				writes: [
-					[{ ...record, state: "reserved" }, expect.any(Object)],
-					[record, expect.any(Object), expect.any(Function)],
-				],
+				record: await copyRecord(root, input),
+				admissions: [[record.operation, expect.any(Object), expect.any(Function)]],
+				files: before,
 			});
+		});
+	});
+
+	it("rolls back if the branch revision changes during approval", async () => {
+		await withReferenceStore(async (root) => {
+			const source = await seedReferenceVersion(root);
+			const input = copyInput(source.version.ref);
+			const gate = copyGate();
+			let revision = 0;
+			const attachments = new CopyAttachments(root, {
+				get revision() {
+					return revision;
+				},
+				validate: (origin) => gate.validate(origin),
+				beforeCommit: () => {
+					revision += 1;
+				},
+				consume: (origin, result) => {
+					gate.consume(origin, result);
+				},
+			});
+			await expect(root.run((scope) => attachments.attach(input, scope))).rejects.toBeInstanceOf(
+				CopyAttachmentConflictError,
+			);
+			const record = await copyRecord(root, input);
+			expect({ state: record.state, consumed: gate.consumed }).toStrictEqual({ state: "reserved", consumed: [] });
 		});
 	});
 
@@ -60,25 +71,12 @@ describe("copy attachments", () => {
 		{ supplied: true, select: (namespace: CopyAttachmentNamespace) => namespace },
 	])("validates limits before COPY namespace selection (supplied: $supplied)", async ({ select }) => {
 		await withReferenceStore((root) => {
-			const namespace = {
-				read: vi.fn<PublicationNamespace["read"]>().mockRejectedValue(new Error("Unexpected namespace read")),
-				admit: vi.fn<PublicationNamespace["admit"]>().mockRejectedValue(new Error("Unexpected namespace admission")),
-				write: vi.fn<PublicationNamespace["write"]>().mockRejectedValue(new Error("Unexpected namespace write")),
-			};
+			const namespace = { admit: vi.fn<PublicationNamespace["admit"]>() };
 			expect(
 				() =>
-					new CopyAttachments(
-						root,
-						new CreateProtocol(),
-						{ operationLimits: { entries: 0, recordBytes: 1 } },
-						select(namespace),
-					),
+					new CopyAttachments(root, new CreateProtocol(), { operationLimits: { recordBytes: 0 } }, select(namespace)),
 			).toThrow(InputValidationError);
-			expect({
-				reads: namespace.read.mock.calls,
-				admissions: namespace.admit.mock.calls,
-				writes: namespace.write.mock.calls,
-			}).toStrictEqual({ reads: [], admissions: [], writes: [] });
+			expect(namespace.admit.mock.calls).toStrictEqual([]);
 			return Promise.resolve();
 		});
 	});
@@ -123,7 +121,7 @@ describe("copy attachments", () => {
 			const source = await attachmentSource(root);
 			const original = attachmentInput(source.first.version.ref, feedback);
 			const input = { ...original, request: { ...original.request, mode: "copy" } } as const;
-			const before = await readFile(root.artefactPaths(source.first.version.ref.artefactId).manifest, "utf8");
+			const before = await root.run((scope) => root.publications(scope).publishedReference(source.first.version.ref));
 			const gate = new CreateProtocol();
 			gate.anchor = input.origin.anchorEntryId;
 			const result = await root.run((scope) => new CopyAttachments(root, gate).attach(input, scope));
@@ -154,9 +152,7 @@ describe("copy attachments", () => {
 			});
 			const artefacts = await readdir(root.paths.artefacts);
 			const unpublished = !artefacts.includes(binding.artefactId);
-			const owned = ownCopyAttachment(input, root.identity.storageId);
-			const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
-			const record = decodeCopyAttachmentRecord(raw, owned.operation);
+			const record = await copyRecord(root, input);
 			const files = await root.run((scope) =>
 				new Drafts(root).collect({ id: binding.draft.id, owner: copyAttachmentOwner(record) }, scope),
 			);
@@ -205,7 +201,7 @@ describe("copy attachments", () => {
 			expect({
 				ref: published.version.ref,
 				edited,
-				original: await readFile(root.artefactPaths(source.first.version.ref.artefactId).manifest, "utf8"),
+				original: await root.run((scope) => root.publications(scope).publishedReference(source.first.version.ref)),
 			}).toStrictEqual({
 				ref: { artefactId: binding.artefactId, version: 1 },
 				edited: "edited copy",

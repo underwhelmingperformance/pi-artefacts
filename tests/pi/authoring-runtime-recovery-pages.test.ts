@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import pMap from "p-map";
@@ -12,16 +12,13 @@ import { DraftSourceChangedError } from "../../src/domain/draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
-import { interruptedReservation } from "../storage/binding-create-fixtures.ts";
+import { observeCreates } from "../storage/binding-create-fixtures.ts";
+import { observePublications } from "../storage/publication-evidence.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
-import {
-	interruptedPublicationJournal,
-	recoveryPageCloseBarrier,
-} from "./authoring-runtime-recovery-cancellation-fixture.ts";
+import { recoveryPageCloseBarrier } from "./authoring-runtime-recovery-cancellation-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
@@ -214,9 +211,17 @@ describe("released Pi bounded recovery pages", () => {
 
 	it("filters reserved work and committed pending registry receipts without recording", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const host = await fixture({ create: { recordIo: interruptedReservation() } });
+		const host = await fixture();
+		const [root] = host.roots;
+		assert.ok(root);
+		const interrupted = new Error("Interrupted after reservation");
+		observeCreates(root, {
+			afterReserve: () => {
+				throw interrupted;
+			},
+		});
 		const client = host.active().connect("recovery");
-		await expect(create(client)).rejects.toBeInstanceOf(AtomicFileError);
+		await expect(create(client)).rejects.toBe(interrupted);
 		const pending = await client.operations();
 		const [reserved] = pending;
 		assert.ok(reserved?.status === "pending");
@@ -266,25 +271,31 @@ describe("released Pi bounded recovery pages", () => {
 		}).toStrictEqual({ failed: { items: [failed] }, pending: { items: [] }, appends });
 	});
 
-	it("inspects manifest commitment without completing an interrupted publication journal", async () => {
+	it("inspects a committed publication after losing the worker response without repeating the commit", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const journal = interruptedPublicationJournal();
-		const host = await fixture({ create: { publication: journal.options } });
+		const host = await fixture();
 		const client = host.active().connect("recovery");
 		const created = await create(client);
 		const createdOperations = await client.operations();
 		const operationId = newOperationId();
+		const [root] = host.roots;
+		assert.ok(root);
+		let commits = 0;
+		observePublications(root, {
+			afterCommit: () => {
+				commits++;
+				throw new Error("Lost commit acknowledgement");
+			},
+		});
 		const receipt = await client.publish(
 			{
 				bindingId: created.binding.id,
 				expectedBindingGeneration: created.binding.generation,
-				versionDescription: "Manifest committed",
+				versionDescription: "Published",
 				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "Committed" } }] },
 			},
 			{ operationId },
 		);
-		const [root] = host.roots;
-		assert.ok(root !== undefined);
 		const key = {
 			storageId: root.identity.storageId,
 			sessionId: host.runtime.session.sessionManager.getSessionId(),
@@ -292,17 +303,12 @@ describe("released Pi bounded recovery pages", () => {
 			operationId,
 		};
 		const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-		const record = await namespace.read(key);
+		const record = await root.run((scope) => namespace.read(key, scope));
 		assert.ok(record?.kind === "publish");
-		expect(record.state).toBe("capturing");
-		expect(journal.interruptedWrites()).toBeGreaterThan(0);
-		const snapshot = async () => ({
-			journal: await readFile(root.operationPaths(key).record),
-			manifest: await readFile(root.artefactPaths(created.binding.artefactId).manifest),
-			appends: structuredClone(host.appendCalls),
-			interruptedWrites: journal.interruptedWrites(),
-		});
-		const before = await snapshot();
+		expect(record.state).toBe("committed");
+		expect(commits).toBe(1);
+		const snapshot = () => ({ appends: structuredClone(host.appendCalls), commits });
+		const before = snapshot();
 		const page = await client.operationsPage({ status: "committed" });
 		expect({
 			...page,
@@ -321,7 +327,7 @@ describe("released Pi bounded recovery pages", () => {
 			].toSorted((left, right) => left.operationId.localeCompare(right.operationId)),
 		});
 		await expect(client.operationsPage({ status: "pending" })).resolves.toStrictEqual({ items: [] });
-		expect({ snapshot: await snapshot(), record: await namespace.read(key) }).toStrictEqual({
+		expect({ snapshot: snapshot(), record: await root.run((scope) => namespace.read(key, scope)) }).toStrictEqual({
 			snapshot: before,
 			record,
 		});

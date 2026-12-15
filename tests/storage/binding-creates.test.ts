@@ -1,5 +1,5 @@
 import { readFile, readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -13,7 +13,6 @@ import { PublicationConflictError } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
-import { PublicationOperationLimitError } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { createInput, createRecord, CreateProtocol } from "./binding-create-fixtures.ts";
@@ -66,7 +65,7 @@ describe("binding creates", () => {
 					drafts: await readdir(root.paths.drafts),
 				}).toStrictEqual({
 					result: record.result,
-					operations: [basename(root.operationPaths(record.operation).record)],
+					operations: [],
 					drafts: [result.binding.draft.id],
 				});
 			});
@@ -192,9 +191,8 @@ describe("binding creates", () => {
 			}
 			await expect(readdir(root.paths.drafts)).resolves.toStrictEqual([first.binding.draft.id]);
 			const record = await createRecord(root, input);
-			await expect(readdir(root.paths.operations)).resolves.toStrictEqual([
-				basename(root.operationPaths(record.operation).record),
-			]);
+			await expect(readdir(root.paths.operations)).resolves.toStrictEqual([]);
+			expect(record.result).toStrictEqual(first);
 			expect(gate.consumed).toStrictEqual([{ origin: input.origin, result: first }]);
 		});
 	});
@@ -276,19 +274,16 @@ describe("binding creates", () => {
 		});
 	});
 
-	it.each(["create", "publish"] as const)("shares namespace capacity with %s admissions", async (lastKind) => {
+	it("creates bindings without writing operation files", async () => {
 		await withReferenceStore(async (root) => {
-			const operationLimits = { entries: 5, recordBytes: 1_048_576 };
-			const creates = new BindingCreates(root, new CreateProtocol(), { operationLimits });
-			const publications = new Publications(root, new PublicationProtocol(), { operationLimits });
-			const result = await root.run((scope) => creates.create(createInput(), scope));
-			await root.run((scope) => publications.publish(publicationInput(), scope));
-			const calls = {
-				create: () => root.run((scope) => creates.create(createInput(), scope)),
-				publish: () => root.run((scope) => publications.publish(publicationInput(), scope)),
-			};
-			await expect(calls[lastKind]()).rejects.toStrictEqual(new PublicationOperationLimitError("entries", 5));
-			await expect(readFile(join(result.binding.draft.directory, "index.html"), "utf8")).resolves.toBe("");
+			const creates = new BindingCreates(root, new CreateProtocol());
+			const inputs = [createInput(), createInput(), createInput()];
+			const results = await root.run((scope) => Promise.all(inputs.map((input) => creates.create(input, scope))));
+			const records = await Promise.all(inputs.map((input) => createRecord(root, input)));
+			expect({ results, operations: await readdir(root.paths.operations) }).toStrictEqual({
+				results: records.map((record) => record.result),
+				operations: [],
+			});
 		});
 	});
 });

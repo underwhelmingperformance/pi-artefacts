@@ -6,13 +6,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { AttachmentOrigin } from "../../src/domain/reference-attachment.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { LeaseClosedError } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { commitStage, interruptedReservation } from "./binding-create-fixtures.ts";
+import { interruptAttachment, observeAttachments } from "./attachment-evidence.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -51,16 +49,12 @@ async function captureFailure(pending: Promise<unknown>): Promise<{ readonly fai
 
 async function prepareOrigin(root: StoreRoot, input: unknown, phase: OriginPhase): Promise<void> {
 	if (phase === "reserved") {
-		const { failure: error } = await captureFailure(
-			root.run((scope) =>
-				new ReferenceAttachments(root, new AttachmentProtocol(), { recordIo: interruptedReservation() }).attach(
-					input,
-					scope,
-				),
-			),
+		const failure = interruptAttachment(root);
+		const caught = await captureFailure(
+			root.run((scope) => new ReferenceAttachments(root, new AttachmentProtocol()).attach(input, scope)),
 		);
-		if (!Error.isError(error) || !(error instanceof AtomicFileError)) {
-			throw new Error("Expected an interrupted reservation", { cause: error });
+		if (caught.failure !== failure) {
+			throw new Error("Expected an interrupted reservation", { cause: caught.failure });
 		}
 	}
 }
@@ -80,28 +74,9 @@ function invoke(
 	});
 }
 
-function atomicFailure(value: unknown): AtomicFileError | undefined {
-	if (!Error.isError(value)) {
-		return undefined;
-	}
-	try {
-		return value instanceof AtomicFileError ? value : undefined;
-	} catch {
-		return undefined;
-	}
+function failureFacts(value: unknown, original: Readonly<Error>, sentinel: Readonly<Error>) {
+	return { native: Error.isError(value), retainsOriginal: value === original, returnsSentinel: value === sentinel };
 }
-
-function atomicFailureFacts(value: unknown, original: Readonly<Error>, sentinel: Readonly<Error>) {
-	const atomic = atomicFailure(value);
-	return {
-		native: Error.isError(value),
-		atomic: atomic !== undefined,
-		kind: atomic?.kind,
-		retainsOriginal: atomic?.cause === original,
-		returnsSentinel: value === sentinel,
-	};
-}
-
 async function commitOutcome(pending: Promise<unknown>, original: Readonly<Error>, sentinel: Readonly<Error>) {
 	try {
 		return { status: "fulfilled", value: await pending };
@@ -224,21 +199,23 @@ describe("reference attachment genuine native poisoned errors", () => {
 				const admitted = await StoreRoot.open(root.path, {
 					locks: closingNamespaceLocks(root, () => closeNamespace()),
 				});
+				observeAttachments(admitted, {
+					beforeCommit: () => {
+						staged.resolve();
+						return release.promise;
+					},
+				});
 				const pending = admitted.run((scope) =>
-					new ReferenceAttachments(
-						admitted,
-						{
-							validate: (origin) => gate.validate(origin),
-							refresh: () => {
-								refreshes += 1;
-								return Promise.resolve(false);
-							},
-							consume: (origin, result) => {
-								gate.consume(origin, result);
-							},
+					new ReferenceAttachments(admitted, {
+						validate: (origin) => gate.validate(origin),
+						refresh: () => {
+							refreshes += 1;
+							return Promise.resolve(false);
 						},
-						{ recordIo: commitStage(staged.resolve, release.promise) },
-					).attachRecord(input, scope),
+						consume: (origin, result) => {
+							gate.consume(origin, result);
+						},
+					}).attachRecord(input, scope),
 				);
 				void Promise.allSettled([pending]);
 				try {
@@ -422,61 +399,52 @@ describe("reference attachment genuine native poisoned errors", () => {
 		{ phase: "origin", poison: "sentinel" },
 		{ phase: "origin", poison: "original" },
 		{ phase: "origin", poison: "revoked" },
-		{ phase: "before-rename", poison: "sentinel" },
-		{ phase: "before-rename", poison: "original" },
-		{ phase: "before-rename", poison: "revoked" },
-	] as const)(
-		"cleans staged metadata and retains the native $poison cause at final $phase failure",
-		async ({ phase, poison }) => {
-			await withReferenceStore(async (root) => {
-				const source = await seedReferenceVersion(root);
-				const input = attachmentInput(source.version.ref);
-				const { failure, sentinel } = poisonedNativeError(poison);
-				expect(Error.isError(failure)).toBe(true);
-				const staged = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
-				const gate = new PoisonedOriginGate();
-				const actions = {
-					origin: {
-						rename: nodeAtomicMetadataIo.rename,
-						change: () => {
-							gate.failure = failure;
-						},
-					},
-					"before-rename": {
-						rename: () => {
-							throw failure;
-						},
-						change: () => {},
-					},
-				};
-				const pending = root.run((scope) =>
-					new ReferenceAttachments(root, gate, {
-						recordIo: commitStage(staged.resolve, release.promise),
-						rename: actions[phase].rename,
-					}).attach(input, scope),
-				);
-				void Promise.allSettled([pending]);
-				await staged.promise;
-				const reserved = await attachmentRecord(root, input);
-				actions[phase].change();
-				release.resolve();
-				const { failure: caught } = await captureFailure(pending);
-				const names = await readdir(root.paths.operations);
-				expect({
-					failure: atomicFailureFacts(caught, failure, sentinel),
-					record: await attachmentRecord(root, input),
-					temporary: names.filter((name) => name.startsWith(".atomic-")),
-					consumed: gate.consumed,
-				}).toStrictEqual({
-					failure: { native: true, atomic: true, kind: "io", retainsOriginal: true, returnsSentinel: false },
-					record: reserved,
-					temporary: [],
-					consumed: [],
-				});
+		{ phase: "before-commit", poison: "sentinel" },
+		{ phase: "before-commit", poison: "original" },
+		{ phase: "before-commit", poison: "revoked" },
+	] as const)("retains the native $poison cause at final $phase failure", async ({ phase, poison }) => {
+		await withReferenceStore(async (root) => {
+			const source = await seedReferenceVersion(root);
+			const input = attachmentInput(source.version.ref);
+			const { failure, sentinel } = poisonedNativeError(poison);
+			expect(Error.isError(failure)).toBe(true);
+			const staged = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const gate = new PoisonedOriginGate();
+			const actions = {
+				origin: () => {
+					gate.failure = failure;
+				},
+				"before-commit": () => {
+					throw failure;
+				},
+			};
+			observeAttachments(root, {
+				beforeCommit: async () => {
+					staged.resolve();
+					await release.promise;
+					actions[phase]();
+				},
 			});
-		},
-	);
+			const pending = root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope));
+			void Promise.allSettled([pending]);
+			await staged.promise;
+			const reserved = await attachmentRecord(root, input);
+
+			release.resolve();
+			const { failure: caught } = await captureFailure(pending);
+
+			expect({
+				failure: failureFacts(caught, failure, sentinel),
+				record: await attachmentRecord(root, input),
+				consumed: gate.consumed,
+			}).toStrictEqual({
+				failure: { native: true, retainsOriginal: true, returnsSentinel: false },
+				record: reserved,
+				consumed: [],
+			});
+		});
+	});
 
 	it.each([
 		{ poison: "sentinel", mode: "awaited" },
@@ -486,7 +454,7 @@ describe("reference attachment genuine native poisoned errors", () => {
 		{ poison: "revoked", mode: "awaited" },
 		{ poison: "revoked", mode: "detached" },
 	] as const)(
-		"returns the actual commit after a native $poison rename error for $mode work",
+		"returns the actual commit after a native $poison commit reply error for $mode work",
 		async ({ poison, mode }) => {
 			await withReferenceStore(async (root) => {
 				const source = await seedReferenceVersion(root);
@@ -494,18 +462,13 @@ describe("reference attachment genuine native poisoned errors", () => {
 				const { failure, sentinel } = poisonedNativeError(poison);
 				expect(Error.isError(failure)).toBe(true);
 				const gate = new AttachmentProtocol();
+				observeAttachments(root, {
+					afterCommit: () => {
+						throw failure;
+					},
+				});
 				const outcome = await commitOutcome(
-					invoke(
-						root,
-						new ReferenceAttachments(root, gate, {
-							rename: (from, to) => {
-								nodeAtomicMetadataIo.rename(from, to);
-								throw failure;
-							},
-						}),
-						input,
-						mode,
-					),
+					invoke(root, new ReferenceAttachments(root, gate), input, mode),
 					failure,
 					sentinel,
 				);

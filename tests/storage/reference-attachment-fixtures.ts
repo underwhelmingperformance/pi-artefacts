@@ -1,5 +1,3 @@
-import { readFile } from "node:fs/promises";
-
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
 import { decodeReferenceAttachmentRecord, ownReferenceAttachment } from "../../src/domain/reference-attachment.ts";
@@ -7,6 +5,7 @@ import type { AttachmentOrigin, CommittedAttachment } from "../../src/domain/ref
 import { Publications } from "../../src/storage/publications.ts";
 import type { ReferenceAttachmentGate } from "../../src/storage/reference-attachments.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
+import { attachmentEvidence } from "./attachment-evidence.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 
 export function attachmentInput(ref: VersionRef, feedback: "pi" | "consumer" = "pi") {
@@ -32,10 +31,12 @@ export class AttachmentProtocol implements ReferenceAttachmentGate {
 	}
 }
 
-export async function attachmentRecord(root: StoreRoot, input: ReturnType<typeof attachmentInput>) {
-	const owned = ownReferenceAttachment(input, root.identity.storageId);
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
-	return decodeReferenceAttachmentRecord(raw, owned.operation);
+export function attachmentRecord(root: StoreRoot, input: ReturnType<typeof attachmentInput>) {
+	return Promise.try(() => {
+		const owned = ownReferenceAttachment(input, root.identity.storageId);
+		const raw: unknown = attachmentEvidence(root, owned.operation);
+		return decodeReferenceAttachmentRecord(raw, owned.operation);
+	});
 }
 
 export async function attachmentSource(root: StoreRoot) {

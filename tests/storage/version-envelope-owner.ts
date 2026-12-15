@@ -6,7 +6,6 @@ import { parseIdentifier } from "../../src/api/identifiers.ts";
 import { parseOperationKey } from "../../src/domain/storage-model.ts";
 import { SealedCaptures } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopes } from "../../src/storage/version-envelopes.ts";
 import { closingHandle } from "./version-envelope-handle.ts";
 
@@ -69,9 +68,12 @@ try {
 		process.send?.({ status: "prepared" });
 		await start.promise;
 		process.send?.({ status: "installing" });
-		const info = await new VersionAllocations(root).run(artefactId, operation, admission, (claim, _paths, scope) =>
-			envelopes.install(prepared, claim, scope),
-		);
+		const record = await root.publications(admission).read(operation);
+		if (record?.kind !== "publish" || record.result.version.ref.artefactId !== artefactId) {
+			throw new Error("The installer requires an existing publication reservation");
+		}
+		const claim = { schemaVersion: 1, ref: record.result.version.ref, operation };
+		const info = await envelopes.install(prepared, claim, admission);
 		if (phase === "after-verified") {
 			await checkpoint();
 		}

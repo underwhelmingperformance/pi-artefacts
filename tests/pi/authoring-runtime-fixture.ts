@@ -24,15 +24,22 @@ import type { PiRegistryContext } from "../../src/pi/registry-append.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
 import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
 import { BindingOperationReads } from "../../src/service/binding-operation-reads.ts";
-import type { CopyAttachmentNamespace } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
-import type { ReferenceAttachmentNamespace } from "../../src/storage/reference-attachments.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
+import { observeAttachments } from "../storage/attachment-evidence.ts";
+
+export function withAttachmentHooks(hooks: Parameters<typeof observeAttachments>[1]): PiAuthoringComposition {
+	return {
+		createService: (root, options) => {
+			observeAttachments(root, hooks);
+			return new AuthoringService(root, { loadLibraries: loadOfflineLibraries, ...options });
+		},
+	};
+}
 
 export function committedCreateDrain(
 	entered: () => void,
@@ -97,8 +104,6 @@ export async function authoringRuntimeFixture(
 		context?: PiRegistryContext;
 		service?: PiAuthoringService;
 		projector?: PiAuthoringProjector;
-		referenceNamespace?: ReferenceAttachmentNamespace;
-		copyNamespace?: CopyAttachmentNamespace;
 	} = {};
 	const controls: {
 		cancel: boolean;
@@ -176,36 +181,9 @@ export async function authoringRuntimeFixture(
 									: { appDataRemoval: options.composition.appDataRemoval }),
 								createService: (root, createOptions) => {
 									const supplied = options.composition?.createService;
-									if (supplied) {
-										state.service = supplied(root, createOptions);
-									} else {
-										const namespace = new PublicationNamespace(
-											root,
-											createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-											createOptions.recordIo,
-										);
-										state.referenceNamespace = {
-											read: namespace.read.bind(namespace),
-											admit: namespace.admit.bind(namespace),
-											write: (...args) => namespace.write(...args),
-										};
-										const copyNamespace = new PublicationNamespace(
-											root,
-											createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
-											createOptions.recordIo,
-										);
-										state.copyNamespace = {
-											read: copyNamespace.read.bind(copyNamespace),
-											admit: copyNamespace.admit.bind(copyNamespace),
-											write: (...args) => copyNamespace.write(...args),
-										};
-										state.service = new AuthoringService(
-											root,
-											{ loadLibraries: loadOfflineLibraries, ...createOptions },
-											state.referenceNamespace,
-											state.copyNamespace,
-										);
-									}
+									state.service =
+										supplied?.(root, createOptions) ??
+										new AuthoringService(root, { loadLibraries: loadOfflineLibraries, ...createOptions });
 									return state.service;
 								},
 								createProjector: (root) => {
@@ -308,20 +286,6 @@ export async function authoringRuntimeFixture(
 				throw new Error("Pi registry context has not started");
 			}
 			return context;
-		},
-		referenceNamespace() {
-			const { referenceNamespace } = state;
-			if (!referenceNamespace) {
-				throw new Error("Reference namespace has not started");
-			}
-			return referenceNamespace;
-		},
-		copyNamespace() {
-			const { copyNamespace } = state;
-			if (!copyNamespace) {
-				throw new Error("COPY namespace has not started");
-			}
-			return copyNamespace;
 		},
 		service() {
 			const { service } = state;

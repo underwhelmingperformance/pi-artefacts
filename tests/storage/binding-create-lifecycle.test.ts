@@ -5,14 +5,14 @@ import { describe, expect, it } from "vitest";
 
 import { ownBindingCreate } from "../../src/domain/binding-create.ts";
 import { DraftConflictError } from "../../src/domain/draft.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { ForeignRuntimeAdmissionError, LeaseClosedError, LockCancelledError } from "../../src/storage/errors.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import {
 	blockedDraftClose,
 	closingCreateLocks,
-	commitStage,
+	observeCreates,
+	pauseCreateCommit,
 	createInput,
 	createRecord,
 	CreateProtocol,
@@ -57,16 +57,12 @@ describe("binding create lifetime and lock admission", () => {
 			const { operation } = ownBindingCreate(input, root.identity.storageId);
 			const lock = await root.locks.acquire(root.operationPaths(operation).lock);
 			const reserved = Promise.withResolvers<void>();
-			const recordIo = {
-				...nodeAtomicFileIo,
-				rename: async (source: string, destination: string) => {
-					await nodeAtomicFileIo.rename(source, destination);
+			observeCreates(root, {
+				afterReserve: () => {
 					reserved.resolve();
 				},
-			};
-			const pending = root.run((scope) =>
-				new BindingCreates(root, new CreateProtocol(), { recordIo }).create(input, scope),
-			);
+			});
+			const pending = root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(input, scope));
 			void Promise.allSettled([pending]);
 			try {
 				await reserved.promise;
@@ -86,24 +82,23 @@ describe("binding create lifetime and lock admission", () => {
 
 	it("drains detached commit work before releasing a closing root", async () => {
 		await withReferenceStore(async (root) => {
-			const staged = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
+			const staged = pauseCreateCommit(root);
 			const input = createInput();
 			const gate = new CreateProtocol();
-			const creates = new BindingCreates(root, gate, { recordIo: commitStage(staged.resolve, release.promise) });
+			const creates = new BindingCreates(root, gate);
 			const pending = root.run((scope) => {
 				void creates.create(input, scope);
 				return Promise.resolve("callback returned");
 			});
 			void Promise.allSettled([pending]);
-			await staged.promise;
+			await staged.entered;
 			let closed = false;
 			const closing = root.close().finally(() => {
 				closed = true;
 			});
 			await expect(root.run(() => Promise.resolve())).rejects.toBeInstanceOf(LeaseClosedError);
 			expect({ closed, consumed: gate.consumed }).toStrictEqual({ closed: false, consumed: [] });
-			release.resolve();
+			staged.release();
 			await expect(pending).resolves.toBe("callback returned");
 			await closing;
 			const record = await createRecord(root, input);
@@ -221,10 +216,8 @@ describe("binding create lifetime and lock admission", () => {
 	});
 
 	it.each([
-		["binding", "close"],
 		["operation", "close"],
 		["namespace", "close"],
-		["binding", "post-check"],
 		["operation", "post-check"],
 		["namespace", "post-check"],
 	])("returns the installed binding through %s lock %s failure", async (target, phase) => {
@@ -236,12 +229,12 @@ describe("binding create lifetime and lock admission", () => {
 			try {
 				const input = createInput();
 				const gate = new CreateProtocol();
-				const creates = new BindingCreates(admitted, gate, {
-					rename: (source, destination) => {
-						nodeAtomicMetadataIo.rename(source, destination);
+				observeCreates(admitted, {
+					afterCommit: () => {
 						committed = true;
 					},
 				});
+				const creates = new BindingCreates(admitted, gate);
 				const result = await admitted.run((scope) => creates.create(input, scope));
 				expect({ record: await createRecord(admitted, input), consumed: gate.consumed }).toStrictEqual({
 					record: { ...(await createRecord(admitted, input)), state: "committed", result },

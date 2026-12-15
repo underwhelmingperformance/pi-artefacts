@@ -30,6 +30,7 @@ import type { ExactReviewDraftWriteIo } from "../../src/storage/exact-review-dra
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
+import { VersionEnvelopeError } from "../../src/storage/version-envelopes.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 import { captureTerminal } from "./interactive-terminal-fixture.ts";
@@ -228,7 +229,7 @@ function holdSavedPointClose() {
 	const kernel = new KernelLocks();
 	const descriptorClosing = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
-	const leaseClosing = Promise.withResolvers<boolean>();
+	const closed: { resource: "descriptor" | "lease"; active: boolean }[] = [];
 	let hold = false;
 	let running = 0;
 	const pointIo: PiSavedPointIo = {
@@ -243,6 +244,9 @@ function holdSavedPointClose() {
 						await release.promise;
 					}
 					await descriptor.close();
+					if (hold) {
+						closed.push({ resource: "descriptor", active: running > 0 });
+					}
 				},
 			};
 		},
@@ -265,9 +269,9 @@ function holdSavedPointClose() {
 						running -= 1;
 					}
 				},
-				close: () => {
-					leaseClosing.resolve(running > 0);
-					return lock.close();
+				close: async () => {
+					await lock.close();
+					closed.push({ resource: "lease", active: running > 0 });
 				},
 			};
 		},
@@ -276,7 +280,7 @@ function holdSavedPointClose() {
 		pointIo,
 		locks,
 		descriptorClosing: descriptorClosing.promise,
-		leaseClosing: leaseClosing.promise,
+		closed,
 		hold: () => {
 			hold = true;
 		},
@@ -1350,9 +1354,9 @@ describe("exact-point private draft runtime", () => {
 							delivered = true;
 						}, browserAuthority),
 					]);
-					expect({ delivered, result }).toMatchObject({
+					expect({ delivered, result }).toStrictEqual({
 						delivered: false,
-						result: { status: "rejected", reason: { name: "StorageIoError" } },
+						result: { status: "rejected", reason: new VersionEnvelopeError("ambiguous", envelope) },
 					});
 				} finally {
 					await rename(displaced, envelope);
@@ -1402,6 +1406,7 @@ describe("exact-point private draft runtime", () => {
 			const { fixture, session } = await nativeHost({ pointIo: gate.pointIo, storeOptions: { locks: gate.locks } });
 			const { selection } = await publish(fixture);
 			const current = fixture.active();
+			const { signal } = current.connect("private-draft-test");
 			const getReview = () =>
 				nativeReviewCommands(current).admit(session.extensionRunner.createCommandContext(), selection);
 			const operations = {
@@ -1425,12 +1430,16 @@ describe("exact-point private draft runtime", () => {
 					}),
 				]);
 				closing = current.close();
-				await expect(gate.leaseClosing).resolves.toBe(true);
+				expect(signal.aborted).toBe(true);
 			} finally {
 				gate.release();
 				await outcome;
 				await closing;
 			}
+			expect(gate.closed).toStrictEqual([
+				{ resource: "descriptor", active: true },
+				{ resource: "lease", active: false },
+			]);
 		},
 	);
 

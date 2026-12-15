@@ -82,6 +82,7 @@ export async function reviewFixture(root: StoreRoot) {
 	const owner = { sessionId: "session", workspaceId: "workspace", branchId: "concrete-leaf", bindingId: binding.id };
 	const admission: TrustedReviewAdmission = {
 		owner,
+		eligible: () => true,
 		validate: () => current,
 		authoriseSubmit: () => true,
 	};

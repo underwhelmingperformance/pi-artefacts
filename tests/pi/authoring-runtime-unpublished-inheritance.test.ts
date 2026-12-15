@@ -10,17 +10,14 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot } from "../../src/api/types.ts";
 import { decodeCopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
 import { DraftSourceChangedError } from "../../src/domain/draft.ts";
-import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import type { PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
-import { AuthoringService } from "../../src/service/authoring-service.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
+import { attachmentEvidence } from "../storage/attachment-evidence.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
-import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+import { authoringRuntimeFixture, withAttachmentHooks } from "./authoring-runtime-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
@@ -120,10 +117,7 @@ async function adoption(host: ReadonlyDeep<Omit<Fixture, "roots">> & { readonly 
 		consumerId: UNPUBLISHED_INHERITANCE_CONSUMER,
 		operationId: inspection.operationId,
 	};
-	const record = decodeCopyAttachmentRecord(
-		await new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS).read(operation),
-		operation,
-	);
+	const record = decodeCopyAttachmentRecord(attachmentEvidence(root, operation), operation);
 	return { recovery, inspection, record, operation };
 }
 
@@ -200,10 +194,10 @@ function captureBarrier(mode: string) {
 }
 
 async function pendingAdoption(mode: string) {
-	const rename = vi.fn<typeof nodeAtomicMetadataIo.rename>(nodeAtomicMetadataIo.rename);
-	const source = await sourceFixture({ create: { rename } });
+	const beforeCommit = vi.fn<(operationId: string) => void>();
+	const source = await sourceFixture({ composition: withAttachmentHooks({ beforeCommit }) });
 	if (mode === "reserved") {
-		rename.mockImplementationOnce(() => {
+		beforeCommit.mockImplementationOnce(() => {
 			throw new Error("Destination commit interrupted");
 		});
 	} else {
@@ -217,28 +211,14 @@ async function pendingAdoption(mode: string) {
 }
 
 function sealedInterruptions(): PiAuthoringComposition {
-	let failCapture = true;
-	let failCommit = true;
-	return {
-		createService: (root, options) => {
-			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-			return new AuthoringService(root, { loadLibraries: loadOfflineLibraries, ...options }, undefined, {
-				read: namespace.read.bind(namespace),
-				admit: namespace.admit.bind(namespace),
-				write: async (record, ...args) => {
-					if (failCapture && record.state === "reserved" && "capture" in record) {
-						failCapture = false;
-						throw new Error("Captured journal replacement interrupted");
-					}
-					if (failCommit && record.state === "committed") {
-						failCommit = false;
-						throw new Error("Destination commit interrupted");
-					}
-					await namespace.write(record, ...args);
-				},
-			});
-		},
-	};
+	return withAttachmentHooks({
+		beforeCapture: vi.fn<() => void>().mockImplementationOnce(() => {
+			throw new Error("Captured journal replacement interrupted");
+		}),
+		beforeCommit: vi.fn<() => void>().mockImplementationOnce(() => {
+			throw new Error("Destination commit interrupted");
+		}),
+	});
 }
 
 describe("live Pi unpublished-binding inheritance", () => {

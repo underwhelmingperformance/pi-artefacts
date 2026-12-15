@@ -26,11 +26,11 @@ import {
 } from "./input-errors.ts";
 import { parseLibraryBundleId } from "./library-bundle.ts";
 import { OwnedFiles } from "./owned-files.ts";
-import type { CapturedFileInfo } from "./owned-files.ts";
+import type { CapturedFileInfo, FileInputLimits } from "./owned-files.ts";
 import { referenceRef } from "./retained-reference.ts";
 import { StorageRecordError } from "./storage-errors.ts";
 import { decodeBindingSnapshot, decodeVersionInfo, operationKeyDigest, parseOperationKey } from "./storage-model.ts";
-import type { OperationKey, StorageModelLimits } from "./storage-model.ts";
+import type { OperationKey } from "./storage-model.ts";
 
 export interface InitialArtefact {
 	readonly format: "html";
@@ -85,6 +85,10 @@ export type DraftPublicationReservation = Omit<PublicationRecordCore, "result" |
 	);
 
 export type StoredPublicationRecord = PublicationRecord | DraftPublicationReservation;
+
+export function isDraftReservation(record: StoredPublicationRecord): record is DraftPublicationReservation {
+	return record.state === "draft-reserved" || record.state === "draft-failed";
+}
 
 export function publicationFollowsHead(
 	record: Readonly<Pick<StoredPublicationRecord, "base_version" | "result">>,
@@ -290,15 +294,6 @@ export class PublicationConflictError extends Error {
 	}
 }
 
-export class PublicationLimitError extends Error {
-	override readonly name = "PublicationLimitError";
-	readonly maximum: number;
-	constructor(maximum: number) {
-		super("Published version capacity is full");
-		this.maximum = maximum;
-	}
-}
-
 export function publicationFields(
 	value: unknown,
 	required: readonly string[],
@@ -381,7 +376,7 @@ function initialOf(value: unknown): InitialArtefact {
 }
 
 /** Own every caller-controlled byte and field synchronously, before admission or queues. */
-export function ownPublication(value: unknown, storageId: string, limits: StorageModelLimits): PublicationInput {
+export function ownPublication(value: unknown, storageId: string, limits: FileInputLimits): PublicationInput {
 	const input = ownPublicationSource(value, storageId, limits, "files");
 	if (!("files" in input)) {
 		throw new InputValidationError("Expected complete files");
@@ -389,11 +384,7 @@ export function ownPublication(value: unknown, storageId: string, limits: Storag
 	return input;
 }
 
-export function ownDraftPublication(
-	value: unknown,
-	storageId: string,
-	limits: StorageModelLimits,
-): DraftPublicationInput {
+export function ownDraftPublication(value: unknown, storageId: string, limits: FileInputLimits): DraftPublicationInput {
 	const input = ownPublicationSource(value, storageId, limits, "draft");
 	if ("files" in input) {
 		throw new InputValidationError("Expected draft source");
@@ -408,9 +399,8 @@ export type OwnedPublishRequest = Omit<PublishInput, "source"> & {
 };
 
 /** Detaches and validates the public request before any asynchronous authoring admission. */
-export function ownPublishRequest(value: unknown, limits: StorageModelLimits): OwnedPublishRequest {
+export function ownPublishRequest(value: unknown, limits: FileInputLimits): OwnedPublishRequest {
 	return validateInput(() => {
-		const fileLimits = { files: limits.files, versionBytes: limits.versionBytes };
 		const raw = publicationFields(
 			value,
 			["bindingId", "expectedBindingGeneration", "versionDescription", "source"],
@@ -437,9 +427,9 @@ export function ownPublishRequest(value: unknown, limits: StorageModelLimits): O
 		const ownedSource: OwnedPublishRequest["source"] =
 			kind === "draft"
 				? { kind, draftId: draftIdentifier("draft", source.get("draftId")) }
-				: { kind, files: rawFiles instanceof OwnedFiles ? rawFiles : new OwnedFiles(rawFiles, fileLimits) };
+				: { kind, files: rawFiles instanceof OwnedFiles ? rawFiles : new OwnedFiles(rawFiles, limits) };
 		if (ownedSource.kind === "files") {
-			parseCaptureInventory(OwnedFiles.inventoryOf(ownedSource.files), fileLimits);
+			parseCaptureInventory(OwnedFiles.inventoryOf(ownedSource.files), limits);
 		}
 		return {
 			bindingId: bindingId.value,
@@ -456,7 +446,7 @@ export function ownPublishRequest(value: unknown, limits: StorageModelLimits): O
 function ownPublicationSource(
 	value: unknown,
 	storageId: string,
-	limits: StorageModelLimits,
+	limits: FileInputLimits,
 	kind: "files" | "draft",
 ): PublicationInput | DraftPublicationInput {
 	try {
@@ -538,7 +528,7 @@ function ownPublicationSource(
 export function decodePublicationRecord(
 	value: unknown,
 	expected: OperationKey | undefined,
-	limits: StorageModelLimits,
+	limits: FileInputLimits,
 ): PublicationRecord {
 	try {
 		const fields = publicationFields(
@@ -761,7 +751,7 @@ function checkDraftPublicationSource(
 export function decodeStoredPublicationRecord(
 	value: unknown,
 	expected: OperationKey | undefined,
-	limits: StorageModelLimits,
+	limits: FileInputLimits,
 ): StoredPublicationRecord {
 	try {
 		const fields = publicationFields(

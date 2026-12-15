@@ -46,7 +46,7 @@ export class PublishedReads {
 				pin.libraryBundleId !== version.libraryBundleId ||
 				input.paths?.some((path) => !version.files.some((file) => file.path === path)) === true
 			) {
-				throw new InputValidationError("Read does not match the pinned manifest member");
+				throw new InputValidationError("File does not match the pinned version");
 			}
 			await new LibraryBundles(this.#root, undefined, this.#io === undefined ? {} : { read: this.#io }).open(
 				pin.libraryBundleId,

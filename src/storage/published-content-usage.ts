@@ -1,9 +1,8 @@
-import type { PublishedContentUsage, Scope } from "../api/types.ts";
+import type { PublishedContentUsage, Scope, VersionInfo } from "../api/types.ts";
 import type { DraftRecord } from "../domain/draft.ts";
 import { InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope, publicationFields } from "../domain/publication.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
-import type { ArtefactManifest } from "../domain/storage-model.ts";
 import type { CatalogueOrigin } from "./artefact-catalogue.ts";
 import { mapDrained } from "./sealed-tree-io.ts";
 import { checkTreeCancellation } from "./sealed-tree.ts";
@@ -72,12 +71,12 @@ export class PublishedContentUsageScan {
 		}
 	}
 
-	add(manifest: ArtefactManifest): void {
-		if (!this.#includesOrigin(manifest)) {
+	add(entry: CatalogueOrigin & { readonly versions: readonly VersionInfo[] }): void {
+		if (!this.#includesOrigin(entry)) {
 			return;
 		}
-		this.#versionCount = checkedSum(this.#versionCount, manifest.versions.length);
-		for (const version of manifest.versions) {
+		this.#versionCount = checkedSum(this.#versionCount, entry.versions.length);
+		for (const version of entry.versions) {
 			if (this.#bundleIds.size === MAX_USAGE_LIBRARY_BUNDLES && !this.#bundleIds.has(version.libraryBundleId)) {
 				throw new PublishedContentUsageLimitError();
 			}

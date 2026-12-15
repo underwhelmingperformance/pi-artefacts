@@ -1,21 +1,28 @@
 /// <reference lib="esnext.error" />
 
-import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { readdir, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
 import { BindingCreateConflictError, ownBindingCreate } from "../../src/domain/binding-create.ts";
 import type { CommittedBinding, CreateOrigin } from "../../src/domain/binding-create.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { corruptingCommitIo, createInput, createRecord, CreateProtocol, draftTree } from "./binding-create-fixtures.ts";
+import {
+	observeCreates,
+	createEvidence,
+	corruptCreateRecord,
+	createInput,
+	createRecord,
+	CreateProtocol,
+	draftTree,
+} from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 async function failed(pending: Promise<unknown>): Promise<unknown> {
@@ -28,17 +35,21 @@ async function failed(pending: Promise<unknown>): Promise<unknown> {
 }
 
 async function previousRecoveryFailure(root: StoreRoot): Promise<unknown> {
-	const error = await failed(
-		root.run((scope) =>
-			new BindingCreates(root, new CreateProtocol(), {
-				recordIo: corruptingCommitIo(),
-				rename: (from, to) => {
-					nodeAtomicMetadataIo.rename(from, to);
-					throw new Error("Previous invocation lost its commit evidence");
-				},
-			}).create(createInput(), scope),
-		),
-	);
+	const admitted = await StoreRoot.open(root.path);
+	let error: unknown = undefined;
+	try {
+		observeCreates(admitted, {
+			afterCommit: (record) => {
+				corruptCreateRecord(root, record.operation);
+				throw new Error("Previous invocation lost its commit evidence");
+			},
+		});
+		error = await failed(
+			admitted.run((scope) => new BindingCreates(admitted, new CreateProtocol()).create(createInput(), scope)),
+		);
+	} finally {
+		await admitted.close();
+	}
 	expect(aggregate(error).name).toBe("BindingCreateRecoveryError");
 	return error;
 }
@@ -160,34 +171,28 @@ async function deferredCloseFailure(root: StoreRoot, stage: "absent" | "reserved
 	};
 	const admitted = await StoreRoot.open(root.path, { locks });
 	lease = join(admitted.paths.leases, `runtime-${admitted.leaseId}.lock`);
-	const creates = new BindingCreates(
-		admitted,
-		{
-			validate: () => {
-				validations.push(eligible);
-				deferred = !eligible;
-				return eligible;
-			},
-			refresh: () =>
-				Promise.try(() => {
-					refreshes += 1;
-					eligible = true;
-					return true;
-				}),
-			consume: () => {
-				consumed += 1;
-			},
+	const creates = new BindingCreates(admitted, {
+		validate: () => {
+			validations.push(eligible);
+			deferred = !eligible;
+			return eligible;
 		},
-		{
-			recordIo: {
-				...nodeAtomicFileIo,
-				rename: async (from, to) => {
-					await nodeAtomicFileIo.rename(from, to);
-					eligible = false;
-				},
-			},
+		refresh: () =>
+			Promise.try(() => {
+				refreshes += 1;
+				eligible = true;
+				return true;
+			}),
+		consume: () => {
+			consumed += 1;
 		},
-	);
+	});
+	await admitted.run((scope) => admitted.publications(scope).receipts(1));
+	observeCreates(admitted, {
+		afterReserve: () => {
+			eligible = false;
+		},
+	});
 	const settled = Promise.allSettled([
 		admitted.run((scope) => {
 			armed = true;
@@ -222,7 +227,7 @@ async function deferredCloseFailure(root: StoreRoot, stage: "absent" | "reserved
 				closed,
 				closure,
 				record: stage === "reserved" ? await createRecord(root, input) : undefined,
-				records: await readdir(root.paths.operations),
+				records: await root.run((scope) => root.publications(scope).read(operation)),
 				drafts: await readdir(root.paths.drafts),
 				fences: await Promise.all(acquired.map((path) => root.locks.probe(path))),
 				lease: await probeRuntimeLease(admitted.paths.leases, admitted.leaseId),
@@ -245,7 +250,7 @@ async function deferredCloseFailure(root: StoreRoot, stage: "absent" | "reserved
 				closed: stage === "reserved" ? [namespace, target] : [target],
 				closure: [{ status: "fulfilled", value: undefined }],
 				record: reservation,
-				records: stage === "reserved" ? [basename(root.operationPaths(operation).record)] : [],
+				records: reservation,
 				drafts: [],
 				fences: stage === "reserved" ? ["free", "free"] : ["free"],
 				lease: "free",
@@ -294,7 +299,7 @@ function firstFenceLocks(
 	fault: FirstFault,
 	failure: unknown,
 	operationPath: string,
-	recordPath: string,
+	operation: OperationKey,
 ) {
 	let injected = false;
 	let operations = 0;
@@ -304,7 +309,7 @@ function firstFenceLocks(
 		acquire: async (path, options) => {
 			if (path === operationPath) {
 				operations += 1;
-				await rm(recordPath);
+				corruptCreateRecord(root, operation);
 				throw new Error("Recovered success must not enter another handoff");
 			}
 			const lock = await root.locks.acquire(path, options);
@@ -338,7 +343,7 @@ function firstFenceLocks(
 
 function terminalLocks(
 	root: StoreRoot,
-	recordPath: string,
+	operation: OperationKey,
 	target: string,
 	phase: string,
 	consumed: readonly unknown[],
@@ -363,7 +368,7 @@ function terminalLocks(
 						if (phase === "post-check" && eligible()) {
 							injected = true;
 							blockClose = true;
-							await rm(recordPath);
+							corruptCreateRecord(root, operation);
 							await rename(path, `${path}.preserved`);
 							await writeFile(path, "", { flag: "wx", mode: 0o600 });
 						}
@@ -373,7 +378,7 @@ function terminalLocks(
 					if (phase === "close" && eligible()) {
 						injected = true;
 						blockClose = true;
-						await rm(recordPath);
+						corruptCreateRecord(root, operation);
 					}
 					if (blockClose) {
 						entered.resolve(phase === "post-check" ? `${path}.preserved` : path);
@@ -390,7 +395,11 @@ function terminalLocks(
 	return { locks, entered: entered.promise, release: release.resolve };
 }
 
-function failedRecoveryLocks(root: StoreRoot, recordPath: string, releaseFailure: Readonly<Error>): KernelLockProvider {
+function failedRecoveryLocks(
+	root: StoreRoot,
+	operation: OperationKey,
+	releaseFailure: Readonly<Error>,
+): KernelLockProvider {
 	return {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
@@ -403,7 +412,7 @@ function failedRecoveryLocks(root: StoreRoot, recordPath: string, releaseFailure
 				run: lock.run.bind(lock),
 				close: async () => {
 					await lock.close();
-					await rm(recordPath);
+					corruptCreateRecord(root, operation);
 					throw errorCause(releaseFailure);
 				},
 			};
@@ -411,7 +420,7 @@ function failedRecoveryLocks(root: StoreRoot, recordPath: string, releaseFailure
 	};
 }
 
-const targets = ["binding", "operation", "namespace"] as const;
+const targets = ["operation", "namespace"] as const;
 const phases = ["post-check", "close"] as const;
 const terminalCases = targets.flatMap((target) => phases.map((phase) => ({ target, phase })));
 const conflictCases = (["feedback", "workspace"] as const).flatMap((change) =>
@@ -442,10 +451,9 @@ describe("binding create recovery completeness", () => {
 				};
 				await root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(alternatives[change], scope));
 				const { operation } = ownBindingCreate(input, root.identity.storageId);
-				const path = root.operationPaths(operation).record;
-				const text = await readFile(path, "utf8");
+				const text = createEvidence(root, operation);
 				const primary = await acquisitionFailure(root, fault);
-				const injected = firstFenceLocks(root, "native", primary, root.operationPaths(operation).lock, path);
+				const injected = firstFenceLocks(root, "native", primary, root.operationPaths(operation).lock, operation);
 				const admitted = await StoreRoot.open(root.path, { locks: injected.locks });
 				try {
 					const error = aggregate(
@@ -461,7 +469,7 @@ describe("binding create recovery completeness", () => {
 						samePrimary: error.cause === errors[0],
 						errors: errors.length,
 						conflict: errors[1],
-						text: await readFile(path, "utf8"),
+						text: createEvidence(root, operation),
 						counts: injected.counts(),
 					}).toStrictEqual({
 						causePreserved: true,
@@ -511,10 +519,9 @@ describe("binding create recovery completeness", () => {
 			const original = await root.run((scope) => new BindingCreates(root, new CreateProtocol()).create(input, scope));
 			await writeFile(join(original.binding.draft.directory, "index.html"), "dirty committed replay");
 			const { operation } = ownBindingCreate(input, root.identity.storageId);
-			const path = root.operationPaths(operation).record;
-			const protectedRecord = await readFile(path, "utf8");
+			const protectedRecord = createEvidence(root, operation);
 			const protectedDrafts = await draftTree(root.paths.drafts);
-			const injected = firstFenceLocks(root, fault, failure, root.operationPaths(operation).lock, path);
+			const injected = firstFenceLocks(root, fault, failure, root.operationPaths(operation).lock, operation);
 			const admitted = await StoreRoot.open(root.path, { locks: injected.locks });
 			try {
 				await expect(
@@ -529,7 +536,7 @@ describe("binding create recovery completeness", () => {
 				).resolves.toStrictEqual(original);
 				expect({
 					counts: injected.counts(),
-					text: await readFile(path, "utf8"),
+					text: createEvidence(root, operation),
 					drafts: await draftTree(root.paths.drafts),
 				}).toStrictEqual({ counts: { operations: 0, closed: 1 }, text: protectedRecord, drafts: protectedDrafts });
 			} finally {
@@ -544,27 +551,22 @@ describe("binding create recovery completeness", () => {
 			await withReferenceStore(async (root) => {
 				const input = createInput();
 				const { operation } = ownBindingCreate(input, root.identity.storageId);
-				const recordPath = root.operationPaths(operation).record;
 				const consumed: { readonly origin: CreateOrigin; readonly result: CommittedBinding }[] = [];
 				let settled = false;
-				const barrier = terminalLocks(root, recordPath, target, phase, consumed);
+				const barrier = terminalLocks(root, operation, target, phase, consumed);
 				const admitted = await StoreRoot.open(root.path, { locks: barrier.locks });
+				observeCreates(admitted, {
+					afterCommit: () => {
+						throw new Error("Installed binding reported failure");
+					},
+				});
 				const pending = admitted.run((scope) =>
-					new BindingCreates(
-						admitted,
-						{
-							validate: () => true,
-							consume: (origin, result) => {
-								consumed.push({ origin, result });
-							},
+					new BindingCreates(admitted, {
+						validate: () => true,
+						consume: (origin, result) => {
+							consumed.push({ origin, result });
 						},
-						{
-							rename: (from, to) => {
-								nodeAtomicMetadataIo.rename(from, to);
-								throw new Error("Installed binding reported failure");
-							},
-						},
-					).create(input, scope),
+					}).create(input, scope),
 				);
 				void pending
 					.finally(() => {
@@ -593,27 +595,21 @@ describe("binding create recovery completeness", () => {
 
 	it("does not repeat this invocation's failed recovery and keeps primary-first release failures", async () => {
 		await withReferenceStore(async (root) => {
-			const primary = new Error("Reservation rename reported failure");
+			const primary = new Error("Reservation reply failed");
 			const releaseFailure = new Error("Native namespace release failure");
 			const input = createInput();
 			const { operation } = ownBindingCreate(input, root.identity.storageId);
-			const path = root.operationPaths(operation).record;
-			const admitted = await StoreRoot.open(root.path, { locks: failedRecoveryLocks(root, path, releaseFailure) });
+			const admitted = await StoreRoot.open(root.path, { locks: failedRecoveryLocks(root, operation, releaseFailure) });
 			try {
+				observeCreates(admitted, {
+					afterReserve: () => {
+						corruptCreateRecord(root, operation);
+						throw primary;
+					},
+				});
 				const error = aggregate(
 					await failed(
-						admitted.run((scope) =>
-							new BindingCreates(admitted, new CreateProtocol(), {
-								recordIo: {
-									...nodeAtomicFileIo,
-									rename: async (from, to) => {
-										await nodeAtomicFileIo.rename(from, to);
-										await writeFile(to, "{}");
-										throw primary;
-									},
-								},
-							}).create(input, scope),
-						),
+						admitted.run((scope) => new BindingCreates(admitted, new CreateProtocol()).create(input, scope)),
 					),
 				);
 				const recovery = aggregate(error.cause);
@@ -627,7 +623,7 @@ describe("binding create recovery completeness", () => {
 					cause: recovery,
 					errors: [recovery, releaseFailure],
 					recoveryName: "BindingCreateRecoveryError",
-					recoveryCause: new AtomicFileError("io", path, { cause: primary }),
+					recoveryCause: primary,
 				});
 			} finally {
 				await admitted.close();

@@ -12,20 +12,20 @@ import {
 } from "../../src/domain/reference-attachment.ts";
 import type { AttachmentOrigin, CommittedAttachment } from "../../src/domain/reference-attachment.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
+import { errorCause } from "../../src/storage/errors.ts";
 import { PublicationPartialOperationError } from "../../src/storage/publication-namespace.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import {
-	commitStage,
-	commitRenameFault,
-	corruptingCommitIo,
-	draftTree,
-	interruptedReservation,
-} from "./binding-create-fixtures.ts";
+	commitReplyFault,
+	observeAttachments,
+	interruptAttachment,
+	replaceAttachment,
+	attachmentEvidence,
+} from "./attachment-evidence.ts";
+import { corruptCreateRecord, draftTree } from "./binding-create-fixtures.ts";
 import { attachmentInput, attachmentRecord, AttachmentProtocol } from "./reference-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -50,11 +50,10 @@ async function reservedAttachment(root: StoreRoot) {
 	const source = await seedReferenceVersion(root);
 	const input = attachmentInput(source.version.ref);
 	const gate = new AttachmentProtocol();
-	await expect(
-		root.run((scope) =>
-			new ReferenceAttachments(root, gate, { recordIo: interruptedReservation() }).attach(input, scope),
-		),
-	).rejects.toBeInstanceOf(AtomicFileError);
+	const interrupted = interruptAttachment(root, "afterReserve");
+	await expect(root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope))).rejects.toBe(
+		interrupted,
+	);
 	return { input, gate, record: await attachmentRecord(root, input) };
 }
 
@@ -68,24 +67,6 @@ async function aggregateFailure(pending: Promise<unknown>): Promise<AggregateErr
 		throw error;
 	}
 	throw new Error("Expected a combined commit and recovery failure");
-}
-
-function opaqueFailureFacts(error: { readonly cause?: unknown; readonly errors: readonly unknown[] }, opaque: unknown) {
-	const primary = error.cause;
-	const atomic = primary instanceof AtomicFileError ? primary : undefined;
-	const wrapper = atomic?.cause;
-	const errors: readonly unknown[] = error.errors;
-	return {
-		primaryName: primary instanceof Error ? primary.name : undefined,
-		kind: atomic?.kind,
-		path: atomic?.path,
-		wrapperName: wrapper instanceof Error ? wrapper.name : undefined,
-		wrapperMessage: wrapper instanceof Error ? wrapper.message : undefined,
-		retainsOriginal: wrapper instanceof Error && wrapper.cause === opaque,
-		primaryFirst: errors[0] === primary,
-		secondaryStorageError: errors[1] instanceof StorageRecordError,
-		count: errors.length,
-	};
 }
 
 describe("reference attachment recovery", () => {
@@ -118,17 +99,17 @@ describe("reference attachment recovery", () => {
 				const abort = new AbortController();
 				const staged = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
-				const pending = root.run(
-					(scope) =>
-						new ReferenceAttachments(root, gate, { recordIo: commitStage(staged.resolve, release.promise) }).attach(
-							input,
-							scope,
-						),
-					abort.signal,
-				);
+				observeAttachments(root, {
+					beforeCommit: () => {
+						staged.resolve();
+						return release.promise;
+					},
+				});
+				const pending = root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope), abort.signal);
 				void Promise.allSettled([pending]);
 				await staged.promise;
 				const record = await attachmentRecord(root, input);
+				const cancelled = new Error("Before binding commit");
 				const changes = {
 					ancestry: () => {
 						gate.anchor = "other";
@@ -137,12 +118,18 @@ describe("reference attachment recovery", () => {
 						gate.active = false;
 					},
 					cancelled: () => {
-						abort.abort(new Error("Before binding installation"));
+						abort.abort(cancelled);
 					},
 				};
 				changes[fault]();
 				release.resolve();
-				await expect(pending).rejects.toBeInstanceOf(AtomicFileError);
+				await expect(pending).rejects.toStrictEqual(
+					{
+						ancestry: new ReferenceAttachmentConflictError("origin"),
+						lifetime: new ReferenceAttachmentConflictError("origin"),
+						cancelled,
+					}[fault],
+				);
 				await writeFile(join(record.result.binding.draft.directory, "index.html"), "edited before retry");
 				expect({ record: await attachmentRecord(root, input), consumed: gate.consumed }).toStrictEqual({
 					record,
@@ -168,11 +155,13 @@ describe("reference attachment recovery", () => {
 				const input = attachmentInput(source.version.ref);
 				const gate = new AttachmentProtocol();
 				const abort = new AbortController();
-				const rename = commitRenameFault(fault, () => {
-					abort.abort(new Error("After commit"));
+				observeAttachments(root, {
+					afterCommit: commitReplyFault(fault, () => {
+						abort.abort(new Error("After commit"));
+					}),
 				});
 				const result = await root.run(
-					(scope) => new ReferenceAttachments(root, gate, { rename }).attach(input, scope),
+					(scope) => new ReferenceAttachments(root, gate).attach(input, scope),
 					abort.signal,
 				);
 				const record = await attachmentRecord(root, input);
@@ -209,22 +198,20 @@ describe("reference attachment recovery", () => {
 		},
 	);
 
-	it("recovers after a committed rename throws an unclassifiable value and validation becomes unavailable", async () => {
+	it("recovers after the commit reply throws an unclassifiable value and validation becomes unavailable", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await seedReferenceVersion(root);
 			const input = attachmentInput(source.version.ref);
 			const gate = new UnavailableAttachmentProtocol();
 			const revoked = Proxy.revocable(new Error("Opaque failure"), {});
 			revoked.revoke();
-			const result = await root.run((scope) =>
-				new ReferenceAttachments(root, gate, {
-					rename: (from, to) => {
-						nodeAtomicMetadataIo.rename(from, to);
-						gate.unavailable = true;
-						throw revoked.proxy;
-					},
-				}).attach(input, scope),
-			);
+			observeAttachments(root, {
+				afterCommit: () => {
+					gate.unavailable = true;
+					throw revoked.proxy;
+				},
+			});
+			const result = await root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope));
 			expect({ record: await attachmentRecord(root, input), consumed: gate.consumed }).toStrictEqual({
 				record: { ...(await attachmentRecord(root, input)), state: "committed", result },
 				consumed: [],
@@ -383,9 +370,7 @@ describe("reference attachment recovery", () => {
 					mode: { ...record, request: { ...record.request, mode: "copy" } },
 					workspace: { ...record, workspaceId: "bad\u007F" },
 				};
-				const path = root.operationPaths(record.operation).record;
-				const text = JSON.stringify(changes[change]);
-				await writeFile(path, text);
+				replaceAttachment(root, record.operation, changes[change]);
 				const error = await aggregateFailure(
 					root.run((scope) => new ReferenceAttachments(root, new AttachmentProtocol()).attach(input, scope)),
 				);
@@ -393,7 +378,7 @@ describe("reference attachment recovery", () => {
 				const errors: readonly unknown[] = error.errors;
 				const storageError: unknown = expect.any(StorageRecordError);
 				expect({ cause, errors }).toStrictEqual({ cause: storageError, errors: [cause, storageError] });
-				await expect(readFile(path, "utf8")).resolves.toBe(text);
+				expect(attachmentEvidence(root, record.operation)).toStrictEqual(changes[change]);
 			});
 		},
 	);
@@ -432,62 +417,33 @@ describe("reference attachment recovery", () => {
 		});
 	});
 
-	it("normalises opaque finalisation failures before uncertain commit recovery", async () => {
-		await withReferenceStore(async (root) => {
-			const source = await seedReferenceVersion(root);
-			const input = attachmentInput(source.version.ref);
-			const revoked = Proxy.revocable(new Error("Opaque finalisation failure"), {});
-			revoked.revoke();
-			const error = await aggregateFailure(
-				root.run((scope) =>
-					new ReferenceAttachments(root, new AttachmentProtocol(), {
-						recordIo: corruptingCommitIo(),
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							throw revoked.proxy;
-						},
-					}).attach(input, scope),
-				),
-			);
-			const owned = ownReferenceAttachment(input, root.identity.storageId);
-			expect(opaqueFailureFacts(error, revoked.proxy)).toStrictEqual({
-				primaryName: "AtomicFileError",
-				kind: "io",
-				path: root.operationPaths(owned.operation).record,
-				wrapperName: "Error",
-				wrapperMessage: "Non-error thrown by filesystem operation",
-				retainsOriginal: true,
-				primaryFirst: true,
-				secondaryStorageError: true,
-				count: 2,
+	it.each(["native", "opaque"] as const)(
+		"keeps the %s primary cause when recovery cannot decode the committed receipt",
+		async (kind) => {
+			await withReferenceStore(async (root) => {
+				const source = await seedReferenceVersion(root);
+				const input = attachmentInput(source.version.ref);
+				const revoked = Proxy.revocable(new Error("Opaque commit failure"), {});
+				revoked.revoke();
+				const primary = { native: new Error("Commit reply failed"), opaque: revoked.proxy }[kind];
+				observeAttachments(root, {
+					afterCommit: (record) => {
+						corruptCreateRecord(root, record.operation);
+						throw primary;
+					},
+				});
+				const error = await aggregateFailure(
+					root.run((scope) => new ReferenceAttachments(root, new AttachmentProtocol()).attach(input, scope)),
+				);
+				const errors: readonly unknown[] = error.errors;
+				const cause: unknown = error.cause;
+				const expected: unknown = expect.any(Error);
+				expect({ cause, errors }).toStrictEqual({
+					cause: expected,
+					errors: [cause, expect.any(StorageRecordError)],
+				});
+				expect({ native: cause, opaque: errorCause(cause).cause }[kind]).toBe(primary);
 			});
-		});
-	});
-
-	it("keeps primary-first typed causes when commit recovery cannot decode the installed record", async () => {
-		await withReferenceStore(async (root) => {
-			const source = await seedReferenceVersion(root);
-			const input = attachmentInput(source.version.ref);
-			const primary = new Error("Commit completed before rename failure");
-			const error = await aggregateFailure(
-				root.run((scope) =>
-					new ReferenceAttachments(root, new AttachmentProtocol(), {
-						recordIo: corruptingCommitIo(),
-						rename: (from, to) => {
-							nodeAtomicMetadataIo.rename(from, to);
-							throw primary;
-						},
-					}).attach(input, scope),
-				),
-			);
-			const errors: readonly unknown[] = error.errors;
-			const cause: unknown = error.cause;
-			const owned = ownReferenceAttachment(input, root.identity.storageId);
-			const commitError = new AtomicFileError("io", root.operationPaths(owned.operation).record, { cause: primary });
-			expect({ cause, errors }).toStrictEqual({
-				cause: commitError,
-				errors: [commitError, expect.any(StorageRecordError)],
-			});
-		});
-	});
+		},
+	);
 });

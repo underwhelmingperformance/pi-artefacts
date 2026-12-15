@@ -1,5 +1,5 @@
-import { lstat, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { lstat, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -7,13 +7,14 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { CommittedBinding, CreateOrigin } from "../../src/domain/binding-create.ts";
 import { decodeCopyAttachmentRecord, ownCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
-import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observeAttachments, removeAttachment, replaceAttachment } from "./attachment-evidence.ts";
+import { createEvidence, corruptCreateRecord } from "./binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord, rejectNamespaceLocks } from "./copy-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -25,39 +26,21 @@ function committedOutput(record: CopyAttachmentRecord, method: Method): Committe
 	return method === "attachRecord" ? record : record.result;
 }
 
-function firstNativeReadFault(root: StoreRoot, path: string) {
-	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-	const read = namespace.read.bind(namespace);
-	const spy = vi.spyOn(PublicationNamespace.prototype, "read");
-	const observed: { failure?: unknown } = {};
-	const unavailable = `${path}.initial-read`;
-	spy.mockImplementationOnce(async (operation) => {
-		await rename(path, unavailable);
-		await mkdir(path, { mode: 0o700 });
-		try {
-			return await read(operation);
-		} catch (error) {
-			observed.failure = error;
-			throw error;
-		} finally {
-			await rm(path, { recursive: true });
-			await rename(unavailable, path);
-		}
+function firstNativeReadFault(root: StoreRoot) {
+	const failure = new Error("Read unavailable");
+	const spy = vi.fn<() => void>().mockImplementationOnce(() => {
+		throw failure;
 	});
-	return { spy, observed };
+	observeAttachments(root, { beforeRead: spy });
+	return { spy, failure };
 }
-
-function laterNativeFailure(root: StoreRoot, recordPath: string, fault: LaterFault) {
+function laterNativeFailure(root: StoreRoot, operation: OperationKey, fault: LaterFault) {
 	const closing = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const namespacePath = join(root.paths.locks, "operations.lock");
-	const unavailable = `${recordPath}.later-read`;
+
 	const closeFailure = new Error("Native namespace lock closed before reporting failure");
 	const observed = { acquisitions: 0, closes: 0, heldPath: namespacePath, inodeChanged: false };
-	const makeRecordUnavailable = async (): Promise<void> => {
-		await rename(recordPath, unavailable);
-		await mkdir(recordPath, { mode: 0o700 });
-	};
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
@@ -74,7 +57,7 @@ function laterNativeFailure(root: StoreRoot, recordPath: string, fault: LaterFau
 						const result = await use(scope);
 						if (fault === "postcheck") {
 							if (acquisition === 1) {
-								await makeRecordUnavailable();
+								removeAttachment(root, operation);
 							}
 							const before = await lstat(path);
 							const heldPath = `${path}.held-${acquisition}`;
@@ -88,7 +71,7 @@ function laterNativeFailure(root: StoreRoot, recordPath: string, fault: LaterFau
 					}, signal),
 				close: async () => {
 					if (fault === "close" && acquisition === 1) {
-						await makeRecordUnavailable();
+						removeAttachment(root, operation);
 					}
 					closing.resolve();
 					await release.promise;
@@ -101,7 +84,7 @@ function laterNativeFailure(root: StoreRoot, recordPath: string, fault: LaterFau
 			};
 		},
 	};
-	return { locks, observed, closing: closing.promise, release: release.resolve, unavailable };
+	return { locks, observed, closing: closing.promise, release: release.resolve };
 }
 
 async function observeSettlement(pending: Promise<unknown>, settled: () => void): Promise<void> {
@@ -163,11 +146,9 @@ async function outcome(pending: Promise<unknown>) {
 async function previousRecoveryFailure(
 	root: StoreRoot,
 	input: ReturnType<typeof copyInput>,
-	path: string,
+	original: CopyAttachmentRecord,
 ): Promise<AggregateError> {
-	const unavailable = `${path}.previous-error`;
-	await rename(path, unavailable);
-	await mkdir(path, { mode: 0o700 });
+	corruptCreateRecord(root, original.operation);
 	try {
 		await root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope));
 	} catch (error) {
@@ -176,8 +157,7 @@ async function previousRecoveryFailure(
 		}
 		throw errorCause(error);
 	} finally {
-		await rm(path, { recursive: true });
-		await rename(unavailable, path);
+		replaceAttachment(root, original.operation, original);
 	}
 	throw new Error("Expected a genuine prior COPY recovery failure");
 }
@@ -215,26 +195,17 @@ describe("copy attachment known recovery receipts", () => {
 				const input = copyInput(source.version.ref, "consumer");
 				await root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope));
 				const original = await copyRecord(root, input);
-				const path = root.operationPaths(original.operation).record;
-				const previous = await previousRecoveryFailure(root, input, path);
-				const unavailable = `${path}.current-error`;
+				const previous = await previousRecoveryFailure(root, input, original);
 				const changes = {
-					available: () => Promise.resolve(),
-					unavailable: async () => {
-						await rename(path, unavailable);
-						await mkdir(path, { mode: 0o700 });
+					available: () => {},
+					unavailable: () => {
+						corruptCreateRecord(root, original.operation);
 					},
 				};
-				const restore = {
-					available: () => Promise.resolve(),
-					unavailable: async () => {
-						await rm(path, { recursive: true });
-						await rename(unavailable, path);
-					},
-				};
-				await changes[record]();
+				changes[record]();
 				const admitted = await StoreRoot.open(root.path, { locks: rejectNamespaceLocks(root, previous) });
-				const read = vi.spyOn(PublicationNamespace.prototype, "read");
+				const read = vi.fn<() => void>();
+				observeAttachments(admitted, { beforeRead: read });
 				const gate = copyGate();
 				const invocation = invoke(admitted, new CopyAttachments(admitted, gate), input, mode);
 				try {
@@ -242,11 +213,12 @@ describe("copy attachment known recovery receipts", () => {
 					const { receiptSettled } = invocation.observed;
 					const receipt = await priorErrorOutcome(invocation.receipt, previous);
 					const values = { awaited: original.result, detached: "callback returned" };
+					const storageError: unknown = expect.any(StorageRecordError);
 					const expectedFailure = {
 						status: "rejected",
 						primaryIsPrevious: true,
 						firstErrorIsPrevious: true,
-						lookupFailure: new UnsafeStoreEntryError(path),
+						lookupFailure: storageError,
 						reusedPrevious: false,
 					};
 					const expected = {
@@ -261,13 +233,12 @@ describe("copy attachment known recovery receipts", () => {
 					expect({ reads: read.mock.calls.length, receiptSettled, previousCause: previous.cause }).toStrictEqual({
 						reads: 1,
 						receiptSettled: true,
-						previousCause: new UnsafeStoreEntryError(path),
+						previousCause: storageError,
 					});
 				} finally {
 					await Promise.allSettled([invocation.admission]);
-					read.mockRestore();
+
 					await admitted.close();
-					await restore[record]();
 				}
 			});
 		},
@@ -297,10 +268,10 @@ describe("copy attachment known recovery receipts", () => {
 				const otherRecord = await copyRecord(root, other);
 				const replacement = decodeCopyAttachmentRecord({ ...original, result: otherRecord.result }, original.operation);
 				const { operation } = ownCopyAttachment(input, root.identity.storageId);
-				const recordPath = root.operationPaths(operation).record;
-				const later = laterNativeFailure(root, recordPath, fault);
+
+				const later = laterNativeFailure(root, operation, fault);
 				const admitted = await StoreRoot.open(root.path, { locks: later.locks });
-				const readFault = firstNativeReadFault(admitted, recordPath);
+				const readFault = firstNativeReadFault(admitted);
 				const consumed: { readonly origin: CreateOrigin; readonly result: CommittedBinding }[] = [];
 				const gate = copyGate();
 				const attachments = new CopyAttachments(admitted, {
@@ -312,18 +283,18 @@ describe("copy attachment known recovery receipts", () => {
 				const invocation = invoke(admitted, attachments, input, mode, method);
 				try {
 					await later.closing;
-					const recordInfo = await lstat(recordPath);
+
 					expect({
-						readFailure: readFault.observed.failure,
+						readFailure: readFault.failure,
 						reads: readFault.spy.mock.calls.length,
 						consumed,
-						recordUnavailable: recordInfo.isDirectory(),
+						recordUnavailable: createEvidence(root, operation) === undefined,
 						receiptSettled: invocation.observed.receiptSettled,
 						admissionSettled: invocation.observed.admissionSettled,
 						nativeLock: await root.locks.probe(later.observed.heldPath),
 						closes: later.observed.closes,
 					}).toStrictEqual({
-						readFailure: new UnsafeStoreEntryError(recordPath),
+						readFailure: new Error("Read unavailable"),
 						reads: 2,
 						consumed: [{ origin: original.origin, result: original.result }],
 						recordUnavailable: true,
@@ -358,8 +329,8 @@ describe("copy attachment known recovery receipts", () => {
 						inodeChanged: changedInode[fault],
 						nativeLock: "free",
 					});
-					await rm(recordPath, { recursive: true });
-					await replaceAtomicText(root.paths.operations, basename(recordPath), JSON.stringify(replacement));
+					removeAttachment(root, otherRecord.operation);
+					replaceAttachment(root, operation, replacement);
 					await expect(
 						admitted.run<CommittedOutput>((scope) => attachments[method](input, scope)),
 					).resolves.toStrictEqual(committedOutput(replacement, method));
@@ -374,7 +345,7 @@ describe("copy attachment known recovery receipts", () => {
 				} finally {
 					later.release();
 					await Promise.allSettled([invocation.admission]);
-					readFault.spy.mockRestore();
+
 					await admitted.close();
 				}
 			});

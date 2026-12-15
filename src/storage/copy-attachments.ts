@@ -2,6 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type { CommittedBinding } from "../domain/binding-create.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
@@ -17,14 +18,11 @@ import { checkDraftPaths, draftEntry, draftIdentifier } from "../domain/draft.ts
 import { InputValidationError } from "../domain/input-errors.ts";
 import type { InitialArtefact } from "../domain/publication.ts";
 import type { AttachmentOrigin } from "../domain/reference-attachment.ts";
-import { sameReference } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
-import { AtomicFileError } from "./atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { BindingCreateGate, BindingCreateOptions } from "./binding-creates.ts";
 import { Drafts } from "./drafts.ts";
-import { errorCause, LockCancelledError } from "./errors.ts";
+import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { acquireManagedLock } from "./managed-lock.ts";
 import type { AcquiredManagedLock } from "./managed-lock.ts";
@@ -37,12 +35,11 @@ import {
 } from "./publication-namespace.ts";
 import type { StoredOperation } from "./publication-namespace.ts";
 import { referenceFailure } from "./reference-fence.ts";
-import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
 import { CaptureEvidenceError, SealedCaptures, sealedCaptureInfo } from "./sealed-captures.ts";
 import type { StoreRoot } from "./store-root.ts";
 
-export type CopyAttachmentNamespace = Readonly<Pick<PublicationNamespace, "read" | "admit" | "write">>;
+export type CopyAttachmentNamespace = Readonly<Pick<PublicationNamespace, "admit">>;
 
 class CopyAttachmentRecoveryError extends AggregateError {
 	override readonly name = "CopyAttachmentRecoveryError";
@@ -58,17 +55,6 @@ interface CopyAttachmentRetry {
 	readonly kind: "refresh";
 	readonly origin: AttachmentOrigin;
 	readonly failure: Error;
-}
-
-function isDeferredOriginFailure(value: unknown, local: Readonly<Error>): boolean {
-	if (value === local) {
-		return true;
-	}
-	try {
-		return Error.isError(value) && value instanceof AtomicFileError && value.cause === local;
-	} catch {
-		return false;
-	}
 }
 
 function missingCapture(value: unknown): boolean {
@@ -144,10 +130,11 @@ export class CopyAttachments {
 			recovery.conflicted = true;
 			return new CopyAttachmentConflictError("operation", options);
 		};
-		const runAttachment = async (): Promise<CopyAttachmentRecord | CopyAttachmentRetry> => {
+		const runAttachment = async (attemptScope: LockScope): Promise<CopyAttachmentRecord | CopyAttachmentRetry> => {
+			const gate = this.#gate;
 			let retry: CopyAttachmentRetry | undefined = undefined;
 			const requireOrigin = (origin: AttachmentOrigin): void => {
-				if (!this.#gate.validate(structuredClone(origin))) {
+				if (!gate.validate(structuredClone(origin))) {
 					retry = {
 						kind: "refresh",
 						origin: structuredClone(origin),
@@ -181,11 +168,11 @@ export class CopyAttachments {
 				if (recovery.unavailable || recovery.conflicted) {
 					throw errorCause(failure);
 				}
-				if (this.#gate.refresh && retry && isDeferredOriginFailure(failure, retry.failure)) {
+				if (this.#gate.refresh && retry && failure === retry.failure) {
 					return { ...retry, failure: errorCause(failure) };
 				}
 				return acceptCommitted(
-					await this.#recoverRecord(input, recovery.record, failure, markUnavailable, operationConflict),
+					await this.#recoverRecord(input, recovery.record, failure, markUnavailable, operationConflict, attemptScope),
 				);
 			};
 			try {
@@ -193,7 +180,7 @@ export class CopyAttachments {
 					join(this.#root.paths.locks, "operations.lock"),
 					admission,
 					async (scope): Promise<CopyAttachmentRecord | CopyAttachmentRetry | undefined> => {
-						const existing = await this.#namespace.read(input.operation);
+						const existing = await this.#read(input, attemptScope);
 						if (
 							existing &&
 							(!isCopyAttachment(existing) ||
@@ -207,9 +194,16 @@ export class CopyAttachments {
 							return existing.state === "committed" ? acceptCommitted(existing) : undefined;
 						}
 						requireOrigin(input.origin);
-						await this.#namespace.admit(input.operation);
+						await this.#namespace.admit(input.operation, scope, operationConflict);
 						recovery.record = await this.#reservation(input, scope);
-						await this.#namespace.write(recovery.record, scope);
+						const reserved = await this.#root.publications(scope).reserveCopy(recovery.record);
+						if (!this.#matchesReservation(reserved, recovery.record)) {
+							throw operationConflict();
+						}
+						recovery.record = reserved;
+						if (reserved.state === "committed") {
+							return acceptCommitted(reserved);
+						}
 						if ("source" in input.request) {
 							// Existing owners need the namespace fence; only the fresh reserver acquires here.
 							ownership.lock = await this.#acquireLock(this.#root.operationPaths(input.operation).lock, scope);
@@ -233,7 +227,7 @@ export class CopyAttachments {
 					acquired ?? this.#root.operationPaths(input.operation).lock,
 					admission,
 					async (scope) => {
-						let record = await this.#requireRecord(input, recovery.record, operationConflict);
+						let record = await this.#requireRecord(input, recovery.record, operationConflict, scope);
 						recovery.record ??= record;
 						if (record.state === "committed") {
 							return acceptCommitted(record);
@@ -264,7 +258,7 @@ export class CopyAttachments {
 										await new SealedCaptures(this.#root, this.#root.fileLimits).read(record.operation, scope),
 										scope,
 									);
-						if (JSON.stringify(draft) !== JSON.stringify(record.result.binding.draft)) {
+						if (!isDeepStrictEqual(draft, record.result.binding.draft)) {
 							throw new StorageRecordError(
 								"copy attachment draft",
 								new InputValidationError("Materialised draft disagrees with reservation"),
@@ -273,36 +267,30 @@ export class CopyAttachments {
 						return this.#locked(
 							join(this.#root.paths.locks, "operations.lock"),
 							scope,
-							async (namespaceScope) => {
-								const namespaceRecord = await this.#requireRecord(input, record, operationConflict);
-								if (namespaceRecord.state === "committed") {
-									return acceptCommitted(namespaceRecord);
-								}
-								return this.#locked(
-									join(this.#root.paths.locks, `binding-${record.result.binding.id}.lock`),
-									namespaceScope,
-									async (commitScope) => {
-										const current = await this.#requireRecord(input, record, operationConflict);
-										if (current.state === "committed") {
-											return acceptCommitted(current);
-										}
-										await this.#namespace.write({ ...record, state: "committed" }, commitScope, (temporary, path) => {
-											try {
-												if (commitScope.signal?.aborted === true) {
-													throw new LockCancelledError(path);
-												}
-												requireOrigin(record.origin);
-												(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
-												acceptCommitted({ ...record, state: "committed" });
-											} catch (error) {
-												throw errorCause(error);
-											}
+							(commitScope) =>
+								this.#root.track<CopyAttachmentRecord | CopyAttachmentRetry>(
+									commitScope,
+									async (child) => {
+										const committed = await this.#root.publications(child).commitCopy(record, {
+											get revision() {
+												return gate.revision ?? 0;
+											},
+											signal: commitScope.signal,
+											validate: (origin) => {
+												requireOrigin(origin);
+												gate.beforeCommit?.();
+												return true;
+											},
 										});
-										return acceptCommitted({ ...record, state: "committed" });
+										return acceptCommitted(committed);
 									},
-									recover,
-								);
-							},
+									(failure) => {
+										if (gate.refresh && retry?.failure === failure) {
+											return retry;
+										}
+										throw errorCause(failure);
+									},
+								),
 							recover,
 						);
 					},
@@ -318,13 +306,13 @@ export class CopyAttachments {
 				return recover(error);
 			}
 		};
-		const attach = async (): Promise<CopyAttachmentRecord> => {
-			const attempt = await runAttachment();
+		const attach = async (scope: LockScope): Promise<CopyAttachmentRecord> => {
+			const attempt = await runAttachment(scope);
 			if (attempt.kind === "attach") {
 				return attempt;
 			}
-			if (this.#gate.refresh && (await this.#gate.refresh(attempt.origin, admission))) {
-				return attach();
+			if (this.#gate.refresh && (await this.#gate.refresh(attempt.origin, scope))) {
+				return attach(scope);
 			}
 			throw attempt.failure;
 		};
@@ -367,7 +355,7 @@ export class CopyAttachments {
 			inventory.files.map((file) => file.path),
 			record.request.source.format,
 		);
-		if (record.capture && JSON.stringify(record.capture) !== JSON.stringify(inventory)) {
+		if (record.capture && !isDeepStrictEqual(record.capture, inventory)) {
 			throw new CaptureEvidenceError("mismatch", info.directory);
 		}
 		if (record.capture) {
@@ -378,17 +366,17 @@ export class CopyAttachments {
 			join(this.#root.paths.locks, "operations.lock"),
 			scope,
 			async (namespaceScope) => {
-				const current = await this.#requireRecord(record, record, operationConflict);
+				const current = await this.#requireRecord(record, record, operationConflict, namespaceScope);
 				if (current.state !== "reserved") {
 					throw operationConflict();
 				}
 				if (current.capture) {
-					if (JSON.stringify(current.capture) !== JSON.stringify(inventory)) {
+					if (!isDeepStrictEqual(current.capture, inventory)) {
 						throw new CaptureEvidenceError("mismatch", info.directory);
 					}
 					return;
 				}
-				await this.#namespace.write(captured, namespaceScope);
+				await this.#root.publications(namespaceScope).captureCopy(captured);
 			},
 			(failure) => Promise.reject(errorCause(failure)),
 		);
@@ -406,18 +394,17 @@ export class CopyAttachments {
 				owner: { kind: "operation", operation: input.operation },
 				ref,
 			});
-			const manifest = await readReferenceManifest(this.#root, ref, referenceScope);
-			const version = manifest?.versions.find((candidate) => sameReference(candidate.ref, ref));
-			if (!manifest || !version) {
+			const published = await this.#root.publications(referenceScope).publishedReference(ref);
+			if (!published) {
 				throw new StorageRecordError(
 					"copy attachment source",
-					new InputValidationError("Missing source manifest version"),
+					new InputValidationError("Missing published source version"),
 				);
 			}
 			return this.#allocate(input, {
-				format: manifest.format,
-				title: version.title,
-				description: manifest.description,
+				format: published.initialArtefact.format,
+				title: published.version.title,
+				description: published.initialArtefact.description,
 			});
 		});
 	}
@@ -485,17 +472,32 @@ export class CopyAttachments {
 		const { state: _expectedState, capture: expectedCapture, ...expectedCore } = expected;
 		return (
 			!(expected.state === "committed" && record.state !== "committed") &&
-			JSON.stringify(core) === JSON.stringify(expectedCore) &&
-			(expectedCapture === undefined || JSON.stringify(capture) === JSON.stringify(expectedCapture))
+			isDeepStrictEqual(core, expectedCore) &&
+			(expectedCapture === undefined || isDeepStrictEqual(capture, expectedCapture))
 		);
+	}
+
+	async #read(input: CopyAttachmentInput, scope: LockScope): Promise<StoredOperation | undefined> {
+		const record = await this.#root.publications(scope).read(input.operation);
+		if (record && isCopyAttachment(record)) {
+			const { draft } = record.result.binding;
+			if (draft.directory !== join(this.#root.paths.drafts, draft.id, "files")) {
+				throw new StorageRecordError(
+					"copy attachment",
+					new InputValidationError("Reserved draft path disagrees with its store"),
+				);
+			}
+		}
+		return record;
 	}
 
 	async #requireRecord(
 		input: CopyAttachmentInput,
 		expected: CopyAttachmentRecord | undefined,
 		operationConflict: () => CopyAttachmentConflictError,
+		scope: LockScope,
 	): Promise<CopyAttachmentRecord> {
-		const record = await this.#namespace.read(input.operation);
+		const record = await this.#read(input, scope);
 		if (!record) {
 			throw new PublicationOperationMissingError();
 		}
@@ -515,11 +517,12 @@ export class CopyAttachments {
 		primary: unknown,
 		markUnavailable: () => void,
 		operationConflict: (options?: Readonly<ErrorOptions>) => CopyAttachmentConflictError,
+		scope: LockScope,
 	): Promise<CopyAttachmentRecord> {
 		const failure = errorCause(primary);
 		let stored: StoredOperation | undefined = undefined;
 		try {
-			stored = await this.#namespace.read(input.operation);
+			stored = await this.#read(input, scope);
 		} catch (error) {
 			markUnavailable();
 			throw new CopyAttachmentRecoveryError(failure, error);

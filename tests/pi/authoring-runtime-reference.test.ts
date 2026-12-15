@@ -15,15 +15,13 @@ import {
 import type { AuthoringClient, PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { bindingMutationRecordId, BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/binding-mutation-registry.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
-import { Drafts } from "../../src/storage/drafts.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
+import type { PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { blockedDraftClose, interruptedReservation } from "../storage/binding-create-fixtures.ts";
-import { draftAccess, draftOwner } from "../storage/draft-fixtures.ts";
+import { attachmentEvidence, observeAttachments, interruptAttachment } from "../storage/attachment-evidence.ts";
+import { blockedDraftClose } from "../storage/binding-create-fixtures.ts";
+import { draftCopySource } from "../storage/draft-copy-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture, committedCreateDrain } from "./authoring-runtime-fixture.ts";
 
@@ -146,7 +144,7 @@ async function compatibleRecording(source: "create" | "reference" | "automatic")
 	armed = true;
 	const attaching = Promise.allSettled([client.attach(request, { operationId })]);
 	await entered.promise;
-	const raw: unknown = JSON.parse(await readFile(root.operationPaths(operation).record, "utf8"));
+	const raw: unknown = attachmentEvidence(root, operation);
 	const reserved = decodeReferenceAttachmentRecord(raw, operation);
 	if (source === "automatic") {
 		const pass = observePass(host);
@@ -180,7 +178,7 @@ async function compatibleRecording(source: "create" | "reference" | "automatic")
 	release.resolve();
 	const [outcome] = await attaching;
 	const failure: unknown = outcome.status === "rejected" ? outcome.reason : undefined;
-	const finalRaw: unknown = JSON.parse(await readFile(root.operationPaths(operation).record, "utf8"));
+	const finalRaw: unknown = attachmentEvidence(root, operation);
 	const final = decodeReferenceAttachmentRecord(finalRaw, operation);
 	const references = manager
 		.getBranch()
@@ -194,9 +192,7 @@ async function compatibleRecording(source: "create" | "reference" | "automatic")
 			before,
 			outcome,
 			failure:
-				failure instanceof AtomicFileError && failure.cause instanceof ReferenceAttachmentConflictError
-					? { kind: failure.cause.kind, phase: final.state }
-					: undefined,
+				failure instanceof ReferenceAttachmentConflictError ? { kind: failure.kind, phase: final.state } : undefined,
 			final,
 			refreshed,
 			references,
@@ -245,16 +241,11 @@ describe("live Pi reference authoring", () => {
 
 	it("keeps an injected reference namespace local to its retained service without replacing CREATE or native defaults", async () => {
 		vi.useFakeTimers();
-		const failure = new Error("Only the injected reference write fails");
-		const write = vi.fn<PublicationNamespace["write"]>().mockRejectedValue(failure);
-		const createService = vi.fn<NonNullable<PiAuthoringComposition["createService"]>>((root, options) => {
-			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS, options.recordIo);
-			return new AuthoringService(root, options, {
-				read: namespace.read.bind(namespace),
-				admit: namespace.admit.bind(namespace),
-				write,
-			});
-		});
+		const failure = new Error("Only the injected reference admission fails");
+		const admit = vi.fn<PublicationNamespace["admit"]>().mockRejectedValue(failure);
+		const createService = vi.fn<NonNullable<PiAuthoringComposition["createService"]>>(
+			(root, options) => new AuthoringService(root, options, { admit }),
+		);
 		const defaultService = vi.fn<NonNullable<PiAuthoringComposition["createService"]>>(
 			(root, options) => new AuthoringService(root, options),
 		);
@@ -263,8 +254,7 @@ describe("live Pi reference authoring", () => {
 		const independent = await fixture({ composition: { createService: defaultService } });
 		const client = injected.host.active().connect("companion");
 		const operationId = newOperationId();
-		const anchorEntryId = injected.host.context().sessionManager.getLeafId();
-		assert.ok(anchorEntryId !== null);
+
 		const outcomes = await Promise.allSettled([client.attach(injected.request, { operationId })]);
 		const [failed] = outcomes;
 		assert.ok(failed?.status === "rejected");
@@ -280,15 +270,11 @@ describe("live Pi reference authoring", () => {
 		const attached = await current.attach(independent.request, { operationId: newOperationId() });
 		const attachment = await current.operation(attached.operationId);
 		assertAttachment(attachment);
-		const [writeCall] = write.mock.calls;
-		assert.ok(writeCall);
-		const [reservation] = writeCall;
-		assert.ok(reservation.kind === "attach");
 		expect({
 			outcomes,
 			serviceCalls: createService.mock.calls,
 			defaultCalls: defaultService.mock.calls,
-			writes: write.mock.calls,
+			admissions: admit.mock.calls,
 			created,
 			operations: await client.operations(),
 			attached,
@@ -300,29 +286,16 @@ describe("live Pi reference authoring", () => {
 			outcomes: [{ status: "rejected", reason: failure }],
 			serviceCalls: [[injected.root, createOptions]],
 			defaultCalls: [[independent.root, {}]],
-			writes: [
+			admissions: [
 				[
 					{
-						schemaVersion: 1,
-						kind: "attach",
-						state: "reserved",
-						operation: {
-							storageId: injected.root.identity.storageId,
-							sessionId: injected.host.context().sessionManager.getSessionId(),
-							consumerId: "companion",
-							operationId,
-						},
-						origin: {
-							sessionId: injected.host.context().sessionManager.getSessionId(),
-							consumerId: "companion",
-							anchorEntryId,
-						},
-						workspaceId: "workspace",
-						request: injected.request,
-						requestDigest: reservation.requestDigest,
-						result: reservation.result,
+						storageId: injected.root.identity.storageId,
+						sessionId: injected.host.context().sessionManager.getSessionId(),
+						consumerId: "companion",
+						operationId,
 					},
 					expect.any(Object),
+					expect.any(Function),
 				],
 			],
 			created: {
@@ -370,7 +343,7 @@ describe("live Pi reference authoring", () => {
 			consumerId: "companion",
 			operationId,
 		};
-		const raw: unknown = JSON.parse(await readFile(root.operationPaths(key).record, "utf8"));
+		const raw: unknown = attachmentEvidence(root, key);
 		const record = decodeReferenceAttachmentRecord(raw, key);
 		assert.ok(receipt.binding.draft);
 		const entry = join(receipt.binding.draft.directory, "index.html");
@@ -442,12 +415,10 @@ describe("live Pi reference authoring", () => {
 		"reconciles transition-pending reference without another agent turn (cancelled: %s)",
 		async (cancelled) => {
 			const navigationStart: { begin?: () => void } = {};
-			const { host, request } = await fixture({
-				create: {
-					rename: (from, to) => {
-						nodeAtomicMetadataIo.rename(from, to);
-						navigationStart.begin?.();
-					},
+			const { host, root, request } = await fixture();
+			observeAttachments(root, {
+				afterCommit: () => {
+					navigationStart.begin?.();
 				},
 			});
 			const manager = host.runtime.session.sessionManager;
@@ -520,25 +491,14 @@ describe("live Pi reference authoring", () => {
 		const manager = host.runtime.session.sessionManager;
 		const client = host.active().connect("companion");
 		const copyId = newOperationId();
-		const sourceDraft = await root.run((scope) => new Drafts(root).create({ ...draftAccess, format: "html" }, scope));
+		const { input } = await draftCopySource(root, "html", "consumer");
 		const copy = await root.run((scope) =>
 			new CopyAttachments(root, { validate: () => true, consume: () => {} }).attachDraft(
 				{
+					...input,
 					operationId: copyId,
 					origin: { sessionId: manager.getSessionId(), consumerId: "companion" },
 					workspaceId: "workspace",
-					request: {
-						mode: "copy",
-						feedback: "consumer",
-						source: {
-							kind: "draft",
-							id: sourceDraft.id,
-							birthOwner: draftOwner,
-							format: "html",
-							title: "Private source",
-							description: "Not joined",
-						},
-					},
 				},
 				scope,
 			),
@@ -597,10 +557,11 @@ describe("live Pi reference authoring", () => {
 	});
 
 	it("recovers reserved reference with its original identities through explicit reconciliation", async () => {
-		const { host, root, request } = await fixture({ create: { recordIo: interruptedReservation() } });
+		const { host, root, request } = await fixture();
+		const interrupted = interruptAttachment(root);
 		const client = host.active().connect("companion");
 		const operationId = newOperationId();
-		await expect(client.attach(request, { operationId })).rejects.toBeInstanceOf(AtomicFileError);
+		await expect(client.attach(request, { operationId })).rejects.toBe(interrupted);
 		const manager = host.runtime.session.sessionManager;
 		const key = {
 			storageId: root.identity.storageId,
@@ -608,7 +569,7 @@ describe("live Pi reference authoring", () => {
 			consumerId: "companion",
 			operationId,
 		};
-		const raw: unknown = JSON.parse(await readFile(root.operationPaths(key).record, "utf8"));
+		const raw: unknown = attachmentEvidence(root, key);
 		const reserved = decodeReferenceAttachmentRecord(raw, key);
 		manager.appendCustomEntry("later", {});
 		await expect(client.operation(operationId)).resolves.toStrictEqual({

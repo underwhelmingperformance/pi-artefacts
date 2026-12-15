@@ -7,11 +7,12 @@ import type { CommittedBinding } from "../../src/domain/binding-create.ts";
 import { ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { decodeDraftRecord } from "../../src/domain/draft.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { draftTree } from "./binding-create-fixtures.ts";
+import { observeAttachments, removeAttachment } from "./attachment-evidence.ts";
+import { createEvidence, draftTree } from "./binding-create-fixtures.ts";
 import { draftCopyGate, draftCopyRecord, draftCopySource } from "./draft-copy-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -57,7 +58,7 @@ function closeFaultLocks(
 			const native = await root.locks.acquire(path, options);
 			const name = `${path}:${crypto.randomUUID()}`;
 			outstanding.add(name);
-			const target = fault === "release" ? path.includes("/binding-") : path.endsWith("/operations.lock");
+			const target = fault === "release" ? path === operationLock : path.endsWith("/operations.lock");
 			return {
 				...(native.ownedFileIdentity ? { ownedFileIdentity: native.ownedFileIdentity } : {}),
 				run: (use, signal) =>
@@ -89,7 +90,7 @@ function closeFaultLocks(
 	return { locks, outstanding, observed };
 }
 
-function removingReceiptGate(record: string) {
+function removingReceiptGate(root: StoreRoot, record: OperationKey) {
 	const consumed: CommittedBinding[] = [];
 	return {
 		consumed,
@@ -97,7 +98,7 @@ function removingReceiptGate(record: string) {
 			validate: () => true,
 			consume: (_origin: unknown, result: CommittedBinding) => {
 				consumed.push(structuredClone(result));
-				nodeAtomicMetadataIo.rename(record, `${record}.unavailable`);
+				removeAttachment(root, record);
 			},
 		},
 	};
@@ -169,7 +170,7 @@ describe("unpublished COPY review regressions", () => {
 			const release = Promise.withResolvers<void>();
 			const fault = closeFaultLocks(root, paths.lock, "namespace", entered.resolve, release.promise, () => true);
 			const reopened = await StoreRoot.open(root.path, { locks: fault.locks });
-			const { gate, consumed } = removingReceiptGate(paths.record);
+			const { gate, consumed } = removingReceiptGate(root, owned.operation);
 			try {
 				let settled = false;
 				const pending = reopened.run((scope) => new CopyAttachments(reopened, gate).attachDraft(input, scope));
@@ -191,7 +192,7 @@ describe("unpublished COPY review regressions", () => {
 					operationAcquisitions: fault.observed.operationAcquisitions,
 					closeCompleted: fault.observed.closeCompleted,
 				}).toStrictEqual({ consumed: [result], operationAcquisitions: 0, closeCompleted: true });
-				await expect(readFile(paths.record)).rejects.toMatchObject({ code: "ENOENT" });
+				expect(createEvidence(root, owned.operation)).toBeUndefined();
 			} finally {
 				release.resolve();
 				await reopened.close();
@@ -209,7 +210,7 @@ describe("unpublished COPY review regressions", () => {
 				const paths = root.operationPaths(owned.operation);
 				const entered = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
-				const { gate, consumed } = removingReceiptGate(paths.record);
+				const { gate, consumed } = removingReceiptGate(root, owned.operation);
 				const fault = closeFaultLocks(
 					root,
 					paths.lock,
@@ -221,14 +222,12 @@ describe("unpublished COPY review regressions", () => {
 				const reopened = await StoreRoot.open(root.path, { locks: fault.locks });
 				try {
 					let settled = false;
-					const pending = reopened.run((scope) =>
-						new CopyAttachments(reopened, gate, {
-							rename: (from, to) => {
-								nodeAtomicMetadataIo.rename(from, to);
-								throw new Error("Committed rename reported failure");
-							},
-						}).attachDraft(input, scope),
-					);
+					observeAttachments(reopened, {
+						afterCommit: () => {
+							throw new Error("Commit reply lost");
+						},
+					});
+					const pending = reopened.run((scope) => new CopyAttachments(reopened, gate).attachDraft(input, scope));
 					void Promise.allSettled([
 						observeSettlement(pending, () => {
 							settled = true;
@@ -242,7 +241,7 @@ describe("unpublished COPY review regressions", () => {
 						released: fault.observed.faultReleased,
 						closeCompleted: fault.observed.closeCompleted,
 					}).toStrictEqual({ settled: false, receipts: 1, released: true, closeCompleted: false });
-					await expect(readFile(paths.record)).rejects.toMatchObject({ code: "ENOENT" });
+					expect(createEvidence(root, owned.operation)).toBeUndefined();
 					release.resolve();
 					await expect(pending).resolves.toStrictEqual(result);
 					expect({

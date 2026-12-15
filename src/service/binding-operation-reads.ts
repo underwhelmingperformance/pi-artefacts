@@ -1,16 +1,16 @@
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type { BindingSnapshot, Generation, OperationOrigin } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { PublicationConflictError, PublicationFailedError } from "../domain/publication.ts";
 import type { CommittedPublication, InitialArtefact, StoredPublicationRecord } from "../domain/publication.ts";
+import { StorageRecordError } from "../domain/storage-errors.ts";
 import { parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { errorCause } from "../storage/errors.ts";
 import { runIoScope } from "../storage/kernel-lock.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import type { ManagedDirectoryIo } from "../storage/managed-descendants.ts";
-import { PublicationCommitReads } from "../storage/publication-commit.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	parsePublicationOperationLimits,
@@ -40,7 +40,6 @@ interface CommittedPublicationEvidence {
 export interface BindingProjectionSelection {
 	readonly bindingId: BindingSnapshot["id"];
 	readonly signal: Readonly<AbortSignal>;
-	readonly manifestDirectoryIo?: ManagedDirectoryIo;
 }
 
 export class BindingOperationUncommittedError extends Error {
@@ -97,13 +96,11 @@ export class BindingOperationReads {
 		return this.#root.track(admission, () =>
 			runIoScope(async (scope): Promise<CommittedBindingOperation | undefined> => {
 				if (selection !== undefined) {
-					// A different binding can replace this manifest. Prove the selected record in the same fence hold,
-					// without entering the general operation inspector and its per-operation lock.
 					return this.#withRecord(input.operation, scope, selection.signal, (record) =>
 						this.#fact(
 							record,
 							input.kind,
-							(publication) => this.#selectedPublication(publication, selection),
+							(publication) => this.#selectedPublication(publication, scope, selection.signal),
 							selection.bindingId,
 						),
 					);
@@ -173,31 +170,40 @@ export class BindingOperationReads {
 
 	async #selectedPublication(
 		record: StoredPublicationRecord,
-		selection: BindingProjectionSelection,
+		scope: LockScope,
+		signal: Readonly<AbortSignal>,
 	): Promise<CommittedPublicationEvidence> {
-		const reads = new PublicationCommitReads(
-			this.#root,
-			async (operation) => {
-				const captured = await this.#requireRecord(operation, selection.signal);
-				if (captured.kind !== "publish") {
-					throw new PublicationConflictError("operation");
-				}
-				return captured;
-			},
-			selection.manifestDirectoryIo,
-		);
-		const result = await reads.read(record, selection);
-		if (result === undefined) {
-			if (record.state === "failed" || record.state === "draft-failed") {
-				throw new BindingOperationUncommittedError("failed", new PublicationFailedError(record.failure));
-			}
+		if (record.state === "failed" || record.state === "draft-failed") {
+			throw new BindingOperationUncommittedError("failed", new PublicationFailedError(record.failure));
+		}
+		if (record.state !== "committed") {
 			throw new BindingOperationUncommittedError("pending");
 		}
-		return { origin: record.origin, requestDigest: record.requestDigest, result };
+		const { operation, origin, requestDigest, result } = record;
+		signal.throwIfAborted();
+		const evidence = await this.#root.publications(scope).publishedReference(result.version.ref);
+		signal.throwIfAborted();
+		if (
+			!evidence ||
+			!isDeepStrictEqual(evidence.version, result.version) ||
+			!isDeepStrictEqual(evidence.publication, { operation, requestDigest, ref: result.version.ref })
+		) {
+			throw new StorageRecordError(
+				"binding operation",
+				new InputValidationError("The committed operation disagrees with its published version"),
+			);
+		}
+		return { origin, requestDigest, result };
 	}
 
-	async #requireRecord(operation: OperationKey, signal?: Readonly<AbortSignal>): Promise<StoredOperation> {
-		const record = await this.#namespace.read(operation, signal);
+	async #requireRecord(
+		operation: OperationKey,
+		scope: LockScope,
+		signal?: Readonly<AbortSignal>,
+	): Promise<StoredOperation> {
+		signal?.throwIfAborted();
+		const record = await this.#namespace.read(operation, scope);
+		signal?.throwIfAborted();
 		if (!record) {
 			throw new PublicationOperationMissingError();
 		}
@@ -215,7 +221,9 @@ export class BindingOperationReads {
 			admission.signal ? { signal: admission.signal } : {},
 		);
 		const [result] = await Promise.allSettled([
-			Promise.try(() => lock.run(async () => use(await this.#requireRecord(operation, signal)), admission.signal)),
+			Promise.try(() =>
+				lock.run(async (child) => use(await this.#requireRecord(operation, child, signal)), admission.signal),
+			),
 		]);
 		const [closed] = await Promise.allSettled([Promise.try(() => lock.close())]);
 		if (closed.status === "rejected") {

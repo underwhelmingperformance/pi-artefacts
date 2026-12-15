@@ -11,9 +11,9 @@ import { PublicationConflictError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import type { BindingCreateGate } from "./binding-creates.ts";
-import { errorCause } from "./errors.ts";
+import { errorCause, PublicationFailurePersistenceError } from "./errors.ts";
 import { PublicationCursorError } from "./publication-pages.ts";
-import type { Approval, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
+import type { Approval, DatabaseFailure, DatabaseRequest, DatabaseResponse, Queries } from "./publication-thread.ts";
 import type { PublicationGate } from "./publications.ts";
 import { SqlitePublications } from "./sqlite-publications.ts";
 import { VersionCursorError } from "./version-pages.ts";
@@ -61,6 +61,12 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 		case "read": {
 			return store.read(...query.args);
 		}
+		case "bindingCreation": {
+			return store.bindingCreation(...query.args);
+		}
+		case "bindingChanges": {
+			return store.bindingChanges(...query.args);
+		}
 		case "receipts": {
 			return store.receipts(...query.args);
 		}
@@ -81,6 +87,9 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 		}
 		case "earlierReferences": {
 			return store.earlierReferences(...query.args);
+		}
+		case "catalogueGeneration": {
+			return store.catalogueGeneration();
 		}
 		case "catalogue": {
 			return store.catalogue(...query.args);
@@ -129,7 +138,18 @@ function perform(store: SqlitePublications, query: Queries[keyof Queries], port:
 	}
 }
 
-function failed(error: Readonly<Error>): DatabaseResponse<never> {
+function failed(error: Readonly<Error>): DatabaseFailure {
+	if (error instanceof PublicationFailurePersistenceError) {
+		const errors: readonly unknown[] = error.errors;
+		const [primary, writeFailure] = errors;
+		return {
+			status: "failed",
+			kind: "persistence",
+			primary: failed(errorCause(primary)),
+			writeFailure: failed(errorCause(writeFailure)),
+			error,
+		};
+	}
 	if (error instanceof AggregateError) {
 		return { status: "failed", kind: "combined", errors: error.errors.map(errorCause), error };
 	}
@@ -200,7 +220,11 @@ parentPort?.on("message", (message: DatabaseRequest) => {
 			}
 			const database = new DatabaseSync(query.path, { enableForeignKeyConstraints: true, timeout: 5000 });
 			try {
-				connection = { state: "open", database, store: new SqlitePublications(database, query.identity, query.limits) };
+				connection = {
+					state: "open",
+					database,
+					store: new SqlitePublications(database, query.identity, query.limits, query.initialise),
+				};
 			} catch (error) {
 				abortOpen(database, errorCause(error));
 			}

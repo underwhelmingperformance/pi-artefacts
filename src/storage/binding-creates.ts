@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import {
 	bindingCreateOwner,
@@ -16,14 +17,12 @@ import type {
 import { draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
-import { AtomicFileError } from "./atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
-import { errorCause, LockCancelledError } from "./errors.ts";
+import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
-import { ManagedDirectory } from "./managed-descendants.ts";
+import { acquireManagedLock } from "./managed-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	parsePublicationOperationLimits,
@@ -31,9 +30,12 @@ import {
 	PublicationOperationMissingError,
 } from "./publication-namespace.ts";
 import type { PublicationOperationLimits } from "./publication-namespace.ts";
+import { withClosedHandle } from "./sealed-tree-io.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface BindingCreateGate {
+	readonly revision?: number;
+	readonly beforeCommit?: () => void;
 	/** True only while the original session, active ancestry and runtime lifetime remain eligible. */
 	readonly validate: (origin: CreateOrigin) => boolean;
 	/** Refreshes canonical authority only after a deferred attempt has released all mutation locks. */
@@ -46,24 +48,12 @@ export interface BindingCreateOptions {
 	readonly operationLimits?: PublicationOperationLimits;
 	readonly recordIo?: AtomicFileIo;
 	readonly drafts?: DraftsOptions;
-	readonly rename?: (temporary: string, path: string) => void;
 }
 
 interface BindingCreateRetry {
 	readonly kind: "refresh";
 	readonly origin: CreateOrigin;
 	readonly failure: Error;
-}
-
-function isDeferredOriginFailure(value: unknown, local: Readonly<Error>): boolean {
-	if (value === local) {
-		return true;
-	}
-	try {
-		return Error.isError(value) && value instanceof AtomicFileError && value.cause === local;
-	} catch {
-		return false;
-	}
 }
 
 class BindingCreateRecoveryError extends AggregateError {
@@ -107,167 +97,156 @@ export class BindingCreates {
 	/** Returns the canonical committed metadata at the same drained boundary as the binding result. */
 	createRecord(value: unknown, admission: LockScope): Promise<BindingCreateRecord> {
 		const input = ownBindingCreate(value, this.#root.identity.storageId);
-		const recovery: {
-			record?: BindingCreateRecord;
-			result?: BindingCreateRecord;
-			admissionFailure?: Error;
-			attempted: boolean;
-		} = {
-			attempted: false,
+		const create = async (scope: LockScope): Promise<BindingCreateRecord> => {
+			const attempt = await this.#attempt(input, scope);
+			if (attempt.kind === "create") {
+				return attempt;
+			}
+			if (this.#gate.refresh && (await this.#gate.refresh(structuredClone(attempt.origin), scope))) {
+				return create(scope);
+			}
+			throw attempt.failure;
 		};
-		const runCreate = async (): Promise<BindingCreateRecord | BindingCreateRetry> => {
-			let retry: BindingCreateRetry | undefined = undefined;
-			const requireOrigin = (origin: CreateOrigin): void => {
-				if (!this.#gate.validate(structuredClone(origin))) {
-					retry = {
-						kind: "refresh",
-						origin: structuredClone(origin),
-						failure: new BindingCreateConflictError("origin"),
-					};
-					throw retry.failure;
+		return this.#root.track(admission, create);
+	}
+
+	#attempt(input: BindingCreateInput, admission: LockScope): Promise<BindingCreateRecord | BindingCreateRetry> {
+		const gate = this.#gate;
+		let reserved: BindingCreateRecord | undefined = undefined;
+		let committed: BindingCreateRecord | undefined = undefined;
+		let retry: BindingCreateRetry | undefined = undefined;
+		let admissionFailure: Error | undefined = undefined;
+		let canRecover = true;
+
+		const requireOrigin = (origin: CreateOrigin) => {
+			if (!gate.validate(structuredClone(origin))) {
+				retry = { kind: "refresh", origin, failure: new BindingCreateConflictError("origin") };
+				throw retry.failure;
+			}
+		};
+
+		const complete = (record: BindingCreateRecord) => {
+			committed = record;
+			this.#consume(record);
+			return record;
+		};
+
+		const terminal = (failure: Readonly<Error>) => {
+			if (committed) {
+				return committed;
+			}
+			if (retry?.failure === failure && gate.refresh) {
+				return retry;
+			}
+			throw errorCause(failure);
+		};
+
+		const run = async (scope: LockScope) => {
+			const database = this.#root.publications(scope);
+
+			const recover = async (failure: unknown) => {
+				const primary = errorCause(failure);
+				if (committed || (retry?.failure === primary && gate.refresh) || !canRecover) {
+					return terminal(primary);
 				}
-			};
-			const complete = (record: BindingCreateRecord): BindingCreateRecord => {
-				recovery.result = { ...structuredClone(record), state: "committed" };
-				this.#consume(record);
-				return structuredClone(recovery.result);
-			};
-			const recover = async (failure: unknown): Promise<BindingCreateRecord | BindingCreateRetry> => {
-				if (recovery.result) {
-					return structuredClone(recovery.result);
-				}
-				if (this.#gate.refresh && retry && isDeferredOriginFailure(failure, retry.failure)) {
-					return { ...retry, failure: errorCause(failure) };
-				}
-				if (recovery.attempted) {
-					throw errorCause(failure);
-				}
-				recovery.attempted = true;
-				const record = await this.#recover(
-					input,
-					recovery.record,
-					failure,
-					recovery.admissionFailure !== undefined && recovery.admissionFailure === failure,
+				canRecover = false;
+				const record = await this.#root.track(
+					scope,
+					(child) => this.#readRecord(input, child, reserved),
+					(error) => {
+						if (admissionFailure === primary) {
+							throw primary;
+						}
+						throw new BindingCreateRecoveryError(primary, error);
+					},
 				);
-				recovery.record = record;
+				if (record?.state !== "committed") {
+					throw primary;
+				}
 				return complete(record);
 			};
-			const reread = async (): Promise<BindingCreateRecord> => {
-				const record = await this.#readRecord(input, recovery.record);
-				if (!record) {
-					throw new PublicationOperationMissingError();
-				}
-				recovery.record = record;
-				return record;
+
+			const locked = async (
+				path: string,
+				use: (child: LockScope) => Promise<BindingCreateRecord | BindingCreateRetry>,
+			) => {
+				const lock = await acquireManagedLock(this.#root, path, scope.signal ? { signal: scope.signal } : {});
+				return withClosedHandle(lock.native, async () => {
+					const result = await lock.native.run((child) => use(child).catch(recover), scope.signal);
+					await lock.verify();
+					return result;
+				});
 			};
+
 			try {
-				const admitted = await this.#locked<BindingCreateRecord | BindingCreateRetry | void>(
-					join(this.#root.paths.locks, "operations.lock"),
-					admission,
-					async (scope) => {
-						const existing = await this.#readRecord(input).catch((error: unknown) => {
-							const failure = errorCause(error);
-							recovery.admissionFailure = failure;
-							throw failure;
-						});
-						if (existing) {
-							recovery.record = existing;
-							if (existing.state === "committed") {
-								complete(existing);
-							}
-							return;
-						}
-						requireOrigin(input.origin);
-						await this.#namespace.admit(input.operation);
-						recovery.record = this.#reservation(input);
-						await this.#namespace.write(recovery.record, scope);
-					},
-					recover,
-				);
-				if (admitted && admitted.kind === "refresh") {
+				const operationLock = this.#root.operationPaths(input.operation).lock;
+				const namespaceLock = join(this.#root.paths.locks, "operations.lock");
+				const admitted = await locked(namespaceLock, async (child) => {
+					const existing = await this.#readRecord(input, scope).catch((error: unknown) => {
+						admissionFailure = errorCause(error);
+						throw admissionFailure;
+					});
+					if (existing) {
+						reserved = existing;
+						return existing.state === "committed" ? complete(existing) : existing;
+					}
+					requireOrigin(input.origin);
+					await this.#namespace.admit(input.operation, child, () => new BindingCreateConflictError("operation"));
+					reserved = this.#reservation(input);
+					const record = await database.reserveCreate(reserved);
+					this.#checkReservation(record, reserved);
+					return record.state === "committed" ? complete(record) : record;
+				});
+				if (admitted.kind === "refresh" || admitted.state === "committed") {
 					return admitted;
 				}
-				if (recovery.result) {
-					return structuredClone(recovery.result);
-				}
-				return await this.#locked(
-					this.#root.operationPaths(input.operation).lock,
-					admission,
-					async (scope) => {
-						const record = await reread();
-						if (record.state === "committed") {
-							return complete(record);
-						}
-						requireOrigin(record.origin);
-						const draft = await new Drafts(this.#root, this.#options.drafts).createReserved(
-							{
-								id: record.result.binding.draft.id,
-								owner: bindingCreateOwner(record),
-								format: record.result.initialArtefact.format,
+				return await locked(operationLock, async (child) => {
+					const record = await this.#readRecord(input, scope, admitted);
+					if (!record) {
+						throw new PublicationOperationMissingError();
+					}
+					if (record.state === "committed") {
+						return complete(record);
+					}
+					requireOrigin(record.origin);
+					await this.#materialise(record, child);
+					return locked(namespaceLock, async (commitScope) => {
+						const result = await database.commitCreate(record, {
+							get revision() {
+								return gate.revision ?? 0;
 							},
-							scope,
-						);
-						if (JSON.stringify(draft) !== JSON.stringify(record.result.binding.draft)) {
-							throw new StorageRecordError(
-								"binding create draft",
-								new InputValidationError("Materialised draft disagrees with reservation"),
-							);
-						}
-						return this.#locked(
-							join(this.#root.paths.locks, "operations.lock"),
-							scope,
-							async (namespaceScope) => {
-								const current = await reread();
-								if (current.state === "committed") {
-									return complete(current);
-								}
-								return this.#locked<BindingCreateRecord | BindingCreateRetry>(
-									join(this.#root.paths.locks, `binding-${current.result.binding.id}.lock`),
-									namespaceScope,
-									async (commitScope) => {
-										const latest = await reread();
-										if (latest.state === "committed") {
-											return complete(latest);
-										}
-										const committed: BindingCreateRecord = { ...latest, state: "committed" };
-										await this.#namespace.write(committed, commitScope, (temporary, path) => {
-											if (commitScope.signal?.aborted === true) {
-												throw new LockCancelledError(path);
-											}
-											requireOrigin(latest.origin);
-											(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
-											complete(committed);
-										});
-										return structuredClone(committed);
-									},
-									recover,
-								);
+							signal: commitScope.signal,
+							validate: (origin) => {
+								requireOrigin(origin);
+								gate.beforeCommit?.();
+								return true;
 							},
-							recover,
-						);
-					},
-					recover,
-				);
+						});
+						return complete(result);
+					});
+				});
 			} catch (error) {
 				return recover(error);
 			}
 		};
-		const create = async (): Promise<BindingCreateRecord> => {
-			const attempt = await runCreate();
-			if (attempt.kind === "create") {
-				return attempt;
-			}
-			if (this.#gate.refresh && (await this.#gate.refresh(attempt.origin, admission))) {
-				return create();
-			}
-			throw attempt.failure;
-		};
-		return this.#root.track(admission, create, (failure) => {
-			if (recovery.result) {
-				return structuredClone(recovery.result);
-			}
-			throw errorCause(failure);
-		});
+		return this.#root.track(admission, run, terminal);
+	}
+
+	async #materialise(record: BindingCreateRecord, scope: LockScope): Promise<void> {
+		const draft = await new Drafts(this.#root, this.#options.drafts).createReserved(
+			{
+				id: record.result.binding.draft.id,
+				owner: bindingCreateOwner(record),
+				format: record.result.initialArtefact.format,
+			},
+			scope,
+		);
+		if (!isDeepStrictEqual(draft, record.result.binding.draft)) {
+			throw new StorageRecordError(
+				"binding create draft",
+				new InputValidationError("Materialised draft disagrees with reservation"),
+			);
+		}
 	}
 
 	#reservation(input: BindingCreateInput): BindingCreateRecord {
@@ -328,9 +307,10 @@ export class BindingCreates {
 
 	async #readRecord(
 		input: BindingCreateInput,
+		scope: LockScope,
 		original?: BindingCreateRecord,
 	): Promise<BindingCreateRecord | undefined> {
-		const record = await this.#namespace.read(input.operation);
+		const record = await this.#root.publications(scope).read(input.operation);
 		if (!record) {
 			return undefined;
 		}
@@ -341,83 +321,20 @@ export class BindingCreates {
 		) {
 			throw new BindingCreateConflictError("operation");
 		}
+		this.#checkReservation(record, original);
+		return record;
+	}
+
+	#checkReservation(record: BindingCreateRecord, original?: BindingCreateRecord): void {
 		if (
-			original &&
-			((original.state === "committed" && record.state !== "committed") ||
-				JSON.stringify({ ...record, state: original.state }) !== JSON.stringify(original))
+			record.result.binding.draft.directory !==
+				join(this.#root.paths.drafts, record.result.binding.draft.id, "files") ||
+			(original && !isDeepStrictEqual(record, { ...original, state: record.state }))
 		) {
 			throw new StorageRecordError(
 				"binding create commit",
 				new InputValidationError("Reservation and binding disagree"),
 			);
 		}
-		return record;
-	}
-
-	async #recover(
-		input: BindingCreateInput,
-		record: BindingCreateRecord | undefined,
-		primary: unknown,
-		authoritativeAdmissionFailure: boolean,
-	): Promise<BindingCreateRecord> {
-		let committed: BindingCreateRecord | undefined = undefined;
-		try {
-			committed = await this.#readRecord(input, record);
-		} catch (error) {
-			if (authoritativeAdmissionFailure) {
-				throw errorCause(primary);
-			}
-			throw new BindingCreateRecoveryError(primary, error);
-		}
-		if (committed?.state !== "committed") {
-			throw errorCause(primary);
-		}
-		return committed;
-	}
-
-	async #locked<Output>(
-		path: string,
-		admission: LockScope,
-		use: (scope: LockScope) => Promise<Output>,
-		recover: (failure: unknown) => Promise<Output>,
-	): Promise<Output> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		const locks = await ancestor.child("locks");
-		const before = await locks.file(basename(path));
-		const lock = await this.#root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
-		const [result] = await Promise.allSettled([
-			Promise.try(async () => {
-				await before?.();
-				const verify = await locks.file(basename(path));
-				if (!verify) {
-					throw new InputValidationError("Missing binding create lock");
-				}
-				const output = await lock.run(async (scope) => {
-					try {
-						return await use(scope);
-					} catch (error) {
-						return recover(error);
-					}
-				}, admission.signal);
-				await verify();
-				await locks.verify();
-				return output;
-			}),
-		]);
-		const [released] = await Promise.allSettled([Promise.try(() => lock.close())]);
-		if (released.status === "rejected") {
-			const primary = result.status === "rejected" ? errorCause(result.reason) : errorCause(released.reason);
-			return recover(
-				result.status === "rejected"
-					? new AggregateError([primary, errorCause(released.reason)], "Binding creation and lock release failed", {
-							cause: primary,
-						})
-					: primary,
-			);
-		}
-		if (result.status === "rejected") {
-			return recover(result.reason);
-		}
-		return result.value;
 	}
 }

@@ -176,7 +176,7 @@ export async function publishedContentUsageCommand(
 					`${value.label} — ${value.scope} origins`,
 					`Editable drafts: ${value.draftCount}`,
 					`Checked logical draft payload bytes: ${value.checkedDraftPayloadBytes}`,
-					`Manifest-listed versions: ${value.versionCount}`,
+					`Published versions: ${value.versionCount}`,
 					`Declared logical published payload bytes: ${value.declaredPayloadBytes}`,
 					`Checked logical bytes of distinct referenced library bundles: ${value.checkedLibraryBundleBytes}`,
 					`Checked canonical operation journal bytes: ${value.checkedOperationJournalBytes}`,

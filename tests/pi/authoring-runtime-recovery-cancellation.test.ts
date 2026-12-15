@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 
 import type { ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it } from "vitest";
@@ -159,16 +160,13 @@ describe("released Pi recovery page cancellation provenance", () => {
 	);
 
 	it.each(cases)(
-		"classifies $cancellation during $action publication-commit evidence without releasing the lease early",
+		"classifies $cancellation during the $action page query without releasing the lease early",
 		async ({ action, cancellation, leaseAfter }) => {
-			const barrier = publicationEvidenceCancellation(action);
+			const barrier = publicationEvidenceCancellation();
 			releases.push(() => {
 				barrier.release.resolve();
 			});
-			const { host, client } = await fixture({
-				store: { locks: barrier.locks },
-				composition: barrier.composition,
-			});
+			const { host, client } = await fixture({ composition: barrier.composition });
 			const [root] = host.roots;
 			assert.ok(root !== undefined);
 			const manager = host.runtime.session.sessionManager;
@@ -177,16 +175,19 @@ describe("released Pi recovery page cancellation provenance", () => {
 			const published = await publishRecoveryEvidence(root, manager.getSessionId(), anchor);
 			const caller = new AbortController();
 			const reason = new Error("Cancel publication evidence inspection");
-			let closing = Promise.resolve();
-			barrier.arm(() => {
-				closing = cancel(host, client, caller, cancellation, reason);
-			});
+			barrier.arm(root);
 			const pending = Promise.allSettled([inspectPage(client, action, caller.signal)]);
-			await barrier.entered.promise;
-			await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("held");
-			expect(barrier.nativeFailure()).toStrictEqual(
-				new LockCancelledError(root.artefactPaths(published.version.ref.artefactId).manifest),
-			);
+			await expect(Promise.race([barrier.entered.promise.then(() => "entered"), pending])).resolves.toBe("entered");
+			const closing = cancel(host, client, caller, cancellation, reason);
+			expect({
+				evidence: barrier.inspected,
+				lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+				fence: await root.locks.probe(join(root.paths.locks, "operations.lock")),
+			}).toStrictEqual({
+				evidence: [{ bindings: published.successorBinding, operations: published }[action]],
+				lease: "held",
+				fence: "held",
+			});
 			barrier.release.resolve();
 			await verifyCancellation(pending, cancellation, reason);
 			await closing;

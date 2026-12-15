@@ -39,18 +39,18 @@ import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
+import { bindingChange } from "../domain/stored-operation.ts";
+import type { BindingChange } from "../domain/stored-operation.ts";
 import { loadOfflineLibraries } from "../offline-libraries/catalogue.ts";
 import type { AppDataGrantApprovalPresenter, AppDataGrantApprovalRequest } from "../server/app-data-grant-approval.ts";
 import { AppDataAuthorityError, AppDataService } from "../service/app-data-service.ts";
 import type { AppDataInspection } from "../service/app-data-service.ts";
 import {
-	authoringBinding,
-	authoringPredecessor,
 	AuthoringAdmissionError,
 	AuthoringCallCancelledError,
 	AuthoringService,
 } from "../service/authoring-service.ts";
-import type { AuthoringContext, AuthoringRecord, AuthoringOptions } from "../service/authoring-service.ts";
+import type { AuthoringContext, AuthoringOptions } from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
@@ -71,10 +71,8 @@ import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../s
 import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
 import {
-	checkedSelectedPublishedReference,
 	checkedSelectedPublishedReferenceEvidence,
 	PublishedReferenceMissingError,
-	readReferenceManifest,
 } from "../storage/retained-reference-metadata.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { isOriginatingBinding, PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
@@ -411,15 +409,7 @@ export class PiAuthoringRuntime {
 	readonly #createOptions: AuthoringOptions;
 	readonly #composition: PiAuthoringComposition;
 	// Synchronous canonical consumption fences generations before registry recording or native drainage.
-	readonly #consumedBindings = new Map<
-		string,
-		{
-			readonly origin: CreateOrigin;
-			readonly operation: OperationKey;
-			readonly expected?: BindingSnapshot;
-			readonly binding: BindingSnapshot;
-		}
-	>();
+	readonly #consumedBindings = new Map<string, BindingChange>();
 	readonly #onDiagnostic: ((error: Readonly<Error>) => void | Promise<void>) | undefined;
 	readonly #navigation = new PiTreeNavigation();
 	#clients = new AbortController();
@@ -1098,7 +1088,7 @@ export class PiAuthoringRuntime {
 		},
 	): Promise<void> {
 		const { selection, root, namespace, binding, admission, requireUnadvanced } = checked;
-		// Another binding can replace the manifest without advancing this selection. Check both under the writer fence.
+		// Another binding can advance the head without advancing this selection. Check both under the writer fence.
 		return root.run(
 			(scope) =>
 				namespace.withCommittedBindingAdvances(
@@ -1106,27 +1096,19 @@ export class PiAuthoringRuntime {
 					scope,
 					async (advances, fenceScope) => {
 						requireUnadvanced(advances);
-						await checkedSelectedPublishedReference(
+						const { head } = await checkedSelectedPublishedReferenceEvidence(
 							root,
 							selection.ref,
 							fenceScope,
 							this.#composition.appDataInspection?.directoryIo,
 						);
-						if (options?.requireHead === true) {
-							const manifest = await readReferenceManifest(
-								root,
-								selection.ref,
-								fenceScope,
-								this.#composition.appDataInspection?.directoryIo,
-							);
-							if (manifest?.head === undefined || !sameReference(manifest.head, selection.ref)) {
-								if (manifest?.head !== undefined && options.onHeadAdvanced !== undefined) {
-									requireUnadvanced(advances);
-									options.onHeadAdvanced();
-									return;
-								}
-								throw new AppDataAuthorityError();
+						if (options?.requireHead === true && !sameReference(head, selection.ref)) {
+							if (options.onHeadAdvanced !== undefined) {
+								requireUnadvanced(advances);
+								options.onHeadAdvanced();
+								return;
 							}
+							throw new AppDataAuthorityError();
 						}
 						requireUnadvanced(advances);
 						await use?.(fenceScope);
@@ -1147,20 +1129,15 @@ export class PiAuthoringRuntime {
 					scope,
 					async (advances, fenceScope) => {
 						requireUnadvanced(advances);
-						const { version, manifest } = await checkedSelectedPublishedReferenceEvidence(
+						const { version, head } = await checkedSelectedPublishedReferenceEvidence(
 							root,
 							selection.ref,
 							fenceScope,
 							this.#composition.appDataInspection?.directoryIo,
 						);
-						if (
-							manifest.head === undefined ||
-							!sameReference(manifest.head, selection.ref) ||
-							version.appData !== true
-						) {
+						if (!sameReference(head, selection.ref) || version.appData !== true) {
 							throw new AppDataAuthorityError();
 						}
-						await namespace.requirePublicationMember(manifest, version, fenceScope, admission.requireOrigin);
 						requireUnadvanced(advances);
 						admit?.();
 					},
@@ -2035,19 +2012,10 @@ export class PiAuthoringRuntime {
 			!this.sessionTransitioning &&
 			branchExtends(selectedBranch, branchOf(this.#ctx)) &&
 			this.#eligible(original, branchOf(this.#ctx), checkedBranch);
-		const consume = (record: AuthoringRecord): void => {
-			if (record.state === "committed" && validate(record.origin) && this.#available(record, branchOf(this.#ctx))) {
-				const expected = authoringPredecessor(record);
-				const binding = authoringBinding(record);
-				this.#consumedBindings.set(
-					binding.generation,
-					structuredClone({
-						origin: record.origin,
-						operation: record.operation,
-						...(expected ? { expected } : {}),
-						binding,
-					}),
-				);
+		const consume = (change: BindingChange): void => {
+			if (validate(change.origin) && this.#available(change, branchOf(this.#ctx))) {
+				const { expected, binding } = change;
+				this.#consumedBindings.set(binding.generation, structuredClone(change));
 				for (const review of this.#reviewCommands.values()) {
 					if (
 						review.selection.bindingId === expected?.id &&
@@ -2059,6 +2027,7 @@ export class PiAuthoringRuntime {
 			}
 		};
 		return {
+			branchRevision: () => this.#selection.revision,
 			sessionId: branch.sessionId,
 			consumerId,
 			workspaceId: this.#workspaceId,
@@ -2082,7 +2051,11 @@ export class PiAuthoringRuntime {
 							isDeepStrictEqual(binding, projected),
 					);
 				},
-				consume,
+				consume: (record) => {
+					if (record.state === "committed") {
+						consume(bindingChange(record));
+					}
+				},
 			},
 			publication: {
 				eligible: (candidate) => this.#available(candidate, branchOf(this.#ctx)),
@@ -2102,6 +2075,13 @@ export class PiAuthoringRuntime {
 			},
 			bindings,
 			consume,
+			recordedOperations: () =>
+				checkedBranch.entries.flatMap((entry) =>
+					entry.type === "custom" &&
+					(entry.customType === BINDING_MUTATION_REFERENCE_TYPE || entry.customType === PUBLICATION_REFERENCE_TYPE)
+						? [readRegistryReference(entry.customType, entry.data).operation]
+						: [],
+				),
 			...recording,
 			eligible: (record) => this.#available(record, branchOf(this.#ctx), checkedBranch),
 			requestReconciliation: () => {

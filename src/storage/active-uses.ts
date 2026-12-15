@@ -21,7 +21,7 @@ import { KernelLocks, runIoScope } from "./kernel-lock.ts";
 import type { ExistingLockProbe, LockOptions, LockScope } from "./kernel-lock.ts";
 import { referenceFailure, referenceOptions, runReferenceFence, withReferenceMethods } from "./reference-fence.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
-import { checkedPublishedReferenceEvidence } from "./retained-reference-metadata.ts";
+import { checkedSelectedPublishedReferenceEvidence } from "./retained-reference-metadata.ts";
 import {
 	probeExistingRuntimeLease,
 	readExistingRuntimeLeaseIdentity,
@@ -107,16 +107,19 @@ export class ActiveUses {
 	): Promise<Value> {
 		return this.#root.track(admission, async () => {
 			const pin = this.prepare(ref);
-			const { includePreviousRef, ...lockOptions } = options;
+			const { includePreviousRef = false, ...lockOptions } = options;
 			const phaseOptions = referenceOptions(admission, lockOptions);
 			const [result] = await Promise.allSettled([
 				Promise.try(async () => {
 					const { receipt, previousRef } = await runReferenceFence(
 						this.#root,
-						(scope) => scope.track(() => this.#acquire(pin, scope, includePreviousRef)),
+						(scope) => scope.track(() => this.#acquire(pin, scope)),
 						phaseOptions,
 					);
-					return runIoScope((scope) => use(receipt.record, scope, previousRef), phaseOptions.signal);
+					return runIoScope(
+						(scope) => use(receipt.record, scope, includePreviousRef ? previousRef : undefined),
+						phaseOptions.signal,
+					);
 				}),
 			]);
 			try {
@@ -153,18 +156,19 @@ export class ActiveUses {
 			this.#root,
 			(scope) =>
 				withReferenceMethods(
+					this.#root,
 					scope,
 					(invoke): ActiveUseFence =>
 						Object.freeze({
 							acquire: (pin: ActiveUsePin) =>
-								invoke(async () => {
-									const { receipt } = await this.#acquire(pin, scope);
+								invoke(async (methodScope) => {
+									const { receipt } = await this.#acquire(pin, methodScope);
 									return receipt;
 								}),
-							release: (pin: ActiveUsePin) => invoke(() => this.#release(pin, scope)),
-							inspect: () => invoke(() => this.#records.read(scope)),
-							assertUnpinned: (ref: unknown) => invoke(() => this.#assertUnpinned(ref, scope)),
-							reap: () => invoke(() => this.#reap(scope)),
+							release: (pin: ActiveUsePin) => invoke((methodScope) => this.#release(pin, methodScope)),
+							inspect: () => invoke((methodScope) => this.#records.read(methodScope)),
+							assertUnpinned: (ref: unknown) => invoke((methodScope) => this.#assertUnpinned(ref, methodScope)),
+							reap: () => invoke((methodScope) => this.#reap(methodScope)),
 						}),
 					use,
 				),
@@ -187,21 +191,13 @@ export class ActiveUses {
 		return revision + 1;
 	}
 
-	async #acquire(pin: ActiveUsePin, scope: LockScope, includePreviousRef = false): Promise<ActiveUseAdmission> {
+	async #acquire(pin: ActiveUsePin, scope: LockScope): Promise<ActiveUseAdmission> {
 		const own = this.#pin(pin);
 		const ownerFile = this.#root.leaseFileIdentity;
 		await verifyRuntimeLeaseIdentity(this.#root.paths.leases, this.#root.leaseId, ownerFile);
 		const snapshot = await this.#records.read(scope);
 		await assertNotTombstoned(this.#root, own.ref, scope, this.#tombstoneLimits);
-		const { version, manifest } = await checkedPublishedReferenceEvidence(this.#root, own.ref, scope);
-		let previousRef: VersionRef | undefined = undefined;
-		if (includePreviousRef) {
-			for (const { ref } of manifest.versions) {
-				if (ref.version < version.ref.version && (previousRef === undefined || ref.version > previousRef.version)) {
-					previousRef = ref;
-				}
-			}
-		}
+		const { version, previousRef } = await checkedSelectedPublishedReferenceEvidence(this.#root, own.ref, scope);
 		const record: ActiveUseRecord = {
 			id: pin.id,
 			storageId: this.#root.identity.storageId,

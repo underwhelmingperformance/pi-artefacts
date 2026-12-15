@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, cp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { describe, expect, it } from "vitest";
 
@@ -9,9 +10,7 @@ import type { VersionInfo } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReferenceConflictError } from "../../src/domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
-import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
-import { replaceAtomicText } from "../../src/storage/atomic-file.ts";
 import { StorageIoError } from "../../src/storage/errors.ts";
 import { probeFilesystem } from "../../src/storage/filesystem.ts";
 import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
@@ -25,10 +24,14 @@ import {
 	readExistingRuntimeLeaseIdentity,
 } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelope-evidence.ts";
-import { allocation } from "../domain/storage-model-fixtures.ts";
-import { referenceOperation, seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
+import {
+	allocateReference,
+	referenceOperation,
+	removePublication,
+	seedReferenceVersion,
+	withReferenceStore,
+} from "./retained-reference-fixtures.ts";
 
 async function corruptMetadata(root: StoreRoot, version: VersionInfo, kind: "envelope" | "bundle"): Promise<Error> {
 	const path =
@@ -245,29 +248,8 @@ describe("active-use ownership and admission evidence", () => {
 
 	it("does not treat an installed directory and permanent claim as publication membership", async () => {
 		await withReferenceStore(async (root) => {
-			const first = await seedReferenceVersion(root, "first");
+			const first = await seedReferenceVersion(root, "first", "installed");
 			await seedReferenceVersion(root, "second");
-			const paths = root.artefactPaths(first.version.ref.artefactId);
-			await root.run((scope) =>
-				new ActiveUses(root).fenced(scope, async () => {
-					const manifest = decodeArtefactManifest(
-						JSON.parse(await readFile(paths.manifest, "utf8")),
-						root.identity.storageId,
-						first.version.ref.artefactId,
-					);
-					const replacement = decodeArtefactManifest(
-						{
-							...manifest,
-							revision: manifest.revision + 1,
-							versions: manifest.versions.filter((entry) => entry.ref.version !== first.version.ref.version),
-							publications: manifest.publications.filter((entry) => entry.ref.version !== first.version.ref.version),
-						},
-						root.identity.storageId,
-						first.version.ref.artefactId,
-					);
-					await replaceAtomicText(paths.directory, "manifest.json", JSON.stringify(replacement));
-				}),
-			);
 			await expect(
 				root.run((scope) => new ActiveUses(root).use(scope, first.version.ref, async () => {})),
 			).rejects.toStrictEqual(new PublishedReferenceMissingError(first.version.ref));
@@ -279,17 +261,17 @@ describe("active-use ownership and admission evidence", () => {
 		});
 	});
 
-	it("fails closed when a manifest is lost despite installed version evidence", async () => {
+	it("fails closed when a publication receipt is lost despite installed version evidence", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
-			await rm(root.artefactPaths(version.ref.artefactId).manifest);
+			removePublication(root, version.ref);
 			const names = await readdir(root.versionPath(version.ref));
 			await expect(
 				root.run((scope) => new ActiveUses(root).use(scope, version.ref, async () => {})),
 			).rejects.toStrictEqual(
 				new StorageRecordError(
 					"published reference",
-					new InputValidationError("Missing manifest with version installation evidence"),
+					new InputValidationError("Installed version has no publication reservation"),
 				),
 			);
 			await expect(readdir(root.versionPath(version.ref))).resolves.toStrictEqual(names);
@@ -297,24 +279,24 @@ describe("active-use ownership and admission evidence", () => {
 		});
 	});
 
-	it("does not hide a symlinked versions directory behind an absent manifest", async () => {
+	it("does not hide a symlinked versions directory when the publication receipt is missing", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const paths = root.artefactPaths(version.ref.artefactId);
-			await rm(paths.manifest);
+			removePublication(root, version.ref);
 			await rm(paths.versions, { recursive: true });
-			await symlink(paths.allocations, paths.versions);
+			await symlink(root.paths.temporary, paths.versions);
 			await expect(
 				root.run((scope) => new ActiveUses(root).use(scope, version.ref, async () => {})),
 			).rejects.toBeInstanceOf(UnsafeStoreEntryError);
 		});
 	});
 
-	it("does not hide an inaccessible versions directory behind an absent manifest", async () => {
+	it("does not hide an inaccessible versions directory when the publication receipt is missing", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const paths = root.artefactPaths(version.ref.artefactId);
-			await rm(paths.manifest);
+			removePublication(root, version.ref);
 			await chmod(paths.versions, 0o000);
 			try {
 				await expect(
@@ -329,11 +311,9 @@ describe("active-use ownership and admission evidence", () => {
 	it.each([
 		{ state: "allocated", offset: 0 },
 		{ state: "never-allocated", offset: 1 },
-	])("reports an unpublished $state version without a manifest as missing", async ({ offset }) => {
+	])("reports an unpublished $state version as missing", async ({ offset }) => {
 		await withReferenceStore(async (root) => {
-			const claim = await root.run((scope) =>
-				new VersionAllocations(root).allocate(allocation.ref.artefactId, referenceOperation(root), scope),
-			);
+			const claim = await root.run((scope) => allocateReference(root, referenceOperation(root), scope));
 			const ref = { ...claim.ref, version: claim.ref.version + offset };
 			await expect(root.run((scope) => new ActiveUses(root).use(scope, ref, async () => {}))).rejects.toStrictEqual(
 				new PublishedReferenceMissingError(ref),
@@ -342,12 +322,11 @@ describe("active-use ownership and admission evidence", () => {
 		});
 	});
 
-	it("does not hide corrupt allocation metadata behind an absent manifest", async () => {
+	it("rejects a corrupt unpublished reservation", async () => {
 		await withReferenceStore(async (root) => {
-			const claim = await root.run((scope) =>
-				new VersionAllocations(root).allocate(allocation.ref.artefactId, referenceOperation(root), scope),
-			);
-			await writeFile(root.allocationPath(claim.ref), "{}");
+			const claim = await root.run((scope) => allocateReference(root, referenceOperation(root), scope));
+			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
+			expect(database.prepare("UPDATE operation SET receipt = receipt || ' '").run().changes).toBe(1);
 			await expect(
 				root.run((scope) => new ActiveUses(root).use(scope, claim.ref, async () => {})),
 			).rejects.toBeInstanceOf(StorageRecordError);
@@ -357,16 +336,10 @@ describe("active-use ownership and admission evidence", () => {
 	it("checks the actual permanent publication operation rather than directory existence", async () => {
 		await withReferenceStore(async (root) => {
 			const { version, operation } = await seedReferenceVersion(root);
-			const path = root.allocationPath(version.ref);
-			await writeFile(
-				path,
-				JSON.stringify({
-					schemaVersion: 1,
-					ref: version.ref,
-					operation: { ...operation, operationId: newOperationId() },
-				}),
-				{ mode: 0o600 },
-			);
+			const path = root.versionPath(version.ref);
+			const record = join(path, "installed.json");
+			const text = await readFile(record, "utf8");
+			await writeFile(record, text.replace(operation.operationId, newOperationId()));
 			await expect(
 				root.run((scope) => new ActiveUses(root).use(scope, version.ref, async () => {})),
 			).rejects.toStrictEqual(new VersionEnvelopeError("mismatch", path));

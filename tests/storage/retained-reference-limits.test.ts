@@ -12,13 +12,16 @@ import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/stor
 import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
 import { ReferenceLimitError, RetainedReferences } from "../../src/storage/retained-references.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
-import { allocation } from "../domain/storage-model-fixtures.ts";
-import { pendingReference, referenceOperation, withReferenceStore } from "./retained-reference-fixtures.ts";
+import {
+	allocateReference,
+	pendingReference,
+	referenceOperation,
+	withReferenceStore,
+} from "./retained-reference-fixtures.ts";
 
 async function prepare(root: StoreRoot) {
 	const operation = referenceOperation(root);
-	await root.run((scope) => new VersionAllocations(root).allocate(allocation.ref.artefactId, operation, scope));
+	await root.run((scope) => allocateReference(root, operation, scope));
 	return pendingReference(operation);
 }
 
@@ -164,9 +167,7 @@ describe("retained reference capacity and unknown histories", () => {
 				const before = await readFile(join(path, "ledger.json"), "utf8");
 				const names = await seedLeftovers(path, DEFAULT_RETAINED_REFERENCE_LIMITS.namespaceEntries - 1);
 				const nextOperation = referenceOperation(root);
-				const claim = await root.run((scope) =>
-					new VersionAllocations(root).allocate(allocation.ref.artefactId, nextOperation, scope),
-				);
+				const claim = await root.run((scope) => allocateReference(root, nextOperation, scope));
 				const next = pendingReference(nextOperation, "next", claim.ref.version);
 				await expect(mutate(root, kind, next)).rejects.toStrictEqual(new ReferenceLimitError("namespaceEntries", 64));
 				const actualNames = await readdir(path);
@@ -208,9 +209,7 @@ describe("retained reference capacity and unknown histories", () => {
 					inspection: capacityInspection(root, kind, record),
 				});
 				const nextOperation = referenceOperation(root);
-				const claim = await root.run((scope) =>
-					new VersionAllocations(root).allocate(allocation.ref.artefactId, nextOperation, scope),
-				);
+				const claim = await root.run((scope) => allocateReference(root, nextOperation, scope));
 				const next = pendingReference(nextOperation, "next", claim.ref.version);
 				await expect(mutate(root, kind, next, limits)).rejects.toStrictEqual(
 					new ReferenceLimitError("namespaceEntries", 1),

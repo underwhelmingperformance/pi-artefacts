@@ -2,12 +2,12 @@
 
 import { join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observeAttachments } from "./attachment-evidence.ts";
 import { blockedDraftClose } from "./binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -20,16 +20,6 @@ async function failedCloseRetry() {
 		const release = Promise.withResolvers<void>();
 		const observed: { failure?: Error } = {};
 		let refreshes = 0;
-		const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-		const method = namespace.write.bind(namespace);
-		const spy = vi.spyOn(PublicationNamespace.prototype, "write").mockImplementation(async (...args) => {
-			try {
-				await method(...args);
-			} catch (error) {
-				observed.failure = errorCause(error);
-				throw observed.failure;
-			}
-		});
 		const admitted = await StoreRoot.open(root.path, {
 			locks: {
 				probe: (path) => root.locks.probe(path),
@@ -40,12 +30,17 @@ async function failedCloseRetry() {
 						run: (use, signal) => lock.run(use, signal),
 						close: async () => {
 							await lock.close();
-							if (observed.failure !== undefined && path.includes("/binding-")) {
+							if (observed.failure !== undefined && path.endsWith("/operations.lock")) {
 								throw observed.failure;
 							}
 						},
 					};
 				},
+			},
+		});
+		observeAttachments(admitted, {
+			onDenied: (failure) => {
+				observed.failure = errorCause(failure);
 			},
 		});
 		const gate = copyGate();
@@ -86,7 +81,7 @@ async function failedCloseRetry() {
 		} finally {
 			release.resolve();
 			await attaching;
-			spy.mockRestore();
+
 			await admitted.close();
 		}
 	});

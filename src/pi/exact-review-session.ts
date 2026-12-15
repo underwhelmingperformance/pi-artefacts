@@ -20,7 +20,7 @@ import type {
 import { ExactReviewDrafts } from "../storage/exact-review-drafts.ts";
 import type { ExactReviewDraftWriteIo } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import { checkedSelectedPublishedReference } from "../storage/retained-reference-metadata.ts";
+import { checkedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
 import type { ReviewJournals } from "../storage/review-journals.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
@@ -98,7 +98,7 @@ export class ExactReviewSession {
 		return this.#withCurrentBinding(async (bindingScope) => {
 			await new RetainedReferences(this.#root).run(bindingScope, async (_fence, fenceScope) => {
 				this.requireDelivery(access);
-				await checkedSelectedPublishedReference(this.#root, this.#selection.key.ref, fenceScope);
+				await checkedPublishedReference(this.#root, this.#selection.key.ref, fenceScope);
 				await use(fenceScope);
 			});
 		}, access);

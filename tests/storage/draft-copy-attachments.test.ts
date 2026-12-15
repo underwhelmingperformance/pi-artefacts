@@ -48,8 +48,8 @@ describe("unpublished draft copy attachments", () => {
 					},
 					initialArtefact: {
 						format,
-						title: "Copy title",
-						description: "Copy description",
+						title: original.initialArtefact.title,
+						description: original.initialArtefact.description,
 						workspaceId: input.workspaceId,
 						sessionId: input.origin.sessionId,
 					},

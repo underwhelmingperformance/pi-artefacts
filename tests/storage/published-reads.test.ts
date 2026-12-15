@@ -7,19 +7,19 @@ import { describe, expect, it } from "vitest";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ownPublication } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
-import { decodeArtefactManifest } from "../../src/domain/storage-model.ts";
 import { ForeignRuntimeAdmissionError, LeaseClosedError } from "../../src/storage/errors.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 describe("capture-independent historical reads", () => {
-	it("pins an exact manifest member and returns detached verified bytes after capture deletion", async () => {
+	it("pins an exact published version and returns detached verified bytes after capture deletion", async () => {
 		await withReferenceStore(async (root) => {
 			const input = publicationInput();
 			const published = await root.run((scope) =>
@@ -81,19 +81,16 @@ describe("capture-independent historical reads", () => {
 		});
 	});
 
-	it("rejects a manifest whose authored inventory digest disagrees with its files", async () => {
+	it("rejects a publication whose authored inventory digest disagrees with its files", async () => {
 		await withReferenceStore(async (root) => {
-			const result = await root.run((scope) =>
-				new Publications(root, new PublicationProtocol()).publish(publicationInput(), scope),
-			);
-			const path = root.artefactPaths(result.version.ref.artefactId).manifest;
-			const raw: unknown = JSON.parse(await readFile(path, "utf8"));
-			const manifest = decodeArtefactManifest(raw, root.identity.storageId, result.version.ref.artefactId);
-			await writeFile(
-				path,
-				JSON.stringify({ ...manifest, versions: [{ ...result.version, sha256: "0".repeat(64) }] }),
-				{ mode: 0o600 },
-			);
+			const input = publicationInput();
+			const result = await root.run((scope) => new Publications(root, new PublicationProtocol()).publish(input, scope));
+			const { operation } = ownPublication(input, root.identity.storageId, root.modelLimits);
+			const receipt = new CatalogueReceipt(root, operation);
+			receipt.replace({
+				...receipt.read(),
+				result: { ...result, version: { ...result.version, sha256: "0".repeat(64) } },
+			});
 			await expect(
 				root.run((scope) => new PublishedReads(root).read({ ref: result.version.ref }, scope)),
 			).rejects.toBeInstanceOf(StorageRecordError);

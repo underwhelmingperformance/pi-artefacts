@@ -9,21 +9,16 @@ import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
 import { attachmentOwner, ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
-import {
-	DEFAULT_PUBLICATION_OPERATION_LIMITS,
-	PublicationNamespace,
-	PublicationOperationLimitError,
-} from "../../src/storage/publication-namespace.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import type { ReferenceAttachmentNamespace } from "../../src/storage/reference-attachments.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observeAttachments, interruptAttachment } from "./attachment-evidence.ts";
 import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import {
@@ -32,7 +27,7 @@ import {
 	attachmentSource,
 	AttachmentProtocol,
 } from "./reference-attachment-fixtures.ts";
-import { withReferenceStore } from "./retained-reference-fixtures.ts";
+import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 function decomposedAssetIo(logicalName: string, nativeName: string) {
 	const nativePath = (path: string): string =>
@@ -73,6 +68,12 @@ function changedStagedBytesIo() {
 	};
 }
 
+function reportCommitFailure(reported: boolean) {
+	if (reported) {
+		throw new Error("Lost commit reply");
+	}
+}
+
 function releaseFailureLocks(root: StoreRoot) {
 	return {
 		probe: (path: string) => root.locks.probe(path),
@@ -83,7 +84,7 @@ function releaseFailureLocks(root: StoreRoot) {
 				run: lock.run.bind(lock),
 				close: async () => {
 					await lock.close();
-					if (path.includes("/binding-")) {
+					if (path.includes("/operation-")) {
 						throw new Error("Native release failed after closing");
 					}
 				},
@@ -92,42 +93,51 @@ function releaseFailureLocks(root: StoreRoot) {
 	};
 }
 
-function reportedRename(reported: boolean) {
-	return (from: string, to: string): void => {
-		nodeAtomicMetadataIo.rename(from, to);
-		if (reported) {
-			throw new Error("Rename completed before reporting failure");
-		}
-	};
-}
-
 describe("reference attachments", () => {
-	it("forwards reference reads, admission and both writes to one supplied native namespace", async () => {
+	it("stores the attachment in SQLite after the supplied namespace admits it", async () => {
 		await withReferenceStore(async (root) => {
-			const source = await attachmentSource(root);
-			const input = attachmentInput(source.first.version.ref);
+			const source = await seedReferenceVersion(root);
+			const input = attachmentInput(source.version.ref);
 			const native = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-			const namespace = {
-				read: vi.fn<PublicationNamespace["read"]>(native.read.bind(native)),
-				admit: vi.fn<PublicationNamespace["admit"]>(native.admit.bind(native)),
-				write: vi.fn<PublicationNamespace["write"]>(native.write.bind(native)),
-			};
+			const namespace = { admit: vi.fn<PublicationNamespace["admit"]>(native.admit.bind(native)) };
+			const before = await readdir(root.paths.operations);
 			const attachments = new ReferenceAttachments(root, new AttachmentProtocol(), {}, namespace);
 			const record = await root.run((scope) => attachments.attachRecord(input, scope));
 			expect({
 				record,
-				reads: namespace.read.mock.calls,
 				admissions: namespace.admit.mock.calls,
-				writes: namespace.write.mock.calls,
+				files: await readdir(root.paths.operations),
 			}).toStrictEqual({
 				record: await attachmentRecord(root, input),
-				reads: Array.from({ length: 4 }, () => [record.operation]),
-				admissions: [[record.operation]],
-				writes: [
-					[{ ...record, state: "reserved" }, expect.any(Object)],
-					[record, expect.any(Object), expect.any(Function)],
-				],
+				admissions: [[record.operation, expect.any(Object), expect.any(Function)]],
+				files: before,
 			});
+		});
+	});
+
+	it("rolls back if the branch revision changes during approval", async () => {
+		await withReferenceStore(async (root) => {
+			const source = await seedReferenceVersion(root);
+			const input = attachmentInput(source.version.ref);
+			const gate = new AttachmentProtocol();
+			let revision = 0;
+			const attachments = new ReferenceAttachments(root, {
+				get revision() {
+					return revision;
+				},
+				validate: (origin) => gate.validate(origin),
+				beforeCommit: () => {
+					revision += 1;
+				},
+				consume: (origin, result) => {
+					gate.consume(origin, result);
+				},
+			});
+			await expect(root.run((scope) => attachments.attach(input, scope))).rejects.toBeInstanceOf(
+				ReferenceAttachmentConflictError,
+			);
+			const record = await attachmentRecord(root, input);
+			expect({ state: record.state, consumed: gate.consumed }).toStrictEqual({ state: "reserved", consumed: [] });
 		});
 	});
 
@@ -136,25 +146,17 @@ describe("reference attachments", () => {
 		{ supplied: true, select: (namespace: ReferenceAttachmentNamespace) => namespace },
 	])("validates limits before namespace selection (supplied: $supplied)", async ({ select }) => {
 		await withReferenceStore((root) => {
-			const namespace = {
-				read: vi.fn<PublicationNamespace["read"]>(),
-				admit: vi.fn<PublicationNamespace["admit"]>(),
-				write: vi.fn<PublicationNamespace["write"]>(),
-			};
+			const namespace = { admit: vi.fn<PublicationNamespace["admit"]>() };
 			expect(
 				() =>
 					new ReferenceAttachments(
 						root,
 						new AttachmentProtocol(),
-						{ operationLimits: { entries: 0, recordBytes: 1 } },
+						{ operationLimits: { recordBytes: 0 } },
 						select(namespace),
 					),
 			).toThrow(InputValidationError);
-			expect({
-				reads: namespace.read.mock.calls,
-				admissions: namespace.admit.mock.calls,
-				writes: namespace.write.mock.calls,
-			}).toStrictEqual({ reads: [], admissions: [], writes: [] });
+			expect(namespace.admit.mock.calls).toStrictEqual([]);
 			return Promise.resolve();
 		});
 	});
@@ -195,16 +197,19 @@ describe("reference attachments", () => {
 	});
 
 	it.each([false, true])(
-		"retains canonical metadata through release failure (reported rename failure: %s)",
+		"retains canonical metadata through release failure (lost commit reply: %s)",
 		async (reported) => {
 			await withReferenceStore(async (root) => {
 				const source = await attachmentSource(root);
 				const input = attachmentInput(source.first.version.ref);
 				const admitted = await StoreRoot.open(root.path, { locks: releaseFailureLocks(root) });
 				try {
-					const attachments = new ReferenceAttachments(admitted, new AttachmentProtocol(), {
-						rename: reportedRename(reported),
+					observeAttachments(admitted, {
+						afterCommit: () => {
+							reportCommitFailure(reported);
+						},
 					});
+					const attachments = new ReferenceAttachments(admitted, new AttachmentProtocol());
 					const record = await admitted.run((scope) => attachments.attachRecord(input, scope));
 					expect(record).toStrictEqual(await attachmentRecord(root, input));
 					expect(record.state).toBe("committed");
@@ -226,8 +231,8 @@ describe("reference attachments", () => {
 					{ recursive: true },
 				);
 				const input = attachmentInput(source.first.version.ref, feedback);
-				const manifestPath = root.artefactPaths(input.request.ref.artefactId).manifest;
-				const before = await readFile(manifestPath, "utf8");
+
+				const before = await root.run((scope) => root.publications(scope).publishedReference(input.request.ref));
 				const gate = new AttachmentProtocol();
 				const result = await root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope));
 				const { binding } = result;
@@ -266,12 +271,12 @@ describe("reference attachments", () => {
 				);
 				expect({
 					files: OwnedFiles.filesOf(collected),
-					manifest: await readFile(manifestPath, "utf8"),
+					source: await root.run((scope) => root.publications(scope).publishedReference(input.request.ref)),
 					consumed: gate.consumed,
 					metadata,
 				}).toStrictEqual({
 					files: OwnedFiles.filesOf(new OwnedFiles(source.files)),
-					manifest: before,
+					source: before,
 					consumed: [{ origin: input.origin, result }],
 					metadata: {
 						schemaVersion: 1,
@@ -539,13 +544,8 @@ describe("reference attachments", () => {
 			const source = await attachmentSource(root);
 			const input = attachmentInput(source.first.version.ref);
 			const gate = new AttachmentProtocol();
-			const recordIo = {
-				...nodeAtomicFileIo,
-				rename: () => Promise.reject(new Error("Before reservation installation")),
-			};
-			await expect(
-				root.run((scope) => new ReferenceAttachments(root, gate, { recordIo }).attach(input, scope)),
-			).rejects.toBeInstanceOf(AtomicFileError);
+			const fault = interruptAttachment(root, "beforeReserve");
+			await expect(root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope))).rejects.toBe(fault);
 			const changed = { ...input, request: { ...input.request, ref: source.second.version.ref } };
 			const result = await root.run((scope) => new ReferenceAttachments(root, gate).attach(changed, scope));
 			const record = await attachmentRecord(root, changed);
@@ -557,17 +557,15 @@ describe("reference attachments", () => {
 		});
 	});
 
-	it("uses shared capacity and keeps publication inspection scoped in a mixed namespace", async () => {
+	it("allows further attachments and keeps publication inspection scoped in a mixed namespace", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await attachmentSource(root);
 			const input = attachmentInput(source.first.version.ref);
-			const options = { operationLimits: { entries: 7, recordBytes: 1_048_576 } };
-			const attachments = new ReferenceAttachments(root, new AttachmentProtocol(), options);
+			const attachments = new ReferenceAttachments(root, new AttachmentProtocol());
 			const result = await root.run((scope) => attachments.attach(input, scope));
-			await expect(
-				root.run((scope) => attachments.attach({ ...input, operationId: newOperationId() }, scope)),
-			).rejects.toStrictEqual(new PublicationOperationLimitError("entries", 7));
-			const publications = new Publications(root, new PublicationProtocol(), options);
+			const second = await root.run((scope) => attachments.attach({ ...input, operationId: newOperationId() }, scope));
+			expect(second.binding.id).not.toBe(result.binding.id);
+			const publications = new Publications(root, new PublicationProtocol());
 			const originScope = { sessionId: input.origin.sessionId, consumerId: input.origin.consumerId };
 			await expect(
 				root.run((scope) => publications.operation(originScope, input.operationId, scope)),
@@ -576,9 +574,12 @@ describe("reference attachments", () => {
 				items: [],
 			});
 			const record = await attachmentRecord(root, input);
-			expect({ record, name: basename(root.operationPaths(record.operation).record) }).toStrictEqual({
-				record: { ...record, state: "committed", workspaceId: input.workspaceId, request: input.request, result },
-				name: basename(root.operationPaths(record.operation).record),
+			expect(record).toStrictEqual({
+				...record,
+				state: "committed",
+				workspaceId: input.workspaceId,
+				request: input.request,
+				result,
 			});
 		});
 	});

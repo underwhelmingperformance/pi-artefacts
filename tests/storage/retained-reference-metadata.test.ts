@@ -6,7 +6,7 @@ import type { VersionInfo } from "../../src/api/types.ts";
 import { LockCancelledError } from "../../src/storage/errors.ts";
 import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
 import type { ManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
-import { checkedPublishedReference, readReferenceManifest } from "../../src/storage/retained-reference-metadata.ts";
+import { checkedPublishedReference } from "../../src/storage/retained-reference-metadata.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
@@ -106,12 +106,12 @@ const publicationDirectoryAdmissions = [
 	},
 ];
 
-describe("publication commit manifest cancellation", () => {
+describe("absent publication metadata cancellation", () => {
 	it.each([
 		{ phase: "first directory stat", target: (root: StoreRoot) => root.path },
 		{
-			phase: "first manifest probe",
-			target: (root: StoreRoot, version: VersionInfo) => root.artefactPaths(version.ref.artefactId).manifest,
+			phase: "versions directory probe",
+			target: (root: StoreRoot, version: VersionInfo) => root.artefactPaths(version.ref.artefactId).versions,
 		},
 	])("drains the $phase without starting more I/O", async ({ target }) => {
 		await withReferenceStore(async (root) => {
@@ -119,7 +119,11 @@ describe("publication commit manifest cancellation", () => {
 			const controller = new AbortController();
 			const fixture = pausePublicationDirectory(target(root, version));
 			const result = Promise.allSettled([
-				root.run((scope) => readReferenceManifest(root, version.ref, scope, fixture.io), controller.signal),
+				root.run(
+					(scope) =>
+						checkedPublishedReference(root, { ...version.ref, version: version.ref.version + 1 }, scope, fixture.io),
+					controller.signal,
+				),
 			]);
 			try {
 				await expect(Promise.race([fixture.reading.then(() => "reading"), result])).resolves.toBe("reading");
@@ -129,9 +133,7 @@ describe("publication commit manifest cancellation", () => {
 				await result;
 			}
 			expect({ result: await result, actions: fixture.actions }).toStrictEqual({
-				result: [
-					{ status: "rejected", reason: new LockCancelledError(root.artefactPaths(version.ref.artefactId).manifest) },
-				],
+				result: [{ status: "rejected", reason: new LockCancelledError(root.path) }],
 				actions: ["metadata drained"],
 			});
 		});

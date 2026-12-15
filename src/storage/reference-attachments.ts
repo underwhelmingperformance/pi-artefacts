@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
@@ -17,14 +18,12 @@ import type {
 } from "../domain/reference-attachment.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
-import { AtomicFileError } from "./atomic-errors.ts";
-import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import type { AtomicFileIo } from "./atomic-file-io.ts";
 import { Drafts } from "./drafts.ts";
 import type { DraftsOptions } from "./drafts.ts";
-import { errorCause, LockCancelledError } from "./errors.ts";
+import { errorCause } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
-import { ManagedDirectory } from "./managed-descendants.ts";
+import { acquireManagedLock } from "./managed-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	isReferenceAttachment,
@@ -33,11 +32,12 @@ import {
 	PublicationOperationMissingError,
 } from "./publication-namespace.ts";
 import type { PublicationOperationLimits, StoredOperation } from "./publication-namespace.ts";
-import { readReferenceManifest } from "./retained-reference-metadata.ts";
 import { RetainedReferences } from "./retained-references.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export interface ReferenceAttachmentGate {
+	readonly revision?: number;
+	readonly beforeCommit?: () => void;
 	/** True only while the original session, active ancestry and runtime lifetime remain eligible. */
 	readonly validate: (origin: AttachmentOrigin) => boolean;
 	/** Refreshes canonical authority only after a deferred attempt has released all mutation locks. */
@@ -50,26 +50,14 @@ export interface ReferenceAttachmentOptions {
 	readonly operationLimits?: PublicationOperationLimits;
 	readonly recordIo?: AtomicFileIo;
 	readonly drafts?: DraftsOptions;
-	readonly rename?: (temporary: string, path: string) => void;
 }
 
-export type ReferenceAttachmentNamespace = Readonly<Pick<PublicationNamespace, "read" | "admit" | "write">>;
+export type ReferenceAttachmentNamespace = Readonly<Pick<PublicationNamespace, "admit">>;
 
 interface ReferenceAttachmentRetry {
 	readonly kind: "refresh";
 	readonly origin: AttachmentOrigin;
 	readonly failure: Error;
-}
-
-function isDeferredOriginFailure(value: unknown, local: Readonly<Error>): boolean {
-	if (value === local) {
-		return true;
-	}
-	try {
-		return Error.isError(value) && value instanceof AtomicFileError && value.cause === local;
-	} catch {
-		return false;
-	}
 }
 
 class ReferenceAttachmentRecoveryError extends AggregateError {
@@ -96,7 +84,7 @@ function matchesAttachment(
 function sameReservation(original: ReferenceAttachmentRecord, current: ReferenceAttachmentRecord): boolean {
 	return (
 		(original.state === "reserved" || current.state === "committed") &&
-		JSON.stringify({ ...current, state: original.state }) === JSON.stringify(original)
+		isDeepStrictEqual({ ...current, state: original.state }, original)
 	);
 }
 
@@ -140,10 +128,13 @@ export class ReferenceAttachments {
 			recovery.failure = failure;
 			return failure;
 		};
-		const runAttachment = async (): Promise<ReferenceAttachmentRecord | ReferenceAttachmentRetry> => {
+		const runAttachment = async (
+			attemptScope: LockScope,
+		): Promise<ReferenceAttachmentRecord | ReferenceAttachmentRetry> => {
+			const gate = this.#gate;
 			let retry: ReferenceAttachmentRetry | undefined = undefined;
 			const requireOrigin = (origin: AttachmentOrigin): void => {
-				if (!this.#gate.validate(structuredClone(origin))) {
+				if (!gate.validate(structuredClone(origin))) {
 					retry = {
 						kind: "refresh",
 						origin: structuredClone(origin),
@@ -173,12 +164,12 @@ export class ReferenceAttachments {
 				if (recovery.failure) {
 					throw primary;
 				}
-				if (this.#gate.refresh && retry && isDeferredOriginFailure(failure, retry.failure)) {
+				if (this.#gate.refresh && retry && failure === retry.failure) {
 					return { ...retry, failure: primary };
 				}
 				let stored: ReferenceAttachmentRecord | undefined = undefined;
 				try {
-					stored = await this.#recoverRecord(input, recovery.record, primary);
+					stored = await this.#recoverRecord(input, recovery.record, primary, attemptScope);
 				} catch (error) {
 					recovery.failure = errorCause(error);
 					throw recovery.failure;
@@ -196,7 +187,7 @@ export class ReferenceAttachments {
 					join(this.#root.paths.locks, "operations.lock"),
 					admission,
 					async (scope): Promise<ReferenceAttachmentRecord | ReferenceAttachmentRetry | void> => {
-						const existing = await this.#namespace.read(input.operation);
+						const existing = await this.#read(input, attemptScope);
 						if (existing && !matchesAttachment(input, existing)) {
 							throw operationConflict();
 						}
@@ -214,9 +205,16 @@ export class ReferenceAttachments {
 							return;
 						}
 						requireOrigin(input.origin);
-						await this.#namespace.admit(input.operation);
+						await this.#namespace.admit(input.operation, scope, operationConflict);
 						recovery.record = await this.#reservation(input, scope);
-						await this.#namespace.write(recovery.record, scope);
+						const reserved = await this.#root.publications(scope).reserveReference(recovery.record);
+						if (!sameReservation(recovery.record, reserved)) {
+							throw operationConflict();
+						}
+						recovery.record = reserved;
+						if (reserved.state === "committed") {
+							return complete(reserved);
+						}
 					},
 					recover,
 				);
@@ -231,7 +229,7 @@ export class ReferenceAttachments {
 					this.#root.operationPaths(input.operation).lock,
 					admission,
 					async (scope) => {
-						const record = await this.#requireRecord(input, reserved, operationConflict);
+						const record = await this.#requireRecord(input, reserved, operationConflict, scope);
 						recovery.record = record;
 						if (record.state === "committed") {
 							return complete(record);
@@ -245,7 +243,7 @@ export class ReferenceAttachments {
 							},
 							scope,
 						);
-						if (JSON.stringify(draft) !== JSON.stringify(record.result.binding.draft)) {
+						if (!isDeepStrictEqual(draft, record.result.binding.draft)) {
 							throw new StorageRecordError(
 								"reference attachment draft",
 								new InputValidationError("Materialised draft disagrees with reservation"),
@@ -254,38 +252,30 @@ export class ReferenceAttachments {
 						return this.#locked(
 							join(this.#root.paths.locks, "operations.lock"),
 							scope,
-							async (namespaceScope) => {
-								const afterNamespace = await this.#requireRecord(input, record, operationConflict);
-								recovery.record = afterNamespace;
-								if (afterNamespace.state === "committed") {
-									return complete(afterNamespace);
-								}
-								return this.#locked(
-									join(this.#root.paths.locks, `binding-${record.result.binding.id}.lock`),
-									namespaceScope,
-									async (commitScope) => {
-										const current = await this.#requireRecord(input, afterNamespace, operationConflict);
-										recovery.record = current;
-										if (current.state === "committed") {
-											return complete(current);
-										}
-										await this.#namespace.write({ ...current, state: "committed" }, commitScope, (temporary, path) => {
-											try {
-												if (commitScope.signal?.aborted === true) {
-													throw new LockCancelledError(path);
-												}
-												requireOrigin(record.origin);
-												(this.#options.rename ?? nodeAtomicMetadataIo.rename)(temporary, path);
-												complete(current);
-											} catch (error) {
-												throw errorCause(error);
-											}
+							(commitScope) =>
+								this.#root.track<ReferenceAttachmentRecord | ReferenceAttachmentRetry>(
+									commitScope,
+									async (child) => {
+										const committed = await this.#root.publications(child).commitReference(record, {
+											get revision() {
+												return gate.revision ?? 0;
+											},
+											signal: commitScope.signal,
+											validate: (origin) => {
+												requireOrigin(origin);
+												gate.beforeCommit?.();
+												return true;
+											},
 										});
-										return complete(current);
+										return complete(committed);
 									},
-									recover,
-								);
-							},
+									(failure) => {
+										if (gate.refresh && retry?.failure === failure) {
+											return retry;
+										}
+										throw errorCause(failure);
+									},
+								),
 							recover,
 						);
 					},
@@ -295,13 +285,13 @@ export class ReferenceAttachments {
 				return recover(error);
 			}
 		};
-		const attach = async (): Promise<ReferenceAttachmentRecord> => {
-			const attempt = await runAttachment();
+		const attach = async (scope: LockScope): Promise<ReferenceAttachmentRecord> => {
+			const attempt = await runAttachment(scope);
 			if (attempt.kind === "attach") {
 				return attempt;
 			}
-			if (this.#gate.refresh && (await this.#gate.refresh(attempt.origin, admission))) {
-				return attach();
+			if (this.#gate.refresh && (await this.#gate.refresh(attempt.origin, scope))) {
+				return attach(scope);
 			}
 			throw attempt.failure;
 		};
@@ -321,11 +311,11 @@ export class ReferenceAttachments {
 				owner: { kind: "operation", operation: input.operation },
 				ref: input.request.ref,
 			});
-			const manifest = await readReferenceManifest(this.#root, input.request.ref, referenceScope);
-			if (!manifest) {
+			const published = await this.#root.publications(referenceScope).publishedReference(input.request.ref);
+			if (!published) {
 				throw new StorageRecordError(
 					"reference attachment source",
-					new InputValidationError("Missing source manifest"),
+					new InputValidationError("Missing published source version"),
 				);
 			}
 			const bindingId = draftIdentifier("binding", `binding_${randomUUID()}`);
@@ -346,7 +336,7 @@ export class ReferenceAttachments {
 							draft: {
 								id: draftId,
 								directory: join(this.#root.paths.drafts, draftId, "files"),
-								entryFile: draftEntry(manifest.format),
+								entryFile: draftEntry(published.initialArtefact.format),
 								sourceVersion: input.request.ref,
 							},
 							feedback: {
@@ -373,12 +363,27 @@ export class ReferenceAttachments {
 		}
 	}
 
+	async #read(input: ReferenceAttachmentInput, scope: LockScope): Promise<StoredOperation | undefined> {
+		const record = await this.#root.publications(scope).read(input.operation);
+		if (record && isReferenceAttachment(record)) {
+			const { draft } = record.result.binding;
+			if (draft.directory !== join(this.#root.paths.drafts, draft.id, "files")) {
+				throw new StorageRecordError(
+					"reference attachment",
+					new InputValidationError("Reserved draft path disagrees with its store"),
+				);
+			}
+		}
+		return record;
+	}
+
 	async #requireRecord(
 		input: ReferenceAttachmentInput,
 		original: ReferenceAttachmentRecord,
 		operationConflict: () => ReferenceAttachmentConflictError,
+		scope: LockScope,
 	): Promise<ReferenceAttachmentRecord> {
-		const record = await this.#namespace.read(input.operation);
+		const record = await this.#read(input, scope);
 		if (!record) {
 			throw new PublicationOperationMissingError();
 		}
@@ -398,11 +403,12 @@ export class ReferenceAttachments {
 		input: ReferenceAttachmentInput,
 		record: ReferenceAttachmentRecord | undefined,
 		primary: unknown,
+		scope: LockScope,
 	): Promise<ReferenceAttachmentRecord | undefined> {
 		const failure = errorCause(primary);
 		let stored: StoredOperation | undefined = undefined;
 		try {
-			stored = await this.#namespace.read(input.operation);
+			stored = await this.#read(input, scope);
 		} catch (error) {
 			throw new ReferenceAttachmentRecoveryError(failure, error);
 		}
@@ -427,30 +433,21 @@ export class ReferenceAttachments {
 		use: (scope: LockScope) => Promise<Output>,
 		recover: (failure: unknown, allowRefresh?: boolean) => Promise<Output>,
 	): Promise<Output> {
-		const ancestor = await ManagedDirectory.admit(this.#root.path);
-		const locks = await ancestor.child("locks");
-		const before = await locks.file(basename(path));
-		const lock = await this.#root.locks.acquire(path, admission.signal ? { signal: admission.signal } : {});
+		const held = await acquireManagedLock(this.#root, path, admission.signal ? { signal: admission.signal } : {});
 		const [result] = await Promise.allSettled([
 			Promise.try(async () => {
-				await before?.();
-				const verify = await locks.file(basename(path));
-				if (!verify) {
-					throw new InputValidationError("Missing reference attachment lock");
-				}
-				const output = await lock.run(async (scope) => {
+				const output = await held.native.run(async (scope) => {
 					try {
 						return await use(scope);
 					} catch (error) {
 						return recover(error, true);
 					}
 				}, admission.signal);
-				await verify();
-				await locks.verify();
+				await held.verify();
 				return output;
 			}),
 		]);
-		const [released] = await Promise.allSettled([Promise.try(() => lock.close())]);
+		const [released] = await Promise.allSettled([Promise.try(() => held.native.close())]);
 		if (released.status === "rejected") {
 			const primary = result.status === "rejected" ? errorCause(result.reason) : errorCause(released.reason);
 			return recover(

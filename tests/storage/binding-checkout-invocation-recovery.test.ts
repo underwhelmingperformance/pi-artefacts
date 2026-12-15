@@ -1,29 +1,36 @@
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { readFile, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import { decodeBindingCheckoutRecord, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
-import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { hasFileErrorCode } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
+import {
+	checkoutSource,
+	CheckoutProtocol,
+	checkoutRecord,
+	observeCheckouts,
+	replaceCheckout,
+} from "./binding-checkout-fixtures.ts";
 import type { checkoutInput } from "./binding-checkout-fixtures.ts";
+import { createEvidence, corruptCreateRecord } from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
-type Target = "namespace" | "operation" | "binding";
+type Target = "namespace" | "operation";
 type Phase = "post-check" | "close";
 
-function hasTypedError(value: unknown, kind: "record" | "entry"): boolean {
+function isRecordError(value: unknown): boolean {
 	if (!Error.isError(value)) {
 		return false;
 	}
 	try {
-		return kind === "record" ? value instanceof StorageRecordError : value instanceof UnsafeStoreEntryError;
+		return value instanceof StorageRecordError;
 	} catch {
 		return false;
 	}
@@ -67,13 +74,7 @@ function afterProofLocks(
 		({
 			namespace: path === join(root.paths.locks, "operations.lock"),
 			operation: path === root.operationPaths(operation).lock,
-			binding: path.includes("/binding-"),
 		})[target];
-	const hideEvidence = async () => {
-		const { record } = root.operationPaths(operation);
-		await rename(record, `${record}.proved`);
-		await mkdir(record);
-	};
 	const locks: KernelLockProvider = {
 		probe: (path) => root.locks.probe(path),
 		acquire: async (path, options) => {
@@ -89,7 +90,7 @@ function afterProofLocks(
 							state.heldPath = `${path}.owned`;
 							await rename(path, state.heldPath);
 							await writeFile(path, "", { mode: 0o600 });
-							await hideEvidence();
+							corruptCreateRecord(root, operation);
 						}
 						return output;
 					}, signal),
@@ -103,7 +104,7 @@ function afterProofLocks(
 						await lock.close();
 						closed.push(path);
 						if (phase === "close") {
-							await hideEvidence();
+							corruptCreateRecord(root, operation);
 							await stat(join(root.path, "missing-native-close"));
 						}
 						return;
@@ -132,7 +133,7 @@ function afterProofLocks(
 
 async function priorRecoveryFailure(root: StoreRoot, input: ReturnType<typeof checkoutInput>): Promise<AggregateError> {
 	const { operation } = ownBindingCheckout(input, root.identity.storageId);
-	const { record } = root.operationPaths(operation);
+	const record = await checkoutRecord(root, input);
 	const admitted = await StoreRoot.open(root.path, {
 		locks: {
 			probe: (path) => root.locks.probe(path),
@@ -144,8 +145,7 @@ async function priorRecoveryFailure(root: StoreRoot, input: ReturnType<typeof ch
 			},
 		},
 	});
-	await rename(record, `${record}.original`);
-	await mkdir(record);
+	corruptCreateRecord(root, operation);
 	try {
 		return await failureOf(
 			admitted.run((scope) =>
@@ -159,8 +159,7 @@ async function priorRecoveryFailure(root: StoreRoot, input: ReturnType<typeof ch
 			),
 		);
 	} finally {
-		await rm(record, { recursive: true });
-		await rename(`${record}.original`, record);
+		replaceCheckout(root, record);
 		await admitted.close();
 	}
 }
@@ -204,35 +203,7 @@ function throwingNamespaceLocks(root: StoreRoot, failure: Readonly<Error>): Kern
 	};
 }
 
-function instrumentReads(path: string) {
-	const { open } = nodeAtomicFileIo;
-	let reads = 0;
-	const instrument = vi.spyOn(nodeAtomicFileIo, "open").mockImplementation((candidate, flags, mode) => {
-		if (candidate === path) {
-			reads += 1;
-		}
-		return open(candidate, flags, mode);
-	});
-	return {
-		reads: () => reads,
-		restore: () => {
-			instrument.mockRestore();
-		},
-	};
-}
-
-function nativeCommit(root: StoreRoot, proof: "recovered" | "committed") {
-	const commits = {
-		recovered: (from: string, to: string) => {
-			nodeAtomicMetadataIo.rename(from, to);
-			nodeAtomicMetadataIo.lstat(join(root.path, "missing-native-after-commit"));
-		},
-		committed: nodeAtomicMetadataIo.rename,
-	};
-	return commits[proof];
-}
-
-const cases = (["namespace", "operation", "binding"] as const).flatMap((target) =>
+const cases = (["namespace", "operation"] as const).flatMap((target) =>
 	(["post-check", "close"] as const).flatMap((phase) =>
 		(["recovered", "committed"] as const).map((proof) => ({ target, phase, proof })),
 	),
@@ -248,11 +219,15 @@ describe("binding checkout invocation-local recovery", () => {
 				const gate = new CheckoutProtocol(source.binding);
 				const control = afterProofLocks(root, operation, target, phase, () => gate.consumed.length > 0);
 				const admitted = await StoreRoot.open(root.path, { locks: control.locks });
-				const pending = admitted.run((scope) =>
-					new BindingCheckouts(admitted, gate, {
-						rename: nativeCommit(root, proof),
-					}).checkout(source.input, scope),
-				);
+				observeCheckouts(admitted, {
+					afterCommit: {
+						recovered: () => {
+							nodeAtomicMetadataIo.lstat(join(root.path, "missing-native-after-commit"));
+						},
+						committed: () => {},
+					}[proof],
+				});
+				const pending = admitted.run((scope) => new BindingCheckouts(admitted, gate).checkout(source.input, scope));
 				let settled = false;
 				void pending.then(
 					() => {
@@ -272,16 +247,15 @@ describe("binding checkout invocation-local recovery", () => {
 						consumed: gate.consumed.length,
 					}).toStrictEqual({ settled: false, held: "held", consumed: 1 });
 					const first = structuredClone(gate.consumed);
+					const record = await checkoutRecord(root, source.input);
 					control.release();
 					const returned = await pending;
 					expect(returned.result).toStrictEqual(first[0]?.result);
 					expect({
 						consumed: gate.consumed,
 						released: await root.locks.probe(control.heldPath()),
-						closed: control.closed.filter((path) => /\/(?:operations|operation-|binding-)/u.test(path)).length,
-					}).toStrictEqual({ consumed: first, released: "free", closed: 4 });
-					const raw: unknown = JSON.parse(await readFile(`${root.operationPaths(operation).record}.proved`, "utf8"));
-					const record = decodeBindingCheckoutRecord(raw, operation);
+						closed: control.closed.filter((path) => /\/(?:operations|operation-)/u.test(path)).length,
+					}).toStrictEqual({ consumed: first, released: "free", closed: 3 });
 					expect({ state: record.state, result: record.result, returned }).toStrictEqual({
 						state: "committed",
 						result: first[0]?.result,
@@ -303,14 +277,14 @@ describe("binding checkout invocation-local recovery", () => {
 				new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 			);
 			const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
-			const before = await readFile(root.operationPaths(operation).record, "utf8");
+			const before = createEvidence(root, operation);
 			await writeFile(join(committed.result.binding.draft.directory, "index.html"), "dirty committed clone");
 			const prior = await priorRecoveryFailure(root, source.input);
 			const causes: readonly unknown[] = prior.errors;
 			expect({
 				primaryFirst: causes[0] === prior.cause,
 				nativePrimary: hasFileErrorCode(prior.cause, "ENOENT"),
-				secondary: hasTypedError(causes[1], "entry"),
+				secondary: isRecordError(causes[1]),
 				count: causes.length,
 			}).toStrictEqual({ primaryFirst: true, nativePrimary: true, secondary: true, count: 2 });
 			const admitted = await StoreRoot.open(root.path, { locks: throwingNamespaceLocks(root, prior) });
@@ -321,7 +295,7 @@ describe("binding checkout invocation-local recovery", () => {
 					admitted.run((scope) => new BindingCheckouts(admitted, gate).checkout(source.input, scope)),
 				).resolves.toStrictEqual(committed);
 				expect({
-					stored: await readFile(root.operationPaths(operation).record, "utf8"),
+					stored: createEvidence(root, operation),
 					dirty: await readFile(join(committed.result.binding.draft.directory, "index.html"), "utf8"),
 					consumed: gate.consumed,
 				}).toStrictEqual({ stored: before, dirty: "dirty committed clone", consumed: [] });
@@ -338,12 +312,17 @@ describe("binding checkout invocation-local recovery", () => {
 				new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 			);
 			const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
-			const path = root.operationPaths(operation).record;
-			await writeFile(path, "{");
-			const instrument = instrumentReads(path);
+			corruptCreateRecord(root, operation);
+			const before = createEvidence(root, operation);
+			let reads = 0;
 			const control = closeFailureLocks(root);
 			const admitted = await StoreRoot.open(root.path, { locks: control.locks });
 			try {
+				observeCheckouts(admitted, {
+					beforeRead: () => {
+						reads++;
+					},
+				});
 				const failure = await failureOf(
 					admitted.run((scope) =>
 						new BindingCheckouts(admitted, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
@@ -353,17 +332,17 @@ describe("binding checkout invocation-local recovery", () => {
 				const primary = asAggregate(errors[0]);
 				const recoveryCauses: readonly unknown[] = primary.errors;
 				expect({
-					reads: instrument.reads(),
+					reads,
 					primaryFirst: failure.cause === primary,
 					cleanup: errors[1] === control.nativeFailures[0],
 					count: errors.length,
 					innerPrimaryFirst: primary.cause === recoveryCauses[0],
-					recoveryPrimary: hasTypedError(recoveryCauses[0], "record"),
-					recoverySecondary: hasTypedError(recoveryCauses[1], "record"),
+					recoveryPrimary: isRecordError(recoveryCauses[0]),
+					recoverySecondary: isRecordError(recoveryCauses[1]),
 					innerCount: recoveryCauses.length,
 					closed: control.closed,
 					free: await root.locks.probe(join(root.paths.locks, "operations.lock")),
-					stored: await readFile(path, "utf8"),
+					stored: createEvidence(root, operation),
 				}).toStrictEqual({
 					reads: 2,
 					primaryFirst: true,
@@ -375,10 +354,9 @@ describe("binding checkout invocation-local recovery", () => {
 					innerCount: 2,
 					closed: [join(root.paths.locks, "operations.lock")],
 					free: "free",
-					stored: "{",
+					stored: before,
 				});
 			} finally {
-				instrument.restore();
 				await admitted.close();
 			}
 		});

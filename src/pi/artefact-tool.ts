@@ -22,7 +22,7 @@ import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
 import { DraftDirectoryLimitError, DraftSourceChangedError } from "../domain/draft.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
-import { PublicationConflictError, PublicationFailedError, PublicationLimitError } from "../domain/publication.ts";
+import { PublicationConflictError, PublicationFailedError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { ReferenceLimitError } from "../domain/retained-reference.ts";
 import {
@@ -34,7 +34,7 @@ import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError, LockTimeoutError, StorageIoError } from "../storage/errors.ts";
-import { PublicationOperationLimitError, PublicationOperationMissingError } from "../storage/publication-namespace.ts";
+import { PublicationOperationMissingError } from "../storage/publication-namespace.ts";
 import { PublishedReferenceMissingError } from "../storage/retained-reference-metadata.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
 import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
@@ -123,18 +123,9 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 	if (error instanceof InputValidationError) {
 		return { code: "invalid_input", message: "Invalid artefact tool input.", retryable: false, ...identity };
 	}
-	if (error instanceof PublicationLimitError) {
-		return {
-			code: "limit_exceeded",
-			message: "Artefact has reached its published version limit.",
-			retryable: false,
-			...identity,
-		};
-	}
 	if (
 		error instanceof InputLimitError ||
 		error instanceof DraftDirectoryLimitError ||
-		error instanceof PublicationOperationLimitError ||
 		error instanceof ReferenceLimitError
 	) {
 		return { code: "limit_exceeded", message: "Artefact operation exceeds a limit.", retryable: false, ...identity };

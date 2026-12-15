@@ -6,13 +6,14 @@ import { constants } from "node:fs";
 import { link, mkdir, readFile, readdir, readlink, rename, rmdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import pMap from "p-map";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { Scope } from "../../src/api/types.ts";
 import { captureCleanupDigest, decodeCaptureCleanupRecord } from "../../src/domain/capture-cleanup.ts";
 import type { CaptureCleanupPlan } from "../../src/domain/capture-cleanup.ts";
-import { ownCopyAttachment } from "../../src/domain/copy-attachment.ts";
+import { CopyAttachmentConflictError, ownCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { FILE_PATH_LIMITS } from "../../src/domain/file-path.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
@@ -31,9 +32,14 @@ import {
 } from "../../src/storage/capture-cleanup-birth-time.ts";
 import { nodeCaptureCleanupTreeIo } from "../../src/storage/capture-cleanup-tree.ts";
 import type { CaptureCleanupTreeIo } from "../../src/storage/capture-cleanup-tree.ts";
-import { CaptureCleanup, CaptureCleanupConflictError } from "../../src/storage/capture-cleanup.ts";
+import {
+	CaptureCleanup,
+	CaptureCleanupConflictError,
+	CaptureCleanupRecordLimitError,
+} from "../../src/storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../../src/storage/capture-cleanup.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
+import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { errorCause, LockCancelledError } from "../../src/storage/errors.ts";
 import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -41,19 +47,17 @@ import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	PublicationNamespace,
-	PublicationOperationLimitError,
 	PublicationPartialOperationError,
 } from "../../src/storage/publication-namespace.ts";
-import { PublicationCursorError } from "../../src/storage/publication-pages.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { withClosedHandle } from "../../src/storage/sealed-tree-io.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { createTestProcess } from "../harness/process.ts";
-import { draftTree } from "./binding-create-fixtures.ts";
-import { draftCopyGate, draftCopyRecord, draftCopyRecordIo, draftCopySource } from "./draft-copy-fixtures.ts";
-import type { DraftCopyInput } from "./draft-copy-fixtures.ts";
+import { removeAttachment, replaceAttachment } from "./attachment-evidence.ts";
+import { createEvidence, draftTree } from "./binding-create-fixtures.ts";
+import { draftCopyGate, draftCopyRecord, draftCopySource } from "./draft-copy-fixtures.ts";
 import { pendingLockDelay } from "./kernel-lock-io-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { attachmentInput, attachmentSource } from "./reference-attachment-fixtures.ts";
@@ -70,8 +74,8 @@ async function seedRetiredCopy(root: StoreRoot, extraAsset?: string) {
 	const copy = await draftCopyRecord(root, input);
 	const target = copy.operation;
 	const operation = { ...target, operationId: newOperationId() };
-	const { capture, record } = root.operationPaths(target);
-	return { input, original, gate, copies, copied, copy, candidate: { operation, target }, capture, record };
+	const { capture } = root.operationPaths(target);
+	return { input, original, gate, copies, copied, copy, candidate: { operation, target }, capture };
 }
 
 async function retiredCopy(root: StoreRoot, extraAsset?: string) {
@@ -106,20 +110,6 @@ function cleanupCompletionPath(root: StoreRoot, operation: OperationKey): string
 
 function unexpectedConfirmation(): never {
 	throw new Error("Cleanup must not ask for confirmation");
-}
-
-function pauseCopyCommit(
-	root: StoreRoot,
-	input: DraftCopyInput,
-	enter: () => void,
-	release: Promise<void>,
-): AtomicFileIo {
-	return draftCopyRecordIo(root, input, async (phase) => {
-		if (phase === "committed") {
-			enter();
-			await release;
-		}
-	});
 }
 
 type CancellationPhase = "confirmation" | "staging" | "commit";
@@ -160,7 +150,7 @@ function cleanupOutcome(outcome: Readonly<PromiseSettledResult<CaptureCleanupOut
 
 async function cleanupDeletion(root: StoreRoot, plan: CaptureCleanupPlan): Promise<"pending" | "complete" | undefined> {
 	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-	const record = await namespace.read(plan.operation);
+	const record = await root.run((scope) => namespace.read(plan.operation, scope));
 	if (!record) {
 		return undefined;
 	}
@@ -360,13 +350,41 @@ function pauseJournalRead(shouldPause: (path: string) => boolean) {
 	return { entered: entered.promise, release: release.resolve, laterReads, closed: () => closed, io };
 }
 
-function pauseNamespaceJournal(excluded: ReadonlySet<string>) {
-	return pauseJournalRead((path) => !excluded.has(path));
-}
-
-function pauseLockedTargetRead(target: string) {
+function pauseLockedTargetRead(root: StoreRoot, target: OperationKey) {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const laterReads: string[] = [];
 	let targetReads = 0;
-	return pauseJournalRead((path) => path === target && ++targetReads === 2);
+	let drained = false;
+	const publications = root.publications.bind(root);
+	const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const queries = publications(scope);
+		const read = queries.read.bind(queries);
+		queries.read = async (operation) => {
+			const record = await read(operation);
+			if (operationKeyDigest(operation) === operationKeyDigest(target) && ++targetReads === 2) {
+				entered.resolve();
+				await release.promise;
+				drained = true;
+			}
+			return record;
+		};
+		return queries;
+	});
+	onTestFinished(() => {
+		spy.mockRestore();
+	});
+	const io: AtomicFileIo = {
+		...nodeAtomicFileIo,
+		open: async (path, flags, mode) => {
+			const handle = await nodeAtomicFileIo.open(path, flags, mode);
+			if (drained) {
+				laterReads.push(path);
+			}
+			return handle;
+		},
+	};
+	return { entered: entered.promise, release: release.resolve, laterReads, drained: () => drained, io };
 }
 
 function controlCleanupTargetWait(root: StoreRoot, targetPath: string) {
@@ -533,7 +551,6 @@ function failIntentRollback(
 		}
 	};
 	const cleanup = new CaptureCleanup(root, {
-		operationLimits: capacityForOneCleanup,
 		rename: (from) => {
 			assert.ok(typeof from === "string");
 			attempted.stage = from;
@@ -579,7 +596,6 @@ function failIntentAndHeadProof(root: StoreRoot, record: string) {
 	const fault: { stage?: string } = {};
 	let unreadable = false;
 	const cleanup = new CaptureCleanup(root, {
-		operationLimits: capacityForOneCleanup,
 		recordIo: {
 			...nodeAtomicFileIo,
 			lstat: (path) => {
@@ -686,8 +702,6 @@ async function reuseCleanupStage(
 }
 
 function viewCatalogue(root: StoreRoot) {
-	const limits = DEFAULT_PUBLICATION_OPERATION_LIMITS;
-	const namespace = new PublicationNamespace(root, limits);
 	return root.run(async (admission) => {
 		const lock = await root.locks.acquire(join(root.paths.locks, "operations.lock"));
 		try {
@@ -695,8 +709,6 @@ function viewCatalogue(root: StoreRoot) {
 				(scope) =>
 					readCatalogue(
 						root,
-						namespace,
-						limits,
 						new CataloguePage(
 							root.identity.storageId,
 							{ sessionId: "copied-session", workspaceId: "copied-workspace" },
@@ -712,24 +724,12 @@ function viewCatalogue(root: StoreRoot) {
 	});
 }
 
-// Source CREATE, retired COPY and cleanup, with one shared staging slot.
-const capacityForOneCleanup = { ...DEFAULT_PUBLICATION_OPERATION_LIMITS, entries: 7 };
-
-async function crashOwner(
-	root: StoreRoot,
-	plan: CaptureCleanupPlan,
-	phase: string,
-	entries = capacityForOneCleanup.entries,
-): Promise<unknown> {
+async function crashOwner(root: StoreRoot, plan: CaptureCleanupPlan, phase: string): Promise<unknown> {
 	const child = createTestProcess(() =>
-		fork(
-			new URL("capture-cleanup-owner.ts", import.meta.url),
-			[root.path, JSON.stringify(plan), phase, String(entries)],
-			{
-				execArgv: [],
-				stdio: ["ignore", "ignore", "inherit", "ipc"],
-			},
-		),
+		fork(new URL("capture-cleanup-owner.ts", import.meta.url), [root.path, JSON.stringify(plan), phase], {
+			execArgv: [],
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+		}),
 	);
 	const message: Promise<readonly unknown[]> = once(child, "message");
 	const exited: Promise<readonly unknown[]> = once(child, "exit");
@@ -743,13 +743,22 @@ async function crashOwner(
 	}
 }
 
+async function fillOperationDirectory(root: StoreRoot): Promise<void> {
+	const existing = await readdir(root.paths.operations);
+	await pMap(
+		Array.from({ length: 4096 - existing.length }, (_, index) => `${index.toString(16).padStart(64, "0")}.capture`),
+		(name) => mkdir(join(root.paths.operations, name), { mode: 0o700 }),
+		{ concurrency: 8, stopOnError: false },
+	);
+}
+
 async function crashAfterIntent(root: StoreRoot, plan: CaptureCleanupPlan): Promise<void> {
 	assert.deepStrictEqual(await crashOwner(root, plan, "after-intent"), { phase: "after-intent" });
 }
 
 async function pendingCleanupRecord(root: StoreRoot, operation: OperationKey) {
 	const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-	const pending = await namespace.read(operation);
+	const pending = await root.run((scope) => namespace.read(operation, scope));
 	assert.ok(pending?.kind === "capture-cleanup" && pending.deletion === "pending");
 	return pending;
 }
@@ -832,6 +841,12 @@ async function completeCleanup(root: StoreRoot, plan: CaptureCleanupPlan): Promi
 	});
 }
 
+async function seedUnrelatedCleanup(root: StoreRoot) {
+	const other = await seedRetiredCopy(root);
+	const plan = await new CaptureCleanup(root).plan(other.candidate);
+	await completeCleanup(root, plan);
+}
+
 async function leaveCleanupPending(root: StoreRoot, plan: CaptureCleanupPlan): Promise<void> {
 	const { record } = root.operationPaths(plan.operation);
 	const reserve = cleanupCompletionPath(root, plan.operation);
@@ -851,9 +866,9 @@ function denyJournalRead(journal: string, failure: Readonly<Error>): AtomicFileI
 	};
 }
 
-async function crashBeforeIntent(root: StoreRoot, plan: CaptureCleanupPlan, entries?: number): Promise<string> {
+async function crashBeforeIntent(root: StoreRoot, plan: CaptureCleanupPlan): Promise<string> {
 	const before = new Set(await readdir(root.paths.operations));
-	assert.deepStrictEqual(await crashOwner(root, plan, "before-intent", entries), { phase: "before-intent" });
+	assert.deepStrictEqual(await crashOwner(root, plan, "before-intent"), { phase: "before-intent" });
 	const names = await readdir(root.paths.operations);
 	const reserved = basename(cleanupCompletionPath(root, plan.operation));
 	const added = names.filter((name) => !before.has(name) && name !== reserved);
@@ -863,11 +878,25 @@ async function crashBeforeIntent(root: StoreRoot, plan: CaptureCleanupPlan, entr
 }
 
 describe("retired COPY capture cleanup", () => {
+	it("reports a conflict when a new copy reuses a completed cleanup ID", async () => {
+		await withReferenceStore(async (root) => {
+			const { copies, input, candidate } = await retiredCopy(root);
+			const plan = await new CaptureCleanup(root).plan(candidate);
+			await completeCleanup(root, plan);
+			const reused = { ...input, operationId: plan.operation.operationId };
+			await expect(root.run((scope) => copies.attachDraft(reused, scope))).rejects.toStrictEqual(
+				new CopyAttachmentConflictError("operation"),
+			);
+			await completeCleanup(root, plan);
+		});
+	});
+
 	it("confirms the exact retired capture without holding fences and preserves COPY replay and edits", async () => {
 		await withReferenceStore(async (root) => {
-			const { input, original, gate, copies, copied, copy, candidate, capture, record } = await retiredCopy(root);
+			const { input, original, gate, copies, copied, copy, candidate, capture } = await retiredCopy(root);
 			const cleanup = new CaptureCleanup(root);
-			const before = await readFile(record);
+			const before = createEvidence(root, copy.operation);
+			assert.ok(before);
 			const seal = await readFile(join(capture, "sealed.json"));
 			const destination = join(copied.binding.draft.directory, copied.binding.draft.entryFile);
 			const source = join(original.binding.draft.directory, original.binding.draft.entryFile);
@@ -900,7 +929,7 @@ describe("retired COPY capture cleanup", () => {
 				confirmed,
 				capture: await readdir(capture),
 				seal: await readFile(join(capture, "sealed.json")),
-				record: await readFile(record),
+				record: createEvidence(root, copy.operation),
 				destination: await readFile(destination, "utf8"),
 				source: await readFile(source),
 				copyReplay: await root.run((scope) => copies.attachDraft(input, scope)),
@@ -920,7 +949,7 @@ describe("retired COPY capture cleanup", () => {
 
 	it("attributes only canonical cleanup journal bytes to the checked COPY birth and leaves missing provenance unassigned", async () => {
 		await withReferenceStore(async (root) => {
-			const { candidate, copy, input, record } = await retiredCopy(root);
+			const { candidate, copy, input } = await retiredCopy(root);
 			const { workspaceId: sourceWorkspace } = input.request.source.birthOwner;
 			const service = new AuthoringService(root);
 			const context = {
@@ -960,7 +989,9 @@ describe("retired COPY capture cleanup", () => {
 				workspace: { ...workspace, checkedOperationJournalBytes: workspace.checkedOperationJournalBytes + bytes },
 				other: otherWorkspace,
 			});
-			const copyText = await readFile(record);
+			const copyText = createEvidence(root, copy.operation)?.["receipt"];
+			assert.ok(typeof copyText === "string");
+			const copyBytes = Buffer.byteLength(copyText);
 			const inventory = async () => ({
 				list: await service.list(context, { scope: "global" }),
 				gallery: await service.readGallery(context, { scope: "global", query: "" }),
@@ -971,14 +1002,14 @@ describe("retired COPY capture cleanup", () => {
 			const digest = captureCleanupDigest(intent, copyDigest, intent.proof);
 			const conflict = new StorageRecordError(
 				"catalogue operation",
-				new InputValidationError("Capture cleanup target disagrees with its COPY journal"),
+				new InputValidationError("Capture cleanup target disagrees with its COPY receipt"),
 			);
 			await writeFile(paths.record, JSON.stringify({ ...intent, copyDigest, digest }));
 			const mismatched = { usage: await Promise.allSettled([usage("global")]), inventory: await inventory() };
 			await writeFile(paths.record, completeText);
-			await writeFile(record, JSON.stringify({ ...copy, state: "reserved" }));
+			replaceAttachment(root, copy.operation, { ...copy, state: "reserved" });
 			const reserved = { usage: await Promise.allSettled([usage("global")]), inventory: await inventory() };
-			await unlink(record);
+			removeAttachment(root, copy.operation);
 			expect({
 				mismatched,
 				reserved: reserved.usage,
@@ -992,16 +1023,16 @@ describe("retired COPY capture cleanup", () => {
 				inventoryWithoutTarget: reserved.inventory,
 				global: {
 					...before,
-					checkedOperationJournalBytes: before.checkedOperationJournalBytes - copyText.length + bytes,
+					checkedOperationJournalBytes: before.checkedOperationJournalBytes - copyBytes + bytes,
 					unassignedOperationJournalBytes: bytes,
 				},
 				workspace: {
 					...workspace,
-					checkedOperationJournalBytes: workspace.checkedOperationJournalBytes - copyText.length,
+					checkedOperationJournalBytes: workspace.checkedOperationJournalBytes - copyBytes,
 				},
 				session: {
 					...session,
-					checkedOperationJournalBytes: session.checkedOperationJournalBytes - copyText.length + bytes,
+					checkedOperationJournalBytes: session.checkedOperationJournalBytes - copyBytes + bytes,
 				},
 			});
 		});
@@ -1034,25 +1065,52 @@ describe("retired COPY capture cleanup", () => {
 			await expect(service.publishedContentUsage(context, { scope: "global" })).rejects.toStrictEqual(
 				new StorageRecordError(
 					"catalogue operation",
-					new InputValidationError("Capture cleanup root disagrees with its store"),
+					new InputValidationError("Invalid cleanup root or duplicate target"),
 				),
 			);
 			await expect(inventory()).resolves.toStrictEqual(passive);
 		});
 	});
 
+	it("rejects a cleanup receipt that targets another cleanup during usage inspection", async () => {
+		await withReferenceStore(async (root) => {
+			const { candidate, copy } = await retiredCopy(root);
+			const plan = await new CaptureCleanup(root).plan(candidate);
+			await completeCleanup(root, plan);
+			const path = root.operationPaths(plan.operation).record;
+			const raw = await readFile(path, "utf8");
+			const original = decodeCaptureCleanupRecord(JSON.parse(raw), plan.operation, root.fileLimits);
+			const operation = { ...plan.operation, operationId: newOperationId() };
+			const invalid = { ...original, operation, target: plan.operation };
+			const digest = captureCleanupDigest(invalid, original.copyDigest, original.proof);
+			await writeFile(root.operationPaths(operation).record, JSON.stringify({ ...invalid, digest }), { mode: 0o600 });
+			const context = { ...copy.result.initialArtefact, signal: new AbortController().signal };
+			await expect(
+				new AuthoringService(root).publishedContentUsage(context, { scope: "global" }),
+			).rejects.toStrictEqual(
+				new StorageRecordError("catalogue operation", new InputValidationError("Expected a COPY receipt for cleanup")),
+			);
+		});
+	});
+
 	it.each([
-		["present", () => Promise.resolve(), () => 0],
-		["missing", unlink, (bytes: number) => bytes],
+		[
+			"present",
+			(root: StoreRoot, operation: OperationKey) => {
+				assert.ok(createEvidence(root, operation));
+			},
+			() => 0,
+		],
+		["missing", removeAttachment, (bytes: number) => bytes],
 	] as const)(
-		"rejects duplicate cleanup target digests only for usage when the COPY journal is %s",
+		"rejects duplicate cleanup target digests only for usage when the COPY receipt is %s",
 		async (_target, prepare, unassigned) => {
 			await withReferenceStore(async (root) => {
-				const { candidate, copy, record } = await retiredCopy(root);
+				const { candidate, copy } = await retiredCopy(root);
 				const cleanup = new CaptureCleanup(root);
 				const plan = await cleanup.plan(candidate);
 				await crashAfterIntent(root, plan);
-				await prepare(record);
+				prepare(root, copy.operation);
 				const original = await pendingCleanupRecord(root, plan.operation);
 				const context = { ...copy.result.initialArtefact, signal: new AbortController().signal };
 				const service = new AuthoringService(root);
@@ -1072,7 +1130,10 @@ describe("retired COPY capture cleanup", () => {
 					mode: 0o600,
 				});
 				await expect(service.publishedContentUsage(context, { scope: "global" })).rejects.toStrictEqual(
-					new StorageRecordError("catalogue operation", new InputValidationError("Duplicate capture cleanup target")),
+					new StorageRecordError(
+						"catalogue operation",
+						new InputValidationError("Invalid cleanup root or duplicate target"),
+					),
 				);
 				await expect(inventory()).resolves.toStrictEqual(passive);
 			});
@@ -1097,11 +1158,9 @@ describe("retired COPY capture cleanup", () => {
 			const context = { ...copy.result.initialArtefact, signal: new AbortController().signal };
 			const usage = await service.publishedContentUsage(context, { scope: "global" });
 			const plan = await new CaptureCleanup(root).plan(candidate);
-			// Four canonical operations and one cleanup, with one shared staging slot.
-			const entries = 11;
 			const payload = await captureState(capture);
 			const names = await readdir(root.paths.operations);
-			await expect(crashOwner(root, plan, "after-reserve", entries)).resolves.toStrictEqual({ phase: "after-reserve" });
+			await expect(crashOwner(root, plan, "after-reserve")).resolves.toStrictEqual({ phase: "after-reserve" });
 			await expect(list(filter)).resolves.toStrictEqual(remaining);
 			const reserve = cleanupCompletionPath(root, plan.operation);
 			const paths = root.operationPaths(plan.operation);
@@ -1121,30 +1180,29 @@ describe("retired COPY capture cleanup", () => {
 				payload,
 				pathBytes: Buffer.byteLength(paths.capture),
 			});
-			const namespace = (limit: number) =>
-				new PublicationNamespace(root, { ...DEFAULT_PUBLICATION_OPERATION_LIMITS, entries: limit });
+			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
 			const other = { ...plan.operation, operationId: newOperationId() };
+			const admit = (operation: OperationKey) =>
+				root.run((scope) => namespace.admit(operation, scope, () => new CopyAttachmentConflictError("operation")));
 			expect({
 				admission: await Promise.allSettled([
-					namespace(entries + 2).admit(plan.operation),
-					namespace(entries + 1).admit(other),
-					namespace(entries + 2).admit(other),
+					admit(plan.operation),
+					admit(other),
 					new CaptureCleanup(root).apply(plan, () => plan.digest),
 				]),
 				reserve: await readFile(reserve),
 			}).toStrictEqual({
 				admission: [
 					{ status: "rejected", reason: new PublicationPartialOperationError() },
-					{ status: "rejected", reason: new PublicationOperationLimitError("entries", entries + 1) },
 					{ status: "fulfilled", value: undefined },
 					{ status: "rejected", reason: new PublicationPartialOperationError() },
 				],
 				reserve: Buffer.alloc(0),
 			});
 			await writeFile(paths.capture, "", { mode: 0o600, flag: "wx" });
-			await expect(Promise.allSettled([list(filter), namespace(entries + 2).admit(other)])).resolves.toStrictEqual([
-				{ status: "rejected", reason: new PublicationCursorError() },
-				{ status: "rejected", reason: new PublicationOperationLimitError("entries", entries + 2) },
+			await expect(Promise.allSettled([list(filter), admit(other)])).resolves.toStrictEqual([
+				{ status: "fulfilled", value: remaining },
+				{ status: "fulfilled", value: undefined },
 			]);
 		});
 	});
@@ -1166,10 +1224,9 @@ describe("retired COPY capture cleanup", () => {
 			const remaining = await list(filter);
 			const cleanup = new CaptureCleanup(root);
 			const plan = await cleanup.plan(candidate);
-			const { entries } = DEFAULT_PUBLICATION_OPERATION_LIMITS;
-			await expect(crashOwner(root, plan, "before-intent", entries)).resolves.toStrictEqual({ phase: "before-intent" });
+			await expect(crashOwner(root, plan, "before-intent")).resolves.toStrictEqual({ phase: "before-intent" });
 			const staged = await list(filter);
-			await expect(crashOwner(root, plan, "after-intent", entries)).resolves.toStrictEqual({ phase: "after-intent" });
+			await expect(crashOwner(root, plan, "after-intent")).resolves.toStrictEqual({ phase: "after-intent" });
 			const pending = await list(filter);
 			await expect(cleanup.apply(plan, unexpectedConfirmation)).resolves.toStrictEqual({
 				receipt: { ...plan, deletion: "complete" },
@@ -1180,7 +1237,7 @@ describe("retired COPY capture cleanup", () => {
 				complete: remaining,
 			});
 			await writeFile(join(root.paths.operations, ".atomic-unrelated.tmp"), "");
-			await expect(list(filter)).rejects.toStrictEqual(new PublicationCursorError());
+			await expect(list(filter)).resolves.toStrictEqual(remaining);
 		});
 	});
 
@@ -1237,7 +1294,7 @@ describe("retired COPY capture cleanup", () => {
 			).rejects.toStrictEqual(new CaptureCleanupConflictError("plan"));
 			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
 			expect({
-				operation: await namespace.read(candidate.operation),
+				operation: await root.run((scope) => namespace.read(candidate.operation, scope)),
 				replacement: await readFile(path),
 				original: await readFile(moved),
 			}).toStrictEqual({ operation: undefined, replacement: contents, original: contents });
@@ -1368,7 +1425,16 @@ describe("retired COPY capture cleanup", () => {
 			const entered = Promise.withResolvers<void>();
 			const go = Promise.withResolvers<void>();
 			const copy = new CopyAttachments(root, draftCopyGate(), {
-				recordIo: pauseCopyCommit(root, input, entered.resolve, go.promise),
+				drafts: {
+					sourceIo: {
+						...nodeDraftSourceIo,
+						openRead: async (path) => {
+							entered.resolve();
+							await go.promise;
+							return nodeDraftSourceIo.openRead(path);
+						},
+					},
+				},
 			});
 			const committed = root.run((scope) => copy.attachDraft(input, scope));
 			void Promise.allSettled([committed]);
@@ -1433,7 +1499,7 @@ describe("retired COPY capture cleanup", () => {
 			const { record: path } = root.operationPaths(plan.operation);
 			const reserve = cleanupCompletionPath(root, plan.operation);
 			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-			const record = await namespace.read(plan.operation);
+			const record = await root.run((scope) => namespace.read(plan.operation, scope));
 			assert.ok(record?.kind === "capture-cleanup");
 			assert.strictEqual(record.deletion, "pending");
 			const { completionStage, ...unbound } = record;
@@ -1557,7 +1623,7 @@ describe("retired COPY capture cleanup", () => {
 			const plan = await cleanup.plan(candidate);
 			await cleanup.apply(plan, (proposal) => proposal.digest);
 			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-			const record = await namespace.read(plan.operation);
+			const record = await root.run((scope) => namespace.read(plan.operation, scope));
 			assert.ok(record?.kind === "capture-cleanup");
 			const before = await draftTree(capture);
 			await writeFile(
@@ -1571,21 +1637,20 @@ describe("retired COPY capture cleanup", () => {
 
 	it("fails closed on malformed, altered or unsealed evidence without installing approval", async () => {
 		await withReferenceStore(async (root) => {
-			const { candidate, capture, record } = await retiredCopy(root);
+			const { candidate, capture, copy } = await retiredCopy(root);
 			const cleanup = new CaptureCleanup(root);
 			const seal = join(capture, "sealed.json");
 			const moved = join(root.paths.temporary, "seal");
 			await rename(seal, moved);
 			await expect(cleanup.plan(candidate)).rejects.toBeInstanceOf(TreeVerificationError);
 			await rename(moved, seal);
-			const original = await readFile(record);
-			await writeFile(record, "{}", { mode: 0o600 });
+			replaceAttachment(root, copy.operation, { ...copy, requestDigest: "invalid" });
 			await expect(cleanup.plan(candidate)).rejects.toMatchObject({ name: "StorageRecordError" });
-			await writeFile(record, original);
+			replaceAttachment(root, copy.operation, copy);
 			await writeFile(join(capture, "files", "index.html"), "changed bytes");
 			await expect(cleanup.plan(candidate)).rejects.toBeInstanceOf(TreeVerificationError);
 			const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-			await expect(namespace.read(candidate.operation)).resolves.toBeUndefined();
+			await expect(root.run((scope) => namespace.read(candidate.operation, scope))).resolves.toBeUndefined();
 		});
 	});
 
@@ -1648,7 +1713,7 @@ describe("retired COPY capture cleanup", () => {
 					go.resolve();
 					await Promise.race([queued, losingFinished]);
 					const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-					const operation = await namespace.read(candidate.operation);
+					const operation = await root.run((scope) => namespace.read(candidate.operation, scope));
 					assert.ok(operation?.kind === "capture-cleanup");
 					expect({
 						deletion: operation.deletion,
@@ -1734,8 +1799,8 @@ describe("retired COPY capture cleanup", () => {
 		"stops after checking its %s record when cancellation interrupts the locked target read",
 		async (state) => {
 			await withReferenceStore(async (root) => {
-				const { candidate, capture, record: target } = await retiredCopy(root);
-				await seedRetiredCopy(root);
+				const { candidate, capture } = await retiredCopy(root);
+				await seedUnrelatedCleanup(root);
 				const { record: own } = root.operationPaths(candidate.operation);
 				const plan = await new CaptureCleanup(root).plan(candidate);
 				const prepare = {
@@ -1749,17 +1814,17 @@ describe("retired COPY capture cleanup", () => {
 				const controller = new AbortController();
 				const namespace = join(root.paths.locks, "operations.lock");
 				const { lock: targetLock } = root.operationPaths(candidate.target);
-				const paused = pauseLockedTargetRead(target);
+				const paused = pauseLockedTargetRead(root, candidate.target);
 				const cleanup = new CaptureCleanup(root, { recordIo: paused.io });
 				const applied = Promise.allSettled([cleanup.apply(plan, unexpectedConfirmation, controller.signal)]);
 				try {
 					await Promise.race([paused.entered, applied.then(() => assert.fail("Locked target read did not pause"))]);
 					controller.abort();
 					expect({
-						closed: paused.closed(),
+						drained: paused.drained(),
 						namespace: await root.locks.probe(namespace),
 						target: await root.locks.probe(targetLock),
-					}).toStrictEqual({ closed: false, namespace: "held", target: "held" });
+					}).toStrictEqual({ drained: false, namespace: "held", target: "held" });
 				} finally {
 					paused.release();
 					await applied;
@@ -1775,7 +1840,7 @@ describe("retired COPY capture cleanup", () => {
 				const deletion = { uncommitted: undefined, pending: "pending", complete: "complete" };
 				const names = await readdir(root.paths.operations);
 				expect({
-					closed: paused.closed(),
+					drained: paused.drained(),
 					laterReads: paused.laterReads,
 					namespace: await root.locks.probe(namespace),
 					target: await root.locks.probe(targetLock),
@@ -1783,7 +1848,7 @@ describe("retired COPY capture cleanup", () => {
 					names: names.toSorted(),
 					payload: await captureState(capture),
 				}).toStrictEqual({
-					closed: true,
+					drained: true,
 					laterReads: laterReads[state],
 					namespace: "free",
 					target: "free",
@@ -1799,8 +1864,8 @@ describe("retired COPY capture cleanup", () => {
 		"drains namespace scan cancellation with a %s operation",
 		async (state) => {
 			await withReferenceStore(async (root) => {
-				const { candidate, capture, record: target } = await retiredCopy(root);
-				await seedRetiredCopy(root);
+				const { candidate, capture } = await retiredCopy(root);
+				await seedUnrelatedCleanup(root);
 				const { record: own } = root.operationPaths(candidate.operation);
 				const plan = await new CaptureCleanup(root).plan(candidate);
 				const receipt = { ...plan, deletion: "pending" } as const;
@@ -1813,7 +1878,7 @@ describe("retired COPY capture cleanup", () => {
 					locks: cancelNamespaceScope(root, namespace, controller.signal),
 				});
 				try {
-					const paused = pauseNamespaceJournal(new Set([own, target]));
+					const paused = pauseJournalRead((path) => path !== own);
 					const cleanup = new CaptureCleanup(reopened, { recordIo: paused.io });
 					const applied = Promise.allSettled([cleanup.apply(plan, unexpectedConfirmation)]);
 					try {
@@ -2075,12 +2140,11 @@ describe("retired COPY capture cleanup", () => {
 		await withReferenceStore(async (root) => {
 			const { candidate, capture } = await retiredCopy(root);
 			const before = await draftTree(capture);
-			const options = { operationLimits: capacityForOneCleanup };
-			const plan = await new CaptureCleanup(root, options).plan(candidate);
+			const plan = await new CaptureCleanup(root).plan(candidate);
 			await expect(crashOwner(root, plan, "before-intent")).resolves.toStrictEqual({ phase: "before-intent" });
 			const reopened = await StoreRoot.open(root.path);
 			try {
-				const resume = new CaptureCleanup(reopened, options);
+				const resume = new CaptureCleanup(reopened);
 				const prompts: CaptureCleanupPlan[] = [];
 				const outcome = await resume.apply(plan, (proposal) => {
 					prompts.push(proposal);
@@ -2105,8 +2169,7 @@ describe("retired COPY capture cleanup", () => {
 		await withReferenceStore(async (root) => {
 			const { candidate, capture } = await retiredCopy(root);
 			const before = await draftTree(capture);
-			const options = { operationLimits: capacityForOneCleanup };
-			const plan = await new CaptureCleanup(root, options).plan(candidate);
+			const plan = await new CaptureCleanup(root).plan(candidate);
 			const names = new Set(await readdir(root.paths.operations));
 			await expect(crashOwner(root, plan, "partial-intent")).resolves.toStrictEqual({ phase: "partial-intent" });
 			const after = await readdir(root.paths.operations);
@@ -2121,7 +2184,7 @@ describe("retired COPY capture cleanup", () => {
 			expect(stages.map(({ bytes }) => bytes.length)).toContain(12);
 			const reopened = await StoreRoot.open(root.path);
 			try {
-				const resume = new CaptureCleanup(reopened, options);
+				const resume = new CaptureCleanup(reopened);
 				const prompts: CaptureCleanupPlan[] = [];
 				await expect(
 					resume.apply(plan, (proposal) => {
@@ -2151,7 +2214,7 @@ describe("retired COPY capture cleanup", () => {
 	it("checks the reusable staging slot rather than overwriting a non-regular entry", async () => {
 		await withReferenceStore(async (root) => {
 			const { candidate, capture } = await retiredCopy(root);
-			const cleanup = new CaptureCleanup(root, { operationLimits: capacityForOneCleanup });
+			const cleanup = new CaptureCleanup(root);
 			const plan = await cleanup.plan(candidate);
 			const stage = await crashBeforeIntent(root, plan);
 			const parked = join(root.paths.temporary, "parked-stage");
@@ -2172,7 +2235,7 @@ describe("retired COPY capture cleanup", () => {
 	it("preserves unrelated regular bytes occupying the cleanup stage before planning", async () => {
 		await withReferenceStore(async (root) => {
 			const { candidate, capture } = await retiredCopy(root);
-			const cleanup = new CaptureCleanup(root, { operationLimits: capacityForOneCleanup });
+			const cleanup = new CaptureCleanup(root);
 			const stage = await crashBeforeIntent(root, await cleanup.plan(candidate));
 			const parked = join(root.paths.temporary, "parked-stage");
 			await rename(stage, parked);
@@ -2194,7 +2257,7 @@ describe("retired COPY capture cleanup", () => {
 	it("preserves an unrelated regular file occupying the completion reserve before approval", async () => {
 		await withReferenceStore(async (root) => {
 			const { candidate, capture } = await retiredCopy(root);
-			const cleanup = new CaptureCleanup(root, { operationLimits: capacityForOneCleanup });
+			const cleanup = new CaptureCleanup(root);
 			const reserve = cleanupCompletionPath(root, candidate.operation);
 			const unrelated = "unrelated completion slot";
 			await writeFile(reserve, unrelated, { mode: 0o600, flag: "wx" });
@@ -2222,7 +2285,6 @@ describe("retired COPY capture cleanup", () => {
 			const parked = join(root.paths.temporary, "parked-reserve");
 			const unrelated = "unrelated completion bytes";
 			const cleanup = new CaptureCleanup(root, {
-				operationLimits: capacityForOneCleanup,
 				recordIo: replaceCompletionReserve(phase, reserve, parked, unrelated),
 			});
 			const plan = await cleanup.plan(candidate);
@@ -2242,9 +2304,9 @@ describe("retired COPY capture cleanup", () => {
 			});
 			await rename(reserve, join(root.paths.temporary, "preserved-replacement"));
 			await rename(parked, reserve);
-			await expect(
-				new CaptureCleanup(root, { operationLimits: capacityForOneCleanup }).apply(plan, unexpectedConfirmation),
-			).resolves.toStrictEqual({ receipt: { ...plan, deletion: "complete" } });
+			await expect(new CaptureCleanup(root).apply(plan, unexpectedConfirmation)).resolves.toStrictEqual({
+				receipt: { ...plan, deletion: "complete" },
+			});
 			await expect(readdir(capture)).resolves.toStrictEqual(["sealed.json"]);
 		});
 	});
@@ -2259,7 +2321,6 @@ describe("retired COPY capture cleanup", () => {
 			const reserve = cleanupCompletionPath(root, candidate.operation);
 			const failure = new Error("Rename reported failure after committing");
 			const cleanup = new CaptureCleanup(root, {
-				operationLimits: capacityForOneCleanup,
 				rename: faultAfterCleanupRename(reserve, phase, failure),
 			});
 			const plan = await cleanup.plan(candidate);
@@ -2274,9 +2335,9 @@ describe("retired COPY capture cleanup", () => {
 				reserve: names.includes(basename(reserve)),
 				payload: state.location,
 			}).toStrictEqual({ deletion: phase, reserve: reserved, payload });
-			await expect(
-				new CaptureCleanup(root, { operationLimits: capacityForOneCleanup }).apply(plan, unexpectedConfirmation),
-			).resolves.toStrictEqual({ receipt: { ...plan, deletion: "complete" } });
+			await expect(new CaptureCleanup(root).apply(plan, unexpectedConfirmation)).resolves.toStrictEqual({
+				receipt: { ...plan, deletion: "complete" },
+			});
 		});
 	});
 
@@ -2392,7 +2453,7 @@ describe("retired COPY capture cleanup", () => {
 					payload: await draftTree(capture),
 				}).toStrictEqual({ ...expected[state], deletion: undefined, payload: before });
 				const confirmations: CaptureCleanupPlan[] = [];
-				const retry = new CaptureCleanup(root, { operationLimits: capacityForOneCleanup });
+				const retry = new CaptureCleanup(root);
 				const outcome = await retry.apply(plan, (shown) => {
 					confirmations.push(shown);
 					return shown.digest;
@@ -2558,24 +2619,65 @@ describe("retired COPY capture cleanup", () => {
 		});
 	});
 
-	it("counts another cleanup's staging against the namespace budget and never retires it", async () => {
+	it("checks the size of each cleanup record during planning and recovery", async () => {
+		await withReferenceStore(async (root) => {
+			const { candidate, capture } = await retiredCopy(root);
+			const limited = new CaptureCleanup(root, { operationLimits: { recordBytes: 1 } });
+			await expect(limited.plan(candidate)).rejects.toStrictEqual(new CaptureCleanupRecordLimitError(1));
+			const plan = await new CaptureCleanup(root).plan(candidate);
+			const before = await draftTree(capture);
+			await crashAfterIntent(root, plan);
+			await expect(limited.recover(plan.target, () => {})).rejects.toStrictEqual(
+				new AtomicFileError("limit", root.operationPaths(plan.operation).record),
+			);
+			await expect(draftTree(capture)).resolves.toStrictEqual(before);
+		});
+	});
+
+	it("recovers committed cleanup after a publication adds the 4097th directory entry", async () => {
+		await withReferenceStore(async (root) => {
+			const { capture, plan, reserve } = await liveCleanupWithCompletionReserve(root);
+			await fillOperationDirectory(root);
+			const publisher = new Publications(root, new PublicationProtocol());
+			const input = publicationInput();
+			const published = await root.run((scope) => publisher.publish(input, scope));
+			const before = await readdir(root.paths.operations);
+			const reopened = await StoreRoot.open(root.path);
+			try {
+				const cleanup = new CaptureCleanup(reopened);
+				await expect(cleanup.recover(plan.target, () => {})).resolves.toStrictEqual({
+					receipt: { ...plan, deletion: "complete" },
+				});
+				const remaining = await readdir(root.paths.operations);
+				expect({
+					operations: remaining.toSorted(),
+					capture: await readdir(capture),
+					deletion: await cleanupDeletion(reopened, plan),
+					publication: await root.run((scope) => publisher.publish(input, scope)),
+				}).toStrictEqual({
+					operations: before.filter((name) => name !== basename(reserve)).toSorted(),
+					capture: ["sealed.json"],
+					deletion: "complete",
+					publication: published,
+				});
+			} finally {
+				await reopened.close();
+			}
+		});
+	});
+
+	it("preserves the staged intent and reserve of another cleanup", async () => {
 		await withReferenceStore(async (root) => {
 			const first = await retiredCopy(root);
 			const second = await retiredCopy(root);
-			// Two source CREATEs, two COPYs, one attempted cleanup and its staging slot.
-			const limits = { ...DEFAULT_PUBLICATION_OPERATION_LIMITS, entries: 11 };
-			const cleanup = new CaptureCleanup(root, { operationLimits: limits });
+			const cleanup = new CaptureCleanup(root);
 			const firstPlan = await cleanup.plan(first.candidate);
-			const stage = await crashBeforeIntent(root, firstPlan, limits.entries);
+			const stage = await crashBeforeIntent(root, firstPlan);
 			const original = await readFile(stage);
-			const secondPlan = await cleanup.plan(second.candidate);
-			await expect(cleanup.apply(secondPlan, (proposal) => proposal.digest)).rejects.toStrictEqual(
-				new PublicationOperationLimitError("entries", limits.entries),
-			);
 			const reserve = cleanupCompletionPath(root, firstPlan.operation);
-			// The interrupted operation retains its two-entry reservation and one pending staging entry.
-			const room = new CaptureCleanup(root, { operationLimits: { ...limits, entries: limits.entries + 3 } });
-			await expect(room.apply(secondPlan, (proposal) => proposal.digest)).resolves.toStrictEqual({
+			await fillOperationDirectory(root);
+			const secondPlan = await cleanup.plan(second.candidate);
+			await expect(cleanup.apply(secondPlan, (proposal) => proposal.digest)).resolves.toStrictEqual({
 				receipt: { ...secondPlan, deletion: "complete" },
 			});
 			expect({
@@ -2596,41 +2698,35 @@ describe("retired COPY capture cleanup", () => {
 		["after-first-unlink", "quarantined", ["assets", "index.html"]],
 		["partial-completion", "absent", []],
 		["before-completion", "absent", []],
-	] as const)(
-		"recovers at capacity from an owner killed at %s without confirming again",
-		async (phase, location, paths) => {
-			await withReferenceStore(async (root) => {
-				const { candidate, capture } = await retiredCopy(root);
-				const options = { operationLimits: capacityForOneCleanup };
-				const plan = await new CaptureCleanup(root, options).plan(candidate);
-				await expect(crashOwner(root, plan, phase)).resolves.toStrictEqual({ phase });
-				expect({
-					...(await captureState(capture)),
-					deletion: await cleanupDeletion(root, plan),
-				}).toStrictEqual({ location, paths, deletion: "pending" });
-				const reserve = cleanupCompletionPath(root, plan.operation);
-				const bytes = await readFile(reserve);
-				expect({ empty: bytes.length === 0, partial: bytes.length === 12 }).toStrictEqual({
-					empty: location !== "absent",
-					partial: phase === "partial-completion",
-				});
-				const reopened = await StoreRoot.open(root.path);
-				try {
-					await expect(
-						new CaptureCleanup(reopened, options).apply(plan, unexpectedConfirmation),
-					).resolves.toStrictEqual({
-						receipt: { ...plan, deletion: "complete" },
-					});
-					await expect(readdir(capture)).resolves.toStrictEqual(["sealed.json"]);
-					await expect(cleanupDeletion(reopened, plan)).resolves.toBe("complete");
-					await expect(readFile(reserve)).rejects.toMatchObject({ code: "ENOENT" });
-					await expect(
-						new CaptureCleanup(reopened, options).apply(plan, unexpectedConfirmation),
-					).resolves.toStrictEqual({ receipt: { ...plan, deletion: "complete" } });
-				} finally {
-					await reopened.close();
-				}
+	] as const)("recovers from an owner killed at %s without confirming again", async (phase, location, paths) => {
+		await withReferenceStore(async (root) => {
+			const { candidate, capture } = await retiredCopy(root);
+			const plan = await new CaptureCleanup(root).plan(candidate);
+			await expect(crashOwner(root, plan, phase)).resolves.toStrictEqual({ phase });
+			expect({
+				...(await captureState(capture)),
+				deletion: await cleanupDeletion(root, plan),
+			}).toStrictEqual({ location, paths, deletion: "pending" });
+			const reserve = cleanupCompletionPath(root, plan.operation);
+			const bytes = await readFile(reserve);
+			expect({ empty: bytes.length === 0, partial: bytes.length === 12 }).toStrictEqual({
+				empty: location !== "absent",
+				partial: phase === "partial-completion",
 			});
-		},
-	);
+			const reopened = await StoreRoot.open(root.path);
+			try {
+				await expect(new CaptureCleanup(reopened).apply(plan, unexpectedConfirmation)).resolves.toStrictEqual({
+					receipt: { ...plan, deletion: "complete" },
+				});
+				await expect(readdir(capture)).resolves.toStrictEqual(["sealed.json"]);
+				await expect(cleanupDeletion(reopened, plan)).resolves.toBe("complete");
+				await expect(readFile(reserve)).rejects.toMatchObject({ code: "ENOENT" });
+				await expect(new CaptureCleanup(reopened).apply(plan, unexpectedConfirmation)).resolves.toStrictEqual({
+					receipt: { ...plan, deletion: "complete" },
+				});
+			} finally {
+				await reopened.close();
+			}
+		});
+	});
 });

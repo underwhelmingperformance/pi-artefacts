@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { constants } from "node:fs";
-import { mkdir, open, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,17 +9,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { ArtefactSummary, BindingReceipt } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
-import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
-import { nodeAtomicFileIo } from "../../src/storage/atomic-file-io.ts";
 import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import { LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_LIBRARY_BUNDLE_LIMITS, LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
-import { ManagedEntryLimitError } from "../../src/storage/managed-descendants.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
+import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
@@ -67,7 +66,14 @@ async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = 
 		sessionId: host.runtime.session.sessionManager.getSessionId(),
 		versionCount: 0,
 	});
-	return { host, client, root, create, publish, summary };
+	const receipt = ({ operationId }: BindingReceipt) =>
+		new CatalogueReceipt(root, {
+			storageId: root.identity.storageId,
+			sessionId: host.runtime.session.sessionManager.getSessionId(),
+			consumerId: "catalogue-consumer",
+			operationId,
+		});
+	return { host, client, root, create, publish, summary, receipt };
 }
 const ordered = (items: readonly ArtefactSummary[]) =>
 	items.toSorted((first, second) => first.id.localeCompare(second.id));
@@ -216,41 +222,32 @@ describe("released Pi authoring artefact catalogue", () => {
 		);
 	});
 
-	it("ignores uncommitted creation reservations and empty allocation directories, but never hides corrupt operation evidence", async () => {
-		const { client, root, create } = await fixture();
-		const created = await create("Reserved");
-		await mkdir(root.artefactPaths(created.binding.artefactId).directory, { mode: 0o700 });
-		const entries = await readdir(root.paths.operations);
-		const name = entries.find((entry) => entry.endsWith(".json"));
-		assert.ok(name !== undefined);
-		const path = join(root.paths.operations, name);
-		const value = await jsonObject(path);
-		await writeFile(path, JSON.stringify({ ...value, state: "reserved" }));
+	it("ignores creation reservations and rejects a damaged committed receipt", async () => {
+		const { client, create, receipt } = await fixture();
+		const created = receipt(await create("Reserved"));
+		const value = created.read();
+		created.replace({ ...value, state: "reserved" });
 		await expect(client.list({ scope: "global" })).resolves.toStrictEqual({ items: [] });
-		await writeFile(path, "invalid JSON");
+		created.replace(value);
+		created.damage();
 		await expect(client.list({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
 	it("requires committed COPY evidence and checks the copy's own provenance instead of inheriting source authority", async () => {
-		const { host, client, root, create, publish, summary } = await fixture();
+		const { receipt, client, create, publish, summary } = await fixture();
 		const source = await create("Source");
 		const published = await publish(source);
 		const copy = await client.attach(
 			{ mode: "copy", ref: published.version.ref, feedback: "consumer" },
 			{ operationId: newOperationId() },
 		);
-		const path = root.operationPaths({
-			storageId: root.identity.storageId,
-			sessionId: host.runtime.session.sessionManager.getSessionId(),
-			consumerId: "catalogue-consumer",
-			operationId: copy.operationId,
-		}).record;
-		const value = await jsonObject(path);
-		await writeFile(path, JSON.stringify({ ...value, state: "reserved" }));
+		const stored = receipt(copy);
+		const value = stored.read();
+		stored.replace({ ...value, state: "reserved" });
 		await expect(client.list({ scope: "global" })).resolves.toStrictEqual({
 			items: [{ ...summary(source, "Published title"), head: published.version.ref, versionCount: 1 }],
 		});
-		await writeFile(path, JSON.stringify({ ...value, workspaceId: "forged workspace" }));
+		stored.replace({ ...value, workspaceId: "forged workspace" });
 		await expect(client.list({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
 
@@ -387,51 +384,15 @@ describe("released Pi authoring artefact catalogue", () => {
 		verifyTextSearchRace,
 	);
 
-	it("does not treat a committed publication's missing manifest as an unpublished artefact", async () => {
-		const { client, root, create, publish } = await fixture();
-		const publication = await publish(await create("Missing manifest"));
-		await rm(root.artefactPaths(publication.binding.artefactId).manifest);
-		await expect(client.list({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
-	});
-
-	it("bounds both native namespace scans by the admitted operation budget", async () => {
-		const { root, create } = await fixture();
-		await create("First");
-		const service = new AuthoringService(root, { operationLimits: { entries: 3, recordBytes: 1_048_576 } });
+	it("reads published metadata independently of the cleanup record byte limit", async () => {
+		const { root, create, publish, summary } = await fixture();
+		const created = await create("First");
+		const published = await publish(created);
+		const service = new AuthoringService(root, { operationLimits: { recordBytes: 1 } });
 		const context = { signal: new AbortController().signal, sessionId: "session", workspaceId: "workspace" };
-		const indexes = [0, 1, 2, 3];
-		await Promise.all(
-			indexes.map((index) => writeFile(join(root.paths.operations, `unknown-${index}`), "", { mode: 0o600 })),
-		);
-		await expect(service.list(context, { scope: "global" })).rejects.toBeInstanceOf(ManagedEntryLimitError);
-		await expect(service.publishedContentUsage(context, { scope: "global" })).rejects.toBeInstanceOf(
-			ManagedEntryLimitError,
-		);
-		await Promise.all(
-			indexes.map(async (index) => {
-				await rm(join(root.paths.operations, `unknown-${index}`));
-				await mkdir(join(root.paths.artefacts, `artefact_00000000-0000-4000-8000-00000000000${index}`), {
-					mode: 0o700,
-				});
-			}),
-		);
-		await expect(service.list(context, { scope: "global" })).rejects.toBeInstanceOf(ManagedEntryLimitError);
-		await expect(service.publishedContentUsage(context, { scope: "global" })).rejects.toBeInstanceOf(
-			ManagedEntryLimitError,
-		);
-	});
-
-	it("fails closed for unsafe native catalogue descendants", async () => {
-		const { client, root, create, publish } = await fixture();
-		const publication = await publish(await create("Unsafe"));
-		const path = root.artefactPaths(publication.binding.artefactId).manifest;
-		const saved = `${path}.saved`;
-		await writeFile(saved, await readFile(path), { mode: 0o600 });
-		await rm(path);
-		await symlink(saved, path);
-		await expect(client.list({ scope: "global" })).rejects.toBeInstanceOf(UnsafeStoreEntryError);
-		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(UnsafeStoreEntryError);
+		await expect(service.list(context, { scope: "global" })).resolves.toStrictEqual({
+			items: [{ ...summary(created, "Published title"), head: published.version.ref, versionCount: 1 }],
+		});
 	});
 
 	it("uses lifetime admission without branch selection, then rejects revoked clients", async () => {
@@ -463,19 +424,17 @@ describe("released Pi authoring artefact catalogue", () => {
 	);
 
 	it.each(["initial", "continuation"] as const)(
-		"serialises %s catalogue pages with a normal publication's manifest commit",
+		"serialises %s catalogue pages with a publication commit",
 		verifyPublicationRace,
 	);
 
 	it("retains the native namespace fence through the completed metadata page", verifyCatalogueFence);
 
-	it("fails closed for corrupt manifests instead of returning a valid prefix", async () => {
-		const { client, root, create, publish } = await fixture();
-		await create("Valid prefix");
-		const published = await publish(await create("Corrupt"));
-		const path = root.artefactPaths(published.binding.artefactId).manifest;
-		const value = await jsonObject(path);
-		await writeFile(path, JSON.stringify({ ...value, publications: [] }));
+	it("rejects a damaged publication on the same page as a valid creation", async () => {
+		const { client, create, publish, receipt } = await fixture();
+		await create("Valid");
+		const published = await publish(await create("Damaged"));
+		receipt(published).damage();
 		await expect(client.list({ scope: "global", limit: 1 })).rejects.toBeInstanceOf(StorageRecordError);
 		await expect(client.publishedContentUsage({ scope: "global" })).rejects.toBeInstanceOf(StorageRecordError);
 	});
@@ -551,12 +510,6 @@ async function verifyTextSearchRace(change: "head" | "metadata" | "cancel") {
 	).resolves.toStrictEqual({ items: [expected] });
 }
 
-async function jsonObject(path: string): Promise<object> {
-	const value: unknown = JSON.parse(await readFile(path, "utf8"));
-	assert.ok(typeof value === "object" && value !== null);
-	return value;
-}
-
 async function verifyCatalogueDrainage(
 	mode: "cancel" | "dispose" | "replace" | "shutdown",
 	read: "list" | "publishedContentUsage" = "list",
@@ -622,42 +575,38 @@ async function verifyCatalogueDrainage(
 }
 
 async function verifyPublicationRace(mode: "initial" | "continuation") {
-	const beforeRename = barrier();
-	const allowRename = barrier();
+	const committed = barrier();
+	const allowRelease = barrier();
 	const inventoryWaiting = barrier();
 	const native = new KernelLocks();
 	const { signal } = new AbortController();
-	let holdRename = false;
+	let observeCommit = false;
 	const { host, client, root, create, publish, summary } = await fixture({
 		store: {
 			locks: {
 				probe: (path) => native.probe(path),
-				acquire: (path, options) => {
+				acquire: async (path, options) => {
 					if (options?.signal === signal && path.endsWith("/operations.lock")) {
 						inventoryWaiting.resolve();
 					}
-					return native.acquire(path, options);
-				},
-			},
-		},
-		create: {
-			publication: {
-				manifestIo: {
-					...nodeAtomicFileIo,
-					open: async (...args) => {
-						const handle = await nodeAtomicFileIo.open(...args);
-						return {
-							...handle,
-							close: async () => {
-								await handle.close();
-								if (holdRename) {
-									holdRename = false;
-									beforeRename.resolve();
-									await allowRename.promise;
+					const lock = await native.acquire(path, options);
+					if (!path.endsWith("/operations.lock") || !observeCommit) {
+						return lock;
+					}
+					return {
+						...(lock.ownedFileIdentity ? { ownedFileIdentity: lock.ownedFileIdentity } : {}),
+						close: () => lock.close(),
+						run: (use, cancellation) =>
+							lock.run(async (scope) => {
+								const result = await use(scope);
+								if (observeCommit && (await root.publications(scope).head(first.binding.artefactId))) {
+									observeCommit = false;
+									committed.resolve();
+									await allowRelease.promise;
 								}
-							},
-						};
-					},
+								return result;
+							}, cancellation),
+					};
 				},
 			},
 		},
@@ -666,9 +615,14 @@ async function verifyPublicationRace(mode: "initial" | "continuation") {
 	const second = await create("Second");
 	const page = await client.list({ scope: "global", limit: 1 });
 	assert.ok(page.nextCursor !== undefined);
-	holdRename = true;
+	observeCommit = true;
 	const publication = publish(first);
-	await beforeRename.promise;
+	await Promise.race([
+		committed.promise,
+		publication.then(() => {
+			throw new Error("Publication completed outside the catalogue fence");
+		}),
+	]);
 	const service = new AuthoringService(root);
 	const inventory = service.list(
 		{ signal, sessionId: "unused", workspaceId: "unused" },
@@ -680,11 +634,11 @@ async function verifyPublicationRace(mode: "initial" | "continuation") {
 	const observed = Promise.allSettled([inventory]);
 	try {
 		await expect(
-			Promise.race([inventoryWaiting.promise.then(() => "waiting"), observed.then(() => "settled before rename")]),
+			Promise.race([inventoryWaiting.promise.then(() => "waiting"), observed.then(() => "settled before release")]),
 		).resolves.toBe("waiting");
 		await expect(native.probe(join(root.paths.locks, "operations.lock"))).resolves.toBe("held");
 	} finally {
-		allowRename.resolve();
+		allowRelease.resolve();
 		await publication;
 		await observed;
 	}

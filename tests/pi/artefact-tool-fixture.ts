@@ -23,7 +23,6 @@ import type {
 } from "../../src/pi/authoring-runtime.ts";
 import { AuthoringService } from "../../src/service/authoring-service.ts";
 import type { AuthoringOptions } from "../../src/service/authoring-service.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 
@@ -103,18 +102,7 @@ export async function artefactToolFixture(
 							composition: {
 								...(options.projector === undefined ? {} : { createProjector: options.projector }),
 								createService: (root, createOptions) => {
-									const namespace = new PublicationNamespace(root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
-									const attachmentNamespace = {
-										read: namespace.read.bind(namespace),
-										admit: namespace.admit.bind(namespace),
-										write: namespace.write.bind(namespace),
-									};
-									state.service = new AuthoringService(
-										root,
-										{ loadLibraries: loadOfflineLibraries, ...createOptions },
-										attachmentNamespace,
-										attachmentNamespace,
-									);
+									state.service = new AuthoringService(root, { loadLibraries: loadOfflineLibraries, ...createOptions });
 									return state.service;
 								},
 							},

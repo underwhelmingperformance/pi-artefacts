@@ -8,7 +8,6 @@ import type { DraftId, DraftSnapshot } from "../../src/api/types.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { attachmentOwner } from "../../src/domain/reference-attachment.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
-import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { LeaseClosedError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -19,7 +18,7 @@ import type { ReferenceAttachmentGate } from "../../src/storage/reference-attach
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { probeExistingRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { interruptedReservation } from "./binding-create-fixtures.ts";
+import { interruptAttachment } from "./attachment-evidence.ts";
 import { draftAccess, draftId, draftOwner } from "./draft-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import {
@@ -139,11 +138,10 @@ async function reserveAttachment(
 	input: ReturnType<typeof attachmentInput>,
 	gate: ReferenceAttachmentGate,
 ) {
-	await expect(
-		root.run((scope) =>
-			new ReferenceAttachments(root, gate, { recordIo: interruptedReservation() }).attach(input, scope),
-		),
-	).rejects.toBeInstanceOf(AtomicFileError);
+	const interruption = interruptAttachment(root);
+	await expect(root.run((scope) => new ReferenceAttachments(root, gate).attach(input, scope))).rejects.toBe(
+		interruption,
+	);
 	return attachmentRecord(root, input);
 }
 
@@ -156,8 +154,9 @@ describe("draft clone admission lifetime", () => {
 			const reservation = await reserveAttachment(root, input, gate);
 			const expected = reservation.result.binding.draft;
 			const owner = attachmentOwner(reservation);
-			const manifestPath = root.artefactPaths(input.request.ref.artefactId).manifest;
-			const manifestBefore = await readFile(manifestPath, "utf8");
+			const published = (store: StoreRoot) =>
+				store.run((scope) => store.publications(scope).publishedReference(input.request.ref));
+			const publishedBefore = await published(root);
 			const before = await root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.inspect()));
 			expect({
 				state: reservation.state,
@@ -281,7 +280,7 @@ describe("draft clone admission lifetime", () => {
 						pins,
 						retained,
 						original,
-						manifest: await readFile(manifestPath, "utf8"),
+						publication: await published(restarted),
 						reservation: await attachmentRecord(restarted, input),
 						consumed: gate.consumed,
 					}).toStrictEqual({
@@ -314,7 +313,7 @@ describe("draft clone admission lifetime", () => {
 							path: info.path,
 							data,
 						})),
-						manifest: manifestBefore,
+						publication: publishedBefore,
 						reservation,
 						consumed: [],
 					});

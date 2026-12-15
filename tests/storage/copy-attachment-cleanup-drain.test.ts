@@ -1,18 +1,18 @@
 /// <reference lib="esnext.error" />
 
-import { chmod } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
 import type { CommittedBinding } from "../../src/domain/binding-create.ts";
-import { UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
-import { PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { observeAttachments, replaceAttachment } from "./attachment-evidence.ts";
+import { corruptCreateRecord } from "./binding-create-fixtures.ts";
 import { copyGate, copyInput, copyRecord } from "./copy-attachment-fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -103,9 +103,9 @@ async function combinedNativeCleanup(root: StoreRoot, kind: Cleanup, closeMode: 
 	const input = copyInput(source.version.ref);
 	await root.run((scope) => new CopyAttachments(root, copyGate()).attach(input, scope));
 	const original = await copyRecord(root, input);
-	const recordPath = root.operationPaths(original.operation).record;
+
 	const namespacePath = join(root.paths.locks, "operations.lock");
-	await chmod(recordPath, 0o644);
+	corruptCreateRecord(root, original.operation);
 	const cleanup = cleanupFailure(kind);
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -144,7 +144,7 @@ async function combinedNativeCleanup(root: StoreRoot, kind: Cleanup, closeMode: 
 						await release.promise;
 						await lock.close();
 						state.nativeCloses += 1;
-						await chmod(recordPath, 0o600);
+						replaceAttachment(root, original.operation, original);
 					}
 				},
 				close: () => {
@@ -159,7 +159,8 @@ async function combinedNativeCleanup(root: StoreRoot, kind: Cleanup, closeMode: 
 	};
 	const admitted = await StoreRoot.open(root.path, { locks });
 	const gate = copyGate();
-	const read = vi.spyOn(PublicationNamespace.prototype, "read");
+	const read = vi.fn<() => void>();
+	observeAttachments(admitted, { beforeRead: read });
 	const pending = admitted.run<CommittedBinding | string>((scope) => {
 		state.receipt = new CopyAttachments(admitted, gate).attach(input, scope);
 		void Promise.allSettled([
@@ -198,7 +199,7 @@ async function combinedNativeCleanup(root: StoreRoot, kind: Cleanup, closeMode: 
 		const receipt = await failureFacts(state.receipt, state.inspection, cleanup.error, cleanup.sentinel);
 		await closing;
 		const expected = { status: "rejected", primary: true, first: true, cleanup: true, count: 2 };
-		const native = new UnsafeStoreEntryError(recordPath);
+		const native: unknown = expect.any(StorageRecordError);
 		return {
 			actual: {
 				result,
@@ -232,8 +233,8 @@ async function combinedNativeCleanup(root: StoreRoot, kind: Cleanup, closeMode: 
 	} finally {
 		release.resolve();
 		await Promise.allSettled([pending]);
-		read.mockRestore();
-		await chmod(recordPath, 0o600);
+
+		replaceAttachment(root, original.operation, original);
 		await admitted.close();
 	}
 }

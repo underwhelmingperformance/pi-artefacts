@@ -1,20 +1,20 @@
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import type { BindingCheckoutRecord } from "../../src/domain/binding-checkout.ts";
 import { BindingCheckoutConflictError, ownBindingCheckout } from "../../src/domain/binding-checkout.ts";
 import { hasFileErrorCode } from "../../src/storage/atomic-errors.ts";
-import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
+import { nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
 import { BindingCheckouts } from "../../src/storage/binding-checkouts.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { checkoutSource, CheckoutProtocol } from "./binding-checkout-fixtures.ts";
+import { checkoutSource, CheckoutProtocol, observeCheckouts } from "./binding-checkout-fixtures.ts";
+import { createEvidence } from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
-const { open: nativeOpen } = nodeAtomicFileIo;
 type Invocation = "awaited" | "detached";
 type Close = "sync" | "async";
 type Mismatch = "workspace" | "request";
@@ -152,8 +152,7 @@ async function conflictWithClose(change: Mismatch, close: Close, mode: Invocatio
 			new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 		);
 		const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
-		const { record } = root.operationPaths(operation);
-		const before = await readFile(record, "utf8");
+		const before = createEvidence(root, operation);
 		const changes = {
 			workspace: { ...source.input, workspaceId: "different-workspace" },
 			request: { ...source.input, request: { ...source.input.request, ref: source.second.version.ref } },
@@ -162,11 +161,10 @@ async function conflictWithClose(change: Mismatch, close: Close, mode: Invocatio
 		const admitted = await StoreRoot.open(root.path, { locks: control.locks });
 		const gate = new CheckoutProtocol(source.binding);
 		let reads = 0;
-		const instrument = vi.spyOn(nodeAtomicFileIo, "open").mockImplementation((path, flags, permission) => {
-			if (path === record) {
+		observeCheckouts(admitted, {
+			beforeRead: () => {
 				reads++;
-			}
-			return nativeOpen(path, flags, permission);
+			},
 		});
 		try {
 			const { owner, checkout } = await settledCheckout(
@@ -188,7 +186,7 @@ async function conflictWithClose(change: Mismatch, close: Close, mode: Invocatio
 				closures: control.state.closures,
 				free: await root.locks.probe(control.target),
 				reads,
-				stored: await readFile(record, "utf8"),
+				stored: createEvidence(root, operation),
 				consumed: gate.consumed,
 			}).toStrictEqual({
 				owner: "rejected",
@@ -208,7 +206,6 @@ async function conflictWithClose(change: Mismatch, close: Close, mode: Invocatio
 				consumed: [],
 			});
 		} finally {
-			instrument.mockRestore();
 			await admitted.close();
 		}
 	});
@@ -230,8 +227,7 @@ async function olderConflict(scope: "matching" | "conflicting", mode: Invocation
 		);
 		expect(operationConflict(prior)).toBe(true);
 		const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
-		const { record } = root.operationPaths(operation);
-		const before = await readFile(record, "utf8");
+		const before = createEvidence(root, operation);
 		await writeFile(join(committed.result.binding.draft.directory, "index.html"), "dirty original clone");
 		const control = acquisitionLocks(root, prior);
 		const admitted = await StoreRoot.open(root.path, { locks: control.locks });
@@ -250,7 +246,7 @@ async function olderConflict(scope: "matching" | "conflicting", mode: Invocation
 				freshConflict: operationConflict(failure),
 				distinct: Error.isError(failure) && failure !== prior,
 				cause: Error.isError(failure) ? failure.cause : undefined,
-				stored: await readFile(record, "utf8"),
+				stored: createEvidence(root, operation),
 				consumed: gate.consumed,
 				dirty: await readFile(join(committed.result.binding.draft.directory, "index.html"), "utf8"),
 			}).toStrictEqual({
@@ -278,8 +274,7 @@ async function nativeDiscovery(mode: Invocation) {
 			new BindingCheckouts(root, new CheckoutProtocol(source.binding)).checkout(source.input, scope),
 		);
 		const { operation } = ownBindingCheckout(source.input, root.identity.storageId);
-		const { record } = root.operationPaths(operation);
-		const before = await readFile(record, "utf8");
+		const before = createEvidence(root, operation);
 		const control = acquisitionLocks(root);
 		const admitted = await StoreRoot.open(root.path, { locks: control.locks });
 		const gate = new CheckoutProtocol(source.binding);
@@ -299,7 +294,7 @@ async function nativeDiscovery(mode: Invocation) {
 				conflict: operationConflict(failure),
 				causeIsAcquisition: Error.isError(failure) && failure.cause === control.state.failure,
 				genuineNative: hasFileErrorCode(control.state.failure, "ENOENT"),
-				stored: await readFile(record, "utf8"),
+				stored: createEvidence(root, operation),
 				consumed: gate.consumed,
 			}).toStrictEqual({
 				owner: "rejected",

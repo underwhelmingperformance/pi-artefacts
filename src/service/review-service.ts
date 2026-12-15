@@ -1,5 +1,3 @@
-import { join } from "node:path";
-
 import type { BindingSnapshot, CallOptions, Page, ReviewItem } from "../api/types.ts";
 import { resolveAnnotation } from "../domain/annotation-resolution.ts";
 import { sameReference } from "../domain/retained-reference.ts";
@@ -28,14 +26,18 @@ import type { ReviewOwner } from "../domain/review-owner.ts";
 import { decodeBindingSnapshot } from "../domain/storage-model.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../storage/publication-namespace.ts";
+import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { checkedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
+import type { ReferenceFence } from "../storage/retained-references.ts";
 import { ReviewJournals, withReviewLock } from "../storage/review-journals.ts";
 import type { CheckedReviewJournal, ReviewJournalOptions } from "../storage/review-journals.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 
 export interface ReviewAdmission {
 	readonly owner: ReviewOwner;
+	readonly eligible: (candidate: CommittedPredecessor) => boolean;
 	/** Actual current session, workspace, concrete branch membership and runtime lifetime; not a captured projection. */
 	readonly validate: (owner: ReviewOwner) => BindingSnapshot | undefined;
 }
@@ -55,6 +57,7 @@ class ReviewRecoveryError extends AggregateError {
 
 interface CapturedAdmission {
 	readonly owner: ReviewOwner;
+	readonly eligible: ReviewAdmission["eligible"];
 	readonly binding: (target?: ReviewDraft) => BindingSnapshot;
 	readonly authoriseSubmit?: (draft: ReviewDraft) => boolean;
 }
@@ -64,12 +67,17 @@ function capture(
 	authoriseSubmit?: TrustedReviewAdmission["authoriseSubmit"],
 ): CapturedAdmission {
 	const owner = reviewOwner(admission.owner);
-	const { validate } = admission;
-	if (typeof validate !== "function" || (authoriseSubmit !== undefined && typeof authoriseSubmit !== "function")) {
+	const { validate, eligible } = admission;
+	if (
+		typeof validate !== "function" ||
+		typeof eligible !== "function" ||
+		(authoriseSubmit !== undefined && typeof authoriseSubmit !== "function")
+	) {
 		throw new ReviewConflictError("authority");
 	}
 	return {
 		owner,
+		eligible,
 		...(authoriseSubmit === undefined ? {} : { authoriseSubmit }),
 		binding: (target) => {
 			const current = validate(structuredClone(owner));
@@ -178,13 +186,15 @@ export class ReviewService {
 			) {
 				throw new ReviewConflictError("authority");
 			}
+			return current;
 		};
 		const result = await this.#root.run(
 			(scope) =>
 				this.#journals.run(captured.owner, scope, (journal, operationScope) =>
-					new RetainedReferences(this.#root).run(operationScope, async (_fence, fenceScope) => {
+					this.#withBinding(captured, operationScope, requireAuthority, async (_fence, fenceScope, requireCurrent) => {
 						await checkedPublishedReference(this.#root, ref, fenceScope);
-						return this.#withBinding(captured.owner, ref.artefactId, fenceScope, async () => {
+						const { lock } = this.#root.artefactPaths(ref.artefactId);
+						return withReviewLock(this.#root, lock, fenceScope, async () => {
 							const pageScope = reviewDigest({ scope: journal.head.scope, target, limit: input.limit });
 							const page = await journal.submitted(pageScope, input.limit, input.cursor);
 							const items: ReviewItem[] = page.items.map(({ annotation, anchor }) => ({
@@ -192,7 +202,7 @@ export class ReviewService {
 								value: structuredClone(annotation),
 								resolution: resolveAnnotation(annotation, anchor, { ...target, ref, textNodes: [], elements: [] }),
 							}));
-							requireAuthority();
+							requireCurrent();
 							return { ...page, items };
 						});
 					}),
@@ -248,13 +258,12 @@ export class ReviewService {
 							if (action === "submit" && captured.authoriseSubmit?.(structuredClone(draft)) !== true) {
 								throw new ReviewConflictError("authority");
 							}
-							captured.binding(
+							return captured.binding(
 								"expectedBindingGeneration" in input
 									? { ...draft, bindingGeneration: input.expectedBindingGeneration }
 									: draft,
 							);
 						};
-						validate();
 						const annotationId =
 							action === "submit"
 								? reviewAnnotationId(reviewScope(this.#root.identity.storageId, captured.owner), input.operationId)
@@ -290,7 +299,7 @@ export class ReviewService {
 										},
 									}),
 						};
-						return new RetainedReferences(this.#root).run(operationScope, async (fence, fenceScope) => {
+						return this.#withBinding(captured, operationScope, validate, async (fence, fenceScope, requireCurrent) => {
 							const scopeId = reviewScope(this.#root.identity.storageId, captured.owner);
 							// One conservative owner/ref claim protects compositions and submitted originals without a per-edit quota.
 							await (action === "discard"
@@ -300,10 +309,11 @@ export class ReviewService {
 										owner: { kind: "review-composition", ...captured.owner },
 										ref: draft.ref,
 									}));
-							return this.#withBinding(captured.owner, draft.ref.artefactId, fenceScope, async () => {
-								validate();
+							const { lock } = this.#root.artefactPaths(draft.ref.artefactId);
+							return withReviewLock(this.#root, lock, fenceScope, async () => {
+								requireCurrent();
 								try {
-									await journal.append(next, action === "save" ? draft : undefined, validate, () => {
+									await journal.append(next, action === "save" ? draft : undefined, requireCurrent, () => {
 										committed.receipt = reviewReceipt(operation);
 									});
 								} catch (error) {
@@ -334,18 +344,27 @@ export class ReviewService {
 		}
 	}
 
-	/** Published-reference checks must precede this: missing-manifest inspection acquires the artefact lock itself. */
 	#withBinding<Value>(
-		owner: ReviewOwner,
-		artefactId: string,
+		captured: CapturedAdmission,
 		scope: LockScope,
-		use: (scope: LockScope) => Promise<Value>,
+		validate: () => BindingSnapshot,
+		use: (fence: ReferenceFence, scope: LockScope, requireCurrent: () => void) => Promise<Value>,
 	): Promise<Value> {
-		return withReviewLock(
-			this.#root,
-			join(this.#root.paths.locks, `binding-${owner.bindingId}.lock`),
-			scope,
-			(bindingScope) => withReviewLock(this.#root, this.#root.artefactPaths(artefactId).lock, bindingScope, use),
-		);
+		const binding = validate();
+		const namespace = new PublicationNamespace(this.#root, DEFAULT_PUBLICATION_OPERATION_LIMITS);
+		return namespace.withCommittedBindingAdvances(binding, scope, (advances, locked) => {
+			const requireCurrent = () => {
+				if (
+					validate().generation !== binding.generation ||
+					advances.some((candidate) => captured.eligible(candidate))
+				) {
+					throw new ReviewConflictError("binding");
+				}
+			};
+			requireCurrent();
+			return new RetainedReferences(this.#root).run(locked, (fence, fenceScope) =>
+				use(fence, fenceScope, requireCurrent),
+			);
+		});
 	}
 }

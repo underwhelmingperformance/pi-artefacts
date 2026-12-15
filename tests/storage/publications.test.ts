@@ -1,5 +1,4 @@
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { readdir, rm } from "node:fs/promises";
 
 import pMap from "p-map";
 import { describe, expect, it } from "vitest";
@@ -9,16 +8,15 @@ import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import type { CommittedPublication } from "../../src/domain/publication.ts";
-import { ownPublication, PublicationConflictError, PublicationLimitError } from "../../src/domain/publication.ts";
+import { ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeBindingSnapshot } from "../../src/domain/storage-model.ts";
 import { Publications } from "../../src/storage/publications.ts";
-import { readReferenceManifest } from "../../src/storage/retained-reference-metadata.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { VersionAllocations } from "../../src/storage/version-allocations.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
+import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
-import { withReferenceStore } from "./retained-reference-fixtures.ts";
+import { reserveReference, withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const now = () => new Date("2026-07-01T00:00:00.000Z");
 
@@ -125,7 +123,7 @@ describe("concrete publications", () => {
 			});
 			expect(gate.consumed).toStrictEqual([{ origin: request.origin, result }]);
 			const owned = ownPublication(request, root.identity.storageId, root.modelLimits);
-			const stored: unknown = JSON.parse(await readFile(root.operationPaths(owned.operation).record, "utf8"));
+			const stored = await root.run((scope) => root.publications(scope).read(owned.operation));
 			expect(stored).toStrictEqual({
 				schemaVersion: 1,
 				kind: "publish",
@@ -138,27 +136,14 @@ describe("concrete publications", () => {
 				result,
 			});
 			await expect(root.run((scope) => publisher.publish(request, scope))).resolves.toStrictEqual(result);
-			const manifest: unknown = JSON.parse(await readFile(root.artefactPaths(binding.artefactId).manifest, "utf8"));
-			expect(manifest).toStrictEqual({
-				schemaVersion: 1,
-				storageId: root.identity.storageId,
-				id: binding.artefactId,
-				revision: 1,
-				...request.initialArtefact,
+			await expect(
+				root.run((scope) => root.publications(scope).publishedReference(result.version.ref)),
+			).resolves.toStrictEqual({
+				version: result.version,
+				initialArtefact: request.initialArtefact,
 				head: result.version.ref,
-				versions: [result.version],
-				publications: [
-					{
-						operation: {
-							storageId: root.identity.storageId,
-							sessionId: "session",
-							consumerId: "consumer",
-							operationId: request.operationId,
-						},
-						requestDigest: ownPublication(request, root.identity.storageId, root.modelLimits).requestDigest,
-						ref: result.version.ref,
-					},
-				],
+				previousRef: undefined,
+				publication: { operation: owned.operation, requestDigest: owned.requestDigest, ref: result.version.ref },
 			});
 		});
 	});
@@ -238,37 +223,35 @@ describe("concrete publications", () => {
 			const request = publicationInput();
 			const publisher = new Publications(root, new PublicationProtocol(), { now });
 			const first = await root.run((scope) => publisher.publish(request, scope));
-			const manifest = await root.run((scope) => readReferenceManifest(root, first.version.ref, scope));
-			const paths = root.artefactPaths(binding.artefactId);
-			const claim = root.allocationPath(first.version.ref);
-			const claimBytes = await readFile(claim, "utf8");
-			const forged = JSON.stringify({ ...manifest, versions: [{ ...first.version, appData: true }] });
-			await writeFile(paths.manifest, forged);
+			const original = ownPublication(request, root.identity.storageId, root.modelLimits);
+			const receipt = new CatalogueReceipt(root, original.operation);
+			const forged = { ...receipt.read(), result: { ...first, version: { ...first.version, appData: true } } };
+			receipt.replace(forged);
 			const next = nextPublication(request, first);
 			const owned = ownPublication(next, root.identity.storageId, root.modelLimits);
 			await expect(root.run((scope) => publisher.publish(next, scope))).rejects.toBeInstanceOf(StorageRecordError);
-			await expect(readFile(paths.manifest, "utf8")).resolves.toStrictEqual(forged);
-			await expect(readFile(root.operationPaths(owned.operation).record, "utf8")).rejects.toMatchObject({
-				code: "ENOENT",
-			});
-			await expect(readdir(paths.allocations)).resolves.toStrictEqual([basename(claim)]);
-			await expect(readFile(claim, "utf8")).resolves.toStrictEqual(claimBytes);
+			expect(receipt.read()).toStrictEqual(forged);
+			await expect(root.run((scope) => root.publications(scope).read(owned.operation))).resolves.toBeUndefined();
+			await expect(
+				root.run((scope) => root.publications(scope).claim({ ...first.version.ref, version: 2 })),
+			).resolves.toBeUndefined();
 		});
 	});
 
 	it.each(["description", "bytes", "title", "bundle"])(
-		"rejects conflicting %s reuse without changing the committed manifest",
+		"rejects conflicting %s reuse without changing the committed publication",
 		async (change) => {
 			await withReferenceStore(async (root) => {
 				const request = publicationInput();
 				const publisher = new Publications(root, new PublicationProtocol());
 				await root.run((scope) => publisher.publish(request, scope));
-				const before = await readFile(root.artefactPaths(binding.artefactId).manifest, "utf8");
+				const head = () => root.run((scope) => root.publications(scope).head(binding.artefactId));
+				const before = await head();
 				const changed = conflictingInput(request, change);
 				await expect(root.run((scope) => publisher.publish(changed, scope))).rejects.toStrictEqual(
 					new PublicationConflictError("operation"),
 				);
-				await expect(readFile(root.artefactPaths(binding.artefactId).manifest, "utf8")).resolves.toStrictEqual(before);
+				await expect(head()).resolves.toStrictEqual(before);
 			});
 		},
 	);
@@ -333,7 +316,7 @@ describe("concrete publications", () => {
 		});
 	});
 
-	it.each([1, 20])("does not count permanent gaps against cap %s, and replays at the cap", async (cap) => {
+	it.each([1, 20])("retains gaps and replays the first publication after %s versions", async (count) => {
 		await withReferenceStore(async (root) => {
 			const request = publicationInput();
 			await pMap(
@@ -345,24 +328,23 @@ describe("concrete publications", () => {
 						consumerId: "consumer",
 						operationId: newOperationId(),
 					};
-					return root.run((scope) => new VersionAllocations(root).allocate(binding.artefactId, key, scope));
+					return root.run((scope) => reserveReference(root, key, scope));
 				},
 				{ concurrency: 1 },
 			);
-			const bounded = await StoreRoot.open(root.path, { modelLimits: { ...root.modelLimits, versions: cap } });
+			const reopened = await StoreRoot.open(root.path);
 			try {
-				const publisher = new Publications(bounded, new PublicationProtocol());
-				const { first, last } = await publishVersions(bounded, publisher, request, cap);
+				const publisher = new Publications(reopened, new PublicationProtocol());
+				const { first, last } = await publishVersions(reopened, publisher, request, count);
 				expect({ first: first.version.ref, last: last.version.ref }).toStrictEqual({
 					first: { artefactId: binding.artefactId, version: 22 },
-					last: { artefactId: binding.artefactId, version: 21 + cap },
+					last: { artefactId: binding.artefactId, version: 21 + count },
 				});
-				await expect(bounded.run((scope) => publisher.publish(request, scope))).resolves.toStrictEqual(first);
-				await expect(
-					bounded.run((scope) => publisher.publish(nextPublication(request, last), scope)),
-				).rejects.toStrictEqual(new PublicationLimitError(cap));
+				await expect(reopened.run((scope) => publisher.publish(request, scope))).resolves.toStrictEqual(first);
+				const next = await reopened.run((scope) => publisher.publish(nextPublication(request, last), scope));
+				expect(next.version.ref).toStrictEqual({ artefactId: binding.artefactId, version: 22 + count });
 			} finally {
-				await bounded.close();
+				await reopened.close();
 			}
 		});
 	});
