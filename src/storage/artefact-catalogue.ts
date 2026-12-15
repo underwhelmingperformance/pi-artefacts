@@ -22,7 +22,6 @@ import {
 import { DraftOwnerCorroboration } from "./draft-owner-corroboration.ts";
 import { LockCancelledError } from "./errors.ts";
 import type { LockScope } from "./kernel-lock.ts";
-import { DEFAULT_LIBRARY_BUNDLE_LIMITS } from "./library-bundles.ts";
 import { PublicationConnection } from "./publication-connection.ts";
 import type { PublicationNamespace } from "./publication-namespace.ts";
 import { publicationListingDigest } from "./publication-pages.ts";
@@ -203,73 +202,42 @@ export async function readCatalogue(
 	return page.finish(generation);
 }
 
-export interface CatalogueTextEntry {
-	readonly summary: ArtefactSummary;
-	readonly version?: VersionInfo;
-}
-
-export class CatalogueTextSnapshot {
-	readonly entries: CatalogueTextEntry[] = [];
-	readonly #page: CataloguePage;
-	#snapshotBytes = 0;
-	#checkedBytes = 0;
-	#heads = 0;
-
-	readonly generation: string;
-
-	constructor(page: CataloguePage, generation: string) {
-		this.generation = generation;
-		this.#page = page;
-	}
-
-	add(summary: ArtefactSummary, version?: VersionInfo): void {
-		if (this.#page.eligible(summary)) {
-			const entry = { summary, ...(version ? { version } : {}) };
-			this.#snapshotBytes += Buffer.byteLength(JSON.stringify(entry));
-			if (this.entries.length >= 256) {
-				throw new HeadTextLimitError();
-			}
-			if (version) {
-				const index = version.files.find((file) => file.path === "index.html");
+export async function searchCatalogue(
+	root: StoreRoot,
+	page: CataloguePage,
+	scope: LockScope,
+	generation: string,
+	readText: (version: VersionInfo) => Promise<string>,
+): Promise<void> {
+	for await (const items of cataloguePages(root, scope)) {
+		if ((await root.publications(scope).catalogueGeneration()) !== generation) {
+			throw new CatalogueCursorError();
+		}
+		await mapDrained(
+			items,
+			async ({ summary, head }) => {
+				requireInventoryActive(root, scope);
+				if (!page.eligible(summary)) {
+					return;
+				}
+				if (!head) {
+					page.add(summary);
+					return;
+				}
+				const index = head.files.find((file) => file.path === "index.html");
 				if (!index) {
 					throw new HeadTextEvidenceError(new Error("Missing catalogue head index.html"));
 				}
 				if (index.bytes > HEAD_TEXT_SOURCE_BYTES) {
 					throw new HeadTextLimitError();
 				}
-				this.#heads += 1;
-				// Pin acquisition, the pinned reference check and LibraryBundles.open each read and reverify sealed.json.
-				this.#checkedBytes +=
-					DEFAULT_LIBRARY_BUNDLE_LIMITS.versionBytes + 6 * DEFAULT_LIBRARY_BUNDLE_LIMITS.descriptorBytes;
-				for (const file of version.files) {
-					this.#checkedBytes += file.bytes;
-					if (!Number.isSafeInteger(this.#checkedBytes) || this.#checkedBytes > 1_073_741_824) {
-						throw new HeadTextLimitError();
-					}
-				}
-				if (this.#heads > 64) {
-					throw new HeadTextLimitError();
-				}
-			}
-			this.entries.push(structuredClone(entry));
-		}
-		if (this.#snapshotBytes > 4_194_304) {
-			throw new HeadTextLimitError();
-		}
+				const text = await readText(head);
+				requireInventoryActive(root, scope);
+				page.add(summary, text);
+			},
+			1,
+		);
 	}
-}
-
-export async function readCatalogueTextSnapshot(
-	root: StoreRoot,
-	page: CataloguePage,
-	scope: LockScope,
-): Promise<CatalogueTextSnapshot> {
-	const snapshot = new CatalogueTextSnapshot(page, await root.publications(scope).catalogueGeneration());
-	await readCatalogueInventory(root, scope, (summary, head) => {
-		snapshot.add(summary, head);
-		return true;
-	});
-	return snapshot;
 }
 
 function requireInventoryActive(root: StoreRoot, scope: LockScope): void {
@@ -280,7 +248,7 @@ function requireInventoryActive(root: StoreRoot, scope: LockScope): void {
 
 function cataloguePages(root: StoreRoot, scope: LockScope, anchor?: string) {
 	const store = root.publications(scope);
-	type Entries = Awaited<ReturnType<typeof store.catalogue>>["items"];
+	type Entries = readonly { summary: ArtefactSummary; head: VersionInfo | undefined }[];
 	return {
 		[Symbol.asyncIterator]: () => {
 			let cursor = anchor;
@@ -294,7 +262,11 @@ function cataloguePages(root: StoreRoot, scope: LockScope, anchor?: string) {
 					const page = await store.catalogue(100, cursor, inclusive ? "inclusive" : "exclusive");
 					cursor = page.nextCursor;
 					inclusive = false;
-					return { done: false, value: page.items };
+					const value = page.items.map(({ id, initialArtefact, head, versionCount }) => ({
+						summary: { id, ...initialArtefact, versionCount, ...(head ? { title: head.title, head: head.ref } : {}) },
+						head,
+					}));
+					return { done: false, value };
 				},
 			};
 		},
@@ -309,8 +281,7 @@ async function readCatalogueInventory(
 ): Promise<void> {
 	for await (const items of cataloguePages(root, scope, anchor)) {
 		requireInventoryActive(root, scope);
-		for (const { id, initialArtefact, head, versionCount } of items) {
-			const summary = { id, ...initialArtefact, versionCount, ...(head ? { title: head.title, head: head.ref } : {}) };
+		for (const { summary, head } of items) {
 			if (!visit(summary, head)) {
 				return;
 			}

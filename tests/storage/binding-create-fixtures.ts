@@ -7,9 +7,10 @@ import { DatabaseSync } from "node:sqlite";
 import { onTestFinished, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { Format } from "../../src/api/types.ts";
+import type { BindingSnapshot, Format } from "../../src/api/types.ts";
 import { decodeBindingCreateRecord, ownBindingCreate } from "../../src/domain/binding-create.ts";
 import type { BindingCreateRecord, CommittedBinding, CreateOrigin } from "../../src/domain/binding-create.ts";
+import { draftIdentifier } from "../../src/domain/draft.ts";
 import { operationKeyDigest } from "../../src/domain/storage-model.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { nodeAtomicFileIo, nodeAtomicMetadataIo } from "../../src/storage/atomic-file-io.ts";
@@ -19,6 +20,8 @@ import { errorCause } from "../../src/storage/errors.ts";
 import type { FileTreeIo } from "../../src/storage/file-tree.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
+import { binding, identity } from "../domain/storage-model-fixtures.ts";
+import { publicationInput } from "./publication-fixtures.ts";
 
 export async function draftTree(directory: string) {
 	const entries = await readdir(directory, { recursive: true, withFileTypes: true });
@@ -36,6 +39,36 @@ export function createInput(format: Format = "html", feedback: "pi" | "consumer"
 		origin: { sessionId: "session", consumerId: "consumer", anchorEntryId: "anchor" },
 		workspaceId: "workspace",
 		request: { format, title: "Title", description: "Description", feedback },
+	} as const;
+}
+
+export function createProposal(
+	{ id, artefactId }: Pick<BindingSnapshot, "id" | "artefactId"> = binding,
+	storageId = identity.storageId,
+) {
+	const { operation, origin, requestDigest } = ownBindingCreate(createInput(), storageId);
+	return {
+		schemaVersion: 1,
+		kind: "create",
+		state: "reserved",
+		operation,
+		origin,
+		requestDigest,
+		result: {
+			binding: {
+				...binding,
+				id,
+				artefactId,
+				generation: draftIdentifier("generation", `generation_${crypto.randomUUID()}`),
+				feedback: { ...binding.feedback, bindingId: id },
+				draft: {
+					id: draftIdentifier("draft", `draft_${crypto.randomUUID()}`),
+					directory: "/draft/files",
+					entryFile: "index.html",
+				},
+			},
+			initialArtefact: publicationInput().initialArtefact,
+		},
 	} as const;
 }
 

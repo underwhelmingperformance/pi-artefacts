@@ -63,23 +63,16 @@ not execute scripts or compute CSS visibility, and cannot find script-generated 
 selections, drafts and supporting files are not searched. Queries are limited to 1024 UTF-8 bytes. Each read returns at
 most 20 artefacts; there are no new public settings for catalogue defaults or page size.
 
-Empty or whitespace-only queries remain metadata-only. Nonempty queries check every scope-eligible published head, even
-if its metadata matches. A bounded in-memory LRU saves parsing but never replaces a fresh checked published read;
-missing or corrupt payloads or library bundles fail the entire search. It creates no persistent index or retention
-authority. Search snapshots checked inventory under the common operations fence, releases that fence for sequential
-content reads, then rechecks the full authoritative inventory generation before returning. Concurrent persisted changes
-invalidate the search; cache eviction does not invalidate a cursor.
+Empty or whitespace-only queries search metadata only. A text search reads the catalogue in batches of 100 and checks
+each published head in the selected scope, even if the metadata matches. The extension checks the files and shared
+libraries for each head before using cached text. A missing or corrupt file fails the search. Publishing or creating an
+artefact during the search invalidates the result. Cache eviction leaves the cursor valid.
 
-This bounded slice is not an incremental large-store search engine. Each request allows 256 eligible artefacts, at most
-64 heads, a 4 MiB detached snapshot, 8 MiB total extracted text and a 4 MiB result. It reserves at most 1 GiB for the
-heads' declared authored file bytes and 22 MiB per head for the maximum library bundle tree and six reads of its sealed
-descriptor at the descriptor byte limit. The effective head count can be lower. This reservation does not cover
-namespace scans or other checked storage records. Reads verify whole sealed payload trees, including supporting files.
-Each HTML input is limited to 256 KiB, 10,000 parser allocations and depth 128, with at most 256 KiB extracted text.
-Parsing is a bounded synchronous section; cancellation is checked around reads/parsing and before return, but cannot
-interrupt that section. The cache contains at most 64 entries and 2 MiB (UTF-8 keys/text, excluding runtime object
-overhead). Over-budget work fails as unavailable rather than returning a partial page; narrow the origin scope or clear
-the query. There is no background rebuild, persistent index, snippet output or cleanup operation.
+Search keeps one batch of metadata and the requested results in memory. The number of artefacts, published heads and
+bytes across the catalogue do not limit a search. Each HTML input can contain up to 256 KiB, with up to 10,000 parser
+allocations, 128 levels of nesting and 256 KiB of extracted text. A page of results can contain up to 4 MiB. If a single
+input exceeds a limit, narrow the scope or clear the query. Cancellation takes effect between reads and before and after
+parsing. The text cache retains up to 64 entries and 2 MiB of UTF-8 keys and text.
 
 JSON and RPC modes do not prompt: each invocation sends one `pi-artefacts:catalogue` custom message with
 `triggerTurn: false`. Its `details` (also serialised in `content`) contain `schemaVersion: 1`, `ok`, `action: "list"`,

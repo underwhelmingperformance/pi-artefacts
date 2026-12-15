@@ -60,7 +60,7 @@ import {
 	catalogueInventoryExists,
 	CataloguePage,
 	readCatalogue,
-	readCatalogueTextSnapshot,
+	searchCatalogue,
 	readCatalogueUsageInventory,
 } from "../storage/artefact-catalogue.ts";
 import type { CatalogueOrigin } from "../storage/artefact-catalogue.ts";
@@ -737,50 +737,35 @@ export class AuthoringService {
 			if (!page.searchesText) {
 				return this.#locked(scope, async () => use(await readCatalogue(this.#root, page, scope), scope));
 			}
-			const snapshot = await this.#locked(scope, () => readCatalogueTextSnapshot(this.#root, page, scope));
-			const requireActive = (): void => {
+			const store = this.#root.publications(scope);
+			const generation = await this.#locked(scope, () => store.catalogueGeneration());
+			const reads = new PublishedReads(this.#root, this.#options.catalogueTextReadIo);
+			await searchCatalogue(this.#root, page, scope, generation, async (version) => {
+				const checked = await reads.read(
+					{
+						ref: version.ref,
+						paths: ["index.html"],
+						limitBytes: Math.min(HEAD_TEXT_SOURCE_BYTES, this.#root.modelLimits.versionBytes),
+					},
+					scope,
+				);
 				if (scope.signal?.aborted === true) {
 					throw new LockCancelledError(this.#root.path);
 				}
-			};
-			const reads = new PublishedReads(this.#root, this.#options.catalogueTextReadIo);
-			let extractedBytes = 0;
-			await pMap(
-				snapshot.entries,
-				async (entry) => {
-					requireActive();
-					let text = "";
-					if (entry.version) {
-						const checked = await reads.read(
-							{
-								ref: entry.version.ref,
-								paths: ["index.html"],
-								limitBytes: Math.min(HEAD_TEXT_SOURCE_BYTES, this.#root.modelLimits.versionBytes),
-							},
-							scope,
-						);
-						requireActive();
-						if (!isDeepStrictEqual(checked.version, entry.version)) {
-							throw new CatalogueCursorError();
-						}
-						text = this.#headText.text(this.#root.identity.storageId, checked);
-						extractedBytes += Buffer.byteLength(text);
-						if (extractedBytes > 8_388_608) {
-							throw new HeadTextLimitError();
-						}
-					}
-					requireActive();
-					page.add(entry.summary, text);
-				},
-				{ concurrency: 1 },
-			);
-			return this.#locked(scope, async () => {
-				const current = await readCatalogueTextSnapshot(this.#root, page, scope);
-				requireActive();
-				if (snapshot.generation !== current.generation) {
+				if (!isDeepStrictEqual(checked.version, version)) {
 					throw new CatalogueCursorError();
 				}
-				const result = page.finish(snapshot.generation);
+				return this.#headText.text(this.#root.identity.storageId, checked);
+			});
+			return this.#locked(scope, async () => {
+				const current = await store.catalogueGeneration();
+				if (scope.signal?.aborted === true) {
+					throw new LockCancelledError(this.#root.path);
+				}
+				if (generation !== current) {
+					throw new CatalogueCursorError();
+				}
+				const result = page.finish(generation);
 				if (Buffer.byteLength(JSON.stringify(result)) > 4_194_304) {
 					throw new HeadTextLimitError();
 				}

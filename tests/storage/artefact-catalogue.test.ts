@@ -5,34 +5,33 @@ import { describe, expect, it } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { ArtefactSummary } from "../../src/api/types.ts";
+import { draftIdentifier } from "../../src/domain/draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { AuthoringService } from "../../src/service/authoring-service.ts";
 import {
 	CatalogueCursorError,
 	CataloguePage,
-	CatalogueTextSnapshot,
 	readCatalogue,
-	readCatalogueTextSnapshot,
+	searchCatalogue,
 	readCatalogueUsageInventory,
 } from "../../src/storage/artefact-catalogue.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
-import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { PublishedContentUsageScan } from "../../src/storage/published-content-usage.ts";
-import { publishedVersion } from "../domain/storage-model-fixtures.ts";
-import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
+import { createInput, createProposal, CreateProtocol } from "./binding-create-fixtures.ts";
 import { CatalogueReceipt } from "./catalogue-receipt-fixture.ts";
 import { withReferenceStore, seedReferenceVersion } from "./retained-reference-fixtures.ts";
 
 const storageId = "11111111-1111-4111-8111-111111111111";
 const generation = "a".repeat(64);
 const origin = { sessionId: "session", workspaceId: "workspace" };
-function summary(number: number): ArtefactSummary {
+function summary(number: number, title = `Title ${number}`): ArtefactSummary {
 	const id = parseIdentifier("artefact", `artefact_00000000-0000-4000-8000-${String(number).padStart(12, "0")}`);
 	assert.ok(id.ok);
 	return {
 		id: id.value,
 		format: "html",
-		title: `Title ${number}`,
+		title,
 		description: "Description",
 		...origin,
 		versionCount: 0,
@@ -46,71 +45,7 @@ function page(input: unknown, order = [3, 1, 2]) {
 	return selected.finish(generation);
 }
 
-describe("bounded catalogue text snapshots", () => {
-	it("bounds eligible members without retaining out-of-scope summaries", () => {
-		const selected = new CataloguePage(storageId, origin, { scope: "session", query: "body" });
-		const snapshot = new CatalogueTextSnapshot(selected, generation);
-		for (let number = 1; number <= 256; number += 1) {
-			snapshot.add(summary(number));
-		}
-		expect(snapshot.entries).toStrictEqual(
-			Array.from({ length: 256 }, (_, index) => ({ summary: summary(index + 1) })),
-		);
-		snapshot.add({ ...summary(257), sessionId: "other" });
-		expect(() => {
-			snapshot.add(summary(258));
-		}).toThrow(HeadTextLimitError);
-	});
-
-	it("reserves all six bundle descriptor reads and declared supporting bytes at the preflight boundary", () => {
-		const selected = new CataloguePage(storageId, origin, { scope: "global", query: "body" });
-		const version = publishedVersion();
-		const files = [{ path: "index.html", bytes: 0, mediaType: "text/html", sha256: "a".repeat(64) }];
-		const admitHeads = (attachmentBytes: number) => {
-			const snapshot = new CatalogueTextSnapshot(selected, generation);
-			// 46 heads at 22 MiB each leave exactly 12 MiB for declared authored files.
-			for (let number = 1; number <= 45; number += 1) {
-				snapshot.add(summary(number), { ...version, files });
-			}
-			snapshot.add(summary(46), {
-				...version,
-				files: [
-					...files,
-					{
-						path: "attachment.bin",
-						bytes: attachmentBytes,
-						mediaType: "application/octet-stream",
-						sha256: "b".repeat(64),
-					},
-				],
-			});
-			return snapshot.entries;
-		};
-		const remainingBytes = 12 * 1024 * 1024;
-		expect(admitHeads(remainingBytes)).toHaveLength(46);
-		expect(() => admitHeads(remainingBytes + 1)).toThrow(HeadTextLimitError);
-	});
-
-	it("rejects unsafe declared arithmetic and oversized detached snapshots", () => {
-		const selected = new CataloguePage(storageId, origin, { scope: "global", query: "body" });
-		const version = publishedVersion();
-		expect(() => {
-			new CatalogueTextSnapshot(selected, generation).add(summary(1), {
-				...version,
-				files: [
-					{ path: "index.html", bytes: 0, mediaType: "text/html", sha256: "a".repeat(64) },
-					{ path: "attachment", bytes: Number.MAX_SAFE_INTEGER, mediaType: "text/plain", sha256: "b".repeat(64) },
-				],
-			});
-		}).toThrow(HeadTextLimitError);
-		const snapshot = new CatalogueTextSnapshot(selected, generation);
-		expect(() => {
-			for (let number = 1; number <= 64; number += 1) {
-				snapshot.add({ ...summary(number), description: "x".repeat(65_536) });
-			}
-		}).toThrow(HeadTextLimitError);
-	});
-
+describe("catalogue text search", () => {
 	it("normalises query whitespace and binds text matches to persisted generation, not cache state", () => {
 		const first = new CataloguePage(storageId, origin, { scope: "global", query: " BODY  text ", limit: 1 });
 		first.add(summary(1), "body text");
@@ -227,6 +162,38 @@ function cursorObject(cursor: string): object {
 }
 
 describe("committed SQLite catalogue", () => {
+	it("finds matches on every page of a catalogue with more than 256 artefacts", async () => {
+		await withReferenceStore(async (root) => {
+			const expected = Array.from({ length: 257 }, (_, index) => summary(index + 1, "Title"));
+			await root.run(async (scope) => {
+				const store = root.publications(scope);
+				await pMap(
+					expected,
+					async ({ id: artefactId }) => {
+						const id = draftIdentifier("binding", `binding_${crypto.randomUUID()}`);
+						const proposal = createProposal({ id, artefactId }, root.identity.storageId);
+						const reserved = await store.reserveCreate(proposal);
+						await store.commitCreate(reserved, { revision: 1, signal: undefined, validate: () => true });
+					},
+					{ concurrency: 1 },
+				);
+			});
+			const service = new AuthoringService(root);
+			const context = { ...origin, signal: new AbortController().signal };
+			const selection = { scope: "session", query: "title", limit: 100 };
+			const first = await service.list(context, selection);
+			assert.ok(first.nextCursor !== undefined);
+			const second = await service.list(context, { ...selection, cursor: first.nextCursor });
+			assert.ok(second.nextCursor !== undefined);
+			const last = await service.list(context, { ...selection, cursor: second.nextCursor });
+			expect([first.items, second.items, last]).toStrictEqual([
+				expected.slice(0, 100),
+				expected.slice(100, 200),
+				{ items: expected.slice(200) },
+			]);
+		});
+	});
+
 	it("continues past a full database page and counts receipts beyond the cleanup record byte limit", async () => {
 		await withReferenceStore(async (root) => {
 			const limits = { recordBytes: 1 };
@@ -293,8 +260,16 @@ describe("committed SQLite catalogue", () => {
 				const metadata = new CataloguePage(root.identity.storageId, origin, { scope: "global" });
 				await expect(readCatalogue(root, metadata, scope)).resolves.toStrictEqual({ items: [expected] });
 				const text = new CataloguePage(root.identity.storageId, origin, { scope: "global", query: "head" });
-				const selected = await readCatalogueTextSnapshot(root, text, scope);
-				expect(selected.entries).toStrictEqual([{ summary: expected, version }]);
+				const revision = await store.catalogueGeneration();
+				const visited: unknown[] = [];
+				await searchCatalogue(root, text, scope, revision, (selected) => {
+					visited.push(selected);
+					return Promise.resolve("head");
+				});
+				expect({ visited, result: text.finish(revision) }).toStrictEqual({
+					visited: [version],
+					result: { items: [expected] },
+				});
 				const usage = new PublishedContentUsageScan(origin, { scope: "workspace" });
 				await readCatalogueUsageInventory(
 					root,

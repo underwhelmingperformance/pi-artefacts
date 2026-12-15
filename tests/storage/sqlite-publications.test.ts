@@ -55,7 +55,7 @@ import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { allocation, binding, identity as fixture } from "../domain/storage-model-fixtures.ts";
 import { createTestProcess } from "../harness/process.ts";
-import { createInput } from "./binding-create-fixtures.ts";
+import { createInput, createProposal } from "./binding-create-fixtures.ts";
 import { draftId, draftOwner } from "./draft-fixtures.ts";
 import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 
@@ -115,33 +115,6 @@ function proposal(current: BindingSnapshot = binding, base = current.selectedVer
 			libraryBundleId: owned.bundleDigest,
 			sha256: inventory.digest,
 			files: inventory.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256, mediaType: "text/html" })),
-		},
-	} as const;
-}
-
-function createProposal({ id, artefactId }: Pick<BindingSnapshot, "id" | "artefactId"> = binding) {
-	const { operation, origin, requestDigest } = ownBindingCreate(createInput(), identity.storageId);
-	return {
-		schemaVersion: 1,
-		kind: "create",
-		state: "reserved",
-		operation,
-		origin,
-		requestDigest,
-		result: {
-			binding: {
-				...binding,
-				id,
-				artefactId,
-				generation: draftIdentifier("generation", `generation_${crypto.randomUUID()}`),
-				feedback: { ...binding.feedback, bindingId: id },
-				draft: {
-					id: draftIdentifier("draft", `draft_${crypto.randomUUID()}`),
-					directory: "/draft/files",
-					entryFile: "index.html",
-				},
-			},
-			initialArtefact: publicationInput().initialArtefact,
 		},
 	} as const;
 }
