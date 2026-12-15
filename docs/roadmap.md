@@ -7,20 +7,22 @@ features. Each milestone can include several independently testable commits.
 
 ## Milestones
 
-1. **Development workflow** (in progress). Update contributor rules, preserve the unfinished annotation work and
-   coordinate independent streams in separate worktrees. Check the combined feature with fresh reviewers. Integrate
-   signed commits and fold corrections into the changes that introduced them.
-2. **Pi and verification** (in progress). Upgrade the pinned Pi SDK and TUI, exercise real session navigation,
-   cancellation, permission prompts and tool discovery. Select tests from staged files. Test the installed distribution
-   separately. Record timings for startup, installation, checks and growing stores.
-3. **Domain boundaries and host lifecycle**. Remove public discovery and extension contracts. Split the Pi runtime by
-   responsibility. Use Effect for viewer ownership first. Test cancellation during startup, successful transfer, stale
-   bindings, failed close and retry. Express actions and results with checked schemas.
-4. **Storage, review and browser foundations**. Replace JSON metadata with indexed SQLite operations. Exercise crashes,
-   concurrent writers, exact retries and growing histories. Remove full-session scans and arbitrary lifetime limits.
-   Model private review and version placement explicitly. Compile browser entry points from TypeScript. Demonstrate a
-   local interactive chart, changing DOM, element annotation and automated inspection in an ordinary browser. Verify
-   enforceable isolation before enabling authored scripts.
+1. **Development workflow** (complete). The contributor rules cover parallel worktrees, independent feature review and
+   signed commits. The unfinished annotation changes remain available for the viewer milestone.
+2. **Pi and verification** (complete). The extension uses Pi 1.10.0. Tests cover navigation, cancellation, permission
+   prompts and tool discovery. The commit hook checks the staged files in a temporary checkout and selects local tests.
+   The installed package has a separate test. The verification baseline below includes startup and publication timings.
+3. **Domain boundaries and host lifecycle** (in progress). The public extension API has been removed. Effect manages
+   static viewer ownership through startup, handoff, cancellation and failed shutdown. The Pi tool describes publication
+   limits and rechecks arguments after hooks. Split the remaining Pi runtime by responsibility and derive the types for
+   each action and result from their schemas.
+4. **Storage, review and browser foundations** (in progress). The viewer and document bridge compile from TypeScript.
+   Long Pi sessions no longer block private review. A fresh check still reads the whole transcript to detect duplicate
+   entry IDs on other branches. Find a way to avoid that scan without losing the check. Replace JSON metadata with
+   indexed SQLite operations. Exercise crashes, concurrent writers, exact retries and growing histories. Remove the
+   remaining lifetime limits. Model private review and version placement explicitly. Demonstrate a local interactive
+   chart, changing DOM, element annotation and automated inspection in an ordinary browser. Verify enforceable isolation
+   before enabling authored scripts.
 5. **Independent architecture review**. Give fresh reviewers only the product requirements and working code once Pi,
    Effect ownership, SQLite publication and recovery, review and the interactive browser demonstration work together.
    Reconsider technology choices in light of the findings.
@@ -47,3 +49,22 @@ features. Each milestone can include several independently testable commits.
 13. **Distribution**. Install the packed extension outside the checkout. Exercise the full author, revise, annotate,
     send, reopen, export and cleanup workflow on macOS and Linux across x64 and arm64. Document supported environments
     and any remaining limitations.
+
+## Verification baseline
+
+Vitest ran 247 files in 15 minutes 24 seconds with four workers on an arm64 Mac with Node 24.21.0 and pnpm 12.11.2. The
+installed extension test took 38 seconds with a populated pnpm store. Both measurements include contention from other
+work on the machine. Record the worker count and machine load when comparing future runs.
+
+A disposable Pi session took 803 ms to start after imports. Creating an HTML artefact took 385 ms. Publishing a single
+`index.html` took 1.49 seconds for the first version. The median publication time was 3.04 seconds for versions 6 to 10
+and 2.68 seconds for versions 16 to 20. Fetching the first version five times gave median latencies of 7 ms, 37 ms and 3
+ms with 1, 10 and 20 versions respectively. The variation makes these measurements unsuitable for estimating a growth
+rate.
+
+The JSON store rejected publication 21. Repeat the same sequence with SQLite, check that version 21 publishes, then page
+back through the history and retry the first operation. The retry must return the original receipt.
+
+Routine checks use temporary Pi and browser profiles on the local machine. Reserve a separate Linux environment for
+explicit offline and distribution checks. The offline installation test checks package contents and dependencies.
+Testing an exported document without network access is a separate check in milestone 12.
