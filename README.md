@@ -350,6 +350,10 @@ from a closing callback. Deletion guards authorise only the remainder of that sa
 deletion. The unretained-tombstone path checks this guard in addition to its existing publication and durable-reference
 protection; referenced cleanup remains unimplemented.
 
+When Pi opens an existing store it checks for abandoned version pins. Custom lock providers must implement
+`probeExisting` for this check. Without it Pi leaves every pin in place. If another process is changing references, Pi
+defers the check until the next session.
+
 Reaping removes only ephemeral records whose existing owner lock is acquired through an independently opened descriptor
 using `probeExistingRuntimeLease`. A missing lease is not free evidence. The native probe checks the recorded
 device/inode against its actual independently opened descriptor before attempting the lock. Pathname checks before and

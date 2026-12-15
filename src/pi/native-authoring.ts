@@ -14,7 +14,9 @@ import type { LocalApprovalHost } from "../server/local-approval.ts";
 import { startNodeGallery } from "../server/node-inert-preview.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
+import { ActiveUses } from "../storage/active-uses.ts";
 import { nodeAppDataBackupRename } from "../storage/app-data-backup-rename.ts";
+import { errorCause, LockTimeoutError } from "../storage/errors.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
 import { registerArtefactConfigurationCommand } from "./artefact-configuration-command.ts";
@@ -30,6 +32,14 @@ import { nodePiSavedPointIo } from "./saved-point-io.ts";
 import { standaloneWorkspaceId } from "./standalone-workspace.ts";
 
 const TOOL_CONSUMER = "artefact-tool";
+
+export class ViewerCleanupError extends Error {
+	override readonly name = "ViewerCleanupError";
+
+	constructor(cause: Readonly<Error>) {
+		super("Could not check for abandoned artefact viewers. Pi will try again next session.", { cause });
+	}
+}
 
 export interface NativePiAuthoringOptions extends Omit<
 	Parameters<typeof registerPiAuthoringLifecycle>[1],
@@ -200,6 +210,15 @@ export function registerNativePiAuthoring(
 			const selected = await settings.resolve(context);
 			const root = await (options.openStore?.(selected.storageRoot) ??
 				StoreRoot.open(selected.storageRoot, options.storeOptions));
+			try {
+				await root.run((scope) => new ActiveUses(root).reapAbandoned(scope));
+			} catch (error) {
+				if (!(error instanceof LockTimeoutError && error.waitMs === 0)) {
+					await Promise.allSettled([
+						Promise.try(() => options.onDiagnostic?.(new ViewerCleanupError(errorCause(error)))),
+					]);
+				}
+			}
 			activeStore = { configuredPath: selected.storageRoot, storageId: root.identity.storageId, sessionId };
 			return root;
 		},

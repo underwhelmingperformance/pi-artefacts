@@ -872,19 +872,30 @@ const inspectionDataStates = [
 	},
 ];
 
-function viewerCleanupFailures() {
+function controlledReferenceLocks() {
 	const native = new KernelLocks();
-	let failPinRemoval = false;
+	let failNext = false;
 	const locks: KernelLockProvider = {
 		acquire: (path, options) => {
-			if (failPinRemoval && path.endsWith("/references.lock")) {
-				failPinRemoval = false;
-				return Promise.reject(new Error("Pin removal failed"));
+			if (failNext && path.endsWith("/references.lock")) {
+				failNext = false;
+				return Promise.reject(new Error(path));
 			}
 			return native.acquire(path, options);
 		},
+		probeExisting: native.probeExisting.bind(native),
 		probe: (path) => native.probe(path),
 	};
+	return {
+		locks,
+		failNextAcquisition: () => {
+			failNext = true;
+		},
+	};
+}
+
+function viewerCleanupFailures() {
+	const { locks, failNextAcquisition } = controlledReferenceLocks();
 	const start: typeof startNodeInertPreview = async (ref, reader, previous) => {
 		const viewer = await startNodeInertPreview(ref, reader, previous);
 		let failed = false;
@@ -896,7 +907,7 @@ function viewerCleanupFailures() {
 					throw new InertPreviewError("Listener close failed");
 				}
 				await viewer.close();
-				failPinRemoval = true;
+				failNextAcquisition();
 			},
 		};
 	};
@@ -2274,6 +2285,45 @@ describe("native Pi authoring", () => {
 		unsubscribe();
 	});
 
+	it("reports a failed startup pin check without disclosing the store path", async () => {
+		const { locks, failNextAcquisition } = controlledReferenceLocks();
+		const diagnostics: string[] = [];
+		const host = await authoringRuntimeFixture({
+			mode: "json",
+			register: (pi, _lifecycle, paths) =>
+				createStandaloneArtefacts(
+					{
+						platform: "linux",
+						nodeExecutable: "/host/bin/node",
+						bootstrapPath: () => "/package/dist/node/pi/desktop-url-exec.js",
+						childProcessDebugEnabled: () => false,
+						environment: () => ({}),
+						realpath: (path) => Promise.resolve(path),
+						isDirectory: () => Promise.resolve(false),
+						isExecutableFile: () => Promise.resolve(false),
+						spawn: () => assert.fail("Unexpected viewer launch"),
+					},
+					() => paths.agentDir,
+					{
+						storeOptions: { locks },
+						writeDiagnostic: (message) => {
+							diagnostics.push(message);
+						},
+					},
+				)(pi),
+		});
+		fixtures.push(host);
+		const { client, version } = await publishForInspection(host);
+		await client.open({ viewer: "static", target: { kind: "version", ref: version.ref } });
+		await host.runtime.newSession();
+		failNextAcquisition();
+		await host.runtime.newSession();
+		expect({ diagnostics, errors: host.errors }).toStrictEqual({
+			diagnostics: ["Could not check for abandoned artefact viewers. Pi will try again next session."],
+			errors: [],
+		});
+	});
+
 	it("offers Close again for a failed listener and reports failed pin removal after the retry", async () => {
 		const { host, roots, ui, unsubscribe } = await fixture(viewerCleanupFailures());
 		const { session } = host.runtime;
@@ -2302,8 +2352,7 @@ describe("native Pi authoring", () => {
 			notices: [
 				{ message: "Could not close the viewer. Retry /artefacts close.", type: "error" },
 				{
-					message:
-						"Viewer closed, but cleanup failed. Restart Pi to release the store lease. Any remaining version pins need separate cleanup.",
+					message: "Viewer closed, but cleanup failed. Restart Pi to release any remaining file locks.",
 					type: "error",
 				},
 				{ message: "No viewers available to close.", type: "info" },
@@ -2312,8 +2361,8 @@ describe("native Pi authoring", () => {
 		});
 		await host.runtime.newSession();
 		const next = lastRoot(roots);
-		const reaped = await next.run((scope) => new ActiveUses(next).fenced(scope, (fence) => fence.reap()));
-		expect(reaped.removed).toStrictEqual(pins.records);
+		const remaining = await next.run((scope) => new ActiveUses(next).fenced(scope, (fence) => fence.inspect()));
+		expect(remaining.records).toStrictEqual([]);
 		unsubscribe();
 	});
 

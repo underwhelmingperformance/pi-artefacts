@@ -7,7 +7,7 @@ import { ReferenceConflictError, referenceRef } from "../domain/retained-referen
 import { sameRuntimeLeaseFile } from "../domain/runtime-lease.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { errorCause, ExistingLockIdentityMismatchError } from "./errors.ts";
-import { KernelLocks, runIoScope } from "./kernel-lock.ts";
+import { runIoScope } from "./kernel-lock.ts";
 import type { ExistingLockProbe, LockOptions, LockScope } from "./kernel-lock.ts";
 import { referenceFailure, referenceOptions, runReferenceFence, withReferenceMethods } from "./reference-fence.ts";
 import { assertUnpinned, assertNotTombstoned } from "./reference-protection.ts";
@@ -83,6 +83,13 @@ export interface ActiveUseFence {
 	readonly reap: (after?: number, limit?: number) => Promise<ReapedPins>;
 }
 
+async function reapPages(fence: ActiveUseFence, after?: number): Promise<void> {
+	const { next } = await fence.reap(after);
+	if (next !== undefined) {
+		await reapPages(fence, next);
+	}
+}
+
 export interface ActiveUseOptions {
 	readonly probe?: ExistingLockProbe;
 }
@@ -95,11 +102,25 @@ export interface ActiveUseOptions {
  */
 export class ActiveUses {
 	readonly #root: StoreRoot;
-	readonly #probe: ExistingLockProbe;
+	readonly #probe: ExistingLockProbe | undefined;
 
 	constructor(root: StoreRoot, options: ActiveUseOptions = {}) {
 		this.#root = root;
-		this.#probe = options.probe ?? new KernelLocks();
+		const { locks } = root;
+		this.#probe = options.probe ?? (locks.probeExisting && { probeExisting: locks.probeExisting.bind(locks) });
+	}
+
+	reapAbandoned(admission: LockScope): Promise<void> {
+		return this.#root.track(admission, async () => {
+			if (!this.#probe) {
+				return;
+			}
+			const existing = await this.#root.managedDirectory("locks").file("references.lock");
+			if (!existing) {
+				return;
+			}
+			await this.#phase((fence) => reapPages(fence), referenceOptions(admission, { waitMs: 0 }));
+		});
 	}
 
 	prepare(input: unknown): ActiveUsePin {
@@ -232,7 +253,7 @@ export class ActiveUses {
 	}
 
 	async #freeOwner(nonce: string, expected: RuntimeLeaseFileIdentity | undefined): Promise<readonly string[]> {
-		if (!expected) {
+		if (!expected || !this.#probe) {
 			return [];
 		}
 		const before = await readExistingRuntimeLeaseIdentity(this.#root.paths.leases, nonce);

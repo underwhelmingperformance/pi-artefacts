@@ -104,6 +104,26 @@ async function withReplacedOwner<Value>(root: StoreRoot, path: string, use: () =
 }
 
 describe("active-use lifetime and failure cleanup", () => {
+	it.each([
+		["unavailable", {}],
+		["held", { probeExisting: () => Promise.resolve("held" as const) }],
+	] as const)("preserves pins when the store lease probe is %s", async (_state, probe) => {
+		const native = new KernelLocks();
+		const locks = { acquire: native.acquire.bind(native), probe: native.probe.bind(native), ...probe };
+		await withPublication(locks, async (root, version) => {
+			const owner = await StoreRoot.open(root.path);
+			try {
+				const uses = new ActiveUses(owner);
+				await owner.run((scope) => uses.fenced(scope, (fence) => fence.acquire(uses.prepare(version.ref))));
+			} finally {
+				await owner.close();
+			}
+			const before = inspectPins(root);
+			await root.run((scope) => new ActiveUses(root).reapAbandoned(scope));
+			expect(inspectPins(root)).toStrictEqual(before);
+		});
+	});
+
 	it("preserves a live owner's pin when a replacement descriptor is probed then the original pathname is restored", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);

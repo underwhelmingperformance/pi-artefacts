@@ -1646,6 +1646,7 @@ async function verifyShutdownRetry({ pinFailure }: { readonly pinFailure: Readon
 			}
 			return native.acquire(path, options);
 		},
+		probeExisting: native.probeExisting.bind(native),
 		probe: (path) => native.probe(path),
 	};
 	const { host, client, published, roots } = await fixture(

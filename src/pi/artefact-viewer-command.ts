@@ -81,8 +81,7 @@ async function chooseViewer(ui: ViewerUi, admission: ViewerClose, offset = 0): P
 			ui.notify(`Could not close the viewer. ${retry}`, "error");
 			return;
 		}
-		const cleanup = typeof viewer.target === "string" ? "" : " Any remaining version pins need separate cleanup.";
-		ui.notify(`Viewer closed, but cleanup failed. Restart Pi to release the store lease.${cleanup}`, "error");
+		ui.notify("Viewer closed, but cleanup failed. Restart Pi to release any remaining file locks.", "error");
 	}
 }
 

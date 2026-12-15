@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { DesktopHandoffError, handoffDesktopUrl, handoffPrivateReviewUrl } from "./pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "./pi/desktop-url-handoff.ts";
-import { registerNativePiAuthoring } from "./pi/native-authoring.ts";
+import { registerNativePiAuthoring, ViewerCleanupError } from "./pi/native-authoring.ts";
 import { bindPrivateReviewPresenter } from "./pi/private-review-commands.ts";
 import type { LocalApprovalHost } from "./server/local-approval.ts";
 import { createNodeAppDataGrantApprovalPresenter } from "./server/node-app-data-grant-approval.ts";
@@ -61,6 +61,11 @@ export function createStandaloneArtefacts(
 			}),
 		);
 		return registerNativePiAuthoring(pi, {
+			onDiagnostic: (error) => {
+				if (error instanceof ViewerCleanupError) {
+					writeDiagnostic(error.message);
+				}
+			},
 			...(getAgentDir === undefined ? {} : { getAgentDir }),
 			...(storeOptions === undefined ? {} : { storeOptions }),
 			composition: {

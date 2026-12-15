@@ -57,7 +57,7 @@ export interface ExistingLockProbe {
 	readonly probeExisting: (path: string, expected?: RuntimeLeaseFileIdentity) => Promise<ExistingLockState>;
 }
 
-export interface KernelLockProvider {
+export interface KernelLockProvider extends Partial<ExistingLockProbe> {
 	readonly acquire: (path: string, options?: LockOptions) => Promise<KernelLock>;
 	readonly probe: (path: string) => Promise<LockState>;
 }
