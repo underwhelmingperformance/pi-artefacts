@@ -100,6 +100,7 @@ import {
 	UNPUBLISHED_INHERITANCE_CONSUMER,
 } from "./binding-inheritance.ts";
 import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
+import { branchExtends, PiBranchSelection, registryCurrent } from "./branch-selection.ts";
 import { ExactReviewSession } from "./exact-review-session.ts";
 import { bindPrivateReviewCommands } from "./private-review-commands.ts";
 import { PiPublicationRegistryAppend } from "./publication-registry.ts";
@@ -405,28 +406,11 @@ function branchOf(ctx: PiRegistryContext): PiRegistryBranch {
 	return { sessionId: manager.getSessionId(), leafId: manager.getLeafId(), entries: manager.getBranch() };
 }
 
-function branchExtends(earlier: PiRegistryBranch, current: PiRegistryBranch): boolean {
-	return (
-		earlier.sessionId === current.sessionId &&
-		earlier.entries.every((entry, index) => current.entries[index]?.id === entry.id)
-	);
-}
-
 function originActive(origin: CreateOrigin, branch: PiRegistryBranch): boolean {
 	return (
 		origin.sessionId === branch.sessionId &&
 		(origin.anchorEntryId === undefined || branch.entries.some((entry) => entry.id === origin.anchorEntryId))
 	);
-}
-
-function registryCurrent(checked: PiRegistryBranch, current: PiRegistryBranch): boolean {
-	return current.entries
-		.slice(checked.entries.length)
-		.every(
-			(entry) =>
-				entry.type !== "custom" ||
-				(entry.customType !== BINDING_MUTATION_REFERENCE_TYPE && entry.customType !== PUBLICATION_REFERENCE_TYPE),
-		);
 }
 
 // Pre-commit retries address the same staged intent and completion reserve by this key.
@@ -467,15 +451,10 @@ export class PiAuthoringRuntime {
 	#clients = new AbortController();
 	#uiCommands = new AbortController();
 	#agentAppDataGrant: AgentAppDataGrant | undefined;
-	#revision = 0;
+	readonly #selection = new PiBranchSelection();
 	#admissionOrder = 0;
-	#ready = false;
 	#service: PiAuthoringService | undefined;
 	#projector: PiAuthoringProjector | undefined;
-	#projection: PiBranchBindingProjection | undefined;
-	#checkedBranch: PiRegistryBranch | undefined;
-	// Admission captures ancestry synchronously; registry references still require canonical projection.
-	#admittedBranch: PiRegistryBranch | undefined;
 	#scheduler: PendingReconciliationScheduler | undefined;
 	#closing: Promise<void> | undefined;
 	readonly #removalCommands = new Set<Promise<void>>();
@@ -544,19 +523,13 @@ export class PiAuthoringRuntime {
 	}
 
 	finishNavigation(): Promise<void> {
-		if (this.#navigation.consumeChange(this.#ctx.sessionManager) || !this.#includesProjection(branchOf(this.#ctx))) {
+		if (
+			this.#navigation.consumeChange(this.#ctx.sessionManager) ||
+			!this.#selection.isCompatible(branchOf(this.#ctx))
+		) {
 			return this.rebuild(true);
 		}
 		return Promise.resolve();
-	}
-
-	#includesProjection(branch: PiRegistryBranch): boolean {
-		return (
-			this.#admittedBranch !== undefined &&
-			branchExtends(this.#admittedBranch, branch) &&
-			this.#checkedBranch !== undefined &&
-			branchExtends(this.#checkedBranch, branch)
-		);
 	}
 
 	#revokeClients(): void {
@@ -577,16 +550,11 @@ export class PiAuthoringRuntime {
 			this.#consumedBindings.clear();
 			this.#revokeClients();
 		}
-		this.#ready = false;
-		this.#revision += 1;
-		const revision = this.#revision;
+		const branch = branchOf(this.#ctx);
+		const revision = this.#selection.begin(replace, branch);
 		const commands = this.#uiCommands;
 		this.#uiCommands = new AbortController();
 		commands.abort();
-		const branch = branchOf(this.#ctx);
-		if (replace || this.#admittedBranch === undefined) {
-			this.#admittedBranch = branch;
-		}
 		return this.#rebuild(branch, revision);
 	}
 
@@ -630,7 +598,7 @@ export class PiAuthoringRuntime {
 	}
 
 	connect(value: unknown): AuthoringClient {
-		if (!this.#ready || this.#lifetime.signal.aborted || !this.#service) {
+		if (!this.#selection.ready || this.#lifetime.signal.aborted || !this.#service) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const { consumerId } = parsePublicationScope({
@@ -685,8 +653,8 @@ export class PiAuthoringRuntime {
 						const branch = branchOf(this.#ctx);
 						const current = this.#bindings(branch).find((binding) => binding.id === selected.id);
 						if (
-							this.#checkedBranch === undefined ||
-							!registryCurrent(this.#checkedBranch, branch) ||
+							this.#selection.selected === undefined ||
+							!registryCurrent(this.#selection.selected.branch, branch) ||
 							current?.generation !== selected.generation ||
 							!isDeepStrictEqual(current.selectedVersion, selected.selectedVersion)
 						) {
@@ -817,7 +785,7 @@ export class PiAuthoringRuntime {
 	admitCaptureCleanup(
 		ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>,
 	): AdmittedCaptureCleanup {
-		if (this.#lifetime.signal.aborted || !this.#ready) {
+		if (this.#lifetime.signal.aborted || !this.#selection.ready) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const { sessionManager, signal: callerSignal, ui } = ctx;
@@ -830,12 +798,12 @@ export class PiAuthoringRuntime {
 			...(hostSignal ? [hostSignal] : []),
 		]);
 		const origin = branchOf(ctx);
-		const revision = this.#revision;
+		const { revision } = this.#selection;
 		const requireOrigin = (): void => {
 			if (
 				signal.aborted ||
-				!this.#ready ||
-				revision !== this.#revision ||
+				!this.#selection.ready ||
+				revision !== this.#selection.revision ||
 				ctx.mode !== "tui" ||
 				!ctx.hasUI ||
 				ctx.ui !== ui ||
@@ -846,7 +814,7 @@ export class PiAuthoringRuntime {
 				this.#ctx.signal !== hostSignal ||
 				ctx.sessionManager !== sessionManager ||
 				this.#ctx.sessionManager !== sessionManager ||
-				this.#admittedBranch?.sessionId !== origin.sessionId
+				this.#selection.admitted?.sessionId !== origin.sessionId
 			) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
@@ -950,7 +918,7 @@ export class PiAuthoringRuntime {
 	): AppDataCommandOrigin {
 		const projector = this.#projector;
 		const commandSignal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, this.#uiCommands.signal]);
-		if (commandSignal.aborted || !this.#ready || projector === undefined) {
+		if (commandSignal.aborted || !this.#selection.ready || projector === undefined) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const callerSignal = ctx.signal;
@@ -966,7 +934,7 @@ export class PiAuthoringRuntime {
 		const origin = readBranch(ctx);
 		const requireOrigin = (): void => {
 			// Pi invalidates SDK getters after shutdown, including on a rejected storage read.
-			if (signal.aborted || !this.#ready) {
+			if (signal.aborted || !this.#selection.ready) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			const current = readBranch(ctx);
@@ -982,10 +950,7 @@ export class PiAuthoringRuntime {
 				!branchExtends(origin, branch) ||
 				!registryCurrent(origin, current) ||
 				!registryCurrent(origin, branch) ||
-				this.#admittedBranch === undefined ||
-				!branchExtends(this.#admittedBranch, branch) ||
-				this.#checkedBranch === undefined ||
-				!branchExtends(this.#checkedBranch, branch)
+				!this.#selection.isCompatible(branch)
 			) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
@@ -1397,7 +1362,7 @@ export class PiAuthoringRuntime {
 		}
 		const projector = this.#projector;
 		const lifetime = AbortSignal.any([this.#lifetime.signal, this.#clients.signal]);
-		if (lifetime.aborted || !this.#ready || projector === undefined) {
+		if (lifetime.aborted || !this.#selection.ready || projector === undefined) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const run = ctx.signal;
@@ -1421,7 +1386,7 @@ export class PiAuthoringRuntime {
 		const requireRecipient = () => {
 			if (
 				lifetime.aborted ||
-				!this.#ready ||
+				!this.#selection.ready ||
 				ctx.signal !== run ||
 				this.#ctx.signal !== run ||
 				this.sessionTransitioning ||
@@ -1445,13 +1410,7 @@ export class PiAuthoringRuntime {
 		const requireOrigin = () => {
 			requireRecipient();
 			const current = branchOf(this.#ctx);
-			if (
-				this.#admittedBranch === undefined ||
-				!branchExtends(this.#admittedBranch, current) ||
-				this.#checkedBranch === undefined ||
-				!branchExtends(this.#checkedBranch, current) ||
-				!registryCurrent(origin, current)
-			) {
+			if (!this.#selection.isCompatible(current) || !registryCurrent(origin, current)) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			if (this.#agentAppDataGrant !== grant) {
@@ -2018,27 +1977,24 @@ export class PiAuthoringRuntime {
 		connected?: PiRegistryBranch,
 		callerSignal?: Readonly<AbortSignal>,
 	): AuthoringContext & { readonly requireAdmission: () => void; readonly isBranchActive: () => boolean } {
-		if (signal.aborted || !this.#ready) {
+		if (signal.aborted || !this.#selection.ready) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const branch = branchOf(this.#ctx);
-		if (
-			this.#checkedBranch === undefined ||
-			this.#admittedBranch === undefined ||
-			!branchExtends(this.#admittedBranch, branch) ||
-			!branchExtends(this.#checkedBranch, branch) ||
-			(connected !== undefined && !branchExtends(connected, branch))
-		) {
+		if (connected !== undefined && !branchExtends(connected, branch)) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		if (this.sessionTransitioning) {
-			throw new AuthoringAdmissionError("session_busy");
+			throw new AuthoringAdmissionError(this.#selection.isCompatible(branch) ? "session_busy" : "stale_runtime");
 		}
-		this.#admittedBranch = branch;
-		const revision = this.#revision;
+		const selection = this.#selection.admit(branch);
+		if (!selection) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const { revision } = this.#selection;
 		const admissionOrder = ++this.#admissionOrder;
 		let selectedBranch = branch;
-		let checkedBranch = this.#checkedBranch;
+		let checkedBranch = selection.branch;
 		const admittedSignal = this.#ctx.signal;
 		// Caller cancellation survives branch-compatible client replacement; branch eligibility is checked separately.
 		const recordingAdmissionSignal = AbortSignal.any([
@@ -2054,7 +2010,12 @@ export class PiAuthoringRuntime {
 		const isBranchActive = (): boolean =>
 			!signal.aborted && !this.sessionTransitioning && branchExtends(selectedBranch, branchOf(this.#ctx));
 		const requireAdmission = (): void => {
-			if (signal.aborted || admittedSignal?.aborted === true || revision !== this.#revision || !this.#ready) {
+			if (
+				signal.aborted ||
+				admittedSignal?.aborted === true ||
+				revision !== this.#selection.revision ||
+				!this.#selection.ready
+			) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			if (!isBranchActive() || this.#ctx.signal?.aborted === true) {
@@ -2082,8 +2043,8 @@ export class PiAuthoringRuntime {
 		};
 		const validate = (original: CreateOrigin): boolean =>
 			!callSignal.aborted &&
-			revision === this.#revision &&
-			this.#ready &&
+			revision === this.#selection.revision &&
+			this.#selection.ready &&
 			this.#ctx.signal?.aborted !== true &&
 			!this.sessionTransitioning &&
 			branchExtends(selectedBranch, branchOf(this.#ctx)) &&
@@ -2125,7 +2086,9 @@ export class PiAuthoringRuntime {
 				validate: (original, workspaceId) => {
 					const current =
 						workspaceId === this.#workspaceId && validate(original) ? this.#bindings(branchOf(this.#ctx)) : [];
-					const projected = this.#projection?.bindings.find((fact) => fact.binding.id === original.bindingId)?.binding;
+					const projected = this.#selection.selected?.projection.bindings.find(
+						(fact) => fact.binding.id === original.bindingId,
+					)?.binding;
 					return current.find(
 						(binding) =>
 							binding.id === original.bindingId &&
@@ -2139,7 +2102,9 @@ export class PiAuthoringRuntime {
 				eligible: (candidate) => this.#available(candidate, branchOf(this.#ctx)),
 				validate: (original) => {
 					const current = validate(original) ? this.#bindings(branchOf(this.#ctx)) : [];
-					const projected = this.#projection?.bindings.find((fact) => fact.binding.id === original.bindingId)?.binding;
+					const projected = this.#selection.selected?.projection.bindings.find(
+						(fact) => fact.binding.id === original.bindingId,
+					)?.binding;
 					return current.find(
 						(binding) =>
 							binding.id === original.bindingId &&
@@ -2178,7 +2143,9 @@ export class PiAuthoringRuntime {
 	}
 
 	#bindings(branch: PiRegistryBranch): readonly BindingSnapshot[] {
-		const bindings = new Map(this.#projection?.bindings.map((fact) => [fact.binding.id, fact.binding]));
+		const bindings = new Map(
+			this.#selection.selected?.projection.bindings.map((fact) => [fact.binding.id, fact.binding]),
+		);
 		for (let pass = 0; pass < this.#consumedBindings.size; pass += 1) {
 			let advanced = false;
 			for (const fact of this.#consumedBindings.values()) {
@@ -2208,34 +2175,23 @@ export class PiAuthoringRuntime {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const projection = await projector.project(branch, scope);
-		if (this.#lifetime.signal.aborted || revision !== this.#revision) {
+		if (this.#lifetime.signal.aborted || revision !== this.#selection.revision) {
 			return undefined;
 		}
 		const current = branchOf(this.#ctx);
-		if (
-			!branchExtends(branch, current) ||
-			this.#admittedBranch === undefined ||
-			!branchExtends(this.#admittedBranch, current) ||
-			(this.#ready && this.#checkedBranch !== undefined && !branchExtends(this.#checkedBranch, current))
-		) {
-			return undefined;
-		}
-		if (!registryCurrent(branch, current)) {
+		const result = this.#selection.install(revision, branch, current, projection);
+		if (result === "retry") {
 			return this.#project(current, revision, scope);
 		}
-		this.#projection = projection;
-		this.#checkedBranch = current;
-		this.#admittedBranch = current;
-		this.#ready = true;
-		return { branch: current, projection };
+		return result === "ready" ? { branch: current, projection } : undefined;
 	}
 
-	#eligible(origin: CreateOrigin, branch: PiRegistryBranch, checked = this.#checkedBranch): boolean {
+	#eligible(origin: CreateOrigin, branch: PiRegistryBranch, checked = this.#selection.selected?.branch): boolean {
 		return (
 			!this.#lifetime.signal.aborted &&
 			!this.#navigation.changed(this.#ctx.sessionManager) &&
-			this.#admittedBranch !== undefined &&
-			branchExtends(this.#admittedBranch, branch) &&
+			this.#selection.admitted !== undefined &&
+			branchExtends(this.#selection.admitted, branch) &&
 			checked !== undefined &&
 			branch.sessionId === checked.sessionId &&
 			originActive(origin, branch) &&
@@ -2247,7 +2203,7 @@ export class PiAuthoringRuntime {
 	#available(
 		record: { readonly origin: CreateOrigin; readonly operation: OperationKey },
 		branch: PiRegistryBranch,
-		checked = this.#checkedBranch,
+		checked = this.#selection.selected?.branch,
 	): boolean {
 		if (!this.#eligible(record.origin, branch, checked)) {
 			return false;
@@ -2298,7 +2254,7 @@ export class PiAuthoringRuntime {
 				this.#ctx,
 				this.#lifetime.signal,
 				(origin, result, branch) => {
-					const current = this.#projection?.bindings.find(
+					const current = this.#selection.selected?.projection.bindings.find(
 						(fact) => fact.binding.id === authoringBinding(record).id,
 					)?.binding;
 					return (
@@ -2346,7 +2302,9 @@ export class PiAuthoringRuntime {
 				this.#ctx,
 				this.#lifetime.signal,
 				(origin, result, branch) => {
-					const current = this.#projection?.bindings.find((fact) => fact.binding.id === record.binding.id)?.binding;
+					const current = this.#selection.selected?.projection.bindings.find(
+						(fact) => fact.binding.id === record.binding.id,
+					)?.binding;
 					return (
 						this.#available(record, branch) &&
 						isDeepStrictEqual(origin, record.origin) &&
@@ -2398,11 +2356,11 @@ export class PiAuthoringRuntime {
 		if (this.sessionTransitioning) {
 			return true;
 		}
-		const sources = this.#projection?.inheritedSources ?? [];
+		const sources = this.#selection.selected?.projection.inheritedSources ?? [];
 		const retries = await pMap(
 			sources,
 			async (source) => {
-				if (revision !== this.#revision || this.#lifetime.signal.aborted) {
+				if (revision !== this.#selection.revision || this.#lifetime.signal.aborted) {
 					throw new AuthoringAdmissionError("stale_runtime");
 				}
 				if (sourceAdopted(root.identity.storageId, source, branch)) {
@@ -2452,7 +2410,11 @@ export class PiAuthoringRuntime {
 							));
 					return false;
 				} catch (error) {
-					if (context.signal.aborted || revision !== this.#revision || !branchExtends(branch, branchOf(this.#ctx))) {
+					if (
+						context.signal.aborted ||
+						revision !== this.#selection.revision ||
+						!branchExtends(branch, branchOf(this.#ctx))
+					) {
 						throw errorCause(error);
 					}
 					void this.#diagnose(errorCause(error));
@@ -2467,11 +2429,14 @@ export class PiAuthoringRuntime {
 	}
 
 	async #retry(): Promise<boolean> {
-		const revision = this.#revision;
+		const { revision } = this.#selection;
 		try {
 			return await this.#reconcileBranch();
 		} catch (error) {
-			if (error instanceof AuthoringAdmissionError && (revision !== this.#revision || this.sessionTransitioning)) {
+			if (
+				error instanceof AuthoringAdmissionError &&
+				(revision !== this.#selection.revision || this.sessionTransitioning)
+			) {
 				return true;
 			}
 			if (
@@ -2495,14 +2460,20 @@ export class PiAuthoringRuntime {
 		}
 		const root = await this.#root;
 		const branch = branchOf(this.#ctx);
-		if (!this.#includesProjection(branch)) {
+		if (!this.#selection.isCompatible(branch)) {
 			return true;
 		}
-		const selected = await root.run((scope) => this.#project(branch, this.#revision, scope), this.#lifetime.signal);
-		if (selected === undefined || !this.#ready || !branchExtends(selected.branch, branchOf(this.#ctx))) {
+		const { revision } = this.#selection;
+		const selected = await root.run((scope) => this.#project(branch, revision, scope), this.#lifetime.signal);
+		if (
+			selected === undefined ||
+			revision !== this.#selection.revision ||
+			!this.#selection.ready ||
+			!branchExtends(selected.branch, branchOf(this.#ctx))
+		) {
 			return true;
 		}
-		const inheritedPending = await this.#inheritBindings(root, selected.branch, this.#revision, "deferred");
+		const inheritedPending = await this.#inheritBindings(root, selected.branch, revision, "deferred");
 		const pending = await service.reconcilePending(this.#context("pi-artefacts:reconciliation", this.#lifetime.signal));
 		return inheritedPending || pending;
 	}
