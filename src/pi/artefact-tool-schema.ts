@@ -9,11 +9,11 @@ import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 
 type Schema =
 	| { readonly description: string }
-	| { readonly type: "string"; readonly maxLength: number; readonly pattern?: string }
+	| { readonly type: "string"; readonly minLength?: number; readonly maxLength: number; readonly pattern?: string }
 	| { readonly type: "integer"; readonly minimum: number; readonly maximum: number }
 	| { readonly enum: readonly (string | number | boolean)[] }
 	| { readonly anyOf: readonly Schema[] }
-	| { readonly type: "array"; readonly items: Schema; readonly maxItems: number }
+	| { readonly type: "array"; readonly items: Schema; readonly minItems?: number; readonly maxItems: number }
 	| {
 			readonly type: "object";
 			readonly properties: Readonly<Record<string, Schema>>;
@@ -75,14 +75,19 @@ const registry = union(
 const receiptFields = { operationId, binding, registry };
 const receipt = object(receiptFields);
 const sha256: Schema = { type: "string", maxLength: 64, pattern: "^[0-9a-f]{64}$" };
-const filePath: Schema = { type: "string", maxLength: FILE_PATH_LIMITS.characters };
+const filePath: Schema = { type: "string", minLength: 1, maxLength: FILE_PATH_LIMITS.characters };
 const fileInfo = object({
 	path: filePath,
 	mediaType: { type: "string", maxLength: 256 },
 	bytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
 	sha256,
 });
-const fileArray = (items: Schema): Schema => ({ type: "array", items, maxItems: DEFAULT_FILE_INPUT_LIMITS.files });
+const fileArray = (items: Schema, minItems = 0): Schema => ({
+	type: "array",
+	items,
+	minItems,
+	maxItems: DEFAULT_FILE_INPUT_LIMITS.files,
+});
 const wireContent = union(
 	object({ kind: literal("utf8"), text: { type: "string", maxLength: DEFAULT_FILE_INPUT_LIMITS.versionBytes } }),
 	object({
@@ -95,10 +100,14 @@ const wireContent = union(
 	}),
 );
 const wireFile = object({ path: filePath, content: wireContent });
-const source = union(
-	object({ kind: literal("draft"), draftId: id("draft") }),
-	object({ kind: literal("files"), files: fileArray(wireFile) }),
-);
+export const publicationGuidance = `Each publication must include index.html and may contain up to ${DEFAULT_FILE_INPUT_LIMITS.files} files and ${DEFAULT_FILE_INPUT_LIMITS.versionBytes / (1024 * 1024)} MiB in total after decoding.`;
+const source = {
+	description: publicationGuidance,
+	anyOf: [
+		object({ kind: literal("draft"), draftId: id("draft") }),
+		object({ kind: literal("files"), files: fileArray(wireFile, 1) }),
+	],
+};
 const bindingTarget = object({ kind: literal("binding"), bindingId: id("binding") });
 const versionTarget = object({ kind: literal("version"), ref });
 const contentTarget = union(bindingTarget, versionTarget);
@@ -386,8 +395,8 @@ export const artefactToolOutputSchema = {
 	),
 };
 
-function codePointLengthWithin(value: string, maximum: number): boolean {
-	if (value.length <= maximum) {
+function codePointLengthWithin(value: string, maximum: number, minimum = 0): boolean {
+	if (value.length <= maximum && value.length >= minimum * 2) {
 		return true;
 	}
 	let length = 0;
@@ -401,19 +410,19 @@ function codePointLengthWithin(value: string, maximum: number): boolean {
 			return false;
 		}
 	}
-	return true;
+	return length >= minimum;
 }
 
 export function matches(schema: Schema, value: unknown): boolean {
-	if ("description" in schema) {
-		// An unconstrained JSON Schema property; its owning adapter checks the domain representation.
-		return true;
-	}
 	if ("anyOf" in schema) {
 		return schema.anyOf.some((branch) => matches(branch, value));
 	}
 	if ("enum" in schema) {
 		return schema.enum.some((entry) => entry === value);
+	}
+	if (!("type" in schema)) {
+		// The application data adapter checks unconstrained JSON values.
+		return true;
 	}
 	switch (schema.type) {
 		case "string": {
@@ -421,7 +430,7 @@ export function matches(schema: Schema, value: unknown): boolean {
 				typeof value === "string" &&
 				value.isWellFormed() &&
 				value.length <= schema.maxLength * 2 &&
-				codePointLengthWithin(value, schema.maxLength) &&
+				codePointLengthWithin(value, schema.maxLength, schema.minLength) &&
 				(schema.pattern === undefined || new RegExp(schema.pattern, "u").test(value))
 			);
 		}
@@ -431,7 +440,11 @@ export function matches(schema: Schema, value: unknown): boolean {
 			);
 		}
 		case "array": {
-			return Array.isArray(value) && arrayValues(value, schema.maxItems).every((item) => matches(schema.items, item));
+			if (!Array.isArray(value)) {
+				return false;
+			}
+			const items = arrayValues(value, schema.maxItems);
+			return items.length >= (schema.minItems ?? 0) && items.every((item) => matches(schema.items, item));
 		}
 		case "object": {
 			if (typeof value !== "object" || value === null || Array.isArray(value)) {

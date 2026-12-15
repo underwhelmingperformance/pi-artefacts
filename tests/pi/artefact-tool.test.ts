@@ -1094,6 +1094,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			calls: [],
 		});
 		expect(signature.get("text")).toMatch(/artefact[\s\S]*publish[\s\S]*schemaVersion/u);
+		expect(signature.get("text")).toMatch(/200 files[\s\S]*16 MiB/u);
 	});
 
 	it("gives native gallery instructions without allocating a viewer when launch is false", async () => {

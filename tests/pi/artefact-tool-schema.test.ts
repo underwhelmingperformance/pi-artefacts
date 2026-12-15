@@ -118,6 +118,7 @@ describe("artefact tool portable schemas", () => {
 		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: true },
 		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: false },
 		{ action: "read", target: { kind: "binding", bindingId } },
+		{ action: "read", target: { kind: "binding", bindingId }, paths: ["\u2028"] },
 		{
 			action: "read",
 			target: { kind: "version", ref: { artefactId, version: 1 } },
@@ -152,6 +153,14 @@ describe("artefact tool portable schemas", () => {
 		{ action: "versions", artefactId, signal: {} },
 		{ action: "versions", artefactId, extra: true },
 		{ action: "publish" },
+		{
+			action: "publish",
+			bindingId,
+			expectedBindingGeneration: generation,
+			versionDescription: "First",
+			source: { kind: "files", files: [] },
+		},
+		{ action: "read", target: { kind: "binding", bindingId }, paths: [""] },
 		{ action: "read" },
 		{ action: "read", target: { kind: "binding", bindingId }, limitBytes: -1 },
 		{ action: "read", target: { kind: "binding", bindingId }, limitBytes: 16 * 1024 * 1024 + 1 },

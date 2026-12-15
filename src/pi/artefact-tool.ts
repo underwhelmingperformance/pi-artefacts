@@ -34,6 +34,7 @@ import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
+	publicationGuidance,
 	validateArtefactToolInput,
 	validateArtefactToolOutput,
 } from "./artefact-tool-schema.ts";
@@ -387,8 +388,7 @@ export function registerArtefactTool(
 			"Use publish `app_data: true` to opt in to local application data. Omission preserves the previous head setting (off on first publish); false disables access without deleting records. Opt-in does not grant access.",
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
-		description:
-			"Create, attach or checkout HTML authoring drafts with Pi feedback routing. Publish drafts or UTF-8/base64 files, read published content, or open a static viewer: exact publication source, or a read-only gallery with target {kind:'gallery', scope:'session'|'workspace'|'global'}. Optional launch requests use the host opener when available. Gallery results never include the URL; if not launched, follow the instructions for the local /artefacts gallery command. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.",
+		description: `Create, attach or check out HTML drafts in Pi. Publish drafts or UTF-8/base64 files. ${publicationGuidance} Read published content, open the exact publication source or browse a read-only gallery with target {kind:'gallery', scope:'session'|'workspace'|'global'}. Optional launch requests use the host opener when available. Gallery results never include the URL; if not launched, follow the instructions for the local /artefacts gallery command. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.`,
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",

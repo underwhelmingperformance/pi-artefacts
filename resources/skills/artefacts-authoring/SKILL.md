@@ -24,6 +24,9 @@ Use the `artefact` tool supplied by this package in Pi 1.10.0. Author HTML, not 
 
 ## Publish a revision
 
+Include `index.html` at the root. Each publication can contain up to 200 files and 16 MiB in total. The size limit
+applies to the decoded bytes of all files, including supporting assets.
+
 Call `artefact` with these fields, substituting identities from the latest checked binding:
 
 - `action: "publish"`
