@@ -907,6 +907,34 @@ describe("live Pi CREATE authoring", () => {
 		}).toStrictEqual({ timers: 0, revoked: false, bindings: [receipt.binding], entries: [] });
 	});
 
+	it("keeps cancellation specific to each pending CREATE across a compatible rebuild", async () => {
+		vi.useFakeTimers();
+		const value = await fixture();
+		const client = value.active().connect("companion");
+		const caller = new AbortController();
+		value.controls.persistentAppendFailure = new Error("Registry unavailable");
+		const cancelled = await client.create(request, { operationId: newOperationId(), signal: caller.signal });
+		const active = await client.create(request, { operationId: newOperationId() });
+		caller.abort();
+		delete value.controls.persistentAppendFailure;
+		await value.active().rebuild();
+
+		const pass = observePass(value);
+		await vi.advanceTimersByTimeAsync(0);
+		await expect(pass).resolves.toBe(false);
+		await expect(client.operation(cancelled.operationId)).resolves.toStrictEqual({
+			...(await clientInspection(value, cancelled)),
+			receipt: {
+				...cancelled,
+				registry: { status: "pending", recordId: cancelled.registry.recordId, reason: "unrecorded" },
+			},
+		});
+		await expect(client.operation(active.operationId)).resolves.toStrictEqual({
+			...(await clientInspection(value, active)),
+			receipt: recorded(active),
+		});
+	});
+
 	it("records every canonical pending CREATE on reload without another agent turn", async () => {
 		const value = await fixture();
 		const client = value.active().connect("companion");

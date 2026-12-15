@@ -3,7 +3,6 @@ import { clearTimeout, setTimeout } from "node:timers";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import pMap from "p-map";
 import type { ReadonlyDeep } from "type-fest";
 
 import type {
@@ -18,7 +17,6 @@ import type {
 	PublicationReceipt,
 	PublishedContentUsage,
 	ReadSnapshot,
-	RegistryStatus,
 	Scope,
 	VersionInfo,
 } from "../api/types.ts";
@@ -36,8 +34,7 @@ import type { CaptureCleanupPlan } from "../domain/capture-cleanup.ts";
 import { exactReviewSelection } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
-import { parsePublicationScope, publicationRecordId } from "../domain/publication.ts";
-import type { PublicationRecord } from "../domain/publication.ts";
+import { parsePublicationScope } from "../domain/publication.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
@@ -53,12 +50,7 @@ import {
 	AuthoringCallCancelledError,
 	AuthoringService,
 } from "../service/authoring-service.ts";
-import type {
-	AuthoringContext,
-	AuthoringRecord,
-	AuthoringRecordingMode,
-	AuthoringOptions,
-} from "../service/authoring-service.ts";
+import type { AuthoringContext, AuthoringRecord, AuthoringOptions } from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
@@ -75,12 +67,7 @@ import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { ExactReviewDraftWriteIo } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import type { ManagedDirectoryIo } from "../storage/managed-descendants.ts";
-import { isDraftReservation } from "../storage/publication-commit.ts";
-import {
-	DEFAULT_PUBLICATION_OPERATION_LIMITS,
-	PublicationNamespace,
-	PublicationOperationMissingError,
-} from "../storage/publication-namespace.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../storage/publication-namespace.ts";
 import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
 import {
@@ -92,21 +79,14 @@ import {
 import type { StoreRoot } from "../storage/store-root.ts";
 import { isOriginatingBinding, PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import type { PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
-import {
-	draftInheritanceRequest,
-	inheritanceConsumer,
-	inheritanceOperation,
-	sourceAdopted,
-	UNPUBLISHED_INHERITANCE_CONSUMER,
-} from "./binding-inheritance.ts";
-import { PiBindingMutationRegistryAppend, PiRegistryAttemptError } from "./binding-mutation-registry.ts";
+import { UNPUBLISHED_INHERITANCE_CONSUMER } from "./binding-inheritance.ts";
 import { branchExtends, PiBranchSelection, registryCurrent } from "./branch-selection.ts";
 import { ExactReviewSession } from "./exact-review-session.ts";
+import { PiOperationRecording } from "./operation-recording.ts";
+import { PiOperationRecovery } from "./operation-recovery.ts";
 import { bindPrivateReviewCommands } from "./private-review-commands.ts";
-import { PiPublicationRegistryAppend } from "./publication-registry.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import {
-	bindingMutationRecordId,
 	BINDING_MUTATION_REFERENCE_TYPE,
 	PUBLICATION_REFERENCE_TYPE,
 	readRegistryReference,
@@ -385,11 +365,6 @@ interface ActivePrivateReview {
 	readonly controller: AbortController;
 }
 
-interface RecordingAdmission {
-	readonly order: number;
-	readonly signal: Readonly<AbortSignal> | undefined;
-}
-
 function callOptionsSignal(value: unknown = {}): Readonly<AbortSignal> | undefined {
 	return validateInput(() => {
 		const fields = fixedDataFields(value, [[], ["signal"]]);
@@ -428,14 +403,13 @@ function captureCleanupOperationKey(target: OperationKey): OperationKey {
 
 /** Owns one SDK runtime lifetime; branch replacements revoke clients, not canonical operations. */
 export class PiAuthoringRuntime {
-	readonly #pi: AuthoringPi;
+	readonly #recording: PiOperationRecording;
 	readonly #ctx: PiRegistryContext;
 	readonly #root: Promise<StoreRoot>;
 	readonly #lifetime = new AbortController();
 	readonly #workspaceId: string;
 	readonly #createOptions: AuthoringOptions;
 	readonly #composition: PiAuthoringComposition;
-	readonly #admissions = new Map<string, RecordingAdmission>();
 	// Synchronous canonical consumption fences generations before registry recording or native drainage.
 	readonly #consumedBindings = new Map<
 		string,
@@ -452,10 +426,9 @@ export class PiAuthoringRuntime {
 	#uiCommands = new AbortController();
 	#agentAppDataGrant: AgentAppDataGrant | undefined;
 	readonly #selection = new PiBranchSelection();
-	#admissionOrder = 0;
 	#service: PiAuthoringService | undefined;
 	#projector: PiAuthoringProjector | undefined;
-	#scheduler: PendingReconciliationScheduler | undefined;
+	#recovery: PiOperationRecovery | undefined;
 	#closing: Promise<void> | undefined;
 	readonly #removalCommands = new Set<Promise<void>>();
 	readonly #grantCommands = new Set<Promise<void>>();
@@ -472,13 +445,24 @@ export class PiAuthoringRuntime {
 		onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>,
 		composition: PiAuthoringComposition = {},
 	) {
-		this.#pi = pi;
 		this.#ctx = ctx;
 		this.#root = root;
 		this.#workspaceId = workspaceId;
 		this.#createOptions = createOptions;
 		this.#composition = composition;
 		this.#onDiagnostic = onDiagnostic;
+		this.#recording = new PiOperationRecording({
+			pi,
+			ctx,
+			lifetime: this.#lifetime.signal,
+			branch: () => branchOf(ctx),
+			projected: (id) => this.#selection.selected?.projection.bindings.find((fact) => fact.binding.id === id)?.binding,
+			available: (record, branch) => this.#available(record, branch),
+			recorded: () => {
+				this.#revokeStaleReviewRecipients();
+			},
+			diagnose: (error) => this.#diagnose(error),
+		});
 		this.#reviewSavedPoints =
 			composition.nativeReview && new PiReviewSavedPoints(() => ctx.sessionManager, composition.nativeReview.pointIo);
 		if (this.#reviewSavedPoints !== undefined) {
@@ -582,19 +566,21 @@ export class PiAuthoringRuntime {
 				this.#projector = new PiActiveBranchBindingProjection(root, new BindingOperationReads(root, publications));
 			}
 		}
-		this.#scheduler ??= new PendingReconciliationScheduler({
-			signal: this.#lifetime.signal,
-			pass: () => this.#retry(),
-			onError: (error) => this.#diagnose(error),
+		this.#recovery ??= new PiOperationRecovery({
+			createScheduler: (options) => new PendingReconciliationScheduler(options),
+			lifetime: this.#lifetime.signal,
+			root,
+			service: this.#service,
+			selection: this.#selection,
+			transitioning: () => this.sessionTransitioning,
+			branch: () => branchOf(this.#ctx),
+			clientSignal: () => this.#clients.signal,
+			project: this.#project.bind(this),
+			context: this.#context.bind(this),
+			available: (record) => this.#available(record, branchOf(this.#ctx)),
+			diagnose: (error) => this.#diagnose(error),
 		});
-		const selected = await root.run((scope) => this.#project(branch, revision, scope), this.#lifetime.signal);
-		try {
-			if (selected !== undefined) {
-				await this.#inheritBindings(root, selected.branch, revision);
-			}
-		} finally {
-			this.requestReconciliation();
-		}
+		await this.#recovery.restore(branch, revision);
 	}
 
 	connect(value: unknown): AuthoringClient {
@@ -1941,7 +1927,7 @@ export class PiAuthoringRuntime {
 	}
 
 	requestReconciliation(): void {
-		this.#scheduler?.request();
+		this.#recovery?.request();
 	}
 
 	/** Revoke synchronously and drain before lease release; call again to retry failed drainage. */
@@ -1949,7 +1935,7 @@ export class PiAuthoringRuntime {
 		this.#agentAppDataGrant = undefined;
 		this.#lifetime.abort();
 		this.#clients.abort();
-		this.#scheduler?.dispose();
+		this.#recovery?.dispose();
 		this.#closing ??= this.#drain();
 		return this.#closing;
 	}
@@ -1958,7 +1944,7 @@ export class PiAuthoringRuntime {
 		let failure: Error | undefined = undefined;
 		try {
 			await Promise.all([...this.#removalCommands, ...this.#grantCommands, ...this.#reviewCommands.keys()]);
-			await this.#scheduler?.drain();
+			await this.#recovery?.drain();
 			const root = await this.#root;
 			await this.#previews.drain();
 			await root.close();
@@ -1992,7 +1978,6 @@ export class PiAuthoringRuntime {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const { revision } = this.#selection;
-		const admissionOrder = ++this.#admissionOrder;
 		let selectedBranch = branch;
 		let checkedBranch = selection.branch;
 		const admittedSignal = this.#ctx.signal;
@@ -2001,6 +1986,7 @@ export class PiAuthoringRuntime {
 			...(admittedSignal ? [admittedSignal] : []),
 			...(callerSignal ? [callerSignal] : []),
 		]);
+		const recording = this.#recording.admit(recordingAdmissionSignal, (origin) => originActive(origin, selectedBranch));
 		const callSignal = AbortSignal.any([signal, recordingAdmissionSignal]);
 		const origin: CreateOrigin = {
 			sessionId: branch.sessionId,
@@ -2116,26 +2102,8 @@ export class PiAuthoringRuntime {
 			},
 			bindings,
 			consume,
-			admitRecording: (operation, recordingSignal) => {
-				this.#admitRecording(
-					operationKeyDigest(operation),
-					admissionOrder,
-					recordingSignal === undefined
-						? recordingAdmissionSignal
-						: AbortSignal.any([recordingSignal, recordingAdmissionSignal]),
-				);
-			},
-			record: (record, mode, recordingSignal) =>
-				this.#record(
-					record,
-					mode,
-					recordingSignal,
-					originActive(record.origin, selectedBranch) ? admissionOrder : undefined,
-				),
+			...recording,
 			eligible: (record) => this.#available(record, branchOf(this.#ctx), checkedBranch),
-			canRetryRecording: (record) =>
-				this.#admissions.get(operationKeyDigest(record.operation))?.signal?.aborted !== true &&
-				this.#available(record, branchOf(this.#ctx)),
 			requestReconciliation: () => {
 				this.requestReconciliation();
 			},
@@ -2223,113 +2191,6 @@ export class PiAuthoringRuntime {
 		});
 	}
 
-	#admitRecording(key: string, order: number, signal: Readonly<AbortSignal> | undefined): void {
-		if ((this.#admissions.get(key)?.order ?? -1) < order) {
-			this.#admissions.set(key, { order, signal });
-		}
-	}
-
-	#record(
-		record: AuthoringRecord,
-		mode: AuthoringRecordingMode,
-		recordingSignal: Readonly<AbortSignal>,
-		admissionOrder: number | undefined,
-	): RegistryStatus {
-		const key = operationKeyDigest(record.operation);
-		// Commit completion already captured admission before visibility; only a fresh request replaces it.
-		if (mode === "explicit" && admissionOrder !== undefined) {
-			this.#admitRecording(key, admissionOrder, recordingSignal);
-		}
-		if (record.kind === "publish") {
-			if (isDraftReservation(record)) {
-				throw new TypeError("Cannot record an uncaptured publication");
-			}
-			return this.#recordPublication(record, mode, recordingSignal, key);
-		}
-		const recordId = bindingMutationRecordId(record.kind, record.operation);
-		let adapter: PiBindingMutationRegistryAppend | undefined = undefined;
-		try {
-			adapter = new PiBindingMutationRegistryAppend(
-				this.#pi,
-				this.#ctx,
-				this.#lifetime.signal,
-				(origin, result, branch) => {
-					const current = this.#selection.selected?.projection.bindings.find(
-						(fact) => fact.binding.id === authoringBinding(record).id,
-					)?.binding;
-					return (
-						this.#available(record, branch) &&
-						isDeepStrictEqual(origin, record.origin) &&
-						result.kind === record.kind &&
-						isDeepStrictEqual(result.binding, authoringBinding(record)) &&
-						((current === undefined && record.kind !== "checkout") ||
-							isDeepStrictEqual(current, authoringBinding(record)) ||
-							(record.kind === "checkout" && isDeepStrictEqual(current, record.expectedBinding)))
-					);
-				},
-				{ signal: mode === "automatic" ? this.#admissions.get(key)?.signal : recordingSignal },
-			);
-		} catch (error) {
-			void this.#diagnose(new PiRegistryAttemptError("validate", errorCause(error)));
-			return { status: "pending", recordId, reason: "stale-branch" };
-		}
-		const attempt = mode === "inspect" ? adapter.inspect.bind(adapter) : adapter.record.bind(adapter);
-		const result = attempt(record.operation, record.origin, recordId, {
-			kind: record.kind,
-			binding: authoringBinding(record),
-		});
-		if (mode !== "inspect" && result.registry.status === "recorded") {
-			this.#admissions.delete(key);
-			this.#revokeStaleReviewRecipients();
-		}
-		if (result.error) {
-			void this.#diagnose(result.error);
-		}
-		return result.registry;
-	}
-
-	#recordPublication(
-		record: PublicationRecord,
-		mode: AuthoringRecordingMode,
-		signal: Readonly<AbortSignal>,
-		key: string,
-	): RegistryStatus {
-		const recordId = publicationRecordId(record.operation);
-		let adapter: PiPublicationRegistryAppend | undefined = undefined;
-		try {
-			adapter = new PiPublicationRegistryAppend(
-				this.#pi,
-				this.#ctx,
-				this.#lifetime.signal,
-				(origin, result, branch) => {
-					const current = this.#selection.selected?.projection.bindings.find(
-						(fact) => fact.binding.id === record.binding.id,
-					)?.binding;
-					return (
-						this.#available(record, branch) &&
-						isDeepStrictEqual(origin, record.origin) &&
-						isDeepStrictEqual(result, record.result) &&
-						(isDeepStrictEqual(current, record.binding) || isDeepStrictEqual(current, record.result.successorBinding))
-					);
-				},
-				{ signal: mode === "automatic" ? this.#admissions.get(key)?.signal : signal },
-			);
-		} catch (error) {
-			void this.#diagnose(new PiRegistryAttemptError("validate", errorCause(error)));
-			return { status: "pending", recordId, reason: "stale-branch" };
-		}
-		const attempt = mode === "inspect" ? adapter.inspect.bind(adapter) : adapter.record.bind(adapter);
-		const result = attempt(record.operation, record.origin, recordId, record.result);
-		if (mode !== "inspect" && result.registry.status === "recorded") {
-			this.#admissions.delete(key);
-			this.#revokeStaleReviewRecipients();
-		}
-		if (result.error) {
-			void this.#diagnose(result.error);
-		}
-		return result.registry;
-	}
-
 	async #diagnoseAppDataRemoval(error: Readonly<Error>): Promise<void> {
 		void this.#diagnose(error);
 		try {
@@ -2345,137 +2206,6 @@ export class PiAuthoringRuntime {
 		} catch {
 			// Diagnostic consumers cannot change a committed result or interrupt reconciliation.
 		}
-	}
-
-	async #inheritBindings(
-		root: StoreRoot,
-		branch: PiRegistryBranch,
-		revision: number,
-		recording: "immediate" | "deferred" = "immediate",
-	): Promise<boolean> {
-		if (this.sessionTransitioning) {
-			return true;
-		}
-		const sources = this.#selection.selected?.projection.inheritedSources ?? [];
-		const retries = await pMap(
-			sources,
-			async (source) => {
-				if (revision !== this.#selection.revision || this.#lifetime.signal.aborted) {
-					throw new AuthoringAdmissionError("stale_runtime");
-				}
-				if (sourceAdopted(root.identity.storageId, source, branch)) {
-					return false;
-				}
-				const service = this.#service;
-				if (!service) {
-					throw new AuthoringAdmissionError("stale_runtime");
-				}
-				const operation = inheritanceOperation(root.identity.storageId, branch.sessionId, source);
-				const signal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal]);
-				const context = this.#context(inheritanceConsumer(source), signal, branch);
-				let { origin } = context;
-				try {
-					// Earlier adoptions may have appended references in this pass; eligibility needs checked ancestry.
-					await root.run((scope) => context.bindings(scope), context.signal);
-					try {
-						// Replay keeps the canonical destination admission, never the foreign source's ancestry alone.
-						({ origin } = await service.operation(context, operation.operationId));
-					} catch (error) {
-						if (!Error.isError(error) || !(error instanceof PublicationOperationMissingError)) {
-							throw errorCause(error);
-						}
-					}
-					if (!this.#available({ origin, operation }, branchOf(this.#ctx))) {
-						return false;
-					}
-					// A scheduled pass records each committed identity once through automatic reconciliation.
-					// Its own pending inspection must not request another immediate pass and reset backoff.
-					const attachmentContext: AuthoringContext =
-						recording === "immediate"
-							? { ...context, origin }
-							: {
-									...context,
-									origin,
-									record: (record, _mode, recordingSignal) => context.record(record, "inspect", recordingSignal),
-									requestReconciliation: () => {},
-								};
-					await (source.binding.selectedVersion === undefined
-						? service.attachDraft(attachmentContext, draftInheritanceRequest(source), {
-								operationId: operation.operationId,
-							})
-						: service.attach(
-								attachmentContext,
-								{ mode: "reference", ref: source.binding.selectedVersion, feedback: "pi" },
-								{ operationId: operation.operationId },
-							));
-					return false;
-				} catch (error) {
-					if (
-						context.signal.aborted ||
-						revision !== this.#selection.revision ||
-						!branchExtends(branch, branchOf(this.#ctx))
-					) {
-						throw errorCause(error);
-					}
-					void this.#diagnose(errorCause(error));
-					// Failed native work has drained; refresh eligibility without blocking the other inherited sources.
-					await root.run((scope) => context.bindings(scope), context.signal);
-					return this.#available({ origin, operation }, branchOf(this.#ctx));
-				}
-			},
-			{ concurrency: 1 },
-		);
-		return retries.some(Boolean);
-	}
-
-	async #retry(): Promise<boolean> {
-		const { revision } = this.#selection;
-		try {
-			return await this.#reconcileBranch();
-		} catch (error) {
-			if (
-				error instanceof AuthoringAdmissionError &&
-				(revision !== this.#selection.revision || this.sessionTransitioning)
-			) {
-				return true;
-			}
-			if (
-				this.#lifetime.signal.aborted &&
-				error instanceof LockCancelledError &&
-				error.wasCancelledBy(this.#lifetime.signal.reason)
-			) {
-				return false;
-			}
-			throw error;
-		}
-	}
-
-	async #reconcileBranch(): Promise<boolean> {
-		const service = this.#service;
-		if (!service || this.#lifetime.signal.aborted) {
-			return false;
-		}
-		if (this.sessionTransitioning) {
-			return true;
-		}
-		const root = await this.#root;
-		const branch = branchOf(this.#ctx);
-		if (!this.#selection.isCompatible(branch)) {
-			return true;
-		}
-		const { revision } = this.#selection;
-		const selected = await root.run((scope) => this.#project(branch, revision, scope), this.#lifetime.signal);
-		if (
-			selected === undefined ||
-			revision !== this.#selection.revision ||
-			!this.#selection.ready ||
-			!branchExtends(selected.branch, branchOf(this.#ctx))
-		) {
-			return true;
-		}
-		const inheritedPending = await this.#inheritBindings(root, selected.branch, revision, "deferred");
-		const pending = await service.reconcilePending(this.#context("pi-artefacts:reconciliation", this.#lifetime.signal));
-		return inheritedPending || pending;
 	}
 }
 
