@@ -77,6 +77,7 @@ async function fixture(
 			readonly abortRun: (reason: unknown) => void;
 			readonly replaceRun: () => void;
 			readonly project: (project: PiAuthoringProjector["project"]) => void;
+			readonly refresh: () => Promise<void>;
 			readonly revoke: () => Promise<void>;
 		}>,
 	) => Promise<void>,
@@ -242,6 +243,7 @@ async function fixture(
 				project: (value) => {
 					readProjection = value;
 				},
+				refresh: () => runtime.rebuild(),
 				revoke: () => runtime.rebuild(true),
 			});
 		} finally {
@@ -558,6 +560,21 @@ describe("artefact_data in released Pi", () => {
 });
 
 describe("artefact_data list", () => {
+	it("keeps a grant on refresh and revokes it when Pi replaces the branch", async () => {
+		await fixture(async ({ list, seed, refresh, revoke }) => {
+			const incarnation = await seed(["Row_A"]);
+			const query = { limit: 1, keyPrefix: "Row_" };
+			await refresh();
+			const refreshed = await list(query);
+			await revoke();
+			const replaced = await list(query);
+			expect({ refreshed, replaced }).toStrictEqual({
+				refreshed: listSuccess({ incarnation, revision: 1, items: [{ key: "Row_A", revision: 1, value: true }] }),
+				replaced: failure(denied),
+			});
+		});
+	});
+
 	it("pages a literal prefix with an exact read grant and rejects mismatched queries and fields", async () => {
 		await fixture(
 			async ({ list, seed, grant }) => {

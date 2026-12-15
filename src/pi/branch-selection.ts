@@ -1,4 +1,4 @@
-import type { PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
+import type { PiActiveBranchBindingProjection, PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import type { PiRegistryBranch } from "./registry-append.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE, PUBLICATION_REFERENCE_TYPE } from "./registry-reference.ts";
 
@@ -17,6 +17,13 @@ export function registryCurrent(checked: PiRegistryBranch, current: PiRegistryBr
 				entry.type !== "custom" ||
 				(entry.customType !== BINDING_MUTATION_REFERENCE_TYPE && entry.customType !== PUBLICATION_REFERENCE_TYPE),
 		);
+}
+
+export interface PiCommandOrigin {
+	readonly origin: PiRegistryBranch;
+	readonly projector: Pick<PiActiveBranchBindingProjection, "project">;
+	readonly signal: Readonly<AbortSignal>;
+	readonly requireOrigin: () => void;
 }
 
 interface Selection {

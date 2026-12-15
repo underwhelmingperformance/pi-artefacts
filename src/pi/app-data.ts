@@ -1,0 +1,1108 @@
+import { isDeepStrictEqual } from "node:util";
+
+import type { ReadonlyDeep } from "type-fest";
+
+import type { BindingSnapshot, OperationId } from "../api/types.ts";
+import { appDataBackupSnapshot } from "../domain/app-data-backup.ts";
+import {
+	appDataInspectionSelection,
+	appDataOperationId,
+	appDataOperationRequest,
+} from "../domain/app-data-selection.ts";
+import type { AppDataSelection } from "../domain/app-data-selection.ts";
+import { AppDataConflictError, appDataDigest, parseAppDataGet } from "../domain/app-data.ts";
+import type { AppDataGet, AppDataPage } from "../domain/app-data.ts";
+import { validateInput } from "../domain/input-errors.ts";
+import { sameReference } from "../domain/retained-reference.ts";
+import type { AppDataGrantApprovalPresenter, AppDataGrantApprovalRequest } from "../server/app-data-grant-approval.ts";
+import { AppDataAuthorityError, AppDataService } from "../service/app-data-service.ts";
+import type { AppDataInspection } from "../service/app-data-service.ts";
+import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
+import { AppDataBackups } from "../storage/app-data-backup.ts";
+import type { AppDataBackupIo, AppDataBackupReceipt } from "../storage/app-data-backup.ts";
+import { AppDataRemovalUncertainError, AppDataStore } from "../storage/app-data-store.ts";
+import type { AppDataRemovalResult, AppDataStoreOptions } from "../storage/app-data-store.ts";
+import { AtomicFileError } from "../storage/atomic-errors.ts";
+import { errorCause, LockCancelledError } from "../storage/errors.ts";
+import type { LockScope } from "../storage/kernel-lock.ts";
+import type { ManagedDirectoryIo } from "../storage/managed-descendants.ts";
+import { PublicationNamespace } from "../storage/publication-namespace.ts";
+import type { CommittedPredecessor, PublicationOperationLimits } from "../storage/publication-namespace.ts";
+import {
+	checkedSelectedPublishedReferenceEvidence,
+	PublishedReferenceMissingError,
+} from "../storage/retained-reference-metadata.ts";
+import type { StoreRoot } from "../storage/store-root.ts";
+import { isOriginatingBinding } from "./active-branch-binding-projection.ts";
+import type { PiCommandOrigin } from "./branch-selection.ts";
+import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
+
+export interface AppDataInspectionPresentation {
+	readonly success: (inspection: AppDataInspection) => void;
+	readonly failure: (error: unknown) => void;
+}
+
+export interface AppDataBackupPresentation {
+	readonly isCurrentUi: () => boolean;
+	readonly success: (receipt: AppDataBackupReceipt | undefined) => void;
+	readonly failure: (error: unknown) => void;
+}
+
+export type AppDataRemovalDecision = "approved" | "cancelled" | "expired";
+
+export interface AppDataRemovalRequest {
+	readonly display: { readonly selection: AppDataSelection; readonly operationId: OperationId };
+	readonly signal: Readonly<AbortSignal>;
+	readonly requireCurrent: () => void;
+	readonly diagnose: (error: Readonly<Error>) => void;
+	/** Call admit synchronously inside the display fence. Return only after that scope has drained. */
+	readonly admitForm: (admit: () => void, signal: Readonly<AbortSignal>) => Promise<void>;
+}
+
+export interface AppDataRemovalPresentation {
+	readonly isCurrentUi: () => boolean;
+	/** Pi Cancel aborts with AppDataRemovalCancelledError. A failed selector aborts with its own error. */
+	readonly cancellation?: Readonly<AbortSignal>;
+	readonly confirm: (request: AppDataRemovalRequest) => Promise<AppDataRemovalDecision>;
+	/** Dismiss and join the Pi selector, returning an independent rejection if it failed. */
+	readonly drainTerminal?: () => Promise<Readonly<Error> | undefined>;
+	readonly success: (outcome: AppDataRemovalResult | "missing" | "expired") => void;
+	readonly failure: (error: Readonly<Error>) => void;
+}
+
+export class AppDataRemovalCancelledError extends Error {
+	override readonly name = "AppDataRemovalCancelledError";
+
+	constructor() {
+		super("Application data removal cancelled in Pi");
+	}
+}
+
+function isAgentAppDataCancellation(
+	error: unknown,
+	reason: unknown,
+	guardFailure: ReadonlyDeep<AuthoringCallCancelledError> | undefined,
+	checked = new Map<AggregateError, boolean>(),
+): boolean {
+	try {
+		if (Object.is(error, reason) || (guardFailure !== undefined && error === guardFailure)) {
+			return true;
+		}
+		if (error instanceof AtomicFileError) {
+			return error.kind === "cancelled" && Object.is(error.cause, reason);
+		}
+		if (error instanceof LockCancelledError) {
+			return error.wasCancelledBy(reason);
+		}
+		if (!(error instanceof AggregateError)) {
+			return false;
+		}
+		const previous = checked.get(error);
+		if (previous !== undefined) {
+			return previous;
+		}
+		checked.set(error, false);
+		const failures: readonly unknown[] = error.errors;
+		const cancelled =
+			failures.length > 0 &&
+			failures.every((failure) => isAgentAppDataCancellation(failure, reason, guardFailure, checked)) &&
+			(error.cause === undefined || isAgentAppDataCancellation(error.cause, reason, guardFailure, checked));
+		checked.set(error, cancelled);
+		return cancelled;
+	} catch {
+		return false;
+	}
+}
+
+function isAppDataRemovalAuthorityDenial(error: unknown): boolean {
+	return error instanceof AppDataAuthorityError || error instanceof PublishedReferenceMissingError;
+}
+
+function isAppDataRemovalRevocation(
+	error: unknown,
+	reason: Readonly<Error> | undefined,
+	stage: "work" | "form" | "delivery",
+	checked = new Map<AggregateError, boolean>(),
+): boolean {
+	try {
+		if (stage !== "work" && error instanceof AuthoringAdmissionError && error.reason === "stale_runtime") {
+			return true;
+		}
+		if (stage === "delivery" && isAppDataRemovalAuthorityDenial(error)) {
+			return true;
+		}
+		if (reason !== undefined && error === reason) {
+			return true;
+		}
+		if (error instanceof AtomicFileError) {
+			const cause: unknown = error.cause;
+			if (stage === "delivery" && error.kind === "io") {
+				// Atomic staging wraps a pre-rename authority guard in an I/O error.
+				return (
+					(cause instanceof AuthoringAdmissionError && cause.reason === "stale_runtime") ||
+					isAppDataRemovalAuthorityDenial(cause)
+				);
+			}
+			return reason !== undefined && error.kind === "cancelled" && cause === reason;
+		}
+		if (error instanceof LockCancelledError) {
+			return reason !== undefined && error.wasCancelledBy(reason);
+		}
+		if (!(error instanceof AggregateError) || error instanceof AppDataRemovalUncertainError) {
+			return false;
+		}
+		const previous = checked.get(error);
+		if (previous !== undefined) {
+			return previous;
+		}
+		checked.set(error, false);
+		const failures: readonly unknown[] = error.errors;
+		const cancelled =
+			failures.length > 0 &&
+			failures.every((failure) => isAppDataRemovalRevocation(failure, reason, stage, checked)) &&
+			(error.cause === undefined || isAppDataRemovalRevocation(error.cause, reason, stage, checked));
+		checked.set(error, cancelled);
+		return cancelled;
+	} catch {
+		return false;
+	}
+}
+
+export class AppDataRemovalAuthorityUnavailableError extends Error {
+	override readonly name = "AppDataRemovalAuthorityUnavailableError";
+
+	constructor() {
+		super(
+			"Application data removal could not be verified. Retry the same selection, reusing the operation ID if available.",
+		);
+	}
+}
+
+type AppDataRemovalDelivery =
+	| AppDataRemovalResult
+	| { readonly status: "missing" }
+	| { readonly status: "failed"; readonly error: Error };
+
+export interface AppDataGrantPresentation {
+	readonly isCurrentUi: () => boolean;
+	readonly cancellation: Readonly<AbortSignal>;
+	readonly confirm: AppDataGrantApprovalPresenter;
+}
+
+interface AgentAppDataGrant {
+	readonly origin: PiRegistryBranch;
+	readonly selection: AppDataSelection;
+}
+
+type AgentAppDataRead<Snapshot> = (
+	service: Readonly<Pick<AppDataService, "get" | "list">>,
+	signal: Readonly<AbortSignal>,
+) => Promise<Snapshot>;
+
+interface AppDataCommandSelection {
+	readonly selection: AppDataSelection;
+	readonly root: StoreRoot;
+	readonly namespace: PublicationNamespace;
+	readonly binding: BindingSnapshot;
+	readonly admission: PiCommandOrigin;
+	readonly requireSelection: () => void;
+	readonly requireUnadvanced: (advances: readonly CommittedPredecessor[]) => void;
+}
+
+export interface PiAppDataOptions {
+	readonly appDataBackup?: AppDataBackupIo & { readonly newOperationId: () => OperationId };
+	readonly appDataRemoval?: {
+		readonly newOperationId: () => OperationId;
+		readonly store?: AppDataStoreOptions;
+		readonly onDiagnostic?: () => void | Promise<void>;
+	};
+	readonly appDataInspection?: {
+		readonly directoryIo?: ManagedDirectoryIo;
+	};
+}
+
+export interface PiAgentReadOrigin {
+	readonly origin: PiRegistryBranch;
+	readonly projector: PiCommandOrigin["projector"];
+	readonly cancellation: Readonly<AbortSignal>;
+	readonly requireRecipient: () => void;
+	readonly requireRegistry: () => void;
+}
+
+interface PiAppDataHost {
+	readonly root: Promise<StoreRoot>;
+	readonly limits: PublicationOperationLimits;
+	readonly admitCommand: (ctx: PiRegistryContext, isCurrentUi?: () => boolean) => PiCommandOrigin;
+	readonly admitAgentRead: (
+		ctx: PiRegistryContext,
+		granted: PiRegistryBranch,
+		toolSignal?: Readonly<AbortSignal>,
+	) => PiAgentReadOrigin;
+	readonly consumed: (binding: BindingSnapshot, origin: PiRegistryBranch) => boolean;
+	readonly available: (advance: CommittedPredecessor, origin: PiRegistryBranch) => boolean;
+	readonly diagnose: (error: Readonly<Error>) => Promise<void>;
+}
+
+export class PiAppData {
+	readonly #host: PiAppDataHost;
+	readonly #options: PiAppDataOptions;
+	readonly #commands = new Set<Promise<void>>();
+	#grant: AgentAppDataGrant | undefined;
+
+	constructor(host: PiAppDataHost, options: PiAppDataOptions) {
+		this.#host = host;
+		this.#options = options;
+	}
+
+	revoke(): void {
+		this.#grant = undefined;
+	}
+
+	async drain(): Promise<void> {
+		await Promise.all(this.#commands);
+	}
+
+	async #selectAppData(admission: PiCommandOrigin, selection: AppDataSelection): Promise<AppDataCommandSelection> {
+		const { origin, projector, requireOrigin, signal } = admission;
+		const { bindingId, expectedBindingGeneration, ref } = selection;
+		const root = await this.#host.root;
+		requireOrigin();
+		const namespace = new PublicationNamespace(root, this.#host.limits);
+		const projection = await root.run((scope) => {
+			requireOrigin();
+			return projector.project(origin, scope, { bindingId, signal });
+		}, signal);
+		requireOrigin();
+		const projected = projection.bindings.find((fact) => fact.binding.id === bindingId);
+		if (
+			projected === undefined ||
+			!isOriginatingBinding(projected) ||
+			projected.binding.generation !== expectedBindingGeneration ||
+			projected.binding.selectedVersion === undefined ||
+			!sameReference(projected.binding.selectedVersion, ref)
+		) {
+			throw new AppDataAuthorityError();
+		}
+		const { binding } = projected;
+		const requireSelection = (): void => {
+			requireOrigin();
+			if (this.#host.consumed(binding, origin)) {
+				throw new AppDataAuthorityError();
+			}
+		};
+		const requireUnadvanced = (advances: readonly CommittedPredecessor[]): void => {
+			requireSelection();
+			if (advances.some((candidate) => this.#host.available(candidate, origin))) {
+				throw new AppDataAuthorityError();
+			}
+		};
+		return { selection, root, namespace, binding, admission, requireSelection, requireUnadvanced };
+	}
+
+	#withAppDataSelectedReference(
+		checked: AppDataCommandSelection,
+		use?: (scope: LockScope) => void | Promise<void>,
+		options?: {
+			readonly requireHead?: true;
+			readonly onHeadAdvanced?: () => void;
+			readonly signal?: Readonly<AbortSignal>;
+			readonly onReleaseFailure?: (error: Readonly<Error>) => void;
+		},
+	): Promise<void> {
+		const { selection, root, namespace, binding, admission, requireUnadvanced } = checked;
+		// Another binding can advance the head without advancing this selection. Check both under the writer fence.
+		return root.run(
+			(scope) =>
+				namespace.withCommittedBindingAdvances(
+					binding,
+					scope,
+					async (advances, fenceScope) => {
+						requireUnadvanced(advances);
+						const { head } = await checkedSelectedPublishedReferenceEvidence(
+							root,
+							selection.ref,
+							fenceScope,
+							this.#options.appDataInspection?.directoryIo,
+						);
+						if (options?.requireHead === true && !sameReference(head, selection.ref)) {
+							if (options.onHeadAdvanced !== undefined) {
+								requireUnadvanced(advances);
+								options.onHeadAdvanced();
+								return;
+							}
+							throw new AppDataAuthorityError();
+						}
+						requireUnadvanced(advances);
+						await use?.(fenceScope);
+					},
+					admission.requireOrigin,
+					options?.onReleaseFailure,
+				),
+			options?.signal ?? admission.signal,
+		);
+	}
+
+	#withAgentAppDataHead(checked: AppDataCommandSelection, admit?: () => void): Promise<void> {
+		const { root, namespace, binding, selection, admission, requireUnadvanced } = checked;
+		return root.run(
+			(scope) =>
+				namespace.withCommittedBindingAdvances(
+					binding,
+					scope,
+					async (advances, fenceScope) => {
+						requireUnadvanced(advances);
+						const { version, head } = await checkedSelectedPublishedReferenceEvidence(
+							root,
+							selection.ref,
+							fenceScope,
+							this.#options.appDataInspection?.directoryIo,
+						);
+						if (!sameReference(head, selection.ref) || version.appData !== true) {
+							throw new AppDataAuthorityError();
+						}
+						requireUnadvanced(advances);
+						admit?.();
+					},
+					admission.requireOrigin,
+				),
+			admission.signal,
+		);
+	}
+
+	async #confirmAppDataGrant(
+		checked: AppDataCommandSelection,
+		confirm: AppDataGrantApprovalPresenter,
+	): Promise<boolean> {
+		const lifetime = new AbortController();
+		const signal = AbortSignal.any([checked.admission.signal, lifetime.signal]);
+		const requireCurrent = () => {
+			checked.requireSelection();
+			signal.throwIfAborted();
+		};
+		const form: { drain?: Promise<{ readonly failure?: Error }>; admitted?: true } = {};
+		const admitForm: AppDataGrantApprovalRequest["admitForm"] = (admit, requestSignal) => {
+			if (form.drain !== undefined) {
+				return Promise.reject(new AppDataAuthorityError());
+			}
+			const formSignal = AbortSignal.any([signal, requestSignal]);
+			const requireForm = () => {
+				requireCurrent();
+				formSignal.throwIfAborted();
+			};
+			const check = (async () => {
+				requireForm();
+				await this.#withAgentAppDataHead(
+					{ ...checked, admission: { ...checked.admission, signal: formSignal, requireOrigin: requireForm } },
+					() => {
+						requireForm();
+						admit();
+					},
+				);
+				requireForm();
+				form.admitted = true;
+			})();
+			form.drain = (async () => {
+				try {
+					await check;
+				} catch (error) {
+					const reason: unknown = formSignal.reason;
+					const cancelled =
+						formSignal.aborted &&
+						(error === reason ||
+							error instanceof AuthoringAdmissionError ||
+							(Error.isError(reason) && error instanceof LockCancelledError && error.wasCancelledBy(reason)) ||
+							(error instanceof AtomicFileError && error.kind === "cancelled" && error.cause === reason));
+					if (!cancelled) {
+						return { failure: errorCause(error) };
+					}
+				}
+				return {};
+			})();
+			return check;
+		};
+		requireCurrent();
+		const [review] = await Promise.allSettled([
+			Promise.try(() =>
+				confirm(
+					Object.freeze({
+						display: Object.freeze({ selection: checked.selection }),
+						signal,
+						requireCurrent,
+						admitForm,
+						diagnose: (failure: Readonly<Error>) => {
+							void this.#host.diagnose(failure);
+						},
+					}),
+				),
+			),
+		]);
+		const admittedBeforeDecision = form.admitted === true;
+		const cancelled = signal.aborted;
+		lifetime.abort();
+		const { failure: formFailure } = (await form.drain) ?? {};
+		if (review.status === "rejected") {
+			const failure = errorCause(review.reason);
+			if (formFailure !== undefined && formFailure !== failure) {
+				throw new AggregateError([failure, formFailure], "Application data grant review and form check failed", {
+					cause: failure,
+				});
+			}
+			throw failure;
+		}
+		if (formFailure !== undefined) {
+			throw formFailure;
+		}
+		if (cancelled || review.value !== "approved") {
+			return false;
+		}
+		if (!admittedBeforeDecision) {
+			throw new AppDataAuthorityError();
+		}
+		return true;
+	}
+
+	async grantAgentAppData(ctx: PiRegistryContext, input: unknown, present: AppDataGrantPresentation): Promise<boolean> {
+		const origin = this.#host.admitCommand(ctx, present.isCurrentUi);
+		const admission: PiCommandOrigin = {
+			...origin,
+			signal: AbortSignal.any([origin.signal, present.cancellation]),
+			requireOrigin: () => {
+				origin.requireOrigin();
+				present.cancellation.throwIfAborted();
+			},
+		};
+		admission.requireOrigin();
+		const previous = this.#grant;
+		const selection = appDataInspectionSelection(input);
+		Object.freeze(selection.ref);
+		Object.freeze(selection);
+		const drained = Promise.withResolvers<void>();
+		this.#commands.add(drained.promise);
+		try {
+			const checked = await this.#selectAppData(admission, selection);
+			await this.#withAgentAppDataHead(checked);
+			if (!(await this.#confirmAppDataGrant(checked, present.confirm))) {
+				return false;
+			}
+			await this.#withAgentAppDataHead(checked);
+			checked.requireSelection();
+			if (this.#grant !== previous) {
+				throw new AppDataAuthorityError();
+			}
+			this.#grant = { origin: admission.origin, selection };
+			return true;
+		} finally {
+			this.#commands.delete(drained.promise);
+			drained.resolve();
+		}
+	}
+
+	getAgentAppData<Result>(
+		ctx: PiRegistryContext,
+		selected: unknown,
+		input: unknown,
+		disclose: (snapshot: AppDataGet) => Result,
+		toolSignal?: Readonly<AbortSignal>,
+	): Promise<Result> {
+		return this.#readAgentAppData(
+			ctx,
+			selected,
+			() => {
+				const key = validateInput(() => parseAppDataGet(input));
+				return (service, signal) => service.get({ key }, signal);
+			},
+			disclose,
+			toolSignal,
+		);
+	}
+
+	listAgentAppData<Result>(
+		ctx: PiRegistryContext,
+		selected: unknown,
+		input: unknown,
+		disclose: (page: AppDataPage) => Result,
+		toolSignal?: Readonly<AbortSignal>,
+	): Promise<Result> {
+		return this.#readAgentAppData(
+			ctx,
+			selected,
+			() => (service, signal) => service.list(input, signal),
+			disclose,
+			toolSignal,
+		);
+	}
+
+	async #readAgentAppData<Snapshot, Result>(
+		ctx: PiRegistryContext,
+		selected: unknown,
+		prepareRead: () => AgentAppDataRead<Snapshot>,
+		disclose: (snapshot: Snapshot) => Result,
+		toolSignal?: Readonly<AbortSignal>,
+	): Promise<Result> {
+		const selection = appDataInspectionSelection(selected);
+		const readSnapshot = prepareRead();
+		const grant = this.#grant;
+		if (!grant || !isDeepStrictEqual(grant.selection, selection)) {
+			throw new AppDataAuthorityError();
+		}
+		const {
+			origin,
+			projector,
+			cancellation,
+			requireRecipient: checkRecipient,
+			requireRegistry,
+		} = this.#host.admitAgentRead(ctx, grant.origin, toolSignal);
+		const read = new AbortController();
+		const abortRead = () => {
+			// Storage scopes wrap non-Error reasons. Share one Error so cancellation checks can compare by identity.
+			read.abort(errorCause(cancellation.reason));
+		};
+		if (cancellation.aborted) {
+			abortRead();
+		} else {
+			cancellation.addEventListener("abort", abortRead, { once: true });
+		}
+		const { signal } = read;
+		let guardFailure: AuthoringCallCancelledError | undefined = undefined;
+		const requireRecipient = () => {
+			checkRecipient();
+			if (signal.aborted) {
+				guardFailure ??= new AuthoringCallCancelledError(errorCause(signal.reason));
+				throw guardFailure;
+			}
+		};
+		const requireOrigin = () => {
+			requireRecipient();
+			requireRegistry();
+			if (this.#grant !== grant) {
+				throw new AppDataAuthorityError();
+			}
+		};
+		try {
+			requireOrigin();
+			const checked = await this.#selectAppData({ origin, projector, signal, requireOrigin }, selection);
+			await this.#withAgentAppDataHead(checked);
+			const { ref, bindingId, expectedBindingGeneration } = selection;
+			const service = new AppDataService(new AppDataStore(checked.root), {
+				admit: (access) =>
+					Promise.resolve(
+						access === "read"
+							? {
+									ref,
+									bindingId,
+									bindingGeneration: expectedBindingGeneration,
+									authority: "native-pi-agent-read",
+									recheck: () => {
+										checked.requireSelection();
+										return true;
+									},
+								}
+							: undefined,
+					),
+			});
+			// A cursor conflict also reveals checked state. Drain the data lock before fencing either result.
+			const snapshot = await readSnapshot(service, signal).catch((error: unknown) => {
+				if (error instanceof AppDataConflictError && error.kind === "cursor") {
+					return error;
+				}
+				throw error;
+			});
+			await this.#withAgentAppDataHead(checked);
+			requireRecipient();
+			if (snapshot instanceof AppDataConflictError) {
+				throw snapshot;
+			}
+			return disclose(snapshot);
+		} catch (error) {
+			// Independent storage failures take precedence over cancellation.
+			const reason: unknown = signal.reason;
+			if (signal.aborted && isAgentAppDataCancellation(error, reason, guardFailure)) {
+				throw guardFailure ?? new AuthoringCallCancelledError(errorCause(reason));
+			}
+			if (
+				(error instanceof AppDataAuthorityError || error instanceof PublishedReferenceMissingError) &&
+				this.#grant === grant
+			) {
+				this.#grant = undefined;
+			}
+			throw error;
+		} finally {
+			cancellation.removeEventListener("abort", abortRead);
+		}
+	}
+
+	async inspectAppData(ctx: PiRegistryContext, input: unknown, present: AppDataInspectionPresentation): Promise<void> {
+		const admission = this.#host.admitCommand(ctx);
+		const { requireOrigin, signal } = admission;
+		let presented = false;
+		let readFailureDuringFinalScan: Error | undefined = undefined;
+		try {
+			requireOrigin();
+			const selection = appDataInspectionSelection(input);
+			const { bindingId, expectedBindingGeneration, ref } = selection;
+			const checked = await this.#selectAppData(admission, selection);
+			const { root, namespace, binding, requireSelection, requireUnadvanced } = checked;
+			await this.#withAppDataSelectedReference(checked);
+			requireSelection();
+			const service = new AppDataService(new AppDataStore(root), {
+				admit: (access) =>
+					Promise.resolve(
+						access === "read"
+							? {
+									ref,
+									bindingId,
+									bindingGeneration: expectedBindingGeneration,
+									authority: "trusted-pi-data-inspection",
+									recheck: () => {
+										requireSelection();
+										return true;
+									},
+								}
+							: undefined,
+					),
+			});
+			const [inspection] = await Promise.allSettled([service.inspect(selection, signal)]);
+			requireSelection();
+			// A committed advance from this generation remains visible after the data lock is released.
+			readFailureDuringFinalScan = inspection.status === "rejected" ? errorCause(inspection.reason) : undefined;
+			await root.run(
+				(scope) =>
+					namespace.withCommittedBindingAdvances(
+						binding,
+						scope,
+						(advances) => {
+							// Authority denial and release after the scan are not scan failures.
+							readFailureDuringFinalScan = undefined;
+							requireUnadvanced(advances);
+							presented = true;
+							if (inspection.status === "rejected") {
+								present.failure(inspection.reason);
+							} else {
+								present.success(inspection.value);
+							}
+						},
+						requireOrigin,
+					),
+				signal,
+			);
+		} catch (error) {
+			if (presented) {
+				void this.#host.diagnose(errorCause(error));
+				return;
+			}
+			requireOrigin();
+			try {
+				present.failure(error);
+			} finally {
+				if (readFailureDuringFinalScan !== undefined) {
+					void this.#host.diagnose(
+						new AggregateError(
+							[readFailureDuringFinalScan, errorCause(error)],
+							"Application data read and final authority scan failed",
+							{ cause: readFailureDuringFinalScan },
+						),
+					);
+				}
+			}
+		}
+	}
+
+	async backupAppData(ctx: PiRegistryContext, input: unknown, present: AppDataBackupPresentation): Promise<void> {
+		const admission = this.#host.admitCommand(ctx, present.isCurrentUi);
+		const { requireOrigin, signal } = admission;
+		let committed: AppDataBackupReceipt | undefined = undefined;
+		try {
+			requireOrigin();
+			const dependencies = this.#options.appDataBackup;
+			if (dependencies === undefined) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const { selection, operationId = dependencies.newOperationId() } = appDataOperationRequest(input);
+			const checked = await this.#selectAppData(admission, selection);
+			const { root, requireSelection } = checked;
+			const backups = new AppDataBackups(root, dependencies);
+			await this.#withAppDataSelectedReference(checked, async (scope) => {
+				committed = await backups.replay(selection, operationId, scope, requireSelection);
+			});
+			if (committed === undefined) {
+				const snapshot = await new AppDataStore(root).read(
+					selection.ref.artefactId,
+					requireSelection,
+					(state) => (state === undefined ? undefined : appDataBackupSnapshot(state, selection, operationId)),
+					signal,
+				);
+				// The point-in-time snapshot owns no data lock when entering the publication fence.
+				await this.#withAppDataSelectedReference(checked, async (scope) => {
+					committed = await backups.replay(selection, operationId, scope, requireSelection);
+					if (committed === undefined && snapshot !== undefined) {
+						committed = await backups.publish(snapshot, scope, requireSelection);
+					}
+				});
+			}
+		} catch (error) {
+			if (committed === undefined) {
+				requireOrigin();
+				present.failure(error);
+				return;
+			}
+			void this.#host.diagnose(errorCause(error));
+		}
+		// A release failure or cancellation after visibility does not undo the receipt.
+		requireOrigin();
+		present.success(committed);
+	}
+
+	async #confirmAppDataRemoval(
+		checked: AppDataCommandSelection,
+		operationId: OperationId,
+		confirm: AppDataRemovalPresentation["confirm"],
+		workSignal: Readonly<AbortSignal>,
+		diagnose: (error: Readonly<Error>) => void,
+	): Promise<AppDataRemovalDecision> {
+		const lifetime = new AbortController();
+		const signal = AbortSignal.any([workSignal, lifetime.signal]);
+		const requireCurrent = () => {
+			if (checked.admission.signal.aborted || lifetime.signal.aborted) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			workSignal.throwIfAborted();
+			checked.requireSelection();
+		};
+		let admitted = false;
+		const checks = new Set<Promise<void>>();
+		const formFailures = new Set<Error>();
+		const admitForm: AppDataRemovalRequest["admitForm"] = (admit, requestSignal) => {
+			const formSignal = AbortSignal.any([signal, requestSignal]);
+			const requireForm = () => {
+				requireCurrent();
+				formSignal.throwIfAborted();
+			};
+			const check = (async () => {
+				requireForm();
+				await this.#withAppDataSelectedReference(
+					checked,
+					() => {
+						requireForm();
+						admit();
+					},
+					{ requireHead: true, signal: formSignal },
+				).catch((error: unknown) => {
+					const failure = errorCause(error);
+					const reason: unknown = formSignal.reason;
+					if (!isAppDataRemovalRevocation(failure, Error.isError(reason) ? reason : undefined, "form")) {
+						formFailures.add(failure);
+					}
+					throw failure;
+				});
+				requireForm();
+				admitted = true;
+			})();
+			checks.add(check);
+			void (async () => {
+				await Promise.allSettled([check]);
+				checks.delete(check);
+			})();
+			return check;
+		};
+		let confirmationFailure: unknown = undefined;
+		try {
+			requireCurrent();
+			const display = Object.freeze({ selection: checked.selection, operationId });
+			const decision = await confirm(Object.freeze({ display, signal, requireCurrent, admitForm, diagnose }));
+			if (decision !== "approved") {
+				return decision;
+			}
+			requireCurrent();
+			if (!admitted) {
+				throw new AppDataAuthorityError();
+			}
+			return decision;
+		} catch (error) {
+			confirmationFailure = error;
+			throw error;
+		} finally {
+			lifetime.abort();
+			// A presenter's decision can discard a form failure, even when it has already drained the check.
+			await Promise.allSettled(checks);
+			for (const failure of formFailures) {
+				if (failure !== confirmationFailure) {
+					diagnose(failure);
+				}
+			}
+		}
+	}
+
+	async removeAppData(ctx: PiRegistryContext, input: unknown, present: AppDataRemovalPresentation): Promise<void> {
+		const drained = Promise.withResolvers<void>();
+		this.#commands.add(drained.promise);
+		const reportedFailures: Readonly<Error>[] = [];
+		const diagnose = (failure: Readonly<Error>) => {
+			reportedFailures.push(failure);
+			void this.#diagnoseAppDataRemoval(failure);
+		};
+		let terminalDrain: Promise<Readonly<Error> | undefined> | undefined = undefined;
+		const drainTerminal = () =>
+			(terminalDrain ??= (async () => {
+				try {
+					return await present.drainTerminal?.();
+				} catch (error) {
+					return errorCause(error);
+				}
+			})());
+		try {
+			await this.#removeAppData(
+				ctx,
+				input,
+				{
+					...present,
+					drainTerminal,
+					failure: (failure) => {
+						reportedFailures.push(failure);
+						present.failure(failure);
+					},
+				},
+				diagnose,
+			);
+		} finally {
+			try {
+				const terminalFailure = await drainTerminal();
+				const selectorFailure: unknown = terminalFailure ?? present.cancellation?.reason;
+				if (
+					Error.isError(selectorFailure) &&
+					!(terminalFailure === undefined && selectorFailure instanceof AppDataRemovalCancelledError) &&
+					!reportedFailures.some((failure) => isAppDataRemovalRevocation(failure, selectorFailure, "work"))
+				) {
+					void this.#diagnoseAppDataRemoval(selectorFailure);
+				}
+			} finally {
+				this.#commands.delete(drained.promise);
+				drained.resolve();
+			}
+		}
+	}
+
+	async #removeAppData(
+		ctx: PiRegistryContext,
+		input: unknown,
+		present: AppDataRemovalPresentation,
+		diagnose: (error: Readonly<Error>) => void,
+	): Promise<void> {
+		const admission = this.#host.admitCommand(ctx, present.isCurrentUi);
+		const { origin, requireOrigin, signal } = admission;
+		const { cancellation } = present;
+		const workSignal = cancellation === undefined ? signal : AbortSignal.any([signal, cancellation]);
+		const confirmationDiagnostics = new Set<Readonly<Error>>();
+		const diagnoseUndelivered = (failure: Readonly<Error>) => {
+			const reason: unknown = signal.reason;
+			if (
+				!confirmationDiagnostics.has(failure) &&
+				!isAppDataRemovalRevocation(failure, Error.isError(reason) ? reason : undefined, "delivery")
+			) {
+				diagnose(failure);
+			}
+		};
+		const requireDeliveryOrigin = () => {
+			try {
+				requireOrigin();
+			} catch (error) {
+				throw error instanceof AuthoringAdmissionError ? error : new AuthoringAdmissionError("stale_runtime");
+			}
+		};
+		let checked: AppDataCommandSelection | undefined = undefined;
+		const delivery: { result?: AppDataRemovalDelivery } = {};
+		const diagnostics: Readonly<Error>[] = [];
+		const recordDiagnostic = (failure: Readonly<Error>) => {
+			diagnostics.push(failure);
+		};
+		try {
+			requireOrigin();
+			const dependencies = this.#options.appDataRemoval;
+			if (dependencies === undefined) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const { selection, operationId } = appDataOperationRequest(input);
+			Object.freeze(selection.ref);
+			Object.freeze(selection);
+			const operation = {
+				operationId: operationId ?? validateInput(() => appDataOperationId(dependencies.newOperationId())),
+				authority: appDataDigest(["app-data-removal-authority-v1", origin.sessionId, selection]),
+			};
+			const selected = await this.#selectAppData(admission, selection);
+			checked = selected;
+			const { root, requireSelection } = selected;
+			const { artefactId } = selection.ref;
+			const store = new AppDataStore(root, dependencies.store);
+			// Check the exact selection before reading, without waiting for the data lock under the writer fence.
+			let receiptOnly = false;
+			await this.#withAppDataSelectedReference(selected, undefined, {
+				requireHead: true,
+				...(operationId === undefined
+					? {}
+					: {
+							onHeadAdvanced: () => {
+								receiptOnly = true;
+							},
+						}),
+			});
+			const preview = await store.previewRemoval(
+				artefactId,
+				operation,
+				requireSelection,
+				signal,
+				receiptOnly ? "receipt-only" : "preview",
+			);
+			if (receiptOnly && preview.status !== "replayed") {
+				throw new AppDataAuthorityError();
+			}
+			if (preview.status === "unconfirmed") {
+				await this.#withAppDataSelectedReference(selected, undefined, { requireHead: true });
+				const decision = await this.#confirmAppDataRemoval(
+					selected,
+					operation.operationId,
+					(form) => present.confirm(form),
+					workSignal,
+					(failure) => {
+						confirmationDiagnostics.add(failure);
+						diagnose(failure);
+					},
+				);
+				if (decision === "expired") {
+					await present.drainTerminal?.();
+					try {
+						requireDeliveryOrigin();
+					} catch {
+						return;
+					}
+					try {
+						present.success("expired");
+					} catch (error) {
+						diagnose(errorCause(error));
+					}
+					return;
+				}
+				if (decision !== "approved") {
+					return;
+				}
+				requireSelection();
+				await this.#withAppDataSelectedReference(
+					selected,
+					async (scope) => {
+						try {
+							await store.removeUnderOperationsFence(artefactId, operation, preview.digest, scope, requireSelection, {
+								committed: (result) => {
+									delivery.result = result;
+								},
+								releaseFailed: recordDiagnostic,
+							});
+						} catch (error) {
+							const failure = errorCause(error);
+							delivery.result ??= { status: "failed", error: failure };
+							throw failure;
+						}
+					},
+					{ requireHead: true, signal: workSignal, onReleaseFailure: recordDiagnostic },
+				);
+			} else if (preview.status === "replayed") {
+				const { status, receipt, releaseFailure } = preview;
+				delivery.result = { status, receipt };
+				if (releaseFailure !== undefined) {
+					recordDiagnostic(releaseFailure);
+				}
+			} else {
+				delivery.result = preview;
+			}
+		} catch (error) {
+			const failure = errorCause(error);
+			if (checked === undefined) {
+				try {
+					requireDeliveryOrigin();
+				} catch (originError) {
+					diagnoseUndelivered(failure);
+					throw originError;
+				}
+				present.failure(failure);
+				return;
+			}
+			const { result } = delivery;
+			if (result === undefined) {
+				delivery.result = { status: "failed", error: failure };
+			} else if (result.status !== "failed" || failure !== result.error) {
+				recordDiagnostic(failure);
+			}
+		}
+		const reason: unknown = workSignal.reason;
+		const cancelled = (failure: Readonly<Error>) =>
+			reason instanceof AppDataRemovalCancelledError &&
+			cancellation?.reason === reason &&
+			isAppDataRemovalRevocation(failure, reason, "work");
+		for (const failure of diagnostics) {
+			if (!cancelled(failure)) {
+				diagnose(failure);
+			}
+		}
+		const { result } = delivery;
+		if (result === undefined || checked === undefined || (result.status === "failed" && cancelled(result.error))) {
+			return;
+		}
+		await present.drainTerminal?.();
+		let presented = false;
+		try {
+			// Receipts and unverified replacements describe a past operation even if the head has advanced.
+			const committed = result.status === "removed" || result.status === "replayed";
+			const uncertain = result.status === "failed" && result.error instanceof AppDataRemovalUncertainError;
+			await this.#withAppDataSelectedReference(
+				checked,
+				() => {
+					presented = true;
+					if (committed) {
+						present.success(result);
+					} else if (result.status === "failed") {
+						present.failure(result.error);
+					} else {
+						present.success(result.status);
+					}
+				},
+				{ ...(committed || uncertain ? {} : { requireHead: true }), onReleaseFailure: diagnose },
+			);
+		} catch (error) {
+			const failure = errorCause(error);
+			if (presented) {
+				diagnose(failure);
+				return;
+			}
+			if (result.status === "failed") {
+				diagnoseUndelivered(result.error);
+			}
+			const denied = isAppDataRemovalAuthorityDenial(failure);
+			if (failure instanceof AuthoringAdmissionError) {
+				if (result.status === "failed") {
+					throw failure;
+				}
+				return;
+			}
+			if (denied && result.status !== "failed") {
+				return;
+			}
+			diagnoseUndelivered(failure);
+			// Only the original recipient may see a redacted outcome outside the authority fence.
+			try {
+				requireDeliveryOrigin();
+			} catch (originError) {
+				if (result.status === "failed") {
+					throw originError;
+				}
+				return;
+			}
+			present.failure(denied ? new AppDataAuthorityError() : new AppDataRemovalAuthorityUnavailableError());
+		}
+	}
+
+	async #diagnoseAppDataRemoval(error: Readonly<Error>): Promise<void> {
+		void this.#host.diagnose(error);
+		try {
+			await this.#options.appDataRemoval?.onDiagnostic?.();
+		} catch {
+			// The redacted sink is independent of typed diagnostics and result delivery.
+		}
+	}
+}
