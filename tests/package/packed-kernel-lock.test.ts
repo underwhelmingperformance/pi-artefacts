@@ -7,21 +7,22 @@ import {
 	mkdtempDisposable,
 	readdir,
 	readFile,
-	realpath,
 	rm,
 	symlink,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
-import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import { createTestProcess } from "../harness/process.ts";
+import { installPackedConsumer } from "./packed-consumer.ts";
+
+const fixtures = import.meta.dirname;
 
 async function execute(
 	command: string,
@@ -52,29 +53,6 @@ async function execute(
 	return { stdout, stderr };
 }
 
-function runningPnpm(): string {
-	// The pinned pnpm 12 exports its running native executable, not the Corepack shim.
-	const executable = process.env["npm_execpath"];
-	if (executable === undefined || executable === "") {
-		throw new Error("Run the packed test through the pinned pnpm executable");
-	}
-	return executable;
-}
-
-const repository = fileURLToPath(new URL("../../", import.meta.url));
-async function installedStore(): Promise<string> {
-	const modules: unknown = JSON.parse(await readFile(join(repository, "node_modules/.modules.yaml"), "utf8"));
-	if (
-		typeof modules !== "object" ||
-		modules === null ||
-		!("storeDir" in modules) ||
-		typeof modules.storeDir !== "string"
-	) {
-		throw new Error("Install the locked dependencies with the pinned pnpm before testing the package.");
-	}
-	return dirname(modules.storeDir);
-}
-
 const extensionFile = "pi-extension-smoke.mts";
 const appDataFile = "pi-app-data-smoke.mts";
 const privateReviewFile = "pi-private-review-smoke.mts";
@@ -96,7 +74,7 @@ async function executePackedDarwinBootstrap(consumer: string): ReturnType<typeof
 	if (interpreterDirectory !== undefined) {
 		await symlink(process.execPath, interpreter);
 	}
-	const source = await readFile(join(repository, "tests/package", fixture), "utf8");
+	const source = await readFile(join(fixtures, fixture), "utf8");
 	await writeFile(helper, `#!${interpreter}\n${source}`, { mode: 0o700 });
 	return await execute(process.execPath, [bootstrap], {
 		cwd: "/",
@@ -203,42 +181,16 @@ const expectedExtensions = {
 describe("packed kernel locks", () => {
 	it("loads production-installed storage primitives offline with an empty Corepack cache", async () => {
 		const temporary = await mkdtemp(join(tmpdir(), "artefacts-packed-"));
-		const directory = await realpath(temporary);
-		const corepackHome = join(directory, "corepack");
-		const environment = {
-			...process.env,
-			COREPACK_HOME: corepackHome,
-			COREPACK_ENABLE_NETWORK: "0",
-			NODE_PATH: "",
-			NODE_OPTIONS: "",
-			PI_PACKAGE_DIR: "",
-		};
 		try {
-			const pnpm = runningPnpm();
-			await mkdir(corepackHome);
-			const version = await execute(pnpm, ["--version"], { cwd: repository, env: environment });
-			expect({ stdout: version.stdout.trim(), stderr: version.stderr }).toStrictEqual({
-				stdout: "12.11.2",
-				stderr: "",
-			});
-			const archives = join(directory, "archives");
-			const unpacked = join(directory, "unpacked");
+			const { directory, archive, packaged, consumer, environment, corepackHome, installUnpacked } =
+				await installPackedConsumer(temporary, execute);
 			const storage = join(directory, "storage");
-			await Promise.all([mkdir(archives), mkdir(unpacked), mkdir(storage)]);
-			// The pretest build owns output; packing here must not rebuild beneath parallel asset readers.
-			await execute(pnpm, ["--config.ignore-scripts=true", "pack", "--pack-destination", archives], {
-				cwd: repository,
-				env: environment,
-			});
-			const tarballs = await readdir(archives);
-			expect(tarballs).toStrictEqual(["pi-artefacts-0.0.0.tgz"]);
-			const inventory = await execute("tar", ["-tzf", join(archives, "pi-artefacts-0.0.0.tgz")]);
+			await mkdir(storage);
+			const inventory = await execute("tar", ["-tzf", archive], { cwd: directory, env: environment });
 			const entries = inventory.stdout.trim().split("\n");
 			const entryMatcher: unknown = expect.stringMatching(
 				/^package\/(?:src\/.+|resources\/skills\/artefacts-authoring\/SKILL\.md|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|CHANGELOG\.md|LICENSE)$/u,
 			);
-			await execute("tar", ["-xzf", join(archives, "pi-artefacts-0.0.0.tgz"), "-C", unpacked]);
-			const packaged = join(unpacked, "package");
 			const packedManifest: unknown = JSON.parse(await readFile(join(packaged, "package.json"), "utf8"));
 			const manifestMatcher: unknown = expect.objectContaining({
 				pi: {
@@ -272,17 +224,9 @@ describe("packed kernel locks", () => {
 					"publications-smoke.ts",
 					"authoring-smoke.ts",
 					"render-smoke.ts",
-				].map((file) => copyFile(join(repository, "tests", "package", file), join(driverDirectory, file))),
+				].map((file) => copyFile(join(fixtures, file), join(driverDirectory, file))),
 			);
-			// The repository lockfile is the frozen install fixture; pnpm omits it from the tarball.
-			await copyFile(join(repository, "pnpm-lock.yaml"), join(packaged, "pnpm-lock.yaml"));
-			const store = await installedStore();
-			const offlineInstall = { ...environment, pnpm_config_trust_lockfile: "true" };
-			await execute(
-				pnpm,
-				["install", "--prod", "--offline", "--frozen-lockfile", "--ignore-scripts", "--store-dir", store],
-				{ cwd: packaged, env: offlineInstall },
-			);
+			await installUnpacked();
 			const installed = await readdir(join(packaged, "node_modules"));
 			// Direct storage drivers use Node's TypeScript support outside node_modules.
 			const result = await execute(process.execPath, ["tests/package/kernel-lock-smoke.ts", storage], {
@@ -313,34 +257,14 @@ describe("packed kernel locks", () => {
 					"playwright-core",
 				],
 			});
-			const consumer = join(directory, "consumer");
-			await mkdir(consumer);
-			await Promise.all(
-				["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"].map((file) =>
-					copyFile(join(repository, "tests", "package", "consumer", file), join(consumer, file)),
-				),
-			);
-			await copyFile(join(repository, "tests/package/offline-library-import-smoke.mjs"), join(consumer, "smoke.mjs"));
-			await execute(
-				pnpm,
-				["install", "--prod", "--offline", "--frozen-lockfile", "--ignore-scripts", "--store-dir", store],
-				{
-					cwd: consumer,
-					env: offlineInstall,
-				},
-			);
-			const consumerModules = await readdir(join(consumer, "node_modules"));
-			const consumerInstallation = {
-				dependencies: consumerModules.filter((entry) => !entry.startsWith(".")),
-				independent: (await realpath(join(consumer, "node_modules", "pi-artefacts"))) !== packaged,
-			};
+			await copyFile(join(fixtures, "offline-library-import-smoke.mjs"), join(consumer, "smoke.mjs"));
 			const imported = await execute(process.execPath, ["smoke.mjs", join(storage, "consumer")], {
 				cwd: consumer,
 				env: environment,
 			});
 			await Promise.all(
 				[extensionFile, appDataFile, privateReviewFile, backupRenameFile, gioFixture].map((file) =>
-					copyFile(join(repository, "tests/package", file), join(consumer, file)),
+					copyFile(join(fixtures, file), join(consumer, file)),
 				),
 			);
 			const backupRename = await execute(process.execPath, [backupRenameFile, storage], {
@@ -377,7 +301,6 @@ describe("packed kernel locks", () => {
 				env: environment,
 			});
 			expect({
-				consumerInstallation,
 				capture,
 				envelope,
 				bundle,
@@ -390,7 +313,6 @@ describe("packed kernel locks", () => {
 				render,
 				corepackCache: await readdir(corepackHome),
 			}).toStrictEqual({
-				consumerInstallation: { dependencies: ["pi-artefacts"], independent: true },
 				corepackCache: [],
 				imported: {
 					stdout: `${JSON.stringify({ files: 69, entrypoints: 8, stored: true, reopened: true })}\n`,
