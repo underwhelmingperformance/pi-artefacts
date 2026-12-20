@@ -2466,9 +2466,25 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await editor.scrollIntoViewIfNeeded();
 		await expect(editor).toBeInViewport({ ratio: 1 });
 		await editor.fill("A note without a box");
-		await composer.getByRole("button", { name: "Add comment" }).click();
-		await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
-		await closeReview(page);
+		const release = Promise.withResolvers<void>();
+		await routeNextComment(page, "draft", async (route) => {
+			await release.promise;
+			await route.continue();
+		});
+		try {
+			await composer.getByRole("button", { name: "Add comment" }).click();
+			await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+			const close = page.getByRole("button", { name: "Close review" });
+			await close.hover();
+			const position = await close.boundingBox();
+			assert.ok(position);
+			release.resolve();
+			await expect(editor).toBeEditable();
+			await page.mouse.click(position.x + position.width / 2, position.y + position.height / 2);
+			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		} finally {
+			release.resolve();
+		}
 		await terminal.quit();
 	});
 

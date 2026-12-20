@@ -62,11 +62,7 @@
 }
 
 #draft-status {
-	@apply my-2 text-[0.875rem];
-}
-
-#draft-status:empty {
-	@apply hidden;
+	@apply my-2 min-h-[1lh] text-[0.875rem];
 }
 
 #earlier-draft,
