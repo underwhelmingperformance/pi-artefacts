@@ -187,7 +187,10 @@ export class ViewerPinChooser {
 		const label = `Target ${picker.ordinal(point)} · ${picker.label(point)}`;
 		const index = keys.indexOf(point.nodeId) + 1;
 		const description = phase.kind === "manual" ? label : `${index} of ${keys.length} · ${label}`;
-		this.#status.textContent = description;
+		const hint = document.createElement("span");
+		hint.textContent = " · Match out of view. Scroll to the match or pick another element.";
+		hint.setAttribute("aria-hidden", "true");
+		this.#status.replaceChildren(description, hint);
 		this.#previous.hidden = keys.length < 2;
 		this.#next.hidden = keys.length < 2;
 		this.#manual.hidden = false;
@@ -210,9 +213,7 @@ export class ViewerPinChooser {
 					return;
 				}
 				this.#confirm.setAttribute("aria-disabled", String(!visible));
-				this.#status.textContent = visible
-					? description
-					: `${description} · Match out of view. Scroll to the match or pick another element.`;
+				hint.setAttribute("aria-hidden", String(visible));
 			},
 		);
 	}

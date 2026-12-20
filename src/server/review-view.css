@@ -97,6 +97,10 @@ main:has(#pin-choice:not([hidden])) > :not(#review-layout),
 	@apply me-auto min-w-0 px-1 text-[0.875rem] text-accent;
 }
 
+#pin-choice strong [aria-hidden="true"] {
+	@apply invisible;
+}
+
 #pin-choice .confirm-pin {
 	@apply bg-accent text-surface;
 }

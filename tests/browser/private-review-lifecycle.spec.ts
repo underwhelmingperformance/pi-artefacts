@@ -341,7 +341,7 @@ test("reviews competing matches and manually places a missing pin without editin
 		window.scrollTo(0, document.body.scrollHeight);
 	});
 	await expect(confirm).toBeDisabled();
-	await expect(chooser).toContainText("Match out of view");
+	await expect(chooser).toContainText("Match out of view", { useInnerText: true });
 	await page.keyboard.press("Escape");
 	await expect(frame.locator("[data-review-spotlight]")).toHaveCount(0);
 	await expect(review).toBeFocused();
@@ -360,7 +360,9 @@ test("reviews competing matches and manually places a missing pin without editin
 	const missing = pane.getByRole("listitem").filter({ hasText: "Explain why the former path is closed." });
 	await missing.getByRole("button", { name: "Place pin" }).click();
 
-	await frame.getByText("New route", { exact: true }).click();
+	const route = frame.getByText("New route", { exact: true });
+	await expect(route).toHaveJSProperty("tabIndex", 0);
+	await route.click();
 	await expect(chooser).toContainText("New route");
 	await confirm.click();
 	await expect(missing.getByRole("button", { name: "Locate New route" })).toBeFocused();
@@ -488,8 +490,10 @@ test("confirms a manual placement only while the selected point on a tall elemen
 	await pane.locator("summary").click();
 	const row = pane.getByRole("listitem").filter({ hasText: "Explain why the former path is closed." });
 	await row.getByRole("button", { name: "Place pin" }).click();
-	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true });
+	const frame = preview.contentFrame();
 	const block = frame.locator("pre");
+	await expect(block).toHaveJSProperty("tabIndex", 0);
 	await block.click({ position: { x: 70, y: 25 } });
 	const confirm = page.getByRole("button", { name: "Confirm placement" });
 	await expect(confirm).toBeEnabled();
@@ -505,12 +509,16 @@ test("confirms a manual placement only while the selected point on a tall elemen
 			placements.push(fields.get("choice") ?? "");
 		}
 	});
+	const chooser = page.getByRole("region", { name: "Place earlier pin" });
+	const layout = () => Promise.all([preview.boundingBox(), confirm.boundingBox()]);
+	const initial = await layout();
 	const root = page.locator("html");
 	await pMap(
 		["spotlight-visibility", "confirm-spotlight-ack"],
 		async (delay) => {
 			await expect(confirm).toBeFocused();
 			await expect(confirm).toBeEnabled();
+			expect(await chooser.ariaSnapshot()).not.toContain("Match out of view");
 			await root.evaluate((node, kind) => {
 				node.dataset["delayReport"] = kind;
 			}, delay);
@@ -528,7 +536,9 @@ test("confirms a manual placement only while the selected point on a tall elemen
 				await expect(confirm).toBeEnabled();
 				await page.keyboard.press("Enter");
 			}
-			await expect(page.locator("#pin-choice")).toContainText("Match out of view");
+			await expect(chooser).toContainText("Match out of view", { useInnerText: true });
+			expect(await chooser.ariaSnapshot()).toContain("Match out of view");
+			expect(await layout()).toStrictEqual(initial);
 			await page.evaluate(() => dispatchEvent(new Event("release-report")));
 			await expect(confirm).toBeDisabled();
 			expect(placements).toStrictEqual([]);
