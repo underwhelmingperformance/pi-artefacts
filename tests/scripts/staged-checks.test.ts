@@ -6,7 +6,8 @@ const sqliteTests = ["tests/storage/sqlite-publications.test.ts", "tests/storage
 const commandSpec = "tests/browser/private-review-command.spec.ts";
 const sessionSpecs = ["tests/browser/private-review-lifecycle.spec.ts", commandSpec];
 const formSpec = "tests/browser/private-review-form.spec.ts";
-const editingSpecs = [formSpec, "tests/browser/private-review-earlier.spec.ts"];
+const earlierSpec = "tests/browser/private-review-earlier.spec.ts";
+const editingSpecs = [formSpec, earlierSpec];
 const focusSpec = "tests/browser/private-review-focus.spec.ts";
 const geometrySpec = "tests/browser/private-review-geometry.spec.ts";
 const formSpecs = [...editingSpecs, focusSpec, geometrySpec];
@@ -752,6 +753,27 @@ describe("staged checks", () => {
 });
 
 describe("staged browser runs", () => {
+	it.each([
+		{ fixture: "private-review-geometry", full: [geometrySpec] },
+		{ fixture: "private-review-history", full: [earlierSpec, focusSpec, sessionSpecs[0]] },
+		{ fixture: "private-review-submissions", full: [earlierSpec, sessionSpecs[0]] },
+		{ fixture: "earlier-pin-notes", full: [earlierSpec, sessionSpecs[0]] },
+	])("runs all consumers of $fixture", ({ fixture, full }) => {
+		const diff = `M\0tests/browser/${fixture}.ts\0`;
+		const checks = selectChecks(diff, []);
+		expect(checks).toStrictEqual({ tests: [], browser: full, packed: false });
+		expect(browserRuns(checks.browser, diff)).toStrictEqual({ smoke: [], full });
+	});
+
+	it("keeps shared viewer coverage when a history fixture also changes", () => {
+		const diff = "M\0src/server/review-view.css\0M\0tests/browser/private-review-history.ts\0";
+		const checks = selectChecks(diff, []);
+		expect(browserRuns(checks.browser, diff)).toStrictEqual({
+			smoke: [formSpec, geometrySpec],
+			full: [earlierSpec, focusSpec, ...sessionSpecs],
+		});
+	});
+
 	it.each([
 		{
 			change: "a shared viewer style",

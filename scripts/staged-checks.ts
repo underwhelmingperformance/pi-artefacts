@@ -9,9 +9,11 @@ interface Checks {
 // Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
 const reviewCommand = "tests/browser/private-review-command.spec.ts";
 const reviewLifecycle = "tests/browser/private-review-lifecycle.spec.ts";
-const editingSpecs = ["tests/browser/private-review-form.spec.ts", "tests/browser/private-review-earlier.spec.ts"];
+const reviewEarlier = "tests/browser/private-review-earlier.spec.ts";
+const reviewGeometry = "tests/browser/private-review-geometry.spec.ts";
+const editingSpecs = ["tests/browser/private-review-form.spec.ts", reviewEarlier];
 const reviewFocus = "tests/browser/private-review-focus.spec.ts";
-const formSpecs = [...editingSpecs, reviewFocus, "tests/browser/private-review-geometry.spec.ts"];
+const formSpecs = [...editingSpecs, reviewFocus, reviewGeometry];
 const reviewForm = [...formSpecs, reviewLifecycle];
 const reviewSpecs = [...reviewForm, reviewCommand];
 const reviewSessions = [reviewLifecycle, reviewCommand];
@@ -54,6 +56,10 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/pi/exact-review-session.ts", reviewSessions],
 	["src/pi/private-review-commands.ts", reviewSessions],
 	["src/pi/review-saved-points.ts", reviewSessions],
+	["tests/browser/private-review-geometry.ts", [reviewGeometry]],
+	["tests/browser/private-review-history.ts", [reviewEarlier, reviewFocus, reviewLifecycle]],
+	["tests/browser/private-review-submissions.ts", [reviewEarlier, reviewLifecycle]],
+	["tests/browser/earlier-pin-notes.ts", [reviewEarlier, reviewLifecycle]],
 	["tests/browser/private-review-terminal.ts", reviewSpecs],
 	["tests/browser/private-review-fixture.ts", reviewSpecs],
 	["tests/browser/private-review-form-terminal.ts", reviewForm],

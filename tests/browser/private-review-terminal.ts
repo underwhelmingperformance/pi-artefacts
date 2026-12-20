@@ -12,29 +12,16 @@ import type { ReadonlyDeep } from "type-fest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { ExactReviewDraftSelection } from "../../src/domain/exact-review-draft.ts";
-import { transformReviewRendition } from "../../src/export/static-html.ts";
 import type { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
 import { nativeReviewCommands } from "../../src/pi/private-review-commands.ts";
 import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
 import { captureTerminal } from "../pi/interactive-terminal-fixture.ts";
-import { earlierNotes, originalComment } from "./earlier-pin-notes.ts";
+import { geometryDocuments } from "./private-review-geometry.ts";
+import { laterPreviewEntry, pathOriginal } from "./private-review-history.ts";
+import { submitEarlierPins } from "./private-review-submissions.ts";
 
 type ReviewHost = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
-export type ReviewFixturePhase =
-	| "initial"
-	| "chart"
-	| "comments"
-	| "source-only"
-	| "pin-layout"
-	| "long-pick-labels"
-	| "earlier-pins"
-	| "submitted-pins"
-	| "quote"
-	| "no-targets"
-	| "empty-boxes"
-	| "collapsed-target"
-	| "resume";
 
 function reply(kind: string, value: string | boolean): void {
 	process.send?.({ kind, value });
@@ -76,28 +63,7 @@ function handoffFixture() {
 	return host;
 }
 
-const pathOriginal = `<h1>Harbour walking routes</h1><h2>Field review</h2><p>Access report draft</p>
-<h2 id="step-free">Step-free access</h2><p>Old map</p><h2>Ferry times</h2><p>Saturday sailings only.</p>
-<h2 id="east-gate">Gate hours</h2><p>Opens at six.</p><h2>Closed path</h2><p>Former estuary trail.</p>
-<blockquote id="safety-note">Read the harbour safety note</blockquote>`;
-const pathLater = `<h1>Harbour walking routes</h1><p>Field report</p>
-<div><div>Field review</div></div><p>North quay access notes.</p><h2>Field review</h2><p>East quay access notes.</p>
-<h2>Ferry times</h2><p>Saturday sailings only.</p><h2>New route</h2><p>Follow the towpath.</p>
-<h2 id="step-free">Step-free access</h2><p>Updated map</p><h2 id="east-gate">Information kiosk</h2>
-<pre>${"Harbour conditions\n".repeat(60)}</pre><h2>Field review</h2><p>West quay access notes.</p>
-<blockquote id="safety-note">Read the harbour safety note</blockquote><blockquote>${"Additional harbour safety advice. ".repeat(32)}</blockquote>`;
-
-function laterPreviewEntry(shape: unknown): string {
-	if (shape === "targetless") {
-		return "<main><span>Route preview without targets</span></main>";
-	}
-	return shape === "source-only" ? pathLater.padEnd(262_145, " ") : pathLater;
-}
-
-async function reviewTarget(
-	fixture: ReadonlyDeep<Pick<ReviewHost, "active" | "runtime">>,
-	phase: Exclude<ReviewFixturePhase, "resume">,
-) {
+function reviewDocuments() {
 	const months = [
 		"January",
 		"February",
@@ -126,27 +92,31 @@ async function reviewTarget(
 <h2>Total</h2><h2>Total</h2><h2>Total (target 1 of 2)</h2>
 <section><p>Press target</p><p>Release target</p></section>
 <main>${"<br>".repeat(30)}</main>`;
-	const entries = {
+	return {
+		...geometryDocuments,
 		initial: html,
-		chart: `<h1>Cycle journeys</h1>
-			<figure><figcaption>Journeys per day by route</figcaption>
-			<details><summary>Canal <meter aria-label="Canal journeys" max="100" value="60"></meter> 60</summary>
-				<p>Canal eastbound 38</p><p>Canal westbound 22</p></details>
-			<details><summary>Station <meter aria-label="Station journeys" max="100" value="90"></meter> 90</summary>
-				<p id="station-in">Station inbound 55</p><p>Station outbound 35</p></details></figure>`,
 		comments: html,
 		"source-only": html.padEnd(262_145, " "),
 		"pin-layout": pinLayout,
-		"long-pick-labels": `<h2>Market movement matrix: ${"MMMMMMMM ".repeat(4).trimEnd()}</h2>
-<h2>Wholesale week overview: ${"WWWWWWWW ".repeat(4).trimEnd()}</h2>`,
 		"earlier-pins": pathOriginal,
 		"submitted-pins": pathOriginal,
 		quote: "<details open><summary>Review</summary><p>Pre ca<em>fe</em>\u0301 🌍</p><p>and<br>🧑‍🚀 later</p></details>",
 		"no-targets": "<main><span>Plain preview</span></main>",
-		"empty-boxes": "<main><div></div><section><div></div></section></main>",
-		"collapsed-target": `<details>${"<br>".repeat(60)}<p>Collapsed and below the fold</p></details>`,
 	};
-	const entry = entries[phase];
+}
+
+const documents = reviewDocuments();
+export type ReviewFixturePhase = keyof typeof documents | "resume";
+
+function isReviewPhase(value: string | undefined): value is ReviewFixturePhase {
+	return value === "resume" || (value !== undefined && Object.hasOwn(documents, value));
+}
+
+async function reviewTarget(
+	fixture: ReadonlyDeep<Pick<ReviewHost, "active" | "runtime">>,
+	phase: Exclude<ReviewFixturePhase, "resume">,
+) {
+	const entry = documents[phase];
 	const { sessionManager } = fixture.runtime.session;
 	sessionManager.appendMessage({ role: "user", content: "Start the private review fixture", timestamp: 1 });
 	const client = fixture.active().connect("browser-review-test");
@@ -188,31 +158,7 @@ async function reviewTarget(
 		};
 		if (phase === "submitted-pins") {
 			const snapshot = await client.read({ target: { kind: "version", ref: selection.ref } });
-			const { targets } = await transformReviewRendition(snapshot);
-			assert.ok(targets);
-			await review.submitDocument(
-				{ operationId: newOperationId(), expectedRevision: 0, userComment: originalComment },
-				authority,
-			);
-			await pMap(
-				earlierNotes,
-				([label, userComment], index) => {
-					const target = [...targets].find(([, item]) => item.label === label);
-					assert.ok(target, label);
-					const [nodeId, { label: _label, ...evidence }] = target;
-					const pin = {
-						kind: "pin",
-						nodeId,
-						position: label === "Field review" ? { x: 0.2, y: 0.75 } : { x: 0.5, y: 0.5 },
-						...evidence,
-					};
-					return review.submitDocument(
-						{ operationId: newOperationId(), expectedRevision: index + 1, userComment, pin },
-						authority,
-					);
-				},
-				{ concurrency: 1 },
-			);
+			await submitEarlierPins(snapshot, review, authority);
 			return selection;
 		}
 		await pMap(
@@ -238,21 +184,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 	const [tuiMode, scratch, phase] = process.argv.slice(2);
 	assert.ok(tuiMode === "regular" || tuiMode === "fullscreen");
 	assert.ok(scratch !== undefined);
-	assert.ok(
-		phase === "initial" ||
-			phase === "chart" ||
-			phase === "comments" ||
-			phase === "source-only" ||
-			phase === "pin-layout" ||
-			phase === "long-pick-labels" ||
-			phase === "earlier-pins" ||
-			phase === "submitted-pins" ||
-			phase === "quote" ||
-			phase === "no-targets" ||
-			phase === "empty-boxes" ||
-			phase === "collapsed-target" ||
-			phase === "resume",
-	);
+	assert.ok(isReviewPhase(phase));
 	const root = await realpath(scratch);
 	const file = join(root, "review.jsonl");
 	const agentDir = join(root, "agent");

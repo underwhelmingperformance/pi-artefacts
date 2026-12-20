@@ -184,7 +184,9 @@ specific rule applies. The hook runs changed tests and selects browser, native a
 renames and unrecognised inputs run all suites.
 
 When a shared viewer change selects the review form, the hook runs its `@smoke` cases. These exercise picking, focus,
-drafts, history and layout. Changing the form spec or its fixtures runs the whole file. Run the full review suite with
+drafts, history and layout. Changing a spec runs the whole file. A fixture change runs all the specs that use that
+fixture. Keep workflow-specific examples separate from the shared terminal setup. Update the mappings in
+`scripts/staged-checks.ts` when a new spec starts using an existing fixture. Run the full review suite with
 `pnpm test:browser private-review-` when integrating viewer changes.
 
 At feature completion run `pnpm check` for all unit and integration tests and static checks. Exercise the affected
