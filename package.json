@@ -20,10 +20,7 @@
 		"#gallery-stylesheet": "./dist/node/server/gallery-stylesheet.js",
 		"#review-stylesheet": "./dist/node/server/review-stylesheet.js",
 		"#viewer-stylesheet": "./dist/node/server/viewer-stylesheet.js",
-		"#interactive-bootstrap-script": "./dist/node/server/interactive-bootstrap-script.js",
-		"#rendition-review-bridge-script": "./dist/node/server/rendition-review-bridge-script.js",
-		"#source-view-script": "./dist/node/server/viewer-script.js",
-		"#viewer-comments-script": "./dist/node/server/viewer-comments-script.js"
+		"#*-script": "./dist/node/server/*-script.js"
 	},
 	"exports": {
 		"./package.json": "./package.json"

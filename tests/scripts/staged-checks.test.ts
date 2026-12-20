@@ -768,7 +768,7 @@ describe("staged checks", () => {
 			"src/protocol/unrecognised.ts",
 			"src/server/unrecognised.css",
 			"package.json",
-			"scripts/build-shell-assets.ts",
+			"scripts/build-shell-stylesheet.ts",
 		].map((path) => ({
 			change: path,
 			diff: `M\0${path}\0`,
@@ -815,26 +815,42 @@ describe("staged checks", () => {
 		});
 	});
 
+	const previewTests = [
+		"tests/server/inert-preview.test.ts",
+		interactiveTest,
+		"tests/server/locked-inert-preview.test.ts",
+		"tests/server/node-inert-preview.test.ts",
+		"tests/server/published-inert-preview.test.ts",
+		"tests/server/node-locked-preview-proxy.test.ts",
+		"tests/server/node-locked-chromium-unavailable.test.ts",
+		"tests/server/gallery.test.ts",
+		"tests/server/viewer-comments.test.ts",
+		"tests/service/static-previews.test.ts",
+		"tests/pi/authoring-runtime-open.test.ts",
+		"tests/pi/native-authoring.test.ts",
+		"tests/pi/artefact-tool.test.ts",
+	];
+
 	it.each(["inert-preview", "node-inert-preview"])("checks all preview modes when %s changes", (module) => {
-		const tests = [
-			"tests/server/inert-preview.test.ts",
-			interactiveTest,
-			"tests/server/locked-inert-preview.test.ts",
-			"tests/server/node-inert-preview.test.ts",
-			"tests/server/published-inert-preview.test.ts",
-			"tests/server/node-locked-preview-proxy.test.ts",
-			"tests/server/node-locked-chromium-unavailable.test.ts",
-			"tests/server/gallery.test.ts",
-			"tests/server/viewer-comments.test.ts",
-			"tests/service/static-previews.test.ts",
-			"tests/pi/authoring-runtime-open.test.ts",
-			"tests/pi/native-authoring.test.ts",
-			"tests/pi/artefact-tool.test.ts",
-		];
-		expect(selectChecks(`M\0src/server/${module}.ts\0`, tests)).toStrictEqual({
-			tests,
+		expect(selectChecks(`M\0src/server/${module}.ts\0`, previewTests)).toStrictEqual({
+			tests: previewTests,
 			browser: [...previewSpecs, "tests/browser/gallery.spec.ts"],
 			packed: false,
+		});
+	});
+
+	it("checks the shell build against every browser workflow and the installed package", () => {
+		const tests = [
+			"tests/browser/position.test.ts",
+			"tests/pi/native-app-data-grant.test.ts",
+			"tests/render/document.test.ts",
+			"tests/server/private-review-form.test.ts",
+			...previewTests,
+		].toSorted();
+		expect(selectChecks("M\0scripts/build-shell-assets.ts\0", [...tests, ...sqliteTests])).toStrictEqual({
+			tests,
+			browser: "all",
+			packed: true,
 		});
 	});
 

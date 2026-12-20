@@ -7,8 +7,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { ReadonlyDeep } from "type-fest";
 
 import { reviewStylesheet as commentStylesheet } from "#review-stylesheet";
-import { sourceViewScript } from "#source-view-script";
 import { reviewScript } from "#viewer-comments-script";
+import { sourceViewScript } from "#viewer-script";
 
 import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";

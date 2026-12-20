@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { sourceViewScript } from "#source-view-script";
+import { sourceViewScript } from "#viewer-script";
 
 import { sourceViewStylesheet } from "../../src/server/source-view.ts";
 

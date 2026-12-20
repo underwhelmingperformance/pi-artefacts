@@ -173,7 +173,9 @@ const authoringTests = [
 	"tests/pi/artefact-catalogue-command",
 	"tests/service/binding-operation-read",
 ];
+const shellBuild = "scripts/build-shell-assets.ts";
 const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
+	[shellBuild, previewTests],
 	["tests/pi/native-authoring-fixture.ts", nativeTests],
 	["tests/pi/native-app-data-fixture.ts", nativeDataTests],
 	["src/domain/app-data.ts", appDataTests],
@@ -333,6 +335,18 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			browser.add(interactivePreview);
 			packed = true;
 			continue;
+		}
+		if (path === shellBuild) {
+			if (!inventory.some((file) => file.startsWith("tests/render/"))) {
+				return complete;
+			}
+			for (const file of inventory) {
+				if (/^tests\/(?:browser|pi|render|server)\//u.test(file)) {
+					tests.add(file);
+				}
+			}
+			allBrowser = true;
+			packed = true;
 		}
 		const specs = browserSpecs.get(path);
 		for (const spec of specs ?? []) {
