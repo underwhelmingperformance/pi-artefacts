@@ -1,5 +1,5 @@
 import type { AnnotationResolution, AnnotationSnapshot, Generation, VersionRef } from "../api/types.ts";
-import { fixedDataFields, InputValidationError } from "./input-errors.ts";
+import { fixedDataFields, InputValidationError, requireWellFormedText } from "./input-errors.ts";
 
 export interface NormalisedElementPosition {
 	readonly x: number;
@@ -39,8 +39,8 @@ export interface PinEvidence {
 
 export type OriginalPinAnchor = ElementPinPoint & PinEvidence & { readonly kind: "pin" };
 
-export type SubmittedAnnotationAnchor = { readonly kind: "document" } | OriginalPinAnchor;
-export type OriginalAnnotationAnchor = SubmittedAnnotationAnchor | OriginalQuoteAnchor;
+export type OriginalAnnotationAnchor = { readonly kind: "document" } | OriginalPinAnchor | OriginalQuoteAnchor;
+export type SubmittedAnnotationAnchor = OriginalAnnotationAnchor;
 
 export function elementPinPoint(value: unknown): ElementPinPoint {
 	const fields = fixedDataFields(value, [["nodeId", "position"]]);
@@ -89,6 +89,20 @@ for (const optional of ["authorId", "context", "scope", "images"]) {
 	pinShapes.push(...pinShapes.map((shape) => [...shape, optional]));
 }
 
+const quoteFields = ["kind", "exact", "start"];
+const quoteShapes = [[], ["prefix"], ["suffix"], ["prefix", "suffix"]].flatMap((extra) => [
+	[...quoteFields, ...extra],
+	[...quoteFields, ...extra, "stableId"],
+]);
+
+function quoteText(value: unknown): string {
+	const text = requireWellFormedText(value);
+	if (text.length === 0) {
+		throw new InputValidationError("Quote text must not be empty.");
+	}
+	return text;
+}
+
 function evidenceDigest(value: unknown): string {
 	if (typeof value !== "string" || !/^[a-f0-9]{64}$/u.test(value)) {
 		throw new InputValidationError("Invalid pin evidence digest.");
@@ -97,9 +111,27 @@ function evidenceDigest(value: unknown): string {
 }
 
 export function submittedAnnotationAnchor(value: unknown): SubmittedAnnotationAnchor {
-	const fields = fixedDataFields(value, [["kind"], ...pinShapes]);
+	const fields = fixedDataFields(value, [["kind"], ...pinShapes, ...quoteShapes]);
 	if (fields.get("kind") === "document" && fields.size === 1) {
 		return { kind: "document" };
+	}
+	if (fields.get("kind") === "quote") {
+		const start = fields.get("start");
+		if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 0) {
+			throw new InputValidationError("Expected a non-negative UTF-16 quote offset.");
+		}
+		const exact = quoteText(fields.get("exact"));
+		if (exact.trim() === "" || !Number.isSafeInteger(start + exact.length)) {
+			throw new InputValidationError("Expected a non-blank quotation with a safe UTF-16 end offset.");
+		}
+		return {
+			kind: "quote",
+			exact,
+			start: start === 0 ? 0 : start,
+			...(fields.has("prefix") ? { prefix: quoteText(fields.get("prefix")) } : {}),
+			...(fields.has("suffix") ? { suffix: quoteText(fields.get("suffix")) } : {}),
+			...(fields.has("stableId") ? { stableId: quoteText(fields.get("stableId")) } : {}),
+		};
 	}
 	if (fields.get("kind") !== "pin") {
 		throw new InputValidationError("Invalid original review anchor.");
@@ -116,13 +148,13 @@ export function submittedAnnotationAnchor(value: unknown): SubmittedAnnotationAn
 }
 
 /**
- * Text nodes are in document order with no inserted separators. Element ranges cover descendant text,
- * start-inclusive/end-exclusive, in UTF-16 code units over that concatenation, as DOM ranges do.
+ * Offsets count UTF-16 code units in ReviewText, including its paragraph and line breaks.
+ * Each element range includes its start and excludes its end.
  */
 export interface AnnotationDocument {
 	readonly ref: VersionRef;
 	readonly bindingGeneration?: Generation;
-	readonly textNodes: readonly string[];
+	readonly text: string;
 	readonly elements: readonly {
 		readonly stableId?: string;
 		readonly nodeId?: string;
@@ -182,7 +214,7 @@ function resolveQuote(
 	target: AnnotationDocument,
 	sameVersion: boolean,
 ): AnnotationResolution["status"] {
-	const text = target.textNodes.join("");
+	const { text } = target;
 	const candidates: number[] = [];
 	let start = text.indexOf(anchor.exact);
 	while (start !== -1) {

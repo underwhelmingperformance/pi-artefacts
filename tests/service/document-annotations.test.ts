@@ -133,6 +133,7 @@ function earlier(root: StoreRoot, service: DocumentAnnotations, cursor?: string)
 }
 
 const oldAnchor = { kind: "pin", structure: "f".repeat(64), nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } };
+const quote = { kind: "quote", exact: " cafe\u0301\n🌍 ", start: 2, prefix: "😀", suffix: "!", stableId: "intro" };
 
 function addNumberedComments(root: StoreRoot, service: DocumentAnnotations, count: number, start = 0, pinned = false) {
 	return pMap(
@@ -194,6 +195,49 @@ function selectedOwnerModeRefusal(path: string, acquisition: number, disagreemen
 }
 
 describe(DocumentAnnotations, () => {
+	it("preserves the exact quote and UTF-16 offset and binds replay to the original selection and branch", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root, "😀 cafe\u0301\n🌍 !");
+			const { ref } = version;
+			const selection = annotationSelection(ref);
+			const operationId = newOperationId();
+			const userComment = "Explain this passage";
+			const input = { expectedRevision: 0, operationId, userComment, quote };
+			const { annotationId } = await submit(root, new DocumentAnnotations(root, selection), input);
+			assert.ok(annotationId !== undefined);
+			const reopened = new DocumentAnnotations(root, selection);
+			await expect(replay(root, reopened, input)).resolves.toStrictEqual({ operationId, annotationId, revision: 1 });
+			await expect(readPage(root, reopened, {})).resolves.toStrictEqual({
+				revision: 1,
+				items: [{ id: annotationId, ref, kind: "quote", userComment, submittedFrom: "trusted-shell", quote }],
+			});
+			const conflict = new ReviewConflictError("operation");
+			await expect(replay(root, reopened, { ...input, quote: { ...quote, start: 1 } })).rejects.toStrictEqual(conflict);
+			await expect(
+				replay(root, reopened, { ...input, quote: { ...quote, exact: quote.exact.normalize() } }),
+			).rejects.toStrictEqual(conflict);
+			const other = annotationSelection(ref);
+			other.key.point.ancestryDigest = "a".repeat(64);
+			await expect(replay(root, new DocumentAnnotations(root, other), input)).rejects.toStrictEqual(conflict);
+		});
+	});
+
+	it.each([
+		{ quote, pin: oldAnchor },
+		{ pin: quote },
+		{ quote: oldAnchor },
+		{ quote: { kind: "document" } },
+		{ quote: { ...quote, exact: "" } },
+		{ quote: { ...quote, exact: " \n" } },
+		{ quote: { ...quote, start: Number.MAX_SAFE_INTEGER } },
+	])("rejects an inconsistent quote target %# before a submission", async (target) => {
+		await withReferenceStore(async (root) => {
+			const service = new DocumentAnnotations(root, annotationSelection(allocation.ref));
+			const input = { operationId: newOperationId(), expectedRevision: 0, userComment: "Comment", ...target };
+			await expect(submit(root, service, input)).rejects.toBeInstanceOf(InputValidationError);
+		});
+	});
+
 	it("reopens a checked pin and its exact replay only in the original version journal", async () => {
 		await withReferenceStore(async (root) => {
 			const original = await seedReferenceVersion(root);

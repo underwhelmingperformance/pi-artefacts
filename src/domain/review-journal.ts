@@ -298,7 +298,7 @@ function submittedReview(value: unknown): SubmittedReview {
 	if (
 		annotation.get("kind") !== anchor.kind ||
 		annotation.get("submittedFrom") !== "trusted-shell" ||
-		(anchor.kind === "pin" && submissionPoint === undefined)
+		(anchor.kind !== "document" && submissionPoint === undefined)
 	) {
 		throw new InputValidationError("Invalid original review annotation");
 	}

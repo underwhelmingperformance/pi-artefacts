@@ -10,6 +10,7 @@ import type {
 } from "../../src/domain/annotation-resolution.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { confirmPinPlacement, placePin } from "../../src/domain/pin-placement.ts";
+import { ReviewText } from "../../src/domain/review-text.ts";
 
 function identifier<Kind extends "artefact" | "annotation" | "generation">(
 	kind: Kind,
@@ -53,7 +54,11 @@ function annotation(kind: AnnotationSnapshot["kind"]): AnnotationSnapshot {
 }
 
 function document(textNodes: readonly string[], overrides: Partial<AnnotationDocument> = {}): AnnotationDocument {
-	return { ref: originalRef, textNodes, elements: [], ...overrides };
+	const text = new ReviewText();
+	for (const node of textNodes) {
+		text.append(node);
+	}
+	return { ref: originalRef, text: text.value, elements: [], ...overrides };
 }
 
 function expected(status: AnnotationResolution["status"], target: AnnotationDocument): AnnotationResolution {
@@ -82,6 +87,17 @@ describe(resolveAnnotation, () => {
 	] as const)("resolves $label", ({ textNodes, ref, status }) => {
 		const target = document(textNodes, { ref });
 		expect(resolveAnnotation(annotation("quote"), quote, target)).toStrictEqual(expected(status, target));
+	});
+
+	it("resolves a passage containing a paragraph boundary in the review text", () => {
+		const text = new ReviewText();
+		text.append("A");
+		text.boundary("p");
+		text.append("B");
+		const target = { ref: originalRef, text: text.value, elements: [] };
+		expect(resolveAnnotation(annotation("quote"), { kind: "quote", start: 0, exact: "A\nB" }, target)).toStrictEqual(
+			expected("exact", target),
+		);
 	});
 
 	it("matches Unicode across text nodes using DOM-compatible offsets without normalising recorded text", () => {
@@ -257,6 +273,31 @@ describe(resolveAnnotation, () => {
 		});
 		expect(originalResult.resolvedAgainst).not.toBe(original.ref);
 		expect(laterResult.resolvedAgainst).not.toBe(later.ref);
+	});
+});
+
+describe(submittedAnnotationAnchor, () => {
+	it.each([{}, { prefix: "before " }, { suffix: "\n" }, { stableId: "note" }])(
+		"preserves an original quote with evidence %j",
+		(evidence) => {
+			const anchor = { ...quote, ...evidence };
+			expect(submittedAnnotationAnchor(anchor)).toStrictEqual(anchor);
+		},
+	);
+
+	it.each([
+		{ exact: "" },
+		{ exact: "\uD800" },
+		{ start: -1 },
+		{ start: 0.5 },
+		{ start: Number.MAX_SAFE_INTEGER + 1 },
+		{ start: "0" },
+		{ stableId: undefined },
+		{ prefix: false },
+		{ suffix: "\uDC00" },
+		{ nodeId },
+	])("rejects malformed quote evidence %#", (evidence) => {
+		expect(() => submittedAnnotationAnchor({ ...quote, ...evidence })).toThrow(InputValidationError);
 	});
 });
 

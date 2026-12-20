@@ -201,7 +201,7 @@ export class ReviewService {
 							const items: ReviewItem[] = page.items.map(({ annotation, anchor }) => ({
 								kind: "annotation",
 								value: structuredClone(annotation),
-								resolution: resolveAnnotation(annotation, anchor, { ...target, ref, textNodes: [], elements: [] }),
+								resolution: resolveAnnotation(annotation, anchor, { ...target, ref, text: "", elements: [] }),
 							}));
 							requireCurrent();
 							return { ...page, items };

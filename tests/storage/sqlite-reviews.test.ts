@@ -18,6 +18,7 @@ import {
 import type { ReviewCommit, ReviewDraft, ReviewHead } from "../../src/domain/review-journal.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity } from "../../src/domain/storage-model.ts";
+import { STATIC_HTML_LIMITS } from "../../src/export/static-html-types.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import type { SavedPinPlacement } from "../../src/storage/review-journals.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
@@ -31,6 +32,7 @@ const documents: ReviewJournalKey = { kind: "document", scopeId: reviewDigest("d
 const draft: ReviewDraft = { ref: allocation.ref, bindingGeneration: binding.generation, userComment: "private\0text" };
 const other = { ...draft, ref: { ...draft.ref, version: 2 } };
 const comment = { kind: "document" } as const;
+const quote = { kind: "quote", exact: "Selected text", start: 0 } as const;
 const pin = {
 	kind: "pin",
 	structure: reviewDigest("structure"),
@@ -203,6 +205,7 @@ describe("review journals in SQLite", () => {
 
 	it.each([
 		{ reason: "document comment", anchor: comment, target: other.ref },
+		{ reason: "quote", anchor: quote, target: other.ref },
 		{ reason: "same version", anchor: pin, target: draft.ref },
 		{
 			reason: "different artefact",
@@ -334,6 +337,24 @@ describe("review journals in SQLite", () => {
 		expect(() => {
 			reviews.append({ ...journal, scopeId: reviewDigest("other") }, first, draft);
 		}).toThrow(StorageRecordError);
+	});
+
+	it("preserves a full source of JSON-escaped text alongside a full comment", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const anchor = { ...quote, exact: "\u0001".repeat(STATIC_HTML_LIMITS.sourceBytes) };
+		const body = { ...draft, userComment: "界".repeat(16_384) };
+		const next = change(reviews.head(documents), "submit", body, anchor);
+		reviews.append(documents, next);
+		database.exec("COMMIT");
+		const reopened = open(database);
+		expect(reopened.submitted(documents, { limit: 1 })).toStrictEqual([entry(next)]);
+	});
+
+	it("requires a submission point for quoted text", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		expect(() => change(reviews.head(journal), "submit", draft, quote)).toThrow(StorageRecordError);
 	});
 
 	it("binds document receipts to one version and requires a submission point", () => {

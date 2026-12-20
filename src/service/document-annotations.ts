@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { AnnotationSnapshot, Generation, Page, ReadSnapshot, VersionRef } from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
-import type { ElementPinPoint, OriginalPinAnchor } from "../domain/annotation-resolution.ts";
+import type { ElementPinPoint, OriginalPinAnchor, OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { confirmPinPlacement, pinChoice, placePin } from "../domain/pin-placement.ts";
@@ -54,26 +54,41 @@ export interface AnnotationBindingAuthority extends AnnotationAuthority {
 	readonly useBinding: (use: (scope: LockScope) => Promise<void>) => Promise<void>;
 }
 
-interface SubmitDocumentAnnotationInput extends SubmitReviewInput {
-	readonly userComment: string;
-	readonly pin?: OriginalPinAnchor;
+type AnnotationTarget =
+	| { readonly pin?: OriginalPinAnchor; readonly quote?: never }
+	| { readonly pin?: never; readonly quote: OriginalQuoteAnchor };
+
+export type SubmitDocumentAnnotationInput = SubmitReviewInput & { readonly userComment: string } & AnnotationTarget;
+
+function submissionTarget(fields: ReadonlyMap<string, unknown>): AnnotationTarget {
+	if (fields.has("pin")) {
+		const pin = submittedAnnotationAnchor(fields.get("pin"));
+		if (pin.kind !== "pin") {
+			throw new InputValidationError("Expected an original element pin.");
+		}
+		return { pin };
+	}
+	if (fields.has("quote")) {
+		const quote = submittedAnnotationAnchor(fields.get("quote"));
+		if (quote.kind !== "quote") {
+			throw new InputValidationError("Expected an original text quote.");
+		}
+		return { quote };
+	}
+	return {};
 }
 
 function checkedSubmission(value: unknown): SubmitDocumentAnnotationInput {
 	return validateInput(() => {
 		const base = ["operationId", "expectedRevision", "userComment"];
-		const fields = fixedDataFields(value, [base, [...base, "pin"]]);
-		const anchor = fields.has("pin") ? submittedAnnotationAnchor(fields.get("pin")) : undefined;
-		if (anchor?.kind === "document") {
-			throw new InputValidationError("Expected an original element pin.");
-		}
+		const fields = fixedDataFields(value, [base, [...base, "pin"], [...base, "quote"]]);
 		return {
 			...submitReviewInput({
 				operationId: fields.get("operationId"),
 				expectedRevision: fields.get("expectedRevision"),
 			}),
 			userComment: reviewPlainComment(fields.get("userComment")),
-			...(anchor === undefined ? {} : { pin: anchor }),
+			...submissionTarget(fields),
 		};
 	});
 }
@@ -141,7 +156,14 @@ interface EarlierPinContinuation {
 const earlierVersionLimit = 8;
 const earlierPinLimit = 10;
 
-export interface DocumentAnnotationPage extends Page<AnnotationSnapshot & { readonly pin?: OriginalPinAnchor }> {
+type DocumentAnnotation = AnnotationSnapshot &
+	(
+		| { readonly kind: "document"; readonly pin?: never; readonly quote?: never }
+		| { readonly kind: "pin"; readonly pin: OriginalPinAnchor; readonly quote?: never }
+		| { readonly kind: "quote"; readonly pin?: never; readonly quote: OriginalQuoteAnchor }
+	);
+
+export interface DocumentAnnotationPage extends Page<DocumentAnnotation> {
 	readonly revision: number;
 }
 
@@ -227,11 +249,17 @@ export class DocumentAnnotations {
 			limit,
 			continuation: requested,
 		});
-		const items = page.items.map(({ annotation, anchor }) => {
+		const items = page.items.map(({ annotation, anchor }): DocumentAnnotation => {
 			if (!sameReference(annotation.ref, ref)) {
 				throw new ReviewConflictError("authority");
 			}
-			return anchor.kind === "pin" ? { ...annotation, pin: anchor } : annotation;
+			if (anchor.kind === "pin") {
+				return { ...annotation, kind: anchor.kind, pin: anchor };
+			}
+			if (anchor.kind === "quote") {
+				return { ...annotation, kind: anchor.kind, quote: anchor };
+			}
+			return { ...annotation, kind: anchor.kind };
 		});
 		const result = {
 			items,
@@ -511,7 +539,7 @@ export class DocumentAnnotations {
 		const { ref } = key;
 		const { operationId, userComment } = input;
 		const id = reviewAnnotationId(journal.head.scope, operationId);
-		const anchor = input.pin ?? { kind: "document" };
+		const anchor = input.pin ?? input.quote ?? { kind: "document" };
 		return {
 			schemaVersion: 1,
 			scope: journal.head.scope,

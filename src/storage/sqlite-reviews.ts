@@ -26,6 +26,7 @@ import type {
 	ReviewReceipt,
 } from "../domain/review-journal.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
+import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import { errorCause } from "./errors.ts";
 
 export interface ReviewJournalKey {
@@ -131,23 +132,36 @@ function matchesDraft(value: ReviewCommit, body: ReviewDraft | undefined): boole
 	);
 }
 
-function boundedReviewText(column: "record" | "draft"): string {
-	return `CASE WHEN octet_length(${column}) > ${REVIEW_RECORD_MAXIMUM_BYTES} THEN 0 ELSE ${column} END AS ${column}`;
+function boundedReviewText(column: "record" | "draft", maximum = REVIEW_RECORD_MAXIMUM_BYTES): string {
+	return `CASE WHEN octet_length(${column}) > ${maximum} THEN 0 ELSE ${column} END AS ${column}`;
 }
 
-const receiptColumns = `CASE WHEN octet_length(id) = 64 THEN id END AS id, ${boundedReviewText("record")}`;
+// The rendition reserves six bytes per byte of text, enough for JSON Unicode escapes in a full selection.
+const quoteRecordMaximum = REVIEW_RECORD_MAXIMUM_BYTES + STATIC_HTML_LIMITS.outputBytes;
+const receiptColumns = `CASE WHEN octet_length(id) = 64 THEN id END AS id, ${boundedReviewText("record", quoteRecordMaximum)}`;
 
-function parse(text: unknown): unknown {
-	if (typeof text !== "string" || Buffer.byteLength(text) > REVIEW_RECORD_MAXIMUM_BYTES) {
+type ReviewRecord = ReviewCommit | ReviewDraft | ExactReviewDraftRecord;
+
+function checkSize(text: string, value: ReviewRecord): void {
+	const quoted = "submitted" in value && value.submitted?.anchor.kind === "quote";
+	if (Buffer.byteLength(text) > (quoted ? quoteRecordMaximum : REVIEW_RECORD_MAXIMUM_BYTES)) {
+		throw new InputValidationError("Oversized review record");
+	}
+}
+
+function parse<Value extends ReviewRecord>(text: unknown, read: (input: unknown) => Value): Value {
+	if (typeof text !== "string") {
 		throw new InputValidationError("Missing or oversized review record");
 	}
-	return JSON.parse(text);
+	const value = read(JSON.parse(text));
+	checkSize(text, value);
+	return value;
 }
 
 function decode(key: ReviewJournalKey, row: Row): ReviewCommitEntry {
 	try {
 		const { record, id } = row;
-		const value = decodeReviewCommit(parse(record), key.scopeId);
+		const value = parse(record, (input) => decodeReviewCommit(input, key.scopeId));
 		if (typeof id !== "string" || reviewDigest(value) !== id || !matchesKind(key, value)) {
 			throw new InputValidationError("Invalid review commit identity or kind");
 		}
@@ -157,11 +171,9 @@ function decode(key: ReviewJournalKey, row: Row): ReviewCommitEntry {
 	}
 }
 
-function encode(value: ReviewCommit | ReviewDraft | ExactReviewDraftRecord): string {
+function encode(value: ReviewRecord): string {
 	const text = JSON.stringify(value);
-	if (Buffer.byteLength(text) > REVIEW_RECORD_MAXIMUM_BYTES) {
-		throw new InputValidationError("Oversized review record");
-	}
+	checkSize(text, value);
 	return text;
 }
 
@@ -195,7 +207,7 @@ export class SqliteReviews {
 			return undefined;
 		}
 		try {
-			return decodeExactReviewDraft(parse(row["record"]), id);
+			return parse(row["record"], (input) => decodeExactReviewDraft(input, id));
 		} catch (error) {
 			throw new StorageRecordError(id, errorCause(error));
 		}
@@ -266,7 +278,7 @@ export class SqliteReviews {
 		}
 		const { value } = decode(key, row);
 		try {
-			const body = row["draft"] === null ? undefined : reviewDraft(parse(row["draft"]));
+			const body = row["draft"] === null ? undefined : parse(row["draft"], reviewDraft);
 			if (!matchesDraft(value, body)) {
 				throw new InputValidationError("Review draft disagrees with its commit");
 			}
@@ -292,8 +304,8 @@ export class SqliteReviews {
 			.prepare(`SELECT ${receiptColumns} FROM review_commit
 			WHERE action = 'submit' AND scope = ? ${ref ? "AND artefact = ? AND version = ?" : ""}
 			AND revision <= ? ORDER BY revision DESC LIMIT ?`)
-			.all(scope(key), ...(ref ? [ref.artefactId, ref.version] : []), through, limit);
-		return rows.map((row) => decode(key, row));
+			.iterate(scope(key), ...(ref ? [ref.artefactId, ref.version] : []), through, limit);
+		return Array.from(rows, (row) => decode(key, row));
 	}
 
 	pinPlacements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPinPlacement> {
