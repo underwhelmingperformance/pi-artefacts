@@ -750,22 +750,14 @@ function reviewComments() {
 
 	function showPage(result: CommentPage, fromCursor = false) {
 		authority = { kind: authority.kind === "uncertain" ? "uncertain" : "paired", page: result, older: fromCursor };
-		const pins = new Map(
-			result.pins?.map(({ index, annotationId, nodeId, position }) => [
-				index,
-				{ annotationId, point: { nodeId, position } },
-			]),
-		);
-		const quotes = new Map(result.quotes?.map((quote) => [quote.index, quote]));
 		const placements: Placement[] = [];
-		const items = result.comments.map((comment, index) => {
+		const items = result.comments.map((row) => {
 			const item = document.createElement("li");
-			item.textContent = comment;
-			const quote = quotes.get(index);
-			if (quote) {
+			item.textContent = row.comment;
+			if (row.kind === "quote") {
 				const passage = document.createElement("blockquote");
 				passage.dir = "auto";
-				passage.textContent = quote.exact;
+				passage.textContent = row.exact;
 				item.prepend(passage);
 				if (picker) {
 					const locate = document.createElement("button");
@@ -774,15 +766,14 @@ function reviewComments() {
 					locate.textContent = "Locate text";
 					locate.addEventListener("click", (event) => {
 						if (event.isTrusted && !locate.disabled && locate.isConnected) {
-							picker.revealQuote(quote);
+							picker.revealQuote(row);
 						}
 					});
 					item.append(locate);
 				}
 			}
-			const pin = pins.get(index);
-			if (pin && pinPages) {
-				placements.push(pinPages.control(item, pin.annotationId, pin.point));
+			if (row.kind === "pin" && row.point && pinPages) {
+				placements.push(pinPages.control(item, row.annotationId, row.point));
 			}
 			return item;
 		});

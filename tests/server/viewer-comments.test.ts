@@ -368,6 +368,21 @@ function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: Review
 	);
 }
 
+async function savedDocumentId(session: Readonly<ExactReviewSession>) {
+	const page = await session.documentAnnotations(
+		{ limit: 1 },
+		{
+			signal: session.signal,
+			requireCurrent: () => {
+				session.requireDelivery();
+			},
+		},
+	);
+	const [item] = page.items;
+	assert.ok(item?.kind === "document");
+	return item.id;
+}
+
 const totalContext = { text: "Total", digest: "c".repeat(64), unique: false };
 
 async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: string, nodeId = "1".repeat(64)) {
@@ -935,7 +950,13 @@ describe("viewer comments", () => {
 					consume: unavailable,
 					retry: { kind: "error", reason: "attempt-unavailable" },
 					read: page,
-					added: { ...page, operation: nextOperation, revision: 1, comments: [comment], saved: true },
+					added: {
+						...page,
+						operation: nextOperation,
+						revision: 1,
+						comments: [{ kind: "document", annotationId: await savedDocumentId(session), comment }],
+						saved: true,
+					},
 				});
 			} finally {
 				await review.viewer.close();
@@ -1094,11 +1115,12 @@ describe("viewer comments", () => {
 		}
 	});
 
-	it("returns a quote with its page index, annotation identity and UTF-16 range", async () => {
+	it("identifies document comments, quotes and pins outside the preview", async () => {
 		const review = fixture(undefined, undefined, [], { text: "Pre 🌍!" });
 		const checked = parseIdentifier("artefact", "artefact_12345678-1234-4234-8234-123456789abc");
 		assert.ok(checked.ok);
 		const annotationId = reviewAnnotationId("fixture", nextOperation);
+		const pinId = reviewAnnotationId("fixture", operationId("e"));
 		const annotation = {
 			ref: { artefactId: checked.value, version: 1 },
 			submittedFrom: "trusted-shell" as const,
@@ -1113,8 +1135,14 @@ describe("viewer comments", () => {
 					kind: "quote",
 					quote: { kind: "quote", start: 4, exact: "🌍", prefix: "Pre ", suffix: "!" },
 				},
+				{
+					...annotation,
+					id: pinId,
+					kind: "pin",
+					pin: { kind: "pin", structure: "f".repeat(64), nodeId: "1".repeat(64), position: { x: 0.25, y: 1 } },
+				},
 			],
-			revision: 2,
+			revision: 3,
 		} as const;
 		review.read.mockImplementationOnce((_input, authority, present) => {
 			authority.requireCurrent();
@@ -1128,9 +1156,12 @@ describe("viewer comments", () => {
 				kind: "page",
 				capability,
 				operation,
-				revision: 2,
-				comments: ["Check this", "Check this"],
-				quotes: [{ index: 1, annotationId, start: 4, end: 6, exact: "🌍" }],
+				revision: 3,
+				comments: [
+					{ kind: "document", annotationId: reviewAnnotationId("fixture", operation), comment: "Check this" },
+					{ kind: "quote", annotationId, comment: "Check this", start: 4, end: 6, exact: "🌍" },
+					{ kind: "pin", annotationId: pinId, comment: "Check this" },
+				],
 			});
 		} finally {
 			await review.viewer.close();
@@ -1214,21 +1245,15 @@ describe("viewer comments", () => {
 				capability,
 				operation,
 				revision: 2,
-				comments: ["Equal comments", "Equal comments"],
 			};
-			await expect(readPage(items)).resolves.toStrictEqual({
-				...expected,
-				pins: [
-					{ annotationId: first, index: 0, ...point },
-					{ annotationId: second, index: 1, ...point },
-				],
-			});
+			const comments = [
+				{ kind: "pin", annotationId: first, comment: "Equal comments", point },
+				{ kind: "pin", annotationId: second, comment: "Equal comments", point },
+			];
+			await expect(readPage(items)).resolves.toStrictEqual({ ...expected, comments });
 			await expect(readPage(items.toReversed())).resolves.toStrictEqual({
 				...expected,
-				pins: [
-					{ annotationId: second, index: 0, ...point },
-					{ annotationId: first, index: 1, ...point },
-				],
+				comments: comments.toReversed(),
 			});
 		} finally {
 			await review.viewer.close();
@@ -3520,7 +3545,8 @@ describe("viewer comments", () => {
 				const { version: original } = await seedReferenceVersion(root);
 				const { version: selected } = await seedReferenceVersion(root, "Selected review");
 				const pin = await seedNativeEarlierPin(root, original.ref, "Checked historical pin");
-				const review = await loopbackReview(nativeReviewSession(root, selected.ref));
+				const session = nativeReviewSession(root, selected.ref);
+				const review = await loopbackReview(session);
 				const referenceLock = join(root.paths.locks, "references.lock");
 				try {
 					assert.deepStrictEqual(await review.exchange({ action: "prepare" }), {
@@ -3561,7 +3587,13 @@ describe("viewer comments", () => {
 					const lockBeforeDrain = await locks.probe(referenceLock);
 					barrier.release();
 					await Promise.all([originalRead.settled, replacement.settled, add.settled, replacement.reply]);
-					const saved = { kind: "page", capability, operation: nextOperation, revision: 1, comments: [comment] };
+					const saved = {
+						kind: "page",
+						capability,
+						operation: nextOperation,
+						revision: 1,
+						comments: [{ kind: "document", annotationId: await savedDocumentId(session), comment }],
+					};
 					expect({
 						earlierBeforeDrain,
 						addBeforeDrain,

@@ -95,6 +95,15 @@ export type ViewerCommentInput<
 	| { readonly action: "close"; readonly capability: string }
 	| { readonly action: "close"; readonly ticket: string };
 
+export type ViewerCommentRow = {
+	readonly annotationId: AnnotationId;
+	readonly comment: string;
+} & (
+	| { readonly kind: "document" }
+	| { readonly kind: "pin"; readonly point?: ElementPinPoint }
+	| (QuoteRange & { readonly kind: "quote"; readonly exact: string })
+);
+
 export type Failure =
 	| "unavailable"
 	| "invalid"
@@ -117,13 +126,7 @@ export type Reply =
 			readonly capability: string;
 			readonly operation: OperationId;
 			readonly revision: number;
-			readonly comments: readonly string[];
-			readonly pins?: readonly (ElementPinPoint & { readonly index: number; readonly annotationId: AnnotationId })[];
-			readonly quotes?: readonly (QuoteRange & {
-				readonly index: number;
-				readonly annotationId: AnnotationId;
-				readonly exact: string;
-			})[];
+			readonly comments: readonly ViewerCommentRow[];
 			readonly cursor?: string;
 			readonly saved?: true;
 			readonly newest?: true;

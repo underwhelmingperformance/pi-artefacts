@@ -4,6 +4,7 @@ import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type {
 	Failure,
 	Reply,
+	ViewerCommentRow,
 	ViewerDraftReply,
 	ViewerDraftTarget,
 	ViewerEarlierDraftReply,
@@ -13,7 +14,6 @@ import { selectedText } from "./viewer-quote.ts";
 
 export type SelectedReply = Exclude<Reply, { readonly kind: "earlier" | "placed" | "original" }>;
 export type CommentPage = Extract<SelectedReply, { readonly kind: "page" }>;
-type CommentPin = NonNullable<CommentPage["pins"]>[number];
 
 export function record(value: unknown): value is Readonly<Record<string, unknown>> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -36,65 +36,47 @@ export function pinPoint(value: unknown): value is ElementPinPoint {
 }
 type AcceptPoint = (point: ElementPinPoint) => boolean;
 
-function parsePins(raw: unknown, count: number, accept: AcceptPoint): readonly CommentPin[] | undefined {
-	if (!Array.isArray(raw) || raw.length > count) {
+const digest = /^[a-f0-9]{64}$/u;
+
+function decodeComment(value: unknown, accept?: AcceptPoint): ViewerCommentRow | undefined {
+	if (!record(value)) {
 		return undefined;
 	}
-	const result: CommentPin[] = [];
-	for (const row of raw) {
-		if (!record(row)) {
-			return undefined;
-		}
-		const { index, annotationId, nodeId, position } = row;
-		const id = parseIdentifier("annotation", annotationId);
-		const point = { nodeId, position };
-		if (
-			!id.ok ||
-			typeof index !== "number" ||
-			!Number.isSafeInteger(index) ||
-			index < 0 ||
-			index >= count ||
-			!pinPoint(point) ||
-			!accept(point) ||
-			result.some((pin) => pin.index === index || pin.annotationId === id.value)
-		) {
-			return undefined;
-		}
-		result.push({ index, annotationId: id.value, ...point });
+	const { kind, annotationId, comment, point } = value;
+	const id = parseIdentifier("annotation", annotationId);
+	if (!id.ok || !text(comment) || comment.length > 16_384 || !comment.isWellFormed()) {
+		return undefined;
 	}
-	return result;
+	const row = { annotationId: id.value, comment };
+	const fields = Object.keys(value).length;
+	if ((kind === "document" || kind === "pin") && fields === 3) {
+		return { ...row, kind };
+	}
+	if (kind === "pin" && fields === 4 && pinPoint(point) && digest.test(point.nodeId) && accept?.(point) === true) {
+		return { ...row, kind, point };
+	}
+	if (kind === "quote" && fields === 6 && selectedText(value)) {
+		const { start, end, exact } = value;
+		return { ...row, kind, start, end, exact };
+	}
+	return undefined;
 }
 
-type CommentQuote = NonNullable<CommentPage["quotes"]>[number];
-
-function parseQuotes(
-	raw: unknown,
-	count: number,
-	pins: readonly CommentPin[] = [],
-): readonly CommentQuote[] | undefined {
-	if (!Array.isArray(raw) || raw.length + pins.length > count) {
+function decodeComments(value: unknown, accept?: AcceptPoint): readonly ViewerCommentRow[] | undefined {
+	if (!Array.isArray(value) || value.length > commentPageSize) {
 		return undefined;
 	}
-	const result: CommentQuote[] = [];
-	for (const row of raw) {
-		if (!record(row) || !selectedText(row)) {
+	const rows: ViewerCommentRow[] = [];
+	const seen = new Set<string>();
+	for (const item of value) {
+		const row = decodeComment(item, accept);
+		if (!row || seen.has(row.annotationId)) {
 			return undefined;
 		}
-		const { index, annotationId, start, end, exact } = row;
-		const id = parseIdentifier("annotation", annotationId);
-		if (
-			!id.ok ||
-			typeof index !== "number" ||
-			!Number.isSafeInteger(index) ||
-			index < 0 ||
-			index >= count ||
-			[...pins, ...result].some((entry) => entry.index === index || entry.annotationId === id.value)
-		) {
-			return undefined;
-		}
-		result.push({ index, annotationId: id.value, start, end, exact });
+		seen.add(row.annotationId);
+		rows.push(row);
 	}
-	return result;
+	return rows;
 }
 
 function failure(reason: unknown): reason is Failure {
@@ -109,17 +91,11 @@ function failure(reason: unknown): reason is Failure {
 	);
 }
 
-function commentList(value: unknown): value is readonly string[] {
-	return (
-		Array.isArray(value) && value.length <= commentPageSize && value.every((comment) => typeof comment === "string")
-	);
-}
-
 export function decodeCommentReply(value: unknown, accept?: AcceptPoint): SelectedReply | undefined {
 	if (!record(value)) {
 		return undefined;
 	}
-	const { kind, reason, ticket, code, capability, revision, comments, cursor, saved, newest } = value;
+	const { kind, reason, ticket, code, capability, revision, cursor, saved, newest } = value;
 	if (kind === "error" && failure(reason)) {
 		return { kind, reason };
 	}
@@ -140,33 +116,28 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 		typeof revision !== "number" ||
 		!Number.isSafeInteger(revision) ||
 		revision < 0 ||
-		!commentList(comments) ||
 		(cursor !== undefined && !text(cursor)) ||
 		(saved !== undefined && saved !== true) ||
 		(newest !== undefined && newest !== true)
 	) {
 		return undefined;
 	}
-	const pins = accept === undefined ? undefined : parsePins(value["pins"], comments.length, accept);
-	const quotes = parseQuotes(value["quotes"], comments.length, pins);
-	if ((value["pins"] !== undefined && !pins) || (value["quotes"] !== undefined && !quotes)) {
+	const comments = decodeComments(value["comments"], accept);
+	if (comments === undefined) {
 		return undefined;
 	}
-	return {
+	const page: CommentPage = {
 		kind,
 		capability,
 		operation: operation.value,
 		revision,
 		comments,
-		...(pins ? { pins } : {}),
-		...(quotes ? { quotes } : {}),
 		...(cursor === undefined ? {} : { cursor }),
 		...(saved === true ? { saved } : {}),
 		...(newest === true ? { newest } : {}),
 	};
+	return Object.keys(value).length === Object.keys(page).length ? page : undefined;
 }
-
-const digest = /^[a-f0-9]{64}$/u;
 
 function draftTarget(value: unknown, accept: AcceptPoint): ViewerDraftTarget | undefined {
 	if (!record(value)) {

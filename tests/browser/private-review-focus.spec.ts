@@ -15,6 +15,15 @@ import {
 } from "./private-review-fixture.ts";
 import { holdFrameGeometry, holdRenditionLoad, launchPi, smoke } from "./private-review-form-fixture.ts";
 
+function pinPage(value: unknown, comments: readonly string[]) {
+	assert.ok(typeof value === "object" && value !== null && "comments" in value && Array.isArray(value.comments));
+	const rows: readonly unknown[] = value.comments;
+	expect(rows).toStrictEqual(
+		comments.map((comment) => ({ kind: "pin", annotationId: expect.any(String), comment, point: expect.any(Object) })),
+	);
+	return { ...value, comments: rows };
+}
+
 for (const tuiMode of ["regular", "fullscreen"] as const) {
 	test(`keeps a located annotation through a replaced watch and marker representative in ${tuiMode} Pi`, async ({
 		page,
@@ -48,22 +57,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await routeNextComment(page, "read", async (route) => {
 			const response = await route.fetch();
 			expect(response.ok()).toBe(true);
-			const result: unknown = await response.json();
-			assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
-			expect(result.comments).toStrictEqual(["Offscreen pin", "Newest pin", "Middle pin", "Located pin"]);
-			const { pins } = result;
-			assert.ok(Array.isArray(pins));
-			const reordered = [2, 1, 3].map((former, index) => {
-				const pin: unknown = pins[former];
-				assert.ok(typeof pin === "object" && pin !== null && "index" in pin && pin.index === former);
-				pin.index = index;
-				return pin;
-			});
+			const result = pinPage(await response.json(), ["Offscreen pin", "Newest pin", "Middle pin", "Located pin"]);
+			const reordered = [2, 1, 3].map((index) => result.comments[index]);
 			requested.resolve();
 			await releaseRead.promise;
 			await route.fulfill({
 				response,
-				json: { ...result, comments: ["Middle pin", "Newest pin", "Located pin"], pins: reordered },
+				json: { ...result, comments: reordered },
 			});
 		});
 		const summary = page.getByText("Comments", { exact: true });
@@ -183,20 +183,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				requested.resolve();
 				await release.promise;
 				if (change === "remove" || change === "remove-focused") {
-					const result: unknown = await response.json();
-					assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
-					assert.ok(Array.isArray(result.comments));
-					expect(result.comments).toStrictEqual(["An unrelated pin", "Retain this comment's marker focus"]);
-					assert.ok(Array.isArray(result.pins) && result.pins.length === 2);
+					const result = pinPage(await response.json(), ["An unrelated pin", "Retain this comment's marker focus"]);
 					const index = change === "remove" ? 1 : 0;
-					const retained: unknown = result.pins[index];
-					assert.ok(
-						typeof retained === "object" && retained !== null && "index" in retained && retained.index === index,
-					);
-					await route.fulfill({
-						response,
-						json: { ...result, comments: [result.comments[index]], pins: [{ ...retained, index: 0 }] },
-					});
+					await route.fulfill({ response, json: { ...result, comments: [result.comments[index]] } });
 				} else {
 					await route.fulfill({ response });
 				}
@@ -278,16 +267,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				requested.resolve();
 				await releaseRead.promise;
 				if (changeWatch) {
-					const result: unknown = await response.json();
-					assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
-					expect(result.comments).toStrictEqual(["Another annotation", "Locate this annotation"]);
-					assert.ok(Array.isArray(result.pins) && result.pins.length === 2);
-					const retained: unknown = result.pins[1];
-					assert.ok(typeof retained === "object" && retained !== null && "index" in retained && retained.index === 1);
-					await route.fulfill({
-						response,
-						json: { ...result, comments: ["Locate this annotation"], pins: [{ ...retained, index: 0 }] },
-					});
+					const result = pinPage(await response.json(), ["Another annotation", "Locate this annotation"]);
+					await route.fulfill({ response, json: { ...result, comments: [result.comments[1]] } });
 				} else {
 					await route.fulfill({ response });
 				}

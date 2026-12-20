@@ -18,6 +18,7 @@ import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type {
 	EarlierPinSummary,
 	Reply,
+	ViewerCommentRow,
 	ViewerDraftInput,
 	ViewerDraftReply,
 	ViewerEarlierDraftInput,
@@ -1409,17 +1410,16 @@ class PairedViewerComments {
 				latestRevision: page.revision,
 			};
 			this.#operation.latestRevision = Math.max(this.#operation.latestRevision, page.revision);
-			const pins = page.items.flatMap(({ id, pin }, index) =>
-				pin !== undefined && this.#content.targets?.has(pin.nodeId) === true
-					? [{ index, annotationId: id, nodeId: pin.nodeId, position: pin.position }]
-					: [],
-			);
-			const quotes = page.items.flatMap(({ id, quote }, index) => {
-				if (quote === undefined) {
-					return [];
+			const comments = page.items.map(({ kind, id, userComment, pin, quote }): ViewerCommentRow => {
+				const row = { annotationId: id, comment: userComment };
+				if (kind === "quote") {
+					const { start, exact } = quote;
+					return { ...row, kind, start, end: start + exact.length, exact };
 				}
-				const { start, exact } = quote;
-				return [{ index, annotationId: id, start, end: start + exact.length, exact }];
+				if (kind === "pin" && this.#content.targets?.has(pin.nodeId) === true) {
+					return { ...row, kind, point: { nodeId: pin.nodeId, position: pin.position } };
+				}
+				return { ...row, kind };
 			});
 			delivery = exchange.respond(
 				jsonReply(200, {
@@ -1427,9 +1427,7 @@ class PairedViewerComments {
 					capability: this.#pairing.decision,
 					operation: this.#operation.id,
 					revision: page.revision,
-					comments: page.items.map(({ userComment }) => userComment),
-					...(pins.length === 0 ? {} : { pins }),
-					...(quotes.length === 0 ? {} : { quotes }),
+					comments,
 					...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
 					...(saved ? { saved: true } : {}),
 					...(newest ? { newest: true } : {}),
