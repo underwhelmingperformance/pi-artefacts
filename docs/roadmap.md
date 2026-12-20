@@ -44,13 +44,14 @@ features. Each milestone can include several independently testable commits.
    their targets before adding them to the paired Pi conversation. Check delivery compares the live conversation and
    saved session before marking a batch as sent or returning missing comments to private editing. Pi can answer a shared
    comment on the receiving branch. The viewer displays replies in pages, newest first.
-10. **Interactive artefacts** (in progress). The native viewer offers **Run** for the selected version with its offline
+10. **Interactive artefacts** (implemented). The native viewer offers **Run** for the selected version with its offline
     libraries. It reports HTML diagnostics and checks browser support before loading authored scripts. **Follow**
     preserves the reading position across revisions and keeps the last successful preview on failure. The Pi tool
     reports runtime diagnostics and captures light and dark screenshots at 1280×800 and 390×844.
-11. **Application documents** (in progress). A page can request access for one run. Pi checks the selected version and
-    branch before asking for approval. Ordinary runs and automated checks have no access. Exercise local reads, edits,
-    conflicts, backup and authorised deletion across navigation and restart with separate page and agent permissions.
+11. **Application documents** (implemented). **Run with data** requests permission for one run of the selected version.
+    Pages can read and edit local documents, with revision checks for updates and deletions. Agent reads need separate
+    approval. Tests cover backup, authorised deletion and conflicts. Reopening a saved session preserves the documents
+    and requires fresh approval for both the page and the agent.
 12. **Library, cleanup and export**. Search and browse by origin, inspect usage and preview removals before
     confirmation. Protect retained and active versions. Default to self-contained static HTML. Require explicit
     activation for interactive HTML and explain the weaker isolation. Support PNG and PDF. Verify offline behaviour on
@@ -149,3 +150,9 @@ The Pi workflow tests use small files at the eight offline library entry points.
 storage and review without copying the full library bundle into every temporary store. Tests of the library catalogue
 and the installed extension still use the packaged files. Changing the shared library fixture runs all the browser specs
 that use it.
+
+Adding a browser script no longer requires a change to the package manifest. The hook checks the browser build against
+Pi, the renderer, the server, the preview service, every browser workflow and the installed extension. The hook selected
+95 of 267 Vitest files for **Follow** and 103 of 273 for **Run with data**. The two runs took 289 and 315 seconds
+respectively in Vitest with two workers. The full Vitest run for the screenshot dependency took 571 seconds. The runs
+overlapped with other work. The browser and installation times are separate.
