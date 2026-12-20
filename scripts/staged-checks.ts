@@ -33,6 +33,7 @@ const nativeAuthoringSpecs = [...configurationSpecs, reviewCommand];
 
 const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/extension.ts", ["tests/browser/standalone-removal.spec.ts", reviewCommand]],
+	["src/service/library-service.ts", ["tests/browser/gallery.spec.ts"]],
 	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions]],
 	["src/service/document-annotations.ts", reviewSessions],
 	["src/server/private-review-form.ts", [reviewCommand]],
@@ -229,6 +230,20 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	[
 		"tests/pi/authoring-runtime-recovery-cancellation-fixture.ts",
 		["tests/pi/authoring-runtime-recovery-cancellation.test.ts", "tests/pi/authoring-runtime-recovery-pages.test.ts"],
+	],
+	[
+		"src/service/library-service.ts",
+		[
+			"tests/pi/authoring-runtime-list",
+			"tests/pi/authoring-runtime-published-content-usage",
+			"tests/pi/artefact-tool.test.ts",
+			"tests/pi/native-catalogue",
+			"tests/pi/artefact-catalogue-command",
+			"tests/pi/published-content-usage-command",
+			"tests/storage/artefact-catalogue",
+			"tests/storage/capture-cleanup",
+			"tests/server/gallery",
+		],
 	],
 	["src/service/authoring-service.ts", [...authoringTests, "tests/storage/capture-cleanup"]],
 ]);

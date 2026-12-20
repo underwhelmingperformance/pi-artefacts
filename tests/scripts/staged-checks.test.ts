@@ -751,6 +751,26 @@ describe("staged checks", () => {
 		expect(selectChecks(diff, available)).toStrictEqual(expected);
 	});
 
+	it("checks browsing, search and usage when the library service changes", () => {
+		const tests = [
+			"tests/pi/authoring-runtime-list.test.ts",
+			"tests/pi/authoring-runtime-published-content-usage.test.ts",
+			"tests/pi/artefact-tool.test.ts",
+			"tests/pi/native-catalogue.test.ts",
+			"tests/pi/artefact-catalogue-command.test.ts",
+			"tests/pi/published-content-usage-command.test.ts",
+			"tests/storage/artefact-catalogue.test.ts",
+			"tests/storage/capture-cleanup.test.ts",
+			"tests/server/gallery.test.ts",
+			"tests/service/library-service.test.ts",
+		];
+		expect(selectChecks("A\0src/service/library-service.ts\0", tests)).toStrictEqual({
+			tests,
+			browser: ["tests/browser/gallery.spec.ts"],
+			packed: false,
+		});
+	});
+
 	it("checks ordinary preview after a failed Chromium launch when the viewer changes", () => {
 		const tests = [
 			"tests/server/inert-preview.test.ts",

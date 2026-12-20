@@ -1,6 +1,5 @@
 /// <reference lib="esnext.error" />
 
-import { Buffer } from "node:buffer";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -8,7 +7,6 @@ import pMap from "p-map";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
-	ArtefactId,
 	ArtefactSummary,
 	BindingReceipt,
 	BindingSnapshot,
@@ -48,34 +46,21 @@ import type {
 import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
-import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import { StorageRecordError } from "../domain/storage-errors.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { bindingChange } from "../domain/stored-operation.ts";
 import type { BindingChange } from "../domain/stored-operation.ts";
 import type { OfflineLibraryCatalogue } from "../offline-libraries/catalogue.ts";
-import { AppDataStore } from "../storage/app-data-store.ts";
-import {
-	CatalogueCursorError,
-	catalogueInventoryExists,
-	CataloguePage,
-	readCatalogue,
-	searchCatalogue,
-	readCatalogueUsageInventory,
-} from "../storage/artefact-catalogue.ts";
-import type { CatalogueOrigin } from "../storage/artefact-catalogue.ts";
 import { BindingCheckouts } from "../storage/binding-checkouts.ts";
 import type { BindingCheckoutGate } from "../storage/binding-checkouts.ts";
 import { BindingCreates } from "../storage/binding-creates.ts";
 import type { BindingCreateOptions } from "../storage/binding-creates.ts";
-import { CatalogueHeadText, HEAD_TEXT_SOURCE_BYTES, HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { CopyAttachments } from "../storage/copy-attachments.ts";
 import type { CopyAttachmentNamespace } from "../storage/copy-attachments.ts";
-import type { DraftOwnerCorroboration } from "../storage/draft-owner-corroboration.ts";
-import { Drafts } from "../storage/drafts.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import { LibraryBundleEvidenceError, libraryBundleInfo, LibraryBundles } from "../storage/library-bundles.ts";
+import { LibraryBundleEvidenceError, LibraryBundles } from "../storage/library-bundles.ts";
 import { ManagedDirectory } from "../storage/managed-descendants.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
@@ -88,17 +73,16 @@ import type { StoredOperation } from "../storage/publication-namespace.ts";
 import { publicationListingDigest } from "../storage/publication-pages.ts";
 import { Publications } from "../storage/publications.ts";
 import type { PublicationOptions, PublicationGate } from "../storage/publications.ts";
-import { PublishedContentUsageScan } from "../storage/published-content-usage.ts";
 import { PublishedReads } from "../storage/published-reads.ts";
 import { ReferenceAttachments } from "../storage/reference-attachments.ts";
 import type { ReferenceAttachmentNamespace } from "../storage/reference-attachments.ts";
-import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { TreeReadIo } from "../storage/sealed-tree.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { VersionPage } from "../storage/version-pages.ts";
 import { BindingReadCancelledError } from "./binding-operation-reads.ts";
-import { readGalleryPage } from "./gallery-reads.ts";
 import type { GalleryPage, GalleryQuery } from "./gallery-reads.ts";
+import { LibraryService } from "./library-service.ts";
+import type { LibraryContext } from "./library-service.ts";
 import { RecoveryCursor, recoveryPageInput, RecoveryPageScan } from "./recovery-page.ts";
 
 export interface AuthoringOptions extends BindingCreateOptions {
@@ -268,7 +252,7 @@ export class AuthoringService {
 	readonly #namespace: PublicationNamespace;
 	readonly #referenceNamespace: ReferenceAttachmentNamespace | undefined;
 	readonly #copyNamespace: CopyAttachmentNamespace | undefined;
-	readonly #headText = new CatalogueHeadText();
+	readonly #library: LibraryService;
 
 	constructor(
 		root: StoreRoot,
@@ -281,6 +265,19 @@ export class AuthoringService {
 		this.#referenceNamespace = referenceNamespace;
 		this.#copyNamespace = copyNamespace;
 		this.#namespace = new PublicationNamespace(root, options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
+		this.#library = new LibraryService(root, this.#namespace, {
+			get catalogueTextReadIo() {
+				return options.catalogueTextReadIo;
+			},
+			openLocks: async () => {
+				const directory = await ManagedDirectory.admit(root.path);
+				return directory.child("locks");
+			},
+			requireAdmission: (signal) => {
+				this.#require({ signal });
+			},
+			withOperations: (scope, use, existingPath) => this.#locked(scope, use, existingPath),
+		});
 	}
 
 	async #mutate<Value>(
@@ -704,209 +701,16 @@ export class AuthoringService {
 		}, signal);
 	}
 
-	list(
-		context: Pick<AuthoringReadContext, "signal"> & CatalogueOrigin,
-		value: unknown,
-		options?: unknown,
-	): Promise<Page<ArtefactSummary>> {
-		const page = new CataloguePage(this.#root.identity.storageId, context, value);
-		const signal = validateInput(() => {
-			if (options === undefined) {
-				return context.signal;
-			}
-			const fields = fixedDataFields(options, [[], ["signal"]]);
-			if (!fields.has("signal")) {
-				return context.signal;
-			}
-			const caller = fields.get("signal");
-			if (!(caller instanceof AbortSignal)) {
-				throw new InputValidationError("Invalid catalogue cancellation signal");
-			}
-			return AbortSignal.any([context.signal, caller]);
-		});
-		return this.#readCataloguePage(page, context.signal, signal, (catalogue) => catalogue);
+	list(context: LibraryContext, value: unknown, options?: unknown): Promise<Page<ArtefactSummary>> {
+		return this.#library.list(context, value, options);
 	}
 
-	readGallery(
-		context: Pick<AuthoringReadContext, "signal"> & CatalogueOrigin,
-		input: GalleryQuery,
-	): Promise<GalleryPage> {
-		const { scope, query, cursor, ...selection } = input;
-		const { storageId } = this.#root.identity;
-		const page = new CataloguePage(storageId, context, {
-			scope,
-			query,
-			...(cursor === undefined ? {} : { cursor }),
-			limit: 20,
-		});
-		// The operations fence serialises publication, so the selected history shares the catalogue snapshot.
-		return this.#readCataloguePage(page, context.signal, context.signal, (catalogue, fencedScope) =>
-			readGalleryPage(selection, catalogue, (request) =>
-				this.#root.publications(fencedScope).versions(VersionPage.input(request)),
-			),
-		);
+	readGallery(context: LibraryContext, input: GalleryQuery): Promise<GalleryPage> {
+		return this.#library.readGallery(context, input);
 	}
 
-	#readCataloguePage<Value>(
-		page: CataloguePage,
-		admission: Readonly<AbortSignal>,
-		signal: Readonly<AbortSignal>,
-		use: (catalogue: Page<ArtefactSummary>, scope: LockScope) => Value | Promise<Value>,
-	): Promise<Value> {
-		if (admission.aborted) {
-			throw new AuthoringAdmissionError("stale_runtime");
-		}
-		return this.#root.run(async (scope) => {
-			if (!page.searchesText) {
-				return this.#locked(scope, async () => use(await readCatalogue(this.#root, page, scope), scope));
-			}
-			const store = this.#root.publications(scope);
-			const generation = await this.#locked(scope, () => store.catalogueGeneration());
-			const reads = new PublishedReads(this.#root, this.#options.catalogueTextReadIo);
-			await searchCatalogue(this.#root, page, scope, generation, async (version) => {
-				const checked = await reads.read(
-					{
-						ref: version.ref,
-						paths: ["index.html"],
-						limitBytes: Math.min(HEAD_TEXT_SOURCE_BYTES, this.#root.modelLimits.versionBytes),
-					},
-					scope,
-				);
-				if (scope.signal?.aborted === true) {
-					throw new LockCancelledError(this.#root.path);
-				}
-				if (!isDeepStrictEqual(checked.version, version)) {
-					throw new CatalogueCursorError();
-				}
-				return this.#headText.text(this.#root.identity.storageId, checked);
-			});
-			return this.#locked(scope, async () => {
-				const current = await store.catalogueGeneration();
-				if (scope.signal?.aborted === true) {
-					throw new LockCancelledError(this.#root.path);
-				}
-				if (generation !== current) {
-					throw new CatalogueCursorError();
-				}
-				const result = page.finish(generation);
-				if (Buffer.byteLength(JSON.stringify(result)) > 4_194_304) {
-					throw new HeadTextLimitError();
-				}
-				return use(result, scope);
-			});
-		}, signal);
-	}
-
-	publishedContentUsage(
-		context: Pick<AuthoringReadContext, "signal"> & CatalogueOrigin,
-		value: unknown,
-		options?: unknown,
-	): Promise<PublishedContentUsage> {
-		const usage = new PublishedContentUsageScan(context, value);
-		const signal = validateInput(() => {
-			if (options === undefined) {
-				return context.signal;
-			}
-			const fields = fixedDataFields(options, [[], ["signal"]]);
-			if (!fields.has("signal")) {
-				return context.signal;
-			}
-			const caller = fields.get("signal");
-			if (!(caller instanceof AbortSignal)) {
-				throw new InputValidationError("Invalid artefact content usage cancellation signal");
-			}
-			return AbortSignal.any([context.signal, caller]);
-		});
-		if (context.signal.aborted) {
-			throw new AuthoringAdmissionError("stale_runtime");
-		}
-		return this.#root.run(async (scope) => {
-			const appData = new AppDataStore(this.#root);
-			const dataOrigins = new Map<ArtefactId, CatalogueOrigin | undefined>();
-			await appData.visitUsageCandidates(scope, (id) => {
-				dataOrigins.set(id, undefined);
-			});
-			const draftOwners = await this.#usageInventory(scope, usage, dataOrigins);
-			// The inventory must finish and release the operations fence before any data fence is acquired.
-			await mapDrained(
-				[...dataOrigins],
-				async ([id, origin]) => {
-					if (!origin) {
-						throw new StorageRecordError(
-							"application data usage",
-							new InputValidationError("Cannot match application data to a published artefact"),
-						);
-					}
-					usage.addAppData(origin, await appData.readUsageBytes(id, scope));
-				},
-				1,
-			);
-			// Use one draft lock at a time and never nest it with the operations or library locks.
-			const drafts = await new Drafts(this.#root).payloadUsage((draft) => {
-				draftOwners?.checkDraft(draft);
-				return usage.includesDraft(draft);
-			}, scope);
-			const bundles = new LibraryBundles(this.#root);
-			const published = await usage.finish(
-				async (id) => libraryBundleInfo(await bundles.open(id, scope, { existingOnly: true })).totalBytes,
-				scope.signal,
-			);
-			return { ...published, ...drafts };
-		}, signal);
-	}
-
-	async #usageInventory(
-		scope: LockScope,
-		usage: PublishedContentUsageScan,
-		dataOrigins: Map<ArtefactId, CatalogueOrigin | undefined>,
-	): Promise<DraftOwnerCorroboration | undefined> {
-		if (scope.signal?.aborted === true) {
-			throw new LockCancelledError(this.#root.path);
-		}
-		const root = await ManagedDirectory.admit(this.#root.path);
-		const locks = await root.child("locks");
-		const name = "operations.lock";
-		let prior = await locks.file(name);
-
-		if (!prior) {
-			// Writers create the fence before mutating and never unlink it. Never use unlocked inventory evidence.
-			const hasEvidence = await catalogueInventoryExists(this.#root, scope);
-			prior = await locks.file(name);
-			if (!prior) {
-				if (hasEvidence) {
-					throw new UnsafeStoreEntryError(join(locks.path, name));
-				}
-				return undefined;
-			}
-		}
-		const verify = prior;
-		return this.#locked(
-			scope,
-			async () => {
-				await verify();
-				const draftOwners = await readCatalogueUsageInventory(
-					this.#root,
-					this.#namespace,
-					{
-						published: (artefact) => {
-							usage.add(artefact);
-							const { id, sessionId, workspaceId } = artefact;
-							if (dataOrigins.has(id)) {
-								dataOrigins.set(id, { sessionId, workspaceId });
-							}
-						},
-						operationUsage: (sessionId, bytes, workspaceId) => {
-							usage.addOperation(sessionId, bytes, workspaceId);
-						},
-					},
-					scope,
-				);
-				await verify();
-				return draftOwners;
-			},
-			join(locks.path, name),
-			true,
-		);
+	publishedContentUsage(context: LibraryContext, value: unknown, options?: unknown): Promise<PublishedContentUsage> {
+		return this.#library.publishedContentUsage(context, value, options);
 	}
 
 	versions(
@@ -1273,7 +1077,7 @@ export class AuthoringService {
 		}, context.signal);
 	}
 
-	#require(context: AuthoringContext): void {
+	#require(context: Pick<AuthoringContext, "signal" | "requireAdmission">): void {
 		context.requireAdmission?.();
 		if (context.signal.aborted) {
 			throw new AuthoringAdmissionError("stale_runtime");
@@ -1377,15 +1181,11 @@ export class AuthoringService {
 		return this.#locked(scope, () => this.#namespace.read(key, scope));
 	}
 
-	async #locked<Value>(
-		scope: LockScope,
-		use: () => Promise<Value>,
-		path = join(this.#root.paths.locks, "operations.lock"),
-		existingOnly = false,
-	): Promise<Value> {
+	async #locked<Value>(scope: LockScope, use: () => Promise<Value>, existingPath?: string): Promise<Value> {
+		const path = existingPath ?? join(this.#root.paths.locks, "operations.lock");
 		const lock = await this.#root.locks.acquire(path, {
 			...(scope.signal ? { signal: scope.signal } : {}),
-			...(existingOnly ? { existingOnly } : {}),
+			...(existingPath === undefined ? {} : { existingOnly: true }),
 		});
 		const [result] = await Promise.allSettled([Promise.try(() => lock.run(use, scope.signal))]);
 		const [closed] = await Promise.allSettled([Promise.try(() => lock.close())]);
