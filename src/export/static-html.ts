@@ -7,6 +7,7 @@ import type { ReadonlyDeep } from "type-fest";
 
 import type { ReadSnapshot } from "../api/types.ts";
 import { normaliseFilePath } from "../domain/file-path.ts";
+import { ReviewText } from "../domain/review-text.ts";
 import { staticInlineStyle } from "./inline-style.ts";
 import { staticPng } from "./png.ts";
 import { REVIEW_PLACEHOLDER, RenditionTargets } from "./rendition-targets.ts";
@@ -200,13 +201,46 @@ export async function transformStaticHtml(
 	return document;
 }
 
+export interface ReviewContent {
+	readonly targets?: ReadonlyMap<string, RenditionTarget>;
+	readonly text?: string;
+}
+
+type RenderedHtml = ReviewContent & { readonly document: StaticHtmlDocument };
+
+function reviewText(document: ReadonlyDeep<DefaultTreeAdapterTypes.Document>): string {
+	const text = new ReviewText();
+	const root = document.childNodes.find((node) => "tagName" in node);
+	const body = root?.childNodes.find((node) => "tagName" in node && node.tagName === "body");
+	if (!body) {
+		throw new StaticHtmlError("snapshot", "Missing review document body.");
+	}
+
+	function visit(node: ReadonlyDeep<Node>): void {
+		if ("value" in node && node.value !== "") {
+			text.append(node.value);
+			return;
+		}
+		if (!("tagName" in node) || node.tagName === "script" || node.tagName === "style") {
+			return;
+		}
+		text.boundary(node.tagName);
+		if (node.tagName === "br") {
+			return;
+		}
+		for (const child of node.childNodes) {
+			visit(child);
+		}
+		text.boundary(node.tagName);
+	}
+	visit(body);
+	return text.value;
+}
+
 export function transformReviewRendition(
 	snapshot: ReadonlyDeep<ReadSnapshot>,
 	options: { readonly originalPin: string } | "review" = "review",
-): Promise<{
-	readonly document: StaticHtmlDocument;
-	readonly targets?: ReadonlyMap<string, RenditionTarget>;
-}> {
+): Promise<RenderedHtml> {
 	return transform(snapshot, {}, options);
 }
 
@@ -214,7 +248,7 @@ async function transform(
 	snapshot: ReadonlyDeep<ReadSnapshot>,
 	overrides: Readonly<Partial<StaticHtmlLimits>>,
 	mode: "static" | "review" | { readonly originalPin: string },
-): Promise<{ readonly document: StaticHtmlDocument; readonly targets?: ReadonlyMap<string, RenditionTarget> }> {
+): Promise<RenderedHtml> {
 	const review = mode !== "static";
 	const limits = limitsFor(overrides);
 	const files = checkedFiles(snapshot, limits);
@@ -476,14 +510,14 @@ async function transform(
 	if (bytes > limits.outputBytes) {
 		throw new StaticHtmlError("limit", "Static HTML exceeds the output byte limit");
 	}
-	let inventory: ReadonlyMap<string, RenditionTarget> | undefined = undefined;
+	let contentForReview: ReviewContent = {};
 	if (targets !== undefined) {
 		// Account for the generated shell, wrappers and placeholders in the bounded output parse.
 		const renditionLimits = { ...limits, astNodes: limits.astNodes * 3, astDepth: limits.astDepth + 8 };
 		const rendition = new CheckedHtmlParser(renditionLimits, true);
 		rendition.tokenizer.write(document, true);
 		checkTree(rendition.document, renditionLimits);
-		inventory = targets.inventory(rendition.document);
+		contentForReview = { targets: targets.inventory(rendition.document), text: reviewText(rendition.document) };
 	}
 	return {
 		document: {
@@ -495,6 +529,6 @@ async function transform(
 			source: identity,
 			warnings: [...warnings],
 		},
-		...(inventory === undefined ? {} : { targets: inventory }),
+		...contentForReview,
 	};
 }

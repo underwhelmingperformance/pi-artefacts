@@ -8,6 +8,8 @@ import { acknowledgeFrame, connectFrame, initialFrame, resetFrame } from "./view
 import type { FrameChange, FrameConnection } from "./viewer-frame-connection.ts";
 import { PickSession } from "./viewer-pick-session.ts";
 import type { PickViewport } from "./viewer-pick-session.ts";
+import { selectedText } from "./viewer-quote.ts";
+import type { SelectedText } from "./viewer-quote.ts";
 
 export interface FrameInput {
 	readonly pick: number;
@@ -27,7 +29,9 @@ type Reveal = (buttons: readonly LocateControl[]) => void;
 export type RestoreFocus = boolean | "removed-pin";
 
 export interface ElementPicker {
-	readonly button: HTMLButtonElement;
+	readonly button: HTMLButtonElement | undefined;
+	readonly enableQuote: (enabled: boolean) => void;
+	readonly revealQuote: (range: SelectedText) => void;
 	readonly start: () => void;
 	readonly spotlight: (
 		keys: readonly string[],
@@ -140,12 +144,13 @@ export function createElementPicker(
 	invalidatePoint: () => void,
 	syncControls: () => void,
 	focusEpoch: () => number,
+	selectText: (quote: SelectedText) => void,
 ): ElementPicker | undefined {
 	const panel = document.querySelector<HTMLElement>("#rendition-panel[data-navigation]");
 	if (!panel) {
 		return undefined;
 	}
-	const button = element("#pick-element", HTMLButtonElement);
+	const button = document.querySelector<HTMLButtonElement>("#pick-element") ?? undefined;
 	const frame = element("#rendition-panel iframe", HTMLIFrameElement);
 	const commentsSummary = element("#comments > summary", HTMLElement);
 	const { navigation, version } = panel.dataset;
@@ -172,7 +177,25 @@ export function createElementPicker(
 	};
 	const markers = document.createElement("div");
 	markers.id = "pin-markers";
-	frame.after(markers);
+	const quoteButton = document.createElement("button");
+	quoteButton.id = "comment-selection";
+	quoteButton.type = "button";
+	quoteButton.textContent = "Comment on selection";
+	quoteButton.hidden = true;
+	quoteButton.setAttribute("aria-controls", "comment-composer");
+	let offered: SelectedText | undefined = undefined;
+	function offer(quote?: SelectedText) {
+		offered = quote;
+		quoteButton.hidden = !quote;
+	}
+	quoteButton.addEventListener("click", (event) => {
+		if (event.isTrusted && !quoteButton.disabled && offered && visible() && !picking && !spotlight) {
+			const quote = offered;
+			offer();
+			selectText(quote);
+		}
+	});
+	frame.after(markers, quoteButton);
 	const viewportKey = () => `${frame.clientWidth}:${frame.clientHeight}`;
 	const pickHelp =
 		"Choose an element. Use Tab to move and Enter to select. Scroll the preview to see more targets. Press Escape to cancel.";
@@ -275,10 +298,10 @@ export function createElementPicker(
 		picking = undefined;
 		post({ kind: "stop" });
 		status.textContent = "";
-		button.setAttribute("aria-pressed", "false");
+		button?.setAttribute("aria-pressed", "false");
 		markers.hidden = false;
 		if (restoreFocus) {
-			button.focus();
+			button?.focus();
 		}
 	}
 
@@ -342,6 +365,7 @@ export function createElementPicker(
 		status.textContent = "";
 		post({ kind: "disconnect" });
 		connection = next;
+		offer();
 		budget.clear();
 		invalidatePoint();
 		if (pins.some(({ locate }) => Object.is(locate, document.activeElement))) {
@@ -370,9 +394,10 @@ export function createElementPicker(
 		if (!ready() || picking !== undefined) {
 			return;
 		}
+		offer();
 		const session = new PickSession(() => ++serial);
 		picking = session;
-		button.setAttribute("aria-pressed", "true");
+		button?.setAttribute("aria-pressed", "true");
 		renderPickStatus();
 		markers.hidden = true;
 		frame.scrollIntoView({ block: "nearest" });
@@ -775,14 +800,22 @@ export function createElementPicker(
 		}
 	}
 	addEventListener("message", (event) => {
-		if (!("channel" in connection) || !visible() || event.source !== frame.contentWindow || event.origin !== "null") {
+		if (!visible() || event.source !== frame.contentWindow || event.origin !== "null") {
 			return;
 		}
 		const data: unknown = event.data;
 		if (!record(data)) {
 			return;
 		}
-		if (data["channel"] !== connection.channel || data["navigation"] !== navigation || data["version"] !== version) {
+		if (data["navigation"] !== navigation || data["version"] !== version) {
+			return;
+		}
+		if (data["kind"] === "selection") {
+			const { quote } = data;
+			offer(connection.kind !== "unloaded" && !picking && !spotlight && selectedText(quote) ? quote : undefined);
+			return;
+		}
+		if (!("channel" in connection) || data["channel"] !== connection.channel) {
 			return;
 		}
 		if (typeof data !== "object" || Object.getPrototypeOf(data) !== Object.prototype) {
@@ -808,6 +841,10 @@ export function createElementPicker(
 			return;
 		}
 		if (connection.kind !== "ready") {
+			return;
+		}
+		if (data["kind"] === "quote-unavailable" && size === 4) {
+			status.textContent = "This browser could not highlight the passage. The selected text is in Comments.";
 			return;
 		}
 		if (
@@ -955,6 +992,18 @@ export function createElementPicker(
 	});
 	return {
 		button,
+		enableQuote(enabled) {
+			quoteButton.disabled = !enabled;
+		},
+		revealQuote(range) {
+			if (!ready() || picking || spotlight) {
+				return;
+			}
+			offer();
+			status.textContent = "";
+			frame.scrollIntoView({ block: "center" });
+			post({ kind: "locate-quote", start: range.start, end: range.end, exact: range.exact });
+		},
 		start,
 		stop,
 		setReview,
@@ -969,6 +1018,7 @@ export function createElementPicker(
 		visible,
 		viewEpoch: () => connection.viewEpoch,
 		spotlight(keys, point, select, cancel, visibility) {
+			offer();
 			spotlight = {
 				request: ++serial,
 				keys,

@@ -136,3 +136,17 @@ main:has(#pin-choice:not([hidden])) > :not(#review-layout),
 #original-version iframe {
 	@apply col-span-full box-border h-full w-full rounded-[0.5rem] border border-solid border-divider;
 }
+
+#comment-selection {
+	@apply fixed bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full border-accent bg-accent px-4 text-surface;
+}
+#comment-selection:enabled:hover {
+	@apply bg-surface text-accent;
+}
+#comment-target[data-quote],
+#submitted-annotations blockquote {
+	@apply mx-0 my-2 max-h-[10rem] overflow-auto border-s-2 border-solid border-accent bg-subtle px-3 py-2 whitespace-pre-wrap;
+}
+#submitted-annotations button[data-locate-quote]:not([hidden]) {
+	@apply mt-1 block;
+}

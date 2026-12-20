@@ -44,6 +44,25 @@ function savedRecord(): string {
 }
 
 describe("viewer Add submission", () => {
+	it("retains the selected text locally and retries the original quotation", () => {
+		const { create } = fixture();
+		const quote = { start: 2, end: 6, exact: "café" };
+		const draft = { ...replacement, quote };
+		const first = create().begin(draft);
+		const restored = create();
+		const quoteFields = { ...replacement, quote };
+		expect([first, restored.attempt, restored.begin(attempt)]).toStrictEqual([quoteFields, draft, quoteFields]);
+	});
+
+	it.each([
+		{ start: 3, end: 2, exact: "a" },
+		{ start: 0, end: 1, exact: "ab" },
+		{ start: 0, end: 1, exact: "a", pin },
+	])("rejects invalid saved text targets", ({ start, end, exact, ...rest }) => {
+		const saved = JSON.stringify({ recovery, ...replacement, quote: { start, end, exact }, ...rest });
+		expect(fixture(saved).create().state).toStrictEqual({ kind: "editable" });
+	});
+
 	it("keeps the exact fields after an uncertain reply, review reset and reload", () => {
 		const { records, create } = fixture();
 		const submission = create();
@@ -105,7 +124,7 @@ describe("viewer Add submission", () => {
 			refused: { kind: "unverifiable" },
 			unverifiable: { kind: "unverifiable", attempt, reload: true },
 			cannotRetry: undefined,
-			startNew: { hadPin: true },
+			startNew: { hadTarget: true },
 			awaitingRefresh: { kind: "refresh" },
 			beforeRefresh: undefined,
 			cleared: [],
@@ -120,7 +139,7 @@ describe("viewer Add submission", () => {
 	] as const)("clears a definite %s reply and lets the shell restore pin selection", (reason, kind) => {
 		const { records, create } = fixture(savedRecord());
 		const submission = create();
-		expect(submission.finish({ kind: "error", reason })).toStrictEqual({ kind: reason, hadPin: true });
+		expect(submission.finish({ kind: "error", reason })).toStrictEqual({ kind: reason, hadTarget: true });
 		expect(submission.state).toStrictEqual({ kind });
 		expect([...records]).toStrictEqual([]);
 	});
@@ -151,7 +170,7 @@ describe("viewer Add submission", () => {
 		expect(submission.begin(attempt)).toStrictEqual(fields);
 		expect(submission.state).toStrictEqual({ kind: "retry", attempt, reload: false });
 		expect(submission.begin(replacement)).toStrictEqual(fields);
-		expect(submission.finish({ kind: "error", reason: "invalid" })).toStrictEqual({ kind: "invalid", hadPin: true });
+		expect(submission.finish({ kind: "error", reason: "invalid" })).toStrictEqual({ kind: "invalid", hadTarget: true });
 		expect(submission.state).toStrictEqual({ kind: "editable" });
 	});
 });

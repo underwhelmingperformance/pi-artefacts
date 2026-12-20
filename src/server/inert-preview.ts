@@ -14,6 +14,7 @@ import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-file
 import { decodeVersionInfo } from "../domain/storage-model.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../export/static-html.ts";
+import type { ReviewContent } from "../export/static-html.ts";
 import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutline } from "./rendition-review-bridge.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
@@ -81,7 +82,7 @@ type InertPreviewDependencies = CheckedPublishedReader & {
 	readonly comments?: (
 		path: string,
 		origin: string,
-		targets: ReadonlyMap<string, RenditionTarget> | undefined,
+		content: ReviewContent,
 		earlierAvailable: boolean,
 		renditionPath: string,
 	) => void;
@@ -211,7 +212,7 @@ function checkedSource(bytes: Readonly<Buffer>, info: FileInfo, highlighter: Sou
 }
 
 type InertRendition =
-	| { readonly kind: "available"; readonly html: string; readonly targets?: ReadonlyMap<string, RenditionTarget> }
+	| { readonly kind: "available"; readonly html: string; readonly content: ReviewContent }
 	| { readonly kind: "unavailable"; readonly reason: string };
 
 async function readPublication(
@@ -247,13 +248,13 @@ async function readPublication(
 		.map(({ info, data }) => ({ info, content: checkedSource(data, info, highlighter) }));
 	try {
 		const input = { version, files: checkedFiles, truncated: false };
-		const { document, targets } = review
+		const { document, ...content } = review
 			? await transformReviewRendition(input)
-			: { document: await transformStaticHtml(input), targets: undefined };
+			: { document: await transformStaticHtml(input) };
 		return {
 			title: version.title,
 			sources,
-			rendition: { kind: "available", html: document.html, ...(targets === undefined ? {} : { targets }) },
+			rendition: { kind: "available", html: document.html, content },
 		};
 	} catch (error) {
 		if (!(error instanceof StaticHtmlError)) {
@@ -364,7 +365,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	}
 	const shellPath = `/p/${capability}/viewer`;
 	const sourcePath = `/p/${capability}/source`;
-	const targets = rendition.kind === "available" && (rendition.targets?.size ?? 0) > 0 ? rendition.targets : undefined;
+	const content = rendition.kind === "available" ? rendition.content : {};
+	const { targets } = content;
 	const navigation =
 		targets === undefined ? undefined : createHash("sha256").update(`review-rendition:${capability}`).digest("hex");
 	const renditionPath = `/p/${navigation ?? capability}/rendition`;
@@ -476,7 +478,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: ` <button type="button" id="open-comment" aria-controls="comment-composer">${rendition.kind === "available" ? "Whole artefact" : "Comment"}</button>`;
 		const previewFirst = comments !== undefined && rendition.kind === "available";
 		const pickControl =
-			targets === undefined
+			targets === undefined || targets.size === 0
 				? ""
 				: ' <button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>';
 		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${commentControl}${pickControl}</div>`;
@@ -525,7 +527,7 @@ ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite
 				);
 			});
 		}
-		comments?.(commentsPath, shell.origin, targets, earlierAvailable, renditionPath);
+		comments?.(commentsPath, shell.origin, content, earlierAvailable, renditionPath);
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {

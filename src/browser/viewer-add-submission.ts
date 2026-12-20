@@ -1,9 +1,11 @@
-interface AddAttempt<Pin> {
+import { selectedText } from "./viewer-quote.ts";
+import type { SelectedText } from "./viewer-quote.ts";
+
+type AddAttempt<Pin> = {
 	readonly operation: string;
 	readonly revision: number;
 	readonly comment: string;
-	readonly pin?: Pin;
-}
+} & ({ readonly pin?: Pin; readonly quote?: never } | { readonly quote: SelectedText; readonly pin?: never });
 
 interface RetainedAdd<Pin> {
 	readonly attempt: AddAttempt<Pin>;
@@ -18,7 +20,7 @@ type AddState<Pin> =
 
 type AddOutcome =
 	| { readonly kind: "saved" | "expired" | "unverifiable" | "uncertain" }
-	| { readonly kind: "stale" | "invalid"; readonly hadPin: boolean };
+	| { readonly kind: "stale" | "invalid"; readonly hadTarget: boolean };
 
 interface AddStorage {
 	readonly read: (key: string) => string | undefined;
@@ -51,7 +53,7 @@ function restoreAdd<Pin>(options: AddRecovery<Pin>): AddAttempt<Pin> | undefined
 			return undefined;
 		}
 
-		const { recovery, operation, revision, comment, pin } = saved;
+		const { recovery, operation, revision, comment, pin, quote } = saved;
 		if (
 			recovery !== options.recovery ||
 			typeof operation !== "string" ||
@@ -61,12 +63,16 @@ function restoreAdd<Pin>(options: AddRecovery<Pin>): AddAttempt<Pin> | undefined
 			revision < 0 ||
 			typeof comment !== "string" ||
 			comment.length > options.commentLimit ||
-			(pin !== undefined && !options.isPin(pin))
+			(pin !== undefined && !options.isPin(pin)) ||
+			(quote !== undefined && (pin !== undefined || !selectedText(quote)))
 		) {
 			return undefined;
 		}
 
 		const fields = { operation, revision, comment };
+		if (quote !== undefined) {
+			return { ...fields, quote };
+		}
 		return pin === undefined ? fields : { ...fields, pin };
 	} catch {
 		return undefined;
@@ -106,7 +112,10 @@ class ViewerAddSubmission<Pin> {
 			this.#state = { kind: "retry", attempt: draft, reload: this.#persist(draft) };
 		}
 
-		const { pin, ...fields } = this.#state.attempt;
+		const { pin, quote, ...fields } = this.#state.attempt;
+		if (quote) {
+			return { ...fields, quote };
+		}
 		return pin === undefined ? fields : { ...fields, pin: JSON.stringify(pin) };
 	}
 
@@ -135,9 +144,9 @@ class ViewerAddSubmission<Pin> {
 			}
 			case "stale":
 			case "invalid": {
-				const hadPin = this.#state.attempt.pin !== undefined;
+				const hadTarget = this.#state.attempt.pin !== undefined || this.#state.attempt.quote !== undefined;
 				this.#clear(reason === "stale" ? "refresh" : "editable");
-				return { kind: reason, hadPin };
+				return { kind: reason, hadTarget };
 			}
 			default: {
 				return { kind: "uncertain" };
@@ -145,14 +154,14 @@ class ViewerAddSubmission<Pin> {
 		}
 	}
 
-	startNew(): { readonly hadPin: boolean } | undefined {
+	startNew(): { readonly hadTarget: boolean } | undefined {
 		if (this.#state.kind !== "unverifiable") {
 			return undefined;
 		}
 
-		const hadPin = this.#state.attempt.pin !== undefined;
+		const hadTarget = this.#state.attempt.pin !== undefined || this.#state.attempt.quote !== undefined;
 		this.#clear("refresh");
-		return { hadPin };
+		return { hadTarget };
 	}
 
 	refreshed(): boolean {

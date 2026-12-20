@@ -43,6 +43,15 @@ async function placePinAt(source: ReadonlyDeep<ReadSnapshot>, revised: ReadonlyD
 }
 
 describe(transformReviewRendition, () => {
+	it("projects the checked body across inline text, block boundaries and line breaks", async () => {
+		const source = publishedPreviewFixture(
+			"<title>Ignored</title><p>Pre ca<em>fe</em>́ 🌍</p><p>and<br>🧑‍🚀</p>" +
+				"After<style>p{color:red}</style><script>ignored()</script><button>Click</button>End",
+		);
+		const { text } = await transformReviewRendition(source);
+		expect(text).toBe("Pre café 🌍\nand\n🧑‍🚀\nAfter\nInteractive control omitted.\nEnd");
+	});
+
 	const structure: unknown = expect.stringMatching(/^[a-f0-9]{64}$/u);
 	const scope: unknown = expect.stringMatching(/^[a-f0-9]{64}$/u);
 	const data = Buffer.from(

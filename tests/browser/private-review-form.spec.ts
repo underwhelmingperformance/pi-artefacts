@@ -419,7 +419,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(readFile(original.entry)).rejects.toHaveProperty("code", "ENOENT");
 			await openPreview(page, terminal);
 			await expect(preview.getByText("Route preview without targets", { exact: true })).toBeVisible();
-			await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toHaveAttribute("sandbox", "");
+			await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toHaveAttribute(
+				"sandbox",
+				"allow-scripts",
+			);
 			await expect(pick).toHaveCount(0);
 			await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 			await pairPreview(page, terminal);
@@ -4834,7 +4837,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
 		await expect(frame.contentFrame().getByText("Plain preview", { exact: true })).toBeVisible();
 		await expect(page.getByRole("button", { name: "Pick element", exact: true })).toHaveCount(0);
-		await expect(frame).toHaveAttribute("sandbox", "");
+		await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
 		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const source = page.getByRole("region", { name: "Exact source", exact: true });
 		await expect(source).toBeVisible();

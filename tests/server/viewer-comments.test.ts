@@ -8,9 +8,9 @@ import { describe, expect, it, vi } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
-import { reviewAnnotationId, ReviewConflictError } from "../../src/domain/review-journal.ts";
-import type { RenditionTarget } from "../../src/export/rendition-targets.ts";
+import { reviewAnnotationId, ReviewConflictError, reviewDigest } from "../../src/domain/review-journal.ts";
 import { transformReviewRendition } from "../../src/export/static-html.ts";
+import type { ReviewContent } from "../../src/export/static-html.ts";
 import { ExactReviewSession } from "../../src/pi/exact-review-session.ts";
 import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
 import { listenNodeLocalApproval } from "../../src/server/node-local-approval.ts";
@@ -166,7 +166,7 @@ function fixture(
 	deliver?: Delivery,
 	admit?: (signal: Readonly<AbortSignal>) => Promise<void>,
 	extraTokens: readonly string[] = [],
-	targets?: ReadonlyMap<string, RenditionTarget>,
+	content?: ReviewContent,
 	annotations?: Session | NonNullable<Session["earlierDocumentPins"]>,
 	viewerOrigin = origin,
 ) {
@@ -252,7 +252,7 @@ function fixture(
 			},
 			run,
 		},
-		targets,
+		content,
 		session.earlierDocumentPins !== undefined,
 	);
 	const confirmCode = async (value = code) => (await pairing.promise)(value);
@@ -785,18 +785,104 @@ describe("viewer comments", () => {
 		}
 	});
 
+	it("derives quote evidence from the preview and includes the range in the Add identity", async () => {
+		const text = "Pre café 🌍\nand\n🧑‍🚀";
+		const review = fixture(undefined, undefined, [], { text });
+		const comment = "Please check the wording";
+		const add = (start: number, end: number, exact = text.slice(start, end)) =>
+			review.post({
+				action: "add",
+				capability,
+				operation,
+				revision: "0",
+				comment,
+				quote: JSON.stringify({ start, end, digest: reviewDigest(exact) }),
+			});
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const invalid = { kind: "error", reason: "invalid" };
+			expect({
+				mismatch: await add(4, 16, "different"),
+				combining: await add(4, 8),
+				joined: await add(17, 19),
+				outside: await add(0, 23),
+				saved: await add(4, 16),
+				changed: await add(4, 12),
+			}).toStrictEqual({
+				mismatch: invalid,
+				combining: invalid,
+				joined: invalid,
+				outside: invalid,
+				saved: { kind: "page", capability, operation: nextOperation, revision: 1, comments: [], saved: true },
+				changed: { kind: "error", reason: "conflict" },
+			});
+			expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([
+				{
+					operationId: operation,
+					expectedRevision: 0,
+					userComment: comment,
+					quote: { kind: "quote", start: 4, exact: "café 🌍\nand", prefix: "Pre ", suffix: "\n🧑‍🚀" },
+				},
+			]);
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("returns a quote with its page index, annotation identity and UTF-16 range", async () => {
+		const review = fixture(undefined, undefined, [], { text: "Pre 🌍!" });
+		const checked = parseIdentifier("artefact", "artefact_12345678-1234-4234-8234-123456789abc");
+		assert.ok(checked.ok);
+		const annotationId = reviewAnnotationId("fixture", nextOperation);
+		const annotation = {
+			ref: { artefactId: checked.value, version: 1 },
+			submittedFrom: "trusted-shell" as const,
+			userComment: "Check this",
+		};
+		const page = {
+			items: [
+				{ ...annotation, id: reviewAnnotationId("fixture", operation), kind: "document" },
+				{
+					...annotation,
+					id: annotationId,
+					kind: "quote",
+					quote: { kind: "quote", start: 4, exact: "🌍", prefix: "Pre ", suffix: "!" },
+				},
+			],
+			revision: 2,
+		} as const;
+		review.read.mockImplementationOnce((_input, authority, present) => {
+			authority.requireCurrent();
+			present(page);
+			return Promise.resolve(page);
+		});
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await expect(review.post({ action: "pair", ticket })).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation,
+				revision: 2,
+				comments: ["Check this", "Check this"],
+				quotes: [{ index: 1, annotationId, start: 4, end: 6, exact: "🌍" }],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
 	it.each([true, false])(
 		"records checked pin evidence in the Add identity when ID uniqueness is %j",
 		async (unique) => {
 			const authorId = { text: "chart", digest: "c".repeat(64), unique };
 			const nodeId = "1".repeat(64);
 			const context = { text: "Available document context", digest: "d".repeat(64), unique: false };
-			const review = fixture(
-				undefined,
-				undefined,
-				[],
-				new Map([[nodeId, { structure: "f".repeat(64), label: "Chart", authorId, context }]]),
-			);
+			const review = fixture(undefined, undefined, [], {
+				targets: new Map([[nodeId, { structure: "f".repeat(64), label: "Chart", authorId, context }]]),
+			});
 			const point = { nodeId, position: { x: 0.25, y: 1 } };
 			const comment = "Separate user comment";
 			const add = { action: "add", capability, operation, revision: "0", comment, pin: JSON.stringify(point) };
@@ -830,12 +916,9 @@ describe("viewer comments", () => {
 
 	it("identifies checked pin annotations independently of their index or matching text and point", async () => {
 		const nodeId = "1".repeat(64);
-		const review = fixture(
-			undefined,
-			undefined,
-			[],
-			new Map([[nodeId, { structure: "f".repeat(64), label: "Chart" }]]),
-		);
+		const review = fixture(undefined, undefined, [], {
+			targets: new Map([[nodeId, { structure: "f".repeat(64), label: "Chart" }]]),
+		});
 		const checked = parseIdentifier("artefact", "artefact_12345678-1234-4234-8234-123456789abc");
 		assert.ok(checked.ok);
 		const point = { nodeId, position: { x: 0.25, y: 1 } };
@@ -2696,7 +2779,7 @@ describe("viewer comments", () => {
 				return page;
 			},
 		);
-		const review = fixture(undefined, undefined, [], targets, earlier);
+		const review = fixture(undefined, undefined, [], { targets }, earlier);
 		try {
 			await review.start();
 			const fields = { action: "earlier", capability, view: "1".repeat(64) };
@@ -2793,7 +2876,7 @@ describe("viewer comments", () => {
 				undefined,
 				undefined,
 				[interrupted, last],
-				undefined,
+				{ targets: new Map(), text: "No targets here" },
 				nativeReviewSession(root, selected.ref),
 			);
 			const get = async (token: string, host = origin.host, delivered = true) => {
@@ -2922,7 +3005,13 @@ describe("viewer comments", () => {
 				[first, target],
 				[second, target],
 			]);
-			const review = fixture(undefined, undefined, ["5".repeat(64)], targets, nativeReviewSession(root, selected.ref));
+			const review = fixture(
+				undefined,
+				undefined,
+				["5".repeat(64)],
+				{ targets },
+				nativeReviewSession(root, selected.ref),
+			);
 			try {
 				await review.start();
 				assert.strictEqual(await review.confirm(), true);

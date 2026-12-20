@@ -1,6 +1,8 @@
 import type { NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
 import { bounded, checkedClip } from "./review-pin-geometry.ts";
+import type { SelectedText } from "./viewer-quote.ts";
+import { selectedText } from "./viewer-quote.ts";
 
 export interface FrameRoute {
 	readonly navigation: string;
@@ -37,6 +39,7 @@ export function adjacentCandidate(
 
 export type FrameCommand =
 	| { readonly kind: "connect" | "disconnect" | "stop" | "clear-spotlight" }
+	| ({ readonly kind: "locate-quote" } & SelectedText)
 	| SpotlightCommand
 	| { readonly kind: "confirm-spotlight"; readonly request: number; readonly confirmation: number }
 	| PickCommand
@@ -62,7 +65,7 @@ export type FrameEvent =
 	| ({ readonly kind: "confirm-spotlight-ack"; readonly confirmation: number } & SpotlightMeasurement)
 	| { readonly kind: "candidate"; readonly request: number; readonly nodeId: string }
 	| { readonly kind: "cancel-spotlight"; readonly request: number }
-	| { readonly kind: "ready" | "departed" }
+	| { readonly kind: "ready" | "departed" | "quote-unavailable" }
 	| { readonly kind: "focus-lost"; readonly departedAt: number }
 	| {
 			readonly kind: "geometry";
@@ -141,6 +144,11 @@ export function frameCommand(value: unknown, route: FrameRoute): (Envelope & Fra
 		case "clear-spotlight":
 		case "stop": {
 			return { ...envelope, kind };
+		}
+		case "locate-quote": {
+			return selectedText(value)
+				? { ...envelope, kind, start: value.start, end: value.end, exact: value.exact }
+				: undefined;
 		}
 		case "confirm-focus": {
 			return serial(pick) && serial(interaction) && serial(request)

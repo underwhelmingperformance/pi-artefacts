@@ -599,3 +599,51 @@ test("reloads earlier pins after the preview disconnects during confirmation", a
 	await closeReview(page);
 	await terminal.quit();
 });
+
+test("quotes a Unicode selection across paragraphs and locates it after reopening review", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-selection-"));
+	await using terminal = launchPi("regular", scratch.path, "quote");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const exact = "cafe\u0301 🌍\nand\n🧑‍🚀";
+	await preview.locator("details").evaluate((details) => {
+		const first = details.querySelector("p")?.firstChild;
+		const last = details.querySelector("p:last-child")?.lastChild;
+		if (!first || !last) {
+			throw new Error("Missing review text");
+		}
+		document.getSelection()?.setBaseAndExtent(last, "🧑‍🚀".length, first, 4);
+	});
+	await page.getByRole("button", { name: "Comment on selection" }).click();
+	await pairPreview(page, terminal);
+	const editor = page.getByRole("textbox", { name: "Text comment" });
+	await expect(editor).toBeFocused();
+	await expect(page.locator("#comment-target bdi")).toHaveText(exact);
+	await editor.fill("Keep this passage");
+	await page.getByRole("button", { name: "Add comment" }).click();
+	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	await closeReview(page);
+	await page.reload();
+	await page.locator("#comments > summary").click();
+	await pairPreview(page, terminal);
+	const row = page.locator("#submitted-annotations li");
+	await expect(row.locator("blockquote")).toHaveText(exact);
+	await expect(row).toContainText("Keep this passage");
+	await preview.locator("summary").click();
+	await row.getByRole("button", { name: "Locate text" }).press("Enter");
+	await expect(preview.locator("details")).toHaveAttribute("open", "");
+	await expect
+		.poll(() =>
+			preview
+				.locator("body")
+				.evaluate(() =>
+					Array.from(CSS.highlights.get("review-quote") ?? [], (range) =>
+						range instanceof Range ? range.toString() : undefined,
+					),
+				),
+		)
+		.toStrictEqual([exact.replaceAll("\n", "")]);
+	await closeReview(page);
+	await terminal.quit();
+});

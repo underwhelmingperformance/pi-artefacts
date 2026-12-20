@@ -1,13 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 
 import type { OperationId } from "../api/types.ts";
-import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { DraftRequestAuthority } from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import type { PinChoice, PinTargets } from "../domain/pin-placement.ts";
-import { ReviewConflictError } from "../domain/review-journal.ts";
+import { ReviewConflictError, reviewDigest } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
-import type { RenditionTarget } from "../export/rendition-targets.ts";
+import { quoteAt } from "../domain/review-text.ts";
+import type { ReviewContent } from "../export/static-html.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type { EarlierPinSummary, Reply } from "../protocol/viewer-comments.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
@@ -16,6 +16,7 @@ import type {
 	EarlierDocumentPin,
 	EarlierDocumentPins,
 	OriginalDocumentPin,
+	SubmitDocumentAnnotationInput,
 } from "../service/document-annotations.ts";
 import { previewResponse, renditionPolicy } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
@@ -26,13 +27,6 @@ import { maxPendingReviewTabs, PrivateReviewPairing } from "./private-review-pai
 import type { ConfirmViewerReviewPairing, ViewerReviewPairingResult } from "./private-review-pairing.ts";
 import { formLength, reviewConflict, revisionConflict } from "./review-form-input.ts";
 import { viewerCommentBodyLimit, viewerCommentInput } from "./viewer-comment-input.ts";
-
-interface ViewerAnnotationSubmission {
-	readonly operationId: OperationId;
-	readonly expectedRevision: number;
-	readonly userComment: string;
-	readonly pin?: OriginalPinAnchor;
-}
 
 interface ViewerAnnotationSession {
 	readonly originalPin?: (pin: EarlierDocumentPin, authority: DraftRequestAuthority) => Promise<OriginalDocumentPin>;
@@ -55,9 +49,9 @@ interface ViewerAnnotationSession {
 		authority: DraftRequestAuthority,
 		present: (page: DocumentAnnotationPage) => undefined,
 	) => Promise<DocumentAnnotationPage>;
-	readonly submitDocument: (input: ViewerAnnotationSubmission, authority: DraftRequestAuthority) => Promise<unknown>;
+	readonly submitDocument: (input: SubmitDocumentAnnotationInput, authority: DraftRequestAuthority) => Promise<unknown>;
 	readonly replayDocument: (
-		input: ViewerAnnotationSubmission,
+		input: SubmitDocumentAnnotationInput,
 		authority: DraftRequestAuthority,
 	) => Promise<ReviewReceipt | undefined>;
 }
@@ -83,7 +77,7 @@ interface IssuedOperation {
 	readonly id: OperationId;
 	readonly firstRevision: number;
 	latestRevision: number;
-	submission?: { readonly input: ViewerAnnotationSubmission; outcome: "unknown" | "stale" };
+	submission?: { readonly input: SubmitDocumentAnnotationInput; outcome: "unknown" | "stale" };
 }
 
 type Input =
@@ -272,7 +266,7 @@ class PairedViewerComments {
 	// Join only the requests that reached this admission, not Starts waiting for it to drain.
 	readonly #offerRequests = new Set<ViewerOfferRequest>();
 	readonly #closeAcknowledgements: ViewerCloseAcknowledgements;
-	readonly #targets: ReadonlyMap<string, RenditionTarget> | undefined;
+	readonly #content: ReviewContent;
 	readonly #earlierAvailable: boolean;
 	readonly #placements = new Map<string, EarlierDocumentPin>();
 	#original: OriginalPreview | undefined;
@@ -292,10 +286,10 @@ class PairedViewerComments {
 	constructor(
 		host: ViewerCommentHost,
 		closeAcknowledgements: ViewerCloseAcknowledgements,
-		targets: ReadonlyMap<string, RenditionTarget> | undefined,
+		content: ReviewContent,
 		earlierAvailable: boolean,
 	) {
-		this.#targets = targets;
+		this.#content = content;
 		this.#earlierAvailable = earlierAvailable;
 		this.#host = host;
 		this.#closeAcknowledgements = closeAcknowledgements;
@@ -1047,11 +1041,12 @@ class PairedViewerComments {
 		authority: DraftRequestAuthority,
 	): Promise<PreviewResponse> {
 		const pin = this.#placements.get(input.placement);
-		if (pin === undefined || !this.#targets || !session.confirmEarlierPin) {
+		const { targets } = this.#content;
+		if (pin === undefined || !targets || targets.size === 0 || !session.confirmEarlierPin) {
 			return stale;
 		}
 		try {
-			const saved = await session.confirmEarlierPin(pin, input.choice, authority, this.#targets);
+			const saved = await session.confirmEarlierPin(pin, input.choice, authority, targets);
 			authority.requireCurrent();
 			if (saved.match.kind !== "confirmed") {
 				return unverified;
@@ -1091,14 +1086,14 @@ class PairedViewerComments {
 			await session.earlierDocumentPins(
 				cursor === undefined || continuation === undefined ? {} : { cursor: continuation.cursor },
 				authority,
-				this.#targets ?? new Map(),
+				this.#content.targets ?? new Map(),
 				({ items, nextCursor }) => {
 					authority.requireCurrent();
 					const token = nextCursor === undefined ? undefined : this.#host.capability();
 					this.#earlierContinuation =
 						nextCursor === undefined || token === undefined ? undefined : { view, cursor: nextCursor, token };
 					this.#placements.clear();
-					const canPlace = session.confirmEarlierPin !== undefined && (this.#targets?.size ?? 0) > 0;
+					const canPlace = session.confirmEarlierPin !== undefined && (this.#content.targets?.size ?? 0) > 0;
 					const pins = items.map((pin) => this.#earlierSummary(pin, canPlace || session.originalPin !== undefined));
 					delivery = exchange.respond(
 						jsonReply(200, { kind: "earlier", pins, ...(token === undefined ? {} : { cursor: token }) }),
@@ -1119,29 +1114,41 @@ class PairedViewerComments {
 		await (delivery ?? exchange.respond(unavailable, authority.signal));
 	}
 
+	#addition(input: Extract<Input, { readonly action: "add" }>): SubmitDocumentAnnotationInput | undefined {
+		const submission = {
+			operationId: input.operation,
+			expectedRevision: input.revision,
+			userComment: input.comment,
+		};
+		if (input.quote !== undefined) {
+			const quote = quoteAt(this.#content.text ?? "", input.quote);
+			return quote === undefined || reviewDigest(quote.exact) !== input.quote.digest
+				? undefined
+				: { ...submission, quote };
+		}
+		if (input.pin !== undefined) {
+			const target = this.#content.targets?.get(input.pin.nodeId);
+			if (target === undefined) {
+				return undefined;
+			}
+			const { label: _label, ...evidence } = target;
+			return { ...submission, pin: { ...evidence, ...input.pin, kind: "pin" } };
+		}
+		return submission;
+	}
+
 	async #add(
 		session: ViewerAnnotationSession,
 		input: Extract<Input, { readonly action: "add" }>,
 		authority: DraftRequestAuthority,
 	): Promise<PreviewResponse | undefined> {
+		const requested = this.#addition(input);
+		if (requested === undefined) {
+			return invalid;
+		}
 		const operation = [this.#operation, this.#previous, ...this.#retired].find(
 			(candidate) => candidate?.id === input.operation,
 		);
-		let pin: OriginalPinAnchor | undefined = undefined;
-		if (input.pin !== undefined) {
-			const target = this.#targets?.get(input.pin.nodeId);
-			if (target === undefined) {
-				return invalid;
-			}
-			const { label: _label, ...evidence } = target;
-			pin = { ...evidence, ...input.pin, kind: "pin" };
-		}
-		const requested: ViewerAnnotationSubmission = {
-			operationId: input.operation,
-			expectedRevision: input.revision,
-			userComment: input.comment,
-			...(pin === undefined ? {} : { pin }),
-		};
 		if (operation === undefined) {
 			return this.#replay(session, requested, authority);
 		}
@@ -1174,7 +1181,7 @@ class PairedViewerComments {
 
 	async #replay(
 		session: ViewerAnnotationSession,
-		input: ViewerAnnotationSubmission,
+		input: SubmitDocumentAnnotationInput,
 		authority: DraftRequestAuthority,
 	): Promise<PreviewResponse | undefined> {
 		try {
@@ -1218,10 +1225,17 @@ class PairedViewerComments {
 			};
 			this.#operation.latestRevision = Math.max(this.#operation.latestRevision, page.revision);
 			const pins = page.items.flatMap(({ id, pin }, index) =>
-				pin !== undefined && this.#targets?.has(pin.nodeId) === true
+				pin !== undefined && this.#content.targets?.has(pin.nodeId) === true
 					? [{ index, annotationId: id, nodeId: pin.nodeId, position: pin.position }]
 					: [],
 			);
+			const quotes = page.items.flatMap(({ id, quote }, index) => {
+				if (quote === undefined) {
+					return [];
+				}
+				const { start, exact } = quote;
+				return [{ index, annotationId: id, start, end: start + exact.length, exact }];
+			});
 			delivery = exchange.respond(
 				jsonReply(200, {
 					kind: "page",
@@ -1230,6 +1244,7 @@ class PairedViewerComments {
 					revision: page.revision,
 					comments: page.items.map(({ userComment }) => userComment),
 					...(pins.length === 0 ? {} : { pins }),
+					...(quotes.length === 0 ? {} : { quotes }),
 					...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
 					...(saved ? { saved: true } : {}),
 					...(newest ? { newest: true } : {}),
@@ -1275,7 +1290,7 @@ export class ViewerComments {
 	readonly #host: ViewerCommentHost;
 	readonly #origin: string;
 	readonly #authority: string;
-	readonly #targets: ReadonlyMap<string, RenditionTarget> | undefined;
+	readonly #content: ReviewContent;
 	readonly #earlierAvailable: boolean;
 	// The original HTTP response can outlive its admission without keeping native work open.
 	readonly #closeAcknowledgements = new ViewerCloseAcknowledgements();
@@ -1284,13 +1299,8 @@ export class ViewerComments {
 	#bindingChanged = false;
 	#closed = false;
 
-	constructor(
-		origin: string,
-		host: ViewerCommentHost,
-		targets?: ReadonlyMap<string, RenditionTarget>,
-		earlierAvailable = false,
-	) {
-		this.#targets = targets;
+	constructor(origin: string, host: ViewerCommentHost, content: ReviewContent = {}, earlierAvailable = false) {
+		this.#content = content;
 		this.#earlierAvailable = earlierAvailable;
 		this.#host = host;
 		this.#origin = origin;
@@ -1363,7 +1373,7 @@ export class ViewerComments {
 			const review = new PairedViewerComments(
 				this.#host,
 				this.#closeAcknowledgements,
-				this.#targets,
+				this.#content,
 				this.#earlierAvailable,
 			);
 			this.#current = review;

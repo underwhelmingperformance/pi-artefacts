@@ -1,6 +1,7 @@
 import type { FrameBox, FrameEvent, FrameRoute, PickCommand } from "./rendition-messages.ts";
 import { adjacentCandidate, frameCommand } from "./rendition-messages.ts";
 import { Spotlight } from "./rendition-spotlight.ts";
+import { RenditionText } from "./rendition-text.ts";
 import { checkedClip, checkedRectangle, contains, intersect, visiblePoint } from "./review-pin-geometry.ts";
 import type { Clip, Rectangle } from "./review-pin-geometry.ts";
 
@@ -113,6 +114,7 @@ const scrollable = (overflow: string) => overflow !== "visible" && overflow !== 
 
 function listen(route: FrameRoute) {
 	const shellOrigin = location.origin;
+	const text = new RenditionText();
 	const targets = targetsById();
 	const review: Review = {
 		channel: undefined,
@@ -122,6 +124,22 @@ function listen(route: FrameRoute) {
 		watch: undefined,
 		geometryFrame: undefined,
 	};
+	let selectionScheduled = false;
+	document.addEventListener("selectionchange", () => {
+		if (selectionScheduled) {
+			return;
+		}
+		selectionScheduled = true;
+		requestAnimationFrame(() => {
+			selectionScheduled = false;
+			if (!review.picking && !review.spotlight) {
+				parent.postMessage({ ...route, kind: "selection", quote: text.selection() }, shellOrigin);
+			}
+		});
+	});
+	document.addEventListener("pointerdown", () => {
+		text.clear();
+	});
 	let selectionSerial = 0;
 	const pickTabStops = new Map<string, { readonly attribute: string | null; readonly index: number }>();
 	function emit(message: FrameEvent) {
@@ -659,6 +677,7 @@ function listen(route: FrameRoute) {
 		switch (data.kind) {
 			case "connect":
 			case "disconnect": {
+				text.clear();
 				clearSpotlight();
 				stop();
 				review.selections = undefined;
@@ -683,7 +702,14 @@ function listen(route: FrameRoute) {
 				emit({ kind: "confirm-focus-ack", request, pick, interaction, owned });
 				return;
 			}
+			case "locate-quote": {
+				if (!picking && !review.spotlight && !text.reveal(data)) {
+					emit({ kind: "quote-unavailable" });
+				}
+				return;
+			}
 			case "pick": {
+				text.clear();
 				begin(data);
 				return;
 			}
@@ -695,6 +721,7 @@ function listen(route: FrameRoute) {
 				return;
 			}
 			case "spotlight": {
+				text.clear();
 				if (!data.keys.every((key) => targets.has(key))) {
 					return;
 				}
@@ -724,6 +751,7 @@ function listen(route: FrameRoute) {
 				return;
 			}
 			case "locate": {
+				text.clear();
 				if (!watch || !watch.keys.has(data.nodeId) || data.watch <= watch.id) {
 					return;
 				}

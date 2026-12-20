@@ -30,6 +30,7 @@ describe("commands from the preview shell", () => {
 		pick,
 		{ ...pick, kind: "pick-viewport", clip: "outside" },
 		locate,
+		{ ...envelope, kind: "locate-quote", start: 0, end: 5, exact: "Hello" },
 		spotlight,
 		confirmation,
 		{ ...spotlight, keys: ["second"] },
@@ -42,6 +43,8 @@ describe("commands from the preview shell", () => {
 	});
 
 	it.each([
+		{ ...envelope, kind: "locate-quote", start: -1, end: 1 },
+		{ ...envelope, kind: "locate-quote", start: 2, end: 2 },
 		{ ...pick, navigation: "previous" },
 		{ ...pick, version: "1" },
 		{ ...pick, channel: "invalid" },

@@ -52,6 +52,49 @@ function listeners(onClose?: () => void) {
 }
 
 describe(startInertPreview, () => {
+	it("enables the review bridge for text without pickable elements", async () => {
+		const snapshot = publishedPreviewFixture("<span>Text only</span>");
+		const sockets = listeners();
+		const review = Promise.withResolvers<{ readonly text?: string; readonly path: string }>();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+			comments: (_path, _origin, content, _earlier, path) => {
+				review.resolve({ ...content, path });
+			},
+		});
+		try {
+			const { text, path } = await review.promise;
+			const shell = sockets.request(0, preview.url);
+			const rendition = sockets.request(0, preview.url, { target: path });
+			const [bridge] = elements(rendition.body, ["script"]);
+			assert.ok(bridge);
+			const hash = createHash("sha256").update(bridge.text).digest("base64");
+			const controls = elements(shell.body, ["button", "section"]);
+			const panel = controls.find(({ attributes }) => attributes["id"] === "rendition-panel");
+			const navigation = panel?.attributes["data-navigation"];
+			assert.ok(navigation !== undefined);
+			assert.match(navigation, /^[a-f0-9]{64}$/u);
+			assert.notStrictEqual(navigation, capability);
+			expect({
+				text,
+				pick: controls.some(({ attributes }) => attributes["id"] === "pick-element"),
+				path,
+				bridge: bridge.attributes,
+				policy: rendition.headers["Content-Security-Policy"],
+			}).toStrictEqual({
+				text: "Text only",
+				pick: false,
+				path: `/p/${navigation}/rendition`,
+				bridge: { "data-navigation": navigation, "data-version": "1" },
+				policy: `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:41000; script-src 'sha256-${hash}'; sandbox allow-scripts;`,
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("serves an explicitly requested earlier entry source without changing the checked opening rendition", async () => {
 		const earlierSource =
 			'<h1>Earlier &amp; exact</h1>\r\n<script>document.title = "Authored";</script><iframe></iframe>';

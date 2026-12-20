@@ -1,6 +1,7 @@
 import type { AnnotationId, OperationId } from "../api/types.ts";
 import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import type { PinChoice } from "../domain/pin-placement.ts";
+import type { QuoteRange } from "../domain/review-text.ts";
 
 export const commentPageSize = 10;
 
@@ -23,7 +24,12 @@ export type EarlierPinSummary<Id extends string = AnnotationId> = {
 	  }
 );
 
-export type ViewerCommentInput<Operation extends string = OperationId, Pin = ElementPinPoint, Choice = PinChoice> =
+export type ViewerCommentInput<
+	Operation extends string = OperationId,
+	Pin = ElementPinPoint,
+	Choice = PinChoice,
+	Quote = QuoteRange & { readonly digest: string },
+> =
 	| { readonly action: "prepare" }
 	| { readonly action: "start"; readonly ticket: string }
 	| { readonly action: "pair"; readonly ticket: string }
@@ -32,14 +38,13 @@ export type ViewerCommentInput<Operation extends string = OperationId, Pin = Ele
 	| { readonly action: "original"; readonly capability: string; readonly placement: string }
 	| { readonly action: "place"; readonly capability: string; readonly placement: string; readonly choice: Choice }
 	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
-	| {
+	| ({
 			readonly action: "add";
 			readonly capability: string;
 			readonly operation: Operation;
 			readonly revision: number;
 			readonly comment: string;
-			readonly pin?: Pin;
-	  }
+	  } & ({ readonly pin?: Pin; readonly quote?: never } | { readonly quote: Quote; readonly pin?: never }))
 	| { readonly action: "close"; readonly capability: string }
 	| { readonly action: "close"; readonly ticket: string };
 
@@ -67,6 +72,11 @@ export type Reply =
 			readonly revision: number;
 			readonly comments: readonly string[];
 			readonly pins?: readonly (ElementPinPoint & { readonly index: number; readonly annotationId: AnnotationId })[];
+			readonly quotes?: readonly (QuoteRange & {
+				readonly index: number;
+				readonly annotationId: AnnotationId;
+				readonly exact: string;
+			})[];
 			readonly cursor?: string;
 			readonly saved?: true;
 			readonly newest?: true;

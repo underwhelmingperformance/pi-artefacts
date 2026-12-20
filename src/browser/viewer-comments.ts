@@ -11,8 +11,9 @@ import { createElementPicker } from "./viewer-element-picker.ts";
 import type { FrameInput, Placement, RestoreFocus } from "./viewer-element-picker.ts";
 import { createViewerPairing } from "./viewer-pairing.ts";
 import { ViewerPinPages } from "./viewer-pin-pages.ts";
+import type { SelectedText } from "./viewer-quote.ts";
 
-type Request = ViewerCommentInput<string, string, string>;
+type Request = ViewerCommentInput<string, string, string, SelectedText>;
 type SelectedRequest = Exclude<Request, { readonly action: "earlier" | "place" | "original" }>;
 type Authority =
 	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
@@ -20,7 +21,22 @@ type Authority =
 	| { readonly kind: "uncertain"; readonly page: CommentPage | undefined; readonly older: boolean };
 type Selection =
 	| { readonly kind: "document" | "lost"; readonly point?: never }
+	| { readonly kind: "quote"; readonly quote: SelectedText; readonly point?: never }
 	| { readonly kind: "element"; readonly point: ElementPinPoint };
+
+function selectionFields(selection: Selection) {
+	if (selection.kind === "quote") {
+		return { quote: selection.quote };
+	}
+	return selection.point ? { pin: selection.point } : {};
+}
+
+const composerLabels = {
+	document: ["Whole artefact", "Whole-artefact comment"],
+	element: ["Element pin", "Element comment"],
+	lost: ["Element pin", "Element comment"],
+	quote: ["Selected text", "Text comment"],
+} as const;
 
 type PairingOrigin = { readonly kind: "review" } | { readonly kind: "pick"; readonly view: number };
 interface FocusSnapshot {
@@ -40,10 +56,24 @@ type ControlOrigin = FocusSnapshot & { readonly kind: "control" };
 type FocusOrigin = ControlOrigin | PickCheck;
 type Apply = (result: SelectedReply | undefined) => HTMLElement | undefined;
 
+async function encodeQuote({ start, end, exact }: SelectedText): Promise<string> {
+	const bytes = new TextEncoder().encode(JSON.stringify(exact));
+	const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+	const digest = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
+	return JSON.stringify({ start, end, digest });
+}
+
+async function encodeRequest(input: Request): Promise<ViewerCommentInput<string, string, string, string>> {
+	if (input.action !== "add" || input.quote === undefined) {
+		return input;
+	}
+	return { ...input, quote: await encodeQuote(input.quote) };
+}
+
 async function request(endpoint: string, input: Request, signal: Readonly<AbortSignal>): Promise<unknown> {
 	try {
 		const fields = new URLSearchParams();
-		for (const [key, value] of Object.entries(input)) {
+		for (const [key, value] of Object.entries(await encodeRequest(input))) {
 			fields.set(key, String(value));
 		}
 		const response = await fetch(endpoint, {
@@ -143,6 +173,21 @@ function reviewComments() {
 		},
 		syncControls,
 		() => focusEpoch,
+		(quote) => {
+			if (actions.current || submission.attempt || authority.kind === "changed" || authority.kind === "uncertain") {
+				return;
+			}
+			clearPairingPick();
+			selection = { kind: "quote", quote };
+			composer.hidden = false;
+			notice.textContent = "";
+			syncControls();
+			if (authority.page) {
+				text.focus();
+			} else {
+				start();
+			}
+		},
 	);
 	const submission = createViewerAddSubmission({
 		storage: {
@@ -199,28 +244,32 @@ function reviewComments() {
 			}
 			syncControls();
 		},
-		picker
+		picker?.button
 			? { picker, save: (fields, signal) => request(endpoint, { action: "place", ...fields }, signal) }
 			: undefined,
 	);
 
 	function syncComposerTarget(pendingAdd: typeof submission.attempt) {
 		const point = pendingAdd ? pendingAdd.pin : selection.point;
+		const selected = selection.kind === "quote" ? selection.quote : undefined;
+		const quote = pendingAdd ? pendingAdd.quote : selected;
 		const pickAgain = selection.kind === "lost" && !pendingAdd;
 		const isElement = Boolean(point) || pickAgain;
 		const hint = pickAgain ? "In Preview, choose Pick element again before adding this comment." : "";
-		const label = point && picker ? picker.label(point) : hint;
+		const label = quote?.exact ?? (point && picker ? picker.label(point) : hint);
+		target.toggleAttribute("data-quote", quote !== undefined);
 		const ordinal = point && picker ? `Target ${picker.ordinal(point)}` : "";
-		heading.textContent = isElement ? "Element pin" : "Whole artefact";
-		textLabel.textContent = isElement ? "Element comment" : "Whole-artefact comment";
+		const [title, fieldLabel] = composerLabels[point ? "element" : selection.kind];
+		heading.textContent = title;
+		textLabel.textContent = fieldLabel;
 		if (targetOrdinal.textContent !== ordinal) {
 			targetOrdinal.textContent = ordinal;
 		}
 		if (targetLabel.textContent !== label) {
 			targetLabel.textContent = label;
 		}
-		target.hidden = !isElement;
-		if (isElement) {
+		target.hidden = !isElement && !quote;
+		if (isElement || quote) {
 			text.setAttribute("aria-describedby", target.id);
 		} else {
 			text.removeAttribute("aria-describedby");
@@ -292,10 +341,17 @@ function reviewComments() {
 				clearPairingPick();
 			}
 			picker.setReview(pinsSuspended ? undefined : authority.page?.capability);
-			picker.button.hidden = !picker.visible();
-			picker.button.disabled = busy(
-				pinsSuspended || !picker.available() || pendingAdd !== undefined || authority.kind === "changed",
-			);
+			picker.enableQuote(!busy(pinsSuspended || picking || pendingAdd !== undefined || authority.kind === "changed"));
+			if (picker.button) {
+				picker.button.hidden = !picker.visible();
+				picker.button.disabled = busy(
+					pinsSuspended || !picker.available() || pendingAdd !== undefined || authority.kind === "changed",
+				);
+			}
+			for (const locate of details.querySelectorAll<HTMLButtonElement>("button[data-locate-quote]")) {
+				locate.hidden = !picker.visible();
+				locate.disabled = pinsSuspended || !picker.canSubmit();
+			}
 			for (const locate of details.querySelectorAll<HTMLButtonElement>("button[data-locate]")) {
 				syncLocate(locate);
 			}
@@ -381,10 +437,30 @@ function reviewComments() {
 				{ annotationId, point: { nodeId, position } },
 			]),
 		);
+		const quotes = new Map(result.quotes?.map((quote) => [quote.index, quote]));
 		const placements: Placement[] = [];
 		const items = result.comments.map((comment, index) => {
 			const item = document.createElement("li");
 			item.textContent = comment;
+			const quote = quotes.get(index);
+			if (quote) {
+				const passage = document.createElement("blockquote");
+				passage.dir = "auto";
+				passage.textContent = quote.exact;
+				item.prepend(passage);
+				if (picker) {
+					const locate = document.createElement("button");
+					locate.type = "button";
+					locate.dataset["locateQuote"] = "";
+					locate.textContent = "Locate text";
+					locate.addEventListener("click", (event) => {
+						if (event.isTrusted && !locate.disabled && locate.isConnected) {
+							picker.revealQuote(quote);
+						}
+					});
+					item.append(locate);
+				}
+			}
 			const pin = pins.get(index);
 			if (pin && pinPages) {
 				placements.push(pinPages.control(item, pin.annotationId, pin.point));
@@ -581,8 +657,8 @@ function reviewComments() {
 			check,
 		);
 	}
-	picker?.button.addEventListener("click", (event) => {
-		if (!event.isTrusted || actions.current || picker.button.disabled || submission.attempt) {
+	picker?.button?.addEventListener("click", (event) => {
+		if (!event.isTrusted || actions.current || picker.button?.disabled !== false || submission.attempt) {
 			return;
 		}
 		if (authority.page) {
@@ -682,14 +758,14 @@ function reviewComments() {
 			operation: authority.page.operation,
 			revision: authority.page.revision,
 			comment: text.value,
-			...(selection.point ? { pin: selection.point } : {}),
+			...selectionFields(selection),
 		});
 		if (!fields) {
 			return;
 		}
 		void act({ action: "add", capability: authority.page.capability, ...fields }, (result) => {
 			const outcome = submission.finish(result);
-			if ("hadPin" in outcome && outcome.hadPin && !selection.point) {
+			if ("hadTarget" in outcome && outcome.hadTarget && selection.kind === "document") {
 				selection = { kind: "lost" };
 			}
 			const { kind } = outcome;
@@ -743,7 +819,7 @@ function reviewComments() {
 		if (!next) {
 			return;
 		}
-		if (next.hadPin && !selection.point) {
+		if (next.hadTarget && selection.kind === "document") {
 			selection = { kind: "lost" };
 		}
 		notice.textContent = "Refresh comments before adding the text with a new submission.";
@@ -828,6 +904,9 @@ function reviewComments() {
 		open.focus();
 	});
 	if (submission.attempt) {
+		if (submission.attempt.quote) {
+			selection = { kind: "quote", quote: submission.attempt.quote };
+		}
 		text.value = submission.attempt.comment;
 		notice.textContent = checkPreviousAdd;
 	}

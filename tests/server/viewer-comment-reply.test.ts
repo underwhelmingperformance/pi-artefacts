@@ -14,7 +14,33 @@ const page = {
 	saved: true,
 };
 
+const quote = {
+	index: 1,
+	annotationId: "annotation_289cabd2-baf7-43c7-bc26-70b9a129b814",
+	start: 2,
+	end: 4,
+	exact: "🌍",
+};
+
 describe(decodeCommentReply, () => {
+	it("distinguishes quoted comments and element pins on the same page", () => {
+		const reply = { ...page, quotes: [quote] };
+		expect(decodeCommentReply(reply, () => true)).toStrictEqual(reply);
+	});
+
+	it.each(
+		[
+			[quote, quote],
+			[{ ...quote, index: 0 }],
+			[{ ...quote, index: 2 }],
+			[{ ...quote, annotationId: pin.annotationId }],
+			[{ ...quote, start: -1 }],
+			[{ ...quote, end: 3 }],
+		].map((quotes) => ({ quotes })),
+	)("rejects conflicting or malformed quote placements", ({ quotes }) => {
+		expect(decodeCommentReply({ ...page, quotes }, () => true)).toBeUndefined();
+	});
+
 	it("rejects even empty pins without an element picker", () => {
 		expect(decodeCommentReply({ ...page, pins: [] })).toBeUndefined();
 	});

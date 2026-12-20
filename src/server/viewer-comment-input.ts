@@ -1,14 +1,35 @@
 import { parseIdentifier } from "../api/identifiers.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import { exactReviewComment } from "../domain/exact-review-draft.ts";
-import { InputValidationError } from "../domain/input-errors.ts";
+import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { pinChoice } from "../domain/pin-placement.ts";
+import type { QuoteRange } from "../domain/review-text.ts";
 import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
 import { privateReviewCommentUnits } from "./private-review-form-view.ts";
 import { formValue } from "./review-form-input.ts";
 
 const token = /^[a-f0-9]{64}$/u;
 export const viewerCommentBodyLimit = privateReviewCommentUnits * 9 + 436;
+
+function quoteRange(value: unknown): QuoteRange & { readonly digest: string } {
+	const fields = fixedDataFields(value, [["start", "end", "digest"]]);
+	const digest = fields.get("digest");
+	const start = fields.get("start");
+	const end = fields.get("end");
+	if (
+		typeof digest !== "string" ||
+		!token.test(digest) ||
+		typeof start !== "number" ||
+		typeof end !== "number" ||
+		!Number.isSafeInteger(start) ||
+		!Number.isSafeInteger(end) ||
+		start < 0 ||
+		end <= start
+	) {
+		throw new InputValidationError("Expected a non-empty range of UTF-16 offsets.");
+	}
+	return { start: start === 0 ? 0 : start, end, digest };
+}
 
 function parseAddition(fields: ReadonlyMap<string, string>, capability: string): ViewerCommentInput | undefined {
 	const operation = parseIdentifier("operation", fields.get("operation"));
@@ -20,22 +41,27 @@ function parseAddition(fields: ReadonlyMap<string, string>, capability: string):
 	const revision = Number(rawRevision);
 	const comment = fields.get("comment");
 	const pin = fields.get("pin");
-	if (!Number.isSafeInteger(revision) || comment === undefined || (pin !== undefined && pin.length > 150)) {
+	const quote = fields.get("quote");
+	if (!Number.isSafeInteger(revision) || comment === undefined) {
 		return undefined;
 	}
-	if (fields.size !== (pin === undefined ? 5 : 6)) {
+	const target = pin ?? quote;
+	if (target === undefined ? fields.size !== 5 : fields.size !== 6 || target.length > 150) {
 		return undefined;
 	}
 
 	try {
-		return {
+		const addition = {
 			action: "add",
 			capability,
 			operation: operation.value,
 			revision,
 			comment: exactReviewComment(comment.replaceAll(/\r\n?/gu, "\n")),
-			...(pin === undefined ? {} : { pin: elementPinPoint(JSON.parse(pin)) }),
-		};
+		} as const;
+		if (quote !== undefined) {
+			return { ...addition, quote: quoteRange(JSON.parse(quote)) };
+		}
+		return pin === undefined ? addition : { ...addition, pin: elementPinPoint(JSON.parse(pin)) };
 	} catch (error) {
 		if (error instanceof InputValidationError || error instanceof SyntaxError) {
 			return undefined;
@@ -53,7 +79,7 @@ export function viewerCommentInput(body: string): ViewerCommentInput | undefined
 			return undefined;
 		}
 		const raw = field.slice(separator + 1);
-		const value = key === "pin" || key === "comment" || key === "choice" ? formValue(raw, "") : raw;
+		const value = key === "pin" || key === "quote" || key === "comment" || key === "choice" ? formValue(raw, "") : raw;
 		if (value === undefined) {
 			return undefined;
 		}

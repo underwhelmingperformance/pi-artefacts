@@ -30,6 +30,7 @@ export type ReviewFixturePhase =
 	| "long-pick-labels"
 	| "earlier-pins"
 	| "submitted-pins"
+	| "quote"
 	| "no-targets"
 	| "empty-boxes"
 	| "collapsed-target"
@@ -140,6 +141,7 @@ async function reviewTarget(
 <h2>Wholesale week overview: ${"WWWWWWWW ".repeat(4).trimEnd()}</h2>`,
 		"earlier-pins": pathOriginal,
 		"submitted-pins": pathOriginal,
+		quote: "<details open><summary>Review</summary><p>Pre ca<em>fe</em>\u0301 🌍</p><p>and<br>🧑‍🚀 later</p></details>",
 		"no-targets": "<main><span>Plain preview</span></main>",
 		"empty-boxes": "<main><div></div><section><div></div></section></main>",
 		"collapsed-target": `<details>${"<br>".repeat(60)}<p>Collapsed and below the fold</p></details>`,
@@ -245,6 +247,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 			phase === "long-pick-labels" ||
 			phase === "earlier-pins" ||
 			phase === "submitted-pins" ||
+			phase === "quote" ||
 			phase === "no-targets" ||
 			phase === "empty-boxes" ||
 			phase === "collapsed-target" ||

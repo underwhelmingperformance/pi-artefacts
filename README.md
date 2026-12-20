@@ -852,7 +852,12 @@ element** to pin a comment to a point. Open disclosures before picking and scrol
 targets. Click or tap an element, or use Tab to move and Enter to select. Escape cancels picking without discarding
 comment text. The composer shows the published title, version and selected target. Add is unavailable while picking;
 choosing a target keeps any text already entered. Switching modes or reloading the preview frame clears an unsubmitted
-target but keeps the text. Choose **Pick element** again before adding that comment.
+element pin but keeps the comment text. Choose **Pick element** again before adding that comment.
+
+To quote a passage, select text in the preview and choose **Comment on selection**. The selection can span paragraphs
+and formatting changes. Open collapsed sections before selecting across them. Check the quotation above the editor
+before adding your comment. The quotation stays selected if you switch to source or reload the preview frame. Choose
+**Locate text** in **Comments** to reopen any collapsed sections and highlight the passage in the original version.
 
 Expand **Comments** to read local comments. Each pin on the selected version has its own **Locate** button, which brings
 the saved point into view and focuses its marker when visible. Overlapping markers form one marker showing the number of
