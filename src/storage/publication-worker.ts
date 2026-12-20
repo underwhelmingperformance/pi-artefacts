@@ -89,7 +89,6 @@ const dispatch: Dispatch = {
 		store.replaceExactReviewDraft(query.args[0], mutationAuthority(port)),
 	reviewHead: (store, query) => store.reviewHead(...query.args),
 	reviewOperation: (store, query) => store.reviewOperation(...query.args),
-	reviewDraft: (store, query) => store.reviewDraft(...query.args),
 	reviewSubmissions: (store, query) => store.reviewSubmissions(...query.args),
 	pinPlacements: (store, query) => store.pinPlacements(...query.args),
 	savePinPlacement: (store, query, port) => store.savePinPlacement(query.args[0], mutationAuthority(port)),

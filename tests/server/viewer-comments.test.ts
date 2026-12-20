@@ -80,9 +80,9 @@ function nativeHistoricalHeadBarrier(
 	let drained = false;
 	return {
 		options: reviewQueries(root, (store, scope) => ({
-			reviewHead: async (key) => {
-				const head = await store.reviewHead(key);
-				if (armed && `review-${key.scopeId}.lock` === historical) {
+			reviewHead: async (scopeId) => {
+				const head = await store.reviewHead(scopeId);
+				if (armed && `review-${scopeId}.lock` === historical) {
 					armed = false;
 					assert.ok(scope.signal instanceof AbortSignal);
 					entered.resolve(scope.signal);

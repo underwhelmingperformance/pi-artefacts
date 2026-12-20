@@ -11,14 +11,7 @@ import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
-import type {
-	PinPlacementChange,
-	ReviewChange,
-	ReviewCommitEntry,
-	ReviewJournalKey,
-	SavedDraftSubmission,
-	SavedPinPlacement,
-} from "./sqlite-reviews.ts";
+import type { PinPlacementChange, ReviewChange, SavedDraftSubmission, SavedPinPlacement } from "./sqlite-reviews.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export type ReviewQueries = Pick<
@@ -92,13 +85,6 @@ interface ReviewOperationInspection {
 	readonly operation: ReviewOperation | undefined;
 }
 
-function submission(entry: ReviewCommitEntry): SubmittedReview {
-	if (!entry.value.submitted) {
-		throw new StorageRecordError(entry.id, new InputValidationError("Missing review submission"));
-	}
-	return entry.value.submitted;
-}
-
 function before(position: ReviewJournalPosition | undefined) {
 	if (!position || position.revision === Number.MAX_SAFE_INTEGER) {
 		return {};
@@ -117,9 +103,9 @@ export class ReviewJournals {
 		this.#queries = options.queries ?? ((scope) => root.publications(scope));
 	}
 
-	async #head(key: ReviewJournalKey, scope: LockScope): Promise<ReviewHead> {
+	async #head(scopeId: string, scope: LockScope): Promise<ReviewHead> {
 		scope.signal?.throwIfAborted();
-		const head = await this.#queries(scope).reviewHead(key);
+		const head = await this.#queries(scope).reviewHead(scopeId);
 		scope.signal?.throwIfAborted();
 		return Object.freeze(head);
 	}
@@ -129,8 +115,10 @@ export class ReviewJournals {
 		try {
 			await queries.appendReview(change, validate);
 		} catch (error) {
-			const { key, next } = change;
-			const [receipt] = await Promise.allSettled([queries.reviewOperation(key, next.operation.operationId, next.ref)]);
+			const { scopeId, next } = change;
+			const [receipt] = await Promise.allSettled([
+				queries.reviewOperation(scopeId, next.operation.operationId, next.ref),
+			]);
 			if (receipt.status === "rejected") {
 				throw new AggregateError([errorCause(error), errorCause(receipt.reason)], "Annotation commit recovery failed", {
 					cause: error,
@@ -143,21 +131,16 @@ export class ReviewJournals {
 		committed();
 	}
 
-	#snapshot(key: ReviewJournalKey, head: ReviewHead): DocumentJournalSnapshot {
+	#snapshot(scopeId: string, head: ReviewHead): DocumentJournalSnapshot {
 		return {
 			head,
 			run: (admission, use) =>
-				this.#withSelectedHistoryOwnerLock(key.scopeId, admission, async (scope) =>
+				this.#withSelectedHistoryOwnerLock(scopeId, admission, async (scope) =>
 					use(
 						{
-							head: await this.#head(key, scope),
+							head: await this.#head(scopeId, scope),
 							append: (next, validate, committed, savedDraft) =>
-								this.#append(
-									scope,
-									{ key, next, draft: undefined, ...(savedDraft ? { savedDraft } : {}) },
-									validate,
-									committed,
-								),
+								this.#append(scope, { scopeId, next, ...(savedDraft ? { savedDraft } : {}) }, validate, committed),
 						},
 						scope,
 					),
@@ -166,15 +149,15 @@ export class ReviewJournals {
 	}
 
 	#withDocument<Value>(
-		key: ReviewJournalKey,
+		scopeId: string,
 		admission: LockScope,
 		existingOnly: boolean,
 		use: (scope: LockScope) => Promise<Value>,
 	) {
 		if (existingOnly) {
-			return this.#withSelectedHistoryOwnerLock(key.scopeId, admission, use);
+			return this.#withSelectedHistoryOwnerLock(scopeId, admission, use);
 		}
-		return withReviewLock(this.#root, this.#lockPath(key.scopeId), admission, use);
+		return withReviewLock(this.#root, this.#lockPath(scopeId), admission, use);
 	}
 
 	async inspectDocumentOperation(
@@ -190,21 +173,21 @@ export class ReviewJournals {
 			existingOnly?: boolean;
 		}>,
 	): Promise<ReviewOperationInspection> {
-		const key = this.#key(owner);
-		const head = await this.#withDocument(key, admission, existingOnly, (scope) => this.#head(key, scope));
-		const operation = await this.#queries(admission).reviewOperation(key, operationId, ref);
+		const scopeId = this.#scopeId(owner);
+		const head = await this.#withDocument(scopeId, admission, existingOnly, (scope) => this.#head(scopeId, scope));
+		const operation = await this.#queries(admission).reviewOperation(scopeId, operationId, ref);
 		admission.signal?.throwIfAborted();
-		return { snapshot: this.#snapshot(key, head), operation };
+		return { snapshot: this.#snapshot(scopeId, head), operation };
 	}
 
 	async inspectDocumentPage(owner: ReviewOwner, admission: LockScope, { limit, continuation }: DocumentPageRequest) {
-		const key = this.#key(owner);
-		const head = await this.#withDocument(key, admission, false, (scope) => this.#head(key, scope));
+		const scopeId = this.#scopeId(owner);
+		const head = await this.#withDocument(scopeId, admission, false, (scope) => this.#head(scopeId, scope));
 		const start = this.#documentPosition(head, limit, continuation);
-		const { entries, position } = await this.#documentEntries(key, admission, start, limit);
-		const items = entries.map((entry) => submission(entry));
+		const { entries, position } = await this.#documentEntries(scopeId, admission, start, limit);
+		const items = entries.map(({ value }) => value.submitted);
 		const page: DocumentReviewPage = { items };
-		const snapshot = this.#snapshot(key, head);
+		const snapshot = this.#snapshot(scopeId, head);
 		if (!position) {
 			return { snapshot, page };
 		}
@@ -213,13 +196,8 @@ export class ReviewJournals {
 		return { snapshot, page: { items, next } };
 	}
 
-	async #documentEntries(
-		key: ReviewJournalKey,
-		scope: LockScope,
-		start: ReviewJournalPosition | undefined,
-		limit: number,
-	) {
-		const entries = await this.#queries(scope).reviewSubmissions(key, { ...before(start), limit });
+	async #documentEntries(scopeId: string, scope: LockScope, start: ReviewJournalPosition | undefined, limit: number) {
+		const entries = await this.#queries(scope).reviewSubmissions(scopeId, { ...before(start), limit });
 		scope.signal?.throwIfAborted();
 		if (start && (entries[0]?.id !== start.id || entries[0].value.operation.revision !== start.revision)) {
 			throw new ReviewConflictError("revision");
@@ -235,7 +213,7 @@ export class ReviewJournals {
 		scope: LockScope,
 		commitIds: readonly string[],
 	): Promise<ReadonlyMap<string, SavedPinPlacement>> {
-		return this.#queries(scope).pinPlacements(this.#key(owner).scopeId, commitIds);
+		return this.#queries(scope).pinPlacements(this.#scopeId(owner), commitIds);
 	}
 
 	savePinPlacement(
@@ -252,19 +230,19 @@ export class ReviewJournals {
 		) {
 			return Promise.reject(new ReviewConflictError("authority"));
 		}
-		const sourceScope = this.#key(sourceOwner).scopeId;
-		const targetScope = this.#key(owner).scopeId;
+		const sourceScope = this.#scopeId(sourceOwner);
+		const targetScope = this.#scopeId(owner);
 		return this.#queries(scope).savePinPlacement({ ...change, sourceScope, targetScope }, validate);
 	}
 
 	async inspectDocumentHistoryHead(owner: ReviewOwner, admission: LockScope): Promise<DocumentHistoryHeadSnapshot> {
-		const key = this.#key(owner);
-		const head = await this.#withSelectedHistoryOwnerLock(key.scopeId, admission, (scope) => this.#head(key, scope));
+		const scopeId = this.#scopeId(owner);
+		const head = await this.#withSelectedHistoryOwnerLock(scopeId, admission, (scope) => this.#head(scopeId, scope));
 		return {
 			head,
 			run: (delivery, use) =>
-				this.#withSelectedHistoryOwnerLock(key.scopeId, delivery, async (scope) =>
-					use(await this.#head(key, scope), scope),
+				this.#withSelectedHistoryOwnerLock(scopeId, delivery, async (scope) =>
+					use(await this.#head(scopeId, scope), scope),
 				),
 		};
 	}
@@ -279,20 +257,20 @@ export class ReviewJournals {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
 			throw new InputValidationError("Invalid document annotation history limit");
 		}
-		const key = this.#key(owner);
-		let verifyLock = await this.#admitHistoryOwnerLock(key.scopeId, admission);
+		const scopeId = this.#scopeId(owner);
+		let verifyLock = await this.#admitHistoryOwnerLock(scopeId, admission);
 		if (!verifyLock) {
-			const head = await this.#head(key, admission);
+			const head = await this.#head(scopeId, admission);
 			if (head.revision === 0 && !continuation) {
 				return { records: [] };
 			}
-			verifyLock = await this.#admitHistoryOwnerLock(key.scopeId, admission);
+			verifyLock = await this.#admitHistoryOwnerLock(scopeId, admission);
 			if (!verifyLock) {
-				throw new UnsafeStoreEntryError(this.#lockPath(key.scopeId));
+				throw new UnsafeStoreEntryError(this.#lockPath(scopeId));
 			}
 		}
-		return this.#withCheckedHistoryOwnerLock(key.scopeId, admission, verifyLock, async (scope) => {
-			const head = await this.#head(key, scope);
+		return this.#withCheckedHistoryOwnerLock(scopeId, admission, verifyLock, async (scope) => {
+			const head = await this.#head(scopeId, scope);
 			const start = continuation && this.#historyContinuations.get(continuation);
 			if (
 				continuation &&
@@ -303,7 +281,7 @@ export class ReviewJournals {
 			) {
 				throw new ReviewConflictError("revision");
 			}
-			const { entries, position } = await this.#documentEntries(key, scope, start?.position, limit);
+			const { entries, position } = await this.#documentEntries(scopeId, scope, start?.position, limit);
 			const records = entries.map(({ id, value }) => {
 				if (!sameReference(value.ref, ref)) {
 					throw new StorageRecordError(id, new InputValidationError("Invalid document annotation history"));
@@ -381,9 +359,9 @@ export class ReviewJournals {
 		);
 	}
 
-	#key(owner: ReviewOwner): ReviewJournalKey {
+	#scopeId(owner: ReviewOwner): string {
 		const ownerScope = reviewScope(this.#root.identity.storageId, owner);
-		return { kind: "document", scopeId: reviewDigest(["pi-artefacts:document-review-journal:v1", ownerScope]) };
+		return reviewDigest(["pi-artefacts:document-review-journal:v1", ownerScope]);
 	}
 
 	#lockPath(scopeId: string): string {

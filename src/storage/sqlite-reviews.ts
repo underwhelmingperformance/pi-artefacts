@@ -16,24 +16,12 @@ import {
 	REVIEW_RECORD_MAXIMUM_BYTES,
 	ReviewConflictError,
 	reviewDigest,
-	reviewDraft,
 	reviewHash,
 } from "../domain/review-journal.ts";
-import type {
-	ReviewCommit,
-	ReviewDraft,
-	ReviewHead,
-	ReviewOperation,
-	ReviewReceipt,
-} from "../domain/review-journal.ts";
+import type { ReviewCommit, ReviewHead, ReviewOperation, ReviewReceipt } from "../domain/review-journal.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import { errorCause } from "./errors.ts";
-
-export interface ReviewJournalKey {
-	readonly kind: "draft-review" | "document";
-	readonly scopeId: string;
-}
 
 export const REVIEW_DRAFT_SCOPE_BATCH = 100;
 
@@ -43,14 +31,12 @@ export interface SavedDraftSubmission {
 }
 
 export interface ReviewChange {
-	readonly key: ReviewJournalKey;
+	readonly scopeId: string;
 	readonly next: ReviewCommit;
-	readonly draft: ReviewDraft | undefined;
 	readonly savedDraft?: SavedDraftSubmission;
 }
 
 export interface ReviewSubmissionRequest {
-	readonly ref?: VersionRef;
 	readonly before?: number;
 	readonly limit: number;
 }
@@ -82,23 +68,17 @@ export const reviewSchema = `
 	CREATE TABLE IF NOT EXISTS review_commit (
 		id TEXT PRIMARY KEY,
 		record TEXT NOT NULL CHECK (json_valid(record)),
-		draft TEXT CHECK (draft IS NULL OR (action = 'save' AND json_valid(draft))),
 		scope TEXT AS (json_extract(record, '$.scope')) NOT NULL,
 		revision INTEGER AS (json_extract(record, '$.operation.revision')) NOT NULL
 			CHECK (revision BETWEEN 1 AND 9007199254740991),
 		previous TEXT AS (json_extract(record, '$.previous')) UNIQUE REFERENCES review_commit(id),
 		operation_id TEXT AS (json_extract(record, '$.operation.operationId')) NOT NULL,
-		action TEXT AS (json_extract(record, '$.operation.action')) NOT NULL CHECK (action IN ('save', 'discard', 'submit')),
+		action TEXT AS (json_extract(record, '$.operation.action')) NOT NULL CHECK (action = 'submit'),
 		artefact TEXT AS (json_extract(record, '$.ref.artefactId')) NOT NULL,
 		version INTEGER AS (json_extract(record, '$.ref.version')) NOT NULL CHECK (version > 0),
 		UNIQUE (scope, revision),
 		UNIQUE (scope, operation_id)
 	) STRICT;
-	CREATE INDEX IF NOT EXISTS review_version ON review_commit(scope, artefact, version, revision);
-	CREATE UNIQUE INDEX IF NOT EXISTS review_draft ON review_commit(scope, artefact, version) WHERE draft IS NOT NULL;
-	CREATE INDEX IF NOT EXISTS review_submitted ON review_commit(scope, revision) WHERE action = 'submit';
-	CREATE INDEX IF NOT EXISTS review_version_submitted ON review_commit(scope, artefact, version, revision)
-		WHERE action = 'submit';
 	CREATE TABLE IF NOT EXISTS review_pin_placement (
 		target_scope TEXT NOT NULL,
 		source_commit TEXT NOT NULL REFERENCES review_commit(id),
@@ -124,17 +104,6 @@ export const reviewSchema = `
 type Row = Readonly<Record<string, unknown>>;
 type Connection = Readonly<Pick<DatabaseSync, "prepare">>;
 
-function scope(key: ReviewJournalKey): string {
-	if (key.kind !== "draft-review" && key.kind !== "document") {
-		throw new InputValidationError("Invalid review journal kind");
-	}
-	return reviewHash(key.scopeId);
-}
-
-function matchesKind(key: ReviewJournalKey, value: ReviewCommit): boolean {
-	return (key.kind === "document") === (value.submitted?.submissionPoint !== undefined);
-}
-
 function draftTarget(anchor: SubmittedAnnotationAnchor): DraftTarget {
 	const { kind } = anchor;
 	if (kind === "pin") {
@@ -147,30 +116,18 @@ function draftTarget(anchor: SubmittedAnnotationAnchor): DraftTarget {
 	return { kind };
 }
 
-function matchesDraft(value: ReviewCommit, body: ReviewDraft | undefined): boolean {
-	if (value.operation.action !== "save") {
-		return body === undefined;
-	}
-	return (
-		body !== undefined &&
-		sameReference(body.ref, value.ref) &&
-		body.bindingGeneration === value.bindingGeneration &&
-		reviewDigest(body) === value.payloadDigest
-	);
-}
-
-function boundedReviewText(column: "record" | "draft", maximum = REVIEW_RECORD_MAXIMUM_BYTES): string {
-	return `CASE WHEN octet_length(${column}) > ${maximum} THEN 0 ELSE ${column} END AS ${column}`;
+function boundedRecord(maximum = REVIEW_RECORD_MAXIMUM_BYTES): string {
+	return `CASE WHEN octet_length(record) > ${maximum} THEN 0 ELSE record END AS record`;
 }
 
 // The rendition reserves six bytes per byte of text, enough for JSON Unicode escapes in a full selection.
 const quoteRecordMaximum = REVIEW_RECORD_MAXIMUM_BYTES + STATIC_HTML_LIMITS.outputBytes;
-const receiptColumns = `CASE WHEN octet_length(id) = 64 THEN id END AS id, ${boundedReviewText("record", quoteRecordMaximum)}`;
+const receiptColumns = `CASE WHEN octet_length(id) = 64 THEN id END AS id, ${boundedRecord(quoteRecordMaximum)}`;
 
-type ReviewRecord = ReviewCommit | ReviewDraft | ExactReviewDraftRecord;
+type ReviewRecord = ReviewCommit | ExactReviewDraftRecord;
 
 function checkSize(text: string, value: ReviewRecord): void {
-	const quoted = "submitted" in value && value.submitted?.anchor.kind === "quote";
+	const quoted = "submitted" in value && value.submitted.anchor.kind === "quote";
 	if (Buffer.byteLength(text) > (quoted ? quoteRecordMaximum : REVIEW_RECORD_MAXIMUM_BYTES)) {
 		throw new InputValidationError("Oversized review record");
 	}
@@ -185,16 +142,16 @@ function parse<Value extends ReviewRecord>(text: unknown, read: (input: unknown)
 	return value;
 }
 
-function decode(key: ReviewJournalKey, row: Row): ReviewCommitEntry {
+function decode(scopeId: string, row: Row): ReviewCommitEntry {
 	try {
 		const { record, id } = row;
-		const value = parse(record, (input) => decodeReviewCommit(input, key.scopeId));
-		if (typeof id !== "string" || reviewDigest(value) !== id || !matchesKind(key, value)) {
-			throw new InputValidationError("Invalid review commit identity or kind");
+		const value = parse(record, (input) => decodeReviewCommit(input, scopeId));
+		if (typeof id !== "string" || reviewDigest(value) !== id) {
+			throw new InputValidationError("Invalid review commit identity");
 		}
 		return { id, value };
 	} catch (error) {
-		throw new StorageRecordError(key.scopeId, errorCause(error));
+		throw new StorageRecordError(scopeId, errorCause(error));
 	}
 }
 
@@ -228,7 +185,7 @@ export class SqliteReviews {
 
 	exactDraft(id: string): ExactReviewDraftRecord | undefined {
 		const row = this.#database
-			.prepare(`SELECT ${boundedReviewText("record")} FROM exact_review_draft WHERE scope = ?`)
+			.prepare(`SELECT ${boundedRecord()} FROM exact_review_draft WHERE scope = ?`)
 			.get(reviewHash(id));
 		if (!row) {
 			return undefined;
@@ -277,9 +234,6 @@ export class SqliteReviews {
 
 	#consumeDraft(value: ReviewCommit, { scope: draftScope, revision }: SavedDraftSubmission): void {
 		const { submitted, bindingGeneration: generation } = value;
-		if (!submitted?.submissionPoint) {
-			throw new InputValidationError("Only a document annotation can consume a private draft.");
-		}
 		const draft = this.exactDraft(draftScope);
 		if (
 			draft?.state.status !== "saved" ||
@@ -300,79 +254,56 @@ export class SqliteReviews {
 		this.#replaceDraft(decodeExactReviewDraft({ ...next, digest: exactReviewMutationDigest(next) }, draftScope), draft);
 	}
 
-	#latest(key: ReviewJournalKey): ReviewCommitEntry | undefined {
+	#latest(scopeId: string): ReviewCommitEntry | undefined {
 		const row = this.#database
 			.prepare(`SELECT ${receiptColumns} FROM review_commit WHERE scope = ? ORDER BY revision DESC LIMIT 1`)
-			.get(scope(key));
-		return row && decode(key, row);
+			.get(reviewHash(scopeId));
+		return row && decode(scopeId, row);
 	}
 
-	head(key: ReviewJournalKey): ReviewHead {
-		const latest = this.#latest(key);
+	head(scopeId: string): ReviewHead {
+		const latest = this.#latest(scopeId);
 		return {
 			schemaVersion: 1,
-			scope: key.scopeId,
+			scope: scopeId,
 			revision: latest?.value.operation.revision ?? 0,
 			...(latest === undefined ? {} : { commit: latest.id }),
 		};
 	}
 
-	operation(key: ReviewJournalKey, id: OperationId, ref?: VersionRef): ReviewOperation | undefined {
+	operation(scopeId: string, id: OperationId, ref: VersionRef): ReviewOperation | undefined {
 		if (!parseIdentifier("operation", id).ok) {
 			throw new InputValidationError("Invalid review operation identifier");
 		}
 		const row = this.#database
 			.prepare(`SELECT ${receiptColumns} FROM review_commit WHERE scope = ? AND operation_id = ?`)
-			.get(scope(key), id);
+			.get(reviewHash(scopeId), id);
 		if (!row) {
 			return undefined;
 		}
-		const { value } = decode(key, row);
-		if (ref !== undefined && !sameReference(value.ref, referenceRef(ref))) {
-			throw new StorageRecordError(key.scopeId, new InputValidationError("Unexpected review version"));
+		const { value } = decode(scopeId, row);
+		if (!sameReference(value.ref, referenceRef(ref))) {
+			throw new StorageRecordError(scopeId, new InputValidationError("Unexpected review version"));
 		}
 		return value.operation;
 	}
 
-	draft(key: ReviewJournalKey, input: VersionRef): ReviewDraft | undefined {
-		const ref = referenceRef(input);
-		const row = this.#database
-			.prepare(`SELECT ${receiptColumns}, ${boundedReviewText("draft")} FROM review_commit
-				WHERE scope = ? AND artefact = ? AND version = ? ORDER BY revision DESC LIMIT 1`)
-			.get(scope(key), ref.artefactId, ref.version);
-		if (!row) {
-			return undefined;
-		}
-		const { value } = decode(key, row);
-		try {
-			const body = row["draft"] === null ? undefined : parse(row["draft"], reviewDraft);
-			if (!matchesDraft(value, body)) {
-				throw new InputValidationError("Review draft disagrees with its commit");
-			}
-			return body;
-		} catch (error) {
-			throw new StorageRecordError(key.scopeId, errorCause(error));
-		}
-	}
-
-	submitted(key: ReviewJournalKey, request: ReviewSubmissionRequest): readonly ReviewCommitEntry[] {
+	submitted(scopeId: string, request: ReviewSubmissionRequest): readonly ReviewCommitEntry[] {
 		const { limit, before } = request;
 		if (
 			!Number.isSafeInteger(limit) ||
 			limit < 1 ||
-			limit > 101 ||
+			limit > 100 ||
 			(before !== undefined && (!Number.isSafeInteger(before) || before < 1))
 		) {
 			throw new InputValidationError("Invalid review page");
 		}
-		const ref = request.ref === undefined ? undefined : referenceRef(request.ref);
 		const through = before === undefined ? Number.MAX_SAFE_INTEGER : before - 1;
 		const rows = this.#database
 			.prepare(`SELECT ${receiptColumns} FROM review_commit
-			WHERE action = 'submit' AND scope = ? ${ref ? "AND artefact = ? AND version = ?" : ""}
-			AND revision <= ? ORDER BY revision DESC LIMIT ?`)
-			.iterate(scope(key), ...(ref ? [ref.artefactId, ref.version] : []), through, limit);
-		return Array.from(rows, (row) => decode(key, row));
+			WHERE scope = ? AND revision <= ? ORDER BY revision DESC LIMIT ?`)
+			.iterate(reviewHash(scopeId), through, limit);
+		return Array.from(rows, (row) => decode(scopeId, row));
 	}
 
 	pinPlacements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPinPlacement> {
@@ -407,9 +338,9 @@ export class SqliteReviews {
 		if (!row || sourceScope === targetScope) {
 			throw new InputValidationError("Expected an earlier review submission");
 		}
-		const { value } = decode({ kind: "document", scopeId: sourceScope }, row);
+		const { value } = decode(sourceScope, row);
 		if (
-			value.submitted?.anchor.kind !== "pin" ||
+			value.submitted.anchor.kind !== "pin" ||
 			value.ref.artefactId !== target.artefactId ||
 			value.ref.version >= target.version
 		) {
@@ -433,44 +364,24 @@ export class SqliteReviews {
 		return next;
 	}
 
-	append(
-		key: ReviewJournalKey,
-		next: ReviewCommit,
-		draft?: ReviewDraft,
-		savedDraft?: SavedDraftSubmission,
-	): ReviewOperation {
-		const value = decodeReviewCommit(next, scope(key));
-		const body = draft === undefined ? undefined : reviewDraft(draft);
-		if (!matchesKind(key, value) || !matchesDraft(value, body)) {
-			throw new InputValidationError("Review commit does not match the journal or draft");
-		}
-		const latest = this.#latest(key);
+	append(scopeId: string, next: ReviewCommit, savedDraft?: SavedDraftSubmission): ReviewOperation {
+		const value = decodeReviewCommit(next, reviewHash(scopeId));
+		const latest = this.#latest(scopeId);
 		if (value.operation.revision !== (latest?.value.operation.revision ?? 0) + 1 || value.previous !== latest?.id) {
 			throw new ReviewConflictError("revision");
 		}
-		if (key.kind === "document" && latest && !sameReference(value.ref, latest.value.ref)) {
+		if (latest && !sameReference(value.ref, latest.value.ref)) {
 			throw new InputValidationError("Document journal version cannot change");
 		}
-		if (this.operation(key, value.operation.operationId)) {
+		if (this.operation(scopeId, value.operation.operationId, value.ref)) {
 			throw new ReviewConflictError("operation");
 		}
 		const record = encode(value);
 		const id = reviewDigest(value);
-		const payload = body && encode(body);
 		if (savedDraft !== undefined) {
 			this.#consumeDraft(value, savedDraft);
 		}
-		if (key.kind === "draft-review") {
-			this.#database
-				.prepare(`UPDATE review_commit SET draft = NULL
-				WHERE scope = ? AND artefact = ? AND version = ? AND draft IS NOT NULL`)
-				.run(value.scope, value.ref.artefactId, value.ref.version);
-		}
-		if (payload === undefined) {
-			this.#database.prepare("INSERT INTO review_commit(id, record) VALUES (?, ?)").run(id, record);
-			return value.operation;
-		}
-		this.#database.prepare("INSERT INTO review_commit(id, record, draft) VALUES (?, ?, ?)").run(id, record, payload);
+		this.#database.prepare("INSERT INTO review_commit(id, record) VALUES (?, ?)").run(id, record);
 		return value.operation;
 	}
 }

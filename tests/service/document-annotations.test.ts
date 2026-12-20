@@ -1486,7 +1486,7 @@ describe(DocumentAnnotations, () => {
 				reviewQueries(root, (store) => ({
 					reviewSubmissions: async (...args) => {
 						const entries = await store.reviewSubmissions(...args);
-						reads.push(...entries.map(({ value }) => value.submitted?.submissionPoint));
+						reads.push(...entries.map(({ value }) => value.submitted.submissionPoint));
 						return entries;
 					},
 				})),

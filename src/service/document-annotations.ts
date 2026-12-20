@@ -521,7 +521,7 @@ export class DocumentAnnotations {
 			...pins,
 			...records.flatMap((record) => {
 				const { submitted } = record;
-				if (submitted?.anchor.kind !== "pin") {
+				if (submitted.anchor.kind !== "pin") {
 					return [];
 				}
 				const placement = placePin(submitted.annotation, submitted.anchor, target);
@@ -669,7 +669,7 @@ export class DocumentAnnotations {
 					await checkedPublishedReference(this.#root, ref, fenceScope);
 					requireCurrent();
 					if (operation !== undefined) {
-						if (operation.action !== "submit" || operation.digest !== digest) {
+						if (operation.digest !== digest) {
 							throw new ReviewConflictError("operation");
 						}
 						checked({ receipt: reviewReceipt(operation) });

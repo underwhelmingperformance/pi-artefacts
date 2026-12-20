@@ -4,7 +4,6 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import {
 	decodeReviewCommit,
-	decodeReviewHead,
 	discardReviewInput,
 	reviewAnnotationId,
 	reviewDigest,
@@ -27,15 +26,32 @@ const save = {
 	expectedBindingGeneration: binding.generation,
 	userComment: draft.userComment,
 };
+const annotationId = reviewAnnotationId(scope, operation.operationId);
 const commit = {
 	schemaVersion: 1,
 	scope,
-	operation: { operationId: operation.operationId, revision: 1, action: "save", digest: "a".repeat(64) },
+	operation: {
+		operationId: operation.operationId,
+		revision: 1,
+		action: "submit",
+		digest: "a".repeat(64),
+		annotationId,
+	},
 	ref: draft.ref,
 	bindingGeneration: draft.bindingGeneration,
-	payloadDigest: reviewDigest(draft),
+	submitted: {
+		bindingGeneration: draft.bindingGeneration,
+		anchor: { kind: "document" },
+		submissionPoint: { leafDigest: reviewDigest("leaf"), ancestryDigest: reviewDigest("ancestry") },
+		annotation: {
+			id: annotationId,
+			ref: draft.ref,
+			kind: "document",
+			userComment: draft.userComment,
+			submittedFrom: "trusted-shell",
+		},
+	},
 };
-const head = { schemaVersion: 1, scope, revision: 1, commit: reviewDigest(commit) };
 
 const invalidSaves = [
 	{ ...save, operationId: "bad" },
@@ -86,50 +102,37 @@ describe("review journal checked records", () => {
 		expect(() => reviewOwner(input)).toThrow(InputValidationError);
 	});
 
-	it("decodes a small head", () => {
-		expect(decodeReviewHead(head, scope)).toStrictEqual(head);
-	});
-
-	it("decodes a digest-only save and immutable submitted original", () => {
+	it("decodes immutable submitted originals", () => {
 		expect(decodeReviewCommit(commit, scope)).toStrictEqual(commit);
-		const operationId = newOperationId();
-		const annotationId = reviewAnnotationId(scope, operationId);
-		const submitted = {
-			schemaVersion: 1,
-			scope,
-			previous: head.commit,
-			operation: { operationId, revision: 2, action: "submit", digest: "b".repeat(64), annotationId },
-			ref: draft.ref,
-			bindingGeneration: draft.bindingGeneration,
-			submitted: {
-				bindingGeneration: draft.bindingGeneration,
-				anchor: { kind: "document" },
-				annotation: {
-					id: annotationId,
-					ref: draft.ref,
-					kind: "document",
-					userComment: draft.userComment,
-					submittedFrom: "trusted-shell",
-				},
-			},
-		};
-		expect(decodeReviewCommit(submitted, scope)).toStrictEqual(submitted);
-		expect(() => decodeReviewCommit({ ...submitted, bindingGeneration: "bad" }, scope)).toThrow(StorageRecordError);
-		expect(() =>
-			decodeReviewCommit(
-				{
-					...submitted,
-					operation: { ...submitted.operation, annotationId: reviewAnnotationId(scope, newOperationId()) },
-				},
-				scope,
-			),
-		).toThrow(StorageRecordError);
-		expect(() => decodeReviewCommit({ ...submitted, ref: { ...draft.ref, version: 999 } }, scope)).toThrow(
-			StorageRecordError,
-		);
+		const next = { ...commit, previous: reviewDigest(commit), operation: { ...commit.operation, revision: 2 } };
+		expect(decodeReviewCommit(next, scope)).toStrictEqual(next);
 	});
 
 	it.each([
+		{ action: "save", extra: { payloadDigest: reviewDigest(draft) } },
+		{ action: "discard", extra: {} },
+	])("rejects a private $action in the annotation journal", ({ action, extra }) => {
+		const input = {
+			schemaVersion: 1,
+			scope,
+			operation: { operationId: operation.operationId, revision: 1, action, digest: reviewDigest(draft) },
+			ref: draft.ref,
+			bindingGeneration: draft.bindingGeneration,
+			...extra,
+		};
+		expect(() => decodeReviewCommit(input, scope)).toThrow(StorageRecordError);
+	});
+
+	it("requires the original submission point for document comments", () => {
+		const { bindingGeneration, annotation, anchor } = commit.submitted;
+		const input = { ...commit, submitted: { bindingGeneration, annotation, anchor } };
+		expect(() => decodeReviewCommit(input, scope)).toThrow(StorageRecordError);
+	});
+
+	it.each([
+		{ ...commit, bindingGeneration: "bad" },
+		{ ...commit, operation: { ...commit.operation, annotationId: reviewAnnotationId(scope, newOperationId()) } },
+		{ ...commit, ref: { ...draft.ref, version: 999 } },
 		{ ...commit, schemaVersion: 2 },
 		{ ...commit, scope: "other" },
 		{ ...commit, previous: "bad" },
@@ -142,23 +145,14 @@ describe("review journal checked records", () => {
 		expect(() => decodeReviewCommit(input, scope)).toThrow(StorageRecordError);
 	});
 
-	it.each([
-		{ ...head, revision: 0 },
-		{ ...head, scope: "other" },
-		{ ...head, revision: -1 },
-		{ ...head, commit: "bad" },
-	])("rejects invalid heads %#", (input) => {
-		expect(() => decodeReviewHead(input, scope)).toThrow(StorageRecordError);
-	});
-
-	it("checks bounded existing cursor/limit reads", () => {
+	it("checks bounded cursor and limit reads", () => {
 		expect(reviewReadInput({ ref: draft.ref })).toStrictEqual({ ref: draft.ref, limit: 50 });
-		expect(
-			reviewReadInput({ expectedBindingGeneration: binding.generation, cursor: "cursor", limit: 2 }),
-		).toStrictEqual({ expectedBindingGeneration: binding.generation, cursor: "cursor", limit: 2 });
+		const input = { ref: draft.ref, cursor: "cursor", limit: 2 };
+		expect(reviewReadInput(input)).toStrictEqual(input);
 	});
 
 	it.each([
+		{ expectedBindingGeneration: binding.generation },
 		{ ref: draft.ref, limit: 0 },
 		{ ref: draft.ref, limit: 101 },
 		{ ref: draft.ref, cursor: "x".repeat(2049) },
@@ -168,7 +162,6 @@ describe("review journal checked records", () => {
 	});
 
 	it("binds stable annotation identities to store, exact owner and operation", () => {
-		const annotationId = reviewAnnotationId(scope, operation.operationId);
 		expect(reviewAnnotationId(scope, operation.operationId)).toStrictEqual(annotationId);
 		const identities = [
 			annotationId,

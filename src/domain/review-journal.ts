@@ -18,13 +18,6 @@ import { reviewOwner } from "./review-owner.ts";
 import type { ReviewOwner } from "./review-owner.ts";
 import { StorageRecordError } from "./storage-errors.ts";
 
-export interface ReviewDraft {
-	readonly ref: VersionRef;
-	/** Last explicit save authority, not composition identity or authority renewed by reading. */
-	readonly bindingGeneration: Generation;
-	readonly userComment: string;
-}
-
 export interface ReviewReceipt {
 	readonly operationId: OperationId;
 	readonly revision: number;
@@ -32,7 +25,8 @@ export interface ReviewReceipt {
 }
 
 export interface ReviewOperation extends ReviewReceipt {
-	readonly action: "save" | "submit" | "discard";
+	readonly action: "submit";
+	readonly annotationId: AnnotationId;
 	readonly digest: string;
 }
 
@@ -45,7 +39,7 @@ export interface SubmittedReview {
 	readonly bindingGeneration: Generation;
 	readonly annotation: AnnotationSnapshot;
 	readonly anchor: SubmittedAnnotationAnchor;
-	readonly submissionPoint?: ReviewSubmissionPoint;
+	readonly submissionPoint: ReviewSubmissionPoint;
 }
 
 export interface ReviewHead {
@@ -55,7 +49,6 @@ export interface ReviewHead {
 	readonly commit?: string;
 }
 
-/** Immutable receipt/change; private save text lives only in its separately retireable payload. */
 export interface ReviewCommit {
 	readonly schemaVersion: 1;
 	readonly scope: string;
@@ -63,8 +56,7 @@ export interface ReviewCommit {
 	readonly operation: ReviewOperation;
 	readonly ref: VersionRef;
 	readonly bindingGeneration: Generation;
-	readonly payloadDigest?: string;
-	readonly submitted?: SubmittedReview;
+	readonly submitted: SubmittedReview;
 }
 
 export interface SubmitReviewInput {
@@ -81,10 +73,11 @@ export interface SaveReviewDraftInput extends DiscardReviewDraftInput {
 	readonly userComment: string;
 }
 
-export type ReviewReadInput = ({ readonly ref: VersionRef } | { readonly expectedBindingGeneration: Generation }) & {
+interface ReviewReadInput {
+	readonly ref: VersionRef;
 	readonly cursor?: string;
 	readonly limit: number;
-};
+}
 
 export class ReviewConflictError extends Error {
 	override readonly name = "ReviewConflictError";
@@ -135,7 +128,7 @@ export function reviewHash(value: unknown): string {
 	return value;
 }
 
-export function reviewComment(value: unknown): string {
+function reviewComment(value: unknown): string {
 	if (
 		typeof value !== "string" ||
 		value.length === 0 ||
@@ -157,15 +150,6 @@ export function reviewPlainComment(value: unknown): string {
 		}
 	}
 	return text;
-}
-
-export function reviewDraft(value: unknown): ReviewDraft {
-	const fields = fixedDataFields(value, [["ref", "bindingGeneration", "userComment"]]);
-	return {
-		ref: referenceRef(fields.get("ref")),
-		bindingGeneration: identifier("generation", fields.get("bindingGeneration")),
-		userComment: reviewComment(fields.get("userComment")),
-	};
 }
 
 export function saveReviewInput(value: unknown): SaveReviewDraftInput {
@@ -207,16 +191,7 @@ export function submitReviewInput(value: unknown): SubmitReviewInput {
 
 export function reviewReadInput(value: unknown): ReviewReadInput {
 	return validateInput(() => {
-		const fields = fixedDataFields(value, [
-			["ref"],
-			["ref", "cursor"],
-			["ref", "limit"],
-			["ref", "cursor", "limit"],
-			["expectedBindingGeneration"],
-			["expectedBindingGeneration", "cursor"],
-			["expectedBindingGeneration", "limit"],
-			["expectedBindingGeneration", "cursor", "limit"],
-		]);
+		const fields = fixedDataFields(value, [["ref"], ["ref", "cursor"], ["ref", "limit"], ["ref", "cursor", "limit"]]);
 		const limit = fields.get("limit") ?? 50;
 		const cursor = fields.get("cursor");
 		if (
@@ -229,9 +204,7 @@ export function reviewReadInput(value: unknown): ReviewReadInput {
 			throw new InputValidationError("Invalid review page");
 		}
 		return {
-			...(fields.has("ref")
-				? { ref: referenceRef(fields.get("ref")) }
-				: { expectedBindingGeneration: identifier("generation", fields.get("expectedBindingGeneration")) }),
+			ref: referenceRef(fields.get("ref")),
 			limit,
 			...(typeof cursor === "string" ? { cursor } : {}),
 		};
@@ -242,7 +215,7 @@ export function reviewReceipt(operation: ReviewOperation): ReviewReceipt {
 	return {
 		operationId: operation.operationId,
 		revision: operation.revision,
-		...(operation.annotationId === undefined ? {} : { annotationId: operation.annotationId }),
+		annotationId: operation.annotationId,
 	};
 }
 
@@ -257,55 +230,22 @@ function checkedRecord<Value>(use: () => Value): Value {
 	}
 }
 
-export function decodeReviewHead(value: unknown, scope: string): ReviewHead {
-	return checkedRecord(() => {
-		const fields = fixedDataFields(value, [
-			["schemaVersion", "scope", "revision"],
-			["schemaVersion", "scope", "revision", "commit"],
-		]);
-		const currentRevision = revision(fields.get("revision"));
-		if (
-			fields.get("schemaVersion") !== 1 ||
-			fields.get("scope") !== scope ||
-			fields.has("commit") !== currentRevision > 0
-		) {
-			throw new InputValidationError("Review head scope or revision mismatch");
-		}
-		return {
-			schemaVersion: 1,
-			scope,
-			revision: currentRevision,
-			...(fields.has("commit") ? { commit: reviewHash(fields.get("commit")) } : {}),
-		};
-	});
-}
-
 function submittedReview(value: unknown): SubmittedReview {
-	const entry = fixedDataFields(value, [
-		["bindingGeneration", "annotation", "anchor"],
-		["bindingGeneration", "annotation", "anchor", "submissionPoint"],
-	]);
-	let submissionPoint: ReviewSubmissionPoint | undefined = undefined;
-	if (entry.has("submissionPoint")) {
-		const point = fixedDataFields(entry.get("submissionPoint"), [["leafDigest", "ancestryDigest"]]);
-		submissionPoint = {
-			leafDigest: reviewHash(point.get("leafDigest")),
-			ancestryDigest: reviewHash(point.get("ancestryDigest")),
-		};
-	}
+	const entry = fixedDataFields(value, [["bindingGeneration", "annotation", "anchor", "submissionPoint"]]);
+	const point = fixedDataFields(entry.get("submissionPoint"), [["leafDigest", "ancestryDigest"]]);
+	const submissionPoint = {
+		leafDigest: reviewHash(point.get("leafDigest")),
+		ancestryDigest: reviewHash(point.get("ancestryDigest")),
+	};
 	const anchor = submittedAnnotationAnchor(entry.get("anchor"));
 	const annotation = fixedDataFields(entry.get("annotation"), [["id", "ref", "kind", "userComment", "submittedFrom"]]);
-	if (
-		annotation.get("kind") !== anchor.kind ||
-		annotation.get("submittedFrom") !== "trusted-shell" ||
-		(anchor.kind !== "document" && submissionPoint === undefined)
-	) {
+	if (annotation.get("kind") !== anchor.kind || annotation.get("submittedFrom") !== "trusted-shell") {
 		throw new InputValidationError("Invalid original review annotation");
 	}
 	return {
 		bindingGeneration: identifier("generation", entry.get("bindingGeneration")),
 		anchor,
-		...(submissionPoint === undefined ? {} : { submissionPoint }),
+		submissionPoint,
 		annotation: {
 			id: identifier("annotation", annotation.get("id")),
 			ref: referenceRef(annotation.get("ref")),
@@ -318,17 +258,9 @@ function submittedReview(value: unknown): SubmittedReview {
 
 export function decodeReviewCommit(value: unknown, scope: string): ReviewCommit {
 	return checkedRecord(() => {
-		const base = ["schemaVersion", "scope", "operation", "ref", "bindingGeneration"];
-		const fields = fixedDataFields(value, [
-			base,
-			[...base, "previous"],
-			[...base, "payloadDigest"],
-			[...base, "previous", "payloadDigest"],
-			[...base, "submitted"],
-			[...base, "previous", "submitted"],
-		]);
+		const base = ["schemaVersion", "scope", "operation", "ref", "bindingGeneration", "submitted"];
+		const fields = fixedDataFields(value, [base, [...base, "previous"]]);
 		const entry = fixedDataFields(fields.get("operation"), [
-			["operationId", "revision", "action", "digest"],
 			["operationId", "revision", "action", "digest", "annotationId"],
 		]);
 		const action = entry.get("action");
@@ -338,10 +270,7 @@ export function decodeReviewCommit(value: unknown, scope: string): ReviewCommit 
 			fields.get("scope") !== scope ||
 			currentRevision === 0 ||
 			fields.has("previous") !== currentRevision > 1 ||
-			(action !== "save" && action !== "submit" && action !== "discard") ||
-			fields.has("payloadDigest") !== (action === "save") ||
-			fields.has("submitted") !== (action === "submit") ||
-			entry.has("annotationId") !== (action === "submit")
+			action !== "submit"
 		) {
 			throw new InputValidationError("Invalid review commit");
 		}
@@ -351,17 +280,16 @@ export function decodeReviewCommit(value: unknown, scope: string): ReviewCommit 
 			revision: currentRevision,
 			action,
 			digest: reviewHash(entry.get("digest")),
-			...(action === "submit" ? { annotationId: identifier("annotation", entry.get("annotationId")) } : {}),
+			annotationId: identifier("annotation", entry.get("annotationId")),
 		};
 		const ref = referenceRef(fields.get("ref"));
 		const bindingGeneration = identifier("generation", fields.get("bindingGeneration"));
-		const submitted = fields.has("submitted") ? submittedReview(fields.get("submitted")) : undefined;
+		const submitted = submittedReview(fields.get("submitted"));
 		if (
-			submitted &&
-			(submitted.annotation.id !== operation.annotationId ||
-				operation.annotationId !== reviewAnnotationId(scope, operationId) ||
-				!sameReference(submitted.annotation.ref, ref) ||
-				submitted.bindingGeneration !== bindingGeneration)
+			submitted.annotation.id !== operation.annotationId ||
+			operation.annotationId !== reviewAnnotationId(scope, operationId) ||
+			!sameReference(submitted.annotation.ref, ref) ||
+			submitted.bindingGeneration !== bindingGeneration
 		) {
 			throw new InputValidationError("Review annotation and receipt disagree");
 		}
@@ -372,8 +300,7 @@ export function decodeReviewCommit(value: unknown, scope: string): ReviewCommit 
 			ref,
 			bindingGeneration,
 			...(fields.has("previous") ? { previous: reviewHash(fields.get("previous")) } : {}),
-			...(fields.has("payloadDigest") ? { payloadDigest: reviewHash(fields.get("payloadDigest")) } : {}),
-			...(submitted ? { submitted } : {}),
+			submitted,
 		};
 	});
 }

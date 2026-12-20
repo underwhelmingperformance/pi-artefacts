@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { mkdtempDisposable, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +9,8 @@ import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { SubmittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
+import { exactReviewMutationDigest } from "../../src/domain/exact-review-draft.ts";
+import type { ExactReviewDraftState } from "../../src/domain/exact-review-draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { referenceRef } from "../../src/domain/retained-reference.ts";
 import {
@@ -15,21 +19,22 @@ import {
 	ReviewConflictError,
 	reviewDigest,
 } from "../../src/domain/review-journal.ts";
-import type { ReviewCommit, ReviewDraft, ReviewHead } from "../../src/domain/review-journal.ts";
+import type { ReviewCommit, ReviewHead } from "../../src/domain/review-journal.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity } from "../../src/domain/storage-model.ts";
 import { STATIC_HTML_LIMITS } from "../../src/export/static-html-types.ts";
+import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
+import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import type { SavedPinPlacement } from "../../src/storage/review-journals.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { reviewSchema, SqliteReviews } from "../../src/storage/sqlite-reviews.ts";
-import type { ReviewJournalKey } from "../../src/storage/sqlite-reviews.ts";
 import { allocation, binding, identity } from "../domain/storage-model-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
-const journal: ReviewJournalKey = { kind: "draft-review", scopeId: reviewDigest("reviews") };
-const documents: ReviewJournalKey = { kind: "document", scopeId: reviewDigest("documents") };
-const draft: ReviewDraft = { ref: allocation.ref, bindingGeneration: binding.generation, userComment: "private\0text" };
+const documents = reviewDigest("documents");
+const draftScope = reviewDigest("private draft");
+const draft = { ref: allocation.ref, bindingGeneration: binding.generation, userComment: "Private text" };
 const other = { ...draft, ref: { ...draft.ref, version: 2 } };
 const comment = { kind: "document" } as const;
 const quote = { kind: "quote", exact: "Selected text", start: 0 } as const;
@@ -56,17 +61,26 @@ function open(database: Readonly<Pick<DatabaseSync, "exec" | "prepare">>) {
 	return new SqliteReviews(database);
 }
 
+function privateDraft(state: ExactReviewDraftState) {
+	const record = {
+		schemaVersion: 1 as const,
+		scope: draftScope,
+		generation: binding.generation,
+		operationId: newOperationId(),
+		state,
+	};
+	return { ...record, digest: exactReviewMutationDigest(record) };
+}
+
 function change(
 	head: ReviewHead,
-	action: "save" | "submit" | "discard",
-	body: ReviewDraft = draft,
+	body: Pick<ReviewCommit, "ref" | "bindingGeneration"> & { readonly userComment: string } = draft,
 	anchor: SubmittedAnnotationAnchor = comment,
+	operationId = newOperationId(),
 ): ReviewCommit {
 	const { scope, revision, commit } = head;
 	const { ref, bindingGeneration, userComment } = body;
-	const operationId = newOperationId();
 	const annotationId = reviewAnnotationId(scope, operationId);
-	const point = { leafDigest: reviewDigest("leaf"), ancestryDigest: reviewDigest("ancestry") };
 	return decodeReviewCommit(
 		{
 			schemaVersion: 1,
@@ -75,23 +89,18 @@ function change(
 			ref,
 			bindingGeneration,
 			operation: {
-				action,
+				action: "submit",
 				operationId,
 				revision: revision + 1,
 				digest: reviewDigest(operationId),
-				...(action === "submit" ? { annotationId } : {}),
+				annotationId,
 			},
-			...(action === "save" ? { payloadDigest: reviewDigest(body) } : {}),
-			...(action === "submit"
-				? {
-						submitted: {
-							bindingGeneration,
-							anchor,
-							annotation: { id: annotationId, ref, kind: anchor.kind, userComment, submittedFrom: "trusted-shell" },
-							...(scope === journal.scopeId ? {} : { submissionPoint: point }),
-						},
-					}
-				: {}),
+			submitted: {
+				bindingGeneration,
+				anchor,
+				annotation: { id: annotationId, ref, kind: anchor.kind, userComment, submittedFrom: "trusted-shell" },
+				submissionPoint: { leafDigest: reviewDigest("leaf"), ancestryDigest: reviewDigest("ancestry") },
+			},
 		},
 		scope,
 	);
@@ -112,7 +121,7 @@ describe("review journals in SQLite", () => {
 					limit: 1,
 					continuation: undefined,
 				});
-				const next = change(snapshot.head, "submit", draft, pin);
+				const next = change(snapshot.head, draft, pin);
 				await snapshot.run(scope, (checked) =>
 					checked.append(
 						next,
@@ -154,12 +163,12 @@ describe("review journals in SQLite", () => {
 	it("replays only the last identical choice and rejects competing updates at the same revision", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const original = change(reviews.head(documents), "submit", draft, pin);
+		const original = change(reviews.head(documents), draft, pin);
 		reviews.append(documents, original);
 		const commitId = reviewDigest(original);
 		const targetScope = reviewDigest("later");
 		const input = {
-			sourceScope: documents.scopeId,
+			sourceScope: documents,
 			targetScope,
 			commitId,
 			target: other.ref,
@@ -181,7 +190,7 @@ describe("review journals in SQLite", () => {
 		const reviews = open(database);
 		const targetScope = reviewDigest("later");
 		const add = () => {
-			const original = change(reviews.head(documents), "submit", draft, pin);
+			const original = change(reviews.head(documents), draft, pin);
 			reviews.append(documents, original);
 			return reviewDigest(original);
 		};
@@ -189,7 +198,7 @@ describe("review journals in SQLite", () => {
 		const second = add();
 		const missing = add();
 		const omitted = add();
-		const base = { sourceScope: documents.scopeId, targetScope, expectedRevision: 0, target: other.ref };
+		const base = { sourceScope: documents, targetScope, expectedRevision: 0, target: other.ref };
 		reviews.savePinPlacement({ ...base, commitId: first, match: candidate });
 		reviews.savePinPlacement({ ...base, commitId: second, match: manual });
 		reviews.savePinPlacement({ ...base, commitId: omitted, match: manual });
@@ -215,11 +224,11 @@ describe("review journals in SQLite", () => {
 	] as const)("rejects a placement for a $reason", ({ anchor, target }) => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const original = change(reviews.head(documents), "submit", draft, anchor);
+		const original = change(reviews.head(documents), draft, anchor);
 		reviews.append(documents, original);
 		const commitId = reviewDigest(original);
 		const targetScope = reviewDigest("later");
-		const input = { sourceScope: documents.scopeId, targetScope, commitId, target, expectedRevision: 0, match: manual };
+		const input = { sourceScope: documents, targetScope, commitId, target, expectedRevision: 0, match: manual };
 		expect(() => reviews.savePinPlacement(input)).toThrow(InputValidationError);
 		expect(reviews.pinPlacements(targetScope, [commitId])).toStrictEqual(new Map());
 	});
@@ -231,112 +240,95 @@ describe("review journals in SQLite", () => {
 		database.exec("PRAGMA secure_delete = OFF");
 		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
 		const marker = "private review text ".repeat(30);
-		const body = { ...draft, userComment: marker.repeat(24) };
-		const save = change(store.reviewHead(journal), "save", body);
-		store.appendReview({ key: journal, next: save, draft: body }, () => {});
+		const save = privateDraft({ status: "saved", revision: 1, userComment: marker.repeat(24), target: comment });
+		store.replaceExactReviewDraft(save, () => {});
 		const saved = await readFile(path, "latin1");
 		expect(saved).toContain(marker);
-		const discard = change(store.reviewHead(journal), "discard", body);
-		store.appendReview({ key: journal, next: discard, draft: undefined }, () => {});
+		store.replaceExactReviewDraft(privateDraft({ status: "empty", revision: 2 }), () => {});
 		const discarded = await readFile(path, "latin1");
 		expect(discarded).not.toContain(marker);
 	});
 
-	it("keeps receipts after replacing a private draft and removes only the old version's text", () => {
-		using database = new DatabaseSync(":memory:");
-		const reviews = open(database);
-		expect(reviews.head(journal)).toStrictEqual({ schemaVersion: 1, scope: journal.scopeId, revision: 0 });
-		const first = change(reviews.head(journal), "save");
-		reviews.append(journal, first, draft);
-		reviews.append(journal, change(reviews.head(journal), "save", other), other);
-		const replacement = { ...draft, userComment: "replacement" };
-		reviews.append(journal, change(reviews.head(journal), "save", replacement), replacement);
-		expect(reviews.draft(journal, draft.ref)).toStrictEqual(replacement);
-		const discard = change(reviews.head(journal), "discard");
-		reviews.append(journal, discard);
-		database.exec("COMMIT");
-		const reopened = open(database);
-		expect({
-			head: reopened.head(journal),
-			saved: reopened.operation(journal, first.operation.operationId),
-			foreign: reopened.operation(documents, first.operation.operationId),
-			discarded: reopened.draft(journal, draft.ref),
-			retained: reopened.draft(journal, other.ref),
-		}).toStrictEqual({
-			head: { schemaVersion: 1, scope: journal.scopeId, revision: 4, commit: reviewDigest(discard) },
-			saved: first.operation,
-			foreign: undefined,
-			discarded: undefined,
-			retained: other,
+	it("commits the annotation and consumes its exact draft together only after approval", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const storage = decodeStorageIdentity(identity);
+		await using writer = await PublicationConnection.open(directory, storage);
+		await using reader = await PublicationConnection.open(directory, storage);
+		const saved = privateDraft({ status: "saved", revision: 1, userComment: draft.userComment, target: comment });
+		await writer.replaceExactReviewDraft(saved, () => {});
+		const initial = { schemaVersion: 1, scope: documents, revision: 0 } as const;
+		const next = change(initial);
+		const { operation } = next;
+		const request = { scopeId: documents, next, savedDraft: { scope: draftScope, revision: 1 } };
+		const observe = async () => ({
+			head: await reader.reviewHead(documents),
+			operation: await reader.reviewOperation(documents, operation.operationId, draft.ref),
+			draft: await reader.exactReviewDraft(draftScope),
+			submissions: await reader.reviewSubmissions(documents, { limit: 10 }),
 		});
-		expect(
-			database
-				.prepare("SELECT draft FROM review_commit WHERE draft IS NOT NULL")
-				.all()
-				.map((row) => row["draft"]),
-		).toStrictEqual([JSON.stringify(other)]);
+		const denied = new Error("Changed branch");
+		await expect(
+			writer.appendReview(request, () => {
+				throw denied;
+			}),
+		).rejects.toBe(denied);
+		await expect(observe()).resolves.toStrictEqual({
+			head: initial,
+			operation: undefined,
+			draft: saved.state,
+			submissions: [],
+		});
+		await expect(writer.appendReview(request, () => {})).resolves.toStrictEqual(operation);
+		await expect(reader.appendReview({ ...request, next: change(initial) }, () => {})).rejects.toStrictEqual(
+			new ReviewConflictError("revision"),
+		);
+		await expect(observe()).resolves.toStrictEqual({
+			head: { ...initial, revision: 1, commit: reviewDigest(next) },
+			operation,
+			draft: { status: "empty", revision: 2 },
+			submissions: [entry(next)],
+		});
 	});
 
-	it("pages submissions by exclusive revision both across versions and for one version", () => {
+	it("pages a long history by exclusive revision and retains the oldest receipt", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const submissions = [draft, other, draft].map((body) => {
-			reviews.append(journal, change(reviews.head(journal), "save", body), body);
-			const next = change(reviews.head(journal), "submit", body);
-			reviews.append(journal, next);
+		const body = { ...draft, userComment: "界".repeat(16_384) };
+		const submissions = Array.from({ length: 257 }, () => {
+			const next = change(reviews.head(documents), body);
+			reviews.append(documents, next);
 			return entry(next);
 		});
-		expect(reviews.draft(journal, draft.ref)).toBeUndefined();
-		expect(reviews.submitted(journal, { limit: 2 })).toStrictEqual([submissions[2], submissions[1]]);
-		expect(reviews.submitted(journal, { limit: 101, before: 4 })).toStrictEqual([submissions[0]]);
-		expect(reviews.submitted(journal, { limit: 2, ref: draft.ref })).toStrictEqual([submissions[2], submissions[0]]);
-		expect(reviews.submitted(journal, { limit: 1, before: 6, ref: draft.ref })).toStrictEqual([submissions[0]]);
+		expect(Buffer.byteLength(body.userComment) * submissions.length).toBeGreaterThan(8_388_608);
+		expect(reviews.submitted(documents, { limit: 2 })).toStrictEqual(submissions.slice(-2).toReversed());
+		expect(reviews.submitted(documents, { limit: 100, before: 3 })).toStrictEqual(submissions.slice(0, 2).toReversed());
+		const first = submissions.at(0)?.value.operation;
+		assert.ok(first);
+		expect(reviews.operation(documents, first.operationId, draft.ref)).toStrictEqual(first);
 	});
 
-	it("rejects stale revisions, wrong predecessors and reused operation IDs before replacing a draft", () => {
+	it("rejects stale revisions, wrong predecessors and reused operation IDs", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const first = change(reviews.head(journal), "save");
-		reviews.append(journal, first, draft);
-		const next = change(reviews.head(journal), "discard");
+		const first = change(reviews.head(documents));
+		reviews.append(documents, first);
+		const head = reviews.head(documents);
+		const next = change(head);
 		const stale = { ...next, previous: reviewDigest("foreign") };
-		const duplicate = { ...next, operation: { ...next.operation, operationId: first.operation.operationId } };
-		expect(() => {
-			reviews.append(journal, first, draft);
-		}).toThrow(ReviewConflictError);
-		expect(() => {
-			reviews.append(journal, stale);
-		}).toThrow(ReviewConflictError);
-		expect(() => {
-			reviews.append(journal, duplicate);
-		}).toThrow(ReviewConflictError);
-		expect(reviews.draft(journal, draft.ref)).toStrictEqual(draft);
-		expect(reviews.operation(journal, next.operation.operationId)).toBeUndefined();
-	});
-
-	it.each([
-		{ action: "save", body: undefined, expected: draft },
-		{ action: "save", body: { ...draft, userComment: "changed" }, expected: draft },
-		{ action: "save", body: other, expected: other },
-		{ action: "discard", body: draft, expected: draft },
-	] as const)("rejects an inconsistent $action payload %o", ({ action, body, expected }) => {
-		using database = new DatabaseSync(":memory:");
-		const reviews = open(database);
-		const head = reviews.head(journal);
-		const next = { ...change(head, action, expected), ref: draft.ref };
-		expect(() => {
-			reviews.append(journal, next, body);
-		}).toThrow(InputValidationError);
-		expect(reviews.head(journal)).toStrictEqual(head);
+		const duplicate = change(head, draft, comment, first.operation.operationId);
+		expect(() => reviews.append(documents, first)).toThrow(new ReviewConflictError("revision"));
+		expect(() => reviews.append(documents, stale)).toThrow(new ReviewConflictError("revision"));
+		expect(() => reviews.append(documents, duplicate)).toThrow(new ReviewConflictError("operation"));
+		expect(reviews.head(documents)).toStrictEqual(head);
+		expect(reviews.operation(documents, next.operation.operationId, draft.ref)).toBeUndefined();
 	});
 
 	it("rejects a commit for a different owner", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const first = change(reviews.head(journal), "save");
-		expect(() => {
-			reviews.append({ ...journal, scopeId: reviewDigest("other") }, first, draft);
-		}).toThrow(StorageRecordError);
+		const first = change(reviews.head(documents));
+		expect(() => reviews.append(reviewDigest("other"), first)).toThrow(StorageRecordError);
 	});
 
 	it("preserves a full source of JSON-escaped text alongside a full comment", () => {
@@ -344,52 +336,42 @@ describe("review journals in SQLite", () => {
 		const reviews = open(database);
 		const anchor = { ...quote, exact: "\u0001".repeat(STATIC_HTML_LIMITS.sourceBytes) };
 		const body = { ...draft, userComment: "界".repeat(16_384) };
-		const next = change(reviews.head(documents), "submit", body, anchor);
+		const next = change(reviews.head(documents), body, anchor);
 		reviews.append(documents, next);
 		database.exec("COMMIT");
 		const reopened = open(database);
 		expect(reopened.submitted(documents, { limit: 1 })).toStrictEqual([entry(next)]);
 	});
 
-	it("requires a submission point for quoted text", () => {
+	it("binds document receipts to one version", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		expect(() => change(reviews.head(journal), "submit", draft, quote)).toThrow(StorageRecordError);
-	});
-
-	it("binds document receipts to one version and requires a submission point", () => {
-		using database = new DatabaseSync(":memory:");
-		const reviews = open(database);
-		const first = change(reviews.head(documents), "submit");
-		const wrongKind = { ...documents, kind: "draft-review" } as const;
-		expect(() => {
-			reviews.append(wrongKind, first);
-		}).toThrow(InputValidationError);
+		const first = change(reviews.head(documents));
 		reviews.append(documents, first);
 		expect(reviews.operation(documents, first.operation.operationId, draft.ref)).toStrictEqual(first.operation);
 		expect(() => reviews.operation(documents, first.operation.operationId, other.ref)).toThrow(StorageRecordError);
-		const foreign = change(reviews.head(documents), "submit", other);
+		const foreign = change(reviews.head(documents), other);
 		expect(() => {
 			reviews.append(documents, foreign);
 		}).toThrow(InputValidationError);
 		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual([entry(first)]);
 	});
 
-	it.each([{ limit: 0 }, { limit: 102 }, { limit: 1, before: -1 }, { limit: 2, before: 1.5 }])(
+	it.each([{ limit: 0 }, { limit: 101 }, { limit: 1, before: -1 }, { limit: 2, before: 1.5 }])(
 		"rejects an invalid page %o",
 		(request) => {
 			using database = new DatabaseSync(":memory:");
 			const reviews = open(database);
-			expect(() => reviews.submitted(journal, request)).toThrow(InputValidationError);
+			expect(() => reviews.submitted(documents, request)).toThrow(InputValidationError);
 		},
 	);
 
 	it.each([1, 2])("prevents deletion of committed revision %i", (revision) => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const first = change(reviews.head(documents), "submit");
+		const first = change(reviews.head(documents));
 		reviews.append(documents, first);
-		const second = change(reviews.head(documents), "submit");
+		const second = change(reviews.head(documents));
 		reviews.append(documents, second);
 		database.exec("COMMIT");
 		const remove = database.prepare("DELETE FROM review_commit WHERE revision = ?");
@@ -400,50 +382,28 @@ describe("review journals in SQLite", () => {
 	it("prevents moving the latest receipt to another journal", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const first = change(reviews.head(journal), "save");
-		reviews.append(journal, first, draft);
+		const first = change(reviews.head(documents));
+		reviews.append(documents, first);
 		const move = database.prepare("UPDATE review_commit SET record = json_set(record, '$.scope', ?)");
 		expect(() => move.run(reviewDigest("another owner"))).toThrow(
 			expect.objectContaining({ code: "ERR_SQLITE_ERROR" }),
 		);
-		expect(reviews.operation(journal, first.operation.operationId)).toStrictEqual(first.operation);
-	});
-
-	it("detects a missing or replaced current draft", () => {
-		using database = new DatabaseSync(":memory:");
-		const reviews = open(database);
-		reviews.append(journal, change(reviews.head(journal), "save"), draft);
-		database.prepare("UPDATE review_commit SET draft = ?").run(JSON.stringify(other));
-		expect(() => reviews.draft(journal, draft.ref)).toThrow(StorageRecordError);
-		database.exec("UPDATE review_commit SET draft = NULL");
-		expect(() => reviews.draft(journal, draft.ref)).toThrow(StorageRecordError);
-	});
-
-	it("rejects an oversized draft without hiding its operation or other drafts", () => {
-		using database = new DatabaseSync(":memory:");
-		const reviews = open(database);
-		const saved = change(reviews.head(journal), "save");
-		reviews.append(journal, saved, draft);
-		reviews.append(journal, change(reviews.head(journal), "save", other), other);
-		database.exec("UPDATE review_commit SET draft = draft || printf('%*s', 131073, '') WHERE revision = 1");
-		expect(() => reviews.draft(journal, draft.ref)).toThrow(StorageRecordError);
-		expect(reviews.operation(journal, saved.operation.operationId)).toStrictEqual(saved.operation);
-		expect(reviews.draft(journal, other.ref)).toStrictEqual(other);
+		expect(reviews.operation(documents, first.operation.operationId, draft.ref)).toStrictEqual(first.operation);
 	});
 
 	it("checks a damaged receipt on lookup without decoding it for an unrelated page or operation", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
-		const first = change(reviews.head(documents), "submit");
+		const first = change(reviews.head(documents));
 		reviews.append(documents, first);
-		const next = change(reviews.head(documents), "submit");
+		const next = change(reviews.head(documents));
 		reviews.append(documents, next);
 		database.exec(
 			"UPDATE review_commit SET record = json_set(record, '$.submitted.annotation.userComment', 'changed') WHERE revision = 1",
 		);
-		expect(reviews.operation(documents, next.operation.operationId)).toStrictEqual(next.operation);
+		expect(reviews.operation(documents, next.operation.operationId, draft.ref)).toStrictEqual(next.operation);
 		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual([entry(next)]);
-		expect(() => reviews.operation(documents, first.operation.operationId)).toThrow(StorageRecordError);
+		expect(() => reviews.operation(documents, first.operation.operationId, draft.ref)).toThrow(StorageRecordError);
 		expect(() => reviews.submitted(documents, { limit: 1, before: 2 })).toThrow(StorageRecordError);
 	});
 });

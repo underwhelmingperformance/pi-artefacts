@@ -39,7 +39,6 @@ import {
 } from "../../src/domain/publication.ts";
 import type { StoredPublicationRecord } from "../../src/domain/publication.ts";
 import { ownReferenceAttachment, ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
-import { ReviewConflictError, reviewDigest } from "../../src/domain/review-journal.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity, operationKeyDigest } from "../../src/domain/storage-model.ts";
 import { PublicationFailurePersistenceError, StorageIoError } from "../../src/storage/errors.ts";
@@ -1833,59 +1832,6 @@ describe("capture cleanup in SQLite", () => {
 });
 
 describe("publication worker", () => {
-	it("commits a review draft and receipt together only after approval", async () => {
-		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-"));
-		const directory = await ManagedDirectory.admit(scratch.path);
-		await using writer = await PublicationConnection.open(directory, identity);
-		await using reader = await PublicationConnection.open(directory, identity);
-		const scope = reviewDigest("review");
-		const key = { kind: "draft-review", scopeId: scope } as const;
-		const draft = { ref: allocation.ref, bindingGeneration: binding.generation, userComment: "Private text" };
-		const operation = {
-			operationId: newOperationId(),
-			revision: 1,
-			action: "save",
-			digest: reviewDigest(draft),
-		} as const;
-		const next = {
-			schemaVersion: 1,
-			scope,
-			operation,
-			ref: draft.ref,
-			bindingGeneration: draft.bindingGeneration,
-			payloadDigest: reviewDigest(draft),
-		} as const;
-		const observe = async () => ({
-			head: await reader.reviewHead(key),
-			operation: await reader.reviewOperation(key, operation.operationId),
-			draft: await reader.reviewDraft(key, draft.ref),
-			submissions: await reader.reviewSubmissions(key, { limit: 10 }),
-		});
-		const denied = new Error("Changed branch");
-		await expect(
-			writer.appendReview({ key, next, draft }, () => {
-				throw denied;
-			}),
-		).rejects.toBe(denied);
-		await expect(observe()).resolves.toStrictEqual({
-			head: { schemaVersion: 1, scope, revision: 0 },
-			operation: undefined,
-			draft: undefined,
-			submissions: [],
-		});
-		await expect(writer.appendReview({ key, next, draft }, () => {})).resolves.toStrictEqual(operation);
-		const changed = { ...next, operation: { ...operation, operationId: newOperationId() } };
-		await expect(reader.appendReview({ key, next: changed, draft }, () => {})).rejects.toStrictEqual(
-			new ReviewConflictError("revision"),
-		);
-		await expect(observe()).resolves.toStrictEqual({
-			head: { schemaVersion: 1, scope, revision: 1, commit: reviewDigest(next) },
-			operation,
-			draft,
-			submissions: [],
-		});
-	});
-
 	it.each([
 		["published", "tombstoned"],
 		["tombstoned", "published"],

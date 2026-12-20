@@ -321,10 +321,6 @@ class PublicationQueries {
 		return this.#send<"reviewOperation">(() => ({ query: { method: "reviewOperation", args } }));
 	}
 
-	reviewDraft(...args: Queries["reviewDraft"]["args"]): Promise<Result<"reviewDraft">> {
-		return this.#send<"reviewDraft">(() => ({ query: { method: "reviewDraft", args } }));
-	}
-
 	reviewSubmissions(...args: Queries["reviewSubmissions"]["args"]): Promise<Result<"reviewSubmissions">> {
 		return this.#send<"reviewSubmissions">(() => ({ query: { method: "reviewSubmissions", args } }));
 	}

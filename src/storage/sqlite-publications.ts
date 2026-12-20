@@ -98,7 +98,7 @@ import type { AppDataChange, AppDataRemoval } from "./sqlite-app-data.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
 import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
-import type { PinPlacementChange, ReviewChange, ReviewJournalKey, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
+import type { PinPlacementChange, ReviewChange, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
 
 type CatalogueEntry = {
@@ -494,20 +494,16 @@ export class SqlitePublications {
 		});
 	}
 
-	reviewHead(key: ReviewJournalKey) {
-		return this.#transaction("read", () => this.#reviews.head(key));
+	reviewHead(scopeId: string) {
+		return this.#transaction("read", () => this.#reviews.head(scopeId));
 	}
 
-	reviewOperation(key: ReviewJournalKey, operationId: OperationId, ref?: VersionRef) {
-		return this.#transaction("read", () => this.#reviews.operation(key, operationId, ref));
+	reviewOperation(scopeId: string, operationId: OperationId, ref: VersionRef) {
+		return this.#transaction("read", () => this.#reviews.operation(scopeId, operationId, ref));
 	}
 
-	reviewDraft(key: ReviewJournalKey, ref: VersionRef) {
-		return this.#transaction("read", () => this.#reviews.draft(key, ref));
-	}
-
-	reviewSubmissions(key: ReviewJournalKey, request: ReviewSubmissionRequest) {
-		return this.#transaction("read", () => this.#reviews.submitted(key, request));
+	reviewSubmissions(scopeId: string, request: ReviewSubmissionRequest) {
+		return this.#transaction("read", () => this.#reviews.submitted(scopeId, request));
 	}
 
 	pinPlacements(targetScope: string, commitIds: readonly string[]) {
@@ -522,9 +518,9 @@ export class SqlitePublications {
 		});
 	}
 
-	appendReview({ key, next, draft, savedDraft }: ReviewChange, requireAuthority: () => void) {
+	appendReview({ scopeId, next, savedDraft }: ReviewChange, requireAuthority: () => void) {
 		return this.#transaction("publish", () => {
-			const operation = this.#reviews.append(key, next, draft, savedDraft);
+			const operation = this.#reviews.append(scopeId, next, savedDraft);
 			requireAuthority();
 			return operation;
 		});

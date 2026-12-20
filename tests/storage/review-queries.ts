@@ -28,7 +28,7 @@ export function reviewQueries(
 export function reviewRecords(root: StoreRoot) {
 	using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"), { readOnly: true });
 	return {
-		commits: database.prepare("SELECT id, record, draft FROM review_commit ORDER BY scope, revision").all(),
+		commits: database.prepare("SELECT id, record FROM review_commit ORDER BY scope, revision").all(),
 		drafts: database.prepare("SELECT scope, record FROM exact_review_draft ORDER BY scope").all(),
 	};
 }
