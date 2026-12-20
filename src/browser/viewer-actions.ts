@@ -1,6 +1,6 @@
 import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
 
-type Action = Exclude<ViewerCommentInput["action"], "earlier" | "place">;
+type Action = Exclude<ViewerCommentInput["action"], "earlier" | "place"> | "save-before-add" | "save-before-close";
 type Activity<Handle, Selection> =
 	| { readonly action: "read"; readonly handle: Handle; readonly selection?: Selection }
 	| { readonly action: Exclude<Action, "read">; readonly handle: Handle };
@@ -12,8 +12,14 @@ export class ViewerActions<Handle, Selection> {
 		return this.#current;
 	}
 
+	get savingDraft(): boolean {
+		return this.#current?.action === "save-before-add" || this.#current?.action === "save-before-close";
+	}
+
 	begin(action: Action, handle: Handle): boolean {
-		if (this.#current && (action !== "close" || this.#current.action === "close")) {
+		const current = this.#current?.action;
+		const closing = action === "close" || (action === "save-before-close" && current !== "save-before-close");
+		if (current === "close" || (current !== undefined && !closing)) {
 			return false;
 		}
 		this.#current = { action, handle };

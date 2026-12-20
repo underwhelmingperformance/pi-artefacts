@@ -24,7 +24,7 @@ describe("viewer comment requests", () => {
 		expect(actions.finish(1)).toStrictEqual({ action: "read", handle: 1 });
 	});
 
-	it.each(["prepare", "start", "pair", "add", "check", "close"] as const)(
+	it.each(["prepare", "start", "pair", "save-before-add", "add", "check", "save-before-close", "close"] as const)(
 		"does not queue a selection or admit a read during %s",
 		(action) => {
 			const actions = new ViewerActions<number, typeof target>();
@@ -34,6 +34,28 @@ describe("viewer comment requests", () => {
 			expect(actions.finish(1)).toStrictEqual({ action, handle: 1 });
 		},
 	);
+
+	it("transfers a pending save from Add to Close without admitting stale completions", () => {
+		const actions = new ViewerActions<number, typeof target>();
+		actions.begin("save-before-add", 1);
+		expect({
+			saving: actions.begin("save-before-close", 2),
+			duplicate: actions.begin("save-before-close", 3),
+			lateAdd: actions.finish(1),
+			closing: actions.begin("close", 4),
+			restart: actions.begin("save-before-close", 5),
+			lateSave: actions.finish(2),
+			finished: actions.finish(4),
+		}).toStrictEqual({
+			saving: true,
+			duplicate: false,
+			lateAdd: undefined,
+			closing: true,
+			restart: false,
+			lateSave: undefined,
+			finished: { action: "close", handle: 4 },
+		});
+	});
 
 	it("lets Close replace a read and ignores both late replies after dismissal", () => {
 		const actions = new ViewerActions<number, typeof target>();

@@ -93,6 +93,7 @@ const viewerTests = [
 	"tests/server/viewer-comment-input.test.ts",
 	"tests/server/viewer-comment-reply.test.ts",
 	"tests/server/viewer-comments.test.ts",
+	"tests/server/viewer-draft.test.ts",
 	"tests/server/viewer-earlier-pins.test.ts",
 	"tests/server/viewer-frame-connection.test.ts",
 	"tests/server/viewer-pairing.test.ts",
@@ -546,6 +547,24 @@ describe("staged checks", () => {
 				],
 				browser: ["tests/browser/rendition-text.spec.ts", ...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
 				packed: true,
+			},
+		},
+		...["viewer-autosave", "viewer-draft"].map((module) => ({
+			change: module,
+			diff: `M\0src/browser/${module}.ts\0`,
+			expected: {
+				tests: ["tests/server/inert-preview.test.ts", "tests/server/viewer-draft.test.ts"],
+				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				packed: true,
+			},
+		})),
+		{
+			change: "viewer comment controls",
+			diff: "M\0src/server/viewer-comments-view.ts\0",
+			expected: {
+				tests: ["tests/server/inert-preview.test.ts", "tests/server/viewer-comments.test.ts"],
+				browser: reviewSpecs,
+				packed: false,
 			},
 		},
 		...["viewer-add-submission", "viewer-pairing", "viewer-earlier-pins"].map((module) => ({

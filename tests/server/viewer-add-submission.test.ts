@@ -44,6 +44,58 @@ function savedRecord(): string {
 }
 
 describe("viewer Add submission", () => {
+	it("retries the original saved draft revision and target in memory and after reload", () => {
+		const { create } = fixture();
+		const submission = create();
+		const draft = { ...attempt, pin: structuredClone(pin), draftRevision: 7 };
+		const first = submission.begin(draft);
+		submission.finish();
+		draft.draftRevision = 8;
+		draft.pin.position.x = 1;
+		const retry = submission.begin(draft);
+		const reopened = create();
+		const restored = reopened.begin(replacement);
+		const original = { ...fields, draftRevision: 7 };
+		expect({ first, retry, restored, pending: reopened.attempt }).toStrictEqual({
+			first: original,
+			retry: original,
+			restored: original,
+			pending: { ...attempt, draftRevision: 7 },
+		});
+	});
+
+	it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+		"rejects an invalid draft revision before storing and on recovery (%#)",
+		(draftRevision) => {
+			const { records, create } = fixture();
+			const submission = create();
+			expect(submission.begin({ ...attempt, draftRevision })).toBeUndefined();
+			expect({ state: submission.state, stored: [...records] }).toStrictEqual({
+				state: { kind: "editable" },
+				stored: [],
+			});
+			const record = JSON.stringify({ recovery, ...attempt, draftRevision });
+			expect(fixture(record).create().state).toStrictEqual({ kind: "editable" });
+		},
+	);
+
+	it("retains the exact Add after a page conflict so a reload can recover the receipt", () => {
+		const { create, records } = fixture();
+		const submission = create();
+		const draft = { ...attempt, draftRevision: 3 };
+		submission.begin(draft);
+		const outcome = submission.finish({ kind: "error", reason: "conflict" });
+		expect({ outcome, state: submission.state, stored: [...records] }).toStrictEqual({
+			outcome: { kind: "uncertain" },
+			state: { kind: "retry", attempt: draft, reload: true },
+			stored: [[key, JSON.stringify({ recovery, ...draft })]],
+		});
+		const reopened = create();
+		expect(reopened.begin(replacement)).toStrictEqual({ ...fields, draftRevision: 3 });
+		expect(reopened.finish({ kind: "page", saved: true })).toStrictEqual({ kind: "saved" });
+		expect({ state: reopened.state, stored: [...records] }).toStrictEqual({ state: { kind: "editable" }, stored: [] });
+	});
+
 	it("retains the selected text locally and retries the original quotation", () => {
 		const { create } = fixture();
 		const quote = { start: 2, end: 6, exact: "café" };
@@ -159,6 +211,7 @@ describe("viewer Add submission", () => {
 		JSON.stringify({ recovery: "other", ...attempt }),
 		JSON.stringify({ recovery, ...attempt, operation: "invalid operation" }),
 		JSON.stringify({ recovery, ...attempt, revision: -1 }),
+		JSON.stringify({ recovery, ...attempt, draftRevision: "1" }),
 		JSON.stringify({ recovery, ...attempt, comment: "x".repeat(129) }),
 		JSON.stringify({ recovery, ...attempt, pin: { nodeId: "retired" } }),
 	])("does not restore an unchecked record %s", (record) => {

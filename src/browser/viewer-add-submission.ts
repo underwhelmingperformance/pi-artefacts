@@ -4,6 +4,7 @@ import type { SelectedText } from "./viewer-quote.ts";
 type AddAttempt<Pin> = {
 	readonly operation: string;
 	readonly revision: number;
+	readonly draftRevision?: number;
 	readonly comment: string;
 } & ({ readonly pin?: Pin; readonly quote?: never } | { readonly quote: SelectedText; readonly pin?: never });
 
@@ -41,6 +42,10 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isDraftRevision(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 function restoreAdd<Pin>(options: AddRecovery<Pin>): AddAttempt<Pin> | undefined {
 	try {
 		const raw = options.storage.read(recoveryKey);
@@ -53,7 +58,7 @@ function restoreAdd<Pin>(options: AddRecovery<Pin>): AddAttempt<Pin> | undefined
 			return undefined;
 		}
 
-		const { recovery, operation, revision, comment, pin, quote } = saved;
+		const { recovery, operation, revision, draftRevision, comment, pin, quote } = saved;
 		if (
 			recovery !== options.recovery ||
 			typeof operation !== "string" ||
@@ -61,6 +66,7 @@ function restoreAdd<Pin>(options: AddRecovery<Pin>): AddAttempt<Pin> | undefined
 			typeof revision !== "number" ||
 			!Number.isSafeInteger(revision) ||
 			revision < 0 ||
+			(draftRevision !== undefined && !isDraftRevision(draftRevision)) ||
 			typeof comment !== "string" ||
 			comment.length > options.commentLimit ||
 			(pin !== undefined && !options.isPin(pin)) ||
@@ -69,7 +75,7 @@ function restoreAdd<Pin>(options: AddRecovery<Pin>): AddAttempt<Pin> | undefined
 			return undefined;
 		}
 
-		const fields = { operation, revision, comment };
+		const fields = { operation, revision, comment, ...(draftRevision === undefined ? {} : { draftRevision }) };
 		if (quote !== undefined) {
 			return { ...fields, quote };
 		}
@@ -109,12 +115,17 @@ class ViewerAddSubmission<Pin> {
 		}
 
 		if (this.#state.kind === "editable") {
-			this.#state = { kind: "retry", attempt: draft, reload: this.#persist(draft) };
+			if (draft.draftRevision !== undefined && !isDraftRevision(draft.draftRevision)) {
+				return undefined;
+			}
+			const attempt = structuredClone(draft);
+			this.#state = { kind: "retry", attempt, reload: this.#persist(attempt) };
 		}
 
-		const { pin, quote, ...fields } = this.#state.attempt;
+		const { operation, revision, draftRevision, comment, pin, quote } = this.#state.attempt;
+		const fields = { operation, revision, ...(draftRevision === undefined ? {} : { draftRevision }), comment };
 		if (quote) {
-			return { ...fields, quote };
+			return { ...fields, quote: { ...quote } };
 		}
 		return pin === undefined ? fields : { ...fields, pin: JSON.stringify(pin) };
 	}
