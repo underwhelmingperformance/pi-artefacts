@@ -19,6 +19,8 @@ const interactiveView = "tests/browser/interactive-view.spec.ts";
 const interactiveTest = "tests/server/interactive-preview.test.ts";
 const managedCheck = "tests/browser/managed-check.spec.ts";
 const captureSpecs = ["tests/browser/capture-preview.spec.ts", managedCheck];
+const renderedExport = "tests/server/node-render-export.test.ts";
+const managedExport = "tests/browser/managed-export.spec.ts";
 const checkPreview = "tests/server/check-preview.test.ts";
 const checkImages = "tests/server/node-check-images.test.ts";
 const previewChecks = "tests/service/preview-checks.test.ts";
@@ -703,6 +705,13 @@ describe("staged checks", () => {
 			expected: { tests, browser: [pageData], packed },
 		})),
 		...[
+			{
+				path: "server/managed-chromium",
+				tests: [checkPreview, renderedExport],
+				browser: [managedCheck, managedExport],
+			},
+			{ path: "server/node-render-export", tests: [renderedExport], browser: [managedExport] },
+			{ path: "server/render-export", tests: [renderedExport], browser: [managedExport] },
 			{ path: "server/capture-preview", tests: [checkPreview], browser: captureSpecs },
 			{ path: "server/check-preview", tests: [checkPreview, checkImages], browser: captureSpecs },
 			{ path: "server/node-check-images", tests: [checkPreview, checkImages], browser: [managedCheck] },
@@ -890,6 +899,7 @@ describe("staged checks", () => {
 				interactiveTest,
 				checkPreview,
 				checkImages,
+				renderedExport,
 				previewChecks,
 				"tests/render/document.test.ts",
 				"tests/render/publication.test.ts",
