@@ -9,10 +9,12 @@ import { describe, expect, it } from "vitest";
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
 import type { DraftTarget, ExactReviewDraftKey } from "../../src/domain/exact-review-draft.ts";
+import type { FeedbackRecord } from "../../src/domain/feedback.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReviewConflictError, reviewAnnotationId, reviewDigest } from "../../src/domain/review-journal.ts";
 import type { ReviewCommit } from "../../src/domain/review-journal.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
+import type { FeedbackObservation } from "../../src/service/annotation-feedback.ts";
 import {
 	DocumentAnnotations,
 	DocumentAnnotationCursorError,
@@ -38,6 +40,10 @@ import { seedReferenceVersion, withReferenceStore } from "../storage/retained-re
 import { reviewRecords, reviewQueries } from "../storage/review-queries.ts";
 
 function requireCurrent(): void {}
+
+function observeMovedConversation(recheck: () => void) {
+	return (): Promise<FeedbackObservation> => Promise.resolve({ kind: "moved", recheck });
+}
 
 async function reviewLocks(root: StoreRoot) {
 	const locks = await readdir(root.paths.locks);
@@ -475,6 +481,154 @@ describe(DocumentAnnotations, () => {
 			await expect(revise({ ...edit, userComment: "Changed" })).rejects.toStrictEqual(
 				new ReviewConflictError("operation"),
 			);
+		});
+	});
+
+	it("shares only the selected comments and checks the conversation before retrying", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const service = new DocumentAnnotations(root, selection);
+			const parsed = parseIdentifier("batch", "batch_11111111-1111-4111-8111-111111111111");
+			assert.ok(parsed.ok);
+			const batchId = parsed.value;
+			await submit(root, service, { operationId: newOperationId(), expectedRevision: 0, userComment: "Keep private" });
+			const { annotationId } = await submit(root, service, {
+				operationId: newOperationId(),
+				expectedRevision: 1,
+				userComment: "Share this",
+			});
+			assert.ok(annotationId);
+			const before = await readPage(root, service, {});
+			const sent: FeedbackRecord[] = [];
+			let observe = (record: FeedbackRecord): Promise<FeedbackObservation> =>
+				Promise.resolve({
+					kind: "absent",
+					recheck: requireCurrent,
+					send: (validate) => {
+						validate();
+						sent.push(record);
+					},
+				});
+			const deliver = (input: unknown) =>
+				root.run((scope) => service.feedback(input, bindingAuthority(root, scope), observe));
+			const send = { action: "send", batchId, expectedRevision: 2, annotationIds: [annotationId] };
+			await expect(deliver({ ...send, expectedRevision: 1 })).rejects.toStrictEqual(
+				new ReviewConflictError("revision"),
+			);
+			await expect(deliver(send)).resolves.toStrictEqual({ status: "pending" });
+			const pending = await readPage(root, service, {});
+			observe = () => Promise.resolve({ kind: "confirmed", entryId: "entry", recheck: requireCurrent });
+			const check = await deliver({ action: "check-send", batchId });
+			const saved = await readPage(root, new DocumentAnnotations(root, selection), {});
+			const page = (status: "pending" | "sent") => ({
+				...before,
+				items: [{ ...before.items[0], feedback: { batchId, status } }, before.items[1]],
+			});
+			expect({ pending, check, saved }).toStrictEqual({
+				pending: page("pending"),
+				check: { status: "sent" },
+				saved: page("sent"),
+			});
+			const scopeId = sent[0]?.selection.scopeId;
+			assert.ok(scopeId !== undefined);
+			expect(sent).toStrictEqual([
+				{
+					selection: {
+						scopeId,
+						batchId,
+						ref: version.ref,
+						bindingId: binding.id,
+						bindingGeneration: selection.generation,
+						...selection.key.point,
+						expectedRevision: 2,
+						annotationIds: [annotationId],
+					},
+					annotations: [
+						{
+							bindingGeneration: selection.generation,
+							anchor: { kind: "document" },
+							annotation: before.items[0],
+							submissionPoint: {
+								leafDigest: reviewDigest(["pi-artefacts:annotation-leaf:v1", selection.key.point.leafId]),
+								ancestryDigest: selection.key.point.ancestryDigest,
+							},
+						},
+					],
+				},
+			]);
+		});
+	});
+
+	it.each([
+		{ transition: "advance", nextGeneration: binding.generation },
+		{ transition: "checkout", nextGeneration: "generation_00000000-0000-4000-a000-ffffffffffff" },
+	])("returns absent comments to private editing after $transition", async ({ nextGeneration }) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const service = new DocumentAnnotations(root, selection);
+			const parsed = parseIdentifier("batch", "batch_11111111-1111-4111-8111-111111111111");
+			assert.ok(parsed.ok);
+			const batchId = parsed.value;
+			const { annotationId } = await submit(root, service, {
+				operationId: newOperationId(),
+				expectedRevision: 0,
+				userComment: "Only here",
+			});
+			assert.ok(annotationId);
+			const deliveries: FeedbackRecord[] = [];
+			const observe = (record: FeedbackRecord): Promise<FeedbackObservation> =>
+				Promise.resolve({
+					kind: "absent",
+					recheck: requireCurrent,
+					send: () => {
+						deliveries.push(record);
+					},
+				});
+			const send = { action: "send", batchId, expectedRevision: 1, annotationIds: [annotationId] };
+			await root.run((scope) => service.feedback(send, bindingAuthority(root, scope), observe));
+			const generation = parseIdentifier("generation", nextGeneration);
+			assert.ok(generation.ok);
+			const other = new DocumentAnnotations(root, {
+				...selection,
+				generation: generation.value,
+				key: { ...selection.key, point: { ...selection.key.point, leafId: "later", ancestryDigest: "0".repeat(64) } },
+			});
+			const check = { action: "check-send", batchId };
+			const revoked = new AbortController();
+			revoked.abort(new ReviewConflictError("authority"));
+			await expect(
+				root.run((scope) =>
+					other.feedback(
+						check,
+						bindingAuthority(root, scope),
+						observeMovedConversation(() => {
+							revoked.signal.throwIfAborted();
+						}),
+					),
+				),
+			).rejects.toStrictEqual(new ReviewConflictError("authority"));
+			await expect(
+				root.run((scope) =>
+					other.feedback(check, bindingAuthority(root, scope), observeMovedConversation(requireCurrent)),
+				),
+			).resolves.toStrictEqual({ status: "released" });
+			const change = {
+				action: "edit",
+				annotationId,
+				operationId: newOperationId(),
+				expectedRevision: 1,
+				userComment: "Edited after release",
+			};
+			await expect(root.run((scope) => other.revise(change, bindingAuthority(root, scope)))).resolves.toStrictEqual({
+				operationId: change.operationId,
+				annotationId,
+				revision: 2,
+			});
+			expect(deliveries.map(({ selection: target }) => target.ancestryDigest)).toStrictEqual([
+				selection.key.point.ancestryDigest,
+			]);
 		});
 	});
 

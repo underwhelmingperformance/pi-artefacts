@@ -121,7 +121,7 @@ async function reviewTarget(
 	sessionManager.appendMessage({ role: "user", content: "Start the private review fixture", timestamp: 1 });
 	const client = fixture.active().connect("browser-review-test");
 	const { binding } = await client.create(
-		{ format: "html", title: "Private review", description: "Fixture", feedback: "consumer" },
+		{ format: "html", title: "Private review", description: "Fixture", feedback: "pi" },
 		{ operationId: newOperationId() },
 	);
 	const published = await client.publish(

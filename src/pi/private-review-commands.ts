@@ -1,3 +1,5 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
 import type { BindingSnapshot } from "../api/types.ts";
 import { exactReviewSelection } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
@@ -9,6 +11,7 @@ import type { StoreRoot } from "../storage/store-root.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 import type { PiCommandOrigin } from "./branch-selection.ts";
 import { ExactReviewSession } from "./exact-review-session.ts";
+import { PiFeedbackDelivery } from "./feedback-delivery.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import {
 	boundedReviewBranch,
@@ -54,7 +57,8 @@ export function nativeReviewCommands(runtime: Readonly<PiAuthoringRuntime>): Nat
 }
 
 interface PrivateReviewHost {
-	readonly ctx: Pick<PiRegistryContext, "sessionManager">;
+	readonly pi: Readonly<Pick<ExtensionAPI, "sendMessage">>;
+	readonly ctx: PiRegistryContext;
 	readonly lifetime: Readonly<AbortSignal>;
 	readonly workspaceId: string;
 	readonly root: Promise<StoreRoot>;
@@ -187,7 +191,13 @@ export class PiPrivateReview {
 			{
 				signal,
 				requireOrigin: requireCurrent,
-				observe: (operationSignal) => this.#savedPoints.observe(signal, projected, operationSignal),
+				...(binding.feedback.kind === "pi" &&
+				binding.feedback.sessionId === origin.sessionId &&
+				binding.feedback.bindingId === binding.id
+					? { feedback: new PiFeedbackDelivery(this.#host.pi, this.#host.ctx) }
+					: {}),
+				observe: (operationSignal, receipt) =>
+					this.#savedPoints.observe(signal, receipt ? { receipt } : projected, operationSignal),
 				useBinding: (scope, use) =>
 					namespace.withCommittedBindingAdvances(
 						binding,

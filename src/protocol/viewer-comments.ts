@@ -1,4 +1,4 @@
-import type { AnnotationId, OperationId } from "../api/types.ts";
+import type { AnnotationId, BatchId, OperationId } from "../api/types.ts";
 import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import type { PinChoice } from "../domain/pin-placement.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
@@ -98,15 +98,24 @@ export type ViewerCommentInput<
 			readonly comment: string;
 	  } & ViewerMutation<Operation>)
 	| ({ readonly action: "delete"; readonly annotationId: AnnotationId } & ViewerMutation<Operation>)
+	| ({ readonly action: "send"; readonly annotationIds: readonly AnnotationId[] } & ViewerMutation<Operation>)
+	| { readonly action: "check-send"; readonly capability: string; readonly batchId: BatchId }
 	| { readonly action: "close"; readonly capability: string }
 	| { readonly action: "close"; readonly ticket: string };
 
 export type ViewerCommentRow = {
 	readonly annotationId: AnnotationId;
 	readonly comment: string;
+	readonly feedback?: { readonly batchId: BatchId; readonly status: "pending" | "sent" };
 } & (
 	| { readonly kind: "document" }
-	| { readonly kind: "pin"; readonly point?: ElementPinPoint }
+	| {
+			readonly kind: "pin";
+			readonly point: ElementPinPoint;
+			readonly locatable: boolean;
+			readonly elementId?: string;
+			readonly context?: string;
+	  }
 	| (QuoteRange & { readonly kind: "quote"; readonly exact: string })
 );
 
@@ -119,6 +128,7 @@ export type Failure =
 	| "binding-changed"
 	| "attempt-unavailable";
 export type Reply =
+	| { readonly kind: "feedback"; readonly status: "sent" | "pending" | "released" }
 	| { readonly kind: "original"; readonly ticket: string; readonly version: number }
 	| { readonly kind: "earlier"; readonly pins: readonly EarlierPinSummary[]; readonly cursor?: string }
 	| { readonly kind: "placed"; readonly placement: string; readonly point: ElementPinPoint }
@@ -134,6 +144,7 @@ export type Reply =
 			readonly revision: number;
 			readonly comments: readonly ViewerCommentRow[];
 			readonly cursor?: string;
+			readonly canSend?: true;
 			readonly saved?: true;
 			readonly newest?: true;
 	  };

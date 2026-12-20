@@ -18,6 +18,10 @@ export function reviewQueries(
 				reviewSubmissions: (...args) => store.reviewSubmissions(...args),
 				pinPlacements: (...args) => store.pinPlacements(...args),
 				savePinPlacement: (...args) => store.savePinPlacement(...args),
+				feedback: (...args) => store.feedback(...args),
+				freezeFeedback: (...args) => store.freezeFeedback(...args),
+				releaseFeedback: (...args) => store.releaseFeedback(...args),
+				deliverFeedback: (...args) => store.deliverFeedback(...args),
 				appendReview: (...args) => store.appendReview(...args),
 			};
 			return { ...queries, ...observe(queries, scope) };

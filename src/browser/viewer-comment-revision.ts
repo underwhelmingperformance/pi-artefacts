@@ -208,7 +208,7 @@ export function createCommentRevision(host: RevisionHost) {
 							break;
 						}
 						case "pin": {
-							target.textContent = row.point ? `Element pin · ${host.pinLabel(row.point)}` : "Element pin";
+							target.textContent = row.locatable ? `Element pin · ${host.pinLabel(row.point)}` : "Element pin";
 							break;
 						}
 					}

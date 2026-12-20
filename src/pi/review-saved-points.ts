@@ -13,11 +13,12 @@ import {
 	PiSavedPointCache,
 	pinPiSavedPointFile,
 } from "./saved-point.ts";
+import type { PiSavedPointRecheck } from "./saved-point.ts";
 
 export interface ReviewPointProof {
 	readonly point: ReviewSavedPoint;
 	readonly ancestors: Iterable<ReviewAncestryPoint>;
-	readonly recheck: () => undefined;
+	readonly recheck: PiSavedPointRecheck;
 }
 
 export function canSelectPointDirectly(entry: ReadonlyDeep<SessionEntry> | undefined): boolean {
@@ -119,13 +120,14 @@ export class PiReviewSavedPoints {
 
 	async observe(
 		signal: Readonly<AbortSignal>,
-		selected?: Pick<PiProjectedBinding, "entryId" | "reference">,
+		selection?: Pick<PiProjectedBinding, "entryId" | "reference"> | { readonly receipt: ReviewAncestryPoint },
 		observationSignal?: Readonly<AbortSignal>,
 	): Promise<ReviewPointProof> {
 		this.pin();
 		if (!this.#file) {
 			throw new ReviewSavedPointUnavailableError(this.#failure ? { cause: this.#failure } : undefined);
 		}
+		const selected = selection && "entryId" in selection ? selection : undefined;
 		const saved: { proof?: ReviewPointProof } = {};
 		try {
 			await observePiSavedPoint(this.#active, this.#io, {
@@ -133,6 +135,7 @@ export class PiReviewSavedPoints {
 				...(observationSignal === undefined ? {} : { observationSignal }),
 				expectedFile: this.#file,
 				cache: this.#cache,
+				...(selection && "receipt" in selection ? { feedbackOrigin: selection.receipt } : {}),
 				...(selected
 					? {
 							expectedCustomEntry: {
@@ -146,9 +149,9 @@ export class PiReviewSavedPoints {
 					saved.proof = {
 						point: { file, point },
 						ancestors: selected ? bindingAncestors(ancestors, selected.entryId) : ancestors,
-						recheck: (): undefined => {
+						recheck: (feedback): undefined => {
 							try {
-								recheck();
+								recheck(feedback);
 							} catch (error) {
 								throw savedPointFailure(error);
 							}

@@ -9,7 +9,13 @@ import { showSource } from "./source-view.ts";
 import { ViewerActions } from "./viewer-actions.ts";
 import { createViewerAddSubmission } from "./viewer-add-submission.ts";
 import { ViewerAutosave } from "./viewer-autosave.ts";
-import { decodeCommentReply, decodeDraftReply, decodeEarlierDraftReply, record } from "./viewer-comment-reply.ts";
+import {
+	decodeCommentReply,
+	decodeDraftReply,
+	decodeEarlierDraftReply,
+	decodeFeedbackReply,
+	record,
+} from "./viewer-comment-reply.ts";
 import type { CommentPage, SelectedReply } from "./viewer-comment-reply.ts";
 import { createCommentRevision } from "./viewer-comment-revision.ts";
 import { data, element } from "./viewer-dom.ts";
@@ -17,20 +23,25 @@ import type { DraftContent } from "./viewer-draft.ts";
 import { createViewerEarlierPins } from "./viewer-earlier-pins.ts";
 import { createElementPicker } from "./viewer-element-picker.ts";
 import type { FrameInput, Placement, RestoreFocus } from "./viewer-element-picker.ts";
+import { createFeedbackControls } from "./viewer-feedback-controls.ts";
+import type { FeedbackOutcome, FeedbackReply, FeedbackRequest } from "./viewer-feedback.ts";
 import { createViewerPairing } from "./viewer-pairing.ts";
 import { ViewerPinPages } from "./viewer-pin-pages.ts";
 import type { SelectedText } from "./viewer-quote.ts";
 
 type Request = ViewerCommentInput<string, string, string, SelectedText>;
 type WireRequest = Request | ViewerDraftInput<string, string, SelectedText> | ViewerEarlierDraftInput;
-type SelectedRequest = Exclude<Request, { readonly action: "earlier" | "place" | "original" }>;
+type SelectedRequest = Exclude<
+	Request,
+	{ readonly action: "earlier" | "place" | "original" | FeedbackRequest["action"] }
+>;
 type Authority =
 	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
 	| {
 			readonly kind: "paired";
 			readonly page: CommentPage;
 			readonly older: boolean;
-			readonly freshness: "current" | "stale";
+			readonly freshness: "current" | "stale" | "released";
 	  }
 	| { readonly kind: "uncertain"; readonly page: CommentPage | undefined; readonly older: boolean };
 type Selection =
@@ -104,7 +115,10 @@ async function request(endpoint: string, input: WireRequest, signal: Readonly<Ab
 	try {
 		const fields = new URLSearchParams();
 		for (const [key, value] of Object.entries(await encodeRequest(input))) {
-			fields.set(key, String(value));
+			fields.set(
+				key,
+				key === "annotationIds" && input.action === "send" ? input.annotationIds.join(",") : String(value),
+			);
 		}
 		const response = await fetch(endpoint, {
 			method: "POST",
@@ -273,6 +287,17 @@ function reviewComments() {
 		},
 	});
 
+	const feedback = createFeedbackControls({
+		page: () => (authority.kind === "paired" && authority.freshness === "current" ? authority.page : undefined),
+		send: (input, receive) => {
+			void submitFeedback(input, receive);
+		},
+		interrupt: () => {
+			actions.cancel()?.abort();
+		},
+		finish: finishFeedback,
+	});
+
 	const discard = element("#discard-draft", HTMLButtonElement);
 	const retryDraft = element("#retry-draft", HTMLButtonElement);
 	const draftStatus = element("#draft-status", HTMLElement);
@@ -401,12 +426,14 @@ function reviewComments() {
 		const { state } = editor;
 		switch (state.kind) {
 			case "clean": {
-				return editor.saved ? "Draft saved privately." : "";
+				if (!editor.saved) {
+					return "";
+				}
+				return editor.content.userComment === ""
+					? "The saved draft remains until you choose Discard draft."
+					: "Draft saved privately.";
 			}
 			case "dirty": {
-				if (editor.content.userComment === "") {
-					return editor.saved ? "The saved draft remains until you choose Discard draft." : "";
-				}
 				if (editor.content.target.kind === "lost") {
 					return "Choose a target to save your edits.";
 				}
@@ -676,7 +703,7 @@ function reviewComments() {
 		text.disabled = authority.page === undefined && authority.kind !== "changed" && text.value.length === 0;
 		const picking = picker?.picking() === true;
 		text.readOnly = authority.kind !== "paired" || busy() || picking || pendingAdd !== undefined || draftPending;
-		const stale = authority.kind === "paired" && authority.freshness === "stale";
+		const stale = authority.kind === "paired" && authority.freshness !== "current";
 		retryComments.hidden = !stale;
 		retryComments.disabled = busy();
 		add.disabled = busy(
@@ -691,8 +718,10 @@ function reviewComments() {
 				(selection.kind === "lost" && !pendingAdd) ||
 				(Boolean(selection.point ?? pendingAdd?.pin) && picker?.visible() !== true),
 		);
+		const locked = busy(stale || authority.kind !== "paired" || picking || recovery !== "editable");
+		feedback.sync(locked, drafts.feedbackState);
 		for (const button of list.querySelectorAll<HTMLButtonElement>("button[data-revision]")) {
-			button.disabled = busy(stale || authority.kind !== "paired" || picking || recovery !== "editable");
+			button.disabled = locked;
 		}
 		const pinsSuspended = closing || authority.kind === "uncertain";
 		if (picker) {
@@ -794,15 +823,78 @@ function reviewComments() {
 		}
 	}
 
+	async function submitFeedback(input: FeedbackRequest, receive: (reply?: FeedbackReply) => void) {
+		const controller = new AbortController();
+		if (
+			authority.kind !== "paired" ||
+			authority.page.capability !== input.capability ||
+			authority.freshness !== "current" ||
+			!actions.begin(input.action, controller)
+		) {
+			receive();
+			return;
+		}
+		syncControls();
+		const raw = await request(endpoint, input, controller.signal);
+		if (!actions.finish(controller)) {
+			return;
+		}
+		receive(decodeFeedbackReply(raw));
+		syncControls();
+	}
+
+	const staleFeedback = "Comments changed. Refresh comments and make a new selection.";
+	const deliveryUnknown =
+		"Could not confirm delivery. Reopen the artefact from Pi, pair again and choose Check delivery in Comments. If Pi confirms the message is missing, the comments become private again.";
+
+	const releasedFeedback = "Pi found no delivery. The comments are private again.";
+
+	function finishFeedback(outcome: FeedbackOutcome) {
+		if (outcome === "released" && authority.kind === "paired") {
+			authority = { ...authority, freshness: "released" } as const;
+			notice.textContent = `${releasedFeedback} Refreshing comments…`;
+			read(undefined, true);
+			return;
+		}
+		if (outcome === "stale" && authority.kind === "paired") {
+			authority = { ...authority, freshness: "stale" } as const;
+			notice.textContent = staleFeedback;
+			syncControls();
+			retryComments.focus();
+			return;
+		}
+		if (outcome === "binding-changed") {
+			endChangedBinding();
+		} else {
+			hideReview();
+			const messages = {
+				sent: "Comments sent to Pi. Pair again to continue reviewing.",
+				confirmed: "Pi confirmed the earlier delivery to the original branch. Pair again to continue reviewing.",
+				pending: deliveryUnknown,
+				released: releasedFeedback,
+				unknown: deliveryUnknown,
+				stale: staleFeedback,
+			};
+			notice.textContent = messages[outcome];
+		}
+		syncControls();
+		notice.focus();
+	}
+
 	function showPage(result: CommentPage, fromCursor = false) {
+		feedback.replace(result);
 		authority =
 			authority.kind === "uncertain"
 				? { kind: "uncertain", page: result, older: fromCursor }
 				: { kind: "paired", page: result, older: fromCursor, freshness: "current" };
 		const placements: Placement[] = [];
-		const items = result.comments.map((row) => {
+		const items = result.comments.map((row, index) => {
 			const item = document.createElement("li");
 			item.textContent = row.comment;
+			const control = result.canSend ? feedback.control(row, index) : undefined;
+			if (control && !row.feedback) {
+				item.append(control);
+			}
 			if (row.kind === "quote") {
 				const passage = document.createElement("blockquote");
 				passage.dir = "auto";
@@ -821,10 +913,14 @@ function reviewComments() {
 					item.append(locate);
 				}
 			}
-			if (row.kind === "pin" && row.point && pinPages) {
+			if (row.kind === "pin" && row.locatable && pinPages) {
 				placements.push(pinPages.control(item, row.annotationId, row.point));
 			}
-			item.append(revision.controls(result, row));
+			if (!row.feedback) {
+				item.append(revision.controls(result, row));
+			} else if (control) {
+				item.append(control);
+			}
 			return item;
 		});
 		const replaceEntries = () => {
@@ -846,6 +942,10 @@ function reviewComments() {
 	};
 
 	function clearReview(restoreFocus: RestoreFocus = true) {
+		if (feedback.pending) {
+			actions.cancel()?.abort();
+		}
+		feedback.replace();
 		revision.endReview();
 		drafts.stop();
 		resetPairingOrigin();
@@ -860,7 +960,12 @@ function reviewComments() {
 	}
 
 	function endExpiredReview(restoreFocus?: RestoreFocus) {
+		const { pending } = feedback;
 		clearReview(restoreFocus);
+		if (pending) {
+			notice.textContent = deliveryUnknown;
+			return notice;
+		}
 		notice.textContent = withReloadWarning(
 			`Review ended. Choose ${openLabel} to pair again.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`,
 		);
@@ -868,8 +973,13 @@ function reviewComments() {
 	}
 
 	function endChangedBinding(restoreFocus?: RestoreFocus) {
+		const { pending } = feedback;
 		clearReview(restoreFocus);
 		authority = { kind: "changed" };
+		if (pending) {
+			notice.textContent = deliveryUnknown;
+			return notice;
+		}
 		if (submission.attempt) {
 			composer.hidden = false;
 		}
@@ -934,23 +1044,28 @@ function reviewComments() {
 	const readFailed = "Could not read comments. Try again.";
 
 	function read(cursor: string | undefined, moveFocus: boolean) {
-		if (revision.active || actions.current || !authority.page || submission.state.kind === "retry") {
+		if (revision.active || feedback.active || actions.current || !authority.page || submission.state.kind === "retry") {
 			return;
 		}
 		const fields =
 			cursor === undefined
 				? { capability: authority.page.capability }
 				: { capability: authority.page.capability, cursor };
+		const released = authority.kind === "paired" && authority.freshness === "released";
 		void act({ action: "read", ...fields }, (result): HTMLElement | undefined => {
 			if (result?.kind === "error" && result.reason === "unavailable") {
 				return endExpiredReview();
 			}
 			if (result?.kind !== "page") {
-				notice.textContent = readFailed;
+				notice.textContent = released ? `${releasedFeedback} Refresh comments to see them.` : readFailed;
 				return retryComments.hidden === false ? retryComments : undefined;
 			}
 			showPage(result, cursor !== undefined && result.newest !== true);
-			if (notice.textContent === readFailed) {
+			if (released) {
+				notice.textContent = `${releasedFeedback} Select comments again to send them.`;
+				return notice;
+			}
+			if (notice.textContent === readFailed || notice.textContent === staleFeedback) {
 				notice.textContent = "";
 			}
 			if (result.newest === true) {

@@ -43,6 +43,11 @@ function operationId(last: string) {
 	assert.ok(parsed.ok);
 	return parsed.value;
 }
+function feedbackBatchId(last: string) {
+	const parsed = parseIdentifier("batch", `batch_12345678-1234-4234-8234-123456789ab${last}`);
+	assert.ok(parsed.ok);
+	return parsed.value;
+}
 const operation = operationId("c");
 const nextOperation = operationId("d");
 const unavailable = { kind: "error", reason: "unavailable" };
@@ -198,6 +203,8 @@ function fixture(
 	const readDraft = vi.fn<Session["read"]>();
 	const earlierDraft = vi.fn<Session["earlierDraft"]>();
 	const mutateDraft = vi.fn<Session["mutate"]>();
+	const feedback = vi.fn<Session["feedback"]>();
+	const recipient = { canSend: false };
 	const replay = vi.fn<Session["replayDocument"]>();
 	const read = vi.fn<Session["documentAnnotations"]>(async (_input, authority, present) => {
 		await Promise.resolve();
@@ -222,6 +229,9 @@ function fixture(
 			: {
 					requireDelivery,
 					canSaveDrafts: true,
+					get canSend() {
+						return recipient.canSend;
+					},
 					viewerDraftSelection: {
 						owner: "0".repeat(64),
 						ref: allocation.ref,
@@ -232,6 +242,7 @@ function fixture(
 					mutate: mutateDraft,
 					withAnnotationPairingBinding: pairingBinding,
 					documentAnnotations: read,
+					feedback,
 					...(annotations === undefined ? {} : { earlierDocumentPins: annotations }),
 					replayDocument: replay,
 					reviseDocument: vi.fn<Session["reviseDocument"]>(),
@@ -290,6 +301,8 @@ function fixture(
 		readDraft,
 		earlierDraft,
 		mutateDraft,
+		recipient,
+		feedback,
 		replay,
 		submit,
 		requireDelivery,
@@ -518,6 +531,326 @@ function blockedAdmission() {
 	});
 	return { review, responses, opening: opening.promise, cancelled: cancelled.promise, release: release.resolve };
 }
+
+describe("viewer feedback", () => {
+	const first = reviewAnnotationId("fixture", operation);
+	const second = reviewAnnotationId("fixture", nextOperation);
+	const reserved = reviewAnnotationId("fixture", operationId("e"));
+	const delivered = reviewAnnotationId("fixture", operationId("f"));
+	const batchId = feedbackBatchId("c");
+	const pending = { batchId: feedbackBatchId("f"), status: "pending" } as const;
+	const sent = { batchId: feedbackBatchId("e"), status: "sent" } as const;
+	const send = { action: "send", operation, capability, revision: "4", annotationIds: [second, first].join(",") };
+	const check = { action: "check-send", capability, batchId: pending.batchId };
+	const retry = { ...check, action: "retry-send" };
+	const released = { status: "released" } as const;
+	const stale = { kind: "error", reason: "stale" };
+	const conflict = { kind: "error", reason: "conflict" };
+
+	function feedbackReview(deliver?: Delivery) {
+		const review = fixture(deliver);
+		review.recipient.canSend = true;
+		const annotation = { kind: "document", ref: allocation.ref, submittedFrom: "trusted-shell" } as const;
+		const page = {
+			revision: 4,
+			items: [
+				{ ...annotation, id: first, userComment: "First" },
+				{ ...annotation, id: second, userComment: "Second" },
+				{ ...annotation, id: reserved, userComment: "Reserved", feedback: pending },
+				{ ...annotation, id: delivered, userComment: "Sent", feedback: sent },
+			],
+		} as const;
+		review.read.mockImplementation((_input, authority, present) => {
+			authority.requireCurrent();
+			present(page);
+			return Promise.resolve(page);
+		});
+		return {
+			...review,
+			async pair() {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				return review.post({ action: "pair", ticket });
+			},
+		};
+	}
+
+	it("reports the feedback batch for each selected comment", async () => {
+		const review = feedbackReview();
+		try {
+			await expect(review.pair()).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation,
+				canSend: true,
+				revision: 4,
+				comments: [
+					{ kind: "document", annotationId: first, comment: "First" },
+					{ kind: "document", annotationId: second, comment: "Second" },
+					{ kind: "document", annotationId: reserved, comment: "Reserved", feedback: pending },
+					{ kind: "document", annotationId: delivered, comment: "Sent", feedback: sent },
+				],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("refuses a different selection or mutation for the same stale Send", async () => {
+		const review = feedbackReview();
+		try {
+			await review.pair();
+			review.feedback.mockRejectedValueOnce(new ReviewConflictError("revision"));
+			expect({
+				unseen: await review.post({ ...send, annotationIds: reviewAnnotationId("other", operation) }),
+				reserved: await review.post({ ...send, annotationIds: [first, reserved].join(",") }),
+				delivered: await review.post({ ...send, annotationIds: delivered }),
+				old: await review.post({ ...send, revision: "3" }),
+				unissued: await review.post({ ...send, operation: nextOperation }),
+				original: await review.post(send),
+				replay: await review.post(send),
+				changed: await review.post({ ...send, annotationIds: second }),
+				add: await review.post({ action: "add", capability, operation, revision: "4", comment: "Other" }),
+				attempts: review.feedback.mock.calls.map(([input]) => input),
+			}).toStrictEqual({
+				unseen: stale,
+				reserved: stale,
+				delivered: stale,
+				old: stale,
+				unissued: stale,
+				original: stale,
+				replay: stale,
+				changed: conflict,
+				add: conflict,
+				attempts: [{ action: "send", batchId, expectedRevision: 4, annotationIds: [second, first] }],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each(["sent", "pending"] as const)("reports %s after Pi advances the branch and ends pairing", async (status) => {
+		const review = feedbackReview();
+		try {
+			await review.pair();
+			review.feedback.mockImplementationOnce((_input, authority) => {
+				authority.requireCurrent();
+				review.revoke();
+				return Promise.resolve({ status });
+			});
+			await expect(review.post(send)).resolves.toStrictEqual({ kind: "feedback", status });
+			await expect(review.post(send)).resolves.toStrictEqual(unavailable);
+			expect(review.feedback.mock.calls.map(([input]) => input)).toStrictEqual([
+				{ action: "send", batchId, expectedRevision: 4, annotationIds: [second, first] },
+			]);
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("ends pairing on an uncertain delivery without reporting failure or resubmitting", async () => {
+		const review = feedbackReview();
+		try {
+			await review.pair();
+			review.feedback.mockRejectedValueOnce(new Error("Private feedback"));
+			await expect(review.post(send)).resolves.toStrictEqual({ kind: "feedback", status: "pending" });
+			await expect(review.post(send)).resolves.toStrictEqual(unavailable);
+			expect(review.feedback.mock.calls.map(([input]) => input)).toStrictEqual([
+				{ action: "send", batchId, expectedRevision: 4, annotationIds: [second, first] },
+			]);
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("checks the binding before confirming that the comments are private again", async () => {
+		const review = feedbackReview();
+		try {
+			await review.pair();
+			review.feedback.mockResolvedValueOnce(released);
+			review.pairingBinding.mockRejectedValueOnce(new ReviewConflictError("binding"));
+			await expect(review.post(check)).resolves.toStrictEqual({ kind: "error", reason: "binding-changed" });
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("ends pairing after a lost Send response without attempting a second response", async () => {
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = feedbackReview(deliver);
+		try {
+			await review.pair();
+			deliver.mockClear().mockRejectedValueOnce(new Error("Disconnected"));
+			review.feedback.mockResolvedValueOnce({ status: "sent" });
+			await review.post(send);
+			expect(deliver.mock.calls.map(([, response]) => JSON.parse(response.body) as unknown)).toStrictEqual([
+				{ kind: "feedback", status: "sent" },
+			]);
+			await expect(review.post(send)).resolves.toStrictEqual(unavailable);
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("refuses Retry and a queued Send while confirming release of a pending batch", async () => {
+		const connection = new AbortController().signal;
+		const delivery = pauseResponse(transport().deliver, connection);
+		const review = feedbackReview(delivery.deliver);
+		try {
+			await review.pair();
+			review.feedback.mockResolvedValueOnce(released);
+			const checking = review.post(check, connection);
+			await delivery.responding;
+			const early = review.post(retry);
+			const queued = review.post(send);
+			delivery.resume();
+			await expect(Promise.all([checking, early, queued])).resolves.toStrictEqual([
+				{ kind: "feedback", status: "released" },
+				{ kind: "error", reason: "invalid" },
+				stale,
+			]);
+			expect(review.feedback.mock.calls.map(([input]) => input)).toStrictEqual([
+				{ action: "check-send", batchId: pending.batchId },
+			]);
+		} finally {
+			delivery.resume();
+			await review.viewer.close();
+		}
+	});
+
+	it("drains an active Send before acknowledging Close and reports the committed status", async () => {
+		const entered = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let drained = false;
+		const delivery = pairedDrainTransport(() => drained);
+		const review = feedbackReview(delivery.deliver);
+		try {
+			await review.pair();
+			review.feedback.mockImplementationOnce(async (_input, authority) => {
+				authority.requireCurrent();
+				authority.signal.addEventListener(
+					"abort",
+					() => {
+						aborted.resolve();
+					},
+					{ once: true },
+				);
+				entered.resolve();
+				await release.promise;
+				drained = true;
+				return { status: "sent" };
+			});
+			const sending = review.post(send, delivery.reading);
+			await entered.promise;
+			const closing = review.post({ action: "close", capability }, delivery.closing);
+			await aborted.promise;
+			release.resolve();
+			await Promise.all([sending, closing]);
+			expect(delivery.deliveries).toStrictEqual([
+				{ status: 200, reply: { kind: "feedback", status: "sent" }, ioDrained: true },
+				{ status: 200, reply: { kind: "closed" }, ioDrained: true },
+			]);
+		} finally {
+			release.resolve();
+			await review.viewer.close();
+		}
+	});
+
+	it.each(["sent", "pending"] as const)("ends pairing when Check reports %s", async (status) => {
+		const review = feedbackReview();
+		try {
+			await review.pair();
+			review.feedback.mockResolvedValueOnce({ status });
+			expect({
+				unknown: await review.post({ ...check, batchId }),
+				sent: await review.post({ ...check, batchId: sent.batchId }),
+				forged: await review.post({ ...check, capability: replacementCapability }),
+				checked: await review.post(check),
+				replayed: await review.post(check),
+				attempts: review.feedback.mock.calls.map(([input]) => input),
+			}).toStrictEqual({
+				unknown: stale,
+				sent: stale,
+				forged: unavailable,
+				checked: { kind: "feedback", status },
+				replayed: unavailable,
+				attempts: [{ action: "check-send", batchId: pending.batchId }],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([true, false])(
+		"requires a new page and explicit selection after release with delivery %j",
+		async (deliveredReply) => {
+			const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+			const review = feedbackReview(deliver);
+			try {
+				await review.pair();
+				review.feedback.mockResolvedValueOnce(released).mockResolvedValueOnce({ status: "sent" });
+				deliver.mockResolvedValueOnce(deliveredReply);
+				await expect(review.post(check)).resolves.toStrictEqual({ kind: "feedback", status: "released" });
+				expect({
+					retry: await review.post(retry),
+					repeat: await review.post(check),
+					previous: await review.post(send),
+					forged: await review.post({ ...send, operation: nextOperation }),
+					attempts: review.feedback.mock.calls.map(([input]) => input),
+				}).toStrictEqual({
+					retry: { kind: "error", reason: "invalid" },
+					repeat: stale,
+					previous: stale,
+					forged: stale,
+					attempts: [{ action: "check-send", batchId: pending.batchId }],
+				});
+
+				const page = {
+					revision: 4,
+					items: [
+						{
+							kind: "document",
+							ref: allocation.ref,
+							submittedFrom: "trusted-shell",
+							id: reserved,
+							userComment: "Reserved",
+						},
+					],
+				} as const;
+				review.read.mockImplementationOnce((_input, authority, present) => {
+					authority.requireCurrent();
+					present(page);
+					return Promise.resolve(page);
+				});
+				await expect(review.post({ action: "read", capability })).resolves.toStrictEqual({
+					kind: "page",
+					capability,
+					operation: nextOperation,
+					canSend: true,
+					revision: 4,
+					comments: [{ kind: "document", annotationId: reserved, comment: "Reserved" }],
+				});
+				expect({
+					expired: await review.post({ ...send, annotationIds: reserved }),
+					offPage: await review.post({ ...send, operation: nextOperation }),
+					fresh: await review.post({ ...send, operation: nextOperation, annotationIds: reserved }),
+					attempts: review.feedback.mock.calls.map(([input]) => input),
+				}).toStrictEqual({
+					expired: stale,
+					offPage: stale,
+					fresh: { kind: "feedback", status: "sent" },
+					attempts: [
+						{ action: "check-send", batchId: pending.batchId },
+						{ action: "send", batchId: feedbackBatchId("d"), expectedRevision: 4, annotationIds: [reserved] },
+					],
+				});
+			} finally {
+				await review.viewer.close();
+			}
+		},
+	);
+});
 
 describe("viewer comments", () => {
 	it("bounds outstanding Close acknowledgements without refusing a prepared tab's withdrawal", async () => {
@@ -1123,6 +1456,7 @@ describe("viewer comments", () => {
 		assert.ok(checked.ok);
 		const annotationId = reviewAnnotationId("fixture", nextOperation);
 		const pinId = reviewAnnotationId("fixture", operationId("e"));
+		const point = { nodeId: "1".repeat(64), position: { x: 0.25, y: 1 } };
 		const annotation = {
 			ref: { artefactId: checked.value, version: 1 },
 			submittedFrom: "trusted-shell" as const,
@@ -1141,7 +1475,13 @@ describe("viewer comments", () => {
 					...annotation,
 					id: pinId,
 					kind: "pin",
-					pin: { kind: "pin", structure: "f".repeat(64), nodeId: "1".repeat(64), position: { x: 0.25, y: 1 } },
+					pin: {
+						kind: "pin",
+						structure: "f".repeat(64),
+						...point,
+						authorId: { text: "chart", digest: "a".repeat(64), unique: true },
+						context: totalContext,
+					},
 				},
 			],
 			revision: 3,
@@ -1162,7 +1502,15 @@ describe("viewer comments", () => {
 				comments: [
 					{ kind: "document", annotationId: reviewAnnotationId("fixture", operation), comment: "Check this" },
 					{ kind: "quote", annotationId, comment: "Check this", start: 4, end: 6, exact: "🌍" },
-					{ kind: "pin", annotationId: pinId, comment: "Check this" },
+					{
+						kind: "pin",
+						annotationId: pinId,
+						comment: "Check this",
+						point,
+						locatable: false,
+						elementId: "chart",
+						context: "Total",
+					},
 				],
 			});
 		} finally {
@@ -1226,7 +1574,12 @@ describe("viewer comments", () => {
 			kind: "pin" as const,
 			userComment: "Equal comments",
 			submittedFrom: "trusted-shell" as const,
-			pin: { kind: "pin" as const, structure: "f".repeat(64), ...point },
+			pin: {
+				kind: "pin" as const,
+				structure: "f".repeat(64),
+				...point,
+				authorId: { text: "shared", digest: "d".repeat(64), unique: false },
+			},
 		}));
 		try {
 			await review.start();
@@ -1249,8 +1602,8 @@ describe("viewer comments", () => {
 				revision: 2,
 			};
 			const comments = [
-				{ kind: "pin", annotationId: first, comment: "Equal comments", point },
-				{ kind: "pin", annotationId: second, comment: "Equal comments", point },
+				{ kind: "pin", annotationId: first, comment: "Equal comments", point, locatable: true },
+				{ kind: "pin", annotationId: second, comment: "Equal comments", point, locatable: true },
 			];
 			await expect(readPage(items)).resolves.toStrictEqual({ ...expected, comments });
 			await expect(readPage(items.toReversed())).resolves.toStrictEqual({

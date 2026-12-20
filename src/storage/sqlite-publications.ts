@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
 	ArtefactId,
+	BatchId,
 	BindingId,
 	BindingSnapshot,
 	DraftId,
@@ -43,6 +44,7 @@ import {
 } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
+import type { FeedbackSelection } from "../domain/feedback.ts";
 import { arrayValues, InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
@@ -515,6 +517,39 @@ export class SqlitePublications {
 			const saved = this.#reviews.savePinPlacement(change);
 			requireAuthority();
 			return saved;
+		});
+	}
+
+	feedback(scopeId: string, batchId: BatchId) {
+		return this.#transaction("read", () => this.#reviews.feedback(scopeId, batchId));
+	}
+
+	freezeFeedback(selection: FeedbackSelection, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const frozen = this.#reviews.freezeFeedback(selection);
+			requireAuthority();
+			return frozen;
+		});
+	}
+
+	deliverFeedback(
+		receipt: { readonly scopeId: string; readonly batchId: BatchId; readonly entryId: string },
+		requireAuthority: () => void,
+	) {
+		return this.#transaction("publish", () => {
+			const delivered = this.#reviews.deliverFeedback(receipt.scopeId, receipt.batchId, receipt.entryId);
+			requireAuthority();
+			return delivered;
+		});
+	}
+
+	releaseFeedback(
+		request: { readonly scopeId: string; readonly batchId: BatchId },
+		requireAuthority: () => void,
+	): void {
+		this.#transaction("publish", () => {
+			this.#reviews.releaseFeedback(request.scopeId, request.batchId);
+			requireAuthority();
 		});
 	}
 

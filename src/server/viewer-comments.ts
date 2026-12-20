@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
+import { parseIdentifier } from "../api/identifiers.ts";
 import type { AnnotationId, Generation, OperationId, VersionRef } from "../api/types.ts";
 import type { OriginalAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type {
@@ -25,6 +26,7 @@ import type {
 	ViewerEarlierDraftReply,
 	ViewerTemporaryDraftReply,
 } from "../protocol/viewer-comments.ts";
+import type { FeedbackRequest, FeedbackResult } from "../service/annotation-feedback.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
 import type {
 	DocumentAnnotationPage,
@@ -45,6 +47,8 @@ import { formLength, reviewConflict, revisionConflict } from "./review-form-inpu
 import { viewerCommentBodyLimit, viewerCommentInput } from "./viewer-comment-input.ts";
 
 interface ViewerAnnotationSession {
+	readonly feedback: (input: unknown, authority: DraftRequestAuthority) => Promise<FeedbackResult>;
+	readonly canSend: boolean;
 	readonly canSaveDrafts: boolean;
 	readonly viewerDraftSelection: {
 		readonly owner: string;
@@ -114,18 +118,27 @@ export interface ViewerCommentHost extends Pick<LocalApprovalHost, "monotonicNow
 
 type DocumentSubmission = SubmitDocumentAnnotationInput | ReviseDocumentAnnotationInput;
 
+interface DeliveredPage {
+	readonly revision: number;
+	readonly annotations: ReadonlyMap<AnnotationId, ViewerCommentRow["feedback"]>;
+}
+
 interface IssuedOperation {
 	readonly owner: string;
 	readonly id: OperationId;
 	readonly firstRevision: number;
 	latestRevision: number;
-	delivered?: { readonly revision: number; readonly annotations: readonly AnnotationId[] };
-	submission?: { readonly input: DocumentSubmission; outcome: "unknown" | "stale" };
+	delivered?: DeliveredPage;
+	submission?: {
+		readonly input: DocumentSubmission | Extract<FeedbackRequest, { readonly action: "send" }>;
+		outcome: "unknown" | "stale";
+	};
 }
 
 type Input =
 	| NonNullable<ReturnType<typeof viewerCommentInput>>
 	| { readonly action: "rendition"; readonly ticket: string; readonly origin: string };
+type FeedbackInput = Extract<Input, { readonly action: "send" | "check-send" }>;
 type SubmissionInput = Extract<Input, { readonly action: "add" | "edit" | "delete" }>;
 type AdmittedInput = Exclude<Input, { readonly action: "prepare" | "start" }>;
 type CloseInput = Extract<Input, { readonly action: "close" }>;
@@ -173,6 +186,34 @@ function isDraftRequest(input: AdmittedInput): input is ViewerDraftInput | Viewe
 		input.action === "save-draft" ||
 		input.action === "discard-draft"
 	);
+}
+
+function pageFeedback(
+	input: FeedbackInput,
+	operation: OperationId,
+	page: Readonly<DeliveredPage>,
+): FeedbackRequest | undefined {
+	if (input.action === "check-send") {
+		const pending = page.annotations
+			.values()
+			.some((feedback) => feedback?.status === "pending" && feedback.batchId === input.batchId);
+		return pending ? { action: input.action, batchId: input.batchId } : undefined;
+	}
+	const batch = parseIdentifier("batch", operation.replace("operation_", "batch_"));
+	if (
+		!batch.ok ||
+		input.operation !== operation ||
+		input.revision !== page.revision ||
+		input.annotationIds.some((id) => !page.annotations.has(id) || page.annotations.get(id) !== undefined)
+	) {
+		return undefined;
+	}
+	return {
+		action: input.action,
+		batchId: batch.value,
+		expectedRevision: input.revision,
+		annotationIds: input.annotationIds,
+	};
 }
 
 function draftTarget(input: Extract<Input, { readonly action: "add" | "save-draft" }>): DraftTarget {
@@ -1003,6 +1044,10 @@ class PairedViewerComments {
 			await this.#draft(exchange, session, input, authority);
 			return;
 		}
+		if (input.action === "send" || input.action === "check-send") {
+			await this.#feedback(exchange, session, input, authority);
+			return;
+		}
 		if (input.action === "add" || input.action === "edit" || input.action === "delete") {
 			const response = await this.#submit(session, input, authority);
 			if (response !== undefined) {
@@ -1314,6 +1359,78 @@ class PairedViewerComments {
 		await (delivery ?? exchange.respond(unavailable, authority.signal));
 	}
 
+	async #feedback(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		input: FeedbackInput,
+		authority: DraftRequestAuthority,
+	): Promise<void> {
+		if (!session.canSend) {
+			await exchange.respond(unavailable, authority.signal);
+			return;
+		}
+		const operation = this.#operation;
+		const page = operation?.delivered;
+		if (
+			!operation ||
+			!page ||
+			operation.owner !== session.viewerDraftSelection.owner ||
+			page.revision !== operation.latestRevision
+		) {
+			await exchange.respond(stale, authority.signal);
+			return;
+		}
+
+		const request = pageFeedback(input, operation.id, page);
+		if (request === undefined) {
+			await exchange.respond(stale, authority.signal);
+			return;
+		}
+		if (request.action === "send") {
+			operation.submission ??= { input: request, outcome: "unknown" };
+			if (!isDeepStrictEqual(operation.submission.input, request)) {
+				await exchange.respond(conflict, authority.signal);
+				return;
+			}
+			if (operation.submission.outcome === "stale") {
+				await exchange.respond(stale, authority.signal);
+				return;
+			}
+		}
+
+		let result: FeedbackResult = { status: "pending" };
+		try {
+			result = await session.feedback(request, authority);
+		} catch (error) {
+			if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
+				throw error;
+			}
+			if (revisionConflict(error) || reviewConflict(error, "operation")) {
+				if (input.action === "send" && operation.submission !== undefined) {
+					operation.submission.outcome = "stale";
+				}
+				await exchange.respond(revisionConflict(error) ? stale : conflict, authority.signal);
+				return;
+			}
+		}
+
+		if (result.status === "released" && request.action === "check-send") {
+			this.#operation = undefined;
+			await this.#deliverBound(exchange, session, authority, () =>
+				jsonReply(200, { kind: "feedback", status: "released" }),
+			);
+			return;
+		}
+
+		// Sending advances the Pi branch. Only the status can go back without a fresh pairing.
+		this.#lastTabClosed = true;
+		this.stop();
+		if (!exchange.disconnected.aborted) {
+			const status = result.status === "sent" ? "sent" : "pending";
+			await Promise.try(() => exchange.respond(jsonReply(200, { kind: "feedback", status }))).catch(() => false);
+		}
+	}
+
 	#submission(input: SubmissionInput): DocumentSubmission | undefined {
 		const identity = { operationId: input.operation, expectedRevision: input.revision };
 		if (input.action === "delete") {
@@ -1365,7 +1482,7 @@ class PairedViewerComments {
 			}
 			if (
 				operation.delivered?.revision !== input.revision ||
-				!operation.delivered.annotations.includes(input.annotationId)
+				!operation.delivered.annotations.has(input.annotationId)
 			) {
 				return stale;
 			}
@@ -1432,7 +1549,7 @@ class PairedViewerComments {
 			) {
 				this.#operation.delivered = {
 					revision: reply.revision,
-					annotations: reply.comments.map(({ annotationId }) => annotationId),
+					annotations: new Map(reply.comments.map(({ annotationId, feedback }) => [annotationId, feedback])),
 				};
 			}
 		};
@@ -1456,14 +1573,22 @@ class PairedViewerComments {
 				latestRevision: page.revision,
 			};
 			this.#operation.latestRevision = Math.max(this.#operation.latestRevision, page.revision);
-			const comments = page.items.map(({ kind, id, userComment, pin, quote }): ViewerCommentRow => {
-				const row = { annotationId: id, comment: userComment };
+			const comments = page.items.map(({ kind, id, userComment, pin, quote, feedback }): ViewerCommentRow => {
+				const row = { annotationId: id, comment: userComment, ...(feedback === undefined ? {} : { feedback }) };
 				if (kind === "quote") {
 					const { start, exact } = quote;
 					return { ...row, kind, start, end: start + exact.length, exact };
 				}
-				if (kind === "pin" && this.#content.targets?.has(pin.nodeId) === true) {
-					return { ...row, kind, point: { nodeId: pin.nodeId, position: pin.position } };
+				if (kind === "pin") {
+					const { nodeId, position, authorId, context } = pin;
+					return {
+						...row,
+						kind,
+						point: { nodeId, position: { x: position.x, y: position.y } },
+						locatable: this.#content.targets?.has(nodeId) === true,
+						...(authorId?.unique === true ? { elementId: authorId.text } : {}),
+						...(context === undefined ? {} : { context: context.text }),
+					};
 				}
 				return { ...row, kind };
 			});
@@ -1472,6 +1597,7 @@ class PairedViewerComments {
 				capability: this.#pairing.decision,
 				operation: this.#operation.id,
 				revision: page.revision,
+				...(session.canSend ? { canSend: true } : {}),
 				comments,
 				...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
 				...(saved ? { saved: true } : {}),

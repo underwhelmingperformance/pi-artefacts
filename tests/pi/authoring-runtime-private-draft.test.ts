@@ -8,7 +8,7 @@ import pMap from "p-map";
 import type { ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { newOperationId } from "../../src/api/identifiers.ts";
+import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type {
 	DraftRequestAuthority,
 	ExactReviewDraftSelection,
@@ -83,12 +83,12 @@ async function nativeHost({
 	return { fixture, session: fixture.runtime.session };
 }
 
-async function publish(fixture: ReadonlyDeep<Host>) {
+async function publish(fixture: ReadonlyDeep<Host>, feedback: "pi" | "consumer" = "consumer") {
 	const manager = fixture.runtime.session.sessionManager;
 	manager.appendMessage({ role: "user", content: "Original conversation", timestamp: 1 });
 	const client = fixture.active().connect("private-draft-test");
 	const { binding } = await client.create(
-		{ format: "html", title: "Draft target", description: "Native draft fixture", feedback: "consumer" },
+		{ format: "html", title: "Draft target", description: "Native draft fixture", feedback },
 		{ operationId: newOperationId() },
 	);
 	const result = await client.publish(
@@ -439,6 +439,50 @@ async function assertAnnotationRoundTrip(
 
 describe("whole-document annotations", () => {
 	afterEach(closeHosts);
+
+	it.each(["pi", "consumer"] as const)(
+		"respects the %s recipient when sharing a private comment",
+		async (recipient) => {
+			const fixture = await host();
+			const { selection, manager, file } = await publish(fixture, recipient);
+			const review = await admit(fixture, selection);
+			const input = { operationId: newOperationId(), expectedRevision: 0, userComment: "Revise the heading" };
+			const { annotationId } = await review.submitDocument(input, browserAuthority);
+			assert.ok(annotationId);
+			const parsed = parseIdentifier("batch", "batch_11111111-1111-4111-8111-111111111111");
+			assert.ok(parsed.ok);
+			const batchId = parsed.value;
+			const messages = () =>
+				SessionManager.open(file)
+					.getEntries()
+					.filter((entry) => entry.type === "custom_message")
+					.map((entry) => entry.customType);
+			const originalLeaf = manager.getLeafId();
+			const result = await Promise.allSettled([
+				review.feedback(
+					{ action: "send", batchId, expectedRevision: 1, annotationIds: [annotationId] },
+					browserAuthority,
+				),
+			]);
+			const reopened = await admit(fixture, selection);
+			const page = await reopened.documentAnnotations({}, browserAuthority);
+			const outcomes = {
+				pi: {
+					status: "fulfilled",
+					delivered: ["pi-artefacts:feedback"],
+					advanced: true,
+					feedback: { batchId, status: "sent" },
+				},
+				consumer: { status: "rejected", delivered: [], advanced: false, feedback: undefined },
+			};
+			expect({
+				status: result[0].status,
+				delivered: messages(),
+				advanced: manager.getLeafId() !== originalLeaf,
+				feedback: page.items[0]?.feedback,
+			}).toStrictEqual(outcomes[recipient]);
+		},
+	);
 
 	it("replays a committed Add after its request disconnects without renewing the Pi session", async () => {
 		const fixture = await host();

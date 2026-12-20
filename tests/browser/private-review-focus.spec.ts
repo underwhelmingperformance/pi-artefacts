@@ -19,7 +19,14 @@ function pinPage(value: unknown, comments: readonly string[]) {
 	assert.ok(typeof value === "object" && value !== null && "comments" in value && Array.isArray(value.comments));
 	const rows: readonly unknown[] = value.comments;
 	expect(rows).toStrictEqual(
-		comments.map((comment) => ({ kind: "pin", annotationId: expect.any(String), comment, point: expect.any(Object) })),
+		comments.map((comment) => ({
+			kind: "pin",
+			annotationId: expect.any(String),
+			comment,
+			context: expect.any(String),
+			locatable: true,
+			point: expect.any(Object),
+		})),
 	);
 	return { ...value, comments: rows };
 }

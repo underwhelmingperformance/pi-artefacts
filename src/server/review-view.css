@@ -16,10 +16,12 @@
 	@apply mt-0;
 }
 
+#send-comments,
 #revise-comment {
 	@apply box-border w-[min(30rem,90vw)] rounded-[0.75rem] border border-solid border-divider bg-surface p-5 text-inherit;
 }
 
+#send-comments::backdrop,
 #revise-comment::backdrop {
 	background: color-mix(in srgb, var(--source-fg) 35%, transparent);
 }
@@ -33,12 +35,59 @@
 	@apply text-[0.875rem] text-muted;
 }
 
+#send-comments > div,
 #revise-comment > div {
 	@apply flex flex-wrap justify-end gap-2;
 }
 
+#confirm-send:enabled,
 #confirm-revision:enabled {
 	@apply border-accent bg-accent text-surface;
+}
+
+#send-privacy,
+#check-help,
+#send-restriction,
+#send-status,
+#send-version {
+	@apply my-2 text-[0.875rem] text-muted;
+}
+
+#send-comments ol:not([hidden]) {
+	@apply my-3 max-h-[40dvh] overflow-auto rounded-[0.5rem] bg-subtle p-3 ps-9;
+}
+
+#send-comments li {
+	@apply whitespace-pre-wrap wrap-anywhere;
+}
+
+#send-comments li + li {
+	@apply mt-2 border-t border-solid border-divider pt-2;
+}
+
+#send-comments li p {
+	@apply my-1.5;
+}
+
+#send-comments li strong,
+#send-comments li details {
+	@apply text-[0.875rem] text-muted;
+}
+
+#send-comments li summary {
+	@apply py-1 text-accent;
+}
+
+#send-comments li blockquote {
+	@apply mx-0 my-2 border-s-2 border-solid border-accent bg-surface px-3 py-2;
+}
+
+#submitted-annotations input[type="checkbox"] {
+	@apply absolute start-0.5 top-0.5 m-0 size-5 cursor-pointer accent-accent;
+}
+
+#submitted-annotations .feedback-status {
+	@apply ms-2 inline-block text-[0.875rem] font-[600] text-muted;
 }
 
 .comment-actions {
@@ -97,6 +146,10 @@
 #comments li[data-marker-group] {
 	@apply ps-1.5;
 	border-inline-start: 3px solid var(--source-tag);
+}
+
+#submitted-annotations li:has(input[type="checkbox"]) {
+	@apply relative ps-8;
 }
 
 @media (min-width: 70rem) {

@@ -92,7 +92,13 @@ const dispatch: Dispatch = {
 	reviewSubmissions: (store, query) => store.reviewSubmissions(...query.args),
 	pinPlacements: (store, query) => store.pinPlacements(...query.args),
 	savePinPlacement: (store, query, port) => store.savePinPlacement(query.args[0], mutationAuthority(port)),
+	feedback: (store, query) => store.feedback(...query.args),
+	freezeFeedback: (store, query, port) => store.freezeFeedback(query.args[0], mutationAuthority(port)),
+	deliverFeedback: (store, query, port) => store.deliverFeedback(query.args[0], mutationAuthority(port)),
 	appendReview: (store, query, port) => store.appendReview(query.args[0], mutationAuthority(port)),
+	releaseFeedback: (store, query, port) => {
+		store.releaseFeedback(query.args[0], mutationAuthority(port));
+	},
 	activeUses: (store, query) => store.activeUses(...query.args),
 	pinned: (store, query) => store.pinned(...query.args),
 	pin: (store, query, port) => store.pin(query.args[0], mutationAuthority(port)),

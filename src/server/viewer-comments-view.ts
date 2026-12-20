@@ -60,10 +60,22 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 <div><button type="button" id="cancel-revision">Cancel</button>
 <button type="button" id="confirm-revision"></button></div>
 </dialog>
+<dialog id="send-comments" aria-labelledby="send-heading" aria-describedby="send-version send-status">
+<h2 id="send-heading"></h2>
+<p id="send-version"><bdi>${escapeSource(title)}</bdi> · Version ${version}</p>
+<p id="send-status" role="status"></p>
+<ol aria-label="Comments to send" tabindex="0" hidden></ol>
+<div><button type="button" id="cancel-send">Cancel</button>
+<button type="button" id="confirm-send">Send</button></div>
+</dialog>
 <details id="comments"><summary>Comments</summary>
+<p id="send-privacy" hidden>Comments stay private until you confirm Send. Select comments on this page to share them with the paired Pi conversation.</p>
+<p id="check-help" hidden>Check delivery looks for the original message in Pi. If Pi confirms the message is missing, all comments in that message become private again. You can edit them or select them for a new Send.</p>
 <button type="button" id="retry-comments" hidden>Refresh comments</button>
 <p id="empty-comments" hidden>No comments submitted.</p>
 <ol id="submitted-annotations" aria-label="Submitted annotations" tabindex="-1" hidden></ol>
+<p id="send-restriction" hidden>Wait for your draft to save or resolve any unsaved edits before sending or checking delivery.</p>
+<button type="button" id="send-selected" hidden disabled>Send selected</button>
 <button type="button" id="newest-comments" hidden>Newest comments</button>
 <button type="button" id="older-comments" hidden>Older comments</button>
 ${earlierAvailable ? viewerEarlierPinsMarkup(version) : ""}

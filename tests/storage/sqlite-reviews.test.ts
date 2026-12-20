@@ -7,10 +7,11 @@ import { DatabaseSync } from "node:sqlite";
 
 import { describe, expect, it } from "vitest";
 
-import { newOperationId } from "../../src/api/identifiers.ts";
+import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { SubmittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
 import { exactReviewMutationDigest } from "../../src/domain/exact-review-draft.ts";
 import type { ExactReviewDraftState } from "../../src/domain/exact-review-draft.ts";
+import type { FeedbackRecord, FeedbackSelection } from "../../src/domain/feedback.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { referenceRef } from "../../src/domain/retained-reference.ts";
 import {
@@ -132,6 +133,43 @@ function edited(original: ReviewCommit, userComment: string) {
 	const { submitted } = original;
 	const annotation = { ...submitted.annotation, userComment };
 	return { id: reviewDigest(original), value: { ...original, submitted: { ...submitted, annotation } } };
+}
+
+function batch(uuid: string) {
+	const parsed = parseIdentifier("batch", `batch_${uuid}`);
+	assert.ok(parsed.ok);
+	return parsed.value;
+}
+
+const anotherBatch = batch("22222222-2222-4222-8222-222222222222");
+
+function send(expectedRevision: number, comments: readonly ReviewCommit[]): FeedbackSelection {
+	return {
+		scopeId: documents,
+		batchId: batch("11111111-1111-4111-8111-111111111111"),
+		ref: draft.ref,
+		bindingId: binding.id,
+		bindingGeneration: binding.generation,
+		sessionId: binding.feedback.sessionId,
+		leafId: "leaf",
+		ancestryDigest: reviewDigest("ancestry"),
+		expectedRevision,
+		annotationIds: comments.map((item) => item.operation.annotationId),
+	};
+}
+
+function frozenPair(reviews: SqliteReviews) {
+	const first = change(reviews.head(documents));
+	reviews.append(documents, first);
+	const second = change(reviews.head(documents));
+	reviews.append(documents, second);
+	const selection = send(2, [first, second]);
+	const record = reviews.freezeFeedback(selection);
+	return { first, second, record };
+}
+
+function deliver(reviews: SqliteReviews, record: FeedbackRecord) {
+	return reviews.deliverFeedback(documents, record.selection.batchId, "entry");
 }
 
 describe("review journals in SQLite", () => {
@@ -341,6 +379,104 @@ describe("review journals in SQLite", () => {
 		});
 	});
 
+	it("requires approval for both freezing feedback and recording delivery in the worker", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-feedback-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const storage = decodeStorageIdentity(identity);
+		await using writer = await PublicationConnection.open(directory, storage);
+		await using reader = await PublicationConnection.open(directory, storage);
+		const next = change(await writer.reviewHead(documents));
+		await writer.appendReview({ scopeId: documents, next }, () => {});
+		const selection = send(1, [next]);
+		const frozen = { selection, annotations: [next.submitted] };
+		const receipt = { scopeId: documents, batchId: selection.batchId, entryId: "entry" };
+		const observe = () => reader.feedback(documents, selection.batchId);
+		const denied = new Error("Changed branch");
+		const deny = () => {
+			throw denied;
+		};
+
+		await expect(writer.freezeFeedback(selection, deny)).rejects.toBe(denied);
+		const afterDenial = await observe();
+		const approved = await writer.freezeFeedback(selection, () => {});
+		await expect(writer.deliverFeedback(receipt, deny)).rejects.toBe(denied);
+		expect({ afterDenial, approved, pending: await observe() }).toStrictEqual({
+			afterDenial: undefined,
+			approved: frozen,
+			pending: frozen,
+		});
+
+		const delivered = { ...frozen, entryId: receipt.entryId };
+		expect({
+			receipt: await writer.deliverFeedback(receipt, () => {}),
+			retry: await reader.freezeFeedback(selection, () => {}),
+			saved: await observe(),
+		}).toStrictEqual({ receipt: delivered, retry: delivered, saved: delivered });
+	});
+
+	it("rolls back release of all pending comments when the worker loses authority", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-feedback-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const storage = decodeStorageIdentity(identity);
+		await using writer = await PublicationConnection.open(directory, storage);
+		await using reader = await PublicationConnection.open(directory, storage);
+		const next = change(await writer.reviewHead(documents));
+		await writer.appendReview({ scopeId: documents, next }, () => {});
+		const selection = send(1, [next]);
+		const frozen = await writer.freezeFeedback(selection, () => {});
+		const request = { scopeId: documents, batchId: selection.batchId };
+		const denied = new Error("Changed branch");
+		await expect(
+			writer.releaseFeedback(request, () => {
+				throw denied;
+			}),
+		).rejects.toBe(denied);
+		await expect(reader.feedback(documents, selection.batchId)).resolves.toStrictEqual(frozen);
+		await writer.releaseFeedback(request, () => {});
+		expect({
+			feedback: await reader.feedback(documents, selection.batchId),
+			comments: await reader.reviewSubmissions(documents, { limit: 1 }),
+		}).toStrictEqual({ feedback: undefined, comments: { entries: [entry(next)] } });
+	});
+
+	it("edits and reselects released comments under a fresh batch ID", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { first, second, record } = frozenPair(reviews);
+		const { selection } = record;
+		reviews.releaseFeedback(documents, selection.batchId);
+		database.exec("COMMIT");
+		const reopened = open(database);
+		expect(() => reopened.freezeFeedback(selection)).toThrow(new ReviewConflictError("operation"));
+		expect(() => deliver(reopened, record)).toThrow(new ReviewConflictError("operation"));
+		const update = edit(first, 2);
+		reopened.revise(update);
+		const fresh = { ...send(3, [second, first]), batchId: anotherBatch };
+		const expected = {
+			selection: fresh,
+			annotations: [second.submitted, edited(first, update.userComment).value.submitted],
+		};
+		expect({
+			frozen: reopened.freezeFeedback(fresh),
+			original: reopened.feedback(documents, selection.batchId),
+		}).toStrictEqual({ frozen: expected, original: undefined });
+	});
+
+	it("refuses to release a foreign selection or a delivered batch", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { record } = frozenPair(reviews);
+		const { batchId } = record.selection;
+		expect(() => {
+			reviews.releaseFeedback(draftScope, batchId);
+		}).toThrow(new ReviewConflictError("operation"));
+		const delivered = deliver(reviews, record);
+		expect(() => {
+			reviews.releaseFeedback(documents, batchId);
+		}).toThrow(new ReviewConflictError("operation"));
+		expect(reviews.feedback(documents, batchId)).toStrictEqual(delivered);
+	});
+
 	it("edits a pin without changing the Add receipt, original anchor or placement", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
@@ -410,6 +546,181 @@ describe("review journals in SQLite", () => {
 			deletion,
 			entries: { entries: [] },
 		});
+	});
+
+	it("freezes the selected comments in request order and preserves their original identities", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const first = change(reviews.head(documents), draft, quote);
+		reviews.append(documents, first);
+		const second = change(reviews.head(documents), draft, pin);
+		reviews.append(documents, second);
+		const third = change(reviews.head(documents));
+		reviews.append(documents, third);
+		const update = edit(first, 3);
+		reviews.revise(update);
+		const revised = edited(first, update.userComment);
+		const selection = send(4, [second, first]);
+		const { batchId } = selection;
+		const frozen = { selection, annotations: [second.submitted, revised.value.submitted] };
+		expect(reviews.freezeFeedback(selection)).toStrictEqual(frozen);
+		expect(reviews.submitted(documents, { limit: 3 })).toStrictEqual({
+			entries: [entry(third), { ...entry(second), feedback: { batchId } }, { ...revised, feedback: { batchId } }],
+		});
+		const later = edit(third, 4);
+		reviews.revise(later);
+		database.exec("COMMIT");
+		const reopened = open(database);
+		expect({
+			stored: reopened.feedback(documents, batchId),
+			retry: reopened.freezeFeedback(selection),
+		}).toStrictEqual({ stored: frozen, retry: frozen });
+		const entryId = "entry";
+		reopened.deliverFeedback(documents, batchId, entryId);
+		expect(reopened.submitted(documents, { limit: 3 })).toStrictEqual({
+			entries: [
+				edited(third, later.userComment),
+				{ ...entry(second), feedback: { batchId, entryId } },
+				{ ...revised, feedback: { batchId, entryId } },
+			],
+		});
+	});
+
+	it("records the same entry on a retry and refuses a different receipt", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { record } = frozenPair(reviews);
+		const { selection } = record;
+		const delivered = { ...record, entryId: "entry" };
+		expect(deliver(reviews, record)).toStrictEqual(delivered);
+		database.exec("COMMIT");
+		const reopened = open(database);
+		expect(deliver(reopened, record)).toStrictEqual(delivered);
+		expect(() => reopened.deliverFeedback(documents, selection.batchId, "different")).toThrow(
+			new ReviewConflictError("operation"),
+		);
+		expect(reopened.freezeFeedback(selection)).toStrictEqual(delivered);
+	});
+
+	it.each([
+		{ state: "pending", prepare: (_reviews: SqliteReviews, record: FeedbackRecord) => record },
+		{ state: "sent", prepare: deliver },
+	])("prevents changes to $state feedback", ({ prepare }) => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { first, second, record } = frozenPair(reviews);
+		const expected = prepare(reviews, record);
+		const { selection } = record;
+		expect(() => reviews.revise(edit(first, 2))).toThrow(new ReviewConflictError("revision"));
+		expect(() => reviews.revise({ ...revisionInput(second, 2), action: "delete" })).toThrow(
+			new ReviewConflictError("revision"),
+		);
+		expect(() => reviews.freezeFeedback({ ...selection, batchId: anotherBatch })).toThrow(
+			new ReviewConflictError("revision"),
+		);
+		expect(reviews.feedback(documents, selection.batchId)).toStrictEqual(expected);
+		expect(reviews.feedback(documents, anotherBatch)).toBeUndefined();
+	});
+
+	it.each([
+		{ state: "pending", prepare: (_reviews: SqliteReviews, record: FeedbackRecord) => record },
+		{ state: "sent", prepare: deliver },
+	])("prevents direct removal of a $state batch member", ({ prepare }) => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { record } = frozenPair(reviews);
+		const expected = prepare(reviews, record);
+		expect(() => {
+			database.exec("DELETE FROM review_feedback_member");
+		}).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
+		expect(reviews.feedback(documents, record.selection.batchId)).toStrictEqual(expected);
+	});
+
+	it("refuses changes to the selection order or destination when retrying a batch", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { first, second, record } = frozenPair(reviews);
+		const { selection } = record;
+		expect(() => reviews.freezeFeedback(send(2, [second, first]))).toThrow(new ReviewConflictError("operation"));
+		expect(() => reviews.freezeFeedback({ ...selection, leafId: "elsewhere" })).toThrow(
+			new ReviewConflictError("operation"),
+		);
+		expect(reviews.feedback(documents, selection.batchId)).toStrictEqual(record);
+	});
+
+	it("rolls back the selection and its locks together before approval", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents));
+		reviews.append(documents, original);
+		const selection = send(1, [original]);
+		database.exec("COMMIT; BEGIN IMMEDIATE");
+		reviews.freezeFeedback(selection);
+		database.exec("ROLLBACK");
+		const reopened = open(database);
+		expect(reopened.feedback(documents, selection.batchId)).toBeUndefined();
+		const update = edit(original, 1);
+		reopened.revise(update);
+		expect(reopened.submitted(documents, { limit: 1 })).toStrictEqual({
+			entries: [edited(original, update.userComment)],
+		});
+	});
+
+	it.each([
+		"DELETE FROM review_annotation",
+		"UPDATE review_annotation SET content = json_set(content, '$.userComment', 'changed')",
+		"UPDATE review_feedback SET record = json_set(record, '$.leafId', 'changed')",
+		"UPDATE review_feedback SET entry_id = 'different'",
+		"DELETE FROM review_feedback",
+	])("protects the frozen comments and receipt against %s", (sql) => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { record } = frozenPair(reviews);
+		const delivered = deliver(reviews, record);
+		expect(() => {
+			database.exec(sql);
+		}).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
+		expect(reviews.feedback(documents, record.selection.batchId)).toStrictEqual(delivered);
+	});
+
+	it("rejects the whole selection when a comment is stale, missing, deleted or from another review", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const first = change(reviews.head(documents));
+		reviews.append(documents, first);
+		const second = change(reviews.head(documents));
+		reviews.append(documents, second);
+		const foreign = change(reviews.head(draftScope));
+		reviews.append(draftScope, foreign);
+		const stale = send(2, [first]);
+		reviews.revise({ ...revisionInput(second, 2), action: "delete" });
+		const missing = change(reviews.head(documents));
+		for (const selection of [stale, send(3, [first, second]), send(3, [first, foreign]), send(3, [first, missing])]) {
+			expect(() => reviews.freezeFeedback(selection)).toThrow(new ReviewConflictError("revision"));
+			expect(reviews.feedback(documents, selection.batchId)).toBeUndefined();
+		}
+		const selection = send(3, [first]);
+		expect(() => reviews.freezeFeedback({ ...selection, ref: other.ref })).toThrow(
+			new ReviewConflictError("authority"),
+		);
+		expect(reviews.freezeFeedback(selection)).toStrictEqual({ selection, annotations: [first.submitted] });
+	});
+
+	it("confines batch lookup and delivery to the original review", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const { record } = frozenPair(reviews);
+		const { selection } = record;
+		const foreign = change(reviews.head(draftScope));
+		reviews.append(draftScope, foreign);
+		expect(reviews.feedback(draftScope, selection.batchId)).toBeUndefined();
+		expect(() => reviews.deliverFeedback(draftScope, selection.batchId, "entry")).toThrow(
+			new ReviewConflictError("operation"),
+		);
+		expect(() => reviews.freezeFeedback({ ...send(1, [foreign]), scopeId: draftScope })).toThrow(
+			new ReviewConflictError("operation"),
+		);
+		expect(reviews.feedback(documents, selection.batchId)).toStrictEqual(record);
 	});
 
 	it("keeps the previous comment readable if an edit would exceed the record limit", () => {

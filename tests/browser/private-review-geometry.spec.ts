@@ -2465,6 +2465,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
 		await editor.scrollIntoViewIfNeeded();
 		await expect(editor).toBeInViewport({ ratio: 1 });
+		await page.locator("#comments > summary").click();
 		await editor.fill("A note without a box");
 		const release = Promise.withResolvers<void>();
 		await routeNextComment(page, "draft", async (route) => {
@@ -2476,10 +2477,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
 			const close = page.getByRole("button", { name: "Close review" });
 			await close.hover();
+			const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
+			await expect(select).toBeDisabled();
 			const position = await close.boundingBox();
 			assert.ok(position);
 			release.resolve();
 			await expect(editor).toBeEditable();
+			await expect(select).toBeEnabled();
 			await page.mouse.click(position.x + position.width / 2, position.y + position.height / 2);
 			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
 		} finally {

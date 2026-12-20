@@ -95,6 +95,7 @@ async function fixture(
 		let readProjection: PiAuthoringProjector["project"] | undefined = undefined;
 		const runtime = new PiAuthoringRuntime(
 			{
+				sendMessage: () => {},
 				appendEntry: (type, data) => {
 					sessionManager.appendCustomEntry(type, data);
 				},

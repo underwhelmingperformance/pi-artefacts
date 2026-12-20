@@ -42,8 +42,10 @@ features. Each milestone can include several independently testable commits.
    selection. Show the original version with a return action. Match unique targets with consistent evidence. For
    ambiguous matches, dim the page around numbered candidates and allow keyboard confirmation or manual placement. Keep
    missing targets recoverable.
-9. **Send and reply**. Let users edit and delete unsent comments. Send an immutable selection to the intended Pi branch
-   only on request. Recover uncertain deliveries without duplicates. Display replies on shared comments.
+9. **Send and reply** (in progress). Users can edit and delete private comments. Send shows the selected comments and
+   their targets before adding them to the paired Pi conversation. Check delivery compares the live conversation and
+   saved session before marking a batch as sent or returning missing comments to private editing. Allow Pi to answer
+   shared comments and show the replies in the viewer.
 10. **Interactive artefacts**. Support offline libraries and live updates. Preserve reading position and the last good
     preview on failure. Report diagnostics and capture light and dark screenshots at 1280×800 and 390×844.
 11. **Application documents**. Support local reads, edits, revision conflicts, backup and authorised deletion.
@@ -78,9 +80,6 @@ The following work remains.
 
 - Pi 1.10.0 provides no revision that covers edits across the entire session tree. A fresh private review check still
   reads the transcript to detect duplicate entry IDs on other branches.
-- Before implementing Send, distinguish the version to which a comment refers from the branch that will receive it.
-  Record the selected text, branch and binding generation when the user confirms. If Pi cannot confirm delivery,
-  reconcile the batch against the conversation before offering a retry.
 
 ## Verification baseline
 

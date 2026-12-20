@@ -1,9 +1,11 @@
 import { parseIdentifier } from "../api/identifiers.ts";
+import type { AnnotationId } from "../api/types.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import { exactReviewComment } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { pinChoice } from "../domain/pin-placement.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
+import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type { ViewerCommentInput, ViewerDraftInput, ViewerEarlierDraftInput } from "../protocol/viewer-comments.ts";
 import { privateReviewCommentUnits } from "./private-review-form-view.ts";
 import { formValue } from "./review-form-input.ts";
@@ -41,10 +43,26 @@ function parseRevision(value: string | undefined): number | undefined {
 	return Number.isSafeInteger(revision) ? revision : undefined;
 }
 
+function parseSelection(value: string | undefined): readonly AnnotationId[] | undefined {
+	const decoded = value === undefined ? undefined : formValue(value, "");
+	if (decoded === undefined || decoded.length === 0) {
+		return undefined;
+	}
+	const ids = new Set<AnnotationId>();
+	for (const item of decoded.split(",", commentPageSize + 1)) {
+		const id = parseIdentifier("annotation", item);
+		if (!id.ok || ids.has(id.value) || ids.size === commentPageSize) {
+			return undefined;
+		}
+		ids.add(id.value);
+	}
+	return [...ids];
+}
+
 function parseMutation(
 	fields: ReadonlyMap<string, string>,
 	capability: string,
-	action: "add" | "edit" | "delete" | "save-draft" | "discard-draft",
+	action: "add" | "edit" | "delete" | "send" | "save-draft" | "discard-draft",
 ): Input | undefined {
 	const operation = parseIdentifier("operation", fields.get("operation"));
 	const revision = parseRevision(fields.get("revision"));
@@ -52,6 +70,10 @@ function parseMutation(
 		return undefined;
 	}
 	const mutation = { capability, operation: operation.value, revision };
+	if (action === "send") {
+		const annotationIds = parseSelection(fields.get("annotationIds"));
+		return fields.size === 5 && revision > 0 && annotationIds ? { ...mutation, action, annotationIds } : undefined;
+	}
 	if (action === "discard-draft") {
 		return fields.size === 4 ? { action, ...mutation } : undefined;
 	}
@@ -135,6 +157,10 @@ export function viewerCommentInput(body: string): Input | undefined {
 	if (capability === undefined || !token.test(capability)) {
 		return undefined;
 	}
+	if (action === "check-send") {
+		const batch = parseIdentifier("batch", fields.get("batchId"));
+		return fields.size === 3 && batch.ok ? { action, capability, batchId: batch.value } : undefined;
+	}
 	if (action === "place" || action === "original") {
 		const placement = fields.get("placement");
 		if (placement === undefined || !token.test(placement)) {
@@ -160,6 +186,7 @@ export function viewerCommentInput(body: string): Input | undefined {
 		action === "add" ||
 		action === "edit" ||
 		action === "delete" ||
+		action === "send" ||
 		action === "save-draft" ||
 		action === "discard-draft"
 	) {

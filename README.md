@@ -879,6 +879,15 @@ waiting** interrupts the request in this tab. The change may already have been s
 request. If you choose **Close review**, copy any text you need first, then pair again to check **Comments**. If another
 tab changed the list, copy your edit before choosing **Refresh comments**.
 
+To share feedback, select comments on the current page and choose **Send selected**. Check the version and the list of
+comments, then choose **Send**. Pi adds the comments and their targets to the paired conversation. Sending ends the
+pairing and does not start a model turn. Your draft and unselected comments stay private.
+
+Pair again to see which comments Pi saved. You can no longer edit or delete comments marked **Sent**. If the browser
+could not confirm delivery, choose **Check delivery**. If Pi confirms that the message is missing from the conversation
+and the saved session, the comments become private and editable again. Select them again to send them. If Pi cannot
+verify the result, the comments stay pending. Pi never sends a comment automatically during a delivery check.
+
 In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
 binding's checked history. Choose **View original** to open a read-only preview of the version where you placed the pin.
 The preview highlights the original element and opens any enclosing disclosures. Choose **Return to version** to resume

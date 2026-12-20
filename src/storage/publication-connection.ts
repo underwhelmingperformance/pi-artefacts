@@ -339,6 +339,40 @@ class PublicationQueries {
 		}));
 	}
 
+	feedback(...args: Queries["feedback"]["args"]): Promise<Result<"feedback">> {
+		return this.#send<"feedback">(() => ({ query: { method: "feedback", args } }));
+	}
+
+	freezeFeedback(
+		input: Queries["freezeFeedback"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"freezeFeedback">> {
+		return this.#send<"freezeFeedback">(() => ({
+			query: { method: "freezeFeedback", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
+	deliverFeedback(
+		input: Queries["deliverFeedback"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"deliverFeedback">> {
+		return this.#send<"deliverFeedback">(() => ({
+			query: { method: "deliverFeedback", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
+	releaseFeedback(
+		input: Queries["releaseFeedback"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"releaseFeedback">> {
+		return this.#send<"releaseFeedback">(() => ({
+			query: { method: "releaseFeedback", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
 	appendReview(
 		input: Queries["appendReview"]["args"][0],
 		requireAuthority: () => void,

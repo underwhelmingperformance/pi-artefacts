@@ -4,10 +4,13 @@ import { isAbsolute, normalize } from "node:path";
 import type { ExtensionContext, SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
+import { parseIdentifier } from "../api/identifiers.ts";
+import type { BatchId } from "../api/types.ts";
 import type { ReviewAncestryPoint, ReviewSavedFile, ReviewSavedPoint } from "../domain/exact-review-draft.ts";
 import { hasFileErrorCode } from "../storage/atomic-errors.ts";
 import { errorCause, UnsupportedFilesystemError } from "../storage/errors.ts";
 import { withClosedHandle } from "../storage/sealed-tree-io.ts";
+import type { PiFeedbackTarget } from "./feedback-delivery.ts";
 import type {
 	PiSavedPointDescriptor,
 	PiSavedPointIo,
@@ -39,6 +42,13 @@ interface ExpectedCustomEntry {
 	readonly data: unknown;
 }
 
+interface ObservedFeedback {
+	readonly target: PiFeedbackTarget;
+	readonly entryId: string | undefined;
+}
+
+export type PiSavedPointRecheck = (feedback?: ObservedFeedback) => undefined;
+
 interface PiSavedPointOptions {
 	readonly cache?: PiSavedPointCache;
 	/** For final use, pass the original lifecycle's signal, revoked even if the active point returns. */
@@ -48,10 +58,11 @@ interface PiSavedPointOptions {
 	/** Pin an earlier observed file instance. A matching point in a replacement does not rebind it. */
 	readonly expectedFile?: PiSavedPointFileIdentity;
 	readonly expectedCustomEntry?: ExpectedCustomEntry;
+	readonly feedbackOrigin?: ReviewAncestryPoint;
 	/** Final use must be synchronous here. The evidence itself grants no authority and the fence is not a file lock. */
 	readonly atFence?: (
 		evidence: PiSavedPointEvidence,
-		recheck: () => undefined,
+		recheck: PiSavedPointRecheck,
 		ancestors: Iterable<ReviewAncestryPoint>,
 	) => undefined;
 }
@@ -392,7 +403,65 @@ function checkedRow(line: string): Readonly<Record<string, unknown>> {
 	return value;
 }
 
+interface SavedFeedbackEntry {
+	readonly id: string;
+	readonly parentId: string | null;
+	readonly contentDigest: string;
+	readonly display: unknown;
+	readonly details: unknown;
+}
+
+class SavedFeedback {
+	readonly #entries = new Map<BatchId, SavedFeedbackEntry | "conflict">();
+	readonly #unidentifiedParents = new Set<string>();
+
+	add(id: string, parentId: string | null, row: Readonly<Record<string, unknown>>): void {
+		if (row["type"] !== "custom_message" || row["customType"] !== "pi-artefacts:feedback") {
+			return;
+		}
+		const { details } = row;
+		const batch = parseIdentifier("batch", object(details) ? details["batchId"] : undefined);
+		if (!batch.ok) {
+			if (parentId !== null) {
+				this.#unidentifiedParents.add(parentId);
+			}
+			return;
+		}
+		if (this.#entries.has(batch.value) || typeof row["content"] !== "string") {
+			this.#entries.set(batch.value, "conflict");
+			return;
+		}
+		this.#entries.set(batch.value, {
+			id,
+			parentId,
+			contentDigest: createHash("sha256").update(row["content"], "utf16le").digest("hex"),
+			display: row["display"],
+			details,
+		});
+	}
+
+	check({ target, entryId }: ObservedFeedback): void {
+		const { message, leafId } = target;
+		const entry = this.#entries.get(message.details.batchId);
+		if (entry === "conflict" || entry?.id !== entryId || this.#unidentifiedParents.has(leafId)) {
+			throw new PiSavedPointError("mismatch");
+		}
+		if (!entry) {
+			return;
+		}
+		if (
+			entry.parentId !== leafId ||
+			entry.contentDigest !== createHash("sha256").update(message.content, "utf16le").digest("hex") ||
+			entry.display !== message.display ||
+			!matchesDiskJson(message.details, entry.details)
+		) {
+			throw new PiSavedPointError("mismatch");
+		}
+	}
+}
+
 interface BranchSnapshot {
+	readonly feedback: SavedFeedback;
 	readonly fileDigest: string;
 	readonly header: Readonly<Record<string, unknown>>;
 	readonly entries: ReadonlyMap<string, Readonly<Record<string, unknown>>>;
@@ -437,6 +506,7 @@ async function readRows(
 	const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 	const selected = new Set(ancestry.map(({ id }) => id));
 	const entries = new Map<string, Readonly<Record<string, unknown>>>();
+	const feedback = new SavedFeedback();
 	const seen = new Set<string>();
 	const digest = createHash("sha256");
 	const fileDigest = createHash("sha256");
@@ -470,6 +540,8 @@ async function readRows(
 					throw new PiSavedPointError("malformed");
 				}
 				seen.add(id);
+				// Another Pi manager can append feedback outside the active branch without updating this manager.
+				feedback.add(id, parentId, row);
 				if (selected.has(id)) {
 					entries.set(id, row);
 					digest.update(line).update("\n");
@@ -486,7 +558,13 @@ async function readRows(
 	if (!header || !endsWithNewline) {
 		throw new PiSavedPointError("malformed");
 	}
-	return { header, entries, ancestryDigest: digest.digest("hex"), fileDigest: fileDigest.digest("hex") };
+	return {
+		header,
+		entries,
+		feedback,
+		ancestryDigest: digest.digest("hex"),
+		fileDigest: fileDigest.digest("hex"),
+	};
 }
 
 interface SavedBranch {
@@ -589,7 +667,11 @@ function checkDisk(
 			throw new PiSavedPointError("mismatch");
 		}
 	}
-	return { leafId: head.leafId, ancestryDigest: snapshot.ancestryDigest };
+	const leaf = ancestry.at(-1);
+	if (!leaf) {
+		throw new PiSavedPointError("malformed");
+	}
+	return { leafId: leaf.id, ancestryDigest: snapshot.ancestryDigest };
 }
 
 async function inspectOriginal(
@@ -613,7 +695,7 @@ async function inspectOriginal(
 	}
 }
 
-/** Read-only proof for the actual active raw leaf; no cursor, flush or persistence acknowledgement from Pi. */
+/** Verify the active point or the original destination of a pending send without changing Pi's active branch. */
 export async function observePiSavedPoint(
 	active: ActiveManager,
 	io: PiSavedPointIo,
@@ -628,7 +710,7 @@ export async function observePiSavedPoint(
 	let observed:
 		| {
 				readonly evidence: PiSavedPointEvidence;
-				readonly recheck: () => undefined;
+				readonly recheck: PiSavedPointRecheck;
 				readonly ancestors: Iterable<ReviewAncestryPoint>;
 		  }
 		| undefined = undefined;
@@ -649,8 +731,9 @@ export async function observePiSavedPoint(
 		if (!isAbsolute(path) || path !== normalize(path) || path.includes("\0")) {
 			throw new PiSavedPointError("unsafe-path");
 		}
-		const ancestry = captureAncestry(manager, leafId);
-		const leaf = ancestry.at(-1)?.entry;
+		const origin = options.feedbackOrigin;
+		const ancestry = captureAncestry(manager, origin?.leafId ?? leafId);
+		const leaf = manager.getEntry(leafId);
 		const header = manager.getHeader();
 		if (!leaf || !header) {
 			throw new PiSavedPointError("malformed");
@@ -683,18 +766,24 @@ export async function observePiSavedPoint(
 		if (disk === undefined) {
 			return { status: "missing", reason: "leaf-not-on-disk" };
 		}
+		if (origin && (origin.leafId !== disk.leafId || origin.ancestryDigest !== disk.ancestryDigest)) {
+			throw new PiSavedPointError("mismatch");
+		}
 		observed = {
 			evidence: Object.freeze({
 				status: "observed",
 				file,
 				point: Object.freeze({ sessionId: head.sessionId, ...disk }),
 			}),
-			ancestors: verifiedAncestors(snapshot, head.leafId),
-			recheck: (): undefined => {
+			ancestors: verifiedAncestors(snapshot, disk.leafId),
+			recheck: (feedback): undefined => {
 				try {
 					checkFence(active, head, file, stamp, io, lifetime);
 					checkCurrentAncestry(manager, ancestry);
 					checkSnapshot(snapshot, head, ancestry);
+					if (feedback) {
+						snapshot.feedback.check(feedback);
+					}
 					checkCancelled(lifetime);
 				} catch (error) {
 					throw savedPointIoFailure(error);

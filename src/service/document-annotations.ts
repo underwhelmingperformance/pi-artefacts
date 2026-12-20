@@ -1,7 +1,15 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { AnnotationId, AnnotationSnapshot, Generation, Page, ReadSnapshot, VersionRef } from "../api/types.ts";
+import type {
+	AnnotationId,
+	AnnotationSnapshot,
+	BatchId,
+	Generation,
+	Page,
+	ReadSnapshot,
+	VersionRef,
+} from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type { ElementPinPoint, OriginalPinAnchor, OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
 import { exactReviewDraftScope } from "../domain/exact-review-draft.ts";
@@ -40,6 +48,8 @@ import type {
 	ReviewJournalContinuation,
 } from "../storage/review-journals.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
+import { deliverFeedback, feedbackRequest } from "./annotation-feedback.ts";
+import type { ObserveFeedback, FeedbackResult } from "./annotation-feedback.ts";
 
 interface DocumentAnnotationSelection {
 	readonly canSaveDrafts: boolean;
@@ -215,8 +225,9 @@ interface EarlierPinContinuation {
 const earlierVersionLimit = 8;
 const earlierPinLimit = 10;
 
-type DocumentAnnotation = AnnotationSnapshot &
-	(
+type DocumentAnnotation = AnnotationSnapshot & {
+	readonly feedback?: { readonly batchId: BatchId; readonly status: "pending" | "sent" };
+} & (
 		| { readonly kind: "document"; readonly pin?: never; readonly quote?: never }
 		| { readonly kind: "pin"; readonly pin: OriginalPinAnchor; readonly quote?: never }
 		| { readonly kind: "quote"; readonly pin?: never; readonly quote: OriginalQuoteAnchor }
@@ -251,6 +262,7 @@ export class DocumentAnnotations {
 		ReviewJournals,
 		| "inspectDocumentOperation"
 		| "inspectDocumentPage"
+		| "withFeedback"
 		| "inspectDocumentHistory"
 		| "inspectDocumentHistoryHead"
 		| "pinPlacements"
@@ -308,7 +320,16 @@ export class DocumentAnnotations {
 			limit,
 			continuation: requested,
 		});
-		const items = page.items.map(({ annotation, anchor }): DocumentAnnotation => {
+		const items = page.items.map(({ annotation: saved, anchor, feedback }): DocumentAnnotation => {
+			const annotation = feedback
+				? {
+						...saved,
+						feedback: {
+							batchId: feedback.batchId,
+							status: feedback.entryId === undefined ? ("pending" as const) : ("sent" as const),
+						},
+					}
+				: saved;
 			if (!sameReference(annotation.ref, ref)) {
 				throw new ReviewConflictError("authority");
 			}
@@ -612,6 +633,40 @@ export class DocumentAnnotations {
 				annotation: { id, ref, kind: anchor.kind, userComment, submittedFrom: "trusted-shell" },
 			},
 		};
+	}
+
+	async feedback(
+		value: unknown,
+		{ requireCurrent, useBinding }: AnnotationBindingAuthority,
+		observe: ObserveFeedback,
+	): Promise<FeedbackResult> {
+		const request = feedbackRequest(value);
+		requireCurrent();
+		const { key, generation } = this.#selection;
+		let result: FeedbackResult | undefined = undefined;
+		await useBinding(async (bindingScope) => {
+			result = await this.#journals.withFeedback(this.#owner, bindingScope, (journal, journalScope) =>
+				this.#retained.run(
+					journalScope,
+					async (_fence, fenceScope) => {
+						await checkedPublishedReference(this.#root, key.ref, fenceScope);
+						requireCurrent();
+						return deliverFeedback(
+							request,
+							journal,
+							{ ...key.point, ref: key.ref, bindingId: key.bindingId, bindingGeneration: generation },
+							observe,
+							requireCurrent,
+						);
+					},
+					{ existingOnly: true },
+				),
+			);
+		});
+		if (result === undefined) {
+			throw new ReviewConflictError("authority");
+		}
+		return result;
 	}
 
 	async submit(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt> {

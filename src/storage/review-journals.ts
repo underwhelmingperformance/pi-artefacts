@@ -1,7 +1,8 @@
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import type { OperationId, VersionRef } from "../api/types.ts";
+import type { BatchId, OperationId, VersionRef } from "../api/types.ts";
+import type { FeedbackSelection, FeedbackRecord } from "../domain/feedback.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { reviewDigest, reviewScope, ReviewConflictError } from "../domain/review-journal.ts";
@@ -24,7 +25,16 @@ import type { StoreRoot } from "./store-root.ts";
 
 export type ReviewQueries = Pick<
 	ReturnType<StoreRoot["publications"]>,
-	"reviewHead" | "reviewOperation" | "reviewSubmissions" | "appendReview" | "pinPlacements" | "savePinPlacement"
+	| "reviewHead"
+	| "reviewOperation"
+	| "reviewSubmissions"
+	| "appendReview"
+	| "pinPlacements"
+	| "savePinPlacement"
+	| "feedback"
+	| "freezeFeedback"
+	| "deliverFeedback"
+	| "releaseFeedback"
 >;
 
 export type { SavedPinPlacement } from "./sqlite-reviews.ts";
@@ -47,8 +57,16 @@ interface CheckedDocumentContinuation {
 	readonly position: ReviewJournalPosition;
 }
 
+export interface FeedbackJournal {
+	readonly scopeId: string;
+	readonly get: (id: BatchId) => Promise<FeedbackRecord | undefined>;
+	readonly freeze: (selection: FeedbackSelection, validate: () => void) => Promise<FeedbackRecord>;
+	readonly release: (batchId: BatchId, validate: () => void) => Promise<void>;
+	readonly deliver: (batchId: BatchId, entryId: string, validate: () => void) => Promise<FeedbackRecord>;
+}
+
 interface DocumentReviewPage {
-	readonly items: readonly SubmittedReview[];
+	readonly items: readonly (SubmittedReview & Pick<ReviewCommitEntry, "feedback">)[];
 	readonly next?: ReviewJournalContinuation;
 }
 
@@ -183,6 +201,27 @@ export class ReviewJournals {
 		return withReviewLock(this.#root, this.#lockPath(scopeId), admission, use);
 	}
 
+	withFeedback<Value>(
+		owner: ReviewOwner,
+		admission: LockScope,
+		use: (journal: FeedbackJournal, scope: LockScope) => Promise<Value>,
+	): Promise<Value> {
+		const scopeId = this.#scopeId(owner);
+		return this.#withSelectedHistoryOwnerLock(scopeId, admission, (scope) => {
+			const queries = this.#queries(scope);
+			return use(
+				{
+					scopeId,
+					get: (id) => queries.feedback(scopeId, id),
+					freeze: (selection, validate) => queries.freezeFeedback({ ...selection, scopeId }, validate),
+					release: (batchId, validate) => queries.releaseFeedback({ scopeId, batchId }, validate),
+					deliver: (batchId, entryId, validate) => queries.deliverFeedback({ scopeId, batchId, entryId }, validate),
+				},
+				scope,
+			);
+		});
+	}
+
 	async inspectDocumentOperation(
 		owner: ReviewOwner,
 		admission: LockScope,
@@ -208,7 +247,13 @@ export class ReviewJournals {
 		const head = await this.#withDocument(scopeId, admission, false, (scope) => this.#head(scopeId, scope));
 		const start = this.#documentPosition(head, limit, continuation);
 		const { entries, position } = await this.#documentEntries(scopeId, admission, start, limit);
-		const items = entries.map(({ value }) => value.submitted);
+		const items: DocumentReviewPage["items"] = entries.map(({ value, feedback }) => {
+			if (!feedback) {
+				return value.submitted;
+			}
+			const { annotation, anchor, bindingGeneration, submissionPoint } = value.submitted;
+			return { annotation, anchor, bindingGeneration, submissionPoint, feedback };
+		});
 		const page: DocumentReviewPage = { items };
 		const snapshot = this.#snapshot(scopeId, head);
 		if (!position) {

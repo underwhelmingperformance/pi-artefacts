@@ -96,6 +96,13 @@ export class ViewerAutosave {
 		return this.#session.kind;
 	}
 
+	get feedbackState(): "loading" | "blocked" | "ready" {
+		if (this.status === "loading" || this.earlier.kind === "loading") {
+			return "loading";
+		}
+		return this.status === "temporary" || this.editor?.state.kind === "clean" ? "ready" : "blocked";
+	}
+
 	get moved(): DraftContent | undefined {
 		if (this.#session.kind !== "moved") {
 			return undefined;

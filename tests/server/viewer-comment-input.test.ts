@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { commentPageSize } from "../../src/protocol/viewer-comments.ts";
 import { viewerCommentBodyLimit, viewerCommentInput } from "../../src/server/viewer-comment-input.ts";
 
 const capability = "c".repeat(64);
@@ -11,6 +12,49 @@ const add = { operation, comment, revision: "2", capability, action: "add" };
 const annotationId = "annotation_12345678-1234-4234-8234-123456789abc";
 const deletion = { action: "delete", annotationId, capability, operation, revision: "2" };
 const edit = { ...deletion, action: "edit", comment };
+
+describe("viewer feedback forms", () => {
+	const batchId = "batch_12345678-1234-4234-8234-123456789abc";
+	const send = { action: "send", capability, operation, revision: "2", annotationIds: annotationId };
+	const check = { action: "check-send", capability, batchId };
+	const page = Array.from({ length: commentPageSize }, (_, index) =>
+		annotationId.replace("12345678", String(commentPageSize - index).padStart(8, "0")),
+	);
+
+	it.each([{ annotationIds: [annotationId] }, { annotationIds: page }])(
+		"accepts the selected comments in order %j",
+		({ annotationIds }) => {
+			const fields = { ...send, annotationIds: annotationIds.join(",") };
+			expect(viewerCommentInput(new URLSearchParams(fields).toString())).toStrictEqual({
+				...send,
+				revision: 2,
+				annotationIds,
+			});
+		},
+	);
+
+	it("accepts a batch for an explicit check", () => {
+		expect(viewerCommentInput(new URLSearchParams(check).toString())).toStrictEqual(check);
+	});
+
+	it.each([
+		{ ...send, annotationIds: "" },
+		{ ...send, annotationIds: [annotationId, annotationId].join(",") },
+		{ ...send, annotationIds: [annotationId, operation].join(",") },
+		{ ...send, annotationIds: [...page, annotationId].join(",") },
+		{ ...send, operation: batchId },
+		{ ...send, revision: "0" },
+		{ ...send, comment },
+		{ ...send, batchId },
+		{ ...check, batchId: operation },
+		{ ...check, capability: "invalid" },
+		{ ...check, action: "retry-send" },
+		{ ...check, operation },
+		{ ...check, annotationIds: annotationId },
+	])("rejects malformed feedback fields %j", (fields) => {
+		expect(viewerCommentInput(new URLSearchParams(fields).toString())).toBeUndefined();
+	});
+});
 
 describe("viewer comment forms", () => {
 	it.each([deletion, edit])("accepts a comment $action", (fields) => {

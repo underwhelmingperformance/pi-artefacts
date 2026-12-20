@@ -95,7 +95,7 @@ export class DraftEditor {
 	}
 
 	#compare(): DraftState {
-		return equal(this.#content, contentOf(this.#base))
+		return this.#content.userComment === "" || equal(this.#content, contentOf(this.#base))
 			? { kind: "clean", revision: this.#base.draft.revision }
 			: { kind: "dirty" };
 	}
@@ -123,7 +123,7 @@ export class DraftEditor {
 		if (intent === "discard") {
 			return this.#start({ action: "discard-draft", operation, revision, discarded: this.#content });
 		}
-		if (state.kind === "clean" || userComment === "" || target.kind === "lost") {
+		if (state.kind === "clean" || target.kind === "lost") {
 			return undefined;
 		}
 		return this.#start({ action: "save-draft", operation, revision, userComment, target });
@@ -180,9 +180,13 @@ export class DraftEditor {
 
 	#reconcile(next: DraftSnapshot, outcome: "reply" | "conflict" | "resume") {
 		const state = this.#state;
-		const previous = this.#base;
+		const revisionChanged = next.draft.revision !== this.#base.draft.revision;
 		const saved = contentOf(next);
-		if (state.kind === "clean" && !this.saved) {
+		const keepSelection =
+			!revisionChanged &&
+			next.draft.status === "empty" &&
+			(this.#content.target.kind === "quote" || this.#content.target.kind === "pin");
+		if (state.kind === "clean" && !this.saved && !keepSelection) {
 			this.#content = saved;
 		}
 		this.#base = next;
@@ -198,7 +202,7 @@ export class DraftEditor {
 		if (acknowledged && "change" in state) {
 			this.#acceptDiscard(state.change);
 		}
-		const diverged = state.kind === "conflict" || next.draft.revision !== previous.draft.revision;
+		const diverged = state.kind === "conflict" || revisionChanged;
 		this.#state =
 			diverged && !acknowledged && !equal(saved, this.#content) ? { kind: "conflict", saved } : this.#compare();
 	}

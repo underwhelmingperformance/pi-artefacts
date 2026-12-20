@@ -151,7 +151,7 @@ export interface PiAuthoringComposition extends PiAppDataOptions {
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
 }
 
-type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on">>;
+type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on" | "sendMessage">>;
 
 type BindingAvailability = (record: Pick<BindingChange, "origin" | "operation">, checked?: PiRegistryBranch) => boolean;
 
@@ -254,6 +254,7 @@ export class PiAuthoringRuntime {
 		if (composition.nativeReview !== undefined) {
 			this.#review = new PiPrivateReview(this, {
 				...commandHost,
+				pi,
 				ctx,
 				lifetime: this.#lifetime.signal,
 				workspaceId,

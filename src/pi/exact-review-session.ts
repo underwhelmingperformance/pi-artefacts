@@ -12,6 +12,7 @@ import type { PinTargets } from "../domain/pin-placement.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError, reviewDigest } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
+import type { FeedbackObservation, FeedbackResult } from "../service/annotation-feedback.ts";
 import { DocumentAnnotations } from "../service/document-annotations.ts";
 import type {
 	AnnotationBindingAuthority,
@@ -26,12 +27,16 @@ import { checkedPublishedReference } from "../storage/retained-reference-metadat
 import { RetainedReferences } from "../storage/retained-references.ts";
 import type { ReviewJournals } from "../storage/review-journals.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
+import type { PiFeedbackDelivery } from "./feedback-delivery.ts";
+import { feedbackTarget } from "./feedback-message.ts";
+import { feedbackProof } from "./feedback-proof.ts";
 import type { ReviewPointProof } from "./review-saved-points.ts";
 
 interface ExactReviewAuthority {
+	readonly feedback?: PiFeedbackDelivery;
 	readonly signal: Readonly<AbortSignal>;
 	readonly requireOrigin: () => void;
-	readonly observe: (signal: Readonly<AbortSignal>) => Promise<ReviewPointProof>;
+	readonly observe: (signal: Readonly<AbortSignal>, receipt?: ReviewSavedPoint["point"]) => Promise<ReviewPointProof>;
 	readonly useBinding: (scope: LockScope, use: (scope: LockScope) => Promise<void>) => Promise<void>;
 }
 
@@ -106,6 +111,10 @@ export class ExactReviewSession {
 				await use(fenceScope);
 			});
 		}, access);
+	}
+
+	get canSend(): boolean {
+		return this.#authority.feedback !== undefined;
 	}
 
 	get canSaveDrafts(): boolean {
@@ -300,6 +309,61 @@ export class ExactReviewSession {
 
 	reviseDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt> {
 		return this.#writeDocument(access, (annotations, authority) => annotations.revise(input, authority));
+	}
+
+	feedback(input: unknown, access: DraftRequestAuthority): Promise<FeedbackResult> {
+		const delivery = this.#authority.feedback;
+		if (!delivery) {
+			return Promise.reject(new ReviewConflictError("authority"));
+		}
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		return this.#root.run(
+			(scope) =>
+				annotations.feedback(
+					input,
+					this.#annotationAuthority(scope, signal, access),
+					async (record, action): Promise<FeedbackObservation> => {
+						const coverage = action === "check-send" ? "receipt" : "branch";
+						const target = feedbackTarget(record);
+						const proof = await this.#authority.observe(signal, action === "check-send" ? record.selection : undefined);
+						signal.throwIfAborted();
+						const evidence = feedbackProof(proof, record, delivery, target, coverage);
+						if (evidence.kind === "confirmed") {
+							return {
+								...evidence,
+								recheck: () => {
+									signal.throwIfAborted();
+									const checked = feedbackProof(proof, record, delivery, target, coverage);
+									if (checked.kind !== "confirmed" || checked.entryId !== evidence.entryId) {
+										throw new ReviewConflictError("authority");
+									}
+								},
+							};
+						}
+						const recheck = () => {
+							signal.throwIfAborted();
+							if (feedbackProof(proof, record, delivery, target, coverage).kind !== evidence.kind) {
+								throw new ReviewConflictError("authority");
+							}
+						};
+						if (evidence.kind === "moved" || action === "check-send") {
+							return { kind: "moved", recheck };
+						}
+						return {
+							kind: "absent",
+							recheck,
+							send: (validate) => {
+								delivery.send(target, () => {
+									validate();
+									recheck();
+								});
+							},
+						};
+					},
+				),
+			signal,
+		);
 	}
 
 	async #writeDocument(

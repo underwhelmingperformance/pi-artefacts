@@ -16,6 +16,19 @@ const initial = { owner: "a".repeat(64), operation: "op1", draft: { status: "emp
 const saved = { ...initial, operation: "op2", draft: { status: "saved", revision: 1, ...passage } } as const;
 
 describe(DraftEditor, () => {
+	it.each([pin, passage])("retains a $target.kind without an edit until there is text", (comment) => {
+		const editor = new DraftEditor(initial);
+		const empty = { ...comment, userComment: "" };
+		editor.edit(empty);
+		const selected = { content: editor.content, state: editor.state, save: editor.begin() };
+		editor.edit(comment);
+		const edited = editor.state;
+		editor.edit(empty);
+		const cleared = { content: editor.content, state: editor.state, save: editor.begin() };
+		const idle = { content: empty, state: { kind: "clean", revision: 0 }, save: undefined };
+		expect({ selected, edited, cleared }).toStrictEqual({ selected: idle, edited: { kind: "dirty" }, cleared: idle });
+	});
+
 	it("saves only one revision at a time and preserves edits made during the save", () => {
 		const editor = new DraftEditor(initial);
 		editor.edit(passage);
@@ -296,6 +309,37 @@ describe("paired draft sessions", () => {
 			},
 		};
 	}
+
+	it.each([passage, pin])("keeps a blank editor’s $target.kind after pairing again", async ({ target }) => {
+		const { drafts, request, edit, content } = setup();
+		const selected = { userComment: "", target };
+		request.mockResolvedValueOnce({ ...current, operation: newOperationId() });
+		await drafts.open("first");
+		edit(selected);
+		await drafts.open("next");
+		await drafts.flush();
+		expect({
+			local: content(),
+			state: drafts.editor?.state,
+			actions: request.mock.calls.map(([input]) => input.action),
+		}).toStrictEqual({ local: selected, state: { kind: "clean", revision: 0 }, actions: ["draft", "draft"] });
+	});
+
+	it.each([
+		{ change: "owner", next: { ...initial, owner: "b".repeat(64) }, expected: blank },
+		{ change: "revision", next: { ...initial, draft: { status: "empty", revision: 2 } }, expected: blank },
+		{ change: "saved draft", next: saved, expected: passage },
+	] as const)("clears a blank editor’s selection when the $change changes", async ({ next, expected }) => {
+		const { drafts, request, edit, content } = setup();
+		request.mockResolvedValueOnce({ ...next, kind: "draft", operation: newOperationId() });
+		await drafts.open("first");
+		edit({ ...pin, userComment: "" });
+		await drafts.open("next");
+		expect({ local: content(), state: drafts.editor?.state }).toStrictEqual({
+			local: expected,
+			state: { kind: "clean", revision: next.draft.revision },
+		});
+	});
 
 	it.each([
 		{ choice: "local", expected: { local: pin, state: { kind: "dirty" } } },

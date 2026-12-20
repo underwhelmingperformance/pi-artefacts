@@ -1,4 +1,5 @@
 import { parseIdentifier } from "../api/identifiers.ts";
+import { PIN_CONTEXT_LIMIT, PIN_ID_LIMIT, pinDisplayText } from "../domain/annotation-resolution.ts";
 import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type {
@@ -12,7 +13,7 @@ import type {
 } from "../protocol/viewer-comments.ts";
 import { selectedText } from "./viewer-quote.ts";
 
-export type SelectedReply = Exclude<Reply, { readonly kind: "earlier" | "placed" | "original" }>;
+export type SelectedReply = Exclude<Reply, { readonly kind: "earlier" | "placed" | "original" | "feedback" }>;
 export type CommentPage = Extract<SelectedReply, { readonly kind: "page" }>;
 
 export function record(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -38,6 +39,15 @@ type AcceptPoint = (point: ElementPinPoint) => boolean;
 
 const digest = /^[a-f0-9]{64}$/u;
 
+function decodeBatch(value: unknown): ViewerCommentRow["feedback"] {
+	if (!record(value) || Object.keys(value).length !== 2) {
+		return undefined;
+	}
+	const { batchId, status } = value;
+	const batch = parseIdentifier("batch", batchId);
+	return batch.ok && (status === "pending" || status === "sent") ? { batchId: batch.value, status } : undefined;
+}
+
 function decodeComment(value: unknown, accept?: AcceptPoint): ViewerCommentRow | undefined {
 	if (!record(value)) {
 		return undefined;
@@ -47,13 +57,36 @@ function decodeComment(value: unknown, accept?: AcceptPoint): ViewerCommentRow |
 	if (!id.ok || !text(comment) || comment.length > 16_384 || !comment.isWellFormed()) {
 		return undefined;
 	}
-	const row = { annotationId: id.value, comment };
-	const fields = Object.keys(value).length;
-	if ((kind === "document" || kind === "pin") && fields === 3) {
+	const feedback = decodeBatch(value["feedback"]);
+	if (Object.hasOwn(value, "feedback") && !feedback) {
+		return undefined;
+	}
+	const row = { annotationId: id.value, comment, ...(feedback ? { feedback } : {}) };
+	const fields = Object.keys(value).length - (feedback ? 1 : 0);
+	if (kind === "document" && fields === 3) {
 		return { ...row, kind };
 	}
-	if (kind === "pin" && fields === 4 && pinPoint(point) && digest.test(point.nodeId) && accept?.(point) === true) {
-		return { ...row, kind, point };
+	if (kind === "pin") {
+		const { locatable, context, elementId } = value;
+		if (
+			!pinPoint(point) ||
+			!digest.test(point.nodeId) ||
+			typeof locatable !== "boolean" ||
+			(locatable && accept?.(point) !== true) ||
+			(context !== undefined && !pinDisplayText(context, PIN_CONTEXT_LIMIT)) ||
+			(elementId !== undefined && !pinDisplayText(elementId, PIN_ID_LIMIT))
+		) {
+			return undefined;
+		}
+		const pin: ViewerCommentRow = {
+			...row,
+			kind,
+			point,
+			locatable,
+			...(context === undefined ? {} : { context }),
+			...(elementId === undefined ? {} : { elementId }),
+		};
+		return Object.keys(pin).length === Object.keys(value).length ? pin : undefined;
 	}
 	if (kind === "quote" && fields === 6 && selectedText(value)) {
 		const { start, end, exact } = value;
@@ -91,11 +124,31 @@ function failure(reason: unknown): reason is Failure {
 	);
 }
 
+function plainComment(value: unknown, limit: number): value is string {
+	return text(value) && value.length <= limit && value.isWellFormed() && !/\p{Cc}/u.test(value.replaceAll("\n", ""));
+}
+
+export function decodeFeedbackReply(
+	value: unknown,
+): Extract<Reply, { readonly kind: "feedback" | "error" }> | undefined {
+	if (!record(value) || Object.keys(value).length !== 2) {
+		return undefined;
+	}
+	const { kind, status, reason } = value;
+	if (kind === "error" && failure(reason)) {
+		return { kind, reason };
+	}
+	if (kind === "feedback" && (status === "sent" || status === "pending" || status === "released")) {
+		return { kind, status };
+	}
+	return undefined;
+}
+
 export function decodeCommentReply(value: unknown, accept?: AcceptPoint): SelectedReply | undefined {
 	if (!record(value)) {
 		return undefined;
 	}
-	const { kind, reason, ticket, code, capability, revision, cursor, saved, newest } = value;
+	const { kind, reason, ticket, code, capability, revision, cursor, saved, newest, canSend } = value;
 	if (kind === "error" && failure(reason)) {
 		return { kind, reason };
 	}
@@ -117,6 +170,7 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 		!Number.isSafeInteger(revision) ||
 		revision < 0 ||
 		(cursor !== undefined && !text(cursor)) ||
+		(canSend !== undefined && canSend !== true) ||
 		(saved !== undefined && saved !== true) ||
 		(newest !== undefined && newest !== true)
 	) {
@@ -134,6 +188,7 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 		comments,
 		...(cursor === undefined ? {} : { cursor }),
 		...(saved === true ? { saved } : {}),
+		...(canSend === true ? { canSend } : {}),
 		...(newest === true ? { newest } : {}),
 	};
 	return Object.keys(value).length === Object.keys(page).length ? page : undefined;
@@ -167,14 +222,7 @@ function draftContent(
 	if (status === "empty" && Object.keys(draft).length === 1) {
 		return { status };
 	}
-	if (
-		status !== "saved" ||
-		Object.keys(draft).length !== 3 ||
-		!text(userComment) ||
-		userComment.length > commentLimit ||
-		!userComment.isWellFormed() ||
-		/\p{Cc}/u.test(userComment.replaceAll("\n", ""))
-	) {
+	if (status !== "saved" || Object.keys(draft).length !== 3 || !plainComment(userComment, commentLimit)) {
 		return undefined;
 	}
 	const target = draftTarget(draft["target"], accept);

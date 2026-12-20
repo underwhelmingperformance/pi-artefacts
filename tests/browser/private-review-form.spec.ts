@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempDisposable } from "node:fs/promises";
+import { mkdtempDisposable, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,7 +7,7 @@ import { expect, test } from "@playwright/test";
 import type { Page, Route } from "@playwright/test";
 
 import { closeReview, isCommentAction, openPreview, pairPreview, routeNextComment } from "./private-review-fixture.ts";
-import { holdRenditionLoad, launchPi, smoke, submitComment } from "./private-review-form-fixture.ts";
+import { addElementPin, holdRenditionLoad, launchPi, smoke, submitComment } from "./private-review-form-fixture.ts";
 
 test("reports a Pi terminal fixture exit before ready", async () => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-fixture-exit-"));
@@ -18,7 +18,165 @@ test("reports a Pi terminal fixture exit before ready", async () => {
 	});
 });
 
-test("edits and deletes an unsent comment without replacing a separate draft", async ({ page }) => {
+test("shares only confirmed comments with the paired Pi conversation", smoke, async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-send-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const transcript = () => readFile(join(scratch.path, "review.jsonl"), "utf8");
+	const original = await transcript();
+	const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
+	await select.check();
+	const send = page.getByRole("button", { name: "Send selected" });
+	await send.click();
+	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+	await expect(dialog).toContainText("Comment 20");
+	await expect(dialog.getByText("Whole artefact", { exact: true })).toBeVisible();
+	await expect(dialog).not.toContainText("Comment 19");
+	await page.keyboard.press("Escape");
+	await expect(dialog).toBeHidden();
+	expect(await transcript()).toBe(original);
+	await send.click();
+	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
+	const saved = await transcript();
+	const appended = saved.slice(original.length).trim().split("\n");
+	expect(appended).toHaveLength(1);
+	const message: unknown = JSON.parse(appended[0] ?? "");
+	assert.ok(
+		typeof message === "object" && message !== null && "content" in message && typeof message.content === "string",
+	);
+	expect(message.content.match(/Comment [0-9]+/gu)).toStrictEqual(["Comment 20"]);
+	await page.reload();
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem").first();
+	await expect(row).toContainText("Sent");
+	await expect(row.getByRole("button", { name: "Edit comment" })).toHaveCount(0);
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("sends a pin while the empty editor still targets its element", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-send-pin-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const context = "<em>Original context</em> & details";
+	await addElementPin(page, preview, context, "Check this paragraph");
+	const editor = page.getByRole("textbox", { name: "Element comment" });
+	await expect(editor).toBeEditable();
+	await expect(editor).toHaveAccessibleDescription(/Original context/u);
+	const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
+	await expect(select).toBeEnabled();
+	await select.check();
+	const send = page.getByRole("button", { name: "Send selected" });
+	await editor.fill("Keep my private draft");
+	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
+	await editor.fill("");
+	await expect(page.locator("#draft-status")).toContainText("The saved draft remains");
+	await send.click();
+	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	const pin = dialog.getByRole("listitem");
+	await expect(pin.getByText("Check this paragraph", { exact: true })).toBeVisible();
+	await expect(pin.locator("blockquote")).toHaveText(context);
+	await pin.getByText("Target details").press("Enter");
+	await expect(pin).toContainText("Element ID example<id>");
+	await expect(pin).toContainText(/Node ID [a-f0-9]{64}/u);
+	await expect(pin).toContainText(/Relative position x [\d.]+, y [\d.]+/u);
+	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
+	await terminal.quit();
+});
+
+test("shows the selected passage and offset before sharing a text comment", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-send-quote-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await expect(page.getByRole("button", { name: "Pick element", exact: true })).toBeEnabled();
+	await preview.getByRole("heading", { name: "Demo report" }).evaluate((heading) => {
+		const text = heading.firstChild;
+		if (!text) {
+			throw new Error("Missing report heading");
+		}
+		document.getSelection()?.setBaseAndExtent(text, 5, text, 11);
+	});
+	await page.getByRole("button", { name: "Comment on selection" }).click();
+	await page.getByRole("textbox", { name: "Text comment" }).fill("Use a more specific title");
+	await submitComment(page, page.getByRole("button", { name: "Add comment" }), "Use a more specific title");
+	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
+	await page.getByRole("button", { name: "Send selected" }).press("Enter");
+	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	await expect(dialog.locator("blockquote")).toHaveText("report");
+	await expect(dialog.getByText("Use a more specific title", { exact: true })).toBeVisible();
+	await dialog.getByText("Target details").press("Enter");
+	await expect(dialog).toContainText("Start offset 5");
+	await page.keyboard.press("Escape");
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("returns missing comments to private editing and requires a new selection after Check delivery", async ({
+	page,
+}) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-released-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	await expect(page.getByRole("textbox", { name: "Whole-artefact comment" })).toBeEditable();
+	const transcript = () => readFile(join(scratch.path, "review.jsonl"), "utf8");
+	const original = await transcript();
+	await routeNextComment(page, "read", async (route) => {
+		const response = await route.fetch();
+		const result: unknown = await response.json();
+		assert.ok(typeof result === "object" && result !== null && "comments" in result && Array.isArray(result.comments));
+		const comments: readonly unknown[] = result.comments;
+		const [first, ...rest] = comments;
+		assert.ok(typeof first === "object" && first !== null);
+		const feedback = { status: "pending", batchId: "batch_12345678-1234-4234-8234-123456789abc" };
+		await route.fulfill({ response, json: { ...result, comments: [{ ...first, feedback }, ...rest] } });
+	});
+	await page.getByText("Comments", { exact: true }).click();
+	const check = page.getByRole("button", { name: "Check delivery" });
+	await expect(check).toHaveAccessibleDescription(/private again/u);
+	const other = page.getByRole("checkbox", { name: "Select comment 2", exact: true });
+	await other.check();
+	const send = page.getByRole("button", { name: "Send selected" });
+	await expect(send).toBeEnabled();
+	await routeNextComment(page, "check-send", (route) =>
+		route.fulfill({ json: { kind: "feedback", status: "released" } }),
+	);
+	await check.press("Enter");
+	await expect(page.locator("#comment-status")).toContainText("private again");
+	const first = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem").first();
+	await expect(first.getByRole("button", { name: "Edit comment" })).toBeEnabled();
+	await expect(page.getByRole("dialog")).toHaveCount(0);
+	await expect(other).not.toBeChecked();
+	await expect(send).toBeDisabled();
+	expect(await transcript()).toBe(original);
+	await first.getByRole("checkbox").check();
+	await send.click();
+	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	await expect(dialog).toContainText("Comment 20");
+	await expect(dialog).not.toContainText("Comment 19");
+	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
+	await terminal.quit();
+});
+
+test("edits and deletes an unsent comment without replacing a separate draft", smoke, async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-local-edit-"));
 	await using terminal = launchPi("regular", scratch.path, "pin-layout");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");

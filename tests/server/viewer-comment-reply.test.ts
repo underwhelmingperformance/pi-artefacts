@@ -4,6 +4,7 @@ import {
 	decodeCommentReply,
 	decodeDraftReply,
 	decodeEarlierDraftReply,
+	decodeFeedbackReply,
 } from "../../src/browser/viewer-comment-reply.ts";
 
 const point = { nodeId: "a".repeat(64), position: { x: 0.25, y: 0.75 } };
@@ -12,6 +13,9 @@ const pin = {
 	annotationId: "annotation_189cabd2-baf7-43c7-bc26-70b9a129b814",
 	comment: "Review this",
 	point,
+	locatable: true,
+	context: "Demo report",
+	elementId: "report",
 };
 const quote = {
 	kind: "quote",
@@ -35,14 +39,32 @@ const page = {
 	saved: true,
 };
 
+const batchId = "batch_12345678-1234-4234-8234-123456789abc";
+
 describe(decodeCommentReply, () => {
+	it.each(["pending", "sent"])("keeps the %s batch on each selected row", (status) => {
+		const comments = page.comments.map((row) => ({ ...row, feedback: { batchId, status } }));
+		const reply = { ...page, comments };
+		expect(decodeCommentReply(reply, () => true)).toStrictEqual(reply);
+	});
+
+	it.each([
+		false,
+		{ batchId },
+		{ batchId: pin.annotationId, status: "sent" },
+		{ batchId, status: "absent" },
+		{ batchId, status: "pending", sessionId: "private" },
+	])("rejects invalid feedback on a comment %j", (feedback) => {
+		expect(decodeCommentReply({ ...page, comments: [{ ...whole, feedback }] })).toBeUndefined();
+	});
+
 	it("identifies document comments, pins and quotes on the same page", () => {
 		const result = decodeCommentReply(page, (candidate) => candidate.nodeId === point.nodeId);
 		expect(result).toStrictEqual(page);
 	});
 
-	it("keeps a pin without a display point readable without a picker", () => {
-		const unplaced = { kind: "pin", annotationId: pin.annotationId, comment: pin.comment };
+	it("keeps the original point and context available for Send without a picker", () => {
+		const unplaced = { ...pin, locatable: false };
 		const reply = { ...page, comments: [whole, unplaced, quote] };
 		expect(decodeCommentReply(reply)).toStrictEqual(reply);
 	});
@@ -77,9 +99,46 @@ describe(decodeCommentReply, () => {
 		{ label: "pin with a quote", comments: [{ ...quote, kind: "pin" }] },
 		{ label: "invalid quote start", comments: [{ ...quote, start: -1 }] },
 		{ label: "invalid quote length", comments: [{ ...quote, end: 3 }] },
+		{
+			label: "missing pin position",
+			comments: [{ kind: "pin", annotationId: pin.annotationId, comment: pin.comment, locatable: false }],
+		},
+		{ label: "invalid node", comments: [{ ...pin, locatable: false, point: { ...point, nodeId: "not-a-node" } }] },
+		{ label: "invalid locatable flag", comments: [{ ...pin, locatable: 1 }] },
+		{ label: "invalid element ID", comments: [{ ...pin, elementId: "a".repeat(129) }] },
+		{ label: "long pin context", comments: [{ ...pin, context: "a".repeat(161) }] },
+		{ label: "invalid pin context", comments: [{ ...pin, context: "bad\tcontext" }] },
+		{ label: "unrecognised pin field", comments: [{ ...pin, target: "private" }] },
 		{ label: "invalid position", comments: [{ ...pin, point: { ...point, position: { x: 1.25, y: 0 } } }] },
 	])("rejects a saved page with a $label", ({ comments }) => {
 		expect(decodeCommentReply({ ...page, comments }, () => true)).toBeUndefined();
+	});
+});
+
+describe(decodeFeedbackReply, () => {
+	it.each(["pending", "sent", "released"])("accepts %s only as a feedback reply", (status) => {
+		const reply = { kind: "feedback", status };
+		expect(decodeFeedbackReply(reply)).toStrictEqual(reply);
+		expect(decodeCommentReply(reply)).toBeUndefined();
+	});
+
+	it("accepts a viewer error", () => {
+		const reply = { kind: "error", reason: "binding-changed" };
+		expect(decodeFeedbackReply(reply)).toStrictEqual(reply);
+	});
+
+	it.each([
+		page,
+		{ kind: "feedback", status: "busy" },
+		{ kind: "feedback", status: "absent" },
+		{ kind: "feedback", status: "absent", comments: ["Text"] },
+		{ kind: "feedback", status: "released", comments: ["Text"] },
+		{ kind: "feedback", status: "pending", comments: ["Text"] },
+		{ kind: "feedback", status: "sent", batchId },
+		{ kind: "error", reason: "unknown" },
+		{ kind: "error", reason: "conflict", sessionId: "private" },
+	])("rejects an invalid feedback reply %j", (reply) => {
+		expect(decodeFeedbackReply(reply)).toBeUndefined();
 	});
 });
 

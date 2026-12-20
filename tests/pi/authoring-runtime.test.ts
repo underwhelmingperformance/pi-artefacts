@@ -223,7 +223,7 @@ describe("live Pi CREATE authoring", () => {
 			(store, options) => new AuthoringService(store, options),
 		);
 		const runtime = new PiAuthoringRuntime(
-			{ appendEntry: () => {}, on: () => () => {} },
+			{ appendEntry: () => {}, on: () => () => {}, sendMessage: () => {} },
 			{ sessionManager: activeManager(value), isIdle: () => true, signal: undefined },
 			pendingRoot.promise,
 			"workspace",

@@ -3,14 +3,16 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { AnnotationId, Generation, OperationId, VersionRef } from "../api/types.ts";
+import type { AnnotationId, BatchId, Generation, OperationId, VersionRef } from "../api/types.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import type { SubmittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import { decodeExactReviewDraft, exactReviewMutationDigest } from "../domain/exact-review-draft.ts";
 import type { DraftTarget, ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
+import { decodeFeedbackSelection } from "../domain/feedback.ts";
+import type { FeedbackRecord, FeedbackSelection } from "../domain/feedback.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import type { PinPlacement } from "../domain/pin-placement.ts";
-import { referenceRef, sameReference } from "../domain/retained-reference.ts";
+import { referenceRef, referenceText, sameReference } from "../domain/retained-reference.ts";
 import {
 	decodeReviewCommit,
 	decodeReviewRevisionReceipt,
@@ -71,7 +73,13 @@ export interface ReviewSubmissionPage {
 	readonly position?: ReviewJournalPosition;
 }
 
+interface FeedbackStatus {
+	readonly batchId: BatchId;
+	readonly entryId?: string;
+}
+
 export interface ReviewCommitEntry {
+	readonly feedback?: FeedbackStatus;
 	readonly id: string;
 	readonly value: ReviewCommit;
 }
@@ -118,6 +126,45 @@ export const reviewSchema = `
 		commit_id TEXT PRIMARY KEY REFERENCES review_commit(id),
 		content TEXT NOT NULL CHECK (json_valid(content))
 	) STRICT;
+	CREATE TABLE IF NOT EXISTS review_feedback (
+		record TEXT NOT NULL CHECK (json_valid(record)),
+		batch_id TEXT AS (json_extract(record, '$.batchId')) NOT NULL UNIQUE,
+		entry_id TEXT CHECK (octet_length(entry_id) BETWEEN 1 AND 1024),
+		released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1) AND (released = 0 OR entry_id IS NULL))
+	) STRICT;
+	CREATE TABLE IF NOT EXISTS review_feedback_member (
+		commit_id TEXT PRIMARY KEY REFERENCES review_annotation(commit_id),
+		batch_id TEXT NOT NULL REFERENCES review_feedback(batch_id)
+	) STRICT;
+	CREATE INDEX IF NOT EXISTS feedback_members ON review_feedback_member(batch_id);
+	CREATE TRIGGER IF NOT EXISTS index_feedback AFTER INSERT ON review_feedback BEGIN
+		INSERT INTO review_feedback_member(commit_id, batch_id)
+		SELECT (SELECT id FROM review_commit WHERE scope = json_extract(NEW.record, '$.scopeId')
+			AND annotation_id = selected.value AND action = 'submit'), NEW.batch_id
+		FROM json_each(NEW.record, '$.annotationIds') AS selected;
+	END;
+	CREATE TRIGGER IF NOT EXISTS preserve_feedback BEFORE UPDATE ON review_feedback
+	WHEN OLD.record <> NEW.record OR OLD.entry_id IS NOT NULL OR OLD.released = 1 BEGIN
+		SELECT RAISE(ABORT, 'Cannot change a feedback selection or receipt');
+	END;
+	CREATE TRIGGER IF NOT EXISTS retain_feedback BEFORE DELETE ON review_feedback BEGIN
+		SELECT RAISE(ABORT, 'Cannot remove a feedback batch');
+	END;
+	CREATE TRIGGER IF NOT EXISTS release_feedback AFTER UPDATE OF released ON review_feedback
+	WHEN NEW.released = 1 BEGIN
+		DELETE FROM review_feedback_member WHERE batch_id = NEW.batch_id;
+	END;
+	CREATE TRIGGER IF NOT EXISTS preserve_feedback_member BEFORE UPDATE ON review_feedback_member BEGIN
+		SELECT RAISE(ABORT, 'Cannot move a selected annotation');
+	END;
+	CREATE TRIGGER IF NOT EXISTS retain_feedback_member BEFORE DELETE ON review_feedback_member
+	WHEN NOT EXISTS (SELECT 1 FROM review_feedback WHERE batch_id = OLD.batch_id AND released = 1) BEGIN
+		SELECT RAISE(ABORT, 'Cannot remove a selected annotation');
+	END;
+	CREATE TRIGGER IF NOT EXISTS preserve_feedback_content BEFORE UPDATE ON review_annotation
+	WHEN EXISTS (SELECT 1 FROM review_feedback_member WHERE commit_id = OLD.commit_id) BEGIN
+		SELECT RAISE(ABORT, 'Cannot change a selected annotation');
+	END;
 	CREATE TABLE IF NOT EXISTS review_pin_placement (
 		target_scope TEXT NOT NULL,
 		source_commit TEXT NOT NULL REFERENCES review_commit(id),
@@ -162,9 +209,12 @@ const readCommit = `SELECT CASE WHEN octet_length(original.id) = 64 THEN origina
 	CASE WHEN octet_length(original.record) <= ${REVIEW_RECORD_MAXIMUM_BYTES} THEN original.record END AS record,
 	CASE WHEN octet_length(latest.id) = 64 THEN latest.id END AS latest_id,
 	CASE WHEN octet_length(latest.record) <= ${REVIEW_RECORD_MAXIMUM_BYTES} THEN latest.record END AS latest_record,
-	commit_id IS NOT NULL AS has_content,
+	review_annotation.commit_id IS NOT NULL AS has_content,
+	member.batch_id, feedback.entry_id,
 	CASE WHEN octet_length(content) <= ${quoteRecordMaximum} THEN content END AS content
-	FROM review_commit AS original LEFT JOIN review_annotation ON commit_id = original.id
+	FROM review_commit AS original LEFT JOIN review_annotation ON review_annotation.commit_id = original.id
+	LEFT JOIN review_feedback_member AS member ON member.commit_id = original.id
+	LEFT JOIN review_feedback AS feedback ON feedback.batch_id = member.batch_id
 	LEFT JOIN review_commit AS latest ON latest.id = (
 		SELECT id FROM review_commit WHERE scope = original.scope AND annotation_id = original.annotation_id
 		ORDER BY revision DESC LIMIT 1
@@ -196,6 +246,7 @@ interface Original {
 }
 
 interface CurrentReview extends Original {
+	readonly feedback?: FeedbackStatus;
 	readonly receiptBytes: number;
 	readonly value?: ReviewCommit;
 }
@@ -232,6 +283,10 @@ function annotationContent(value: ReviewCommit, receiptBytes: number, userCommen
 	return content;
 }
 
+function delivery(value: unknown) {
+	return value === null ? {} : { entryId: referenceText(value) };
+}
+
 function decode(scopeId: string, row: Row): CurrentReview {
 	try {
 		const id = reviewHash(row["id"]);
@@ -258,18 +313,25 @@ function decode(scopeId: string, row: Row): CurrentReview {
 		if (!valid) {
 			throw new InputValidationError("Invalid review commit identity");
 		}
-		return { ...original, value };
+		if (row["batch_id"] === null) {
+			return { ...original, value };
+		}
+		const batch = parseIdentifier("batch", row["batch_id"]);
+		if (!batch.ok) {
+			throw new InputValidationError("Invalid feedback batch");
+		}
+		return { ...original, value, feedback: { batchId: batch.value, ...delivery(row["entry_id"]) } };
 	} catch (error) {
 		throw new StorageRecordError(scopeId, errorCause(error));
 	}
 }
 
 function entry(scopeId: string, row: Row): ReviewCommitEntry {
-	const { id, value } = decode(scopeId, row);
+	const { id, value, feedback } = decode(scopeId, row);
 	if (!value) {
 		throw new StorageRecordError(scopeId, new InputValidationError("Missing annotation"));
 	}
-	return { id, value };
+	return { id, value, ...(feedback && { feedback }) };
 }
 
 function checkRevision(input: ReviewRevision): void {
@@ -486,6 +548,104 @@ export class SqliteReviews {
 		return { entries, position: journalPosition(scopeId, next) };
 	}
 
+	#position(scopeId: string) {
+		const latest = this.#database
+			.prepare(`SELECT CASE WHEN octet_length(id) = 64 THEN id END AS id, revision FROM review_commit
+				WHERE scope = ? ORDER BY revision DESC LIMIT 1`)
+			.get(scopeId);
+		return latest && journalPosition(scopeId, latest);
+	}
+
+	#feedback(batchId: BatchId): Omit<FeedbackRecord, "annotations"> | undefined {
+		if (!parseIdentifier("batch", batchId).ok) {
+			throw new InputValidationError("Invalid feedback batch identifier");
+		}
+		const row = this.#database
+			.prepare(`SELECT ${boundedRecord}, entry_id FROM review_feedback WHERE batch_id = ? AND released = 0`)
+			.get(batchId);
+		if (!row) {
+			return undefined;
+		}
+		try {
+			const selection = decodeFeedbackSelection(JSON.parse(recordText(row["record"])));
+			if (selection.batchId !== batchId) {
+				throw new InputValidationError("Unexpected feedback batch");
+			}
+			return { selection, ...delivery(row["entry_id"]) };
+		} catch (error) {
+			throw new StorageRecordError(batchId, errorCause(error));
+		}
+	}
+
+	#annotations(selection: FeedbackSelection, expectedBatch?: BatchId) {
+		const { scopeId, ref } = selection;
+		return selection.annotationIds.map((id) => {
+			const current = this.#current(scopeId, id);
+			if (!current?.value || current.feedback?.batchId !== expectedBatch) {
+				throw new ReviewConflictError("revision");
+			}
+			if (!sameReference(ref, current.value.ref)) {
+				throw new ReviewConflictError("authority");
+			}
+			return current.value.submitted;
+		});
+	}
+
+	feedback(scopeId: string, batchId: BatchId): FeedbackRecord | undefined {
+		reviewHash(scopeId);
+		const record = this.#feedback(batchId);
+		if (record?.selection.scopeId !== scopeId) {
+			return undefined;
+		}
+		try {
+			return { ...record, annotations: this.#annotations(record.selection, batchId) };
+		} catch (error) {
+			throw new StorageRecordError(batchId, errorCause(error));
+		}
+	}
+
+	freezeFeedback(input: FeedbackSelection): FeedbackRecord {
+		const selection = decodeFeedbackSelection(input);
+		const { scopeId, batchId } = selection;
+		const existing = this.#feedback(batchId);
+		if (existing) {
+			if (!isDeepStrictEqual(existing.selection, selection)) {
+				throw new ReviewConflictError("operation");
+			}
+			return { ...existing, annotations: this.#annotations(selection, batchId) };
+		}
+		if (this.#database.prepare("SELECT 1 FROM review_feedback WHERE batch_id = ? AND released = 1").get(batchId)) {
+			throw new ReviewConflictError("operation");
+		}
+		if (this.#position(scopeId)?.revision !== selection.expectedRevision) {
+			throw new ReviewConflictError("revision");
+		}
+		const annotations = this.#annotations(selection);
+		this.#database.prepare("INSERT INTO review_feedback(record) VALUES (?)").run(JSON.stringify(selection));
+		return { selection, annotations };
+	}
+
+	deliverFeedback(scopeId: string, batchId: BatchId, entryId: string): FeedbackRecord {
+		referenceText(entryId);
+		const frozen = this.feedback(scopeId, batchId);
+		if (!frozen || (frozen.entryId !== undefined && frozen.entryId !== entryId)) {
+			throw new ReviewConflictError("operation");
+		}
+		if (frozen.entryId !== undefined) {
+			return frozen;
+		}
+		this.#database.prepare("UPDATE review_feedback SET entry_id = ? WHERE batch_id = ?").run(entryId, batchId);
+		return { ...frozen, entryId };
+	}
+
+	releaseFeedback(scopeId: string, batchId: BatchId): void {
+		const record = this.#feedback(batchId);
+		if (record?.selection.scopeId !== reviewHash(scopeId) || record.entryId !== undefined) {
+			throw new ReviewConflictError("operation");
+		}
+		this.#database.prepare("UPDATE review_feedback SET released = 1 WHERE batch_id = ?").run(batchId);
+	}
+
 	pinPlacements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPinPlacement> {
 		const rows = this.#database
 			.prepare(`SELECT source_commit, revision, source, node_id, x, y FROM review_pin_placement
@@ -562,16 +722,12 @@ export class SqliteReviews {
 			}
 			return existing.operation;
 		}
-		const latest = this.#database
-			.prepare(`SELECT CASE WHEN octet_length(id) = 64 THEN id END AS id, revision FROM review_commit
-				WHERE scope = ? ORDER BY revision DESC LIMIT 1`)
-			.get(scopeId);
-		const head = latest && journalPosition(scopeId, latest);
+		const head = this.#position(scopeId);
 		if (!head || head.revision !== expectedRevision) {
 			throw new ReviewConflictError("revision");
 		}
 		const current = this.#current(scopeId, annotationId);
-		if (!current?.value) {
+		if (!current?.value || current.feedback) {
 			throw new ReviewConflictError("revision");
 		}
 		if (!sameReference(ref, current.receipt.ref)) {

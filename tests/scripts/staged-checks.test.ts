@@ -109,6 +109,7 @@ const viewerTests = [
 	"tests/server/viewer-comments.test.ts",
 	"tests/server/viewer-draft.test.ts",
 	"tests/server/viewer-earlier-pins.test.ts",
+	"tests/server/viewer-feedback.test.ts",
 	"tests/server/viewer-frame-connection.test.ts",
 	"tests/server/viewer-pairing.test.ts",
 	"tests/server/viewer-pick-session.test.ts",
@@ -570,6 +571,8 @@ describe("staged checks", () => {
 		...[
 			"src/browser/viewer-comments.ts",
 			"src/browser/viewer-comment-revision.ts",
+			"src/browser/viewer-feedback.ts",
+			"src/browser/viewer-feedback-controls.ts",
 			"src/browser/viewer-quote.ts",
 			"src/protocol/viewer-comments.ts",
 		].map((path) => ({
