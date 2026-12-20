@@ -1,0 +1,238 @@
+@theme {
+	--spacing: 0.25rem;
+	--font-sans: system-ui, sans-serif;
+	--leading-normal: 1.5;
+}
+
+@theme inline {
+	--color-surface: var(--source-bg);
+	--color-accent: var(--source-tag);
+	--color-control: var(--source-comment);
+	--color-divider: color-mix(in srgb, var(--source-fg) 23%, var(--source-bg));
+	--color-muted: color-mix(in srgb, var(--source-fg) 75%, var(--source-bg));
+	--color-subtle: color-mix(in srgb, var(--source-fg) 5%, var(--source-bg));
+}
+
+body {
+	@apply m-0 font-sans leading-normal;
+}
+
+main {
+	@apply mx-auto box-border max-w-[100rem] px-3 py-2 wrap-anywhere;
+}
+
+header {
+	@apply grid grid-cols-[minmax(0,max-content)_auto_minmax(max-content,1fr)] items-center gap-x-3;
+}
+
+header h1 {
+	@apply m-0 truncate text-[1.0625rem] font-[650];
+}
+
+header details {
+	@apply justify-self-end text-[0.8125rem] text-muted;
+}
+
+header details[open] {
+	@apply col-span-full justify-self-start;
+}
+
+header summary {
+	@apply py-2;
+}
+
+header p {
+	@apply mt-0 max-w-[68ch];
+}
+
+.version {
+	@apply justify-self-start rounded-[0.375rem] bg-subtle px-2 py-1 text-[0.8125rem] font-[550] text-muted;
+}
+
+nav ul {
+	@apply my-1 flex max-h-[20vh] list-none flex-wrap gap-x-4 gap-y-1 overflow-auto p-1 text-[0.875rem];
+}
+
+main:has(#show-rendition[aria-pressed="true"]) nav:has(li:only-child) {
+	@apply hidden;
+}
+
+a {
+	@apply text-accent underline-offset-2;
+}
+
+a[aria-current] {
+	@apply font-[700];
+}
+
+:focus-visible {
+	@apply outline-2 outline-offset-2 outline-solid outline-accent;
+}
+
+#review-layout {
+	@apply grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 pt-1;
+}
+
+#view-mode:not([hidden]) {
+	@apply flex flex-wrap items-center gap-1;
+}
+
+#open-comment {
+	margin-inline-start: 0.625rem;
+}
+
+@media (max-width: 38rem) {
+	#open-comment {
+		margin-inline-start: 0;
+	}
+}
+
+button,
+summary {
+	@apply cursor-pointer;
+}
+
+button,
+#comments > summary {
+	@apply box-border max-w-full rounded-[0.5rem] border border-solid border-divider bg-surface px-3 py-2 text-inherit;
+	font: inherit;
+	font-weight: 550;
+	font-size: 0.875rem;
+}
+
+button:enabled:hover,
+#comments > summary:hover {
+	@apply bg-subtle;
+}
+
+button[aria-pressed="true"],
+button[aria-pressed="true"]:hover {
+	@apply border-accent bg-accent font-[750] text-surface;
+}
+
+@media (forced-colors: active) {
+	button[aria-pressed="true"] {
+		@apply underline underline-offset-2;
+	}
+}
+
+button:disabled {
+	@apply cursor-default opacity-60;
+}
+
+#source-panel,
+#rendition-panel,
+#review-layout > p {
+	@apply col-span-full min-w-0;
+}
+
+#source,
+#rendition-panel iframe {
+	@apply block box-border w-full min-w-[0] rounded-[0.625rem] border border-solid border-divider;
+}
+
+#rendition-panel iframe {
+	box-sizing: content-box;
+	width: calc(100% - 2px);
+	height: max(12rem, 100dvh - 9rem);
+}
+
+#source {
+	@apply h-[60vh] min-h-[12rem] overflow-auto;
+	line-height: 1.25rem;
+	overflow-anchor: none;
+}
+
+#source pre {
+	@apply m-0;
+	line-height: inherit;
+}
+
+#source code {
+	@apply text-[0.875rem];
+	line-height: inherit;
+}
+
+#source p {
+	@apply m-4;
+}
+
+#selected-file,
+#source-version {
+	@apply my-1 text-[0.9375rem];
+}
+
+#selection-status:empty,
+#earlier-pins-status:empty,
+#comment-status:empty {
+	@apply m-0;
+}
+
+#viewer-comments {
+	@apply col-start-2 row-start-1 min-w-0 max-w-[44rem];
+}
+
+#viewer-comments:has(section:not([hidden]), #comments[open], #comment-status:not(:empty), > button:not([hidden])) {
+	@apply col-span-full row-start-2;
+}
+
+#viewer-comments section,
+#comments[open] {
+	@apply mb-2 rounded-[0.625rem] border border-solid border-divider p-3;
+}
+
+#viewer-comments h2,
+#review-pairing p {
+	@apply mt-0;
+}
+
+#comment-form textarea {
+	@apply my-2 block box-border w-full resize-y rounded-[0.375rem] border border-solid border-control bg-surface p-2 text-inherit;
+	font: inherit;
+}
+
+#earlier-pins {
+	@apply mt-3;
+}
+
+#earlier-pins li p,
+#submitted-annotations li {
+	@apply whitespace-pre-wrap;
+}
+
+#earlier-pins-pager[aria-disabled="true"] {
+	color: GrayText;
+}
+
+#submitted-annotations li {
+	@apply my-2;
+}
+
+#submitted-annotations li[data-marker-group] {
+	@apply ps-1.5;
+	border-inline-start: 3px solid var(--source-tag);
+}
+
+@media (min-width: 70rem) {
+	#rendition-panel iframe {
+		height: max(12rem, 100dvh - 6.75rem);
+	}
+
+	main {
+		@apply px-5;
+	}
+
+	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden])) {
+		@apply grid-cols-[minmax(0,1fr)_minmax(18rem,26rem)] gap-x-4;
+	}
+
+	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden])) #viewer-comments {
+		@apply col-start-2 col-end-3 row-span-2 row-start-1 overflow-auto p-1;
+		max-height: max(12rem, 100dvh - 4.25rem);
+	}
+
+	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden]))
+		:is(#rendition-panel, #source-panel) {
+		@apply col-start-1 col-end-2 row-start-2;
+	}
+}

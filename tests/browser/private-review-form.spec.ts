@@ -1350,7 +1350,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const body = page.locator("body");
 			const restarted = await exchangePage(pressPager, restartedNewest, async () => {
 				await expectSamePagerFocused();
-				await page.getByRole("heading", { name: "Inert artefact preview", exact: true }).click();
+				await page.getByRole("heading", { name: "Private review", exact: true }).click();
 				expect(await body.evaluate(focusOwner)).toBe("expected control");
 			});
 			expect(restarted.cursor).toBeNull();
@@ -3058,14 +3058,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					frame.evaluate((node, value) => {
 						node.style.height = `${value}px`;
 					}, height);
-				if (empty) {
-					await setHeight(230);
+				if (empty || change === "native pointer motion during same-size translation") {
 					await frame.evaluate(() => {
 						document.body.style.paddingBottom = "100vh";
 					});
-				} else {
-					await setHeight(resizes ? 900 : 1400);
 				}
+				const initialHeight = resizes ? 900 : 1400;
+				await setHeight(empty ? 230 : initialHeight);
 				if (longLabels) {
 					await preview.getByRole("heading").evaluateAll((headings) => {
 						for (const heading of headings) {
@@ -3454,10 +3453,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					const hitY = Math.round(nativeHit.y + nativeHit.height / 2);
 					expect(await pickMessages("pointermove", () => page.mouse.move(hitX, hitY))).toStrictEqual([]);
 					const localX = await frame.evaluate(
-						(node, shellX) => Math.round(shellX - node.getBoundingClientRect().left - node.clientLeft),
+						(node, shellX) => shellX - node.getBoundingClientRect().left - node.clientLeft,
 						hitX,
 					);
-					const localY = Math.round(hitY - translated.top);
+					const localY = hitY - translated.top;
 					const nativePointer: unknown = JSON.parse((await inside.getAttribute("data-pick-pointer")) ?? "null");
 					expect(nativePointer).toStrictEqual([localX, localY, nodeId]);
 					const decoyId = await decoy.getAttribute("data-review-node");
@@ -5803,3 +5802,58 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 }
+
+test("the review opens with the artefact in view on mobile and desktop", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-layout-"));
+	await using terminal = launchPi("regular", scratch.path, "chart");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await page.setViewportSize({ width: 390, height: 844 });
+	await openPreview(page, terminal);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+	await expect(frame).toBeVisible();
+	const checkLayout = async () => {
+		expect(
+			await frame.evaluate((preview) => {
+				const bounds = preview.getBoundingClientRect();
+				return {
+					fits: document.documentElement.scrollWidth <= innerWidth,
+					visible: Math.min(bounds.bottom, innerHeight) - Math.max(bounds.top, 0) >= innerHeight * 0.75,
+				};
+			}),
+		).toStrictEqual({ fits: true, visible: true });
+	};
+	await checkLayout();
+	await expect(page.getByRole("heading", { name: "Private review", exact: true })).toBeVisible();
+	const limits = page.getByText("Scripts off", { exact: true });
+	await limits.press("Enter");
+	await expect(page.getByText(/The preview uses index.html/u)).toBeVisible();
+	await limits.press("Enter");
+	await page.setViewportSize({ width: 1280, height: 800 });
+	await checkLayout();
+	await page.getByRole("button", { name: "Exact source" }).press("Enter");
+	await expect(page.getByRole("region", { name: "Published source" })).toBeVisible();
+	await expect(frame).toBeHidden();
+	await terminal.quit();
+});
+
+test("a long comment leaves the preview and source in view beside it", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-column-"));
+	await using terminal = launchPi("regular", scratch.path, "chart");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await page.setViewportSize({ width: 1280, height: 800 });
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact" }).click();
+	await pairPreview(page, terminal);
+	const note = "Check this count.\n".repeat(150).trimEnd();
+	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(note);
+	await submitComment(page, page.getByRole("button", { name: "Add comment" }), note);
+	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	const comments = page.locator("#comments");
+	await comments.locator("summary").first().click();
+	await expect(comments.getByRole("listitem")).toHaveText(note);
+	await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toBeInViewport({ ratio: 0.9 });
+	await page.getByRole("button", { name: "Exact source" }).click();
+	await expect(page.getByRole("region", { name: "Published source" })).toBeInViewport({ ratio: 0.9 });
+	await closeReview(page);
+	await terminal.quit();
+});

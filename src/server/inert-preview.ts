@@ -17,7 +17,8 @@ import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutlin
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
 import { sourceViewStylesheet } from "./source-view.ts";
-import { viewerCommentsMarkup, viewerCommentsStylesheet } from "./viewer-comments-view.ts";
+import { viewerCommentsMarkup } from "./viewer-comments-view.ts";
+import { viewerElementPickerStylesheet } from "./viewer-element-picker.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	readonly files: readonly {
@@ -131,7 +132,7 @@ function notFound(): PreviewResponse {
 
 const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
-const reviewStylesheet = `${sourceViewStylesheet}\n${viewerCommentsStylesheet}`;
+const reviewStylesheet = `${sourceViewStylesheet}\n${viewerElementPickerStylesheet}`;
 const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
 const reviewScriptHash = createHash("sha256").update(reviewScript).digest("base64");
 
@@ -452,7 +453,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: `<template id="rendition-targets">${pickerInventory(targets)}</template><p id="element-picker-status" role="status" aria-label="Element picker"></p>`;
 		const renditionMarkup =
 			rendition.kind === "available"
-				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}"${pickerData} hidden><h2>Limited source-derived preview — version ${ref.version}</h2><p>Source-derived from index.html. Authored scripts, form controls and navigation are omitted; visuals and layout may be absent.</p><div id="rendition-viewport"></div>${pickerMarkup}</section>`
+				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}"${pickerData} hidden><div id="rendition-viewport"></div>${pickerMarkup}</section>`
 				: `<p role="status">${escapeSource(rendition.reason)}</p>`;
 		const previousSourceControl =
 			previous === undefined
@@ -472,14 +473,19 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			targets === undefined
 				? ""
 				: ' <button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>';
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Limited source-derived preview</button>${commentControl}${pickControl}</div>`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
 		const commentsMarkup =
 			comments === undefined ? "" : viewerCommentsMarkup(commentsPath, title, ref.version, earlierAvailable);
-		const viewerControls = previewFirst
-			? `${modeControls}<div id="review-layout">${commentsMarkup}${renditionMarkup}</div>`
-			: `${renditionMarkup}${modeControls}${commentsMarkup}`;
+		const heading = escapeSource(title.trim() || "Untitled artefact");
+		const header = `<header>
+<h1><bdi>${heading}</bdi></h1>
+<span class="version">Version ${ref.version}</span>
+<details><summary>Scripts off</summary>
+<p>The preview uses index.html. It omits authored scripts, form controls and navigation. Images and layout may differ from the original. Choose Exact source to inspect the published files.</p>
+</details>
+</header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
 		const script = comments === undefined ? sourceViewScript : reviewScript;
 		const styleHash = comments === undefined ? sourceStyleHash : reviewStyleHash;
@@ -495,7 +501,20 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 					.join("");
 				return previewResponse(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main><h1>Inert artefact preview</h1><p>Version ${ref.version}. Inert: no authored execution. Exact source or a limited source-derived preview.</p><nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${fileNavigation}</ul></nav><section id="source-panel" aria-label="Exact source"><h2 id="selected-file">${escapeSource(selected.info.path)}</h2><p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p><div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div></section>${viewerControls}${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script></body></html>`,
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main>
+${header}
+<nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${fileNavigation}</ul></nav>
+<div id="review-layout">
+${modeControls}
+${commentsMarkup}
+<section id="source-panel" aria-label="Exact source">
+<h2 id="selected-file">${escapeSource(selected.info.path)}</h2>
+<p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p>
+<div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div>
+</section>
+${renditionMarkup}
+</div>
+${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script></body></html>`,
 					`default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});

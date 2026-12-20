@@ -58,7 +58,8 @@ test("earlier exact entry source leaves the opening source position and inert fr
 		await previous.click();
 		await second.started.promise;
 		await expect(status).toHaveText("Loading version 1 source…");
-		await expect(page.getByRole("heading", { name: "Limited source-derived preview — version 2" })).toBeVisible();
+		await expect(page.getByText("Version 2", { exact: true })).toBeVisible();
+		await expect(page.getByRole("region", { name: "Limited source-derived preview" })).toBeVisible();
 		second.result.resolve(earlier);
 		await expect(status).toHaveText("Loaded version 1 source. Preview unchanged.");
 		await expect(region).toBeHidden();

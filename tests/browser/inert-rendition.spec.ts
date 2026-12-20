@@ -228,3 +228,25 @@ test("a refused inert rendition leaves exact source, file selection and source r
 		await preview.close();
 	}
 });
+
+test("the active view stays distinct with forced colours during keyboard navigation", async ({ page }) => {
+	await page.emulateMedia({ forcedColors: "active" });
+	const snapshot = publishedPreviewFixture("<h1>Route map</h1>");
+	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
+	try {
+		await page.goto(preview.url);
+		const source = page.getByRole("button", { name: "Exact source" });
+		const rendition = page.getByRole("button", { name: "Limited source-derived preview" });
+		await expect(source).toHaveCSS("text-decoration-line", "underline");
+		await expect(rendition).toHaveCSS("text-decoration-line", "none");
+		await source.focus();
+		await page.keyboard.press("Tab");
+		await expect(rendition).toBeFocused();
+		await page.keyboard.press("Enter");
+		await expect(rendition).toHaveAttribute("aria-pressed", "true");
+		await expect(rendition).toHaveCSS("text-decoration-line", "underline");
+		await expect(source).toHaveCSS("text-decoration-line", "none");
+	} finally {
+		await preview.close();
+	}
+});

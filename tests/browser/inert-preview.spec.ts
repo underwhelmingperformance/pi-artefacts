@@ -19,6 +19,8 @@ test("keyboard file selection shows one exact inert source and one unavailable m
 		const source = page.getByRole("region", { name: "Published source" });
 		const links = page.getByRole("navigation", { name: "Published files" }).getByRole("link");
 		await page.keyboard.press("Tab");
+		await expect(page.getByText("Scripts off", { exact: true })).toBeFocused();
+		await page.keyboard.press("Tab");
 		await expect(links.nth(0)).toBeFocused();
 		await page.keyboard.press("Tab");
 		await expect(links.nth(1)).toBeFocused();
@@ -50,6 +52,10 @@ test("keyboard file selection shows one exact inert source and one unavailable m
 		await page.keyboard.press("Tab");
 		await page.keyboard.press("Tab");
 		await page.keyboard.press("Tab");
+		await page.keyboard.press("Tab");
+		await expect(page.getByRole("button", { name: "Exact source" })).toBeFocused();
+		await page.keyboard.press("Tab");
+		await expect(page.getByRole("button", { name: "Limited source-derived preview" })).toBeFocused();
 		await page.keyboard.press("Tab");
 		await expect(source).toBeFocused();
 	} finally {

@@ -44,6 +44,10 @@ test("keyboard file selection restores the same exact source context when earlie
 		expect(new TextEncoder().encode(displayedSource ?? "")).toStrictEqual(snapshot.files[0]!.data);
 		await page.keyboard.press("Tab");
 		await page.keyboard.press("Tab");
+		await expect(page.getByRole("button", { name: "Exact source" })).toBeFocused();
+		await page.keyboard.press("Tab");
+		await expect(page.getByRole("button", { name: "Limited source-derived preview" })).toBeFocused();
+		await page.keyboard.press("Tab");
 		await expect(source).toBeFocused();
 		await page.keyboard.press("Home");
 		await expect(source).toHaveJSProperty("scrollTop", 0);

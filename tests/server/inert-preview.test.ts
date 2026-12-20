@@ -90,11 +90,11 @@ describe(startInertPreview, () => {
 					text,
 				})),
 				sourceLabel: shell.body.includes("Exact source — version 4"),
-				previewLabel: shell.body.includes("Limited source-derived preview — version 4"),
+				previewLabel: shell.body.includes(">Version 4<"),
 				gap: sockets.request(0, preview.url, { target: `/p/${capability}/versions/3/entry-source` }).status,
 				reads: [...calls],
 			}).toStrictEqual({
-				buttons: ["Exact source", "Limited source-derived preview", "Read version 1 entry source"],
+				buttons: ["Exact source", "Preview", "Read version 1 entry source"],
 				links: [
 					{ href: new URL(preview.url).pathname, hidden: false, text: "index.html" },
 					{ href: earlierPagePath, hidden: false, text: "Open version 1 entry source" },
@@ -239,7 +239,7 @@ describe(startInertPreview, () => {
 				links: elements(sockets.request(0, preview.url).body, ["a"]).map(({ text }) => text),
 				earlier: sockets.request(0, preview.url, { target: `/p/${capability}/versions/3/entry-source` }).status,
 			}).toStrictEqual({
-				buttons: ["Exact source", "Limited source-derived preview"],
+				buttons: ["Exact source", "Preview"],
 				links: ["index.html"],
 				earlier: 404,
 			});

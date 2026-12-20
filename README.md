@@ -9,8 +9,8 @@ tool and `/artefacts` command through Pi 1.10.0. The package does not provide ac
 ## Pi package authoring
 
 Load the package directory through Pi's package resource loader. When loading from a source checkout, install the locked
-dependencies and run `pnpm build` first. That build generates the gallery stylesheet and offline assets. The packed
-package already includes those files. The extension uses the host's public SDK and the package's production
+dependencies and run `pnpm build` first. That build generates the viewer and gallery stylesheets and offline assets. The
+packed package already includes those files. The extension uses the host's public SDK and the package's production
 dependencies. `/artefacts config` displays storage settings in TUI, JSON or RPC mode; plain print mode is not supported
 by that command.
 
@@ -953,12 +953,12 @@ source, including literal entities and carriage returns. Unsupported media types
 explicit unavailable message. The published source is never rewritten or executed. There are no raw-file, filesystem,
 publication-asset or library routes.
 
-Trusted mode buttons distinguish **Exact source** from a **Limited source-derived preview** of `index.html`. The preview
-uses the bounded static HTML export transform on the exact checked snapshot, not the active renderer. It retains
-supported semantic content, inline styles and re-encoded local PNGs; scripts, forms, controls, active links and external
-resources are omitted. The read-only rendition shows itemised source-derived warnings. The review preview shows only a
-general limitations notice. A transform refusal is labelled and leaves exact source and file selection available;
-corrupt checked reads still fail before listening. No last-good substitute is shown.
+Choose **Exact source** to inspect a file or **Preview** to see a limited rendition of `index.html`. Expand **Scripts
+off** to read about the limitations. The preview uses the static HTML export transform on the checked snapshot. It
+retains supported semantic content, inline styles and re-encoded local PNGs. It omits authored scripts, forms, form
+controls, active links and external resources. The read-only rendition lists individual warnings. The review preview
+shows the general limitations. If the transform refuses the document, the viewer explains why and still offers exact
+source and file selection. Corrupt reads fail before the viewer opens. The viewer never substitutes an earlier version.
 
 For native opens by exact `version`, the runtime selects the greatest published version number below the opening version
 from the checked publication history. The lookup skips uncommitted reservations. The earlier-source control is absent if

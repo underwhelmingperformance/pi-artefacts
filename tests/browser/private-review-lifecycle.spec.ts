@@ -51,7 +51,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			{ concurrency: 1 },
 		);
 		await expect(page.locator("#pin-markers button")).toHaveCount(0);
-		await expect(page.getByRole("heading", { name: "Limited source-derived preview — version 2" })).toBeVisible();
+		await expect(page.getByText("Version 2", { exact: true })).toBeVisible();
+		await expect(page.getByRole("region", { name: "Limited source-derived preview" })).toBeVisible();
 		await closeReview(page);
 		await terminal.quit();
 	});

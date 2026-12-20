@@ -1941,7 +1941,7 @@ describe("native Pi authoring", () => {
 				status: response.status,
 				execution: execution.status,
 				source: page.includes("Static review source"),
-				preview: page.includes(">Limited source-derived preview</button>"),
+				preview: page.includes(">Preview</button>"),
 				wholeArtefact: page.includes(">Whole artefact</button>"),
 				pickElement: page.includes(">Pick element</button>"),
 				comments: page.includes(">Comments</summary>"),

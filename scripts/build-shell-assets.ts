@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { build } from "esbuild";
 
-import { buildGalleryStylesheet } from "./build-gallery-stylesheet.ts";
+import { buildShellStylesheet } from "./build-shell-stylesheet.ts";
 
 async function checkBrowserTypes(): Promise<void> {
 	const compiler = spawn(
@@ -54,7 +54,8 @@ async function buildShellScript(asset: ShellScript): Promise<void> {
 export async function buildShellAssets(): Promise<void> {
 	await checkBrowserTypes();
 	await Promise.all([
-		buildGalleryStylesheet(),
+		buildShellStylesheet("gallery"),
+		buildShellStylesheet("viewer"),
 		buildShellScript({ entry: "rendition-review-bridge", exportName: "renditionReviewBridge" }),
 		buildShellScript({ entry: "viewer", exportName: "sourceViewScript" }),
 		buildShellScript({ entry: "viewer-comments", exportName: "reviewScript" }),

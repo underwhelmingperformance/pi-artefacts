@@ -1,3 +1,5 @@
+import { viewerStylesheet } from "#viewer-stylesheet";
+
 import { sourceStylesheet } from "./source-highlighting.ts";
 
-export const sourceViewStylesheet = `${sourceStylesheet}body{margin:1rem;font-family:system-ui,sans-serif}main{max-width:90rem;margin:auto}nav ul{display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;padding-left:1.5rem}nav li{min-width:0}a{color:var(--source-tag);overflow-wrap:anywhere}a[aria-current]{font-weight:bold}a:focus-visible,#source:focus-visible{outline:2px solid var(--source-tag);outline-offset:3px}#source{height:60vh;min-height:12rem;overflow:auto;border:1px solid var(--source-comment);line-height:1.25rem;overflow-anchor:none}#source pre{margin:0;line-height:inherit}#source code{font-size:.875rem;line-height:inherit}#source p{margin:1rem}#selection-status{min-height:1.5em}#view-mode{margin-block:1rem}button{font:inherit;color:inherit;background:var(--source-bg);border:1px solid var(--source-comment);padding:.5rem;cursor:pointer}button[aria-pressed="true"]{font-weight:bold}button:focus-visible{outline:2px solid var(--source-tag);outline-offset:3px}button:disabled{cursor:default;opacity:.6}#rendition-panel iframe{display:block;width:100%;height:60vh;min-height:12rem;border:1px solid var(--source-comment)}`;
+export const sourceViewStylesheet = `${sourceStylesheet}\n${viewerStylesheet}`;
