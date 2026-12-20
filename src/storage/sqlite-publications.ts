@@ -37,7 +37,12 @@ import {
 	decodeCaptureCleanupRecord,
 	retiredDraftCopy,
 } from "../domain/capture-cleanup.ts";
-import type { CaptureCleanupRecord, PendingCaptureCleanup } from "../domain/capture-cleanup.ts";
+import type {
+	CaptureCleanupCandidate,
+	CaptureCleanupRecord,
+	PendingCaptureCleanup,
+	RetiredDraftCopy,
+} from "../domain/capture-cleanup.ts";
 import { compareCapturePaths, parseCaptureInventory } from "../domain/capture-inventory.ts";
 import {
 	copyAttachmentOwner,
@@ -340,6 +345,26 @@ export function parseReceiptScope(value: unknown): ReceiptScope | undefined {
 	}
 	const { sessionId } = parsePublicationScope({ sessionId: fields.get("sessionId"), consumerId: "recovery" });
 	return { sessionId };
+}
+
+function requireCleanupEvidence(record: CaptureCleanupRecord, retired: RetiredDraftCopy): void {
+	if (
+		record.copyDigest !== retired.digest ||
+		record.captureDigest !== retired.inventory.digest ||
+		record.bytes !== retired.inventory.totalBytes ||
+		captureCleanupProofSlots(record.proof) !== captureCleanupPayloadLayout(retired.inventory).slots
+	) {
+		throw new CaptureCleanupConflictError("target");
+	}
+}
+
+function requireReceiptPage(limit: number, after: string | undefined): void {
+	if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+		throw new InputValidationError("Invalid receipt page limit");
+	}
+	if (after !== undefined && (typeof after !== "string" || !/^[a-f\d]{64}$/u.test(after))) {
+		throw new InputValidationError("Expected an operation digest");
+	}
 }
 
 function invalid(message: string): never {
@@ -881,6 +906,71 @@ export class SqlitePublications {
 		return record;
 	}
 
+	cleanupCandidates(scope: PublicationScope, limit: number, after?: string): Page<CaptureCleanupCandidate> {
+		const { sessionId, consumerId } = parsePublicationScope(scope);
+		requireReceiptPage(limit, after);
+		// SQLite needs the explicit exclusion of cleanup receipts to use the partial operation_status index.
+		const rows = this.#database
+			.prepare(`
+				SELECT copy.operation_key, copy.receipt, copy.checksum,
+					cleanup.operation_key AS cleanup_key, cleanup.receipt AS cleanup_receipt, cleanup.checksum AS cleanup_checksum
+				FROM operation AS copy
+				LEFT JOIN operation AS cleanup ON cleanup.kind = 'capture-cleanup'
+					AND cleanup.session_id = copy.session_id AND cleanup.consumer_id = copy.consumer_id
+					AND cleanup.cleanup_target = json_extract(copy.receipt, '$.operation.operationId')
+				WHERE copy.session_id = ? AND copy.consumer_id = ? AND copy.operation_key > ?
+					AND copy.kind <> 'capture-cleanup' AND copy.status = 'committed'
+					AND copy.kind = 'attach' AND json_extract(copy.receipt, '$.request.source.kind') = 'draft'
+					AND json_extract(cleanup.receipt, '$.deletion') IS NOT 'complete'
+				ORDER BY copy.operation_key LIMIT ?
+			`)
+			.iterate(sessionId, consumerId, after ?? "", limit + 1);
+		const items: CaptureCleanupCandidate[] = [];
+		let last: OperationKey | undefined = undefined;
+		for (const row of rows) {
+			if (items.length === limit && last) {
+				return { items, nextCursor: operationKeyDigest(last) };
+			}
+			const copy = this.#checkedReceipt(row);
+			if (
+				!isCopyAttachment(copy) ||
+				copy.operation.sessionId !== sessionId ||
+				copy.operation.consumerId !== consumerId
+			) {
+				return invalid("Expected a COPY in this scope");
+			}
+			const retired = retiredDraftCopy(copy);
+			if (!retired) {
+				return invalid("Expected a retired draft COPY in this scope");
+			}
+			const pending = row["cleanup_key"] !== null;
+			if (pending) {
+				const cleanup = this.#decode({
+					operation_key: row["cleanup_key"],
+					receipt: row["cleanup_receipt"],
+					checksum: row["cleanup_checksum"],
+				});
+				if (cleanup.kind !== "capture-cleanup" || !isDeepStrictEqual(cleanup.target, copy.operation)) {
+					return invalid("Capture cleanup disagrees with its target");
+				}
+				try {
+					requireCleanupEvidence(cleanup, retired);
+				} catch (error) {
+					throw new StorageRecordError("capture cleanup", errorCause(error));
+				}
+			}
+			last = copy.operation;
+			items.push({
+				copyOperationId: copy.operation.operationId,
+				artefactId: copy.result.binding.artefactId,
+				title: copy.result.initialArtefact.title,
+				bytes: retired.inventory.totalBytes,
+				pending,
+			});
+		}
+		return { items };
+	}
+
 	cleanupForTarget(input: OperationKey): CaptureCleanupRecord | undefined {
 		const target = parseOperationKey(input);
 		this.#key(target);
@@ -909,14 +999,7 @@ export class SqlitePublications {
 		if (!retired) {
 			throw new CaptureCleanupConflictError("ineligible");
 		}
-		if (
-			record.copyDigest !== retired.digest ||
-			record.captureDigest !== retired.inventory.digest ||
-			record.bytes !== retired.inventory.totalBytes ||
-			captureCleanupProofSlots(record.proof) !== captureCleanupPayloadLayout(retired.inventory).slots
-		) {
-			throw new CaptureCleanupConflictError("target");
-		}
+		requireCleanupEvidence(record, retired);
 	}
 
 	#existingCleanup(expected: PendingCaptureCleanup): CaptureCleanupRecord | undefined {
@@ -1056,12 +1139,7 @@ export class SqlitePublications {
 		selection: "all" | BindingChangeRange | PublicationOperation["status"],
 		project: (record: StoredOperation, bytes: number) => Item,
 	): Page<Item> {
-		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-			throw new InputValidationError("Invalid receipt page limit");
-		}
-		if (after !== undefined && (typeof after !== "string" || !/^[a-f\d]{64}$/u.test(after))) {
-			throw new InputValidationError("Expected an operation digest");
-		}
+		requireReceiptPage(limit, after);
 		const filter = parseReceiptScope(scope);
 		const conditions = ["operation_key > ?"];
 		const parameters = [after ?? ""];

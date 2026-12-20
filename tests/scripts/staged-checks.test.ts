@@ -584,6 +584,20 @@ describe("staged checks", () => {
 			},
 		},
 		{
+			change: "the title in viewer and cleanup menus",
+			diff: "M\0src/pi/artefact-title.ts\0",
+			expected: {
+				tests: ["tests/pi/native-authoring.test.ts", "tests/pi/capture-cleanup-command.test.ts"],
+				browser: [commandSpec],
+				packed: false,
+			},
+		},
+		...["capture-cleanup", "capture-cleanup-command", "capture-cleanup-confirmation"].map((module) => ({
+			change: module,
+			diff: `M\0src/pi/${module}.ts\0`,
+			expected: { tests: ["tests/pi/capture-cleanup-command.test.ts"], browser: [], packed: false },
+		})),
+		{
 			change: "the Pi configuration command",
 			diff: "M\0src/pi/artefact-configuration-command.ts\0",
 			expected: { tests: configurationTests, browser: [...configurationSpecs, commandSpec], packed: false },

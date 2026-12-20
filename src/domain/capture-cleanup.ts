@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 
+import type { ArtefactId, OperationId } from "../api/types.ts";
 import type { CaptureInventory } from "./capture-inventory.ts";
 import type { CopyAttachmentRecord } from "./copy-attachment.ts";
 import { FILE_PATH_LIMITS } from "./file-path.ts";
@@ -33,6 +34,14 @@ export function retiredDraftCopy(copy: CopyAttachmentRecord): RetiredDraftCopy |
 		.update(JSON.stringify(copy))
 		.digest("hex");
 	return { inventory: copy.capture, digest };
+}
+
+export interface CaptureCleanupCandidate {
+	readonly copyOperationId: OperationId;
+	readonly artefactId: ArtefactId;
+	readonly title: string;
+	readonly bytes: number;
+	readonly pending: boolean;
 }
 
 export interface CaptureCleanupRequest {

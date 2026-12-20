@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
-import type { OperationId } from "../api/types.ts";
-import type { CaptureCleanupPlan } from "../domain/capture-cleanup.ts";
+import type { OperationId, Page } from "../api/types.ts";
+import type { CaptureCleanupPlan, CaptureCleanupCandidate } from "../domain/capture-cleanup.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
@@ -17,6 +17,7 @@ interface CleanupOrigin {
 }
 
 export interface AdmittedCaptureCleanup extends CleanupOrigin {
+	readonly candidates: (limit: number, after?: string) => Promise<Page<CaptureCleanupCandidate>>;
 	readonly run: (
 		copyOperationId: OperationId,
 		confirm: (plan: CaptureCleanupPlan) => Promise<string | false>,
@@ -45,6 +46,17 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 	const { signal, requireOrigin } = host;
 	requireOrigin();
 
+	const scope = { sessionId: host.sessionId, consumerId: UNPUBLISHED_INHERITANCE_CONSUMER };
+	const candidates: AdmittedCaptureCleanup["candidates"] = async (limit, after) => {
+		requireOrigin();
+		const root = await host.root;
+		requireOrigin();
+		const cleanup = new CaptureCleanup(root, { operationLimits: host.limits });
+		const page = await cleanup.candidates(scope, limit, after, signal);
+		requireOrigin();
+		return page;
+	};
+
 	const run: AdmittedCaptureCleanup["run"] = async (copyOperationId, confirm) => {
 		requireOrigin();
 		const root = await host.root;
@@ -52,8 +64,7 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 
 		const target: OperationKey = {
 			storageId: root.identity.storageId,
-			sessionId: host.sessionId,
-			consumerId: UNPUBLISHED_INHERITANCE_CONSUMER,
+			...scope,
 			operationId: copyOperationId,
 		};
 		const cleanup = new CaptureCleanup(root, { operationLimits: host.limits });
@@ -113,5 +124,5 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 		}
 	};
 
-	return { signal, requireOrigin, run };
+	return { signal, requireOrigin, candidates, run };
 }

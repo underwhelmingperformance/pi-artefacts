@@ -545,9 +545,18 @@ Interrupted uncaptured draft retries fail closed without recollection. The publi
 branch mutation orchestration remain pending. Draft creation syncs its new files and directories. The store provides no
 whole-store power-loss guarantee. Drafts do not invoke document rendering or select a pinned library catalogue.
 
-## Retired draft-copy capture cleanup
+## Remove temporary draft copies
 
-Run the cleanup command in the native Pi TUI while Pi is idle:
+When Pi inherits an unpublished draft, it saves a temporary copy of the files to create an independent working draft.
+Run `/artefacts cleanup` while Pi is idle to choose a temporary copy from the current session. The list shows up to five
+copies per page. Each row shows the title, the original size in bytes and the end of the artefact ID. You can move
+between pages or press Escape to cancel.
+
+Review the selection before confirming. Removal keeps the working draft, published versions, shared libraries, comments
+and application data. **Resume removal** continues a deletion that you already approved. Some of those files may have
+been removed, so the original size can exceed the space you will recover.
+
+If you already have the operation ID, you can open the same review directly.
 
 ```text
 /artefacts cleanup capture {"copyOperationId":"operation_00000000-0000-4000-8000-000000000001"}

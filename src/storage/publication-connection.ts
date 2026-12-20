@@ -454,6 +454,12 @@ class PublicationQueries {
 		}));
 	}
 
+	cleanupCandidates(...[scope, ...page]: Queries["cleanupCandidates"]["args"]): Promise<Result<"cleanupCandidates">> {
+		return this.#send<"cleanupCandidates">(() => ({
+			query: { method: "cleanupCandidates", args: [parsePublicationScope(scope), ...page] },
+		}));
+	}
+
 	cleanupForTarget(target: Queries["cleanupForTarget"]["args"][0]): Promise<Result<"cleanupForTarget">> {
 		return this.#send<"cleanupForTarget">(() => ({
 			query: { method: "cleanupForTarget", args: [parseOperationKey(target)] },

@@ -511,6 +511,28 @@ async function seedUnrelatedCleanup(root: StoreRoot) {
 }
 
 describe("retired COPY capture cleanup", () => {
+	it("lists a retired COPY without resuming a pending deletion", async () => {
+		await withReferenceStore(async (root) => {
+			const { candidate, copy } = await retiredCopy(root);
+			const { sessionId, consumerId, operationId } = copy.operation;
+			const cleanup = new CaptureCleanup(root);
+			const list = () => cleanup.candidates({ sessionId, consumerId }, 1);
+			const plan = await cleanup.plan(candidate);
+			const item = {
+				copyOperationId: operationId,
+				artefactId: copy.result.binding.artefactId,
+				title: copy.result.initialArtefact.title,
+				bytes: plan.bytes,
+			};
+			await expect(list()).resolves.toStrictEqual({ items: [{ ...item, pending: false }] });
+			await prepareQuarantinedReplay(root, plan);
+			await expect(list()).resolves.toStrictEqual({ items: [{ ...item, pending: true }] });
+			await expect(cleanupDeletion(root, plan)).resolves.toBe("pending");
+			await completeCleanup(root, plan);
+			await expect(list()).resolves.toStrictEqual({ items: [] });
+		});
+	});
+
 	it("reports a conflict when a new copy reuses a completed cleanup ID", async () => {
 		await withReferenceStore(async (root) => {
 			const { copies, input, candidate } = await retiredCopy(root);

@@ -18,6 +18,7 @@ import { operationKeyDigest, parseOperationKey } from "../../src/domain/storage-
 import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { captureCleanupCommand } from "../../src/pi/capture-cleanup-command.ts";
+import type { AdmittedCaptureCleanup } from "../../src/pi/capture-cleanup.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import { CaptureCleanupBirthTimeUnavailableError } from "../../src/storage/capture-cleanup-birth-time.ts";
@@ -29,6 +30,8 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { isCopyAttachment } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { nativeCatalogueViewport } from "../harness/pi-native-catalogue-viewport.ts";
+import { nativeSelector } from "../harness/pi-native-selector.ts";
 import { createEvidence } from "../storage/binding-create-fixtures.ts";
 import { draftCopyGate, draftCopySource } from "../storage/draft-copy-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
@@ -292,6 +295,7 @@ async function missingBirthTimeFixture() {
 			() => ({
 				signal: new AbortController().signal,
 				requireOrigin: noEffect,
+				candidates: () => assert.fail("Unexpected listing"),
 				run,
 			}),
 		);
@@ -538,6 +542,223 @@ describe("native capture cleanup command", () => {
 
 	afterAll(async () => {
 		await dialogHost.close?.();
+	});
+
+	it("offers only retired copies from this session and keeps the working draft", async () => {
+		const { session, seed, notices, tui } = await fixture();
+		const { copy, paths, copied } = await seed();
+		await seed("foreign session");
+		assert.ok(copy.capture);
+		const original = await readFile(join(copied.binding.draft.directory, copied.binding.draft.entryFile));
+		const menus: string[][] = [];
+		const confirmations: string[] = [];
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...tui((_title, message) => {
+					confirmations.push(message);
+					return Promise.resolve(true);
+				}),
+				select: (_title, options) => {
+					menus.push([...options]);
+					return Promise.resolve(options[0]);
+				},
+			},
+		});
+		await session.prompt("/artefacts cleanup");
+		await session.prompt("/artefacts cleanup");
+		expect(menus).toStrictEqual([
+			[`1. Review · Title · ${copy.capture.totalBytes} bytes · ${copied.binding.artefactId.slice(-8)}`],
+		]);
+		expect(confirmations.map((message) => message.split("\n"))).toStrictEqual([
+			expect.arrayContaining([
+				`Temporary copy of Title · ${copied.binding.artefactId.slice(-8)}`,
+				`COPY: ${copy.operation.operationId}`,
+			]),
+		]);
+		expect(notices).toStrictEqual([
+			{
+				message: `Removed the temporary copy of Title · ${copied.binding.artefactId.slice(-8)} (${copy.capture.totalBytes} bytes). The working draft is unchanged.`,
+				type: "info",
+			},
+			{ message: "No temporary draft copies to remove in this session.", type: "info" },
+		]);
+		await expect(sortedEntries(paths.capture)).resolves.toStrictEqual(["sealed.json"]);
+		await expect(readFile(join(copied.binding.draft.directory, copied.binding.draft.entryFile))).resolves.toStrictEqual(
+			original,
+		);
+	});
+
+	it.each([
+		{ pending: true, title: "A".repeat(35), width: 80 },
+		{ pending: false, title: "界".repeat(35), width: 64 },
+		{ pending: true, title: "界".repeat(35), width: 40 },
+	])("keeps the selected temporary copy visible at $width × 24", async ({ pending, title, width }) => {
+		const { session, seed, notices, tui } = await fixture();
+		const { copied } = await seed();
+		const choices = ["Next page"];
+		const select = vi.fn<ExtensionUIContext["select"]>(() => Promise.resolve(choices.shift()));
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: { ...tui(() => assert.fail("Unexpected confirmation")), select },
+		});
+		const ctx = session.extensionRunner.createCommandContext();
+		await captureCleanupCommand(undefined, ctx, () => ({
+			signal: new AbortController().signal,
+			requireOrigin: noEffect,
+			candidates: (limit) =>
+				Promise.resolve({
+					nextCursor: "more",
+					items: Array.from({ length: limit }, () => ({
+						artefactId: copied.binding.artefactId,
+						copyOperationId: newOperationId(),
+						title,
+						pending,
+						bytes: Number.MAX_SAFE_INTEGER,
+					})),
+				}),
+			run: () => assert.fail("Unexpected deletion"),
+		}));
+		expect(notices).toStrictEqual([]);
+		const middle = select.mock.calls.at(-1);
+		assert.ok(middle);
+		const [heading, options] = middle;
+		const selected: string[] = [];
+		const renderer = await nativeSelector(heading, options, (option) => {
+			selected.push(option);
+		});
+		const screen = await nativeCatalogueViewport("", renderer, width);
+		try {
+			for (const option of options) {
+				expect(renderer.render(width).length).toBeLessThanOrEqual(24);
+				const text = screen
+					.frame()
+					.map((line) => line.trim())
+					.join(" ");
+				expect(text).toContain(`→ ${option}`);
+				screen.key("\n");
+				screen.key("j");
+			}
+			expect(selected).toStrictEqual(options);
+			expect(selected.slice(-2)).toStrictEqual(["Next page", "Previous page"]);
+		} finally {
+			screen.dispose();
+			renderer.dispose();
+		}
+	});
+
+	it.each([
+		{ command: "/artefacts cleanup", args: undefined },
+		{ command: "/artefacts cleanup capture", args: "{}" },
+	])("reports the command that needs an idle TUI for $command", async ({ command, args }) => {
+		const { session, notices, tui } = await fixture();
+		const ctx = session.extensionRunner.createCommandContext();
+		const admit = () => assert.fail(`Unexpected admission for ${command}`);
+		await expect(captureCleanupCommand(args, ctx, admit)).rejects.toThrow(`${command} requires the native TUI.`);
+		await captureCleanupCommand(
+			args,
+			{
+				...ctx,
+				mode: "tui",
+				hasUI: true,
+				isIdle: () => false,
+				ui: tui(() => assert.fail("Unexpected confirmation")),
+			},
+			admit,
+		);
+		expect(notices).toStrictEqual([{ message: `Pi is busy. Retry ${command} when Pi is idle.`, type: "error" }]);
+	});
+
+	it("requires an explicit operation after cleanup capture", async () => {
+		const { session, seed, notices, tui } = await fixture();
+		await seed();
+		const select = vi.fn<ExtensionUIContext["select"]>();
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: { ...tui(() => assert.fail("Unexpected confirmation")), select },
+		});
+		await session.prompt("/artefacts cleanup capture");
+		expect({ notices, menus: select.mock.calls }).toStrictEqual({
+			notices: [{ message: "Use /artefacts cleanup capture <JSON object with copyOperationId>.", type: "error" }],
+			menus: [],
+		});
+	});
+
+	it("resumes a confirmed removal from the list after an interruption", async () => {
+		const { root, session, seed, notices, tui } = await fixture();
+		const { copy, copied, paths } = await seed();
+		const plan = await interruptDeletion(root, copy.operation);
+		const menus: string[][] = [];
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...tui(() => assert.fail("Unexpected confirmation")),
+				select: (_title, options) => {
+					menus.push([...options]);
+					return Promise.resolve(options[0]);
+				},
+			},
+		});
+		await session.prompt("/artefacts cleanup");
+		expect({ menus, notices, files: await sortedEntries(paths.capture) }).toStrictEqual({
+			menus: [[`1. Resume removal · Title · ${plan.bytes} bytes · ${copied.binding.artefactId.slice(-8)}`]],
+			notices: [
+				{
+					type: "info",
+					message: `Removed the temporary copy of Title · ${copied.binding.artefactId.slice(-8)} (${plan.bytes} bytes). The working draft is unchanged.`,
+				},
+			],
+			files: ["sealed.json"],
+		});
+	});
+
+	it("pages through temporary copies and cancels without a deletion", async () => {
+		const { session, seed, notices, tui } = await fixture();
+		const { copy, copied } = await seed();
+		const menus: string[][] = [];
+		const choices = ["Next page", "Previous page"];
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...tui(() => assert.fail("Unexpected deletion confirmation")),
+				select: (_title, options) => {
+					menus.push([...options]);
+					return Promise.resolve(choices.shift());
+				},
+			},
+		});
+		const item = {
+			copyOperationId: copy.operation.operationId,
+			artefactId: copied.binding.artefactId,
+			bytes: 34,
+			title: "Private\u202Ecopy",
+			pending: false,
+		};
+		const candidates = vi
+			.fn<AdmittedCaptureCleanup["candidates"]>()
+			.mockResolvedValueOnce({ items: [item], nextCursor: "second" })
+			.mockResolvedValueOnce({ items: [{ ...item, pending: true }] })
+			.mockResolvedValueOnce({ items: [item], nextCursor: "second" });
+		await captureCleanupCommand(undefined, session.extensionRunner.createCommandContext(), () => ({
+			signal: new AbortController().signal,
+			requireOrigin: noEffect,
+			candidates,
+			run: () => assert.fail("Unexpected deletion"),
+		}));
+		const label = `Private copy · 34 bytes · ${copied.binding.artefactId.slice(-8)}`;
+		expect({ menus, notices, requested: candidates.mock.calls }).toStrictEqual({
+			menus: [
+				[`1. Review · ${label}`, "Next page"],
+				[`1. Resume removal · ${label}`, "Previous page"],
+				[`1. Review · ${label}`, "Next page"],
+			],
+			notices: [],
+			requested: [
+				[5, undefined],
+				[5, "second"],
+				[5, undefined],
+			],
+		});
 	});
 
 	it("confirms exact plan evidence without locks and reports the exact receipt for the originating COPY", async () => {
@@ -1904,6 +2125,7 @@ describe("native capture cleanup command", () => {
 			() => ({
 				signal: new AbortController().signal,
 				requireOrigin: noEffect,
+				candidates: () => assert.fail("Unexpected listing"),
 				run: async (_id, confirm) => {
 					await expect(confirm(plan)).resolves.toBe(plan.digest);
 					return { receipt };

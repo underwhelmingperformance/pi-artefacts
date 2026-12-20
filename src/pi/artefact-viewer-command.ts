@@ -4,6 +4,7 @@ import type { ReadonlyDeep } from "type-fest";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { ViewerCloseError } from "../service/static-previews.ts";
 import type { OpenViewer } from "../service/static-previews.ts";
+import { previewTitle } from "./artefact-title.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 
 type ViewerAdmission = Readonly<ReturnType<PiAuthoringRuntime["admitViewerCommand"]>>;
@@ -86,18 +87,6 @@ async function chooseViewer(ui: ViewerUi, admission: ViewerAdmission, offset = 0
 }
 
 const publishedPageSize = 5;
-
-function previewTitle(title: string): string {
-	const text = title.replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
-	let preview = "";
-	for (const { segment } of new Intl.Segmenter("en", { granularity: "grapheme" }).segment(text)) {
-		if (preview.length + segment.length > 35) {
-			return `${preview}…`;
-		}
-		preview += segment;
-	}
-	return preview || "Untitled artefact";
-}
 
 async function chooseArtefact(ui: ViewerUi, admission: ViewerAdmission, offset = 0): Promise<void> {
 	const { signal, requireOrigin } = admission;

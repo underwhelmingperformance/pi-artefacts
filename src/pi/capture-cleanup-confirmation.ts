@@ -247,6 +247,7 @@ export async function confirmCaptureCleanup(
 	ui: ReadonlyDeep<Pick<ExtensionUIContext, "custom" | "notify">>,
 	evidence: string,
 	signal: Readonly<AbortSignal>,
+	title = TITLE,
 ): Promise<boolean> {
 	const listener: { cancel?: () => void } = {};
 	try {
@@ -305,7 +306,7 @@ export async function confirmCaptureCleanup(
 							choice = "keep";
 							deleteSequenceStarted = false;
 						}
-						if (width < Math.max(TITLE.length, help.length) || rows < 5) {
+						if (width < Math.max(title.length, help.length) || rows < 5) {
 							pageFrame = "pending";
 							return truncateToVisualLines(
 								`Resize terminal to review, or ${keepLabel} to keep capture.`,
@@ -337,7 +338,7 @@ export async function confirmCaptureCleanup(
 						const deleteLabel = choice === "confirm" ? "Confirm deletion" : "Delete capture";
 						const deleteChoice = `${choice === "keep" ? "  " : "> "}${deleteLabel}`;
 						const lines = [
-							TITLE,
+							title,
 							...visualLines.slice(page * pageSize, (page + 1) * pageSize),
 							`${choice === "keep" ? "> " : "  "}Keep capture`,
 							more ? `  More evidence (${page + 1}/${pages})` : deleteChoice,
@@ -446,7 +447,7 @@ export async function confirmCaptureCleanup(
 			{
 				overlay: true,
 				overlayOptions: { width: "100%", anchor: "top-left" },
-				blocked: { kind: "permission", message: TITLE },
+				blocked: { kind: "permission", message: title },
 			},
 		);
 	} finally {

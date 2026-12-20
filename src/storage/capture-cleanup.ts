@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { join } from "node:path";
 
+import type { Page } from "../api/types.ts";
 import {
 	bindCaptureCleanupProposal,
 	CaptureCleanupConflictError,
@@ -13,6 +14,7 @@ import {
 	retiredDraftCopy,
 } from "../domain/capture-cleanup.ts";
 import type {
+	CaptureCleanupCandidate,
 	CaptureCleanupPlan,
 	CaptureCleanupProposal,
 	CaptureCleanupReceipt,
@@ -21,6 +23,8 @@ import type {
 	RetiredDraftCopy,
 } from "../domain/capture-cleanup.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import { parsePublicationScope } from "../domain/publication.ts";
+import type { PublicationScope } from "../domain/publication.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { nodeCaptureCleanupTreeIo, planCaptureTree, removeCapturePayload } from "./capture-cleanup-tree.ts";
@@ -84,6 +88,20 @@ export class CaptureCleanup {
 		this.#limits = parsePublicationOperationLimits(options.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS);
 		this.#namespace = new PublicationNamespace(root, this.#limits);
 		this.#treeIo = options.treeIo ?? nodeCaptureCleanupTreeIo;
+	}
+
+	candidates(
+		scope: PublicationScope,
+		limit: number,
+		after?: string,
+		signal?: Readonly<AbortSignal>,
+	): Promise<Page<CaptureCleanupCandidate>> {
+		const filter = parsePublicationScope(scope);
+		return this.#root.run(async (admission) => {
+			const page = await this.#root.publications(admission).cleanupCandidates(filter, limit, after);
+			checkTreeCancellation(this.#root.path, admission.signal);
+			return page;
+		}, signal);
 	}
 
 	plan(value: unknown, signal?: Readonly<AbortSignal>): Promise<CaptureCleanupPlan> {

@@ -95,6 +95,7 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/pi/artefact-gallery-command.ts", ["tests/browser/gallery.spec.ts"]],
 	["src/pi/artefact-configuration-command.ts", nativeAuthoringSpecs],
 	["src/pi/artefact-viewer-command.ts", [reviewCommand]],
+	["src/pi/artefact-title.ts", [reviewCommand]],
 	["src/pi/native-authoring.ts", nativeAuthoringSpecs],
 	["src/pi/native-review-draft-command.ts", reviewSessions],
 	["src/pi/native-viewer-review.ts", [...reviewSpecs, ...interactiveSpecs]],
@@ -226,6 +227,10 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/storage/app-data-store.ts", appDataTests],
 	["src/service/app-data-service.ts", appDataTests],
 	["src/pi/app-data.ts", appDataTests],
+	["src/pi/artefact-title.ts", ["tests/pi/native-authoring", "tests/pi/capture-cleanup-command"]],
+	["src/pi/capture-cleanup.ts", ["tests/pi/capture-cleanup-command"]],
+	["src/pi/capture-cleanup-command.ts", ["tests/pi/capture-cleanup-command"]],
+	["src/pi/capture-cleanup-confirmation.ts", ["tests/pi/capture-cleanup-command"]],
 	[
 		"src/pi/artefact-configuration-command.ts",
 		[

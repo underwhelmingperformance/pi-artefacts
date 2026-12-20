@@ -1782,6 +1782,32 @@ describe("capture cleanup in SQLite", () => {
 		await expect(writer.bindingChanges(operationScope.sessionId, 2)).resolves.toStrictEqual({ items: bindings });
 	});
 
+	it("pages retired captures in the exact COPY scope and excludes reservations", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		store.commitCreate(store.reserveCreate(draftCreation()), gate);
+		const reserve = () => store.captureCopy({ ...store.reserveCopy(copyProposal("draft")), capture });
+		reserve();
+		const copies = [store.commitCopy(reserve(), gate), store.commitCopy(reserve(), gate)].toSorted((left, right) =>
+			operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)),
+		);
+		const [first] = copies;
+		assert.ok(first);
+		const expected = copies.map(({ operation, result }) => ({
+			copyOperationId: operation.operationId,
+			artefactId: result.binding.artefactId,
+			title: result.initialArtefact.title,
+			bytes: capture.totalBytes,
+			pending: false,
+		}));
+		const page = store.cleanupCandidates(operationScope, 1);
+		expect(page).toStrictEqual({ items: expected.slice(0, 1), nextCursor: operationKeyDigest(first.operation) });
+		expect(store.cleanupCandidates(operationScope, 1, page.nextCursor)).toStrictEqual({ items: expected.slice(1) });
+		expect(store.cleanupCandidates({ ...operationScope, consumerId: "other" }, 1)).toStrictEqual({ items: [] });
+		expect(store.cleanupCandidates({ ...operationScope, sessionId: "other" }, 1)).toStrictEqual({ items: [] });
+		expect(() => store.cleanupCandidates(operationScope, 1, "invalid")).toThrow(InputValidationError);
+	});
+
 	it("requires a committed COPY and preserves the approved evidence through completion", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);
@@ -1815,6 +1841,7 @@ describe("capture cleanup in SQLite", () => {
 			.prepare("UPDATE operation SET receipt = ?, checksum = ? WHERE operation_key = ?")
 			.run(padded, checksum, operationKeyDigest(intent.operation));
 		expect(() => store.cleanupForTarget(copy.operation)).toThrow(StorageRecordError);
+		expect(() => store.cleanupCandidates(operationScope, 1)).toThrow(StorageRecordError);
 	});
 
 	it("requires the original COPY on lookup by target and operation", () => {

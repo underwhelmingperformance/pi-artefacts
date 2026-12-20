@@ -113,6 +113,7 @@ const dispatch: Dispatch = {
 	retained: (store, query) => store.retained(...query.args),
 	retain: (store, query, port) => store.retain(query.args[0], mutationAuthority(port)),
 	tombstone: (store, query, port) => store.tombstone(query.args[0], mutationAuthority(port)),
+	cleanupCandidates: (store, query) => store.cleanupCandidates(...query.args),
 	cleanupForTarget: (store, query) => store.cleanupForTarget(...query.args),
 	installCaptureCleanup: (store, query, port) => store.installCaptureCleanup(query.args[0], mutationAuthority(port)),
 	completeCaptureCleanup: (store, query, port) => store.completeCaptureCleanup(query.args[0], mutationAuthority(port)),

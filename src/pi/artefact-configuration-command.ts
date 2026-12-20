@@ -540,7 +540,7 @@ export function registerArtefactConfigurationCommand(
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Choose a published artefact to view or comment on with /artefacts open (TUI only). Close a preview or gallery with /artefacts close (TUI only). Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Choose a published artefact to view or comment on with /artefacts open (TUI only). Close a preview or gallery with /artefacts close (TUI only). Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); review temporary draft copies for removal with /artefacts cleanup (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (text === "open" || text.startsWith("open ")) {
@@ -586,8 +586,9 @@ export function registerArtefactConfigurationCommand(
 				return;
 			}
 			const captureCleanup = "cleanup capture";
-			if (text === captureCleanup || text.startsWith(`${captureCleanup} `)) {
-				await captureCleanupCommand(text.slice(captureCleanup.length).trim(), ctx, () => admitCaptureCleanup(ctx));
+			if (text === "cleanup" || text === captureCleanup || text.startsWith(`${captureCleanup} `)) {
+				const selection = text === "cleanup" ? undefined : text.slice(captureCleanup.length).trim();
+				await captureCleanupCommand(selection, ctx, () => admitCaptureCleanup(ctx));
 				return;
 			}
 			const list = text === "list" || text.startsWith("list ");
