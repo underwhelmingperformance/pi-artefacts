@@ -16,29 +16,32 @@ features. Each milestone can include several independently testable commits.
    static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch selection now
    distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input schemas,
    describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi records
-   operations and recovers branch associations in separate modules. Continue splitting the remaining runtime by
-   responsibility.
-4. **Storage, review and browser foundations** (in progress). The viewer and document bridge compile from TypeScript.
-   Long Pi sessions no longer block private review. A fresh check still reads the whole transcript to detect duplicate
-   entry IDs on other branches. Find a way to avoid that scan without losing the check. SQLite now records publication,
-   creation, checkout and attachment operations. Tests cover crashes, concurrent writers, exact retries and growing
-   histories. SQLite also records durable references, version tombstones and cleanup receipts. A temporary pin file
-   still tracks active uses. Remove remaining lifetime limits. Model private review and version placement explicitly.
-   Demonstrate a local interactive chart, changing DOM, element annotation and automated inspection in an ordinary
-   browser. Verify enforceable isolation before enabling authored scripts.
-5. **Independent architecture review**. Give fresh reviewers only the product requirements and working code once Pi,
-   Effect ownership, SQLite publication and recovery, review and the interactive browser demonstration work together.
-   Reconsider technology choices in light of the findings.
-6. **Complete the conversion**. Move all existing operations to their owning modules. Remove superseded persistence,
-   string scripts and duplicate controls once behaviour matches. Exercise recovery, navigation, publication, search,
-   application data and private review through an installed Pi extension.
-7. **Use the extension**. Build and revise an architecture diagram, a database visualisation, a progress dashboard and
-   an interaction prototype. Check latency and recovery against the baseline. Correct problems before adding features.
-
-8. **Viewer and annotations**. Provide responsive, keyboard-accessible light and dark layouts. Unify private review,
-   autosave and conflict handling. Support document, element and cross-node Unicode text selection. Show the original
-   version with a return action. Match unique targets with consistent evidence. For ambiguous matches, dim the page
-   around numbered candidates and allow keyboard confirmation or manual placement. Keep missing targets recoverable.
+   operations and recovers branch associations in separate modules. PiAppData owns application data grants and
+   approvals. PiPrivateReview checks which branch and recipient may use each review, cancels stale requests and waits
+   for active commands to finish on shutdown. The runtime retries failed viewer shutdown after session replacement.
+   Capture cleanup checks the original branch before applying an approval and recovers an existing receipt if another
+   session has already completed the cleanup.
+4. **Storage, review and browser foundations** (in progress). SQLite records publication, creation, checkout,
+   attachment, retention, active use, cleanup, review drafts, annotations and application documents. Tests cover
+   crashes, concurrent writers, exact retries and growing histories. The viewer and document bridge compile from
+   TypeScript. In a browser test, the user opens a chart with the keyboard, annotates a data point and locates the point
+   again after collapsing the chart. The example uses native HTML controls. Keep authored scripts disabled until the
+   browser can enforce isolation.
+5. **Independent architecture review** (complete). Two independent reviewers assessed the combined implementation. Keep
+   the single Pi extension, plain TypeScript domain models, Effect for host resource ownership, SQLite in a worker, and
+   immutable files for published content. The findings below guide the rest of the conversion.
+6. **Complete the conversion** (in progress). Move remaining operations to their owning modules. Remove superseded
+   persistence, string scripts and duplicate controls. The installed extension test on macOS covers publication, search,
+   navigation, recovery and application data permissions. The installed extension also passed the private review test on
+   Linux arm64.
+7. **Use the extension** (trials complete). The four trials below cover creation, revision, opening and retries. Narrow
+   previews now preserve diagram spacing and short table labels. A compact toolbar leaves most of the opening screen for
+   the artefact.
+8. **Viewer and annotations** (in progress). The viewer supports keyboard navigation in light, dark and forced colours.
+   Unify private review, autosave and conflict handling. Support document, element and cross-node Unicode text
+   selection. Show the original version with a return action. Match unique targets with consistent evidence. For
+   ambiguous matches, dim the page around numbered candidates and allow keyboard confirmation or manual placement. Keep
+   missing targets recoverable.
 9. **Send and reply**. Let users edit and delete unsent comments. Send an immutable selection to the intended Pi branch
    only on request. Recover uncertain deliveries without duplicates. Display replies on shared comments.
 10. **Interactive artefacts**. Support offline libraries and live updates. Preserve reading position and the last good
@@ -52,6 +55,32 @@ features. Each milestone can include several independently testable commits.
 13. **Distribution**. Install the packed extension outside the checkout. Exercise the full author, revise, annotate,
     send, reopen, export and cleanup workflow on macOS and Linux across x64 and arm64. Document supported environments
     and any remaining limitations.
+
+## Findings from the architecture review
+
+TypeScript checks the result and approval type for each database request. If the worker exits, the next request reopens
+the existing database. An interrupted mutation still needs a receipt check before retry. A binding merge reads inactive
+branch references once per synchronous pass. Usage reporting scans drafts and library bundles without a limit on the
+number of either. SQLite indexes both the complete operation history and each status. Pi checks whether the active
+branch contains the corresponding references and the entries that authorised the operations. A change to the listing
+invalidates the cursor. Unrelated conversation entries leave it valid. Binding recovery skips operations already checked
+on the active branch. Pi checks up to 32 branch references per database request and continues until it has read the
+branch. The authoring tool describes the request limits and tells Pi how to request the next page.
+
+Pi users can list open viewers and close a specific URL with `/artefacts close`. Closing a tab leaves other tabs
+connected. If Pi cannot return a valid preview receipt, the extension closes the viewer. At startup Pi checks for
+abandoned version pins. Only the store's lock provider can establish that an owner released its lease.
+
+Application data backups stream to a private JSON file. The reader checks each document and the file checksum on retry.
+An edit during capture invalidates the remaining pages. The extension discards the partial file.
+
+The following work remains.
+
+- Pi 1.10.0 provides no revision that covers edits across the entire session tree. A fresh private review check still
+  reads the transcript to detect duplicate entry IDs on other branches.
+- Before implementing Send, distinguish the version to which a comment refers from the branch that will receive it.
+  Record the selected text, branch and binding generation when the user confirms. If Pi cannot confirm delivery,
+  reconcile the batch against the conversation before offering a retry.
 
 ## Verification baseline
 
@@ -69,11 +98,39 @@ The JSON store rejected publication 21. With SQLite, a disposable Pi session pub
 complete history in five pages. All 26 operations appeared across six pages. Retrying creation and the first publication
 returned the original receipts without adding session entries or changing the selected version.
 
+The installed extension test simulates an interruption after SQLite commits a publication but before Pi records the
+reference. The test reopens the same session and requests reconciliation. The saved transcript and the active branch
+then contain exactly one copy of the original publication reference.
+
 The SQLite run used one Vitest worker on an arm64 Mac with Node 24.21.0. The one-minute load average ranged from 146
 to 186. Pi started in 204 ms after imports and created the artefact in 375 ms. Publication took 1.41 seconds for the
 first version and 1.20 seconds for version 21. The median times for versions 6 to 10, 16 to 20 and 21 to 25 were 2.00
 seconds, 857 ms and 1.18 seconds respectively. Median first-page reads at 1, 10 and 20 versions took 4.9 ms, 1.5 ms and
 4.0 ms. The runs used different worker counts and the measurements varied with machine load.
+
+On Linux arm64 the package test ran in an offline container with Node 24.22.3 and pnpm 12.11.2. It installed the package
+in a separate directory and used a temporary session to exercise private review, including saving and closing a draft. A
+test helper received the desktop URL. No user directories were mounted. This test does not exercise a real desktop
+browser or offline exports.
+
+## Product trials
+
+Four disposable Pi sessions used the native authoring tool to publish and revise a parcel tracking diagram, a lending
+database visualisation, a cycle path dashboard and a desk booking prototype. Each session opened both versions in a
+headless browser at 1280×800 in light mode and 390×844 in dark mode. The prototype used nested HTML disclosures with
+keyboard input. The trials used local examples without model calls or authored JavaScript.
+
+All eight publications returned the original receipt on retry without adding transcript entries. With one browser worker
+and a one-minute load average of 102 to 103, median publication times were 638 ms for the first version and 405 ms for
+the revision. The median times from requesting a viewer to seeing its contents were 351 ms and 547 ms respectively.
+Retries took 16 ms and 20 ms. These timings cover different documents from the storage baseline.
+
+The artefact began 517 pixels below the top of the phone viewport and 347 pixels below the top of the desktop viewport.
+The viewer now displays the title and version once and explains the limitations under **Scripts off**. The same eight
+publications now start at 138 pixels on the phone and 95 pixels on the desktop. In the desktop layout, long comments
+scroll independently of the artefact.
+
+## Test selection
 
 Routine checks use temporary Pi and browser profiles on the local machine. Reserve a separate Linux environment for
 explicit offline and distribution checks. The offline installation test checks package contents and dependencies.
@@ -83,3 +140,7 @@ The browser tests now register Pi commands separately from the tests for extensi
 followed shared storage imports into the browser tests. The attachment change selected 120 Vitest files and 238 browser
 cases. The hook now checks the SQLite worker and the publication namespace directly for this change. The combined
 feature still needs the browser and installation checks.
+
+Changes to the Pi review session select the command and lifecycle suites. These cover private draft recovery, a branch
+switch, a lost submission response, an interrupted review and a read of pins from an earlier version. The viewer and its
+shared test fixture still select the layout tests. Linux CI discovers all three private review suites.
