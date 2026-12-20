@@ -1,11 +1,14 @@
 import { Buffer } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { OperationId, VersionRef } from "../api/types.ts";
+import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import { decodeExactReviewDraft } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
-import { InputValidationError } from "../domain/input-errors.ts";
+import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
+import type { PinPlacement } from "../domain/pin-placement.ts";
 import { referenceRef, sameReference } from "../domain/retained-reference.ts";
 import {
 	decodeReviewCommit,
@@ -41,6 +44,20 @@ export interface ReviewCommitEntry {
 	readonly value: ReviewCommit;
 }
 
+export interface SavedPinPlacement {
+	readonly revision: number;
+	readonly match: Extract<PinPlacement["match"], { kind: "confirmed" }>;
+}
+
+export interface PinPlacementChange {
+	readonly sourceScope: string;
+	readonly targetScope: string;
+	readonly commitId: string;
+	readonly target: VersionRef;
+	readonly expectedRevision: number;
+	readonly match: SavedPinPlacement["match"];
+}
+
 export const reviewSchema = `
 	CREATE TABLE IF NOT EXISTS exact_review_draft (
 		scope TEXT PRIMARY KEY,
@@ -66,6 +83,16 @@ export const reviewSchema = `
 	CREATE INDEX IF NOT EXISTS review_submitted ON review_commit(scope, revision) WHERE action = 'submit';
 	CREATE INDEX IF NOT EXISTS review_version_submitted ON review_commit(scope, artefact, version, revision)
 		WHERE action = 'submit';
+	CREATE TABLE IF NOT EXISTS review_pin_placement (
+		target_scope TEXT NOT NULL,
+		source_commit TEXT NOT NULL REFERENCES review_commit(id),
+		revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+		source TEXT NOT NULL CHECK (source IN ('candidate', 'manual')),
+		node_id TEXT NOT NULL CHECK (octet_length(node_id) = 64),
+		x REAL NOT NULL CHECK (x BETWEEN 0 AND 1),
+		y REAL NOT NULL CHECK (y BETWEEN 0 AND 1),
+		PRIMARY KEY (target_scope, source_commit)
+	) STRICT;
 	CREATE TRIGGER IF NOT EXISTS preserve_review_commit BEFORE DELETE ON review_commit BEGIN
 		SELECT RAISE(ABORT, 'Cannot delete a review commit');
 	END;
@@ -136,6 +163,21 @@ function encode(value: ReviewCommit | ReviewDraft | ExactReviewDraftRecord): str
 		throw new InputValidationError("Oversized review record");
 	}
 	return text;
+}
+
+function placement(revision: unknown, match: unknown): SavedPinPlacement {
+	const fields = fixedDataFields(match, [["kind", "source", "point"]]);
+	const source = fields.get("source");
+	if (
+		typeof revision !== "number" ||
+		!Number.isSafeInteger(revision) ||
+		revision < 1 ||
+		fields.get("kind") !== "confirmed" ||
+		(source !== "manual" && source !== "candidate")
+	) {
+		throw new InputValidationError("Invalid confirmed pin placement");
+	}
+	return { revision, match: { kind: "confirmed", source, point: elementPinPoint(fields.get("point")) } };
 }
 
 export class SqliteReviews {
@@ -252,6 +294,64 @@ export class SqliteReviews {
 			AND revision <= ? ORDER BY revision DESC LIMIT ?`)
 			.all(scope(key), ...(ref ? [ref.artefactId, ref.version] : []), through, limit);
 		return rows.map((row) => decode(key, row));
+	}
+
+	pinPlacements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPinPlacement> {
+		const rows = this.#database
+			.prepare(`SELECT source_commit, revision, source, node_id, x, y FROM review_pin_placement
+				WHERE target_scope = ? AND source_commit IN (SELECT value FROM json_each(?))`)
+			.all(reviewHash(targetScope), JSON.stringify(commitIds.map((id) => reviewHash(id))));
+		const result = new Map<string, SavedPinPlacement>();
+		for (const row of rows) {
+			try {
+				const point = { nodeId: row["node_id"], position: { x: row["x"], y: row["y"] } };
+				const match = { kind: "confirmed", source: row["source"], point };
+				result.set(reviewHash(row["source_commit"]), placement(row["revision"], match));
+			} catch (error) {
+				throw new StorageRecordError(targetScope, errorCause(error));
+			}
+		}
+		return result;
+	}
+
+	savePinPlacement(input: PinPlacementChange): SavedPinPlacement {
+		const { expectedRevision, targetScope } = input;
+		if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+			throw new InputValidationError("Invalid pin placement revision");
+		}
+		const commitId = reviewHash(input.commitId);
+		const sourceScope = reviewHash(input.sourceScope);
+		const target = referenceRef(input.target);
+		const row = this.#database
+			.prepare(`SELECT ${receiptColumns} FROM review_commit WHERE id = ? AND scope = ?`)
+			.get(commitId, sourceScope);
+		if (!row || sourceScope === targetScope) {
+			throw new InputValidationError("Expected an earlier review submission");
+		}
+		const { value } = decode({ kind: "document", scopeId: sourceScope }, row);
+		if (
+			value.submitted?.anchor.kind !== "pin" ||
+			value.ref.artefactId !== target.artefactId ||
+			value.ref.version >= target.version
+		) {
+			throw new InputValidationError("A pin placement requires a later version of the same artefact.");
+		}
+		const next = placement(expectedRevision + 1, input.match);
+		const current = this.pinPlacements(targetScope, [commitId]).get(commitId);
+		if (isDeepStrictEqual(current, next)) {
+			return next;
+		}
+		if ((current?.revision ?? 0) !== expectedRevision) {
+			throw new ReviewConflictError("revision");
+		}
+		const { source, point } = next.match;
+		this.#database
+			.prepare(`INSERT INTO review_pin_placement(target_scope, source_commit, revision, source, node_id, x, y)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(target_scope, source_commit) DO UPDATE SET revision = excluded.revision,
+					source = excluded.source, node_id = excluded.node_id, x = excluded.x, y = excluded.y`)
+			.run(targetScope, commitId, next.revision, source, point.nodeId, point.position.x, point.position.y);
+		return next;
 	}
 
 	append(key: ReviewJournalKey, next: ReviewCommit, draft?: ReviewDraft): ReviewOperation {

@@ -6,7 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
+import type { SubmittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { referenceRef } from "../../src/domain/retained-reference.ts";
 import {
 	decodeReviewCommit,
 	reviewAnnotationId,
@@ -16,15 +18,35 @@ import {
 import type { ReviewCommit, ReviewDraft, ReviewHead } from "../../src/domain/review-journal.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity } from "../../src/domain/storage-model.ts";
+import { ReviewJournals } from "../../src/storage/review-journals.ts";
+import type { SavedPinPlacement } from "../../src/storage/review-journals.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { reviewSchema, SqliteReviews } from "../../src/storage/sqlite-reviews.ts";
 import type { ReviewJournalKey } from "../../src/storage/sqlite-reviews.ts";
 import { allocation, binding, identity } from "../domain/storage-model-fixtures.ts";
+import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const journal: ReviewJournalKey = { kind: "draft-review", scopeId: reviewDigest("reviews") };
 const documents: ReviewJournalKey = { kind: "document", scopeId: reviewDigest("documents") };
 const draft: ReviewDraft = { ref: allocation.ref, bindingGeneration: binding.generation, userComment: "private\0text" };
 const other = { ...draft, ref: { ...draft.ref, version: 2 } };
+const comment = { kind: "document" } as const;
+const pin = {
+	kind: "pin",
+	structure: reviewDigest("structure"),
+	nodeId: reviewDigest("original"),
+	position: { x: 0.1, y: 0.75 },
+} as const;
+const candidate = {
+	kind: "confirmed",
+	source: "candidate",
+	point: { nodeId: reviewDigest("candidate"), position: pin.position },
+} as const;
+const manual = {
+	kind: "confirmed",
+	source: "manual",
+	point: { nodeId: reviewDigest("manual"), position: { x: 0, y: 0.45 } },
+} as const;
 
 function open(database: Readonly<Pick<DatabaseSync, "exec" | "prepare">>) {
 	database.exec(reviewSchema);
@@ -32,7 +54,12 @@ function open(database: Readonly<Pick<DatabaseSync, "exec" | "prepare">>) {
 	return new SqliteReviews(database);
 }
 
-function change(head: ReviewHead, action: "save" | "submit" | "discard", body: ReviewDraft = draft): ReviewCommit {
+function change(
+	head: ReviewHead,
+	action: "save" | "submit" | "discard",
+	body: ReviewDraft = draft,
+	anchor: SubmittedAnnotationAnchor = comment,
+): ReviewCommit {
 	const { scope, revision, commit } = head;
 	const { ref, bindingGeneration, userComment } = body;
 	const operationId = newOperationId();
@@ -57,9 +84,9 @@ function change(head: ReviewHead, action: "save" | "submit" | "discard", body: R
 				? {
 						submitted: {
 							bindingGeneration,
-							anchor: { kind: "document" },
-							annotation: { id: annotationId, ref, kind: "document", userComment, submittedFrom: "trusted-shell" },
-							...(scope === documents.scopeId ? { submissionPoint: point } : {}),
+							anchor,
+							annotation: { id: annotationId, ref, kind: anchor.kind, userComment, submittedFrom: "trusted-shell" },
+							...(scope === journal.scopeId ? {} : { submissionPoint: point }),
 						},
 					}
 				: {}),
@@ -73,6 +100,127 @@ function entry(value: ReviewCommit) {
 }
 
 describe("review journals in SQLite", () => {
+	it("commits explicit pin choices only while the target binding is current", async () => {
+		await withReferenceStore(async (root) => {
+			const journals = new ReviewJournals(root);
+			const sourceOwner = { bindingId: binding.id, sessionId: "session", workspaceId: "space", branchId: "v1" };
+			const owner = { ...sourceOwner, branchId: "v2" };
+			const original = await root.run(async (scope) => {
+				const { snapshot } = await journals.inspectDocumentPage(sourceOwner, scope, {
+					limit: 1,
+					continuation: undefined,
+				});
+				const next = change(snapshot.head, "submit", draft, pin);
+				await snapshot.run(scope, (checked) =>
+					checked.append(
+						next,
+						() => {},
+						() => {},
+					),
+				);
+				return next;
+			});
+			const commitId = reviewDigest(original);
+			const input = { commitId, sourceOwner, target: other.ref, expectedRevision: 0, match: candidate };
+			const first = { revision: 1, match: candidate };
+			await expect(
+				root.run((scope) => journals.savePinPlacement(owner, scope, input, () => {})),
+			).resolves.toStrictEqual(first);
+			const moved = { ...input, expectedRevision: 1, match: manual };
+			const denied = new ReviewConflictError("binding");
+			await expect(
+				root.run((scope) =>
+					journals.savePinPlacement(owner, scope, moved, () => {
+						throw denied;
+					}),
+				),
+			).rejects.toBe(denied);
+			await root.run(async (scope) => {
+				await expect(journals.pinPlacements(owner, scope, [commitId])).resolves.toStrictEqual(
+					new Map([[commitId, first]]),
+				);
+				await expect(journals.pinPlacements({ ...owner, branchId: "v3" }, scope, [commitId])).resolves.toStrictEqual(
+					new Map(),
+				);
+				await expect(journals.inspectDocumentHistory(sourceOwner, draft.ref, scope, 1)).resolves.toStrictEqual({
+					records: [original],
+				});
+			});
+		});
+	});
+
+	it("replays only the last identical choice and rejects competing updates at the same revision", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), "submit", draft, pin);
+		reviews.append(documents, original);
+		const commitId = reviewDigest(original);
+		const targetScope = reviewDigest("later");
+		const input = {
+			sourceScope: documents.scopeId,
+			targetScope,
+			commitId,
+			target: other.ref,
+			expectedRevision: 0,
+			match: candidate,
+		};
+		reviews.savePinPlacement(input);
+		expect(() => reviews.savePinPlacement({ ...input, match: manual })).toThrow(new ReviewConflictError("revision"));
+		const moved = { ...input, expectedRevision: 1, match: manual };
+		const second = { revision: 2, match: manual };
+		expect(reviews.savePinPlacement(moved)).toStrictEqual(second);
+		expect(reviews.savePinPlacement(moved)).toStrictEqual(second);
+		expect(() => reviews.savePinPlacement(input)).toThrow(new ReviewConflictError("revision"));
+		expect(reviews.pinPlacements(targetScope, [commitId])).toStrictEqual(new Map([[commitId, second]]));
+	});
+
+	it("reads only the requested placements from a committed page", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const targetScope = reviewDigest("later");
+		const add = () => {
+			const original = change(reviews.head(documents), "submit", draft, pin);
+			reviews.append(documents, original);
+			return reviewDigest(original);
+		};
+		const first = add();
+		const second = add();
+		const missing = add();
+		const omitted = add();
+		const base = { sourceScope: documents.scopeId, targetScope, expectedRevision: 0, target: other.ref };
+		reviews.savePinPlacement({ ...base, commitId: first, match: candidate });
+		reviews.savePinPlacement({ ...base, commitId: second, match: manual });
+		reviews.savePinPlacement({ ...base, commitId: omitted, match: manual });
+		database.exec("COMMIT");
+		const reopened = open(database);
+		expect(reopened.pinPlacements(targetScope, [second, missing, first])).toStrictEqual(
+			new Map<string, SavedPinPlacement>([
+				[first, { revision: 1, match: candidate }],
+				[second, { revision: 1, match: manual }],
+			]),
+		);
+	});
+
+	it.each([
+		{ reason: "document comment", anchor: comment, target: other.ref },
+		{ reason: "same version", anchor: pin, target: draft.ref },
+		{
+			reason: "different artefact",
+			anchor: pin,
+			target: referenceRef({ ...other.ref, artefactId: "artefact_22222222-2222-4222-8222-222222222222" }),
+		},
+	] as const)("rejects a placement for a $reason", ({ anchor, target }) => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), "submit", draft, anchor);
+		reviews.append(documents, original);
+		const commitId = reviewDigest(original);
+		const targetScope = reviewDigest("later");
+		const input = { sourceScope: documents.scopeId, targetScope, commitId, target, expectedRevision: 0, match: manual };
+		expect(() => reviews.savePinPlacement(input)).toThrow(InputValidationError);
+		expect(reviews.pinPlacements(targetScope, [commitId])).toStrictEqual(new Map());
+	});
+
 	it("clears discarded draft text from freed pages in the live database", async () => {
 		await using directory = await mkdtempDisposable(join(tmpdir(), "review-draft-"));
 		const path = join(directory.path, "reviews.sqlite");

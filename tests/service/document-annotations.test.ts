@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReviewConflictError, reviewAnnotationId, reviewDigest } from "../../src/domain/review-journal.ts";
 import type { ReviewCommit } from "../../src/domain/review-journal.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
@@ -16,7 +17,11 @@ import {
 	DocumentAnnotationCursorError,
 	DocumentAnnotationSubmissionUnverifiedError,
 } from "../../src/service/document-annotations.ts";
-import type { AnnotationBindingAuthority, DocumentAnnotationPage } from "../../src/service/document-annotations.ts";
+import type {
+	AnnotationBindingAuthority,
+	DocumentAnnotationPage,
+	EarlierDocumentPin,
+} from "../../src/service/document-annotations.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
@@ -289,6 +294,91 @@ describe(DocumentAnnotations, () => {
 				],
 			});
 			await expect(readPage(root, origin, {})).resolves.toStrictEqual(before);
+		});
+	});
+
+	it("saves the chosen point only on the selected version and detects a conflicting move", async () => {
+		await withReferenceStore(async (root) => {
+			const { version: original } = await seedReferenceVersion(root);
+			const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
+			const context = { text: "Total", digest: "a".repeat(64), unique: false };
+			await submit(root, origin, {
+				expectedRevision: 0,
+				operationId: newOperationId(),
+				userComment: "Explain the total",
+				pin: { ...oldAnchor, context },
+			});
+			const before = await readPage(root, origin, {});
+			const { version: selected } = await seedReferenceVersion(root, "Revision");
+			const selection = annotationSelection(selected.ref);
+			const reader = new DocumentAnnotations(root, selection);
+			const first = "a".repeat(64);
+			const second = "b".repeat(64);
+			const targets = new Map([
+				[first, { structure: oldAnchor.structure, context }],
+				[second, { structure: oldAnchor.structure, context }],
+			]);
+			const page = async (service: DocumentAnnotations) => {
+				await readPage(root, service, {});
+				return root.run((scope) => service.earlierPins({}, bindingAuthority(root, scope), targets));
+			};
+			const {
+				items: [pin],
+			} = await page(reader);
+			assert.ok(pin);
+			const candidate = { kind: "candidate", nodeId: second };
+			const manual = { kind: "manual", point: { nodeId: first, position: { x: 0.15, y: 0.4 } } };
+			const save = (item: EarlierDocumentPin, choice: unknown) =>
+				root.run((scope) => reader.confirmEarlierPin(item, choice, bindingAuthority(root, scope), targets));
+			const matched = {
+				...pin,
+				match: { kind: "confirmed", source: "candidate", point: { nodeId: second, position: oldAnchor.position } },
+			};
+			const moved = { ...pin, match: { kind: "confirmed", source: "manual", point: manual.point } };
+			const confirmed = await save(pin, candidate);
+			const retried = await save(pin, candidate);
+			const restored = await page(new DocumentAnnotations(root, selection));
+			expect({ confirmed, retried, restored }).toStrictEqual({
+				confirmed: matched,
+				retried: matched,
+				restored: { items: [matched] },
+			});
+			await expect(save(pin, manual)).rejects.toStrictEqual(new ReviewConflictError("revision"));
+			const changed = await save(confirmed, manual);
+			const reopened = await page(new DocumentAnnotations(root, selection));
+			const source = await readPage(root, origin, {});
+			const { version: later } = await seedReferenceVersion(root, "Third version");
+			const subsequent = await page(new DocumentAnnotations(root, annotationSelection(later.ref)));
+			expect({ changed, reopened, source, subsequent }).toStrictEqual({
+				changed: moved,
+				reopened: { items: [moved] },
+				source: before,
+				subsequent: { items: [{ ...pin, resolvedAgainst: later.ref }] },
+			});
+		});
+	});
+
+	it("requires an issued pin and a valid user choice before saving a position", async () => {
+		await withReferenceStore(async (root) => {
+			const { version: original } = await seedReferenceVersion(root);
+			const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
+			await addNumberedComments(root, origin, 1, 0, true);
+			const { version: selected } = await seedReferenceVersion(root, "Revision");
+			const reader = new DocumentAnnotations(root, annotationSelection(selected.ref));
+			await readPage(root, reader, {});
+			const {
+				items: [pin],
+			} = await earlier(root, reader);
+			assert.ok(pin);
+			const nodeId = "a".repeat(64);
+			const targets = new Map([[nodeId, { structure: oldAnchor.structure }]]);
+			const manual = { kind: "manual", point: { nodeId, position: oldAnchor.position } };
+			const save = (item: EarlierDocumentPin, choice: unknown) =>
+				root.run((scope) => reader.confirmEarlierPin(item, choice, bindingAuthority(root, scope), targets));
+			await expect(save({ ...pin }, manual)).rejects.toStrictEqual(new ReviewConflictError("authority"));
+			await expect(save(pin, { kind: "candidate", nodeId })).rejects.toBeInstanceOf(InputValidationError);
+			await expect(save(pin, { ...manual, nodeId })).rejects.toBeInstanceOf(InputValidationError);
+			await expect(earlier(root, reader)).resolves.toStrictEqual({ items: [pin] });
 		});
 	});
 

@@ -6,7 +6,7 @@ import type {
 	OriginalPinAnchor,
 	PinEvidence,
 } from "./annotation-resolution.ts";
-import { InputValidationError } from "./input-errors.ts";
+import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 
 interface AnnotationTarget {
 	readonly ref: VersionRef;
@@ -19,7 +19,7 @@ export interface PinDocument extends AnnotationTarget {
 	readonly pinTargets: PinTargets;
 }
 
-type PinChoice =
+export type PinChoice =
 	| { readonly kind: "candidate"; readonly nodeId: string }
 	| { readonly kind: "manual"; readonly point: ElementPinPoint };
 
@@ -98,6 +98,24 @@ export function placePin(annotation: AnnotationSnapshot, anchor: OriginalPinAnch
 	return { ...resolutionScope(annotation.id, target), match: matchPin(anchor, target.pinTargets) };
 }
 
+export function pinChoice(value: unknown): PinChoice {
+	return validateInput(() => {
+		const fields = fixedDataFields(value, [
+			["kind", "nodeId"],
+			["kind", "point"],
+		]);
+		const kind = fields.get("kind");
+		const nodeId = fields.get("nodeId");
+		if (kind === "candidate" && typeof nodeId === "string" && /^[a-f0-9]{64}$/u.test(nodeId)) {
+			return { kind, nodeId };
+		}
+		if (kind === "manual") {
+			return { kind, point: elementPinPoint(fields.get("point")) };
+		}
+		throw new InputValidationError("Choose a suggested element or a point in the preview.");
+	});
+}
+
 function chosenPoint(match: PinPlacement["match"], choice: PinChoice): ElementPinPoint | undefined {
 	if (choice.kind === "manual") {
 		return choice.point;
@@ -108,7 +126,11 @@ function chosenPoint(match: PinPlacement["match"], choice: PinChoice): ElementPi
 	return undefined;
 }
 
-export function confirmPinPlacement(placement: PinPlacement, target: PinDocument, choice: PinChoice): PinPlacement {
+export function confirmPinPlacement(
+	placement: PinPlacement,
+	target: PinDocument,
+	choice: PinChoice,
+): PinPlacement & { readonly match: Extract<PinPlacement["match"], { kind: "confirmed" }> } {
 	const { resolvedAgainst, bindingGeneration, match } = placement;
 	if (
 		target.ref.artefactId !== resolvedAgainst.artefactId ||

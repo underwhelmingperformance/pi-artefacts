@@ -325,6 +325,20 @@ class PublicationQueries {
 		return this.#send<"reviewSubmissions">(() => ({ query: { method: "reviewSubmissions", args } }));
 	}
 
+	pinPlacements(...args: Queries["pinPlacements"]["args"]): Promise<Result<"pinPlacements">> {
+		return this.#send<"pinPlacements">(() => ({ query: { method: "pinPlacements", args } }));
+	}
+
+	savePinPlacement(
+		input: Queries["savePinPlacement"]["args"][0],
+		requireAuthority: () => void,
+	): Promise<Result<"savePinPlacement">> {
+		return this.#send<"savePinPlacement">(() => ({
+			query: { method: "savePinPlacement", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
 	appendReview(
 		input: Queries["appendReview"]["args"][0],
 		requireAuthority: () => void,

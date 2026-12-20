@@ -16,6 +16,7 @@ import { DocumentAnnotations } from "../service/document-annotations.ts";
 import type {
 	AnnotationBindingAuthority,
 	DocumentAnnotationPage,
+	EarlierDocumentPin,
 	EarlierDocumentPins,
 } from "../service/document-annotations.ts";
 import { ExactReviewDrafts } from "../storage/exact-review-drafts.ts";
@@ -188,6 +189,23 @@ export class ExactReviewSession {
 		);
 		this.requireDelivery(access);
 		return page;
+	}
+
+	async confirmEarlierPin(
+		pin: EarlierDocumentPin,
+		choice: unknown,
+		access: DraftRequestAuthority,
+		pinTargets: PinTargets,
+	): Promise<EarlierDocumentPin> {
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		const result = await this.#root.run(
+			(scope) =>
+				annotations.confirmEarlierPin(pin, choice, this.#annotationAuthority(scope, signal, access), pinTargets),
+			signal,
+		);
+		this.requireDelivery(access);
+		return result;
 	}
 
 	async replayDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt | undefined> {

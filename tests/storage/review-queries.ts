@@ -16,6 +16,8 @@ export function reviewQueries(
 				reviewHead: (...args) => store.reviewHead(...args),
 				reviewOperation: (...args) => store.reviewOperation(...args),
 				reviewSubmissions: (...args) => store.reviewSubmissions(...args),
+				pinPlacements: (...args) => store.pinPlacements(...args),
+				savePinPlacement: (...args) => store.savePinPlacement(...args),
 				reviewDraft: (...args) => store.reviewDraft(...args),
 				appendReview: (...args) => store.appendReview(...args),
 			};

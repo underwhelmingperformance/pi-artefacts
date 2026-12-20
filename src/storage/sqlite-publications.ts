@@ -99,7 +99,7 @@ import type { AppDataChange, AppDataRemoval } from "./sqlite-app-data.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
 import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
-import type { ReviewJournalKey, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
+import type { PinPlacementChange, ReviewJournalKey, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
 
 type CatalogueEntry = {
@@ -511,6 +511,18 @@ export class SqlitePublications {
 
 	reviewSubmissions(key: ReviewJournalKey, request: ReviewSubmissionRequest) {
 		return this.#transaction("read", () => this.#reviews.submitted(key, request));
+	}
+
+	pinPlacements(targetScope: string, commitIds: readonly string[]) {
+		return this.#transaction("read", () => this.#reviews.pinPlacements(targetScope, commitIds));
+	}
+
+	savePinPlacement(change: PinPlacementChange, requireAuthority: () => void) {
+		return this.#transaction("publish", () => {
+			const saved = this.#reviews.savePinPlacement(change);
+			requireAuthority();
+			return saved;
+		});
 	}
 
 	appendReview({ key, next, draft }: ReviewChange, requireAuthority: () => void) {
