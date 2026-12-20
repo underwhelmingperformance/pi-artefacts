@@ -67,7 +67,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			});
 		});
 		const summary = page.getByText("Comments", { exact: true });
-		const locate = page.getByRole("listitem").filter({ hasText: "Located pin" }).getByRole("button");
+		const locate = page
+			.getByRole("listitem")
+			.filter({ hasText: "Located pin" })
+			.getByRole("button", { name: /^Locate /u });
 		const marker = page.getByRole("button", { name: /^Show 3 overlapping pin comments/u });
 		const root = page.locator("html");
 		try {

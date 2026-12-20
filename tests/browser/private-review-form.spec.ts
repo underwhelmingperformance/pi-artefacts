@@ -18,6 +18,165 @@ test("reports a Pi terminal fixture exit before ready", async () => {
 	});
 });
 
+test("edits and deletes an unsent comment without replacing a separate draft", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-local-edit-"));
+	await using terminal = launchPi("regular", scratch.path, "pin-layout");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	const draft = page.getByRole("textbox", { name: "Whole-artefact comment" });
+	await draft.fill("Original");
+	await submitComment(page, page.getByRole("button", { name: "Add comment" }), "Original");
+	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	await draft.fill("Keep my draft");
+	await Promise.all([
+		page.waitForResponse((response) => isCommentAction(response.request(), "read")),
+		page.getByText("Comments", { exact: true }).click(),
+	]);
+	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
+	await expect(row).toHaveText(["Original"]);
+	const edit = row.getByRole("button", { name: "Edit comment" });
+	await expect(edit).toBeEnabled();
+	await edit.focus();
+	await page.keyboard.down("Enter");
+	const dialog = page.getByRole("dialog");
+	const editor = dialog.getByRole("textbox");
+	await expect(editor).toBeFocused();
+	await page.keyboard.down("Enter");
+	await page.keyboard.up("Enter");
+	await expect(editor).toHaveValue("Original");
+	await editor.fill("Revised");
+	await routeNextComment(page, "edit", async (route) => {
+		const response = await route.fetch();
+		expect(response.ok()).toBe(true);
+		await route.abort();
+	});
+	await dialog.getByRole("button", { name: "Save changes" }).click();
+	await expect(editor).toHaveValue("Revised");
+	await dialog.getByRole("button", { name: "Retry save" }).focus();
+	await page.keyboard.down("Enter");
+	await expect(row).toHaveText(["Revised"]);
+	await expect(edit).toBeFocused();
+	await page.keyboard.down("Enter");
+	await page.keyboard.up("Enter");
+	await expect(dialog).toBeHidden();
+	const remove = row.getByRole("button", { name: "Delete comment" });
+	await remove.click();
+	await expect(dialog.getByText("Whole artefact", { exact: true })).toBeVisible();
+	await expect(dialog.getByText("Revised", { exact: true })).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(remove).toBeFocused();
+	await remove.click();
+	await dialog.getByRole("button", { name: "Delete comment" }).click();
+	await expect(page.getByText("No comments submitted.")).toBeVisible();
+	await expect(draft).toHaveValue("Keep my draft");
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("corrects a rejected edit and checks its receipt when the page changes after saving", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-correct-edit-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem").first();
+	await row.getByRole("button", { name: "Edit comment" }).click();
+	const dialog = page.getByRole("dialog");
+	const editor = dialog.getByRole("textbox");
+	await editor.fill("two\twords");
+	const save = dialog.getByRole("button", { name: "Save changes" });
+	await save.click();
+	await expect(dialog.getByRole("status")).toHaveText("Remove control characters such as tabs and try again.");
+	await expect(editor).toBeEditable();
+	await expect(editor).toHaveValue("two\twords");
+	await editor.fill("two words");
+	await routeNextComment(page, "edit", async (route) => {
+		const response = await route.fetch();
+		expect(response.ok()).toBe(true);
+		await route.fulfill({ status: 409, json: { kind: "error", reason: "conflict" } });
+	});
+	await save.click();
+	await dialog.getByRole("button", { name: "Retry save" }).click();
+	await expect(row).toHaveText("two words");
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("keeps an unconfirmed edit available to copy after Stop waiting", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-stop-edit-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	await page.getByRole("button", { name: "Edit comment" }).first().click();
+	const dialog = page.getByRole("dialog");
+	const editor = dialog.getByRole("textbox");
+	await editor.fill("Keep this until I know what happened");
+	const waiting = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await routeNextComment(page, "edit", async (route) => {
+		waiting.resolve();
+		await release.promise;
+		await route.abort();
+	});
+	try {
+		await dialog.getByRole("button", { name: "Save changes" }).click();
+		await waiting.promise;
+		await dialog.getByRole("button", { name: "Stop waiting" }).focus();
+		await page.keyboard.down("Enter");
+		await expect(dialog.getByRole("button", { name: "Retry save" })).toBeFocused();
+		await page.keyboard.down("Enter");
+		await page.keyboard.up("Enter");
+		await expect(dialog.getByRole("status")).toContainText("The change may have been saved.");
+		await expect(editor).toHaveValue("Keep this until I know what happened");
+		await expect(editor).toHaveJSProperty("readOnly", true);
+		await expect(dialog.getByRole("button", { name: "Retry save" })).toBeEnabled();
+		await dialog.getByRole("button", { name: "Close review" }).click();
+		await expect(dialog).toBeHidden();
+		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+	} finally {
+		release.resolve();
+	}
+	await terminal.quit();
+});
+
+test("blocks changes until a stale comment page has refreshed", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-refresh-edit-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const edit = page.getByRole("button", { name: "Edit comment" }).first();
+	await edit.click();
+	const dialog = page.getByRole("dialog");
+	await dialog.getByRole("textbox").fill("Local change");
+	await routeNextComment(page, "edit", (route) =>
+		route.fulfill({ status: 409, json: { kind: "error", reason: "stale" } }),
+	);
+	await dialog.getByRole("button", { name: "Save changes" }).focus();
+	await page.keyboard.down("Enter");
+	await expect(dialog.getByRole("button", { name: "Refresh comments" })).toBeFocused();
+	await page.keyboard.down("Enter");
+	await page.keyboard.up("Enter");
+	await expect(dialog.getByRole("textbox")).toHaveValue("Local change");
+	await routeNextComment(page, "read", (route) => route.abort());
+	await dialog.getByRole("button", { name: "Refresh comments" }).click();
+	await expect(page.locator("#comment-status")).toHaveText("Could not read comments. Try again.");
+	await expect(edit).toBeDisabled();
+	await expect(page.getByRole("button", { name: "Delete comment" }).first()).toBeDisabled();
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await expect(page.getByRole("button", { name: "Add comment" })).toBeDisabled();
+	await page.getByRole("button", { name: "Refresh comments" }).click();
+	await expect(edit).toBeEnabled();
+	await closeReview(page);
+	await terminal.quit();
+});
+
 async function failNextContinue(
 	page: Readonly<Pick<Page, "route" | "unroute">>,
 	failure: "read" | "disconnect",

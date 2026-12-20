@@ -95,6 +95,7 @@ const reviewScripts: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/browser/viewer-draft.ts", ["tests/server/viewer-draft"]],
 	["src/browser/viewer-comment-reply.ts", ["tests/server/viewer-comment-reply", ...earlierPinTests]],
 	["src/browser/viewer-comments.ts", reviewScriptTests],
+	["src/browser/viewer-comment-revision.ts", reviewScriptTests],
 	["src/browser/viewer-earlier-pins.ts", earlierPinTests],
 	["src/browser/viewer-earlier-pins-input.ts", earlierPinTests],
 	["src/browser/viewer-earlier-pins-state.ts", earlierPinTests],

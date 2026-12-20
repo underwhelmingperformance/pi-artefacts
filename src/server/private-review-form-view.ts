@@ -1,4 +1,4 @@
-import type { ExactReviewDraftSelection, ExactReviewDraftState } from "../domain/exact-review-draft.ts";
+import type { DraftTarget, ExactReviewDraftSelection, ExactReviewDraftState } from "../domain/exact-review-draft.ts";
 import type { DocumentAnnotationPage } from "../service/document-annotations.ts";
 import { approvalPage, approvalResponse } from "./local-approval-view.ts";
 import { reviewFormPath } from "./private-review-pairing.ts";
@@ -32,6 +32,24 @@ function reviewTarget({ ref, bindingId, expectedBindingGeneration }: ExactReview
 	return `<dl><dt>Artefact ID</dt><dd><code>${escapeSource(ref.artefactId)}</code></dd><dt>Version</dt><dd>${ref.version}</dd><dt>Binding ID</dt><dd><code>${escapeSource(bindingId)}</code></dd><dt>Binding generation</dt><dd><code>${escapeSource(expectedBindingGeneration)}</code></dd></dl>`;
 }
 
+function draftTargetLabel(target: DraftTarget): string {
+	switch (target.kind) {
+		case "document": {
+			return "Whole artefact";
+		}
+		case "pin": {
+			const { x, y } = target.point.position;
+			return `Element pin at x ${x}, y ${y} within the selected element. Open Preview to identify the element.`;
+		}
+		case "quote": {
+			return `Selected text at offsets ${target.start} to ${target.end}`;
+		}
+		default: {
+			return target satisfies never;
+		}
+	}
+}
+
 export function privateReviewPage(
 	selection: ExactReviewDraftSelection,
 	initial: "edit" | "discard",
@@ -51,16 +69,20 @@ export function privateReviewPage(
 		return approvalResponse(200, approvalPage(title, `${scope}${confirmation}`), target);
 	}
 	const text = state.status === "saved" ? state.userComment : "";
+	const label = draftTargetLabel(state.status === "saved" ? state.target : { kind: "document" });
 	// The HTML parser strips the first newline after a textarea start tag.
-	const edit = `<p>${recovery}</p>
+	const edit = `<p>${recovery}</p><p><strong>${escapeSource(label)}</strong></p>
 <form method="post" action="${reviewDecisionPath}" autocomplete="off">${capabilityInput(capability)}<input type="hidden" name="decision" value="save"><label>Private draft<textarea name="userComment" rows="10" cols="30" maxlength="${privateReviewCommentUnits}" required spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off">
 ${escapeSource(text)}</textarea></label><button type="submit">Save private draft</button></form>
 ${closeForm(capability, "Cancel")}`;
 	return approvalResponse(200, approvalPage("Edit private draft", `${scope}${edit}`), target);
 }
 
-function submittedAnnotation({ userComment, pin }: DocumentAnnotationPage["items"][number]): string {
+function submittedAnnotation({ userComment, pin, quote }: DocumentAnnotationPage["items"][number]): string {
 	const comment = `<p class="annotation-comment">${escapeSource(userComment)}</p>`;
+	if (quote !== undefined) {
+		return `<li><p><strong>Selected text</strong></p><q class="annotation-comment">${escapeSource(quote.exact)}</q>${comment}</li>`;
+	}
 	if (pin === undefined) {
 		return `<li><p><strong>Whole-artefact comment</strong></p>${comment}</li>`;
 	}

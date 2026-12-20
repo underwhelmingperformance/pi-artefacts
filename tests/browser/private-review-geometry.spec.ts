@@ -161,8 +161,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		});
 		await expect(group).toHaveText("2");
 		await group.click();
-		const upper = page.getByRole("listitem").filter({ hasText: "Upper point" }).getByRole("button");
-		const lower = page.getByRole("listitem").filter({ hasText: "Lower point" }).getByRole("button");
+		const upper = page
+			.getByRole("listitem")
+			.filter({ hasText: "Upper point" })
+			.getByRole("button", { name: /^Locate /u });
+		const lower = page
+			.getByRole("listitem")
+			.filter({ hasText: "Lower point" })
+			.getByRole("button", { name: /^Locate /u });
 		await expect(upper).toBeFocused();
 		const showFrameBottom = async () => {
 			await lower.focus();
@@ -2375,7 +2381,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const details = page.getByText("Comments", { exact: true });
 		const annotations = page.getByRole("list", { name: "Submitted annotations" });
 		const entry = (text: string) => annotations.getByRole("listitem").filter({ hasText: text });
-		const locate = (text: string) => entry(text).getByRole("button");
+		const locate = (text: string) => entry(text).getByRole("button", { name: /^Locate /u });
 		const six = page.getByRole("button", { name: /^Show 6 overlapping pin comments/u });
 		await frame.scrollIntoViewIfNeeded();
 		await expect(six).toHaveText("6");

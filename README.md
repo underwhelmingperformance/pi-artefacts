@@ -588,8 +588,8 @@ selected version. Pair the tab in Pi as for a private draft. This script-free fo
 Enter a comment and choose **Add annotation** to add it to the local review record. This action does not read or change
 a private draft, send feedback or start a model turn.
 
-The list distinguishes whole-artefact comments from element pins and shows available original context for each pin. Open
-the exact version in Preview to locate a pin, including when the form has no original context to show.
+The list distinguishes whole-artefact comments, selected passages and element pins. It shows the original text of each
+passage and any available context for each pin. Open the exact version in Preview to locate a pin.
 
 Reopen annotations after continuing the conversation with the same original session file, workspace, binding and
 selected version. The original binding must still be available on the active branch. Select **Older annotations** when
@@ -869,6 +869,15 @@ Expand **Comments** to read local comments. Each pin on the selected version has
 the saved point into view and focuses its marker when visible. Overlapping markers form one marker showing the number of
 comments in that group. Activate a marker to open its comment or show the corresponding group in **Comments**. Grouping
 does not change saved points.
+
+To change an unsent comment on the selected version, choose **Edit comment** and then **Save changes**. The target stays
+the same. Choose **Delete comment** to review the text before confirming deletion. Press Escape to cancel before saving
+or deleting. Neither action changes the separate draft in the composer.
+
+If the viewer cannot confirm a change, choose **Retry save** or **Retry deletion** to check the same request. **Stop
+waiting** interrupts the request in this tab. The change may already have been saved. You can still retry the same
+request. If you choose **Close review**, copy any text you need first, then pair again to check **Comments**. If another
+tab changed the list, copy your edit before choosing **Refresh comments**.
 
 In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
 binding's checked history. Choose **View original** to open a read-only preview of the version where you placed the pin.

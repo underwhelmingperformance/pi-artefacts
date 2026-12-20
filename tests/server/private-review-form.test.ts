@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { parse } from "parse5";
 import { describe, expect, it, vi } from "vitest";
 
+import { parseIdentifier } from "../../src/api/identifiers.ts";
 import { exactReviewSelection } from "../../src/domain/exact-review-draft.ts";
 import type { DraftRequestAuthority, ExactReviewDraftState } from "../../src/domain/exact-review-draft.ts";
 import { ReviewConflictError } from "../../src/domain/review-journal.ts";
@@ -242,17 +243,53 @@ describe(PrivateReviewPairing, () => {
 
 describe(presentPrivateReviewForm, () => {
 	it.each([
-		{ kind: "pin", point: { nodeId: "d".repeat(64), position: { x: 0.1, y: 0.2 } } },
-		{ kind: "quote", start: 0, end: 2, digest: "e".repeat(64) },
-	] as const)("keeps the saved $kind target when editing private text", async (target) => {
+		{
+			target: { kind: "pin", point: { nodeId: "d".repeat(64), position: { x: 0.1, y: 0.2 } } },
+			label: "Element pin at x 0.1, y 0.2 within the selected element. Open Preview to identify the element.",
+		},
+		{
+			target: { kind: "quote", start: 0, end: 2, digest: "e".repeat(64) },
+			label: "Selected text at offsets 0 to 2",
+		},
+	] as const)("shows and keeps the saved $target.kind target when editing private text", async ({ target, label }) => {
 		const form = fixture({ read: () => Promise.resolve({ ...saved, target }) });
 		try {
-			const path = await form.action();
+			const { start } = await form.page();
+			const { response } = await start;
+			const path = formAction(response);
+			expect(response.body).toContain(label);
 			const posted = await form.submit(path, "decision=save&userComment=Edited");
 			await posted.finished;
 			expect(form.commit.mock.calls.map(([action, revision]) => ({ action, revision }))).toStrictEqual([
 				{ action: { kind: "save", userComment: "Edited", target }, revision: saved.revision },
 			]);
+		} finally {
+			await form.clean();
+		}
+	});
+
+	it("shows the selected passage as plain text beside its annotation", async () => {
+		const id = parseIdentifier("annotation", `annotation_${uuid}`);
+		assert.ok(id.ok);
+		const item = {
+			id: id.value,
+			ref: selection.ref,
+			kind: "quote",
+			quote: { kind: "quote", start: 4, exact: sample },
+			submittedFrom: "trusted-shell",
+			userComment: "Check this passage",
+		} as const;
+		const form = fixture({
+			initial: "annotate",
+			presentAnnotations: (_input, effect) => Promise.try(effect, { revision: 1, items: [item] }),
+		});
+		try {
+			const { start } = await form.page();
+			const { response } = await start;
+			const row = descendants(parse(response.body)).find((node) => node.nodeName === "li");
+			assert.ok(row);
+			const text = descendants(row).filter((node) => node.nodeName === "#text");
+			expect(text.map((node) => node.value)).toStrictEqual(["Selected text", sample, item.userComment]);
 		} finally {
 			await form.clean();
 		}
@@ -352,6 +389,7 @@ describe(presentPrivateReviewForm, () => {
 				privateStart: withinFence,
 				privateDrain: form.withinFence(),
 				distinct: target !== review.pathname,
+				whole: response.body.includes("Whole artefact"),
 				text: textarea?.childNodes?.map((node) => node.value),
 				foreign: tree.filter((node) => ["img", "script", "iframe"].includes(node.nodeName)),
 				cache: response.headers["Cache-Control"],
@@ -359,6 +397,7 @@ describe(presentPrivateReviewForm, () => {
 				privateStart: true,
 				privateDrain: false,
 				distinct: true,
+				whole: true,
 				text: [sample],
 				foreign: [],
 				cache: "no-store",

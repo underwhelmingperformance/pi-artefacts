@@ -11,6 +11,7 @@ import { createViewerAddSubmission } from "./viewer-add-submission.ts";
 import { ViewerAutosave } from "./viewer-autosave.ts";
 import { decodeCommentReply, decodeDraftReply, decodeEarlierDraftReply, record } from "./viewer-comment-reply.ts";
 import type { CommentPage, SelectedReply } from "./viewer-comment-reply.ts";
+import { createCommentRevision } from "./viewer-comment-revision.ts";
 import { data, element } from "./viewer-dom.ts";
 import type { DraftContent } from "./viewer-draft.ts";
 import { createViewerEarlierPins } from "./viewer-earlier-pins.ts";
@@ -25,7 +26,12 @@ type WireRequest = Request | ViewerDraftInput<string, string, SelectedText> | Vi
 type SelectedRequest = Exclude<Request, { readonly action: "earlier" | "place" | "original" }>;
 type Authority =
 	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
-	| { readonly kind: "paired"; readonly page: CommentPage; readonly older: boolean }
+	| {
+			readonly kind: "paired";
+			readonly page: CommentPage;
+			readonly older: boolean;
+			readonly freshness: "current" | "stale";
+	  }
 	| { readonly kind: "uncertain"; readonly page: CommentPage | undefined; readonly older: boolean };
 type Selection =
 	| { readonly kind: "document" | "lost"; readonly point?: never }
@@ -147,6 +153,7 @@ function reviewComments() {
 	const add = element("#add-comment", HTMLButtonElement);
 	const newSubmission = element("#new-submission", HTMLButtonElement);
 	const refresh = element("#refresh-comments", HTMLButtonElement);
+	const retryComments = element("#retry-comments", HTMLButtonElement);
 	const notice = element("#comment-status", HTMLElement);
 	const details = element("#comments", HTMLDetailsElement);
 	const summary = element("#comments > summary", HTMLElement);
@@ -232,6 +239,38 @@ function reviewComments() {
 		recovery: data(review, "recovery"),
 		commentLimit: text.maxLength,
 		isPin: (pin): pin is ElementPinPoint => picker?.validPoint(pin) === true,
+	});
+
+	const revision = createCommentRevision({
+		pinLabel: (point) => picker?.label(point) ?? "Open Preview to locate this pin",
+		send: (change, receive) => {
+			void act(change, receive);
+		},
+		saved: (page, change) => {
+			showPage(page);
+			notice.textContent = change.action === "edit" ? "Comment updated locally" : "Comment deleted";
+			syncControls();
+			const index = page.comments.findIndex((row) => row.annotationId === change.annotationId);
+			const edit = list.children[index]?.querySelector<HTMLButtonElement>("button[data-revision=edit]");
+			(edit ?? (list.hidden === true ? summary : list)).focus();
+		},
+		refresh: () => {
+			if (authority.kind === "paired") {
+				authority = { ...authority, freshness: "stale" } as const;
+			}
+			read(undefined, true);
+		},
+		interrupt: () => {
+			actions.cancel()?.abort();
+			syncControls();
+		},
+		closeReview: () => {
+			void closeReview();
+		},
+		expire: () => {
+			endExpiredReview();
+			syncControls();
+		},
 	});
 
 	const discard = element("#discard-draft", HTMLButtonElement);
@@ -637,8 +676,12 @@ function reviewComments() {
 		text.disabled = authority.page === undefined && authority.kind !== "changed" && text.value.length === 0;
 		const picking = picker?.picking() === true;
 		text.readOnly = authority.kind !== "paired" || busy() || picking || pendingAdd !== undefined || draftPending;
+		const stale = authority.kind === "paired" && authority.freshness === "stale";
+		retryComments.hidden = !stale;
+		retryComments.disabled = busy();
 		add.disabled = busy(
-			authority.kind !== "paired" ||
+			stale ||
+				authority.kind !== "paired" ||
 				draftPending ||
 				(!pendingAdd && draftState?.kind === "conflict") ||
 				(draftState?.kind === "uncertain" && draftState.change.action === "discard-draft") ||
@@ -648,6 +691,9 @@ function reviewComments() {
 				(selection.kind === "lost" && !pendingAdd) ||
 				(Boolean(selection.point ?? pendingAdd?.pin) && picker?.visible() !== true),
 		);
+		for (const button of list.querySelectorAll<HTMLButtonElement>("button[data-revision]")) {
+			button.disabled = busy(stale || authority.kind !== "paired" || picking || recovery !== "editable");
+		}
 		const pinsSuspended = closing || authority.kind === "uncertain";
 		if (picker) {
 			if (pairingOrigin.kind === "pick" && pairingOrigin.view !== picker.viewEpoch()) {
@@ -749,7 +795,10 @@ function reviewComments() {
 	}
 
 	function showPage(result: CommentPage, fromCursor = false) {
-		authority = { kind: authority.kind === "uncertain" ? "uncertain" : "paired", page: result, older: fromCursor };
+		authority =
+			authority.kind === "uncertain"
+				? { kind: "uncertain", page: result, older: fromCursor }
+				: { kind: "paired", page: result, older: fromCursor, freshness: "current" };
 		const placements: Placement[] = [];
 		const items = result.comments.map((row) => {
 			const item = document.createElement("li");
@@ -775,6 +824,7 @@ function reviewComments() {
 			if (row.kind === "pin" && row.point && pinPages) {
 				placements.push(pinPages.control(item, row.annotationId, row.point));
 			}
+			item.append(revision.controls(result, row));
 			return item;
 		});
 		const replaceEntries = () => {
@@ -796,6 +846,7 @@ function reviewComments() {
 	};
 
 	function clearReview(restoreFocus: RestoreFocus = true) {
+		revision.endReview();
 		drafts.stop();
 		resetPairingOrigin();
 		pairingFlow.clear();
@@ -883,7 +934,7 @@ function reviewComments() {
 	const readFailed = "Could not read comments. Try again.";
 
 	function read(cursor: string | undefined, moveFocus: boolean) {
-		if (actions.current || !authority.page || submission.state.kind === "retry") {
+		if (revision.active || actions.current || !authority.page || submission.state.kind === "retry") {
 			return;
 		}
 		const fields =
@@ -896,7 +947,7 @@ function reviewComments() {
 			}
 			if (result?.kind !== "page") {
 				notice.textContent = readFailed;
-				return undefined;
+				return retryComments.hidden === false ? retryComments : undefined;
 			}
 			showPage(result, cursor !== undefined && result.newest !== true);
 			if (notice.textContent === readFailed) {
@@ -1201,6 +1252,9 @@ function reviewComments() {
 		} else {
 			start();
 		}
+	});
+	retryComments.addEventListener("click", () => {
+		read(undefined, true);
 	});
 	refresh.addEventListener("click", () => {
 		read(undefined, true);

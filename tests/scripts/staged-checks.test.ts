@@ -567,17 +567,20 @@ describe("staged checks", () => {
 				packed: false,
 			},
 		},
-		...["src/browser/viewer-comments.ts", "src/browser/viewer-quote.ts", "src/protocol/viewer-comments.ts"].map(
-			(path) => ({
-				change: path,
-				diff: `A\0${path}\0`,
-				expected: {
-					tests: viewerTests,
-					browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
-					packed: true,
-				},
-			}),
-		),
+		...[
+			"src/browser/viewer-comments.ts",
+			"src/browser/viewer-comment-revision.ts",
+			"src/browser/viewer-quote.ts",
+			"src/protocol/viewer-comments.ts",
+		].map((path) => ({
+			change: path,
+			diff: `A\0${path}\0`,
+			expected: {
+				tests: viewerTests,
+				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				packed: true,
+			},
+		})),
 		{
 			change: "the rendition bridge before text selection",
 			diff: "M\0src/server/rendition-review-bridge.ts\0",

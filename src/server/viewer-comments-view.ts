@@ -51,7 +51,17 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 </form>
 </section>
 <p id="comment-status" role="status" tabindex="-1"></p>
+<dialog id="revise-comment" aria-labelledby="revision-heading" aria-describedby="revision-status">
+<h2 id="revision-heading"></h2>
+<p id="revision-target"></p>
+<blockquote dir="auto"></blockquote>
+<textarea id="revision-text" aria-label="Comment" dir="auto" rows="5" maxlength="16384" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" writingsuggestions="false"></textarea>
+<p id="revision-status" role="status"></p>
+<div><button type="button" id="cancel-revision">Cancel</button>
+<button type="button" id="confirm-revision"></button></div>
+</dialog>
 <details id="comments"><summary>Comments</summary>
+<button type="button" id="retry-comments" hidden>Refresh comments</button>
 <p id="empty-comments" hidden>No comments submitted.</p>
 <ol id="submitted-annotations" aria-label="Submitted annotations" tabindex="-1" hidden></ol>
 <button type="button" id="newest-comments" hidden>Newest comments</button>
