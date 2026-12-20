@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { IncomingMessage, request, ServerResponse } from "node:http";
 import { connect, Socket } from "node:net";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { startInteractivePreview } from "../../src/server/interactive-preview.ts";
@@ -310,6 +310,85 @@ describe("node inert preview", () => {
 			for (const socket of sockets) {
 				socket.destroy();
 			}
+			await preview.close();
+		}
+	});
+
+	it("retries export cleanup after the listener has stopped", async () => {
+		const snapshot = publishedPreviewFixture("<p>Published</p>");
+		const failure = new Error("Browser shutdown failed");
+		const close = vi.fn<() => Promise<void>>(() => Promise.resolve()).mockRejectedValueOnce(failure);
+		const renderExport = Object.assign(() => Promise.reject(new Error("Unexpected render")), { close });
+		const preview = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			renderExport,
+		});
+		try {
+			await expect(preview.close()).rejects.toMatchObject({ errors: [failure] });
+			await expect(observe(preview.url)).rejects.toMatchObject({ code: "ECONNREFUSED" });
+			await preview.close();
+			expect(close).toHaveBeenCalledTimes(2);
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it("accepts a single same-origin export and waits for cancellation when the viewer closes", async () => {
+		const snapshot = publishedPreviewFixture("<p>Published</p>");
+		const entered = Promise.withResolvers<void>();
+		const cancelled = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<Uint8Array>();
+		const renders: string[] = [];
+		const preview = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			renderExport: (format, _html, signal) => {
+				renders.push(format);
+				entered.resolve();
+				signal.addEventListener(
+					"abort",
+					() => {
+						cancelled.resolve();
+					},
+					{ once: true },
+				);
+				return released.promise;
+			},
+		});
+		const endpoint = new URL("export/render", preview.url);
+		const send = (origin: string, format: string, method = "POST", url = endpoint.href) =>
+			fetch(url, { method, headers: { Origin: origin, "X-Artefact-Export": format } });
+		try {
+			const { origin } = endpoint;
+			const denied = await Promise.all([
+				send("null", "png"),
+				send(origin, "png", "GET"),
+				send(origin, "html"),
+				send(origin, "png", "POST", `${endpoint.href}?version=2`),
+			]);
+			expect(denied.map(({ status }) => status)).toStrictEqual([404, 404, 404, 404]);
+			expect(renders).toStrictEqual([]);
+			const pending = Promise.allSettled([send(origin, "pdf")]);
+			await Promise.race([
+				entered.promise,
+				pending.then(() => {
+					throw new Error("Export did not start");
+				}),
+			]);
+			const busy = await send(origin, "png");
+			expect(busy.status).toBe(409);
+			const closing = preview.close();
+			await Promise.race([
+				cancelled.promise,
+				closing.then(() => {
+					throw new Error("Viewer closed before cancelling export");
+				}),
+			]);
+			released.resolve(new Uint8Array());
+			await closing;
+			await pending;
+			expect(renders).toStrictEqual(["pdf"]);
+		} finally {
+			released.resolve(new Uint8Array());
 			await preview.close();
 		}
 	});

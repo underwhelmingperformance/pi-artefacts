@@ -1,5 +1,6 @@
 import { mountInteractiveView } from "./interactive-view.ts";
 import { data, element } from "./viewer-dom.ts";
+import { mountExport } from "./viewer-export.ts";
 
 interface TextAnchor {
 	readonly textOffset: number;
@@ -52,6 +53,7 @@ function isUnmodifiedPrimaryClick(event: Pick<MouseEvent, "button" | "altKey" | 
 }
 
 export function showSource() {
+	mountExport();
 	const source = element("#source", HTMLElement);
 	const title = element("#selected-file", HTMLElement);
 	const notice = element("#selection-status", HTMLElement);

@@ -673,6 +673,7 @@ describe("staged checks", () => {
 		})),
 		...[
 			{ module: "source-view", browser: viewerSpecs },
+			{ module: "viewer-export", browser: ["tests/browser/static-export.spec.ts"] },
 			{ module: "following-view", browser: [following] },
 			{ module: "interactive-view", browser: [interactivePreview, pageData, interactiveView] },
 		].map(({ module, browser }) => ({
@@ -712,6 +713,11 @@ describe("staged checks", () => {
 			},
 			{ path: "server/node-render-export", tests: [renderedExport], browser: [managedExport] },
 			{ path: "server/render-export", tests: [renderedExport], browser: [managedExport] },
+			{
+				path: "server/viewer-export",
+				tests: ["tests/server/node-inert-preview.test.ts"],
+				browser: ["tests/browser/static-export.spec.ts"],
+			},
 			{ path: "server/capture-preview", tests: [checkPreview], browser: captureSpecs },
 			{ path: "server/check-preview", tests: [checkPreview, checkImages], browser: captureSpecs },
 			{ path: "server/node-check-images", tests: [checkPreview, checkImages], browser: [managedCheck] },

@@ -1148,6 +1148,14 @@ file. It excludes review comments, application data and changes made during a ru
 missing. The viewer prepares the download from the same checked files as the preview. If it cannot create the static
 document, **Export** explains why.
 
+**Download PNG** and **Download PDF** use the same static document. Both options open folded sections and wrap long
+lines of code. Pi runs a separate headless Chromium process with scripts and network access disabled. If Chromium is
+unavailable, you can still download static HTML.
+
+The PNG includes the full page in light mode at a viewport of 1280 × 800. Pi limits the image to 33,554,432 pixels
+because the uncompressed pixels alone require 128 MiB at that size. Choose PDF for longer documents. The PDF uses A4
+pages. If the content exceeds the printable width, use PNG or static HTML.
+
 For native opens by exact `version`, the runtime selects the greatest published version number below the opening version
 from the checked publication history. The lookup skips uncommitted reservations. The earlier-source control is absent if
 no predecessor exists or the viewer was opened by `binding`. With JavaScript, a button reads earlier source inline.

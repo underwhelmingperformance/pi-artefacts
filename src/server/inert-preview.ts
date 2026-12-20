@@ -111,6 +111,7 @@ type RegisterComments = (
 type InertPreviewDependencies = PreviewReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
+	readonly renderedExport?: (path: string, origin: string, html: string) => void;
 	readonly pageData?: (path: string, origin: string) => void;
 } & (
 		| {
@@ -362,12 +363,27 @@ function staticAttachment(ref: VersionRef, html: string): PreviewResponse {
 	};
 }
 
-function exportControl(version: number, path: string, download: InertRendition): string {
+function exportControl(
+	ref: VersionRef,
+	path: string,
+	download: InertRendition,
+	renderPath: string | undefined,
+): string {
+	const { version } = ref;
+	const formats =
+		renderPath === undefined
+			? ""
+			: `<div id="render-export" hidden data-endpoint="${renderPath}" data-file="${ref.artefactId}-v${version}">
+<p id="render-export-help">Download the static document for version ${version} as an image or a PDF. Pi uses local Chromium to render the file.</p>
+<button type="button" id="export-png" aria-describedby="render-export-help">Download PNG</button>
+<button type="button" id="export-pdf" aria-describedby="render-export-help">Download PDF</button>
+<button type="button" id="cancel-export" hidden>Cancel export</button>
+<p id="export-status" role="status"></p></div>`;
 	const content =
 		download.kind === "unavailable"
 			? `<p>Static HTML is unavailable for version ${version}.</p><p>${escapeSource(download.error.message)}.</p>`
 			: `<p id="static-export-help">The file uses the published index.html. It omits scripts, comments and app data. Generated visuals may be missing and the layout may differ.</p>
-<p><a href="${path}" target="_blank" rel="noopener noreferrer" aria-describedby="static-export-help">Download static HTML (version ${version})</a></p>`;
+<p><a href="${path}" target="_blank" rel="noopener noreferrer" aria-describedby="static-export-help">Download static HTML (version ${version})</a></p>${formats}`;
 	return `<details><summary>Export</summary>${content}</details>`;
 }
 
@@ -671,7 +687,11 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 						);
 			documents.set(renditionPath, () => response);
 		}
+		const renderPath = dependencies.renderedExport === undefined ? undefined : `/p/${capability}/export/render`;
 		if (download.kind === "available") {
+			if (renderPath !== undefined) {
+				dependencies.renderedExport?.(renderPath, shell.origin, download.html);
+			}
 			documents.set(exportPath, () => staticAttachment(ref, download.html));
 		}
 		const pickerData = navigation === undefined ? "" : ` data-navigation="${navigation}" data-version="${ref.version}"`;
@@ -731,7 +751,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 <details><summary>Scripts off</summary>
 <p>The preview uses index.html. It omits authored scripts, form controls and navigation. Images and layout may differ from the original. Choose Exact source to inspect the published files.</p>
 </details>
-${exportControl(ref.version, exportPath, download)}
+${exportControl(ref, exportPath, download, renderPath)}
 </header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
 		const dataScript = pageData === undefined ? "" : `<script>${pageDataView}</script>`;

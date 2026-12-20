@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
@@ -6,6 +8,7 @@ import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts"
 import { startInteractivePreview } from "../server/interactive-preview.ts";
 import type { LocalApprovalHost } from "../server/local-approval.ts";
 import { startNodeInertPreview, startNodeReviewableInertPreview } from "../server/node-inert-preview.ts";
+import { nodeRenderExport } from "../server/node-render-export.ts";
 import type { RunViewerComments } from "../server/viewer-comments.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
@@ -73,7 +76,7 @@ export function nativeViewerStart(
 	timing: Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry"> | undefined,
 ): StaticPreviewDependencies["start"] {
 	return (ref, publication, previous, selection) => {
-		const reader = { ...publication, startInteractivePreview };
+		const reader = { ...publication, startInteractivePreview, renderExport: nodeRenderExport(tmpdir()) };
 		const context = currentContext();
 		const runtime = currentRuntime();
 		if (

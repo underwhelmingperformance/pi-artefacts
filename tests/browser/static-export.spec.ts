@@ -7,6 +7,7 @@ import { expect, test } from "@playwright/test";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { transformStaticHtml } from "../../src/export/static-html.ts";
 import { startNodeInertPreview, startNodeReviewableInertPreview } from "../../src/server/node-inert-preview.ts";
+import { CheckUnavailableError } from "../../src/service/preview-checks.ts";
 import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
 
 const unexpected = () => Promise.reject(new Error("Unexpected private access"));
@@ -110,6 +111,92 @@ test("Export explains when the static document is unavailable", async ({ page })
 		await expect(page.getByText("Static HTML is unavailable for version 1.", { exact: true })).toBeVisible();
 		await expect(page.getByRole("link", { name: /Download static HTML/u })).toHaveCount(0);
 		await expect(page.getByRole("region", { name: "Published source" })).toHaveText('<img src="missing.png">');
+	} finally {
+		await viewer.close();
+	}
+});
+
+for (const format of ["png", "pdf"] as const) {
+	test(`Download ${format.toUpperCase()} of the static publication without leaving the viewer`, async ({ page }) => {
+		const snapshot = publishedPreviewFixture('<h1>First edition</h1><script>document.title="Run"</script>');
+		const renders: { format: string; html: string }[] = [];
+		const bytes = Buffer.from([0, 128, 255]);
+		const viewer = await startNodeReviewableInertPreview(
+			snapshot.version.ref,
+			{
+				readPublished: () => Promise.resolve(snapshot),
+				renderExport: (requested, html) => {
+					renders.push({ format: requested, html });
+					return Promise.resolve(bytes);
+				},
+			},
+			{ monotonicNow: () => 0, scheduleExpiry: () => () => {}, newOperationId, run: unexpected },
+		);
+		try {
+			await page.goto(viewer.url);
+			await page.getByText("Export", { exact: true }).click();
+			const action = page.getByRole("button", { name: `Download ${format.toUpperCase()}` });
+			await expect(action).toHaveAccessibleDescription(/static.*Chromium/iu);
+			expect(renders).toStrictEqual([]);
+			const pending = page.waitForEvent("download");
+			await action.press("Enter");
+			const download = await pending;
+			const expected = await transformStaticHtml(snapshot);
+			expect({
+				file: download.suggestedFilename(),
+				bytes: await readFile(await download.path()),
+				renders,
+			}).toStrictEqual({
+				file: `${snapshot.version.ref.artefactId}-v1.${format}`,
+				bytes,
+				renders: [{ format, html: expected.html }],
+			});
+			await expect(action).toBeEnabled();
+			await expect(page).toHaveURL(viewer.url);
+		} finally {
+			await viewer.close();
+		}
+	});
+}
+
+test("Cancel stops the render and an unavailable browser leaves static HTML accessible", async ({ page }) => {
+	const snapshot = publishedPreviewFixture("<h1>Opening</h1>");
+	const started = Promise.withResolvers<void>();
+	const cancelled = Promise.withResolvers<void>();
+	const viewer = await startNodeInertPreview(snapshot.version.ref, {
+		readPublished: () => Promise.resolve(snapshot),
+		renderExport: (format, _html, signal) => {
+			if (format === "pdf") {
+				return Promise.reject(new CheckUnavailableError("Install Chromium to export a PDF."));
+			}
+			const pending = Promise.withResolvers<Uint8Array>();
+			signal.addEventListener(
+				"abort",
+				() => {
+					cancelled.resolve();
+					pending.reject(new Error("Cancelled"));
+				},
+				{ once: true },
+			);
+			started.resolve();
+			return pending.promise;
+		},
+	});
+	try {
+		await page.goto(viewer.url);
+		await page.getByText("Export", { exact: true }).click();
+		const png = page.getByRole("button", { name: "Download PNG" });
+		await png.press("Enter");
+		await started.promise;
+		const cancel = page.getByRole("button", { name: "Cancel export" });
+		await expect(cancel).toBeFocused();
+		await cancel.press("Enter");
+		await cancelled.promise;
+		await expect(png).toBeFocused();
+		await expect(page.getByText("Export cancelled.", { exact: true })).toBeVisible();
+		await page.getByRole("button", { name: "Download PDF" }).click();
+		await expect(page.getByText("Install Chromium to export a PDF.", { exact: true })).toBeVisible();
+		await expect(page.getByRole("link", { name: "Download static HTML (version 1)" })).toBeVisible();
 	} finally {
 		await viewer.close();
 	}
