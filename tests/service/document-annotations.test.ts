@@ -72,6 +72,7 @@ function beforeApproval(root: StoreRoot, observe: () => void) {
 
 function annotationSelection(ref: VersionRef) {
 	return {
+		canSaveDrafts: true,
 		key: {
 			file: { path: "/fixture/session.jsonl", dev: "1", ino: "2", birthtimeNs: "3" },
 			point: { leafId: "persisted-leaf", ancestryDigest: "f".repeat(64), sessionId: "session" },

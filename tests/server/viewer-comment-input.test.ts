@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { viewerCommentInput } from "../../src/server/viewer-comment-input.ts";
+import { viewerCommentBodyLimit, viewerCommentInput } from "../../src/server/viewer-comment-input.ts";
 
 const capability = "c".repeat(64);
 const operation = "operation_12345678-1234-4234-8234-123456789abc";
@@ -10,6 +10,42 @@ const quote = { start: 0, end: 7, digest: "a".repeat(64) };
 const add = { operation, comment, revision: "2", capability, action: "add" };
 
 describe("viewer comment forms", () => {
+	it("accepts a full-length comment with a pin and both revisions", () => {
+		const maximum = Number.MAX_SAFE_INTEGER;
+		const point = { ...pin, position: { x: 1.0000000000000001e-100, y: 1.0000000000000001e-100 } };
+		const fields = {
+			...add,
+			comment: "界".repeat(16_384),
+			pin: JSON.stringify(point),
+			revision: String(maximum),
+			draftRevision: String(maximum),
+		};
+		const body = new URLSearchParams(fields).toString();
+		expect(body.length).toBeLessThanOrEqual(viewerCommentBodyLimit);
+		expect(viewerCommentInput(body)).toStrictEqual({
+			...fields,
+			revision: maximum,
+			draftRevision: maximum,
+			pin: point,
+		});
+		expect(viewerCommentInput(`${body}&extra=1`)).toBeUndefined();
+	});
+
+	it.each([
+		{ ...add, draftRevision: "0" },
+		{ ...add, draftRevision: "01" },
+		{ ...add, draftRevision: String(2 ** 53) },
+		{ ...add, action: "save-draft", draftRevision: "1" },
+		{ ...add, action: "save-draft", pin: JSON.stringify(pin), quote: JSON.stringify(quote) },
+		{ ...add, action: "discard-draft" },
+		{ action: "discard-draft", capability, operation, revision: "-1" },
+		{ action: "draft", capability, operation },
+		{ action: "earlier-draft", capability, revision: "0" },
+		{ action: "earlier-draft", capability, owner: "a".repeat(64) },
+	])("rejects invalid draft fields %j", (fields) => {
+		expect(viewerCommentInput(new URLSearchParams(fields).toString())).toBeUndefined();
+	});
+
 	it.each([
 		{ label: "whole artefact", fields: add, target: {} },
 		{ label: "element", fields: { pin: JSON.stringify(pin), ...add }, target: { pin } },

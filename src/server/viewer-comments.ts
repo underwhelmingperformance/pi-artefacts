@@ -1,7 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 
-import type { OperationId } from "../api/types.ts";
-import type { DraftRequestAuthority } from "../domain/exact-review-draft.ts";
+import type { Generation, OperationId, VersionRef } from "../api/types.ts";
+import type { OriginalAnnotationAnchor } from "../domain/annotation-resolution.ts";
+import type {
+	DraftRequestAuthority,
+	DraftTarget,
+	ExactReviewDraftMutation,
+	ExactReviewDraftState,
+} from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import type { PinChoice, PinTargets } from "../domain/pin-placement.ts";
 import { ReviewConflictError, reviewDigest } from "../domain/review-journal.ts";
@@ -9,7 +15,15 @@ import type { ReviewReceipt } from "../domain/review-journal.ts";
 import { quoteAt } from "../domain/review-text.ts";
 import type { ReviewContent } from "../export/static-html.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
-import type { EarlierPinSummary, Reply } from "../protocol/viewer-comments.ts";
+import type {
+	EarlierPinSummary,
+	Reply,
+	ViewerDraftInput,
+	ViewerDraftReply,
+	ViewerEarlierDraftInput,
+	ViewerEarlierDraftReply,
+	ViewerTemporaryDraftReply,
+} from "../protocol/viewer-comments.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
 import type {
 	DocumentAnnotationPage,
@@ -29,6 +43,21 @@ import { formLength, reviewConflict, revisionConflict } from "./review-form-inpu
 import { viewerCommentBodyLimit, viewerCommentInput } from "./viewer-comment-input.ts";
 
 interface ViewerAnnotationSession {
+	readonly canSaveDrafts: boolean;
+	readonly viewerDraftSelection: {
+		readonly owner: string;
+		readonly ref: VersionRef;
+		readonly expectedBindingGeneration: Generation;
+	};
+	readonly read: (
+		authority: DraftRequestAuthority,
+		present: (state: ExactReviewDraftState) => undefined,
+	) => Promise<ExactReviewDraftState>;
+	readonly earlierDraft: (
+		authority: DraftRequestAuthority,
+		present: (state: Extract<ExactReviewDraftState, { status: "saved" }> | undefined) => undefined,
+	) => Promise<void>;
+	readonly mutate: (request: ExactReviewDraftMutation, authority: DraftRequestAuthority) => Promise<ReviewReceipt>;
 	readonly originalPin?: (pin: EarlierDocumentPin, authority: DraftRequestAuthority) => Promise<OriginalDocumentPin>;
 	readonly confirmEarlierPin?: (
 		pin: EarlierDocumentPin,
@@ -74,6 +103,7 @@ export interface ViewerCommentHost extends Pick<LocalApprovalHost, "monotonicNow
 }
 
 interface IssuedOperation {
+	readonly owner: string;
 	readonly id: OperationId;
 	readonly firstRevision: number;
 	latestRevision: number;
@@ -120,7 +150,17 @@ interface WaitingPairedRequest {
 
 const timeoutMs = 2 * 60_000;
 
-function jsonReply(status: number, reply: Reply): PreviewResponse {
+function draftTarget(input: Extract<Input, { readonly action: "add" | "save-draft" }>): DraftTarget {
+	if (input.quote !== undefined) {
+		return { kind: "quote", ...input.quote };
+	}
+	return input.pin === undefined ? { kind: "document" } : { kind: "pin", point: input.pin };
+}
+
+function jsonReply(
+	status: number,
+	reply: Reply | ViewerDraftReply | ViewerTemporaryDraftReply | ViewerEarlierDraftReply,
+): PreviewResponse {
 	const response = previewResponse(status, JSON.stringify(reply), undefined, "application/json; charset=utf-8");
 	return { ...response, headers: { ...response.headers, "Cross-Origin-Resource-Policy": "same-origin" } };
 }
@@ -922,6 +962,15 @@ class PairedViewerComments {
 		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" | "place" | "original" }>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
+		if (
+			input.action === "draft" ||
+			input.action === "earlier-draft" ||
+			input.action === "save-draft" ||
+			input.action === "discard-draft"
+		) {
+			await this.#draft(exchange, session, input, authority);
+			return;
+		}
 		if (input.action === "add") {
 			const response = await this.#add(session, input, authority);
 			if (response !== undefined) {
@@ -1114,27 +1163,140 @@ class PairedViewerComments {
 		await (delivery ?? exchange.respond(unavailable, authority.signal));
 	}
 
+	#anchor(target: DraftTarget): OriginalAnnotationAnchor | undefined {
+		if (target.kind === "quote") {
+			const quote = quoteAt(this.#content.text ?? "", target);
+			return quote !== undefined && reviewDigest(quote.exact) === target.digest ? quote : undefined;
+		}
+		if (target.kind === "pin") {
+			const element = this.#content.targets?.get(target.point.nodeId);
+			if (element === undefined) {
+				return undefined;
+			}
+			const { label: _label, ...evidence } = element;
+			return { ...evidence, ...target.point, kind: "pin" };
+		}
+		return target;
+	}
+
+	#draftContent(state: ExactReviewDraftState | undefined): ViewerEarlierDraftReply["draft"] {
+		if (state?.status !== "saved") {
+			return { status: "empty" };
+		}
+		const { status, userComment } = state;
+		const anchor = this.#anchor(state.target);
+		if (anchor === undefined) {
+			return { status, userComment, target: { kind: "lost" } };
+		}
+		if (anchor.kind === "quote") {
+			const { start, exact } = anchor;
+			return { status, userComment, target: { kind: "quote", start, end: start + exact.length, exact } };
+		}
+		if (anchor.kind === "pin") {
+			const { nodeId, position } = anchor;
+			return { status, userComment, target: { kind: "pin", point: { nodeId, position } } };
+		}
+		return { status, userComment, target: anchor };
+	}
+
+	async #currentDraft(
+		session: ViewerAnnotationSession,
+		input: ViewerDraftInput,
+		authority: DraftRequestAuthority,
+		present: (response: PreviewResponse) => undefined,
+	): Promise<void> {
+		const { owner, ref, expectedBindingGeneration } = session.viewerDraftSelection;
+		if (input.action !== "draft") {
+			const request = {
+				operationId: input.operation,
+				expectedRevision: input.revision,
+				ref,
+				expectedBindingGeneration,
+			};
+			if (input.action === "save-draft") {
+				const target = draftTarget(input);
+				if (this.#anchor(target) === undefined) {
+					present(invalid);
+					return;
+				}
+				await session.mutate({ action: "save", input: { ...request, userComment: input.comment }, target }, authority);
+			} else {
+				await session.mutate({ action: "discard", input: request }, authority);
+			}
+			authority.requireCurrent();
+		}
+		await session.read(authority, (state) => {
+			if (input.action !== "draft" && state.revision !== input.revision + 1) {
+				present(conflict);
+				return;
+			}
+			present(
+				jsonReply(200, {
+					kind: "draft",
+					owner,
+					operation: this.#host.newOperationId(),
+					draft: { revision: state.revision, ...this.#draftContent(state) },
+				}),
+			);
+		});
+	}
+
+	async #draft(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		input: ViewerDraftInput | ViewerEarlierDraftInput,
+		authority: DraftRequestAuthority,
+	): Promise<void> {
+		if (!session.canSaveDrafts) {
+			await this.#deliverBound(exchange, session, authority, () =>
+				input.action === "draft"
+					? jsonReply(200, { kind: "temporary-draft", owner: session.viewerDraftSelection.owner })
+					: unavailable,
+			);
+			return;
+		}
+		let delivery: Promise<boolean> | undefined = undefined;
+		const present = (response: PreviewResponse): undefined => {
+			authority.requireCurrent();
+			delivery = exchange.respond(response, authority.signal);
+		};
+		try {
+			if (input.action === "earlier-draft") {
+				const { owner } = session.viewerDraftSelection;
+				await session.earlierDraft(authority, (state) => {
+					present(jsonReply(200, { kind: "earlier-draft", owner, draft: this.#draftContent(state) }));
+				});
+			} else {
+				await this.#currentDraft(session, input, authority, present);
+			}
+		} catch (error) {
+			if (delivery === undefined) {
+				if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
+					throw error;
+				}
+				authority.requireCurrent();
+				const response = revisionConflict(error) || reviewConflict(error, "operation") ? conflict : unverified;
+				delivery = exchange.respond(response, authority.signal);
+			}
+		}
+		await (delivery ?? exchange.respond(unavailable, authority.signal));
+	}
+
 	#addition(input: Extract<Input, { readonly action: "add" }>): SubmitDocumentAnnotationInput | undefined {
+		const anchor = this.#anchor(draftTarget(input));
+		if (anchor === undefined) {
+			return undefined;
+		}
 		const submission = {
 			operationId: input.operation,
 			expectedRevision: input.revision,
 			userComment: input.comment,
+			...(input.draftRevision === undefined ? {} : { draftRevision: input.draftRevision }),
 		};
-		if (input.quote !== undefined) {
-			const quote = quoteAt(this.#content.text ?? "", input.quote);
-			return quote === undefined || reviewDigest(quote.exact) !== input.quote.digest
-				? undefined
-				: { ...submission, quote };
+		if (anchor.kind === "quote") {
+			return { ...submission, quote: anchor };
 		}
-		if (input.pin !== undefined) {
-			const target = this.#content.targets?.get(input.pin.nodeId);
-			if (target === undefined) {
-				return undefined;
-			}
-			const { label: _label, ...evidence } = target;
-			return { ...submission, pin: { ...evidence, ...input.pin, kind: "pin" } };
-		}
-		return submission;
+		return anchor.kind === "pin" ? { ...submission, pin: anchor } : submission;
 	}
 
 	async #add(
@@ -1149,7 +1311,11 @@ class PairedViewerComments {
 		const operation = [this.#operation, this.#previous, ...this.#retired].find(
 			(candidate) => candidate?.id === input.operation,
 		);
-		if (operation === undefined) {
+		const issuedHere = operation?.owner === session.viewerDraftSelection.owner;
+		if (input.draftRevision !== undefined && !session.canSaveDrafts) {
+			return issuedHere ? unavailable : attemptUnavailable;
+		}
+		if (!issuedHere) {
 			return this.#replay(session, requested, authority);
 		}
 		if (input.revision < operation.firstRevision || input.revision > operation.latestRevision) {
@@ -1170,7 +1336,7 @@ class PairedViewerComments {
 				throw error;
 			}
 			authority.requireCurrent();
-			if (revisionConflict(error)) {
+			if (revisionConflict(error) || reviewConflict(error, "draft")) {
 				submission.outcome = "stale";
 				return stale;
 			}
@@ -1219,6 +1385,7 @@ class PairedViewerComments {
 			}
 			// A read can be lost. The browser may still have an earlier revision for this operation.
 			this.#operation ??= {
+				owner: session.viewerDraftSelection.owner,
 				id: this.#host.newOperationId(),
 				firstRevision: page.revision,
 				latestRevision: page.revision,

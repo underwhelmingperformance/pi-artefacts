@@ -4,7 +4,7 @@ import { exactReviewComment } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { pinChoice } from "../domain/pin-placement.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
-import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
+import type { ViewerCommentInput, ViewerDraftInput, ViewerEarlierDraftInput } from "../protocol/viewer-comments.ts";
 import { privateReviewCommentUnits } from "./private-review-form-view.ts";
 import { formValue } from "./review-form-input.ts";
 
@@ -31,33 +31,53 @@ function quoteRange(value: unknown): QuoteRange & { readonly digest: string } {
 	return { start: start === 0 ? 0 : start, end, digest };
 }
 
-function parseAddition(fields: ReadonlyMap<string, string>, capability: string): ViewerCommentInput | undefined {
-	const operation = parseIdentifier("operation", fields.get("operation"));
-	const rawRevision = fields.get("revision");
-	if (!operation.ok || rawRevision === undefined || !/^(?:0|[1-9][0-9]{0,15})$/u.test(rawRevision)) {
+type Input = ViewerCommentInput | ViewerDraftInput | ViewerEarlierDraftInput;
+
+function parseRevision(value: string | undefined): number | undefined {
+	if (value === undefined || !/^(?:0|[1-9][0-9]{0,15})$/u.test(value)) {
 		return undefined;
 	}
+	const revision = Number(value);
+	return Number.isSafeInteger(revision) ? revision : undefined;
+}
 
-	const revision = Number(rawRevision);
+function parseMutation(
+	fields: ReadonlyMap<string, string>,
+	capability: string,
+	action: "add" | "save-draft" | "discard-draft",
+): Input | undefined {
+	const operation = parseIdentifier("operation", fields.get("operation"));
+	const revision = parseRevision(fields.get("revision"));
+	if (!operation.ok || revision === undefined) {
+		return undefined;
+	}
+	const mutation = { capability, operation: operation.value, revision };
+	if (action === "discard-draft") {
+		return fields.size === 4 ? { action, ...mutation } : undefined;
+	}
+
+	const draftRevision = parseRevision(fields.get("draftRevision"));
+	if (fields.has("draftRevision") && (action !== "add" || draftRevision === undefined || draftRevision === 0)) {
+		return undefined;
+	}
 	const comment = fields.get("comment");
 	const pin = fields.get("pin");
 	const quote = fields.get("quote");
-	if (!Number.isSafeInteger(revision) || comment === undefined) {
-		return undefined;
-	}
 	const target = pin ?? quote;
-	if (target === undefined ? fields.size !== 5 : fields.size !== 6 || target.length > 150) {
+	const size = (target === undefined ? 5 : 6) + (draftRevision === undefined ? 0 : 1);
+	if (comment === undefined || fields.size !== size || (target !== undefined && target.length > 150)) {
 		return undefined;
 	}
 
 	try {
-		const addition = {
-			action: "add",
-			capability,
-			operation: operation.value,
-			revision,
+		const submission = {
+			...mutation,
 			comment: exactReviewComment(comment.replaceAll(/\r\n?/gu, "\n")),
-		} as const;
+		};
+		const addition =
+			action === "save-draft"
+				? ({ ...submission, action } as const)
+				: ({ ...submission, action, ...(draftRevision === undefined ? {} : { draftRevision }) } as const);
 		if (quote !== undefined) {
 			return { ...addition, quote: quoteRange(JSON.parse(quote)) };
 		}
@@ -70,9 +90,9 @@ function parseAddition(fields: ReadonlyMap<string, string>, capability: string):
 	}
 }
 
-export function viewerCommentInput(body: string): ViewerCommentInput | undefined {
+export function viewerCommentInput(body: string): Input | undefined {
 	const fields = new Map<string, string>();
-	for (const field of body.split("&", 7)) {
+	for (const field of body.split("&", 8)) {
 		const separator = field.indexOf("=");
 		const key = field.slice(0, separator);
 		if (separator < 1 || fields.has(key)) {
@@ -124,10 +144,14 @@ export function viewerCommentInput(body: string): ViewerCommentInput | undefined
 			throw error;
 		}
 	}
-	if (action === "add") {
-		return parseAddition(fields, capability);
+	if (action === "add" || action === "save-draft" || action === "discard-draft") {
+		return parseMutation(fields, capability, action);
 	}
 	if (action === "close") {
+		return fields.size === 2 ? { action, capability } : undefined;
+	}
+
+	if (action === "draft" || action === "earlier-draft") {
 		return fields.size === 2 ? { action, capability } : undefined;
 	}
 	if (action === "check") {

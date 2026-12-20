@@ -41,6 +41,7 @@ import type {
 import type { StoreRoot } from "../storage/store-root.ts";
 
 interface DocumentAnnotationSelection {
+	readonly canSaveDrafts: boolean;
 	readonly key: ExactReviewDraftKey;
 	readonly workspaceId: string;
 	readonly generation: Generation;
@@ -592,6 +593,9 @@ export class DocumentAnnotations {
 		mode: AnnotationOperationMode,
 	): Promise<CheckedOperation> {
 		const input = checkedSubmission(value);
+		if (input.draftRevision !== undefined && !this.#selection.canSaveDrafts) {
+			throw new ReviewConflictError("authority");
+		}
 		const checked =
 			(await this.#checkAtHead(input, authority, mode)) ?? (await this.#checkAtHead(input, authority, mode));
 		if (checked === undefined) {

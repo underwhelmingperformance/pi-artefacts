@@ -26,7 +26,7 @@ import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
-import { binding } from "../domain/storage-model-fixtures.ts";
+import { allocation, binding } from "../domain/storage-model-fixtures.ts";
 import { elements } from "../render/fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 import { reviewQueries } from "../storage/review-queries.ts";
@@ -38,7 +38,7 @@ const code = "cccc0001";
 const replacementTicket = "d".repeat(64);
 const replacementCode = "eeee0002";
 const replacementCapability = "f".repeat(64);
-function operationId(last: "c" | "d") {
+function operationId(last: string) {
 	const parsed = parseIdentifier("operation", `operation_12345678-1234-4234-8234-123456789ab${last}`);
 	assert.ok(parsed.ok);
 	return parsed.value;
@@ -195,6 +195,9 @@ function fixture(
 		}
 		await Promise.resolve();
 	});
+	const readDraft = vi.fn<Session["read"]>();
+	const earlierDraft = vi.fn<Session["earlierDraft"]>();
+	const mutateDraft = vi.fn<Session["mutate"]>();
 	const replay = vi.fn<Session["replayDocument"]>();
 	const read = vi.fn<Session["documentAnnotations"]>(async (_input, authority, present) => {
 		await Promise.resolve();
@@ -212,12 +215,21 @@ function fixture(
 		replacementCapability,
 		...extraTokens,
 	].values();
-	const operations = [operation, nextOperation].values();
+	const operations = [operation, nextOperation, operationId("e"), operationId("f"), operationId("0")].values();
 	const session =
 		typeof annotations === "object"
 			? annotations
 			: {
 					requireDelivery,
+					canSaveDrafts: true,
+					viewerDraftSelection: {
+						owner: "0".repeat(64),
+						ref: allocation.ref,
+						expectedBindingGeneration: binding.generation,
+					},
+					read: readDraft,
+					earlierDraft,
+					mutate: mutateDraft,
 					withAnnotationPairingBinding: pairingBinding,
 					documentAnnotations: read,
 					...(annotations === undefined ? {} : { earlierDocumentPins: annotations }),
@@ -273,6 +285,9 @@ function fixture(
 			revoked.abort(new ReviewConflictError(kind));
 		},
 		read,
+		readDraft,
+		earlierDraft,
+		mutateDraft,
 		replay,
 		submit,
 		requireDelivery,
@@ -319,9 +334,10 @@ function fixture(
 	};
 }
 
-function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: ReviewJournals) {
+function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: ReviewJournals, canSaveDrafts = true) {
 	const { signal } = new AbortController();
 	const proof = {
+		ancestors: [],
 		point: {
 			file: { path: "/fixture/session.jsonl", dev: "1", ino: "2", birthtimeNs: "3" },
 			point: { leafId: "persisted-leaf", ancestryDigest: "f".repeat(64), sessionId: "session" },
@@ -336,6 +352,7 @@ function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: Review
 			generation: binding.generation,
 			workspaceId: "workspace",
 			selectedVersion: ref,
+			canSaveDrafts,
 		},
 		{
 			signal,
@@ -785,6 +802,252 @@ describe("viewer comments", () => {
 		}
 	});
 
+	it("refuses a superseded draft response and checks the binding again before returning private text", async () => {
+		const review = fixture();
+		const load = { action: "draft", capability };
+		const state = { status: "saved", revision: 2, userComment: "Other tab", target: { kind: "document" } } as const;
+		review.mutateDraft.mockResolvedValueOnce({ operationId: nextOperation, revision: 1 });
+		review.readDraft.mockImplementationOnce((authority, present) => {
+			authority.requireCurrent();
+			present(state);
+			return Promise.resolve(state);
+		});
+		review.readDraft.mockRejectedValueOnce(new ReviewConflictError("binding"));
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const save = { action: "save-draft", capability, operation: nextOperation, revision: "0", comment: "Private" };
+			expect({
+				superseded: await review.post(save),
+				changed: await review.post(load),
+				closed: await review.post(load),
+			}).toStrictEqual({
+				superseded: { kind: "error", reason: "conflict" },
+				changed: { kind: "error", reason: "binding-changed" },
+				closed: { kind: "error", reason: "binding-changed" },
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([
+		{
+			label: "a matching quote",
+			saved: {
+				status: "saved",
+				revision: 7,
+				userComment: "Private note",
+				target: { kind: "quote", start: 4, end: 6, digest: reviewDigest("🌍") },
+			},
+			expected: {
+				status: "saved",
+				userComment: "Private note",
+				target: { kind: "quote", start: 4, end: 6, exact: "🌍" },
+			},
+		},
+		{
+			label: "an unmatched quote",
+			saved: {
+				status: "saved",
+				revision: 3,
+				userComment: "Other note",
+				target: { kind: "quote", start: 4, end: 6, digest: reviewDigest("!!") },
+			},
+			expected: { status: "saved", userComment: "Other note", target: { kind: "lost" } },
+		},
+		{ label: "no draft", saved: undefined, expected: { status: "empty" } },
+	] as const)("looks up an earlier draft only on a paired request with $label", async ({ saved, expected }) => {
+		const review = fixture(undefined, undefined, [], { text: "Pre 🌍!" });
+		const request = { action: "earlier-draft", capability };
+		const owner = "0".repeat(64);
+		const empty = { status: "empty", revision: 0 } as const;
+		review.readDraft.mockImplementation((authority, present) => {
+			authority.requireCurrent();
+			present(empty);
+			return Promise.resolve(empty);
+		});
+		review.earlierDraft.mockImplementationOnce((authority, present) => {
+			authority.requireCurrent();
+			present(saved);
+			return Promise.resolve();
+		});
+		review.earlierDraft.mockRejectedValueOnce(new ReviewConflictError("binding"));
+		try {
+			await review.start();
+			const unpaired = await review.post(request);
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const load = { action: "draft", capability };
+			const current = { kind: "draft", owner, draft: empty };
+			expect({
+				unpaired,
+				initial: await review.post(load),
+				other: await review.post({ ...request, capability: replacementCapability }),
+				result: await review.post(request),
+				current: await review.post(load),
+				changed: await review.post(request),
+				mutations: review.mutateDraft.mock.calls,
+			}).toStrictEqual({
+				unpaired: unavailable,
+				initial: { ...current, operation: nextOperation },
+				other: unavailable,
+				result: { kind: "earlier-draft", owner, draft: expected },
+				current: { ...current, operation: operationId("e") },
+				changed: { kind: "error", reason: "binding-changed" },
+				mutations: [],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("allows annotations with a temporary draft at a point that Pi cannot reopen", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const session = nativeReviewSession(root, version.ref, undefined, false);
+			const review = fixture(undefined, undefined, [], undefined, session);
+			const { owner } = session.viewerDraftSelection;
+			const comment = "Check the total";
+			const mutation = { capability, operation, revision: "0" };
+			const add = { action: "add", ...mutation, comment };
+			const page = { kind: "page", capability, operation, revision: 0, comments: [] };
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				expect({
+					paired: await review.post({ action: "pair", ticket }),
+					draft: await review.post({ action: "draft", capability }),
+					earlier: await review.post({ action: "earlier-draft", capability }),
+					save: await review.post({ action: "save-draft", ...mutation, comment }),
+					discard: await review.post({ action: "discard-draft", ...mutation }),
+					consume: await review.post({ ...add, draftRevision: "1" }),
+					retry: await review.post({ ...add, operation: operationId("f"), draftRevision: "1" }),
+					read: await review.post({ action: "read", capability }),
+					added: await review.post(add),
+				}).toStrictEqual({
+					paired: page,
+					draft: { kind: "temporary-draft", owner },
+					earlier: unavailable,
+					save: unavailable,
+					discard: unavailable,
+					consume: unavailable,
+					retry: { kind: "error", reason: "attempt-unavailable" },
+					read: page,
+					added: { ...page, operation: nextOperation, revision: 1, comments: [comment], saved: true },
+				});
+			} finally {
+				await review.viewer.close();
+			}
+		});
+	});
+
+	it("saves, retries and discards a private draft only for a paired viewer", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const session = nativeReviewSession(root, version.ref);
+			const review = fixture(undefined, undefined, [], { text: "Pre 🌍!" }, session);
+			const load = { action: "draft", capability };
+			const comment = "Check the world";
+			const range = { start: 4, end: 6 };
+			const save = {
+				action: "save-draft",
+				capability,
+				operation: nextOperation,
+				revision: "0",
+				comment,
+				quote: JSON.stringify({ ...range, digest: reviewDigest("🌍") }),
+			};
+			const discard = { action: "discard-draft", capability, operation: operationId("f"), revision: "1" };
+			try {
+				await review.start();
+				expect({ load: await review.post(load), save: await review.post(save) }).toStrictEqual({
+					load: unavailable,
+					save: unavailable,
+				});
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				const { owner } = session.viewerDraftSelection;
+				expect(owner).toMatch(/^[0-9a-f]{64}$/u);
+				const reply = { kind: "draft", owner };
+				const invalidQuote = JSON.stringify({ ...range, digest: reviewDigest("!!") });
+				const saved = {
+					...reply,
+					draft: {
+						status: "saved",
+						revision: 1,
+						userComment: comment,
+						target: { kind: "quote", ...range, exact: "🌍" },
+					},
+				};
+				const conflict = { kind: "error", reason: "conflict" };
+				expect({
+					empty: await review.post(load),
+					mismatch: await review.post({ ...save, quote: invalidQuote }),
+					saved: await review.post(save),
+					replayed: await review.post(save),
+					changed: await review.post({ ...save, comment: "Changed" }),
+					stale: await review.post({ ...discard, revision: "0" }),
+					unpaired: await review.post({ ...discard, capability: replacementCapability }),
+					discarded: await review.post(discard),
+					stored: await session.read(),
+					annotations: await review.post({ action: "read", capability }),
+				}).toStrictEqual({
+					empty: { ...reply, operation: nextOperation, draft: { status: "empty", revision: 0 } },
+					mismatch: { kind: "error", reason: "invalid" },
+					saved: { ...saved, operation: operationId("e") },
+					replayed: { ...saved, operation: operationId("f") },
+					changed: conflict,
+					stale: conflict,
+					unpaired: unavailable,
+					discarded: { ...reply, operation: operationId("0"), draft: { status: "empty", revision: 2 } },
+					stored: { status: "empty", revision: 2 },
+					annotations: { kind: "page", capability, operation, revision: 0, comments: [] },
+				});
+			} finally {
+				await review.viewer.close();
+			}
+		});
+	});
+
+	it.each([
+		{ kind: "pin", point: { nodeId: "1".repeat(64), position: { x: 0.25, y: 1 } } },
+		{ kind: "quote", start: 0, end: 5, digest: reviewDigest("Total") },
+	])("keeps private text when a saved $kind no longer matches the rendition", async (target) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const session = nativeReviewSession(root, version.ref);
+			const userComment = "Do not publish this";
+			await session.mutate({
+				action: "save",
+				input: {
+					operationId: operation,
+					expectedRevision: 0,
+					ref: version.ref,
+					expectedBindingGeneration: binding.generation,
+					userComment,
+				},
+				target,
+			});
+			const review = fixture(undefined, undefined, [], { text: "Other" }, session);
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				await expect(review.post({ action: "draft", capability })).resolves.toStrictEqual({
+					kind: "draft",
+					operation: nextOperation,
+					owner: session.viewerDraftSelection.owner,
+					draft: { status: "saved", revision: 1, userComment, target: { kind: "lost" } },
+				});
+				await expect(session.read()).resolves.toStrictEqual({ status: "saved", revision: 1, userComment, target });
+			} finally {
+				await review.viewer.close();
+			}
+		});
+	});
+
 	it("derives quote evidence from the preview and includes the range in the Add identity", async () => {
 		const text = "Pre café 🌍\nand\n🧑‍🚀";
 		const review = fixture(undefined, undefined, [], { text });
@@ -966,6 +1229,28 @@ describe("viewer comments", () => {
 					{ annotationId: second, index: 0, ...point },
 					{ annotationId: first, index: 1, ...point },
 				],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("replays a committed Add after the page read reports a revision conflict", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const comment = "Add this draft once";
+			const add = { action: "add", capability, operation, revision: "0", draftRevision: "3", comment };
+			review.read.mockRejectedValueOnce(new ReviewConflictError("revision"));
+			const conflict = await review.post(add);
+			const retried = await review.post(add);
+			const submission = { operationId: operation, expectedRevision: 0, draftRevision: 3, userComment: comment };
+			expect({ conflict, retried, submissions: review.submit.mock.calls.map(([input]) => input) }).toStrictEqual({
+				conflict: { kind: "error", reason: "conflict" },
+				retried: { kind: "page", capability, operation: nextOperation, revision: 1, comments: [], saved: true },
+				submissions: [submission, submission],
 			});
 		} finally {
 			await review.viewer.close();
@@ -3300,16 +3585,26 @@ describe("viewer comments", () => {
 		}
 	});
 
-	it("replays a lost revision refusal before issuing a fresh operation", async () => {
+	it.each([
+		{ kind: "revision", fields: {}, submitted: {} },
+		{ kind: "draft", fields: { draftRevision: "2" }, submitted: { draftRevision: 2 } },
+	] as const)("replays a lost $kind refusal before issuing a fresh operation", async ({ kind, fields, submitted }) => {
 		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
 		const review = fixture(deliver);
 		try {
 			await review.start();
 			assert.strictEqual(await review.confirm(), true);
 			await review.post({ action: "pair", ticket });
-			review.submit.mockRejectedValueOnce(new ReviewConflictError("revision"));
+			review.submit.mockRejectedValueOnce(new ReviewConflictError(kind));
 			const comment = "Preserve this text when comments change";
-			const add = { action: "add", capability, operation, revision: "0", comment };
+			const add = {
+				action: "add",
+				capability,
+				operation,
+				revision: "0",
+				comment,
+				...fields,
+			};
 			const stale = { kind: "error", reason: "stale" };
 			deliver.mockResolvedValueOnce(false);
 			await expect(review.post(add)).resolves.toStrictEqual(stale);
@@ -3319,7 +3614,12 @@ describe("viewer comments", () => {
 				reason: "conflict",
 			});
 			expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([
-				{ operationId: operation, expectedRevision: 0, userComment: comment },
+				{
+					operationId: operation,
+					expectedRevision: 0,
+					userComment: comment,
+					...submitted,
+				},
 			]);
 			await expect(review.post({ action: "read", capability })).resolves.toStrictEqual({
 				kind: "page",

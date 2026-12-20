@@ -1,6 +1,7 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ReadonlyDeep } from "type-fest";
 
-import type { ReviewSavedFile, ReviewSavedPoint } from "../domain/exact-review-draft.ts";
+import type { ReviewAncestryPoint, ReviewSavedFile, ReviewSavedPoint } from "../domain/exact-review-draft.ts";
 import type { PiProjectedBinding } from "./active-branch-binding-projection.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 import { referenceType } from "./registry-reference.ts";
@@ -15,7 +16,41 @@ import {
 
 export interface ReviewPointProof {
 	readonly point: ReviewSavedPoint;
+	readonly ancestors: Iterable<ReviewAncestryPoint>;
 	readonly recheck: () => undefined;
+}
+
+export function canSelectPointDirectly(entry: ReadonlyDeep<SessionEntry> | undefined): boolean {
+	if (entry === undefined || entry.type === "usage" || entry.type === "custom_message") {
+		return false;
+	}
+	if (entry.type !== "message") {
+		return true;
+	}
+	const { message } = entry;
+	if (message.role !== "assistant") {
+		return message.role !== "user";
+	}
+	return (
+		(Boolean(message.stopReason) && message.stopReason !== "stop" && message.stopReason !== "toolUse") ||
+		message.content.some((content) => content.type === "text" && content.text.trim().length > 0)
+	);
+}
+
+function bindingAncestors(ancestors: Iterable<ReviewAncestryPoint>, entryId: string): Iterable<ReviewAncestryPoint> {
+	return Object.freeze({
+		*[Symbol.iterator]() {
+			let selected = false;
+			for (const point of ancestors) {
+				if (point.leafId === entryId) {
+					selected = true;
+				}
+				if (selected) {
+					yield point;
+				}
+			}
+		},
+	});
 }
 
 export class ReviewSavedPointUnavailableError extends Error {
@@ -107,9 +142,10 @@ export class PiReviewSavedPoints {
 							},
 						}
 					: {}),
-				atFence: ({ file, point }, recheck) => {
+				atFence: ({ file, point }, recheck, ancestors) => {
 					saved.proof = {
 						point: { file, point },
+						ancestors: selected ? bindingAncestors(ancestors, selected.entryId) : ancestors,
 						recheck: (): undefined => {
 							try {
 								recheck();

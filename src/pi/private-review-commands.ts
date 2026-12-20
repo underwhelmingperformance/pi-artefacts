@@ -10,7 +10,12 @@ import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 import type { PiCommandOrigin } from "./branch-selection.ts";
 import { ExactReviewSession } from "./exact-review-session.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
-import { boundedReviewBranch, PiReviewSavedPoints, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
+import {
+	boundedReviewBranch,
+	canSelectPointDirectly,
+	PiReviewSavedPoints,
+	ReviewSavedPointUnavailableError,
+} from "./review-saved-points.ts";
 import type { PiSavedPointIo } from "./saved-point-io.ts";
 
 interface NativeReviewCommands {
@@ -177,6 +182,7 @@ export class PiPrivateReview {
 				generation: binding.generation,
 				workspaceId: this.#host.workspaceId,
 				selectedVersion: binding.selectedVersion,
+				canSaveDrafts: canSelectPointDirectly(this.#host.ctx.sessionManager.getEntry(key.point.leafId)),
 			},
 			{
 				signal,

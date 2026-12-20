@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import type { Generation, VersionRef } from "../api/types.ts";
-import { exactReviewMutation } from "../domain/exact-review-draft.ts";
+import { exactReviewDraftScope, exactReviewMutation } from "../domain/exact-review-draft.ts";
 import type {
 	DraftRequestAuthority,
 	ExactReviewDraftKey,
@@ -10,7 +10,7 @@ import type {
 } from "../domain/exact-review-draft.ts";
 import type { PinTargets } from "../domain/pin-placement.ts";
 import { sameReference } from "../domain/retained-reference.ts";
-import { ReviewConflictError } from "../domain/review-journal.ts";
+import { ReviewConflictError, reviewDigest } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import { DocumentAnnotations } from "../service/document-annotations.ts";
 import type {
@@ -40,11 +40,12 @@ interface ExactReviewSelection {
 	readonly generation: Generation;
 	readonly workspaceId: string;
 	readonly selectedVersion: VersionRef | undefined;
+	readonly canSaveDrafts: boolean;
 }
 
 export class ExactReviewSession {
 	readonly #root: StoreRoot;
-	readonly #drafts: ExactReviewDrafts;
+	readonly #drafts: ExactReviewDrafts | undefined;
 	readonly #annotations: DocumentAnnotations | undefined;
 	readonly #selection: ExactReviewSelection;
 	readonly #authority: ExactReviewAuthority;
@@ -58,7 +59,9 @@ export class ExactReviewSession {
 		journals?: ReviewJournals,
 	) {
 		this.#root = root;
-		this.#drafts = new ExactReviewDrafts(root);
+		if (selection.canSaveDrafts) {
+			this.#drafts = new ExactReviewDrafts(root);
+		}
 		if (selection.selectedVersion !== undefined && sameReference(selection.selectedVersion, selection.key.ref)) {
 			this.#annotations = new DocumentAnnotations(root, selection, journals);
 		}
@@ -105,13 +108,35 @@ export class ExactReviewSession {
 		}, access);
 	}
 
+	get canSaveDrafts(): boolean {
+		return this.#selection.canSaveDrafts;
+	}
+
+	#selectedDrafts(): ExactReviewDrafts {
+		if (this.#drafts === undefined) {
+			throw new ReviewConflictError("authority");
+		}
+		return this.#drafts;
+	}
+
+	get viewerDraftSelection() {
+		this.requireAnnotationSelection();
+		const { key, generation, workspaceId } = this.#selection;
+		return {
+			owner: reviewDigest([exactReviewDraftScope(key), generation, workspaceId]),
+			ref: key.ref,
+			expectedBindingGeneration: generation,
+		} as const;
+	}
+
 	async read(
 		access?: DraftRequestAuthority,
 		present?: (state: ExactReviewDraftState) => undefined,
 	): Promise<ExactReviewDraftState> {
+		const drafts = this.#selectedDrafts();
 		const result: { state?: ExactReviewDraftState } = {};
 		await this.#useVersion(async (scope) => {
-			result.state = await this.#drafts.read(
+			result.state = await drafts.read(
 				this.#selection.key,
 				{
 					scope,
@@ -129,9 +154,33 @@ export class ExactReviewSession {
 		return result.state;
 	}
 
+	async earlierDraft(
+		access: DraftRequestAuthority,
+		present: (state: Extract<ExactReviewDraftState, { status: "saved" }> | undefined) => undefined,
+	): Promise<void> {
+		this.requireAnnotationSelection();
+		const drafts = this.#selectedDrafts();
+		await this.#useVersion(async (scope) => {
+			const { key } = this.#selection;
+			const authority = {
+				scope,
+				requireAuthority: () => {
+					this.requireDelivery(access);
+				},
+			};
+			const current = await drafts.read(key, authority);
+			const earlier =
+				current.revision === 0 ? await drafts.findAncestor(key, this.#proof.ancestors, authority) : undefined;
+			this.requireDelivery(access);
+			present(earlier);
+		}, access);
+		this.requireDelivery(access);
+	}
+
 	async mutate(input: unknown, access?: DraftRequestAuthority): Promise<ReviewReceipt> {
 		access?.requireCurrent();
 		const request = exactReviewMutation(input);
+		const drafts = this.#selectedDrafts();
 		const { key, generation } = this.#selection;
 		if (request.input.expectedBindingGeneration !== generation || !sameReference(request.input.ref, key.ref)) {
 			throw new ReviewConflictError("authority");
@@ -139,7 +188,7 @@ export class ExactReviewSession {
 		const committed: { receipt?: ReviewReceipt } = {};
 		try {
 			await this.#useVersion(async (scope) => {
-				await this.#drafts.mutate(key, request, {
+				await drafts.mutate(key, request, {
 					scope,
 					requireAuthority: () => {
 						this.requireDelivery(access);

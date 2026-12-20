@@ -179,12 +179,16 @@ describe.runIf(process.platform === "darwin" || process.platform === "linux")("p
 		};
 		const entryId = manager.appendCustomEntry(referenceType(reference), reference);
 		const selected = { entryId, reference };
+		const selectedDigest = ancestryDigest(await readFile(path, "utf8"));
 		const leaf = manager.appendLabelChange(root, "Review");
 		const proof = await savedPoints.observe(epoch.signal, selected);
-		expect(proof.point.point).toStrictEqual({
-			sessionId: manager.getSessionId(),
-			leafId: leaf,
-			ancestryDigest: ancestryDigest(await readFile(path, "utf8")),
+		expect({ point: proof.point.point, ancestors: [...proof.ancestors] }).toStrictEqual({
+			point: {
+				sessionId: manager.getSessionId(),
+				leafId: leaf,
+				ancestryDigest: ancestryDigest(await readFile(path, "utf8")),
+			},
+			ancestors: [{ leafId: entryId, ancestryDigest: selectedDigest }],
 		});
 		expect(proof.recheck).not.toThrow();
 		await expect(

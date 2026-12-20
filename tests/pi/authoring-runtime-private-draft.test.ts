@@ -532,12 +532,19 @@ describe("whole-document annotations", () => {
 		assert.notEqual(manager.getLeafId(), originalLeaf);
 		await expect(review.documentAnnotations({}, authority)).rejects.toMatchObject({ name: "AuthoringAdmissionError" });
 		const descendant = await admit(fixture, selection);
-		expect({ page: await descendant.documentAnnotations({}, authority), draft: await descendant.read() }).toStrictEqual(
-			{
-				page: submitted,
-				draft: { status: "empty", revision: 0 },
-			},
-		);
+		const offers: (ExactReviewDraftState | undefined)[] = [];
+		await descendant.earlierDraft(authority, (state) => {
+			offers.push(state);
+		});
+		expect({
+			page: await descendant.documentAnnotations({}, authority),
+			draft: await descendant.read(),
+			offers,
+		}).toStrictEqual({
+			page: submitted,
+			draft: { status: "empty", revision: 0 },
+			offers: [{ status: "saved", target: { kind: "document" }, revision: 1, userComment }],
+		});
 		await expect(descendant.submitDocument(input, authority)).rejects.toMatchObject({
 			name: "ReviewConflictError",
 			kind: "operation",
@@ -624,6 +631,10 @@ describe("whole-document annotations", () => {
 			name: "ReviewConflictError",
 			kind: "authority",
 		});
+		await expect(obsolete.earlierDraft(authority, () => {})).rejects.toMatchObject({
+			name: "ReviewConflictError",
+			kind: "authority",
+		});
 	});
 
 	it("refuses an admitted review after an unrecorded binding advance in another Pi runtime", async () => {
@@ -646,6 +657,10 @@ describe("whole-document annotations", () => {
 
 		// The review can still prove its Pi point; only the binding fence knows about the advance.
 		review.requireDelivery(browserAuthority);
+		await expect(review.earlierDraft(browserAuthority, () => {})).rejects.toMatchObject({
+			name: "ReviewConflictError",
+			kind: "binding",
+		});
 		await expect(review.documentAnnotations({}, browserAuthority)).rejects.toMatchObject({
 			name: "ReviewConflictError",
 			kind: "binding",
@@ -1573,6 +1588,36 @@ describe("exact-point private draft runtime", () => {
 		});
 	});
 
+	it("refuses private draft operations at a point that Pi cannot reopen", async () => {
+		const fixture = await host();
+		const { manager, selection } = await publish(fixture);
+		await saveInitial(fixture, selection);
+		manager.appendMessage({ role: "user", content: "Next question", timestamp: 2 });
+		const review = await admit(fixture, selection);
+		const conflict = new ReviewConflictError("authority");
+		const save = firstSave(selection);
+		const { ref, expectedBindingGeneration } = selection;
+		const discard = { ref, expectedBindingGeneration, operationId: newOperationId(), expectedRevision: 0 };
+		await expect(review.read()).rejects.toStrictEqual(conflict);
+		await expect(review.earlierDraft(browserAuthority, () => {})).rejects.toStrictEqual(conflict);
+		await expect(review.mutate(save)).rejects.toStrictEqual(conflict);
+		await expect(review.mutate({ action: "discard", input: discard })).rejects.toStrictEqual(conflict);
+	});
+
+	it("requires an annotation without a draft revision at a point that Pi cannot reopen", async () => {
+		const fixture = await host();
+		const { manager, selection } = await publish(fixture);
+		manager.appendMessage({ role: "user", content: "Next question", timestamp: 2 });
+		const review = await admit(fixture, selection);
+		const conflict = new ReviewConflictError("authority");
+		const input = { operationId: newOperationId(), expectedRevision: 0, userComment };
+		const add = { ...input, draftRevision: 1 };
+		await expect(review.submitDocument(add, browserAuthority)).rejects.toStrictEqual(conflict);
+		await expect(review.replayDocument(add, browserAuthority)).rejects.toStrictEqual(conflict);
+		const receipt = await review.submitDocument(input, browserAuthority);
+		await expect(review.replayDocument(input, browserAuthority)).resolves.toStrictEqual(receipt);
+	});
+
 	it("does not offer Save at a hidden usage leaf before Pi persists a sibling", async () => {
 		const present = vi.fn<PrivateReviewFormPresenter>(() => Promise.resolve());
 		const { fixture, session } = await nativeHost({ presentPrivateReviewForm: present });
@@ -1606,6 +1651,37 @@ describe("exact-point private draft runtime", () => {
 		} finally {
 			mode.stop();
 		}
+	});
+
+	it("offers no earlier draft after a save or discard at the current point, or on a sibling", async () => {
+		const fixture = await host();
+		const { manager, selection } = await publish(fixture);
+		const fork = manager.getLeafId();
+		assert.ok(fork !== null);
+		manager.appendCustomEntry("fixture:earlier");
+		await saveInitial(fixture, selection);
+		manager.appendCustomEntry("fixture:current");
+		const { review } = await saveInitial(fixture, selection);
+		const offers: (ExactReviewDraftState | undefined)[] = [];
+		const present = (state: ExactReviewDraftState | undefined): undefined => {
+			offers.push(state);
+		};
+		await review.earlierDraft(browserAuthority, present);
+		const { expectedBindingGeneration, ref } = selection;
+		await review.mutate({
+			action: "discard",
+			input: { operationId: newOperationId(), expectedRevision: 1, expectedBindingGeneration, ref },
+		});
+		await review.earlierDraft(browserAuthority, present);
+		manager.appendCustomEntry("fixture:progress");
+		await expect(review.earlierDraft(browserAuthority, present)).rejects.toMatchObject({
+			name: "AuthoringAdmissionError",
+		});
+		await fixture.runtime.session.navigateTree(fork);
+		manager.appendCustomEntry("fixture:sibling");
+		const sibling = await admit(fixture, selection);
+		await sibling.earlierDraft(browserAuthority, present);
+		expect(offers).toStrictEqual([undefined, undefined, undefined]);
 	});
 
 	it("keeps a descendant and its sibling separate and refuses a stale attempt after navigation", async () => {

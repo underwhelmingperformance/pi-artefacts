@@ -3,7 +3,6 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionUIContext,
-	SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { decodePrintableKey, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
@@ -21,6 +20,7 @@ import type {
 	ViewerReviewPairingResult,
 } from "../server/private-review-pairing.ts";
 import type { ExactReviewSession } from "./exact-review-session.ts";
+import { canSelectPointDirectly } from "./review-saved-points.ts";
 
 interface PrivateReviewCommand {
 	readonly run: (
@@ -276,23 +276,6 @@ function browserRequest(
 			await session.mutate(mutation, bind(access));
 		},
 	};
-}
-
-function canSelectPointDirectly(entry: ReadonlyDeep<SessionEntry> | undefined): boolean {
-	if (entry === undefined || entry.type === "usage" || entry.type === "custom_message") {
-		return false;
-	}
-	if (entry.type !== "message") {
-		return true;
-	}
-	const { message } = entry;
-	if (message.role !== "assistant") {
-		return message.role !== "user";
-	}
-	return (
-		(Boolean(message.stopReason) && message.stopReason !== "stop" && message.stopReason !== "toolUse") ||
-		message.content.some((content) => content.type === "text" && content.text.trim().length > 0)
-	);
 }
 
 async function runPrivateReview(

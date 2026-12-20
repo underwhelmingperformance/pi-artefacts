@@ -24,6 +24,59 @@ export type EarlierPinSummary<Id extends string = AnnotationId> = {
 	  }
 );
 
+interface ViewerMutation<Operation> {
+	readonly capability: string;
+	readonly operation: Operation;
+	readonly revision: number;
+}
+
+type ViewerComment<Operation, Pin, Quote> = ViewerMutation<Operation> & { readonly comment: string } & (
+		| { readonly pin?: Pin; readonly quote?: never }
+		| { readonly quote: Quote; readonly pin?: never }
+	);
+
+export type ViewerDraftInput<
+	Operation extends string = OperationId,
+	Pin = ElementPinPoint,
+	Quote = QuoteRange & { readonly digest: string },
+> =
+	| { readonly action: "draft"; readonly capability: string }
+	| ({ readonly action: "save-draft" } & ViewerComment<Operation, Pin, Quote>)
+	| ({ readonly action: "discard-draft" } & ViewerMutation<Operation>);
+
+export interface ViewerEarlierDraftInput {
+	readonly action: "earlier-draft";
+	readonly capability: string;
+}
+
+export type ViewerDraftTarget =
+	| { readonly kind: "document" }
+	| { readonly kind: "pin"; readonly point: ElementPinPoint }
+	| { readonly kind: "quote"; readonly start: number; readonly end: number; readonly exact: string }
+	| { readonly kind: "lost" };
+
+type ViewerDraftContent =
+	| { readonly status: "empty" }
+	| { readonly status: "saved"; readonly userComment: string; readonly target: ViewerDraftTarget };
+
+export interface ViewerDraftReply {
+	readonly kind: "draft";
+	readonly owner: string;
+	readonly operation: OperationId;
+	readonly draft: { readonly revision: number } & ViewerDraftContent;
+}
+
+export interface ViewerTemporaryDraftReply {
+	readonly kind: "temporary-draft";
+	readonly owner: string;
+}
+
+export interface ViewerEarlierDraftReply {
+	readonly kind: "earlier-draft";
+	readonly owner: string;
+	readonly draft: ViewerDraftContent;
+}
+
 export type ViewerCommentInput<
 	Operation extends string = OperationId,
 	Pin = ElementPinPoint,
@@ -38,13 +91,7 @@ export type ViewerCommentInput<
 	| { readonly action: "original"; readonly capability: string; readonly placement: string }
 	| { readonly action: "place"; readonly capability: string; readonly placement: string; readonly choice: Choice }
 	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
-	| ({
-			readonly action: "add";
-			readonly capability: string;
-			readonly operation: Operation;
-			readonly revision: number;
-			readonly comment: string;
-	  } & ({ readonly pin?: Pin; readonly quote?: never } | { readonly quote: Quote; readonly pin?: never }))
+	| ({ readonly action: "add"; readonly draftRevision?: number } & ViewerComment<Operation, Pin, Quote>)
 	| { readonly action: "close"; readonly capability: string }
 	| { readonly action: "close"; readonly ticket: string };
 
