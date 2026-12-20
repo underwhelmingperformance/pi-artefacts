@@ -961,22 +961,32 @@ test("reviews competing matches and manually places a missing pin without editin
 	await page.setViewportSize({ width: 390, height: 400 });
 	const original = missing.getByRole("button", { name: "View original" });
 	const position = await frame.locator("body").evaluate(() => scrollY);
+	const historyLength = await page.evaluate(() => history.length);
+	const dialog = page.getByRole("dialog", { name: "Original version 1" });
+	const historical = dialog.getByTitle("Version 1 preview");
+	const preview = historical.contentFrame();
+	await routeNextComment(page, "check", async (check) => {
+		const response = await check.fetch();
+		await expect(historical).toBeHidden();
+		await preview.locator("body").evaluate(() => {
+			window.scrollTo(0, 0);
+		});
+		await check.fulfill({ response });
+	});
 	await original.focus();
 	await page.keyboard.down("Enter");
-	const dialog = page.getByRole("dialog", { name: "Original version 1" });
 	await expect(dialog).toContainText("Explain why the former path is closed.");
 	await page.keyboard.down("Enter");
 	await page.keyboard.up("Enter");
-	const historical = dialog.getByTitle("Version 1 preview");
 	await expect(historical).toHaveAttribute("sandbox", "");
 	await expect(historical).toBeVisible();
-	const preview = historical.contentFrame();
 	await expect(preview.locator("#original-pin")).toHaveText("Closed path");
 	await expect(preview.locator("#original-pin")).toBeInViewport();
 	await expect(preview.getByText("New route", { exact: true })).toHaveCount(0);
 	await dialog.getByRole("button", { name: "Return to version 2" }).press("Enter");
 	await expect(dialog).toHaveCount(0);
 	await expect(original).toBeFocused();
+	expect(await page.evaluate(() => history.length)).toBe(historyLength);
 	expect(await frame.locator("body").evaluate(() => scrollY)).toBe(position);
 	await expect(editor).toHaveValue(draft);
 	await pane.getByRole("button", { name: "Newest earlier comments" }).click();

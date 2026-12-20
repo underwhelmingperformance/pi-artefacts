@@ -135,6 +135,9 @@ export class OriginalPinViewer {
 			const checked = decodeCommentReply(reply);
 			if (checked?.kind === "checked") {
 				status.remove();
+				if (row.kind !== "document") {
+					preview.contentWindow?.location.replace(`${preview.src}#original-pin`);
+				}
 				return;
 			}
 			if (checked?.kind === "error" && (checked.reason === "binding-changed" || checked.reason === "unavailable")) {
@@ -152,7 +155,7 @@ export class OriginalPinViewer {
 			},
 			{ once: true, signal: controller.signal },
 		);
-		preview.src = `${this.#rendition}?original=${result.ticket}#original-pin`;
+		preview.src = `${this.#rendition}?original=${result.ticket}`;
 		dialog.append(preview);
 	}
 }
