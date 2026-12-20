@@ -188,14 +188,12 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/inert-preview.ts", previewTests],
 	["src/server/node-inert-preview.ts", previewTests],
 	[
+		"src/storage/review-journals.ts",
+		["tests/service/document-annotations", "tests/storage/exact-review-drafts", "tests/storage/sqlite-reviews"],
+	],
+	[
 		"tests/storage/review-queries.ts",
-		[
-			"tests/pi/native-authoring",
-			"tests/server/viewer-comments.test.ts",
-			"tests/service/document-annotations",
-			"tests/service/review-service",
-			"tests/storage/review-journals",
-		],
+		["tests/pi/native-authoring", "tests/server/viewer-comments.test.ts", "tests/service/document-annotations"],
 	],
 	["src/storage/active-use-records.ts", protectionTests],
 	["src/storage/reference-snapshot.ts", protectionTests],

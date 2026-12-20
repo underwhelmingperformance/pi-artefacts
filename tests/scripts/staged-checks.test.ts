@@ -514,6 +514,19 @@ describe("staged checks", () => {
 			},
 		},
 		{
+			change: "annotation journals",
+			diff: "M\0src/storage/review-journals.ts\0",
+			expected: {
+				tests: [
+					"tests/service/document-annotations.test.ts",
+					"tests/storage/exact-review-drafts.test.ts",
+					"tests/storage/sqlite-reviews.test.ts",
+				],
+				browser: [],
+				packed: false,
+			},
+		},
+		{
 			change: "review queries",
 			diff: "M\0tests/storage/review-queries.ts\0",
 			expected: {
@@ -521,8 +534,6 @@ describe("staged checks", () => {
 					"tests/pi/native-authoring.test.ts",
 					"tests/server/viewer-comments.test.ts",
 					"tests/service/document-annotations.test.ts",
-					"tests/service/review-service.test.ts",
-					"tests/storage/review-journals.test.ts",
 				],
 				browser: [],
 				packed: false,
@@ -669,8 +680,7 @@ describe("staged checks", () => {
 				"tests/domain/review-text.test.ts",
 				"tests/export/static-html.test.ts",
 				"tests/server/private-review-form.test.ts",
-				"tests/service/review-service.test.ts",
-				"tests/storage/review-journals.test.ts",
+				"tests/storage/exact-review-drafts.test.ts",
 				"tests/storage/unrelated.test.ts",
 			]),
 		].toSorted();

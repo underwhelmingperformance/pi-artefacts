@@ -57,6 +57,24 @@ function afterOperation(root: StoreRoot, observe: () => Promise<void>) {
 	);
 }
 
+function lostReceiptJournal(root: StoreRoot) {
+	const lost = new Error("Lost commit reply");
+	const unavailable = new Error("Receipt unavailable");
+	let committed = false;
+	const journal = new ReviewJournals(
+		root,
+		reviewQueries(root, (store) => ({
+			appendReview: async (...args) => {
+				await store.appendReview(...args);
+				committed = true;
+				throw lost;
+			},
+			reviewOperation: (...args) => (committed ? Promise.reject(unavailable) : store.reviewOperation(...args)),
+		})),
+	);
+	return { journal, lost, unavailable };
+}
+
 function beforeApproval(root: StoreRoot, observe: () => void) {
 	return new ReviewJournals(
 		root,
@@ -1381,6 +1399,25 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
+	it("preserves both failures when an Add loses its reply and the receipt lookup fails", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const { journal, lost, unavailable } = lostReceiptJournal(root);
+			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Committed once" };
+			const [result] = await Promise.allSettled([
+				submit(root, new DocumentAnnotations(root, selection, journal), input),
+			]);
+			assert.equal(result.status, "rejected");
+			assert.ok(result.reason instanceof AggregateError);
+			expect(result.reason.errors).toStrictEqual([lost, unavailable]);
+			const reader = new DocumentAnnotations(root, selection);
+			const receipt = await replay(root, reader, input);
+			assert.ok(receipt);
+			await expect(submit(root, reader, input)).resolves.toStrictEqual(receipt);
+		});
+	});
+
 	it("reads only committed annotations, and only in the annotation journal for the same owner", async () => {
 		await withReferenceStore(async (root) => {
 			const failure = new Error("Fixture stopped before approval");
@@ -1433,8 +1470,10 @@ describe(DocumentAnnotations, () => {
 				await snapshot.run(scope, (opened) => opened.append(commit, requireCurrent, requireCurrent));
 			});
 			const { page } = await root.run((scope) => journal.inspectDocumentPage(owner, scope, request));
-			const legacy = await root.run((scope) => journal.run(owner, scope, (opened) => opened.submitted("fixture", 1)));
-			expect({ page, legacy }).toStrictEqual({ page: { items: [commit.submitted] }, legacy: { items: [] } });
+			const { page: other } = await root.run((scope) =>
+				journal.inspectDocumentPage({ ...owner, branchId: "another" }, scope, request),
+			);
+			expect({ page, other }).toStrictEqual({ page: { items: [commit.submitted] }, other: { items: [] } });
 		});
 	});
 

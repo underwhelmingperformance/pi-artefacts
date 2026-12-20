@@ -1,17 +1,11 @@
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import type { OperationId, Page, VersionRef } from "../api/types.ts";
-import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
+import type { OperationId, VersionRef } from "../api/types.ts";
+import { InputValidationError } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
-import { reviewDigest, reviewHash, reviewScope, ReviewConflictError } from "../domain/review-journal.ts";
-import type {
-	ReviewCommit,
-	ReviewDraft,
-	ReviewHead,
-	ReviewOperation,
-	SubmittedReview,
-} from "../domain/review-journal.ts";
+import { reviewDigest, reviewScope, ReviewConflictError } from "../domain/review-journal.ts";
+import type { ReviewCommit, ReviewHead, ReviewOperation, SubmittedReview } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
@@ -29,13 +23,7 @@ import type { StoreRoot } from "./store-root.ts";
 
 export type ReviewQueries = Pick<
 	ReturnType<StoreRoot["publications"]>,
-	| "reviewHead"
-	| "reviewOperation"
-	| "reviewSubmissions"
-	| "reviewDraft"
-	| "appendReview"
-	| "pinPlacements"
-	| "savePinPlacement"
+	"reviewHead" | "reviewOperation" | "reviewSubmissions" | "appendReview" | "pinPlacements" | "savePinPlacement"
 >;
 
 export type { SavedPinPlacement } from "./sqlite-reviews.ts";
@@ -71,19 +59,6 @@ interface DocumentReviewPage {
 interface DocumentPageRequest {
 	readonly limit: number;
 	readonly continuation: ReviewJournalContinuation | undefined;
-}
-
-export interface CheckedReviewJournal {
-	readonly head: ReviewHead;
-	readonly operation: (id: OperationId) => Promise<ReviewOperation | undefined>;
-	readonly draft: (ref: VersionRef) => Promise<ReviewDraft | undefined>;
-	readonly submitted: (pageScope: string, limit: number, cursor?: string) => Promise<Page<SubmittedReview>>;
-	readonly append: (
-		next: ReviewCommit,
-		draft: ReviewDraft | undefined,
-		validate: () => void,
-		committed: () => void,
-	) => Promise<void>;
 }
 
 export interface CheckedDocumentJournal {
@@ -131,25 +106,6 @@ function before(position: ReviewJournalPosition | undefined) {
 	return { before: position.revision + 1 };
 }
 
-function reviewPosition(cursor: string, pageScope: string): ReviewJournalPosition {
-	try {
-		const parsed: unknown = JSON.parse(cursor);
-		const fields = fixedDataFields(parsed, [["scope", "next", "revision"]]);
-		const revision = fields.get("revision");
-		if (
-			fields.get("scope") !== pageScope ||
-			typeof revision !== "number" ||
-			!Number.isSafeInteger(revision) ||
-			revision < 1
-		) {
-			throw new InputValidationError("Invalid review cursor");
-		}
-		return { id: reviewHash(fields.get("next")), revision };
-	} catch (error) {
-		throw new InputValidationError("Invalid review cursor", { cause: error });
-	}
-}
-
 export class ReviewJournals {
 	readonly #root: StoreRoot;
 	readonly #queries: (scope: LockScope) => ReviewQueries;
@@ -174,9 +130,6 @@ export class ReviewJournals {
 			await queries.appendReview(change, validate);
 		} catch (error) {
 			const { key, next } = change;
-			if (key.kind !== "document") {
-				throw error;
-			}
 			const [receipt] = await Promise.allSettled([queries.reviewOperation(key, next.operation.operationId, next.ref)]);
 			if (receipt.status === "rejected") {
 				throw new AggregateError([errorCause(error), errorCause(receipt.reason)], "Annotation commit recovery failed", {
@@ -188,55 +141,6 @@ export class ReviewJournals {
 			}
 		}
 		committed();
-	}
-
-	run<Value>(
-		owner: ReviewOwner,
-		admission: LockScope,
-		use: (journal: CheckedReviewJournal, scope: LockScope) => Promise<Value>,
-	): Promise<Value> {
-		const key = this.#key(owner, "draft-review");
-		return withReviewLock(this.#root, this.#lockPath(key.scopeId), admission, async (scope) => {
-			const queries = this.#queries(scope);
-			const head = await this.#head(key, scope);
-			return use(
-				{
-					head,
-					operation: (id) => queries.reviewOperation(key, id),
-					draft: async (ref) => {
-						const draft = await queries.reviewDraft(key, ref);
-						scope.signal?.throwIfAborted();
-						return draft;
-					},
-					submitted: (pageScope, limit, cursor) => this.#submitted(key, queries, pageScope, limit, cursor),
-					append: (next, draft, validate, committed) => this.#append(scope, { key, next, draft }, validate, committed),
-				},
-				scope,
-			);
-		});
-	}
-
-	async #submitted(
-		key: ReviewJournalKey,
-		queries: ReviewQueries,
-		pageScope: string,
-		limit: number,
-		cursor?: string,
-	): Promise<Page<SubmittedReview>> {
-		const start = cursor === undefined ? undefined : reviewPosition(cursor, pageScope);
-		const entries = await queries.reviewSubmissions(key, { ...before(start), limit: limit + 1 });
-		if (start && (entries[0]?.id !== start.id || entries[0].value.operation.revision !== start.revision)) {
-			throw new InputValidationError("Review cursor is not committed in this owner history");
-		}
-		const items = entries.slice(0, limit).map((entry) => submission(entry));
-		const next = entries[limit];
-		if (!next) {
-			return { items };
-		}
-		return {
-			items,
-			nextCursor: JSON.stringify({ scope: pageScope, next: next.id, revision: next.value.operation.revision }),
-		};
 	}
 
 	#snapshot(key: ReviewJournalKey, head: ReviewHead): DocumentJournalSnapshot {
@@ -286,7 +190,7 @@ export class ReviewJournals {
 			existingOnly?: boolean;
 		}>,
 	): Promise<ReviewOperationInspection> {
-		const key = this.#key(owner, "document");
+		const key = this.#key(owner);
 		const head = await this.#withDocument(key, admission, existingOnly, (scope) => this.#head(key, scope));
 		const operation = await this.#queries(admission).reviewOperation(key, operationId, ref);
 		admission.signal?.throwIfAborted();
@@ -294,7 +198,7 @@ export class ReviewJournals {
 	}
 
 	async inspectDocumentPage(owner: ReviewOwner, admission: LockScope, { limit, continuation }: DocumentPageRequest) {
-		const key = this.#key(owner, "document");
+		const key = this.#key(owner);
 		const head = await this.#withDocument(key, admission, false, (scope) => this.#head(key, scope));
 		const start = this.#documentPosition(head, limit, continuation);
 		const { entries, position } = await this.#documentEntries(key, admission, start, limit);
@@ -331,7 +235,7 @@ export class ReviewJournals {
 		scope: LockScope,
 		commitIds: readonly string[],
 	): Promise<ReadonlyMap<string, SavedPinPlacement>> {
-		return this.#queries(scope).pinPlacements(this.#key(owner, "document").scopeId, commitIds);
+		return this.#queries(scope).pinPlacements(this.#key(owner).scopeId, commitIds);
 	}
 
 	savePinPlacement(
@@ -348,13 +252,13 @@ export class ReviewJournals {
 		) {
 			return Promise.reject(new ReviewConflictError("authority"));
 		}
-		const sourceScope = this.#key(sourceOwner, "document").scopeId;
-		const targetScope = this.#key(owner, "document").scopeId;
+		const sourceScope = this.#key(sourceOwner).scopeId;
+		const targetScope = this.#key(owner).scopeId;
 		return this.#queries(scope).savePinPlacement({ ...change, sourceScope, targetScope }, validate);
 	}
 
 	async inspectDocumentHistoryHead(owner: ReviewOwner, admission: LockScope): Promise<DocumentHistoryHeadSnapshot> {
-		const key = this.#key(owner, "document");
+		const key = this.#key(owner);
 		const head = await this.#withSelectedHistoryOwnerLock(key.scopeId, admission, (scope) => this.#head(key, scope));
 		return {
 			head,
@@ -375,7 +279,7 @@ export class ReviewJournals {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
 			throw new InputValidationError("Invalid document annotation history limit");
 		}
-		const key = this.#key(owner, "document");
+		const key = this.#key(owner);
 		let verifyLock = await this.#admitHistoryOwnerLock(key.scopeId, admission);
 		if (!verifyLock) {
 			const head = await this.#head(key, admission);
@@ -477,11 +381,9 @@ export class ReviewJournals {
 		);
 	}
 
-	#key(owner: ReviewOwner, kind: ReviewJournalKey["kind"]): ReviewJournalKey {
+	#key(owner: ReviewOwner): ReviewJournalKey {
 		const ownerScope = reviewScope(this.#root.identity.storageId, owner);
-		const scopeId =
-			kind === "document" ? reviewDigest(["pi-artefacts:document-review-journal:v1", ownerScope]) : ownerScope;
-		return { kind, scopeId };
+		return { kind: "document", scopeId: reviewDigest(["pi-artefacts:document-review-journal:v1", ownerScope]) };
 	}
 
 	#lockPath(scopeId: string): string {
