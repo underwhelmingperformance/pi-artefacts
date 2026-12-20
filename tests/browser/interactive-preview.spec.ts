@@ -124,6 +124,7 @@ test("Shift+Tab returns to Close from the first control in the interactive previ
 		await expect(plot).toBeFocused();
 		await page.keyboard.press("Shift+Tab");
 		await expect(dialog.getByRole("button", { name: "Close" })).toBeFocused();
+		await expect(dialog).toHaveAccessibleDescription(/Shift\+Tab/u);
 		await page.keyboard.press("Enter");
 		await expect(run).toBeFocused();
 	} finally {

@@ -1,10 +1,4 @@
-import { data } from "./viewer-dom.ts";
-
-function preventRepeatedActivation(event: Readonly<Pick<KeyboardEvent, "key" | "repeat" | "preventDefault">>) {
-	if (event.key === "Enter" && event.repeat) {
-		event.preventDefault();
-	}
-}
+import { data, preventRepeatedActivation } from "./viewer-dom.ts";
 
 export function mountInteractiveView() {
 	const run = document.querySelector<HTMLButtonElement>("#view-mode button#run-artefact[data-url]");
@@ -27,10 +21,17 @@ export function mountInteractiveView() {
 
 		const dialog = document.createElement("dialog");
 		dialog.id = "interactive-preview";
+		dialog.className = "preview-dialog";
 		const heading = document.createElement("h2");
 		heading.id = "interactive-heading";
 		heading.textContent = "Interactive preview";
 		dialog.setAttribute("aria-labelledby", heading.id);
+		const hint = document.createElement("p");
+		hint.id = "interactive-hint";
+		hint.textContent = "Use Shift+Tab to move back to Close.";
+		dialog.setAttribute("aria-describedby", hint.id);
+		const title = document.createElement("hgroup");
+		title.append(heading, hint);
 
 		const close = document.createElement("button");
 		close.type = "button";
@@ -57,7 +58,7 @@ export function mountInteractiveView() {
 		frame.setAttribute("sandbox", "allow-scripts");
 		frame.referrerPolicy = "no-referrer";
 		frame.src = url;
-		dialog.append(heading, close, frame);
+		dialog.append(title, close, frame);
 		document.body.append(dialog);
 		dialog.showModal();
 	});

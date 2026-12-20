@@ -25,3 +25,9 @@ export function placementButton(label: string, activate: () => void) {
 	});
 	return control;
 }
+
+export function preventRepeatedActivation(event: Readonly<Pick<KeyboardEvent, "key" | "repeat" | "preventDefault">>) {
+	if (event.key === "Enter" && event.repeat) {
+		event.preventDefault();
+	}
+}

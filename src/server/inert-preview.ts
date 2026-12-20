@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { ReadonlyDeep } from "type-fest";
 
+import { followingBridge } from "#following-bridge-script";
+import { followingView } from "#following-view-script";
 import { reviewStylesheet as commentStylesheet } from "#review-stylesheet";
 import { reviewScript } from "#viewer-comments-script";
 import { sourceViewScript } from "#viewer-script";
@@ -19,6 +21,8 @@ import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../export/static-html.ts";
 import type { ReviewContent } from "../export/static-html.ts";
 import type { RenderError, RenderResult } from "../render/types.ts";
+import { FollowingPreview } from "./following-preview.ts";
+import type { ReadFollowing } from "./following.ts";
 import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutline } from "./rendition-review-bridge.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
@@ -48,6 +52,7 @@ export type InteractivePreview = Pick<StaticViewer, "url" | "close"> &
 	Pick<RenderResult, "diagnostics" | "omittedDiagnostics">;
 
 export interface PreviewReader extends CheckedPublishedReader {
+	readonly readFollowing?: ReadFollowing;
 	readonly startInteractivePreview?: (
 		shellOrigin: string,
 		publication: ReadonlyDeep<ReadSnapshot>,
@@ -105,8 +110,17 @@ type InertPreviewDependencies = PreviewReader & {
 		renditionPath: string,
 	) => void;
 } & (
-		| { readonly listen: LoopbackListener; readonly previousSource?: undefined }
-		| { readonly listen: LoopbackListener<PreviewRouteResult>; readonly previousSource: PreviousSource }
+		| { readonly listen: LoopbackListener; readonly previousSource?: undefined; readonly readFollowing?: undefined }
+		| {
+				readonly listen: LoopbackListener<PreviewRouteResult>;
+				readonly previousSource?: undefined;
+				readonly readFollowing: ReadFollowing;
+		  }
+		| {
+				readonly listen: LoopbackListener<PreviewRouteResult>;
+				readonly previousSource: PreviousSource;
+				readonly readFollowing?: undefined;
+		  }
 	);
 
 export interface StaticViewer {
@@ -176,6 +190,8 @@ function notFound(): PreviewResponse {
 }
 
 const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
+const followingBridgeHash = createHash("sha256").update(followingBridge).digest("base64");
+const followingViewHash = createHash("sha256").update(followingView).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
 const reviewStylesheet = `${sourceViewStylesheet}\n${commentStylesheet}\n${viewerElementPickerStylesheet}`;
 const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
@@ -457,7 +473,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		throw new InertPreviewError(parsed.error.message);
 	}
 	const ref = parsed.value;
-	const { comments, previousSource } = dependencies;
+	const { comments, previousSource, readFollowing } = dependencies;
 	let previous: VersionRef | undefined = undefined;
 	if (previousSource !== undefined) {
 		const candidate = parseVersionRef(previousSource.ref);
@@ -479,6 +495,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	const navigation =
 		targets === undefined ? undefined : createHash("sha256").update(`review-rendition:${capability}`).digest("hex");
 	const renditionPath = `/p/${navigation ?? capability}/rendition`;
+	const followPath = `/p/${capability}/follow`;
 	const previousPath =
 		previous === undefined ? undefined : `/p/${capability}/versions/${previous.version}/entry-source`;
 	const previousPagePath = previousPath === undefined ? undefined : `${previousPath}?page=1`;
@@ -531,29 +548,66 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			completion.resolve();
 		}
 	}
+	let origin = "";
+	const follow =
+		readFollowing === undefined
+			? undefined
+			: new FollowingPreview(
+					readFollowing,
+					async (snapshot) => {
+						const { version, checkedFiles } = checkedPublication(snapshot, {
+							artefactId: ref.artefactId,
+							version: snapshot.version.ref.version,
+						});
+						const { document } = await transformReviewRendition({ version, files: checkedFiles, truncated: false });
+						return previewResponse(
+							200,
+							`${document.html.slice(0, -"</body></html>".length)}<script data-following="${version.ref.version}">${followingBridge}</script></body></html>`,
+							`${renditionPolicy(origin)} script-src 'sha256-${followingBridgeHash}'; sandbox allow-scripts;`,
+						);
+					},
+					() =>
+						previewResponse(
+							404,
+							`<!doctype html><script data-following="unavailable">${followingBridge}</script>`,
+							`${renditionPolicy(origin)} script-src 'sha256-${followingBridgeHash}'; sandbox allow-scripts;`,
+							"text/html; charset=utf-8",
+						),
+					followPath,
+					renditionPath,
+				);
+	const listen = () => {
+		if (dependencies.readFollowing !== undefined && follow !== undefined) {
+			return dependencies.listen((request) =>
+				accepts(request) ? (follow.route(request) ?? route(request)) : notFound(),
+			);
+		}
+		if (previous === undefined || previousSource === undefined) {
+			return dependencies.listen(route);
+		}
+		return dependencies.listen((request) => {
+			const asPage = request.target === previousPagePath;
+			if (!asPage && request.target !== previousPath) {
+				return route(request);
+			}
+			if (!accepts(request)) {
+				return notFound();
+			}
+			if (activeSourceRead !== undefined) {
+				return previewResponse(429, "An earlier source read is in progress.");
+			}
+			const { disconnectSignal } = request;
+			if (disconnectSignal?.aborted === true) {
+				return notFound();
+			}
+			return readPreviousEntry(previous, previousSource.read, asPage, disconnectSignal);
+		});
+	};
 	try {
-		const shell =
-			previous === undefined || previousSource === undefined
-				? await dependencies.listen(route)
-				: await dependencies.listen((request) => {
-						const asPage = request.target === previousPagePath;
-						if (!asPage && request.target !== previousPath) {
-							return route(request);
-						}
-						if (!accepts(request)) {
-							return notFound();
-						}
-						if (activeSourceRead !== undefined) {
-							return previewResponse(429, "An earlier source read is in progress.");
-						}
-						const { disconnectSignal } = request;
-						if (disconnectSignal?.aborted === true) {
-							return notFound();
-						}
-						return readPreviousEntry(previous, previousSource.read, asPage, disconnectSignal);
-					});
+		const shell = await listen();
 		own(shell);
 		shellHost = checkedLoopbackHost(shell);
+		({ origin } = shell);
 		const { url: interactiveUrl, notice } = await interactiveFrame(
 			dependencies,
 			shell.origin,
@@ -604,8 +658,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			interactiveUrl === undefined
 				? ""
 				: ` <button type="button" id="run-artefact" data-url="${interactiveUrl}" hidden>Run</button>`;
+		const followControl =
+			follow === undefined
+				? ""
+				: ` <button type="button" id="follow-artefact" data-url="${followPath}" data-frame="${renditionPath}" data-version="${ref.version}" hidden>Follow</button>`;
 		const frameSources = `${shell.origin}${renditionPath}${interactiveUrl === undefined ? "" : ` ${interactiveUrl}`}`;
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${commentControl}${pickControl}</div>`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${followControl}${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
 		const commentsMarkup =
@@ -619,6 +677,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 </details>
 </header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
+		const followScript = follow === undefined ? "" : `<script>${followingView}</script>`;
+		const followPolicy = follow === undefined ? "" : ` 'sha256-${followingViewHash}'`;
 		const script = comments === undefined ? sourceViewScript : reviewScript;
 		const styleHash = comments === undefined ? sourceStyleHash : reviewStyleHash;
 		const scriptHash = comments === undefined ? sourceScriptHash : reviewScriptHash;
@@ -628,7 +688,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				const fileNavigation = sources
 					.map(
 						(file, candidate) =>
-							`<li><a href="${selectionPath(shellPath, candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
+							`<li><a href="${selectionPath("viewer", candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
 					)
 					.join("");
 				return previewResponse(
@@ -647,8 +707,8 @@ ${commentsMarkup}
 </section>
 ${renditionMarkup}
 </div>
-${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script></body></html>`,
-					`default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script>${followScript}</body></html>`,
+					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});
 		}
@@ -657,7 +717,7 @@ ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {
 			try {
-				const [closed] = await Promise.allSettled([drainListeners(), activeSourceRead]);
+				const [closed] = await Promise.allSettled([drainListeners(), activeSourceRead, follow?.close()]);
 				if (closed.status === "rejected") {
 					throw closed.reason;
 				}

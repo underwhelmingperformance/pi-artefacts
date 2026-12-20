@@ -17,6 +17,7 @@ const formSpecs = [...editingSpecs, reviewFocus, reviewGeometry];
 const reviewForm = [...formSpecs, reviewLifecycle];
 const reviewSpecs = [...reviewForm, reviewCommand];
 const reviewSessions = [reviewLifecycle, reviewCommand];
+const following = "tests/browser/following.spec.ts";
 const interactivePreview = "tests/browser/interactive-preview.spec.ts";
 const interactiveView = "tests/browser/interactive-view.spec.ts";
 const previewSpecs = [
@@ -29,6 +30,7 @@ const previewSpecs = [
 	"tests/browser/source-position.spec.ts",
 	"tests/browser/source-position-relocation.spec.ts",
 	interactivePreview,
+	following,
 ];
 const viewerSpecs = [...previewSpecs, interactiveView];
 const appDataSpecs = ["tests/browser/app-data-grant.spec.ts", "tests/browser/standalone-removal.spec.ts"];
@@ -43,6 +45,11 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/node-private-review-form.ts", [reviewCommand]],
 	["src/server/private-review-form-view.ts", reviewSpecs],
 	["src/server/rendition-review-bridge.ts", reviewSpecs],
+	["src/browser/following-view.ts", [following]],
+	["src/browser/reading-position.ts", [following]],
+	["src/browser/following-bridge.ts", [following]],
+	["src/server/following.ts", [following]],
+	["src/server/following-preview.ts", [following]],
 	["src/browser/rendition-text.ts", ["tests/browser/rendition-text.spec.ts"]],
 	["src/browser/viewer-dom.ts", viewerSpecs],
 	["src/browser/source-view.ts", viewerSpecs],
@@ -72,12 +79,12 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["tests/browser/private-review-history.ts", [reviewEarlier, reviewFocus, reviewLifecycle]],
 	["tests/browser/private-review-submissions.ts", [reviewEarlier, reviewLifecycle]],
 	["tests/browser/earlier-pin-notes.ts", [reviewEarlier, reviewLifecycle]],
-	["tests/browser/private-review-terminal.ts", reviewSpecs],
-	["tests/browser/private-review-fixture.ts", reviewSpecs],
-	["tests/browser/private-review-form-terminal.ts", reviewForm],
-	["tests/browser/private-review-form-fixture.ts", formSpecs],
+	["tests/browser/private-review-terminal.ts", [...reviewSpecs, following]],
+	["tests/browser/private-review-fixture.ts", [...reviewSpecs, following]],
+	["tests/browser/private-review-form-terminal.ts", [...reviewForm, following]],
+	["tests/browser/private-review-form-fixture.ts", [...formSpecs, following]],
 	["tests/browser/private-review-command-terminal.ts", [reviewCommand]],
-	["tests/service/fixture-libraries.ts", reviewForm],
+	["tests/service/fixture-libraries.ts", [...reviewForm, following]],
 ]);
 
 const draftSpecs = [...editingSpecs, ...reviewSessions];
@@ -227,6 +234,11 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/export/original-quote-highlight.ts", ["tests/export/static-html", "tests/server/viewer-comments.test.ts"]],
 	["src/server/rendition-review-bridge.ts", ["tests/server/inert-preview", "tests/server/rendition-messages"]],
 	["src/browser/source-view.ts", ["tests/server/inert-preview"]],
+	["src/browser/following-view.ts", ["tests/server/inert-preview"]],
+	["src/browser/reading-position.ts", ["tests/browser/reading-position"]],
+	["src/browser/following-bridge.ts", ["tests/browser/reading-position"]],
+	["src/server/following.ts", ["tests/server/inert-preview", "tests/pi/authoring-runtime-open"]],
+	["src/server/following-preview.ts", ["tests/server/inert-preview"]],
 	["src/browser/interactive-view.ts", ["tests/server/inert-preview"]],
 	["src/browser/interactive-bootstrap.ts", interactiveTests],
 	["src/server/interactive-preview.ts", interactiveTests],

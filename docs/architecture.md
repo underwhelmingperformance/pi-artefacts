@@ -63,6 +63,11 @@ Compile trusted browser code and the isolated review bridge from TypeScript. Kee
 outside the generated document. Decode messages at both ends. Use the user's usual browser for viewing. Reserve managed
 headless browsers for automated checks, tests and exports.
 
+**Follow** reads the current version of the original binding on the opening branch. Pi checks the branch and selection
+at dispatch. An unchanged version needs no publication read. The viewer replaces the displayed rendition only after the
+new frame restores the reading position and acknowledges the request. Follow has no review or execution controls. The
+original viewer keeps its exact version and draft.
+
 The native viewer prepares **Preview** and **Run** separately from the same checked publication. **Preview** strips
 authored scripts. **Run** uses a separate loopback origin and a fresh URL for the rendered entry, published assets and
 requested libraries from the pinned bundle. The viewer keeps the version and bundle pinned until both listeners close.

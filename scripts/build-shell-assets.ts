@@ -57,6 +57,8 @@ export async function buildShellAssets(): Promise<void> {
 		buildShellStylesheet("gallery"),
 		buildShellStylesheet("viewer"),
 		buildShellStylesheet("review"),
+		buildShellScript({ entry: "following-view", exportName: "followingView" }),
+		buildShellScript({ entry: "following-bridge", exportName: "followingBridge" }),
 		buildShellScript({ entry: "interactive-bootstrap", exportName: "interactiveBootstrap" }),
 		buildShellScript({ entry: "rendition-review-bridge", exportName: "renditionReviewBridge" }),
 		buildShellScript({ entry: "viewer", exportName: "sourceViewScript" }),

@@ -58,6 +58,49 @@ function listeners(onClose?: () => void) {
 }
 
 describe(startInertPreview, () => {
+	it("checks follow requests at dispatch and again before serving the selected rendition", async () => {
+		const snapshot = publishedPreviewFixture("<p>Read this version</p>");
+		const sockets = listeners();
+		let current = true;
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			readFollowing: (version, guard) => {
+				guard(() => current);
+				return Promise.resolve(
+					new Map<number | undefined, CheckedPublishedSnapshot>([[undefined, snapshot]]).get(version),
+				);
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const follow = preview.url.replace("/viewer", "/follow");
+		const target = `/p/${capability}/rendition?following=1`;
+		try {
+			const query = await sockets.dispatch(0, follow);
+			assert.ok(typeof query === "function");
+			current = false;
+			expect(query()).toStrictEqual(previewResponse(404, "Not found"));
+			current = true;
+			const active = await sockets.dispatch(0, follow);
+			assert.ok(typeof active === "function");
+			expect(active()).toStrictEqual(previewResponse(200, "1", undefined, "text/plain; charset=utf-8"));
+			const page = await sockets.dispatch(0, preview.url, { target });
+			assert.ok(typeof page === "function");
+			expect(page().body).toContain("Read this version");
+			const unchanged = await sockets.dispatch(0, `${follow}/1`);
+			assert.ok(typeof unchanged === "function");
+			expect(unchanged()).toStrictEqual(previewResponse(204, ""));
+			current = false;
+			const stale = page();
+			expect({ status: stale.status, includesPublication: stale.body.includes("Read this version") }).toStrictEqual({
+				status: 404,
+				includesPublication: false,
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("offers Run only for a separate viewer of the checked opening bytes", async () => {
 		const snapshot = publishedPreviewFixture('<script src="main.js"></script>', [
 			{ path: "main.js", mediaType: "text/javascript", data: "document.title = 'Published';" },
@@ -362,7 +405,7 @@ describe(startInertPreview, () => {
 			}).toStrictEqual({
 				buttons: ["Exact source", "Preview", "Read version 1 entry source"],
 				links: [
-					{ href: new URL(preview.url).pathname, hidden: false, text: "index.html" },
+					{ href: "viewer", hidden: false, text: "index.html" },
 					{ href: earlierPagePath, hidden: false, text: "Open version 1 entry source" },
 				],
 				sourceLabel: true,

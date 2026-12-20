@@ -168,7 +168,7 @@ function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 	};
 }
 
-function previewReader(reader: PreviewReader): PreviewReader {
+function previewReader(reader: PreviewReader): Omit<PreviewReader, "readFollowing"> {
 	const { readPublished, readLibraries, startInteractivePreview } = reader;
 	return readLibraries === undefined || startInteractivePreview === undefined
 		? { readPublished }
@@ -185,6 +185,9 @@ export function startNodeInertPreview(
 		capability: nodePreviewCapability,
 		listen: listenNodeLoopback,
 	};
+	if (reader.readFollowing !== undefined && previousSource === undefined) {
+		return startInertPreview(ref, { ...dependencies, readFollowing: reader.readFollowing });
+	}
 	return startInertPreview(ref, previousSource === undefined ? dependencies : { ...dependencies, previousSource });
 }
 
@@ -193,11 +196,15 @@ export function startNodeReviewableInertPreview(
 	reader: PreviewReader,
 	review: Omit<ViewerCommentHost, "capability">,
 ): Promise<InertPreview> {
-	return startInertPreview(ref, {
+	const dependencies = {
 		...previewReader(reader),
 		capability: nodePreviewCapability,
 		...viewerCommentListener(review),
-	});
+	};
+	return startInertPreview(
+		ref,
+		reader.readFollowing === undefined ? dependencies : { ...dependencies, readFollowing: reader.readFollowing },
+	);
 }
 
 export function startNodeGallery(

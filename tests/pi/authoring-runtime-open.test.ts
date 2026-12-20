@@ -13,6 +13,7 @@ import { DEFAULT_FILE_INPUT_LIMITS } from "../../src/domain/owned-files.ts";
 import { PublicationConflictError } from "../../src/domain/publication.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
+import type { ReadFollowing } from "../../src/server/following.ts";
 import { startGallery } from "../../src/server/gallery.ts";
 import { InertPreviewError, previewResponse, startInertPreview } from "../../src/server/inert-preview.ts";
 import type {
@@ -198,6 +199,122 @@ describe("native static open", () => {
 		await host.active().close();
 		await expect(fetchLoopback(receipt.url)).rejects.toBeInstanceOf(TypeError);
 		expect(host.errors).toStrictEqual([]);
+	});
+
+	it("follows the opening binding across runs and checkouts without changing the review selection or pin", async () => {
+		const { client, published, roots, startRun, previews } = await followingFixture();
+		const { id: bindingId } = published.binding;
+		const caller = new AbortController();
+		await client.open({ target: { kind: "binding", bindingId }, viewer: "static" }, { signal: caller.signal });
+		caller.abort();
+		const [opening] = previews;
+		const read = opening?.read;
+		assert.ok(read);
+		const unchanged = await follow(read, published.version.ref.version);
+		expect({ snapshot: unchanged.snapshot, current: unchanged.current() }).toStrictEqual({
+			snapshot: undefined,
+			current: true,
+		});
+
+		const run = await startRun();
+		const newer = await Promise.try(async () => {
+			try {
+				return await publishVersion(client, published, "New run");
+			} finally {
+				await run.abort();
+			}
+		});
+		const advanced = await follow(read, published.version.ref.version);
+		expect({
+			snapshot: advanced.snapshot,
+			current: advanced.current(),
+			stale: unchanged.current(),
+		}).toStrictEqual({
+			snapshot: await client.read({ target: { kind: "version", ref: newer.version.ref } }),
+			current: true,
+			stale: false,
+		});
+		await client.checkout(
+			{ bindingId, expectedBindingGeneration: newer.binding.generation, ref: published.version.ref },
+			{ operationId: newOperationId() },
+		);
+		const earlier = await follow(read, newer.version.ref.version);
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			snapshot: earlier.snapshot,
+			current: earlier.current(),
+			first: unchanged.current(),
+			second: advanced.current(),
+			review: opening?.selection,
+			pins: pins.records.map((pin) => pin.ref),
+		}).toStrictEqual({
+			snapshot: await client.read({ target: { kind: "version", ref: published.version.ref } }),
+			current: true,
+			first: false,
+			second: false,
+			review: { bindingId, expectedBindingGeneration: published.binding.generation, ref: published.version.ref },
+			pins: [published.version.ref],
+		});
+		await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
+		const [, exact] = previews;
+		assert.ok(exact);
+		expect(exact).toStrictEqual({ read: undefined, selection: undefined });
+		client.dispose();
+		expect(earlier.current()).toBe(false);
+	});
+
+	it("refuses to follow the opening binding on another branch and invalidates a prepared response", async () => {
+		const { host, client, published, previews } = await followingFixture();
+		const manager = host.runtime.session.sessionManager;
+		const origin = manager.getLeafId();
+		assert.ok(origin !== null);
+		manager.appendCustomEntry("Opening branch", {});
+		await client.open({ target: { kind: "binding", bindingId: published.binding.id }, viewer: "static" });
+		const read = previews[0]?.read;
+		assert.ok(read);
+		const prepared = await follow(read);
+		expect(prepared.current()).toBe(true);
+		manager.branch(origin);
+		manager.appendCustomEntry("Sibling branch", {});
+		expect(prepared.current()).toBe(false);
+		await expect(follow(read)).rejects.toStrictEqual(new AuthoringAdmissionError("stale_runtime"));
+	});
+
+	it("skips unchanged publications and cancels a follow read without revoking the opening preview", async () => {
+		const entered = barrier();
+		const release = barrier();
+		const fence = gatedReferenceFenceOpen(entered.resolve, release.promise);
+		const { client, published, roots, previews } = await followingFixture(fence.locks);
+		const { url } = await client.open({
+			target: { kind: "binding", bindingId: published.binding.id },
+			viewer: "static",
+		});
+		const read = previews[0]?.read;
+		const root = roots.at(-1);
+		assert.ok(read);
+		assert.ok(root);
+		const path = join(root.paths.locks, "references.lock");
+		fence.holdNext(path);
+		const request = new AbortController();
+		try {
+			const unchanged = await Promise.race([follow(read, published.version.ref.version), entered.promise]);
+			assert.ok(unchanged);
+			const pending = follow(read, undefined, request.signal);
+			await entered.promise;
+			request.abort();
+			release.resolve();
+			await expect(pending).rejects.toStrictEqual(new LockCancelledError(path));
+			const response = await fetchLoopback(url);
+			const source = await response.text();
+			expect({
+				active: unchanged.current(),
+				source: source.includes("Benign published source"),
+			}).toStrictEqual({ active: true, source: true });
+		} finally {
+			release.resolve();
+		}
 	});
 
 	it("reads the greatest lower published entry across an allocation gap without changing the opening pin", async () => {
@@ -1231,6 +1348,38 @@ describe("native static open", () => {
 		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
 	});
 });
+
+async function followingFixture(locks?: KernelLockProvider) {
+	const previews: {
+		readonly read: ReadFollowing | undefined;
+		readonly selection: Parameters<StaticPreviewDependencies["start"]>[3];
+	}[] = [];
+	const host = await fixture(
+		{
+			start: (ref, reader, previous, selection) => {
+				previews.push({ read: reader.readFollowing, selection });
+				return startNodeInertPreview(ref, reader, previous);
+			},
+		},
+		undefined,
+		locks,
+	);
+	return { ...host, previews };
+}
+
+async function follow(read: ReadFollowing, version?: number, signal = new AbortController().signal) {
+	const response: { current?: () => boolean } = {};
+	const snapshot = await read(
+		version,
+		(guard) => {
+			response.current = guard;
+		},
+		signal,
+	);
+	const { current } = response;
+	assert.ok(current);
+	return { snapshot, current };
+}
 
 function publishVersion(
 	client: AuthoringClient,

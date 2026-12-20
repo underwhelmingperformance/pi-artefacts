@@ -855,6 +855,12 @@ the current branch. Each row shows the title, version and last eight characters 
 **Previous page** to browse five bindings at a time. Press Escape to cancel. Pi opens the selected version in your usual
 browser. The command keeps the viewer URL out of the conversation.
 
+Choose **Follow** to watch the selected artefact as Pi publishes revisions or switches versions. The read-only preview
+checks for changes every two seconds while visible. It keeps the passage near the top of the screen in view when the
+passage is unique. Otherwise it preserves your relative position. If an update fails, the last working version stays
+visible while the viewer retries. Scripts stay off. Press Escape or choose **Return to version** to go back to the
+original page. Comments and drafts stay with that version. Follow is available when you open a branch selection.
+
 **Preview** and **Exact source** leave authored scripts off. Choose **Run** to open **Interactive preview**. Each run
 starts afresh from the published `index.html`, even if you are reading another file or comparing earlier source. The
 viewer uses the local assets and offline libraries from that version. To run a later publication, open the new version
@@ -1112,12 +1118,13 @@ scroll. If the anchor cannot be measured or restored at that offset, the viewer 
 vertical scroll. Both axes are clamped to the available scroll range. Memory is bounded by the opening file inventory
 and the optional earlier entry and belongs only to this open document. Switching to the limited preview preserves the
 source position; returning to that preview retains the same isolated frame and its browser-owned reading position. File
-selection returns to source. The viewer does not restore reading positions across versions or save the last successful
-interactive preview.
+selection returns to source. **Follow** restores the reading position between selected versions, including inside a
+collapsed section when the viewer can identify the passage. Closing **Run** discards its interactive state.
 
 The viewer binds an ephemeral IPv4 loopback listener. A fresh random 256-bit capability covers the opening version and
-at most one earlier entry source for the listener's lifetime. Every request must use the exact numeric Host. The
-listener serves the viewer, escaped source and inert rendition on exact GET targets. File selection admits only
+at most one earlier entry source for the listener's lifetime. A binding URL also gives access to the limited rendition
+of each version selected on the opening branch while the viewer is open. Every request must use the exact numeric Host.
+The listener serves the viewer, escaped source and inert rendition on exact GET targets. File selection admits only
 precomputed `?file=N` targets for the opening version. The optional earlier-source route serves only the admitted
 predecessor's entry. Filenames never become request paths. The listener rejects other queries, encoded aliases and
 absolute request targets. A page contains only its selected file. The listener retains escaped fragments once per file
@@ -1142,8 +1149,10 @@ navigation is opaque and script-free.
 The dedicated rendition route serves bounded static transform output. The titled iframe uses a no-referrer policy, and
 its response independently applies `default-src 'none'`, permits inline styles and data images, and uses
 `base-uri 'none'` and `form-action 'none'`. Frame ancestors are restricted to the exact viewer origin; the viewer itself
-cannot be framed. Read-only renditions use empty iframe and CSP sandboxes and are script-free, including on direct
-navigation. Static HTML exports are also script-free.
+cannot be framed. The read-only preview of a fixed version uses empty iframe and CSP sandboxes and is script-free,
+including on direct navigation. Static HTML exports are also script-free. **Follow** allows only a fixed script to read
+and restore the scroll position and to report Escape from its opaque frame. The viewer checks the script hash through
+CSP.
 
 The reviewable rendition admits only one fixed build-owned bridge by exact CSP SHA-256 hash. Its iframe and CSP
 sandboxes allow scripts but not same-origin access, so the frame remains opaque. The bridge is inactive on direct

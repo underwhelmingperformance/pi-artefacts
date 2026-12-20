@@ -23,6 +23,7 @@ import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BindingSnapshot, OpenInput, OpenReceipt, Scope, VersionRef } from "../api/types.ts";
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import type { ReadFollowing } from "../server/following.ts";
 import type { GalleryRead, SetGalleryResponseGuard } from "../server/gallery.ts";
 import { InertPreviewError } from "../server/inert-preview.ts";
 import type {
@@ -66,7 +67,7 @@ export interface StaticViewerOpen {
 export interface StaticPreviewDependencies {
 	readonly start: (
 		ref: VersionRef,
-		reader: CheckedPublishedReader,
+		reader: CheckedPublishedReader & { readonly readFollowing?: ReadFollowing },
 		previousSource?: PreviousSource,
 		selection?: ExactReviewDraftSelection,
 	) => Promise<InertPreview>;
@@ -347,6 +348,7 @@ export class StaticPreviews {
 			readonly requireAdmission: () => void;
 			readonly requireSelection: (binding: BindingSnapshot) => void;
 			readonly withTransfer?: StaticPreviewTransfer;
+			readonly follow: (binding: BindingSnapshot, viewerSignal: Readonly<AbortSignal>) => ReadFollowing;
 			readonly readPreviousSource?: ReadPreviousSource;
 			readonly readGallery: (
 				query: GalleryQuery,
@@ -602,7 +604,8 @@ export class StaticPreviews {
 							if (selected === undefined) {
 								return dependencies.start(ref, reader, previousSource);
 							}
-							return dependencies.start(ref, reader, previousSource, {
+							const readFollowing = context.follow(selected, startupSignal);
+							return dependencies.start(ref, { ...reader, readFollowing }, previousSource, {
 								bindingId: selected.id,
 								expectedBindingGeneration: selected.generation,
 								ref,

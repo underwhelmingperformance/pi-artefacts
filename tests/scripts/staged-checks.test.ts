@@ -12,6 +12,7 @@ const focusSpec = "tests/browser/private-review-focus.spec.ts";
 const geometrySpec = "tests/browser/private-review-geometry.spec.ts";
 const formSpecs = [...editingSpecs, focusSpec, geometrySpec];
 const reviewSpecs = [...formSpecs, ...sessionSpecs];
+const following = "tests/browser/following.spec.ts";
 const interactivePreview = "tests/browser/interactive-preview.spec.ts";
 const interactiveView = "tests/browser/interactive-view.spec.ts";
 const interactiveTest = "tests/server/interactive-preview.test.ts";
@@ -25,6 +26,7 @@ const previewSpecs = [
 	"tests/browser/source-position.spec.ts",
 	"tests/browser/source-position-relocation.spec.ts",
 	interactivePreview,
+	following,
 ];
 const viewerSpecs = [...previewSpecs, interactiveView];
 const configurationSpecs = [
@@ -270,7 +272,7 @@ describe("staged checks", () => {
 			diff: "M\0tests/browser/private-review-form-terminal.ts\0",
 			expected: {
 				tests: [],
-				browser: [...formSpecs, "tests/browser/private-review-lifecycle.spec.ts"],
+				browser: [...formSpecs, "tests/browser/private-review-lifecycle.spec.ts", following],
 				packed: false,
 			},
 		},
@@ -279,7 +281,7 @@ describe("staged checks", () => {
 			diff: "M\0tests/service/fixture-libraries.ts\0",
 			expected: {
 				tests: ["tests/service/fixture-libraries.ts"],
-				browser: [...formSpecs, "tests/browser/private-review-lifecycle.spec.ts"],
+				browser: [...formSpecs, "tests/browser/private-review-lifecycle.spec.ts", following],
 				packed: false,
 			},
 		},
@@ -291,7 +293,7 @@ describe("staged checks", () => {
 		{
 			change: "the shared form helpers",
 			diff: "M\0tests/browser/private-review-form-fixture.ts\0",
-			expected: { tests: [], browser: formSpecs, packed: false },
+			expected: { tests: [], browser: [...formSpecs, following], packed: false },
 		},
 		{
 			change: "the private review command terminal",
@@ -371,7 +373,7 @@ describe("staged checks", () => {
 		...["terminal", "fixture"].map((helper) => ({
 			change: `the shared private review ${helper}`,
 			diff: `M\0tests/browser/private-review-${helper}.ts\0`,
-			expected: { tests: [], browser: reviewSpecs, packed: false },
+			expected: { tests: [], browser: [...reviewSpecs, following], packed: false },
 		})),
 		...["inline-style", "png", "rendition-targets", "static-html", "static-html-types"].map((module) => ({
 			change: `the ${module} rendition module`,
@@ -387,7 +389,7 @@ describe("staged checks", () => {
 				"M\0tests/export/rendition-targets.test.ts\0",
 				"M\0tests/export/static-html.test.ts\0",
 			].join(""),
-			expected: renditionChecks,
+			expected: { ...renditionChecks, browser: [...renditionChecks.browser, following] },
 		},
 		{
 			change: "an unknown export",
@@ -602,6 +604,7 @@ describe("staged checks", () => {
 		})),
 		...[
 			{ module: "source-view", browser: viewerSpecs },
+			{ module: "following-view", browser: [following] },
 			{ module: "interactive-view", browser: [interactivePreview, interactiveView] },
 		].map(({ module, browser }) => ({
 			change: module,
@@ -634,6 +637,11 @@ describe("staged checks", () => {
 				browser: reviewSpecs,
 				packed: false,
 			},
+		},
+		{
+			change: "preserving the reading position",
+			diff: "M\0src/browser/reading-position.ts\0",
+			expected: { tests: ["tests/browser/reading-position.test.ts"], browser: [following], packed: true },
 		},
 		{
 			change: "text selection in the rendition",
@@ -782,6 +790,7 @@ describe("staged checks", () => {
 				...sessionTests,
 				...placementTests,
 				...viewerTests,
+				"tests/browser/reading-position.test.ts",
 				interactiveTest,
 				"tests/render/document.test.ts",
 				"tests/render/publication.test.ts",
@@ -937,12 +946,12 @@ describe("staged browser runs", () => {
 		{
 			change: "a shared style and the Pi terminal fixture",
 			diff: "M\0src/server/review-view.css\0M\0tests/browser/private-review-terminal.ts\0",
-			expected: { smoke: [], full: reviewSpecs },
+			expected: { smoke: [], full: [...reviewSpecs, following] },
 		},
 		...["tests/browser/private-review-form-terminal.ts", "tests/service/fixture-libraries.ts"].map((change) => ({
 			change,
 			diff: `M\0${change}\0`,
-			expected: { smoke: [], full: [...formSpecs, sessionSpecs[0]] },
+			expected: { smoke: [], full: [...formSpecs, sessionSpecs[0], following] },
 		})),
 		{
 			change: "the browser harness",
