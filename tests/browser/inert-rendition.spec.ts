@@ -139,6 +139,38 @@ ${Array.from({ length: 120 }, (_, line) => `<p>Reading row ${line}</p>`).join("\
 	});
 }
 
+test("a narrow rendition fits a short diagram and table and scrolls wider content locally", async ({ page }) => {
+	const diagram = "    Depot scanner\n          │\n    Scan service ──── Parcel log";
+	const snapshot = publishedPreviewFixture(`<figure><pre>${diagram}</pre></figure>
+<table><caption>Keys in the lending database</caption>
+<thead><tr><th>Table</th><th>Primary key</th><th>References</th></tr></thead>
+<tbody><tr><th>Branch</th><td>branch_id</td><td>None</td></tr>
+<tr><th>Loan</th><td>loan_id</td><td>copy_id, card_id</td></tr></tbody></table>
+<pre>${"some code  ".repeat(12)}</pre>
+<table><tr><td>${"identifier".repeat(10)}</td></tr></table>`);
+	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
+	try {
+		await page.setViewportSize({ width: 358, height: 844 });
+		await page.goto(preview.url.replace(/\/viewer$/u, "/rendition"));
+		await expect(page.locator("figure pre")).toHaveJSProperty("innerText", diagram);
+		const layout = await page.getByText("Branch", { exact: true }).evaluate((cell) => {
+			const range = document.createRange();
+			range.selectNodeContents(cell);
+			return {
+				branchLines: range.getClientRects().length,
+				pageOverflows: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+				scrollable: [...document.querySelectorAll("pre, table")].map((element) => {
+					element.scrollLeft = 10;
+					return element.scrollLeft > 0;
+				}),
+			};
+		});
+		expect(layout).toStrictEqual({ branchLines: 1, pageOverflows: false, scrollable: [false, false, true, true] });
+	} finally {
+		await preview.close();
+	}
+});
+
 test("rendition admission rejects a foreign frame and direct navigation remains opaque and script-free", async ({
 	page,
 }) => {
