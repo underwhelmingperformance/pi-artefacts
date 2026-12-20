@@ -6,7 +6,11 @@ const sqliteTests = ["tests/storage/sqlite-publications.test.ts", "tests/storage
 const commandSpec = "tests/browser/private-review-command.spec.ts";
 const sessionSpecs = ["tests/browser/private-review-lifecycle.spec.ts", commandSpec];
 const formSpec = "tests/browser/private-review-form.spec.ts";
-const reviewSpecs = [formSpec, ...sessionSpecs];
+const editingSpecs = [formSpec, "tests/browser/private-review-earlier.spec.ts"];
+const focusSpec = "tests/browser/private-review-focus.spec.ts";
+const geometrySpec = "tests/browser/private-review-geometry.spec.ts";
+const formSpecs = [...editingSpecs, focusSpec, geometrySpec];
+const reviewSpecs = [...formSpecs, ...sessionSpecs];
 const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
@@ -250,9 +254,19 @@ describe("staged checks", () => {
 			diff: "M\0tests/browser/private-review-form-terminal.ts\0",
 			expected: {
 				tests: [],
-				browser: ["tests/browser/private-review-form.spec.ts", "tests/browser/private-review-lifecycle.spec.ts"],
+				browser: [...formSpecs, "tests/browser/private-review-lifecycle.spec.ts"],
 				packed: false,
 			},
+		},
+		...formSpecs.map((spec) => ({
+			change: spec,
+			diff: `A\0${spec}\0`,
+			expected: { tests: [], browser: [spec], packed: false },
+		})),
+		{
+			change: "the shared form helpers",
+			diff: "M\0tests/browser/private-review-form-fixture.ts\0",
+			expected: { tests: [], browser: formSpecs, packed: false },
 		},
 		{
 			change: "the private review command terminal",
@@ -554,10 +568,32 @@ describe("staged checks", () => {
 			diff: `M\0src/browser/${module}.ts\0`,
 			expected: {
 				tests: ["tests/server/inert-preview.test.ts", "tests/server/viewer-draft.test.ts"],
-				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				browser: [...editingSpecs, ...sessionSpecs, "tests/browser/inert-preview.spec.ts"],
 				packed: true,
 			},
 		})),
+		{
+			change: "reply decoding for comments, drafts and pins",
+			diff: "M\0src/browser/viewer-comment-reply.ts\0",
+			expected: {
+				tests: [
+					"tests/server/inert-preview.test.ts",
+					"tests/server/viewer-comment-reply.test.ts",
+					"tests/server/viewer-earlier-pins.test.ts",
+				],
+				browser: [...reviewSpecs, "tests/browser/inert-preview.spec.ts"],
+				packed: true,
+			},
+		},
+		{
+			change: "drafts and a geometry spec",
+			diff: `M\0src/browser/viewer-draft.ts\0M\0${geometrySpec}\0`,
+			expected: {
+				tests: ["tests/server/inert-preview.test.ts", "tests/server/viewer-draft.test.ts"],
+				browser: [...editingSpecs, ...sessionSpecs, "tests/browser/inert-preview.spec.ts", geometrySpec],
+				packed: true,
+			},
+		},
 		{
 			change: "viewer comment controls",
 			diff: "M\0src/server/viewer-comments-view.ts\0",
@@ -710,12 +746,12 @@ describe("staged browser runs", () => {
 		{
 			change: "a shared viewer style",
 			diff: "M\0src/server/review-view.css\0",
-			expected: { smoke: [formSpec], full: sessionSpecs },
+			expected: { smoke: formSpecs, full: sessionSpecs },
 		},
 		{
 			change: "a shared style and the form tests",
 			diff: `M\0src/server/review-view.css\0M\0${formSpec}\0`,
-			expected: { smoke: [], full: reviewSpecs },
+			expected: { smoke: formSpecs.slice(1), full: [formSpec, ...sessionSpecs] },
 		},
 		{
 			change: "a form test alone",
@@ -730,7 +766,7 @@ describe("staged browser runs", () => {
 		{
 			change: "the form terminal",
 			diff: "M\0tests/browser/private-review-form-terminal.ts\0",
-			expected: { smoke: [], full: [formSpec, sessionSpecs[0]] },
+			expected: { smoke: [], full: [...formSpecs, sessionSpecs[0]] },
 		},
 		{
 			change: "the browser harness",

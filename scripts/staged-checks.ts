@@ -9,7 +9,9 @@ interface Checks {
 // Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
 const reviewCommand = "tests/browser/private-review-command.spec.ts";
 const reviewLifecycle = "tests/browser/private-review-lifecycle.spec.ts";
-const formSpecs = ["tests/browser/private-review-form.spec.ts"];
+const editingSpecs = ["tests/browser/private-review-form.spec.ts", "tests/browser/private-review-earlier.spec.ts"];
+const reviewFocus = "tests/browser/private-review-focus.spec.ts";
+const formSpecs = [...editingSpecs, reviewFocus, "tests/browser/private-review-geometry.spec.ts"];
 const reviewForm = [...formSpecs, reviewLifecycle];
 const reviewSpecs = [...reviewForm, reviewCommand];
 const reviewSessions = [reviewLifecycle, reviewCommand];
@@ -55,7 +57,14 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["tests/browser/private-review-terminal.ts", reviewSpecs],
 	["tests/browser/private-review-fixture.ts", reviewSpecs],
 	["tests/browser/private-review-form-terminal.ts", reviewForm],
+	["tests/browser/private-review-form-fixture.ts", formSpecs],
 	["tests/browser/private-review-command-terminal.ts", [reviewCommand]],
+]);
+
+const draftSpecs = [...editingSpecs, ...reviewSessions];
+const reviewScriptSpecs: ReadonlyMap<string, readonly string[]> = new Map([
+	["src/browser/viewer-autosave.ts", draftSpecs],
+	["src/browser/viewer-draft.ts", draftSpecs],
 ]);
 
 const pickingTests = [
@@ -271,7 +280,7 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		if (reviewScript) {
 			packed = true;
 			tests.add("tests/server/inert-preview.test.ts");
-			for (const spec of reviewSpecs) {
+			for (const spec of reviewScriptSpecs.get(path) ?? reviewSpecs) {
 				browser.add(spec);
 			}
 			browser.add("tests/browser/inert-preview.spec.ts");
