@@ -22,7 +22,7 @@ import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
 import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
-import { closeViewerCommand } from "./artefact-viewer-command.ts";
+import { viewerCommand } from "./artefact-viewer-command.ts";
 import { AppDataRemovalAuthorityUnavailableError, AppDataRemovalCancelledError } from "./authoring-runtime.ts";
 import type {
 	AppDataBackupPresentation,
@@ -535,16 +535,20 @@ export function registerArtefactConfigurationCommand(
 	) => Promise<boolean>,
 	presentAppDataGrant: AppDataGrantApprovalPresenter | undefined,
 	admitCaptureCleanup: (ctx: ReadonlyDeep<ExtensionCommandContext>) => AdmittedCaptureCleanup,
-	admitViewerClose: PiAuthoringRuntime["admitViewerClose"],
+	admitViewerCommand: PiAuthoringRuntime["admitViewerCommand"],
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Close a preview or gallery with /artefacts close (TUI only). Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Choose a published artefact to view or comment on with /artefacts open (TUI only). Close a preview or gallery with /artefacts close (TUI only). Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); clean up retired draft COPY captures: /artefacts cleanup capture <JSON copyOperationId> (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
+			if (text === "open" || text.startsWith("open ")) {
+				await viewerCommand("open", text.slice(4).trim(), ctx, () => admitViewerCommand(ctx));
+				return;
+			}
 			if (text === "close" || text.startsWith("close ")) {
-				await closeViewerCommand(text.slice(5).trim(), ctx, () => admitViewerClose(ctx));
+				await viewerCommand("close", text.slice(5).trim(), ctx, () => admitViewerCommand(ctx));
 				return;
 			}
 			if (text === "gallery" || text.startsWith("gallery ")) {

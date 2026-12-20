@@ -48,7 +48,9 @@ import type { AuthoringReadContext } from "./authoring-service.ts";
 import type { GalleryPage, GalleryQuery } from "./gallery-reads.ts";
 
 const STATIC_PREVIEW_LAUNCH_TIMEOUT_MS = 5000;
-type StaticPreviewLauncher = (url: string, signal: Readonly<AbortSignal>, requireCurrent: () => void) => Promise<void>;
+export type StaticPreviewSender = (url: string, requireCurrent: () => void) => { readonly completion: Promise<void> };
+type PrepareLaunch = (signal: Readonly<AbortSignal>) => StaticPreviewSender | Promise<StaticPreviewSender>;
+type StaticPreviewTransfer = (signal: Readonly<AbortSignal>, send: () => Promise<void>) => Promise<void>;
 type StaticPreviewLaunchScheduler = (expire: () => void, milliseconds: number) => () => void;
 type StaticPreviewLaunchResult = "opened" | "cancelled" | Readonly<Error>;
 
@@ -70,8 +72,8 @@ export interface StaticPreviewDependencies {
 	readonly startGallery?: (scope: Scope, read: GalleryRead, isRequestActive?: () => boolean) => Promise<StaticViewer>;
 	readonly viewerId: () => string;
 	readonly reader?: (root: StoreRoot, scope: LockScope) => CheckedPublishedReader;
-	/** A deferred launcher must recheck admission synchronously immediately before transferring the URL. */
-	readonly launch?: StaticPreviewLauncher;
+	/** Transfer the URL synchronously in the returned function. Pi waits for completion outside the binding lock. */
+	readonly prepareLaunch?: PrepareLaunch;
 	readonly scheduleLaunchTimeout?: StaticPreviewLaunchScheduler;
 	readonly scheduleCloseRetry?: (retry: () => Promise<void>, milliseconds: number) => void;
 }
@@ -84,11 +86,12 @@ export class StaticPreviewLaunchTimeoutError extends Error {
 }
 
 async function launchStaticPreview(
-	launch: StaticPreviewLauncher,
+	prepareLaunch: PrepareLaunch,
 	url: string,
 	startup: Readonly<AbortSignal>,
 	requireCurrent: () => void,
 	schedule: StaticPreviewLaunchScheduler,
+	withTransfer?: StaticPreviewTransfer,
 ): Promise<StaticPreviewLaunchResult> {
 	if (startup.aborted) {
 		return "cancelled";
@@ -107,17 +110,24 @@ async function launchStaticPreview(
 	};
 	startup.addEventListener("abort", cancel, { once: true });
 	try {
-		const handoff = (() => {
-			try {
-				return launch(url, opener.signal, requireCurrent);
-			} catch (error) {
-				return Promise.reject(errorCause(error));
-			}
-		})();
+		const sendUrl = (send: StaticPreviewSender) => {
+			const transfer = () => {
+				opener.signal.throwIfAborted();
+				requireCurrent();
+				return send(url, requireCurrent).completion;
+			};
+			return withTransfer === undefined ? transfer() : withTransfer(opener.signal, transfer);
+		};
 		const completion = Promise.try(async (): Promise<StaticPreviewLaunchResult> => {
-			// Race the original promise to preserve rejections already queued before cancellation.
-			const waits = opener.signal.aborted ? [interruption.promise, handoff] : [handoff, interruption.promise];
 			try {
+				const prepared = prepareLaunch(opener.signal);
+				const send = typeof prepared === "function" ? prepared : await Promise.race([prepared, interruption.promise]);
+				if (typeof send !== "function") {
+					return send;
+				}
+				const handoff = sendUrl(send);
+				// Race the original promise to preserve rejections already queued before cancellation.
+				const waits = opener.signal.aborted ? [interruption.promise, handoff] : [handoff, interruption.promise];
 				return (await Promise.race(waits)) ?? "opened";
 			} catch (error) {
 				return errorCause(error);
@@ -335,6 +345,7 @@ export class StaticPreviews {
 			readonly admissionSignal: Readonly<AbortSignal>;
 			readonly requireAdmission: () => void;
 			readonly requireSelection: (binding: BindingSnapshot) => void;
+			readonly withTransfer?: StaticPreviewTransfer;
 			readonly readPreviousSource?: ReadPreviousSource;
 			readonly readGallery: (
 				query: GalleryQuery,
@@ -420,13 +431,14 @@ export class StaticPreviews {
 						let launch: OpenReceipt["launch"] = "not-requested";
 						if (input.launch) {
 							launch = "failed";
-							if (dependencies.launch !== undefined) {
+							if (dependencies.prepareLaunch !== undefined) {
 								const handoff = await launchStaticPreview(
-									dependencies.launch,
+									dependencies.prepareLaunch,
 									url,
 									startupSignal,
 									requireCurrent,
 									this.#scheduleLaunchTimeout,
+									context.withTransfer,
 								);
 								if (handoff === "opened") {
 									launch = "opened";

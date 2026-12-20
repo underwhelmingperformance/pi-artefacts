@@ -165,7 +165,7 @@ export function registerNativePiAuthoring(
 			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
-			return runtime.admitViewerClose(ctx);
+			return runtime.admitViewerCommand(ctx);
 		},
 	);
 	const staticPreview = options.composition?.staticPreview;

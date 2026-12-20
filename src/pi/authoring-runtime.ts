@@ -3,6 +3,7 @@ import { clearTimeout, setTimeout } from "node:timers";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import pMap from "p-map";
 import type { ReadonlyDeep } from "type-fest";
 
 import type {
@@ -31,6 +32,7 @@ import { loadOfflineLibraries } from "../offline-libraries/catalogue.ts";
 import {
 	AuthoringAdmissionError,
 	AuthoringCallCancelledError,
+	AuthoringReadMissingError,
 	AuthoringService,
 } from "../service/authoring-service.ts";
 import type { AuthoringContext, AuthoringOptions } from "../service/authoring-service.ts";
@@ -45,7 +47,7 @@ import type {
 } from "../service/static-previews.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
-import { DEFAULT_PUBLICATION_OPERATION_LIMITS } from "../storage/publication-namespace.ts";
+import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../storage/publication-namespace.ts";
 import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
@@ -84,6 +86,11 @@ export interface AdmittedGalleryLaunch {
 	readonly accept: (result: GalleryLaunchResult) => void;
 	/** Awaits the owned drain attempt; cleanup failures are reported by the listener owner. */
 	readonly revoke: () => Promise<void>;
+}
+
+interface ViewerChoice {
+	readonly selection: BindingSnapshot;
+	readonly requireOrigin: () => void;
 }
 
 export interface AuthoringClient {
@@ -364,6 +371,10 @@ export class PiAuthoringRuntime {
 	}
 
 	connect(value: unknown): AuthoringClient {
+		return this.#connect(value);
+	}
+
+	#connect(value: unknown, choice?: ViewerChoice): AuthoringClient {
 		if (!this.#selection.ready || this.#lifetime.signal.aborted || !this.#service) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
@@ -391,6 +402,9 @@ export class PiAuthoringRuntime {
 				{
 					signal,
 					admissionSignal: admitted.signal,
+					...(choice === undefined
+						? {}
+						: { withTransfer: (opener, send) => this.#transferViewer(choice, connected, opener, send) }),
 					bindings: admitted.bindings,
 					requireAdmission: admitted.requireAdmission,
 					readPreviousSource: async (ref, setResponseGuard, viewerSignal) => {
@@ -474,7 +488,30 @@ export class PiAuthoringRuntime {
 			if (dependencies === undefined) {
 				throw new InputValidationError("Static viewing is unavailable in this host");
 			}
-			return openPreview(input, admitted, dependencies, mode);
+			if (choice === undefined) {
+				return openPreview(input, admitted, dependencies, mode);
+			}
+			return openPreview(
+				input,
+				{
+					...admitted,
+					requireAdmission: () => {
+						admitted.requireAdmission();
+						choice.requireOrigin();
+					},
+					bindings: async (scope) => {
+						const bindings = await service.bindings({ ...admitted, signal: scope.signal ?? admitted.signal });
+						choice.requireOrigin();
+						const current = bindings.find((binding) => binding.id === choice.selection.id);
+						if (!isDeepStrictEqual(current, choice.selection)) {
+							throw new AuthoringAdmissionError("stale_runtime");
+						}
+						return bindings;
+					},
+				},
+				dependencies,
+				mode,
+			);
 		};
 		const admitGalleryLaunch: AuthoringClient["admitGalleryLaunch"] = (scope, options, isOriginActive) => {
 			const input = staticOpenInput({ target: { kind: "gallery", scope }, viewer: "static", launch: true });
@@ -484,7 +521,7 @@ export class PiAuthoringRuntime {
 			return {
 				launch: async () => {
 					requireAdmission();
-					if (dependencies?.launch === undefined || dependencies.startGallery === undefined) {
+					if (dependencies?.prepareLaunch === undefined || dependencies.startGallery === undefined) {
 						return "unavailable";
 					}
 					owned ||= openPreview(input, admitted, dependencies, "handoff");
@@ -560,7 +597,41 @@ export class PiAuthoringRuntime {
 		};
 	}
 
-	admitViewerClose(ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>) {
+	async #transferViewer(
+		choice: ViewerChoice,
+		origin: PiRegistryBranch,
+		signal: Readonly<AbortSignal>,
+		send: () => Promise<void>,
+	): Promise<void> {
+		const root = await this.#root;
+		const namespace = new PublicationNamespace(
+			root,
+			this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
+		);
+		const { completion } = await root.run(
+			(scope) =>
+				namespace.withCommittedBindingAdvances(
+					choice.selection,
+					scope,
+					(advances) => {
+						choice.requireOrigin();
+						if (advances.some((advance) => this.#available(advance, origin, origin))) {
+							throw new AuthoringAdmissionError("stale_runtime");
+						}
+						// Observe an early helper failure, but release the writer lock before waiting for exit.
+						return { completion: Promise.allSettled([send()]) };
+					},
+					choice.requireOrigin,
+				),
+			signal,
+		);
+		const [handoff] = await completion;
+		if (handoff.status === "rejected") {
+			throw errorCause(handoff.reason);
+		}
+	}
+
+	admitViewerCommand(ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>) {
 		const { ui, signal: caller } = ctx;
 		const host = this.#ctx.signal;
 		const { requireOrigin, signal } = this.#nativeCommandOrigin(
@@ -568,9 +639,53 @@ export class PiAuthoringRuntime {
 			() => ctx.mode === "tui" && ctx.hasUI && ctx.ui === ui && ctx.signal === caller && this.#ctx.signal === host,
 		);
 		requireOrigin();
+		const listPublished = async () => {
+			const service = this.#service;
+			if (service === undefined) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const bindings = await service.bindings(this.#context("artefact-viewer-command", signal));
+			return bindings.flatMap((binding) =>
+				binding.selectedVersion === undefined ? [] : [{ binding, ref: binding.selectedVersion }],
+			);
+		};
+		let snapshot: ReturnType<typeof listPublished> | undefined = void 0;
 		return {
 			signal,
 			requireOrigin,
+			published: async (offset: number, limit: number) => {
+				requireOrigin();
+				snapshot ??= listPublished();
+				const published = await snapshot;
+				const root = await this.#root;
+				return root.run(async (scope) => {
+					requireOrigin();
+					const entries = await pMap(
+						published.slice(offset, offset + limit),
+						async ({ binding, ref }) => {
+							requireOrigin();
+							const version = await root.publications(scope).version(ref);
+							if (version === undefined) {
+								throw new AuthoringReadMissingError("selected-version");
+							}
+							return { binding, title: version.title, version: ref.version };
+						},
+						{ concurrency: 1 },
+					);
+					return { entries, more: offset + limit < published.length };
+				}, signal);
+			},
+			open: (selection: BindingSnapshot): StaticViewerOpen | undefined => {
+				requireOrigin();
+				if (this.#composition.staticPreview?.prepareLaunch === undefined) {
+					return void 0;
+				}
+				const client = this.#connect("artefact-viewer-command", { selection, requireOrigin });
+				return client.admitPreview(
+					{ target: { kind: "binding", bindingId: selection.id }, viewer: "static", launch: true },
+					{ signal },
+				);
+			},
 			viewers: () => this.#previews.viewers(),
 			close: (viewer: OpenViewer) => {
 				requireOrigin();

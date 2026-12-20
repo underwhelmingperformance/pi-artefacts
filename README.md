@@ -852,13 +852,18 @@ gallery from the current session context after a transition that revoked the URL
 
 ## Inert exact-version preview
 
-In interactive Pi, open the static viewer for a binding to see its selected published version. When the limited preview
-is available, choose **Whole artefact** to comment on the version. If the preview has selectable elements, choose **Pick
-element** to pin a comment to a point. Open disclosures before picking and scroll the preview to reach offscreen
-targets. Click or tap an element, or use Tab to move and Enter to select. Escape cancels picking without discarding
-comment text. The composer shows the published title, version and selected target. Add is unavailable while picking;
-choosing a target keeps any text already entered. Switching modes or reloading the preview frame clears an unsubmitted
-element pin but keeps the comment text. Choose **Pick element** again before adding that comment.
+When Pi is idle, type `/artefacts open` in the terminal. Use the arrow keys and Enter to choose a published artefact on
+the current branch. Each row shows the title, version and last eight characters of the binding ID. Use **Next page** or
+**Previous page** to browse five bindings at a time. Press Escape to cancel. Pi opens the selected version in your usual
+browser. The command keeps the viewer URL out of the conversation.
+
+When the limited preview is available, choose **Whole artefact** to comment on the version. If the preview has
+selectable elements, choose **Pick element** to pin a comment to a point. Open disclosures before picking and scroll the
+preview to reach offscreen targets. Click or tap an element, or use Tab to move and Enter to select. Escape cancels
+picking without discarding comment text. The composer shows the published title, version and selected target. Add is
+unavailable while picking; choosing a target keeps any text already entered. Switching modes or reloading the preview
+frame clears an unsubmitted element pin but keeps the comment text. Choose **Pick element** again before adding that
+comment.
 
 To quote a passage, select text in the preview and choose **Comment on selection**. The selection can span paragraphs
 and formatting changes. Open collapsed sections before selecting across them. Check the quotation above the editor
@@ -979,11 +984,26 @@ workspace paths and symlink aliases into the workspace. It invokes the first eli
 only the verified `PATH` directories up to that match. On macOS, the helper gets a fixed system `PATH`. Both helpers
 start in `/` and receive only `PATH` and selected desktop session variables. There is no shell, `xdg-open` fallback or
 opener setting. `opened` means the helper exited successfully, not that a browser is ready or has loaded the page. The
-package does not own the desktop browser. Embedded hosts using `registerNativePiAuthoring` still have no default opener
-and may supply `composition.staticPreview.launch(url, signal, requireCurrent)` without replacing the native viewers. A
-launcher that defers transfer must check the abort signal and call `requireCurrent()` synchronously immediately before
-transferring the URL. Admission can become stale without aborting the signal. If the check throws, reject the launch
-with that error without sending the URL.
+package does not own the desktop browser.
+
+Embedded hosts using `registerNativePiAuthoring` have no default opener. Supply
+`composition.staticPreview.prepareLaunch(signal)` to use the native viewers with your own opener. Resolve the desktop
+helper during preparation and return a function that sends the URL synchronously. Preparation can return a promise. Pi
+checks admission before calling the function. For `/artefacts open`, Pi also checks the selected binding under the
+publication lock and releases the lock before waiting for `completion`.
+
+```ts
+async function prepareLaunch(signal) {
+  const helper = await findHelper(signal);
+  return (url, requireCurrent) => {
+    requireCurrent();
+    return { completion: helper.send(url, signal) };
+  };
+}
+```
+
+If setup can change the session synchronously, call `requireCurrent()` again immediately before sending the URL. If the
+check throws, propagate the error. The `completion` promise resolves when the opener succeeds and rejects on failure.
 
 The package sends the private URL to its launch bootstrap through a pipe, not through Node's spawn arguments or
 environment. The bootstrap directly executes the selected helper with the URL as a command-line argument, which may be

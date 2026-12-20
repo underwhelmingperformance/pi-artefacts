@@ -7,7 +7,12 @@ import { debuglog } from "node:util";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { DesktopHandoffError, handoffDesktopUrl, handoffPrivateReviewUrl } from "./pi/desktop-url-handoff.ts";
+import {
+	DesktopHandoffError,
+	handoffDesktopUrl,
+	handoffPrivateReviewUrl,
+	prepareDesktopPreview,
+} from "./pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "./pi/desktop-url-handoff.ts";
 import { registerNativePiAuthoring, ViewerCleanupError } from "./pi/native-authoring.ts";
 import { bindPrivateReviewPresenter } from "./pi/private-review-commands.ts";
@@ -36,8 +41,6 @@ export function createStandaloneArtefacts(
 		pi.on("session_start", (_event, ctx) => {
 			workspace = ctx.cwd;
 		});
-		const open: LocalApprovalHost["open"] = (url, signal, requireCurrent) =>
-			handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent);
 		const approvalHost: LocalApprovalHost = {
 			open: (url, signal, requireCurrent) =>
 				handoffDesktopUrl(url, signal, handoff, workspace, requireCurrent, () => {
@@ -69,7 +72,9 @@ export function createStandaloneArtefacts(
 			...(getAgentDir === undefined ? {} : { getAgentDir }),
 			...(storeOptions === undefined ? {} : { storeOptions }),
 			composition: {
-				staticPreview: { launch: open },
+				staticPreview: {
+					prepareLaunch: (signal) => prepareDesktopPreview(signal, handoff, workspace),
+				},
 				appDataRemoval: {
 					onDiagnostic: () => {
 						writeDiagnostic("Application data removal reported an internal diagnostic.");

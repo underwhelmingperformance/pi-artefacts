@@ -28,8 +28,7 @@ const previewSpecs = [
 	"tests/browser/source-position-relocation.spec.ts",
 ];
 const appDataSpecs = ["tests/browser/app-data-grant.spec.ts", "tests/browser/standalone-removal.spec.ts"];
-const configurationSpecs = ["tests/browser/gallery.spec.ts", ...appDataSpecs];
-const nativeAuthoringSpecs = [...configurationSpecs, reviewCommand];
+const nativeAuthoringSpecs = ["tests/browser/gallery.spec.ts", ...appDataSpecs, reviewCommand];
 
 const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/extension.ts", ["tests/browser/standalone-removal.spec.ts", reviewCommand]],
@@ -52,7 +51,8 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/node-inert-preview.ts", [...previewSpecs, "tests/browser/gallery.spec.ts"]],
 	["src/pi/app-data.ts", appDataSpecs],
 	["src/pi/artefact-gallery-command.ts", ["tests/browser/gallery.spec.ts"]],
-	["src/pi/artefact-configuration-command.ts", configurationSpecs],
+	["src/pi/artefact-configuration-command.ts", nativeAuthoringSpecs],
+	["src/pi/artefact-viewer-command.ts", [reviewCommand]],
 	["src/pi/native-authoring.ts", nativeAuthoringSpecs],
 	["src/pi/native-review-draft-command.ts", reviewSessions],
 	["src/pi/native-viewer-review.ts", reviewSpecs],

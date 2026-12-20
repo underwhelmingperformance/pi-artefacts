@@ -5,7 +5,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
-import { handoffDesktopUrl } from "../../src/pi/desktop-url-handoff.ts";
+import { prepareDesktopPreview } from "../../src/pi/desktop-url-handoff.ts";
 import { nativeViewerStart } from "../../src/pi/native-viewer-review.ts";
 import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import { standaloneWorkspaceId } from "../../src/pi/standalone-workspace.ts";
@@ -29,7 +29,7 @@ await runReviewTerminal((pi, { handoff, agentDir, writeDiagnostic }) => {
 			nativeReview: { pointIo: nodePiSavedPointIo },
 			staticPreview: {
 				viewerId: randomUUID,
-				launch: (url, signal, requireCurrent) => handoffDesktopUrl(url, signal, handoff, context?.cwd, requireCurrent),
+				prepareLaunch: (signal) => prepareDesktopPreview(signal, handoff, context?.cwd),
 				start: nativeViewerStart(
 					() => context,
 					() => lifecycle.current(),

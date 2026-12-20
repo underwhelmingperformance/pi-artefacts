@@ -274,6 +274,16 @@ async function run(register: ReviewRegistration): Promise<void> {
 		await mode.init();
 		const { sessionManager } = fixture.runtime.session;
 		let selection = phase === "resume" ? undefined : await reviewTarget(fixture, phase);
+		if (phase === "initial") {
+			const viewerPrompt = async () => {
+				await terminal.frame((frame) => frame.includes("Private review · v1"));
+				const opened = terminal.frame((frame) => frame.includes("Sent the artefact to your browser."));
+				reply("choose-artefact", true);
+				await opened;
+				reply("preview-ready", true);
+			};
+			void viewerPrompt();
+		}
 		if (phase === "resume") {
 			const leaf = sessionManager.getLeafEntry();
 			assert.ok(leaf?.type === "custom" && leaf.customType === "fixture-review-sibling");

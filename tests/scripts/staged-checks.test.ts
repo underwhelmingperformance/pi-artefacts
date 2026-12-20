@@ -297,6 +297,7 @@ describe("staged checks", () => {
 			{ module: "private-review-commands", browser: sessionSpecs },
 			{ module: "native-review-draft-command", browser: sessionSpecs },
 			{ module: "native-viewer-review", browser: reviewSpecs },
+			{ module: "artefact-viewer-command", browser: [commandSpec] },
 			{ module: "unknown-review-bridge", browser: "all" },
 		].map(({ module, browser }) => ({
 			change: module,
@@ -511,7 +512,7 @@ describe("staged checks", () => {
 		{
 			change: "the Pi configuration command",
 			diff: "M\0src/pi/artefact-configuration-command.ts\0",
-			expected: { tests: configurationTests, browser: configurationSpecs, packed: false },
+			expected: { tests: configurationTests, browser: [...configurationSpecs, commandSpec], packed: false },
 		},
 		{
 			change: "the application data backup and its storage",

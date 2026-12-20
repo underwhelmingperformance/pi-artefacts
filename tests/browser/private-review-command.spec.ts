@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
 
-import { closeReview, launchReviewTerminal, openPreview, pairPreview } from "./private-review-fixture.ts";
+import { closeReview, launchReviewTerminal, pairPreview } from "./private-review-fixture.ts";
 
 const launchPi = launchReviewTerminal.bind(undefined, new URL("private-review-command-terminal.ts", import.meta.url));
 
@@ -116,7 +116,13 @@ async function saveDraft(page: ReviewPage, terminal: Readonly<Terminal>, args: s
 }
 
 async function addPins(page: ReviewPage, terminal: Readonly<Terminal>): Promise<void> {
-	await openPreview(page, terminal);
+	terminal.command("/artefacts open");
+	expect(await terminal.reply("choose-artefact")).toBe(true);
+	terminal.send("\r");
+	const url = await terminal.reply("opened");
+	assert.ok(typeof url === "string");
+	expect(await terminal.reply("preview-ready")).toBe(true);
+	await page.goto(url);
 	const pick = page.getByRole("button", { name: "Pick element", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);

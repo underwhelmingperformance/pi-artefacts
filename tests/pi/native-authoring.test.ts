@@ -22,7 +22,7 @@ import { dataFields } from "../../src/domain/input-errors.ts";
 import { createStandaloneArtefacts } from "../../src/extension.ts";
 import { galleryCommand } from "../../src/pi/artefact-gallery-command.ts";
 import type { GalleryLaunchResult } from "../../src/pi/authoring-runtime.ts";
-import { handoffDesktopUrl } from "../../src/pi/desktop-url-handoff.ts";
+import { prepareDesktopPreview } from "../../src/pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
@@ -73,9 +73,9 @@ async function galleryLaunchRefusalFixture(withOpener: boolean) {
 				},
 				...(withOpener
 					? {
-							launch: (url: string) => {
+							prepareLaunch: () => (url) => {
 								launches.push(url);
-								return Promise.reject(new Error(`Opener refused ${url}`));
+								return { completion: Promise.reject(new Error(`Opener refused ${url}`)) };
 							},
 						}
 					: {}),
@@ -271,9 +271,9 @@ async function pendingGalleryStartupFixture() {
 		create: { catalogueTextReadIo: { openRead: payload.openRead } },
 		composition: {
 			staticPreview: {
-				launch: (url, signal) => {
+				prepareLaunch: (signal) => (url) => {
 					handoff.resolve({ url, signal });
-					return finishOpener.promise;
+					return { completion: finishOpener.promise };
 				},
 				scheduleLaunchTimeout: (expire) => {
 					deadline.resolve(expire);
@@ -655,6 +655,339 @@ describe("native Pi authoring", () => {
 			operations: [operation],
 			errors: [],
 		});
+		unsubscribe();
+	});
+
+	it("keeps /artefacts open pages stable across publication and opens the chosen version for private comments", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const launches: string[] = [];
+		const { host, roots, ui, unsubscribe } = await fixture({
+			persistent: true,
+			composition: {
+				nativeReview: { pointIo: nodePiSavedPointIo },
+				staticPreview: {
+					prepareLaunch: () => (url) => {
+						launches.push(url);
+						return { completion: Promise.resolve() };
+					},
+				},
+			},
+			viewerCommentTiming: { monotonicNow: () => 0, scheduleExpiry: () => () => {} },
+		});
+		const { session } = host.runtime;
+		session.sessionManager.appendMessage({ role: "user", content: "Open the tracker", timestamp: 1 });
+		const { client, binding, version } = await publishForInspection(host);
+		const { binding: unpublished } = await client.create(
+			{ format: "html", title: "Unpublished", description: "", feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const references = await pMap(
+			Array.from({ length: 5 }, (_, index) => index),
+			() => client.attach({ mode: "reference", ref: version.ref, feedback: "pi" }, { operationId: newOperationId() }),
+			{ concurrency: 1 },
+		);
+		await client.publish(
+			{
+				bindingId: binding.id,
+				expectedBindingGeneration: binding.generation,
+				base_version: version.ref.version,
+				title: "Updated\n\u202Etracker",
+				versionDescription: "Later version",
+				source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "Updated details" } }] },
+			},
+			{ operationId: newOperationId() },
+		);
+		const file = session.sessionManager.getSessionFile();
+		assert.ok(file !== undefined);
+		const other = await fixture({
+			storageRoot: lastRoot(roots).path,
+			initialManager: () => SessionManager.open(file),
+		});
+		other.host.controls.persistentAppendFailure = new Error("Leave the publication unrecorded");
+		const before = structuredClone(session.sessionManager.getEntries());
+		const pages: string[][] = [];
+		const navigate = [
+			async () => {
+				const { registry } = await publishGalleryDispatch(
+					other.host.active().connect("artefact-tool"),
+					unpublished,
+					"First",
+				);
+				expect(registry).toStrictEqual({ status: "pending", recordId: registry.recordId, reason: "append-failed" });
+				return "Next page";
+			},
+			() => "Previous page",
+			() => "Next page",
+			(choices: readonly string[]) => choices[0],
+		];
+		const notices = await observeTui(session, ui, (_title, options) => {
+			pages.push(options);
+			const choose = navigate.shift();
+			assert.ok(choose);
+			return Promise.resolve(choose(options));
+		});
+		await session.prompt("/artefacts open");
+		const first = [
+			`1. Updated tracker · v2 · ${binding.id.slice(-8)}`,
+			...references
+				.slice(0, 4)
+				.map(({ binding: ref }, index) => `${index + 2}. Local tracker · v1 · ${ref.id.slice(-8)}`),
+			"Next page",
+		];
+		const second = [`6. Local tracker · v1 · ${references[4]?.binding.id.slice(-8)}`, "Previous page"];
+		expect({ pages, notices, entries: session.sessionManager.getEntries() }).toStrictEqual({
+			pages: [first, second, first, second],
+			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+			entries: before,
+		});
+		const [url] = launches;
+		assert.ok(url !== undefined);
+		const response = await fetchLoopback(url);
+		const source = await response.text();
+		expect({
+			launches,
+			comments: source.includes(">Comments</summary>"),
+			original: source.includes(">Version 1</span>"),
+		}).toStrictEqual({
+			launches: [url],
+			comments: true,
+			original: true,
+		});
+		other.unsubscribe();
+		unsubscribe();
+	});
+
+	it.each([
+		{
+			change: "cancellation",
+			choose: () => Promise.resolve(void 0),
+			beforeTransfer: () => {},
+			events: ["choose"],
+			failures: [],
+		},
+		{
+			change: "publication during selection",
+			choose: async (options: readonly string[], publish: () => Promise<unknown>) => {
+				await publish();
+				return options[0];
+			},
+			beforeTransfer: () => {},
+			events: ["choose", "pending", "same leaf"],
+			failures: [],
+		},
+		{
+			change: "a late branch change",
+			choose: (options: readonly string[]) => Promise.resolve(options[0]),
+			beforeTransfer: (advance: () => void) => {
+				advance();
+			},
+			events: ["choose", "launch"],
+			failures: [],
+		},
+		{
+			change: "opener failure",
+			choose: (options: readonly string[]) => Promise.resolve(options[0]),
+			beforeTransfer: () => {},
+			events: ["choose", "launch", "transfer"],
+			failures: [{ message: "Could not open the artefact in your browser.", type: "error" }],
+		},
+	])(
+		"does not retain an /artefacts open viewer after $change",
+		async ({ choose, beforeTransfer, events, failures }) => {
+			const launches: string[] = [];
+			const observed: string[] = [];
+			const { host, ui, unsubscribe } = await fixture({
+				composition: {
+					staticPreview: {
+						prepareLaunch: () => (url, requireCurrent) => {
+							launches.push(url);
+							observed.push("launch");
+							beforeTransfer(() => {
+								session.sessionManager.appendCustomEntry("advance");
+							});
+							requireCurrent();
+							observed.push("transfer");
+							return { completion: Promise.reject(new Error(`Failed to launch ${url}`)) };
+						},
+					},
+				},
+			});
+			const { session } = host.runtime;
+			const { client, binding } = await publishForInspection(host);
+			const notices = await observeTui(session, ui, (_title, options) => {
+				observed.push("choose");
+				return choose(options, async () => {
+					const leaf = session.sessionManager.getLeafId();
+					host.controls.persistentAppendFailure = new Error("Keep the committed publication unrecorded");
+					const { registry } = await publishGalleryDispatch(client, binding, "Superseded");
+					observed.push(registry.status);
+					assert.equal(session.sessionManager.getLeafId(), leaf);
+					observed.push("same leaf");
+				});
+			});
+			await session.prompt("/artefacts open");
+			await session.prompt("/artefacts close");
+			expect({ observed, notices }).toStrictEqual({
+				observed: events,
+				notices: [...failures, { message: "No viewers available to close.", type: "info" }],
+			});
+			await Promise.all(launches.map((url) => expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError)));
+			unsubscribe();
+		},
+	);
+
+	it.each([
+		{
+			phase: "listing",
+			version: 2,
+			events: ["start v2", "launch"],
+			expectedNotices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+		},
+		{ phase: "selection", version: 1, events: [], expectedNotices: [] },
+		{ phase: "startup", version: 1, events: ["start v1"], expectedNotices: [] },
+		{ phase: "lookup", version: 1, events: ["start v1"], expectedNotices: [] },
+		{ phase: "handoff", version: 1, events: ["start v1", "launch"], expectedNotices: [] },
+	] as const)(
+		"checks unrecorded publications from another Pi runtime during /artefacts open $phase",
+		async ({ phase, version, events, expectedNotices }) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const observed: string[] = [];
+			const { host, roots, ui, unsubscribe } = await fixture({
+				persistent: true,
+				composition: {
+					staticPreview: {
+						start: async (ref, reader) => {
+							observed.push(`start v${ref.version}`);
+							await advance.startup?.();
+							return startNodeInertPreview(ref, reader);
+						},
+						prepareLaunch: async () => {
+							await advance.lookup?.();
+							return () => {
+								observed.push("launch");
+								return { completion: Promise.resolve(advance.handoff?.()) };
+							};
+						},
+					},
+				},
+			});
+			const { session } = host.runtime;
+			session.sessionManager.appendMessage({ role: "user", content: "Open the tracker", timestamp: 1 });
+			const { binding } = await publishForInspection(host);
+			const file = session.sessionManager.getSessionFile();
+			assert.ok(file !== undefined);
+			const other = await fixture({
+				storageRoot: lastRoot(roots).path,
+				initialManager: () => SessionManager.open(file),
+			});
+			other.host.controls.persistentAppendFailure = new Error("Leave the publication unrecorded");
+			const transcript = await readFile(file, "utf8");
+			const advance: Partial<Record<typeof phase, () => Promise<void>>> = {
+				[phase]: async () => {
+					const { registry } = await publishGalleryDispatch(
+						other.host.active().connect("artefact-tool"),
+						binding,
+						"Next",
+					);
+					expect(registry).toStrictEqual({ status: "pending", recordId: registry.recordId, reason: "append-failed" });
+					await expect(readFile(file, "utf8")).resolves.toBe(transcript);
+				},
+			};
+			const pages: string[][] = [];
+			const notices = await observeTui(session, ui, async (_title, options) => {
+				pages.push(options);
+				await advance.selection?.();
+				return options[0];
+			});
+			await advance.listing?.();
+			await session.prompt("/artefacts open");
+			expect({ pages, observed, notices }).toStrictEqual({
+				pages: [[`1. Local tracker · v${version} · ${binding.id.slice(-8)}`]],
+				observed: events,
+				notices: expectedNotices,
+			});
+			other.unsubscribe();
+			unsubscribe();
+		},
+	);
+
+	it("checks the /artefacts open binding after desktop lookup and before transferring the URL", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const lookup = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<boolean>();
+		const events: string[] = [];
+		const handoff: DesktopHandoffDependencies = {
+			platform: "linux",
+			nodeExecutable: "/host/bin/node",
+			bootstrapPath: () => "/package/dist/node/pi/desktop-url-exec.js",
+			childProcessDebugEnabled: () => false,
+			environment: () => ({ PATH: "/host/bin" }),
+			realpath: (path) => Promise.resolve(path),
+			isDirectory: (path) => Promise.resolve(path === "/host/bin"),
+			isExecutableFile: () => {
+				events.push("lookup");
+				lookup.resolve();
+				return resume.promise;
+			},
+			spawn: () => {
+				const stdin = new PassThrough();
+				stdin.on("data", () => {
+					events.push("transfer");
+				});
+				const child = Object.assign(new ChildProcess(), { stdin });
+				queueMicrotask(() => {
+					child.emit("exit", 0);
+				});
+				return child;
+			},
+		};
+		const host = await nativeHost({
+			persistent: true,
+			register: (pi, _lifecycle, paths) => createStandaloneArtefacts(handoff, () => paths.agentDir)(pi),
+		});
+		const { session } = host.runtime;
+		session.sessionManager.appendMessage({ role: "user", content: "Open the tracker", timestamp: 1 });
+		const { binding } = await publishForInspection(host);
+		const file = session.sessionManager.getSessionFile();
+		assert.ok(file !== undefined);
+		const other = await nativeHost({
+			storageRoot: join(host.directory, "agent", "artefacts"),
+			workspaceId: join(host.directory, "work"),
+			initialManager: () => SessionManager.open(file),
+		});
+		other.controls.persistentAppendFailure = new Error("Leave the publication unrecorded");
+		const notices = await observeTui(
+			session,
+			() => session.extensionRunner.getUIContext(),
+			(_title, options) => Promise.resolve(options[0]),
+		);
+		const opening = session.prompt("/artefacts open");
+		try {
+			await expect(Promise.race([lookup.promise.then(() => "lookup"), opening])).resolves.toBe("lookup");
+			const { registry } = await publishGalleryDispatch(other.active().connect("artefact-tool"), binding, "Next");
+			expect(registry).toStrictEqual({ status: "pending", recordId: registry.recordId, reason: "append-failed" });
+		} finally {
+			resume.resolve(true);
+			await opening;
+		}
+		expect({ events, notices }).toStrictEqual({ events: ["lookup"], notices: [] });
+		await session.prompt("/artefacts open");
+		expect({ events, notices }).toStrictEqual({
+			events: ["lookup", "lookup", "transfer"],
+			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+		});
+	});
+
+	it("reports an empty branch and rejects /artefacts open arguments locally", async () => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const notices = await observeTui(session, ui);
+		await session.prompt("/artefacts open");
+		await session.prompt("/artefacts open {}");
+		expect(notices).toStrictEqual([
+			{ message: "No published artefacts on this branch.", type: "info" },
+			{ message: "Use /artefacts open to choose a published artefact.", type: "error" },
+		]);
 		unsubscribe();
 	});
 
@@ -1359,9 +1692,9 @@ describe("native Pi authoring", () => {
 						started.push(gallery.url);
 						return gallery;
 					},
-					launch: (url) => {
+					prepareLaunch: () => (url) => {
 						launched.push(url);
-						return Promise.resolve();
+						return { completion: Promise.resolve() };
 					},
 				},
 			},
@@ -1541,9 +1874,9 @@ describe("native Pi authoring", () => {
 							},
 						};
 					},
-					launch: (url) => {
+					prepareLaunch: () => (url) => {
 						launched.push(url);
-						return Promise.resolve();
+						return { completion: Promise.resolve() };
 					},
 				},
 			},
@@ -1886,8 +2219,7 @@ describe("native Pi authoring", () => {
 									},
 								};
 							},
-							launch: (url, signal, requireCurrent) =>
-								handoffDesktopUrl(url, signal, handoff, paths.cwd, requireCurrent),
+							prepareLaunch: (signal) => prepareDesktopPreview(signal, handoff, paths.cwd),
 						},
 					},
 				}),
@@ -2082,10 +2414,10 @@ describe("native Pi authoring", () => {
 								},
 							};
 						},
-						launch: (url, _signal, requireCurrent) => {
+						prepareLaunch: () => (url, requireCurrent) => {
 							requireCurrent();
 							launches.push(url);
-							return Promise.resolve();
+							return { completion: Promise.resolve() };
 						},
 					},
 				},
@@ -2260,8 +2592,7 @@ describe("native Pi authoring", () => {
 									},
 								};
 							},
-							launch: (url, signal, requireCurrent) =>
-								handoffDesktopUrl(url, signal, handoff, paths.cwd, requireCurrent),
+							prepareLaunch: (signal) => prepareDesktopPreview(signal, handoff, paths.cwd),
 							scheduleLaunchTimeout: () => () => {},
 						},
 					},
@@ -2484,9 +2815,9 @@ describe("native Pi authoring", () => {
 		const { host, ui, events, unsubscribe } = await fixture({
 			composition: {
 				staticPreview: {
-					launch: (url, signal) => {
+					prepareLaunch: (signal) => (url) => {
 						entered.resolve({ url, signal });
-						return finish.promise;
+						return { completion: finish.promise };
 					},
 				},
 			},
@@ -2606,7 +2937,7 @@ describe("native Pi authoring", () => {
 							scopes.push(scope);
 							return startNodeGallery(scope, read);
 						},
-						launch: () => Promise.resolve(),
+						prepareLaunch: () => () => ({ completion: Promise.resolve() }),
 					},
 				},
 			});
@@ -2758,9 +3089,9 @@ describe("native Pi authoring", () => {
 								calls.push("drained");
 							},
 						}),
-					launch: () => {
+					prepareLaunch: () => () => {
 						calls.push("launch");
-						return Promise.resolve();
+						return { completion: Promise.resolve() };
 					},
 				},
 			},
@@ -2821,9 +3152,9 @@ describe("native Pi authoring", () => {
 		const { host, events, unsubscribe } = await fixture({
 			composition: {
 				staticPreview: {
-					launch: (url, signal) => {
+					prepareLaunch: (signal) => (url) => {
 						launches.push({ url, aborted: signal.aborted });
-						return Promise.resolve();
+						return { completion: Promise.resolve() };
 					},
 				},
 			},

@@ -360,9 +360,9 @@ describe("native static open", () => {
 		const deadline = launchDeadline();
 		const { host, client, published } = await fixture({
 			scheduleLaunchTimeout: deadline.schedule,
-			launch: (url) => {
+			prepareLaunch: () => (url) => {
 				urls.push(url);
-				return launch();
+				return { completion: launch() };
 			},
 		});
 		const receipt = await client.open({
@@ -387,9 +387,9 @@ describe("native static open", () => {
 		const deadline = launchDeadline();
 		const { client, host, published } = await fixture({
 			scheduleLaunchTimeout: deadline.schedule,
-			launch: (url: string, signal: Readonly<AbortSignal>) => {
+			prepareLaunch: (signal) => (url) => {
 				invoked.resolve({ url, signal });
-				return opener.promise;
+				return { completion: opener.promise };
 			},
 		});
 		const pending = client.open({
@@ -441,9 +441,9 @@ describe("native static open", () => {
 		const deadline = launchDeadline();
 		const { client, published } = await fixture({
 			scheduleLaunchTimeout: deadline.schedule,
-			launch: (url) => {
+			prepareLaunch: () => (url) => {
 				urls.push(url);
-				return Promise.resolve();
+				return { completion: Promise.resolve() };
 			},
 		});
 		const receipt = await client.open({
@@ -521,9 +521,9 @@ describe("native static open", () => {
 				await release.promise;
 				return listener.value;
 			},
-			launch: (url) => {
+			prepareLaunch: () => (url) => {
 				launches.push(url);
-				return Promise.resolve();
+				return { completion: Promise.resolve() };
 			},
 		});
 		const pending = client.open({
@@ -786,7 +786,7 @@ describe("native static open", () => {
 							return Promise.resolve();
 						},
 					}),
-				launch: (location, _signal, requireCurrent) => {
+				prepareLaunch: () => (location, requireCurrent) => {
 					const actions = {
 						append: () => {
 							manager.appendCustomEntry("Ordinary gallery branch append", {});
@@ -799,7 +799,7 @@ describe("native static open", () => {
 					for (const step of steps) {
 						actions[step]();
 					}
-					return Promise.resolve();
+					return { completion: Promise.resolve() };
 				},
 			});
 			const manager = host.runtime.session.sessionManager;
@@ -825,10 +825,10 @@ describe("native static open", () => {
 		const transfers: string[] = [];
 		const { host, client } = await fixture({
 			startGallery: startNodeGallery,
-			launch: (url, _signal, requireCurrent) => {
+			prepareLaunch: () => (url, requireCurrent) => {
 				requireCurrent();
 				transfers.push(url);
-				return Promise.reject(failure);
+				return { completion: Promise.reject(failure) };
 			},
 		});
 		const receipt = await client.open({
@@ -857,7 +857,7 @@ describe("native static open", () => {
 				manager.appendCustomEntry("Ordinary gallery branch append", {});
 				return gallery;
 			},
-			launch: () => assert.fail("No-launch open called the opener"),
+			prepareLaunch: () => assert.fail("No-launch open called the opener"),
 		});
 		const manager = host.runtime.session.sessionManager;
 		const leaf = manager.getLeafId();
@@ -935,10 +935,10 @@ describe("native static open", () => {
 							return Promise.resolve({ origin, close: () => Promise.resolve() });
 						},
 					}),
-				launch: (url, _signal, requireCurrent) => {
+				prepareLaunch: () => (url, requireCurrent) => {
 					requireCurrent();
 					launched.push(url);
-					return Promise.resolve();
+					return { completion: Promise.resolve() };
 				},
 			});
 			const launch = await openGallery(client);
@@ -1079,9 +1079,9 @@ describe("native static open", () => {
 		const error = new Error("Host opener failed");
 		const reason = new Error("Caller cancelled after the opener failed");
 		const { host, client, published } = await fixture({
-			launch: () => {
+			prepareLaunch: () => () => {
 				entered.resolve();
-				return opener.promise;
+				return { completion: opener.promise };
 			},
 		});
 		const pending = client.open(
@@ -1107,10 +1107,10 @@ describe("native static open", () => {
 			const urls: string[] = [];
 			const { client, published, roots } = await fixture({
 				scheduleLaunchTimeout: launchDeadline().schedule,
-				launch: async (url) => {
+				prepareLaunch: () => (url) => {
 					urls.push(url);
 					entered.resolve();
-					await release.promise;
+					return { completion: release.promise };
 				},
 			});
 			const pending = client.open({
@@ -1220,9 +1220,9 @@ async function verifyPreviousSourceAdmission(mode: "idle" | "run") {
 					},
 				});
 			},
-			launch: (_url, _signal, requireCurrent) => {
+			prepareLaunch: () => (_url, requireCurrent) => {
 				requireCurrent();
-				return Promise.resolve();
+				return { completion: Promise.resolve() };
 			},
 		},
 		undefined,
@@ -1366,9 +1366,9 @@ async function verifyPendingLaunchCancellation(mode: "caller" | "shutdown" | "ru
 				},
 			};
 		},
-		launch: (url: string, signal: Readonly<AbortSignal>) => {
+		prepareLaunch: (signal) => (url) => {
 			invoked.resolve({ url, signal });
-			return opener.promise;
+			return { completion: opener.promise };
 		},
 	});
 	const root = roots.at(-1);
@@ -1610,9 +1610,9 @@ async function openWithReadinessAppend(kind: "ordinary" | "registry") {
 			listener.value = await startNodeInertPreview(ref, reader);
 			return listener.value;
 		},
-		launch: (url) => {
+		prepareLaunch: () => (url) => {
 			launches.push(url);
-			return Promise.resolve();
+			return { completion: Promise.resolve() };
 		},
 		viewerId: () => {
 			if (kind === "registry") {

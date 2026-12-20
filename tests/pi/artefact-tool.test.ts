@@ -1299,10 +1299,10 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 						},
 					};
 				},
-				launch: (url, _signal, requireCurrent) => {
+				prepareLaunch: () => (url, requireCurrent) => {
 					requireCurrent();
 					launches.push(url);
-					return Promise.resolve();
+					return { completion: Promise.resolve() };
 				},
 				viewerId: () => "staged-gallery",
 			},

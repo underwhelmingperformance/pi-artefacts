@@ -25,9 +25,9 @@ for (const layout of [
 					getAgentDir: () => paths.agentDir,
 					composition: {
 						staticPreview: {
-							launch: (url) => {
+							prepareLaunch: () => (url) => {
 								launched.push(url);
-								return Promise.resolve();
+								return { completion: Promise.resolve() };
 							},
 						},
 					},
