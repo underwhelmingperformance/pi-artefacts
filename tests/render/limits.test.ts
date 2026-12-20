@@ -1,11 +1,46 @@
 import { describe, expect, it } from "vitest";
 
-import { RENDER_LIMITS } from "../../src/render/bounds.ts";
+import { Diagnostics, RENDER_LIMITS } from "../../src/render/bounds.ts";
 import { renderDocument } from "../../src/render/document.ts";
+import { renderHtml } from "../../src/render/html.ts";
+import { RenderResources } from "../../src/render/resources.ts";
 import { RenderError } from "../../src/render/types.ts";
 import { elements, htmlElement, resources } from "./fixtures.ts";
 
 describe("renderer admission and bounds", () => {
+	it.each([
+		{ source: "<br><br>", astNodes: 6 },
+		{ source: "<!--a--><!--b-->", astNodes: 6 },
+		{ source: "<template></template>", astNodes: 6 },
+		{ source: "<div><div>", astDepth: 3 },
+		{ source: "<template><template>", astDepth: 5 },
+		{ source: "a<br>b<br>", astNodes: 8 },
+		{ source: "<table>x</table>", astNodes: 6 },
+	])("stops parsing before a later diagnostic when $source exceeds the AST budget", ({ source, ...limits }) => {
+		const budget = { ...RENDER_LIMITS, ...limits };
+		const diagnostics = new Diagnostics(budget);
+		const html = `<!doctype html><body>${source}<p id=a id=b>`;
+		expect(() => renderHtml(html, new RenderResources({}), diagnostics, budget)).toThrow(
+			new RenderError("limit", "Document AST exceeds the node or depth limit"),
+		);
+		expect(diagnostics.items).toStrictEqual([]);
+	});
+
+	it.each([
+		{
+			description: "adjacent text and whitespace",
+			body: "a ".repeat(RENDER_LIMITS.astNodes),
+			astNodes: 6,
+			astDepth: 3,
+		},
+		{ description: "reparented formatting elements", body: "<b><div></b>", astNodes: 8, astDepth: 4 },
+	])("accepts $description at the AST limit", async ({ body, astNodes, astDepth }) => {
+		const source = `<!doctype html><body>${body}`;
+		await expect(
+			renderDocument({ format: "html", title: "", source, resources, limits: { astNodes, astDepth } }),
+		).resolves.toStrictEqual({ html: source, requiredResources: [], diagnostics: [], omittedDiagnostics: 0 });
+	});
+
 	it.each([
 		{
 			format: "html",

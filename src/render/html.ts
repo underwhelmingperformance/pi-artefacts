@@ -20,6 +20,65 @@ class ResourceHtmlParser extends Parser<DefaultTreeAdapterMap> {
 	};
 }
 
+function boundedTreeAdapter(limits: RenderLimits): typeof defaultTreeAdapter {
+	type Parent = ReadonlyDeep<DefaultTreeAdapterTypes.ParentNode>;
+	const budget = new AstBudget(limits);
+	const initialParents = new WeakMap<ReadonlyDeep<DefaultTreeAdapterTypes.Node>, Parent>();
+
+	function visitChild(parent: Parent, child?: ReadonlyDeep<DefaultTreeAdapterTypes.Node>): void {
+		let depth = 0;
+		let node: Parent | undefined = parent;
+		while (node !== undefined && depth <= limits.astDepth) {
+			depth += 1;
+			// Template content has no parent pointer and parse5 creates it before attaching the template.
+			node = ("parentNode" in node ? node.parentNode : undefined) ?? initialParents.get(node);
+		}
+		budget.visit(depth);
+		if (child !== undefined) {
+			initialParents.set(child, parent);
+		}
+	}
+
+	return {
+		...defaultTreeAdapter,
+		createDocument() {
+			budget.visit(0);
+			return defaultTreeAdapter.createDocument();
+		},
+		setDocumentType(document, name, publicId, systemId) {
+			budget.visit(1);
+			defaultTreeAdapter.setDocumentType(document, name, publicId, systemId);
+		},
+		onElementCreated(element, { intendedParent }) {
+			visitChild(intendedParent, element);
+		},
+		setTemplateContent(template, content) {
+			visitChild(template, content);
+			defaultTreeAdapter.setTemplateContent(template, content);
+		},
+		appendChild(parent, child) {
+			if (defaultTreeAdapter.isCommentNode(child) && !initialParents.has(child)) {
+				visitChild(parent, child);
+			}
+			defaultTreeAdapter.appendChild(parent, child);
+		},
+		insertText(parent, text) {
+			const before = parent.childNodes.length;
+			defaultTreeAdapter.insertText(parent, text);
+			if (parent.childNodes.length > before) {
+				visitChild(parent);
+			}
+		},
+		insertTextBefore(parent, text, reference) {
+			const before = parent.childNodes.length;
+			defaultTreeAdapter.insertTextBefore(parent, text, reference);
+			if (parent.childNodes.length > before) {
+				visitChild(parent);
+			}
+		},
+	};
+}
+
 function checkHtmlTreeBounds(root: ReadonlyDeep<DefaultTreeAdapterTypes.Node>, limits: RenderLimits): void {
 	const budget = new AstBudget(limits);
 	const pending = [{ node: root, depth: 0 }];
@@ -47,6 +106,7 @@ export function renderHtml(
 	limits: RenderLimits,
 ): string {
 	const parser = new ResourceHtmlParser({
+		treeAdapter: boundedTreeAdapter(limits),
 		sourceCodeLocationInfo: true,
 		onParseError(error) {
 			diagnostics.add({ code: "html-parse", message: error.code, line: error.startLine, column: error.startCol });
@@ -54,6 +114,7 @@ export function renderHtml(
 	});
 	parser.tokenizer.write(source, true);
 	const { document } = parser;
+	// HTML error recovery can move nodes after the adapter checks their initial depth.
 	checkHtmlTreeBounds(document, limits);
 	const edits: { start: number; end: number; value: string }[] = [];
 	let bytes = Buffer.byteLength(source, "utf8");
