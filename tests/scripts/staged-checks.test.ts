@@ -16,6 +16,11 @@ const following = "tests/browser/following.spec.ts";
 const interactivePreview = "tests/browser/interactive-preview.spec.ts";
 const interactiveView = "tests/browser/interactive-view.spec.ts";
 const interactiveTest = "tests/server/interactive-preview.test.ts";
+const managedCheck = "tests/browser/managed-check.spec.ts";
+const captureSpecs = ["tests/browser/capture-preview.spec.ts", managedCheck];
+const checkPreview = "tests/server/check-preview.test.ts";
+const checkImages = "tests/server/node-check-images.test.ts";
+const previewChecks = "tests/service/preview-checks.test.ts";
 const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
@@ -668,6 +673,21 @@ describe("staged checks", () => {
 			diff: `A\0${path}\0`,
 			expected: { tests, browser: [interactivePreview], packed },
 		})),
+		...[
+			{ path: "server/capture-preview", tests: [checkPreview], browser: captureSpecs },
+			{ path: "server/check-preview", tests: [checkPreview, checkImages], browser: captureSpecs },
+			{ path: "server/node-check-images", tests: [checkPreview, checkImages], browser: [managedCheck] },
+			{ path: "server/node-preview-checks", tests: [checkPreview], browser: [managedCheck] },
+			{
+				path: "service/preview-checks",
+				tests: [previewChecks, checkPreview, "tests/pi/authoring-runtime-open.test.ts"],
+				browser: [managedCheck],
+			},
+		].map(({ path, tests, browser }) => ({
+			change: path,
+			diff: `M\0src/${path}.ts\0`,
+			expected: { tests, browser, packed: false },
+		})),
 		{
 			change: "shared viewer DOM controls",
 			diff: "M\0src/browser/viewer-dom.ts\0",
@@ -838,6 +858,9 @@ describe("staged checks", () => {
 				...viewerTests,
 				"tests/browser/reading-position.test.ts",
 				interactiveTest,
+				checkPreview,
+				checkImages,
+				previewChecks,
 				"tests/render/document.test.ts",
 				"tests/render/publication.test.ts",
 				"tests/domain/review-text.test.ts",

@@ -2,10 +2,13 @@ import { types } from "node:util";
 
 import { decodeWireFiles } from "../api/wire-files.ts";
 import { answerInput } from "../domain/answer-input.ts";
+import { CHECK_VIEWPORTS } from "../domain/check-viewports.ts";
 import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
 import { arrayValues, dataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
+import { referenceRef } from "../domain/retained-reference.ts";
 import { REVIEW_COMMENT_MAXIMUM_UNITS, reviewPlainComment } from "../domain/review-journal.ts";
+import { RENDER_LIMITS } from "../render/bounds.ts";
 import { RECOVERY_CURSOR_LIMIT, RECOVERY_PAGE_LIMIT } from "../service/recovery-page.ts";
 import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 
@@ -165,6 +168,7 @@ const versionTarget = object({ kind: literal("version"), ref });
 const contentTarget = union(bindingTarget, versionTarget);
 const openTarget = union(bindingTarget, versionTarget, object({ kind: literal("gallery"), scope: catalogueScope }));
 const versionNumber: Schema = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
+const scroll: Schema = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const limitBytes: Schema = { type: "integer", minimum: 0, maximum: DEFAULT_FILE_INPUT_LIMITS.versionBytes };
 const paths = fileArray(filePath);
 const version = object(
@@ -259,6 +263,7 @@ export const artefactToolParameters = {
 				"checkout",
 				"publish",
 				"answer",
+				"check",
 				"read",
 				"open",
 				"bindings",
@@ -274,6 +279,7 @@ export const artefactToolParameters = {
 			title: text,
 			description: text,
 			ref,
+			scroll,
 			artefactId: id("artefact"),
 			mode: literal("reference", "copy"),
 			bindingId: id("binding"),
@@ -297,6 +303,7 @@ export const artefactToolParameters = {
 			"title",
 			"description",
 			"ref",
+			"scroll",
 			"artefactId",
 			"mode",
 			"bindingId",
@@ -367,6 +374,7 @@ export const artefactToolParameters = {
 			["base_version", "title", "app_data", "operation_id"],
 		),
 		object({ action: literal("answer"), ...answerFields, operation_id: operationId }, ["operation_id"]),
+		object({ action: literal("check"), ref, scroll }, ["scroll"]),
 		object({ action: literal("open"), target: openTarget, viewer: literal("static"), launch: literal(true, false) }, [
 			"launch",
 		]),
@@ -424,6 +432,63 @@ const galleryOpenReceipt = union(
 		instruction: literal(...galleryInstructions),
 	}),
 );
+const viewport = union(
+	...CHECK_VIEWPORTS.map(({ width, height }) => object({ width: literal(width), height: literal(height) })),
+);
+const scheme = literal("light", "dark");
+const shot = object({
+	viewport,
+	scheme,
+	image: object({
+		mediaType: literal("image/png"),
+		bytes: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+		sha256,
+		path: { type: "string", minLength: 1, maxLength: 65_536 },
+	}),
+});
+const diagnostic = object(
+	{
+		kind: literal(
+			"console-error",
+			"console-warning",
+			"blocked-load",
+			"overflow",
+			"load-timeout",
+			"measurement-failed",
+			"bridge-missing",
+		),
+		message: { type: "string", maxLength: RENDER_LIMITS.diagnosticBytes },
+		viewport,
+		scheme,
+	},
+	["viewport", "scheme"],
+);
+const measuredHeight = object({
+	width: literal(...CHECK_VIEWPORTS.map(({ width }) => width)),
+	height: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+});
+const shotCount = CHECK_VIEWPORTS.length * scheme.enum.length;
+export const checkGuidance = `Use check with a published ref and an optional non-negative integer scroll offset in CSS pixels. Reports include up to ${shotCount} local PNG paths and ${RENDER_LIMITS.diagnostics} diagnostics of up to ${RENDER_LIMITS.diagnosticBytes} UTF-8 bytes each.`;
+function checkEvidence(status: "complete" | "incomplete") {
+	return object({
+		status: literal(status),
+		ref,
+		shots: { type: "array", items: shot, minItems: status === "complete" ? shotCount : 0, maxItems: shotCount },
+		heights: {
+			type: "array",
+			items: measuredHeight,
+			minItems: status === "complete" ? CHECK_VIEWPORTS.length : 0,
+			maxItems: CHECK_VIEWPORTS.length,
+		},
+		diagnostics: { type: "array", items: diagnostic, maxItems: RENDER_LIMITS.diagnostics },
+		omittedDiagnostics: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+	});
+}
+const checkReport = union(
+	object({ status: literal("unavailable"), ref, reason: text }),
+	checkEvidence("complete"),
+	checkEvidence("incomplete"),
+);
 export const artefactToolOutputSchema = {
 	$id: "urn:pi-artefacts:tool:authoring-output:v1",
 	...union(
@@ -436,6 +501,7 @@ export const artefactToolOutputSchema = {
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("versions"), value: versionItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("publish"), value: publicationReceipt }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("answer"), value: replyReceipt }),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("check"), value: checkReport }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("read"), value: readSnapshot }),
 		object({
 			schemaVersion: literal(1),
@@ -555,6 +621,9 @@ export function validateArtefactToolInput(value: unknown) {
 			case "checkout": {
 				return { ...value, ref: { ...value.ref } };
 			}
+			case "check": {
+				return { ...value, ref: referenceRef(value.ref) };
+			}
 			case "open": {
 				const { target } = value;
 				return { ...value, target: target.kind === "version" ? { ...target, ref: { ...target.ref } } : { ...target } };
@@ -606,6 +675,18 @@ export function validateArtefactToolOutput(output: unknown): asserts output is A
 		requireOutputShape(output);
 		if (output.ok && output.action === "answer") {
 			reviewPlainComment(output.value.text);
+		}
+		if (output.ok && output.action === "check" && output.value.status !== "unavailable") {
+			const { heights, shots, diagnostics } = output.value;
+			if (
+				new Set(heights.map((item) => item.width)).size !== heights.length ||
+				new Set(shots.map((item) => `${item.viewport.width}-${item.scheme}`)).size !== shots.length
+			) {
+				throw new InputValidationError("Duplicate artefact check measurements or screenshots.");
+			}
+			if (diagnostics.some(({ message }) => Buffer.byteLength(message) > RENDER_LIMITS.diagnosticBytes)) {
+				throw new InputValidationError("Artefact check diagnostic exceeds the byte limit.");
+			}
 		}
 		if (output.ok && output.action === "read" && output.value.files.length > 0) {
 			decodeWireFiles(output.value.files.map(({ info, content }) => ({ path: info.path, content })));

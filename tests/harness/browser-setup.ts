@@ -44,7 +44,7 @@ export default async function setup() {
 		platform: "node",
 		target: "node24",
 		format: "esm",
-		external: ["fs-native-extensions", "koffi"],
+		external: ["fs-native-extensions", "koffi", "playwright-core"],
 		banner: {
 			js: 'import { createRequire as requireForBundle } from "node:module"; const require = requireForBundle(import.meta.url);',
 		},

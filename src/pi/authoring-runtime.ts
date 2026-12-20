@@ -11,6 +11,8 @@ import type {
 	BindingReceipt,
 	BindingSnapshot,
 	CallOptions,
+	CheckInput,
+	ToolCheckReport,
 	OpenReceipt,
 	OperationReceipt,
 	Page,
@@ -38,6 +40,8 @@ import {
 import type { AuthoringContext, AuthoringOptions } from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
+import { PreviewChecks } from "../service/preview-checks.ts";
+import type { PreviewCheckHost } from "../service/preview-checks.ts";
 import { staticOpenInput, StaticPreviews } from "../service/static-previews.ts";
 import type {
 	OpenViewer,
@@ -45,8 +49,10 @@ import type {
 	StaticViewerOpen,
 	StaticViewerOpenMode,
 } from "../service/static-previews.ts";
-import { errorCause } from "../storage/errors.ts";
+import { ActiveUses } from "../storage/active-uses.ts";
+import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
+import { LibraryBundles } from "../storage/library-bundles.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../storage/publication-namespace.ts";
 import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
@@ -153,6 +159,7 @@ export type {
 } from "./app-data.ts";
 
 export interface PiAuthoringComposition extends PiAppDataOptions {
+	readonly checks?: PreviewCheckHost;
 	readonly staticPreview?: StaticPreviewDependencies;
 	readonly nativeReview?: { readonly pointIo: PiSavedPointIo };
 	readonly createService?: (root: StoreRoot, options: AuthoringOptions) => PiAuthoringService;
@@ -215,6 +222,7 @@ export class PiAuthoringRuntime {
 	#closing: Promise<void> | undefined;
 	#retryScheduled = false;
 	readonly #previews: StaticPreviews;
+	readonly #checks: PreviewChecks | undefined;
 	readonly #review: PiPrivateReview | undefined;
 
 	constructor(
@@ -269,6 +277,7 @@ export class PiAuthoringRuntime {
 				pointIo: composition.nativeReview.pointIo,
 			});
 		}
+		this.#checks = composition.checks === undefined ? undefined : new PreviewChecks(composition.checks);
 		this.#previews = new StaticPreviews(
 			(error) => {
 				void this.#diagnose(error);
@@ -368,6 +377,66 @@ export class PiAuthoringRuntime {
 			diagnose: (error) => this.#diagnose(error),
 		});
 		await this.#recovery.restore(branch, revision);
+	}
+
+	async check(consumer: string, input: CheckInput, caller?: Readonly<AbortSignal>): Promise<ToolCheckReport> {
+		const service = this.#service;
+		const checks = this.#checks;
+		if (!service || !checks) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const current = this.#context(
+			consumer,
+			AbortSignal.any([this.#lifetime.signal, this.#clients.signal]),
+			undefined,
+			caller,
+		);
+		current.requireAdmission();
+		try {
+			const result = await checks.run(
+				input,
+				async (signal, retain) => {
+					const root = await this.#root;
+					current.requireAdmission();
+					const uses = new ActiveUses(root);
+					const pin = uses.prepare(input.ref);
+					const close = async () => {
+						await root.run((scope) => uses.fenced(scope, (fence) => fence.release(pin)));
+					};
+					const { record } = await root.run(
+						(scope) =>
+							uses.fenced(scope, (fence) => {
+								retain({ close });
+								return fence.acquire(pin);
+							}),
+						signal,
+					);
+					const publication = await service.read(current, { target: { kind: "version", ref: record.ref } }, { signal });
+					current.requireAdmission();
+					return {
+						publication,
+						readLibraries: (id) => {
+							if (id !== record.libraryBundleId) {
+								throw new InputValidationError("Library bundle differs from the publication");
+							}
+							return root.run((scope) => new LibraryBundles(root).readExisting(id, scope), signal);
+						},
+					};
+				},
+				current.signal,
+			);
+			current.requireAdmission();
+			return result;
+		} catch (error) {
+			if (
+				current.signal.aborted &&
+				(error === current.signal.reason ||
+					(error instanceof LockCancelledError && error.wasCancelledBy(current.signal.reason)))
+			) {
+				current.requireAdmission();
+			}
+			throw error;
+		}
 	}
 
 	connect(value: unknown): AuthoringClient {
@@ -952,13 +1021,17 @@ export class PiAuthoringRuntime {
 			await this.close();
 		} catch (error) {
 			// Pi discards this session even when the shutdown handler rejects.
-			this.#retryViewerClose(25);
+			this.#retryClose(25);
 			throw error;
 		}
 	}
 
-	#retryViewerClose(delay: number): void {
-		if (this.#retryScheduled || !this.#previews.awaitingRetry) {
+	get #awaitingRetry(): boolean {
+		return this.#previews.awaitingRetry || this.#checks?.awaitingRetry === true;
+	}
+
+	#retryClose(delay: number): void {
+		if (this.#retryScheduled || !this.#awaitingRetry) {
 			return;
 		}
 		this.#retryScheduled = true;
@@ -968,11 +1041,11 @@ export class PiAuthoringRuntime {
 			try {
 				await this.close();
 			} catch (error) {
-				if (!this.#previews.awaitingRetry) {
+				if (!this.#awaitingRetry) {
 					await this.#diagnose(errorCause(error));
 					return;
 				}
-				this.#retryViewerClose(Math.min(1000, delay * 2));
+				this.#retryClose(Math.min(1000, delay * 2));
 			}
 		}, delay);
 	}
@@ -983,12 +1056,15 @@ export class PiAuthoringRuntime {
 			await Promise.all([this.#appData.drain(), this.#review?.drain()]);
 			await this.#recovery?.drain();
 			const root = await this.#root;
-			const [viewers] = await Promise.allSettled([this.#previews.drain()]);
+			const [viewers, checks] = await Promise.allSettled([this.#previews.drain(), this.#checks?.drain()]);
+			if (checks.status === "rejected") {
+				failures.push(errorCause(checks.reason));
+			}
 			if (viewers.status === "rejected") {
 				failures.push(errorCause(viewers.reason));
 			}
 			// After listener shutdown, a failed pin removal needs a free lease before another runtime can reap the pin.
-			if (!this.#previews.awaitingRetry) {
+			if (!this.#awaitingRetry) {
 				await root.close();
 			}
 		} catch (error) {

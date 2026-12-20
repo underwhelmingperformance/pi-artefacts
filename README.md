@@ -848,6 +848,23 @@ Once accepted, the URL belongs to the opening client and branch. Ordinary leaf a
 client disposal, branch replacement and runtime shutdown do. Pending reads are discarded on revocation. Reopen the
 gallery from the current session context after a transition that revoked the URL.
 
+## Check a published version
+
+Ask Pi to check the exact version after publishing a change. The `artefact` tool accepts
+`{ "action": "check", "ref": { "artefactId": "...", "version": 1 } }`. An optional `scroll` sets the vertical offset in
+CSS pixels. Use a non-negative integer. The check runs the document in a fresh headless Chromium context for each
+combination of light or dark mode and desktop (1280×800) or phone (390×844) layout. Install the matching managed browser
+with `pnpm exec playwright install chromium` in this checkout. Normal viewing requires no installation.
+
+The report gives Pi local paths to the four screenshots, their sizes and SHA-256 digests, and the greater document
+height at each width. Pi can read these files until the session closes. The report includes at most 50 diagnostics of
+1024 UTF-8 bytes each and counts omitted messages. It reports overflow, failed loads, console warnings and errors.
+Console diagnostics give source positions without copying arbitrary messages into the conversation.
+
+A complete report can still include errors in the document. An incomplete report includes the available measurements and
+screenshots. If Chromium cannot launch or the check exceeds two minutes, Pi receives an explanation. No check can use
+the private review controls or load comments.
+
 ## Exact-version preview
 
 When Pi is idle, type `/artefacts open` in the terminal. Use the arrow keys and Enter to choose a published artefact on

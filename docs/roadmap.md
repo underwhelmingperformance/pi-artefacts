@@ -46,8 +46,8 @@ features. Each milestone can include several independently testable commits.
    comment on the receiving branch. The viewer displays replies in pages, newest first.
 10. **Interactive artefacts** (in progress). The native viewer offers **Run** for the selected version with its offline
     libraries. It reports HTML diagnostics and checks browser support before loading authored scripts. **Follow**
-    preserves the reading position across revisions and keeps the last successful preview on failure. Report runtime
-    diagnostics and capture light and dark screenshots at 1280×800 and 390×844.
+    preserves the reading position across revisions and keeps the last successful preview on failure. The Pi tool
+    reports runtime diagnostics and captures light and dark screenshots at 1280×800 and 390×844.
 11. **Application documents**. Support local reads, edits, revision conflicts, backup and authorised deletion.
     Demonstrate separate page and agent permissions across navigation and restart.
 12. **Library, cleanup and export**. Search and browse by origin, inspect usage and preview removals before

@@ -48,7 +48,8 @@
 		"fs-native-extensions": "1.5.3",
 		"koffi": "3.3.7",
 		"p-map": "7.1.1",
-		"parse5": "8.1.0"
+		"parse5": "8.1.0",
+		"playwright-core": "1.65.0"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-coding-agent": "1.10.0",

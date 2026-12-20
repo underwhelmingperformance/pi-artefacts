@@ -47,7 +47,7 @@ describe("artefact tool Anthropic request", () => {
 					state.definition = definition;
 				},
 			},
-			{ resolve: unexpectedExecution, answer: unexpectedExecution },
+			{ resolve: unexpectedExecution, answer: unexpectedExecution, check: unexpectedExecution },
 		);
 		const { definition } = state;
 		assert.ok(definition !== undefined);
@@ -132,6 +132,7 @@ describe("artefact tool Anthropic request", () => {
 				"query",
 				"ref",
 				"scope",
+				"scroll",
 				"source",
 				"status",
 				"target",
@@ -146,6 +147,7 @@ describe("artefact tool Anthropic request", () => {
 			appData: properties.get("app_data"),
 			artefactId: properties.get("artefactId"),
 			scope: properties.get("scope"),
+			scroll: properties.get("scroll"),
 			query: properties.get("query"),
 			cursor: properties.get("cursor"),
 			limit: properties.get("limit"),
@@ -159,6 +161,7 @@ describe("artefact tool Anthropic request", () => {
 					"checkout",
 					"publish",
 					"answer",
+					"check",
 					"read",
 					"open",
 					"bindings",
@@ -176,6 +179,7 @@ describe("artefact tool Anthropic request", () => {
 				pattern: "^artefact_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
 			},
 			scope: { enum: ["session", "workspace", "global"] },
+			scroll: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
 			query: { type: "string", maxLength: 1024 },
 			cursor: { type: "string", maxLength: 1024 },
 			limit: { type: "integer", minimum: 1, maximum: 100 },

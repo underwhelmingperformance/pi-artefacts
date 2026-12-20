@@ -72,6 +72,32 @@ const version = {
 	files: [{ path: "index.html", mediaType: "text/html", bytes: 0, sha256: "c".repeat(64) }],
 };
 const publication = { ...receipt, version };
+const desktop = { width: 1280, height: 800 };
+const mobile = { width: 390, height: 844 };
+const image = { mediaType: "image/png", bytes: 512, sha256: "d".repeat(64), path: "/store/check.png" };
+const shot = { viewport: desktop, scheme: "dark", image };
+const diagnostic = { kind: "console-error", message: "Error", viewport: mobile, scheme: "light" };
+const partial = {
+	status: "incomplete",
+	ref: version.ref,
+	shots: [shot],
+	diagnostics: [diagnostic],
+	omittedDiagnostics: 1,
+	heights: [desktop],
+};
+const complete = {
+	...partial,
+	status: "complete",
+	shots: [desktop, mobile].flatMap((viewport) =>
+		["light", "dark"].map((scheme) => ({
+			viewport,
+			scheme,
+			image: { ...image, path: `/store/${viewport.width}-${scheme}.png` },
+		})),
+	),
+	heights: [desktop, { width: 390, height: 1700 }],
+};
+const unavailable = { status: "unavailable", ref: version.ref, reason: "No browser installed." };
 const read = { version, files: [{ info: version.files[0], content: { kind: "utf8", text: "" } }], truncated: false };
 const opened = {
 	viewerId: "viewer",
@@ -144,6 +170,25 @@ describe("artefact tool portable schemas", () => {
 		}).toThrow(InputValidationError);
 	});
 
+	it.each([
+		{ ...partial, shots: [shot, shot] },
+		{ ...partial, heights: [desktop, desktop] },
+		{ ...partial, diagnostics: [{ ...diagnostic, message: "😀".repeat(257) }] },
+	])("rejects duplicate check evidence or excessive UTF-8 diagnostic text %#", (value) => {
+		expect(() => {
+			validateArtefactToolOutput({ schemaVersion: 1, ok: true, action: "check", value });
+		}).toThrow(InputValidationError);
+	});
+
+	it("limits a check report to 50 diagnostics", () => {
+		const value = { ...partial, diagnostics: Array.from({ length: 51 }, () => diagnostic) };
+		const output = { schemaVersion: 1, ok: true, action: "check", value };
+		expect(check(artefactToolOutputSchema, output)).toBe(false);
+		expect(() => {
+			validateArtefactToolOutput(output);
+		}).toThrow(InputLimitError);
+	});
+
 	it("detaches the validated version from the caller's input", () => {
 		const ref = { artefactId, version: 1 };
 		const input = validateArtefactToolInput({ action: "read", target: { kind: "version", ref } });
@@ -182,6 +227,9 @@ describe("artefact tool portable schemas", () => {
 		{ action: "attach", ref: { artefactId, version: 1 }, mode: "reference" },
 		{ action: "attach", ref: { artefactId, version: 1 }, mode: "copy", operation_id: operationId },
 		{ action: "checkout", bindingId, expectedBindingGeneration: generation, ref: { artefactId, version: 2 } },
+		{ action: "check", ref: version.ref },
+		{ action: "check", ref: version.ref, scroll: 0 },
+		{ action: "check", ref: version.ref, scroll: Number.MAX_SAFE_INTEGER },
 		answer,
 		{ ...answer, text: "😀".repeat(8192), operation_id: operationId },
 		{ action: "versions", artefactId },
@@ -232,6 +280,12 @@ describe("artefact tool portable schemas", () => {
 
 	it.each([
 		{ action: "answer", ...recipient },
+		{ action: "check" },
+		{ action: "check", ref: { artefactId, version: 0 } },
+		{ action: "check", ref: version.ref, operation_id: operationId },
+		{ action: "check", ref: version.ref, scroll: -1 },
+		{ action: "check", ref: version.ref, scroll: 0.5 },
+		{ action: "check", ref: version.ref, scroll: Number.MAX_SAFE_INTEGER + 1 },
 		{ ...answer, batchId: bindingId },
 		{ ...answer, annotationId: recipient.batchId },
 		{ ...answer, bindingId },
@@ -313,6 +367,7 @@ describe("artefact tool portable schemas", () => {
 
 	it.each([
 		{ schemaVersion: 1, ok: true, action: "answer", value: reply },
+		...[complete, partial, unavailable].map((value) => ({ schemaVersion: 1, ok: true, action: "check", value })),
 		{ schemaVersion: 1, ok: true, action: "create", value: receipt },
 		{ schemaVersion: 1, ok: true, action: "attach", value: receipt },
 		{ schemaVersion: 1, ok: true, action: "checkout", value: receipt },
@@ -362,6 +417,18 @@ describe("artefact tool portable schemas", () => {
 		{ schemaVersion: 1, ok: true, action: "answer", value: { ...reply, replyId: bindingId } },
 		{ schemaVersion: 1, ok: true, action: "answer", value: { ...reply, text: "\t" } },
 		{ schemaVersion: 1, ok: true, action: "answer", value: { ...reply, extra: true } },
+		...[
+			{ ...partial, status: "complete" },
+			{ ...partial, status: "failed" },
+			{ ...partial, omittedDiagnostics: -1 },
+			{ ...partial, diagnostics: [{ ...diagnostic, kind: "unknown" }] },
+			{ ...partial, shots: [{ ...shot, png: [1, 2] }] },
+			{ ...partial, shots: [{ ...shot, viewport: { width: 390, height: 800 } }] },
+			{ ...partial, shots: [{ ...shot, image: { ...image, assetUrl: "https://example.org" } }] },
+			{ ...partial, shots: [{ ...shot, image: { ...image, sha256: "bad" } }] },
+			{ ...partial, shots: [{ ...shot, image: { ...image, path: "" } }] },
+			{ ...unavailable, shots: [] },
+		].map((value) => ({ schemaVersion: 1, ok: true, action: "check", value })),
 		{ schemaVersion: 1, ok: true, action: "create", value: { ...receipt, extra: true } },
 		{ schemaVersion: 1, ok: true, action: "bindings", value: { items: [{ ...binding, generation: "bad" }] } },
 		{

@@ -39,13 +39,18 @@ function enforcedPolicy(): boolean {
 }
 
 async function showDocument() {
-	const status = document.querySelector("[role=status]");
+	const status = document.querySelector<HTMLElement>("[role=status]");
 	if (!status) {
 		return;
 	}
+	const refuse = (message: string) => {
+		status.dataset["refused"] = "";
+		status.textContent = message;
+	};
 	if (!enforcedPolicy()) {
-		status.textContent =
-			"Scripts remain off. This browser could not confirm network isolation. Close this preview to return to the document.";
+		refuse(
+			"Scripts remain off. This browser could not confirm network isolation. Close this preview to return to the document.",
+		);
 		return;
 	}
 	try {
@@ -62,10 +67,10 @@ async function showDocument() {
 			return;
 		}
 	} catch {
-		status.textContent = "Scripts remain off. Could not read this version. Close this preview and try again.";
+		refuse("Scripts remain off. Could not read this version. Close this preview and try again.");
 		return;
 	}
-	status.textContent = "Scripts remain off. This version is no longer available.";
+	refuse("Scripts remain off. This version is no longer available.");
 }
 
 document.addEventListener(

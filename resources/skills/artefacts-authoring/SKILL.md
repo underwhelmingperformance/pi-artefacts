@@ -73,6 +73,17 @@ For paged actions, follow `value.nextCursor` with the same query until absent. I
 restart without it. Inspect the structured `error.code`, `retryable` and any `operationId` on failure. An error or
 cancellation does not prove that no content committed; inspect the operation before attempting a replacement.
 
+## Check a published version
+
+Use `action: "check"` with the exact published `ref` to inspect a revision. The check runs the document in a managed
+browser with the same isolation requirements as **Run**. Inspect each local PNG path with Pi's read tool during this
+session. Compare light and dark layouts at 1280×800 and 390×844. To inspect a lower section, repeat the check with
+`scroll` set to a non-negative integer offset in CSS pixels.
+
+Read the diagnostics even when the status is `complete`. The report includes at most 50 messages of up to 1024 UTF-8
+bytes each and counts omissions. A status of `incomplete` means some evidence is missing. If the browser is
+`unavailable`, report the reason and do not claim visual verification.
+
 ## Answer feedback
 
 When the user sends feedback to Pi, use `action: "answer"` to reply to one comment. Copy `batchId` from the feedback

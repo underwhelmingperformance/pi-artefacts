@@ -26,10 +26,12 @@ import type {
 } from "../../src/server/inert-preview.ts";
 import { listenNodeLoopback, startNodeGallery, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../../src/service/authoring-service.ts";
+import type { PreviewCheckHost } from "../../src/service/preview-checks.ts";
 import { StaticPreviewLaunchTimeoutError } from "../../src/service/static-previews.ts";
 import type { StaticPreviewDependencies } from "../../src/service/static-previews.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
-import { LeaseClosedError, LockCancelledError } from "../../src/storage/errors.ts";
+import type { ActiveUseRecord } from "../../src/storage/active-uses.ts";
+import { LeaseClosedError, LockCancelledError, LockTimeoutError } from "../../src/storage/errors.ts";
 import { probeFilesystem } from "../../src/storage/filesystem.ts";
 import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
@@ -85,6 +87,7 @@ async function fixture(
 	dependencies: Partial<StaticPreviewDependencies> = {},
 	onDiagnostic?: (error: Readonly<Error>) => void,
 	locks?: KernelLockProvider,
+	checks?: PreviewCheckHost,
 ) {
 	const roots: StoreRoot[] = [];
 	const host = await authoringRuntimeFixture({
@@ -97,6 +100,7 @@ async function fixture(
 				getAgentDir: () => paths.agentDir,
 				composition: {
 					...lifecycle.composition,
+					...(checks === undefined ? {} : { checks }),
 					staticPreview: {
 						start: startNodeInertPreview,
 						viewerId: () => "static-viewer",
@@ -1268,6 +1272,259 @@ describe("native static open", () => {
 		{ removal: "fails", pinFailure: new Error("Pin removal failed") },
 	])("retries listener closure after session replacement when pin removal $removal", verifyShutdownRetry);
 
+	const cancelled = new Error("Caller stopped the check");
+	const closeFailure = new Error("Browser close failed");
+
+	it.each([
+		{
+			closing: "succeeds",
+			firstClose: () => Promise.resolve(),
+			expected: new AuthoringCallCancelledError(cancelled),
+			attempts: [[]],
+		},
+		{
+			closing: "fails",
+			firstClose: () => Promise.reject(closeFailure),
+			expected: closeFailure,
+			attempts: [[], []],
+		},
+	])(
+		"reports the outcome of an interrupted capture when browser shutdown $closing",
+		async ({ firstClose, expected, attempts }) => {
+			const started = barrier();
+			const done = barrier();
+			const close = vi.fn<() => Promise<void>>(() => Promise.resolve()).mockImplementationOnce(firstClose);
+			const { host, published } = await fixture({}, undefined, undefined, {
+				deadline: () => ({ signal: new AbortController().signal, remaining: () => 120_000 }),
+				open: () =>
+					Promise.resolve({
+						capture: async () => {
+							started.resolve();
+							await done.promise;
+							return {};
+						},
+						close: () => {
+							done.resolve();
+							return close();
+						},
+					}),
+				save: () => Promise.reject(new Error("Unexpected save")),
+			});
+			const caller = new AbortController();
+			const runtime = host.active();
+			const check = runtime.check("static-open", { ref: published.version.ref }, caller.signal);
+			await Promise.race([started.promise, check]);
+			caller.abort(cancelled);
+			await expect(check).rejects.toStrictEqual(expected);
+			await runtime.close();
+			expect(close.mock.calls).toStrictEqual(attempts);
+		},
+	);
+
+	it("releases the lease without a cleanup retry if the check times out before pin acquisition", async () => {
+		const retries: number[] = [];
+		const failure = vi.fn<() => LockTimeoutError | undefined>();
+		const { host, published, roots } = await fixture(
+			{
+				scheduleCloseRetry: (_retry, delay) => {
+					retries.push(delay);
+				},
+			},
+			undefined,
+			referenceLocks(failure),
+			{
+				deadline: () => ({ signal: new AbortController().signal, remaining: () => 120_000 }),
+				open: () => Promise.reject(new Error("Unexpected browser open")),
+				save: () => Promise.reject(new Error("Unexpected save")),
+			},
+		);
+		const old = host.active();
+		const root = roots.at(-1);
+		assert.ok(root);
+		const timeout = new LockTimeoutError(join(root.paths.locks, "references.lock"), 100);
+		failure.mockClear().mockReturnValue(timeout);
+		try {
+			const [check] = await Promise.allSettled([old.check("static-open", { ref: published.version.ref })]);
+			const [shutdown] = await Promise.allSettled([old.shutdown()]);
+			expect({
+				check,
+				shutdown,
+				attempts: failure.mock.calls,
+				retries,
+				lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			}).toStrictEqual({
+				check: { status: "rejected", reason: timeout },
+				shutdown: { status: "fulfilled", value: undefined },
+				attempts: [[]],
+				retries: [],
+				lease: "free",
+			});
+		} finally {
+			failure.mockReset();
+			await old.close();
+		}
+	});
+
+	it("reports a check pin release failure and frees the lease for another runtime to reap the pin", async () => {
+		const retries: number[] = [];
+		const failure = vi.fn<() => Error | undefined>();
+		const { host, published, roots } = await fixture(
+			{
+				scheduleCloseRetry: (_retry, delay) => {
+					retries.push(delay);
+				},
+			},
+			undefined,
+			referenceLocks(failure),
+			{
+				deadline: () => ({ signal: new AbortController().signal, remaining: () => 120_000 }),
+				open: () =>
+					Promise.resolve({
+						capture: ({ viewport }) => Promise.resolve({ measurement: viewport, png: new Uint8Array([1]) }),
+						close: () => {
+							failure.mockReturnValue(timeout);
+							return Promise.resolve();
+						},
+					}),
+				save: () => Promise.reject(new Error("Unexpected save")),
+			},
+		);
+		const old = host.active();
+		const root = roots.at(-1);
+		assert.ok(root);
+		const timeout = new LockTimeoutError(join(root.paths.locks, "references.lock"), 100);
+		const observer = await StoreRoot.open(root.path);
+		const { ref } = published.version;
+		try {
+			await expect(old.check("static-open", { ref })).rejects.toBe(timeout);
+			await old.shutdown();
+			const reaped = await observer.run((scope) => new ActiveUses(observer).fenced(scope, (fence) => fence.reap()));
+			expect({
+				retries,
+				lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+				reaped: reaped.removed.map((pin) => pin.ref),
+			}).toStrictEqual({ retries: [], lease: "free", reaped: [ref] });
+		} finally {
+			failure.mockReset();
+			await old.close();
+			await observer.close();
+		}
+	});
+
+	it("pins check inputs through library reads, capture and a retried listener close", async () => {
+		const closing = barrier();
+		const release = barrier();
+		const failure = new Error("Listener close failed");
+		const close = vi
+			.fn<() => Promise<void>>(() => Promise.resolve())
+			.mockImplementationOnce(async () => {
+				closing.resolve();
+				await release.promise;
+				throw failure;
+			});
+		const snapshots: (readonly ActiveUseRecord[])[] = [];
+		const { host, published, roots } = await fixture({}, undefined, undefined, {
+			deadline: () => ({ signal: new AbortController().signal, remaining: () => 120_000 }),
+			open: async ({ publication, readLibraries }) => {
+				snapshots.push(await pins());
+				await readLibraries(publication.version.libraryBundleId);
+				return {
+					capture: async ({ viewport }) => {
+						snapshots.push(await pins());
+						return { measurement: viewport, png: new Uint8Array([1]) };
+					},
+					close,
+				};
+			},
+			save: () => Promise.reject(new Error("Unexpected save")),
+		});
+		const old = host.active();
+		const root = roots.at(-1);
+		assert.ok(root);
+		const observer = await StoreRoot.open(root.path);
+		const pins = async () => {
+			const page = await observer.run((scope) => new ActiveUses(observer).fenced(scope, (fence) => fence.inspect()));
+			return page.records;
+		};
+		const { ref, libraryBundleId } = published.version;
+		const check = old.check("static-open", { ref });
+		const outcome = Promise.allSettled([check]);
+		try {
+			await Promise.race([closing.promise, check]);
+			const held = await pins();
+			const [record] = held;
+			assert.ok(record);
+			const expected = [
+				{
+					id: record.id,
+					storageId: root.identity.storageId,
+					ownerNonce: root.leaseId,
+					ownerFile: root.leaseFileIdentity,
+					ref,
+					libraryBundleId,
+				},
+			];
+			expect(held).toStrictEqual(expected);
+			expect(snapshots).toStrictEqual([expected, expected, expected, expected, expected]);
+			release.resolve();
+			await expect(check).rejects.toBe(failure);
+			await expect(pins()).resolves.toStrictEqual(expected);
+			await old.close();
+			await expect(pins()).resolves.toStrictEqual([]);
+		} finally {
+			release.resolve();
+			await outcome;
+			await old.close();
+			await observer.close();
+		}
+	});
+
+	it("retries check image removal after session replacement without a static viewer", async () => {
+		const retries: (() => Promise<void>)[] = [];
+		const remove = vi
+			.fn<() => Promise<void>>(() => Promise.resolve())
+			.mockRejectedValueOnce(new Error("Image removal failed"));
+		const { host, published, roots } = await fixture(
+			{
+				scheduleCloseRetry: (retry) => {
+					retries.push(retry);
+				},
+			},
+			undefined,
+			undefined,
+			{
+				deadline: () => ({ signal: new AbortController().signal, remaining: () => 120_000 }),
+				open: () =>
+					Promise.resolve({
+						capture: ({ viewport }) => Promise.resolve({ measurement: viewport, png: new Uint8Array([1]) }),
+						close: () => Promise.resolve(),
+					}),
+				save: (report) => Promise.resolve({ report: { ...report, shots: [] }, close: remove }),
+			},
+		);
+		const old = host.active();
+		const root = roots.at(-1);
+		assert.ok(root);
+		try {
+			await old.check("static-open", { ref: published.version.ref });
+			await host.runtime.newSession();
+			const retry = retries.shift();
+			assert.ok(retry);
+			expect({
+				calls: remove.mock.calls,
+				lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			}).toStrictEqual({ calls: [[]], lease: "held" });
+			await retry();
+			expect({
+				calls: remove.mock.calls,
+				retries,
+				lease: await probeRuntimeLease(root.paths.leases, root.leaseId),
+			}).toStrictEqual({ calls: [[], []], retries: [], lease: "free" });
+		} finally {
+			await old.close();
+		}
+	});
+
 	it("reads only the pinned library bundle and retains the pin until the interactive listener closes", async () => {
 		const entered = barrier();
 		const release = barrier();
@@ -1834,24 +2091,24 @@ async function openWithReadinessAppend(kind: "ordinary" | "registry") {
 	return { pending, listener, roots, launches };
 }
 
+function referenceLocks(failure: () => Readonly<Error> | undefined): KernelLockProvider {
+	const native = new KernelLocks();
+	return {
+		acquire: (path, options) => {
+			const error = path.endsWith("/references.lock") ? failure() : undefined;
+			return error === undefined ? native.acquire(path, options) : Promise.reject(error);
+		},
+		probeExisting: native.probeExisting.bind(native),
+		probe: (path) => native.probe(path),
+	};
+}
+
 async function verifyShutdownRetry({ pinFailure }: { readonly pinFailure: Readonly<Error> | undefined }) {
 	const failure = new Error("Listener close failed");
 	const retries: (() => Promise<void>)[] = [];
 	const delays: number[] = [];
 	let allowClose = false;
-	const native = new KernelLocks();
-	let removingPin = false;
-	const locks: KernelLockProvider = {
-		acquire: (path, options) => {
-			if (removingPin && pinFailure !== undefined && path.endsWith("/references.lock")) {
-				removingPin = false;
-				return Promise.reject(pinFailure);
-			}
-			return native.acquire(path, options);
-		},
-		probeExisting: native.probeExisting.bind(native),
-		probe: (path) => native.probe(path),
-	};
+	const failReferenceLock = vi.fn<() => Readonly<Error> | undefined>();
 	const { host, client, published, roots } = await fixture(
 		{
 			scheduleCloseRetry: (retry, delay) => {
@@ -1871,14 +2128,14 @@ async function verifyShutdownRetry({ pinFailure }: { readonly pinFailure: Readon
 									throw failure;
 								}
 								await listener.close();
-								removingPin = true;
+								failReferenceLock.mockReturnValueOnce(pinFailure);
 							},
 						};
 					},
 				}),
 		},
 		undefined,
-		locks,
+		referenceLocks(failReferenceLock),
 	);
 	const old = host.active();
 	const { url } = await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });

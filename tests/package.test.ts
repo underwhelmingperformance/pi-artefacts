@@ -144,6 +144,7 @@ describe("the package contract", () => {
 				koffi: "3.3.7",
 				"p-map": "7.1.1",
 				parse5: "8.1.0",
+				"playwright-core": "1.65.0",
 			},
 		});
 	});

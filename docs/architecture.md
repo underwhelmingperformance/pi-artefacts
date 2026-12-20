@@ -63,6 +63,10 @@ Compile trusted browser code and the isolated review bridge from TypeScript. Kee
 outside the generated document. Decode messages at both ends. Use the user's usual browser for viewing. Reserve managed
 headless browsers for automated checks, tests and exports.
 
+The `check` action uses the same isolated interactive preview as **Run**. Only a minimal frame wrapper loads in the
+managed browser. Effect closes the browser and its listeners before Pi receives temporary screenshot paths. Session
+shutdown cancels active checks and removes the screenshots.
+
 **Follow** reads the current version of the original binding on the opening branch. Pi checks the branch and selection
 at dispatch. An unchanged version needs no publication read. The viewer replaces the displayed rendition only after the
 new frame restores the reading position and acknowledges the request. Follow has no review or execution controls. The

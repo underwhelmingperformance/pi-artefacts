@@ -20,6 +20,8 @@ const reviewSessions = [reviewLifecycle, reviewCommand];
 const following = "tests/browser/following.spec.ts";
 const interactivePreview = "tests/browser/interactive-preview.spec.ts";
 const interactiveView = "tests/browser/interactive-view.spec.ts";
+const managedCheck = "tests/browser/managed-check.spec.ts";
+const captureSpecs = ["tests/browser/capture-preview.spec.ts", managedCheck];
 const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
@@ -56,6 +58,11 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/browser/interactive-view.ts", [interactivePreview, interactiveView]],
 	["src/browser/interactive-bootstrap.ts", [interactivePreview]],
 	["src/server/interactive-preview.ts", [interactivePreview]],
+	["src/server/capture-preview.ts", captureSpecs],
+	["src/server/check-preview.ts", captureSpecs],
+	["src/server/node-check-images.ts", [managedCheck]],
+	["src/server/node-preview-checks.ts", [managedCheck]],
+	["src/service/preview-checks.ts", [managedCheck]],
 	["src/render/publication.ts", [interactivePreview]],
 	["src/domain/review-text.ts", ["tests/browser/rendition-text.spec.ts"]],
 	["src/server/viewer-comments.ts", reviewSpecs],
@@ -138,6 +145,8 @@ const reviewSessionTests = [
 	"tests/server/viewer-comments.test.ts",
 ];
 const interactiveTests = ["tests/server/interactive-preview"];
+const checkPreview = "tests/server/check-preview";
+const imageTests = [checkPreview, "tests/server/node-check-images"];
 const previewTests = [
 	"tests/server/inert-preview",
 	...interactiveTests,
@@ -245,6 +254,11 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/browser/interactive-view.ts", ["tests/server/inert-preview"]],
 	["src/browser/interactive-bootstrap.ts", interactiveTests],
 	["src/server/interactive-preview.ts", interactiveTests],
+	["src/server/capture-preview.ts", [checkPreview]],
+	["src/server/check-preview.ts", imageTests],
+	["src/server/node-check-images.ts", imageTests],
+	["src/server/node-preview-checks.ts", [checkPreview]],
+	["src/service/preview-checks.ts", ["tests/service/preview-checks", checkPreview, "tests/pi/authoring-runtime-open"]],
 	["src/render/publication.ts", interactiveTests],
 	["src/server/inert-preview.ts", previewTests],
 	["src/server/node-inert-preview.ts", previewTests],

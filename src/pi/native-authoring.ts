@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -12,6 +13,7 @@ import { nativeArtefactSettingsIo } from "../config/native-settings-io.ts";
 import type { AppDataGrantApprovalPresenter } from "../server/app-data-grant-approval.ts";
 import type { LocalApprovalHost } from "../server/local-approval.ts";
 import { startNodeGallery } from "../server/node-inert-preview.ts";
+import { nodePreviewChecks } from "../server/node-preview-checks.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
 import { ActiveUses } from "../storage/active-uses.ts";
@@ -178,6 +180,7 @@ export function registerNativePiAuthoring(
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
 		composition: {
 			...options.composition,
+			checks: options.composition?.checks ?? nodePreviewChecks(tmpdir()),
 			...(nativeReview === undefined ? {} : { nativeReview }),
 			appDataBackup: {
 				...appDataBackup,
@@ -225,6 +228,13 @@ export function registerNativePiAuthoring(
 	});
 	let admission: ArtefactToolAdmission | undefined = undefined;
 	registerArtefactTool(pi, {
+		check(ctx, input, signal) {
+			const runtime = lifecycle.current();
+			if (!runtime || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.check(TOOL_CONSUMER, input, signal);
+		},
 		answer(ctx, operation, input, signal) {
 			const runtime = lifecycle.current();
 			if (

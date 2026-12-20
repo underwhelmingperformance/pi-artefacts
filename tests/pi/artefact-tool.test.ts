@@ -73,6 +73,7 @@ type Call = Pick<Extract<Assistant["content"][number], { type: "toolCall" }>, "i
 const hosts: Host[] = [];
 const cleanups: (() => Promise<void>)[] = [];
 const explicitId = "operation_11800000-0000-8000-8000-000000000001";
+const checkRef = { artefactId: "artefact_11800000-0000-8000-8000-000000000001", version: 3 };
 const answerRequest = {
 	batchId: "batch_11800000-0000-8000-8000-000000000001",
 	annotationId: "annotation_11800000-0000-8000-8000-000000000001",
@@ -178,6 +179,7 @@ function observedOutput(event: Readonly<Extract<AgentSessionEvent, { type: "tool
 async function fixture(
 	options: {
 		readonly answer?: ArtefactToolOptions["answer"];
+		readonly check?: ArtefactToolOptions["check"];
 		readonly hook?: (event: ReadonlyDeep<ToolCallEvent>) => void;
 		readonly client?: (client: Readonly<AuthoringClient>) => AuthoringClient;
 		readonly diagnostic?: () => void;
@@ -208,6 +210,11 @@ async function fixture(
 			},
 		});
 		registerArtefactTool(pi, {
+			check:
+				options.check ??
+				(() => {
+					throw new Error("Unexpected artefact check");
+				}),
 			answer:
 				options.answer ??
 				(() => {
@@ -1106,6 +1113,38 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		});
 		expect(signature.get("text")).toMatch(/artefact[\s\S]*publish[\s\S]*schemaVersion/u);
 		expect(signature.get("text")).toMatch(/200 files[\s\S]*16 MiB/u);
+		expect(signature.get("text")).toMatch(/check[\s\S]*scroll[\s\S]*CSS pixels[\s\S]*50 diagnostics[\s\S]*1024/u);
+	});
+
+	it.each([{}, { scroll: 360 }])("checks an exact version with the caller's signal %#", async (offset) => {
+		const requests: unknown[] = [];
+		const reason = "No browser installed.";
+		const value = await fixture({
+			check: (ctx, request, signal) => {
+				requests.push({ sessionId: ctx.sessionManager.getSessionId(), request, aborted: signal?.aborted });
+				return Promise.resolve({ status: "unavailable", ref: request.ref, reason });
+			},
+		});
+		const toolCallId = "check-version";
+		const request = { ref: checkRef, ...offset };
+		const output = await value.dispatch({
+			id: toolCallId,
+			name: "artefact",
+			arguments: { action: "check", ...request },
+		});
+		const scope = value.scope();
+		const result = success("check", { status: "unavailable", ref: checkRef, reason });
+		expect(requests).toStrictEqual([{ sessionId: scope.sessionId, request, aborted: false }]);
+		expect(output).toStrictEqual({
+			toolCallId,
+			toolName: "artefact",
+			isError: false,
+			result: {
+				content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+				structuredContent: result,
+				details: { schemaVersion: 1, tool: "artefact", toolCallId, scope, result },
+			},
+		});
 	});
 
 	it.each([{}, { operation_id: explicitId }])(
@@ -2424,6 +2463,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 
 	it.each([
 		{ action: "answer", ...answerRequest, text: "😀".repeat(8193) },
+		{ action: "check", ref: checkRef, scroll: -1 },
 		{ action: "answer", ...answerRequest, bindingId: "binding_11800000-0000-8000-8000-000000000001" },
 		{ action: "versions", artefactId: "bad" },
 		{ action: "versions", artefactId: "artefact_11800000-0000-8000-8000-000000000099", operation_id: explicitId },
