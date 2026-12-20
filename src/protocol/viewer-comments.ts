@@ -92,6 +92,12 @@ export type ViewerCommentInput<
 	| { readonly action: "place"; readonly capability: string; readonly placement: string; readonly choice: Choice }
 	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
 	| ({ readonly action: "add"; readonly draftRevision?: number } & ViewerComment<Operation, Pin, Quote>)
+	| ({
+			readonly action: "edit";
+			readonly annotationId: AnnotationId;
+			readonly comment: string;
+	  } & ViewerMutation<Operation>)
+	| ({ readonly action: "delete"; readonly annotationId: AnnotationId } & ViewerMutation<Operation>)
 	| { readonly action: "close"; readonly capability: string }
 	| { readonly action: "close"; readonly ticket: string };
 

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
-import type { Generation, OperationId, VersionRef } from "../api/types.ts";
+import type { AnnotationId, Generation, OperationId, VersionRef } from "../api/types.ts";
 import type { OriginalAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type {
 	DraftRequestAuthority,
@@ -31,6 +31,7 @@ import type {
 	EarlierDocumentPin,
 	EarlierDocumentPins,
 	OriginalDocumentPin,
+	ReviseDocumentAnnotationInput,
 	SubmitDocumentAnnotationInput,
 } from "../service/document-annotations.ts";
 import { previewResponse, renditionPolicy } from "./inert-preview.ts";
@@ -80,6 +81,14 @@ interface ViewerAnnotationSession {
 		present: (page: DocumentAnnotationPage) => undefined,
 	) => Promise<DocumentAnnotationPage>;
 	readonly submitDocument: (input: SubmitDocumentAnnotationInput, authority: DraftRequestAuthority) => Promise<unknown>;
+	readonly reviseDocument: (
+		input: ReviseDocumentAnnotationInput,
+		authority: DraftRequestAuthority,
+	) => Promise<ReviewReceipt>;
+	readonly replayDocumentRevision: (
+		input: ReviseDocumentAnnotationInput,
+		authority: DraftRequestAuthority,
+	) => Promise<ReviewReceipt | undefined>;
 	readonly replayDocument: (
 		input: SubmitDocumentAnnotationInput,
 		authority: DraftRequestAuthority,
@@ -103,17 +112,21 @@ export interface ViewerCommentHost extends Pick<LocalApprovalHost, "monotonicNow
 	readonly run: RunViewerComments;
 }
 
+type DocumentSubmission = SubmitDocumentAnnotationInput | ReviseDocumentAnnotationInput;
+
 interface IssuedOperation {
 	readonly owner: string;
 	readonly id: OperationId;
 	readonly firstRevision: number;
 	latestRevision: number;
-	submission?: { readonly input: SubmitDocumentAnnotationInput; outcome: "unknown" | "stale" };
+	delivered?: { readonly revision: number; readonly annotations: readonly AnnotationId[] };
+	submission?: { readonly input: DocumentSubmission; outcome: "unknown" | "stale" };
 }
 
 type Input =
 	| NonNullable<ReturnType<typeof viewerCommentInput>>
 	| { readonly action: "rendition"; readonly ticket: string; readonly origin: string };
+type SubmissionInput = Extract<Input, { readonly action: "add" | "edit" | "delete" }>;
 type AdmittedInput = Exclude<Input, { readonly action: "prepare" | "start" }>;
 type CloseInput = Extract<Input, { readonly action: "close" }>;
 type AdmissionResult = ViewerCommentScope | "unavailable" | "binding-changed";
@@ -990,8 +1003,8 @@ class PairedViewerComments {
 			await this.#draft(exchange, session, input, authority);
 			return;
 		}
-		if (input.action === "add") {
-			const response = await this.#add(session, input, authority);
+		if (input.action === "add" || input.action === "edit" || input.action === "delete") {
+			const response = await this.#submit(session, input, authority);
 			if (response !== undefined) {
 				await exchange.respond(response, authority.signal);
 				return;
@@ -1301,14 +1314,20 @@ class PairedViewerComments {
 		await (delivery ?? exchange.respond(unavailable, authority.signal));
 	}
 
-	#addition(input: Extract<Input, { readonly action: "add" }>): SubmitDocumentAnnotationInput | undefined {
+	#submission(input: SubmissionInput): DocumentSubmission | undefined {
+		const identity = { operationId: input.operation, expectedRevision: input.revision };
+		if (input.action === "delete") {
+			return { ...identity, action: input.action, annotationId: input.annotationId };
+		}
+		if (input.action === "edit") {
+			return { ...identity, action: input.action, annotationId: input.annotationId, userComment: input.comment };
+		}
 		const anchor = this.#anchor(draftTarget(input));
 		if (anchor === undefined) {
 			return undefined;
 		}
 		const submission = {
-			operationId: input.operation,
-			expectedRevision: input.revision,
+			...identity,
 			userComment: input.comment,
 			...(input.draftRevision === undefined ? {} : { draftRevision: input.draftRevision }),
 		};
@@ -1318,12 +1337,12 @@ class PairedViewerComments {
 		return anchor.kind === "pin" ? { ...submission, pin: anchor } : submission;
 	}
 
-	async #add(
+	async #submit(
 		session: ViewerAnnotationSession,
-		input: Extract<Input, { readonly action: "add" }>,
+		input: SubmissionInput,
 		authority: DraftRequestAuthority,
 	): Promise<PreviewResponse | undefined> {
-		const requested = this.#addition(input);
+		const requested = this.#submission(input);
 		if (requested === undefined) {
 			return invalid;
 		}
@@ -1331,14 +1350,25 @@ class PairedViewerComments {
 			(candidate) => candidate?.id === input.operation,
 		);
 		const issuedHere = operation?.owner === session.viewerDraftSelection.owner;
-		if (input.draftRevision !== undefined && !session.canSaveDrafts) {
+		if (input.action === "add" && input.draftRevision !== undefined && !session.canSaveDrafts) {
 			return issuedHere ? unavailable : attemptUnavailable;
 		}
-		if (!issuedHere) {
+		if (!issuedHere || (input.action !== "add" && this.#retired.includes(operation))) {
 			return this.#replay(session, requested, authority);
 		}
 		if (input.revision < operation.firstRevision || input.revision > operation.latestRevision) {
 			return conflict;
+		}
+		if (input.action !== "add" && operation.submission === undefined) {
+			if (input.revision !== operation.latestRevision) {
+				return stale;
+			}
+			if (
+				operation.delivered?.revision !== input.revision ||
+				!operation.delivered.annotations.includes(input.annotationId)
+			) {
+				return stale;
+			}
 		}
 		operation.submission ??= { input: requested, outcome: "unknown" };
 		const { submission } = operation;
@@ -1349,7 +1379,9 @@ class PairedViewerComments {
 			return stale;
 		}
 		try {
-			await session.submitDocument(requested, authority);
+			await ("action" in requested
+				? session.reviseDocument(requested, authority)
+				: session.submitDocument(requested, authority));
 		} catch (error) {
 			if (reviewConflict(error, "binding")) {
 				throw error;
@@ -1366,11 +1398,14 @@ class PairedViewerComments {
 
 	async #replay(
 		session: ViewerAnnotationSession,
-		input: SubmitDocumentAnnotationInput,
+		input: DocumentSubmission,
 		authority: DraftRequestAuthority,
 	): Promise<PreviewResponse | undefined> {
 		try {
-			const replay = await session.replayDocument(input, authority);
+			const replay =
+				"action" in input
+					? await session.replayDocumentRevision(input, authority)
+					: await session.replayDocument(input, authority);
 			authority.requireCurrent();
 			return replay === undefined ? attemptUnavailable : undefined;
 		} catch (error) {
@@ -1386,13 +1421,24 @@ class PairedViewerComments {
 		exchange: LocalApprovalExchange,
 		session: ViewerAnnotationSession,
 		authority: DraftRequestAuthority,
-		input: Extract<AdmittedInput, { readonly action: "pair" | "read" | "add" }>,
+		input: SubmissionInput | Extract<AdmittedInput, { readonly action: "pair" | "read" }>,
 	): Promise<void> {
-		let delivery: Promise<boolean> | undefined = undefined;
+		let delivery: Promise<void> | undefined = undefined;
 		let newest = false;
+		const deliver = async (reply: Extract<Reply, { readonly kind: "page" }>) => {
+			if (
+				(await exchange.respond(jsonReply(200, reply), authority.signal)) &&
+				this.#operation?.id === reply.operation
+			) {
+				this.#operation.delivered = {
+					revision: reply.revision,
+					annotations: reply.comments.map(({ annotationId }) => annotationId),
+				};
+			}
+		};
 		const present = (page: DocumentAnnotationPage): undefined => {
 			authority.requireCurrent();
-			const saved = input.action === "add";
+			const saved = input.action !== "pair" && input.action !== "read";
 			if (saved && this.#operation?.id === input.operation) {
 				this.#previous = this.#operation;
 				this.#operation = undefined;
@@ -1421,19 +1467,16 @@ class PairedViewerComments {
 				}
 				return { ...row, kind };
 			});
-			delivery = exchange.respond(
-				jsonReply(200, {
-					kind: "page",
-					capability: this.#pairing.decision,
-					operation: this.#operation.id,
-					revision: page.revision,
-					comments,
-					...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
-					...(saved ? { saved: true } : {}),
-					...(newest ? { newest: true } : {}),
-				}),
-				authority.signal,
-			);
+			delivery = deliver({
+				kind: "page",
+				capability: this.#pairing.decision,
+				operation: this.#operation.id,
+				revision: page.revision,
+				comments,
+				...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
+				...(saved ? { saved: true } : {}),
+				...(newest ? { newest: true } : {}),
+			});
 		};
 		const cursor = input.action === "read" ? input.cursor : undefined;
 		try {

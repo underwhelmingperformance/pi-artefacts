@@ -234,6 +234,8 @@ function fixture(
 					documentAnnotations: read,
 					...(annotations === undefined ? {} : { earlierDocumentPins: annotations }),
 					replayDocument: replay,
+					reviseDocument: vi.fn<Session["reviseDocument"]>(),
+					replayDocumentRevision: vi.fn<Session["replayDocumentRevision"]>(),
 					submitDocument: submit,
 				};
 	const run = vi.fn<RunViewerComments>(async (signal, use) => {
@@ -1258,6 +1260,180 @@ describe("viewer comments", () => {
 		} finally {
 			await review.viewer.close();
 		}
+	});
+
+	it("edits and deletes only issued comments and replays exact revisions after pairing again", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const session = nativeReviewSession(root, version.ref);
+			const review = fixture(undefined, undefined, [], undefined, session);
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				const add = { action: "add", capability, operation, revision: "0", comment: "Original" };
+				await review.post(add);
+				const annotationId = await savedDocumentId(session);
+				const edit = {
+					action: "edit",
+					capability,
+					operation: nextOperation,
+					revision: "1",
+					annotationId,
+					comment: "Correction",
+				};
+				const remove = { action: "delete", capability, operation: operationId("e"), revision: "2", annotationId };
+				const conflict = { kind: "error", reason: "conflict" };
+				const edited = {
+					kind: "page",
+					capability,
+					operation: remove.operation,
+					revision: 2,
+					saved: true,
+					comments: [{ kind: "document", annotationId, comment: edit.comment }],
+				};
+				const deleted = { ...edited, operation: operationId("f"), revision: 3, comments: [] };
+				expect({
+					unpaired: await review.post({ ...edit, capability: replacementCapability }),
+					unseen: await review.post({ ...edit, annotationId: reviewAnnotationId("other", operation) }),
+					reusedAdd: await review.post({ ...edit, operation }),
+					edited: await review.post(edit),
+					reusedEdit: await review.post({ ...add, operation: nextOperation, revision: "1" }),
+					changed: await review.post({ ...edit, comment: "Different" }),
+					retry: await review.post(edit),
+					deleted: await review.post(remove),
+				}).toStrictEqual({
+					unpaired: unavailable,
+					unseen: { kind: "error", reason: "stale" },
+					reusedAdd: conflict,
+					edited,
+					reusedEdit: conflict,
+					changed: conflict,
+					retry: edited,
+					deleted,
+				});
+				await review.start(replacementTicket);
+				assert.strictEqual(await review.confirm(replacementCode), true);
+				await review.post({ action: "pair", ticket: replacementTicket });
+				const recovered = { ...deleted, operation: operationId("0"), capability: replacementCapability };
+				const previous = { ...edit, capability: replacementCapability };
+				const missing = { kind: "error", reason: "attempt-unavailable" };
+				expect({
+					recoveredEdit: await review.post(previous),
+					changed: await review.post({ ...previous, comment: "Other text" }),
+					recoveredDelete: await review.post({ ...remove, capability: replacementCapability }),
+					unknown: await review.post({ ...previous, operation: operationId("1") }),
+				}).toStrictEqual({ recoveredEdit: recovered, changed: missing, recoveredDelete: recovered, unknown: missing });
+			} finally {
+				await review.viewer.close();
+			}
+		});
+	});
+
+	it("keeps the last delivered page when a continuation fails and requires a new operation after pairing", async () => {
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = fixture(deliver);
+		const annotationId = reviewAnnotationId("fixture", operation);
+		const other = reviewAnnotationId("fixture", nextOperation);
+		const issue = (id: typeof annotationId) => {
+			review.read.mockImplementationOnce((_input, authority, present) => {
+				authority.requireCurrent();
+				const page = {
+					revision: 2,
+					items: [
+						{ kind: "document", ref: allocation.ref, id, submittedFrom: "trusted-shell", userComment: "Original" },
+					],
+				} as const;
+				present(page);
+				return Promise.resolve(page);
+			});
+		};
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			issue(annotationId);
+			await review.post({ action: "pair", ticket });
+			issue(other);
+			deliver.mockResolvedValueOnce(false);
+			await review.post({ action: "read", capability, cursor: "older" });
+			const remove = { action: "delete", capability, revision: "2", annotationId, operation };
+			await expect(review.post({ ...remove, annotationId: other })).resolves.toStrictEqual({
+				kind: "error",
+				reason: "stale",
+			});
+			review.read.mockImplementationOnce((_input, authority, present) => {
+				authority.requireCurrent();
+				const page = { revision: 3, items: [] };
+				present(page);
+				return Promise.resolve(page);
+			});
+			await expect(review.post(remove)).resolves.toStrictEqual({
+				kind: "page",
+				capability,
+				operation: nextOperation,
+				revision: 3,
+				saved: true,
+				comments: [],
+			});
+			await review.start(replacementTicket);
+			assert.strictEqual(await review.confirm(replacementCode), true);
+			issue(annotationId);
+			await review.post({ action: "pair", ticket: replacementTicket });
+			await expect(review.post({ ...remove, capability: replacementCapability })).resolves.toStrictEqual({
+				kind: "error",
+				reason: "attempt-unavailable",
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("refuses a stale deletion and returns the latest comments on refresh", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const session = nativeReviewSession(root, version.ref);
+			const review = fixture(undefined, undefined, [], undefined, session);
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				const comment = "Original";
+				await review.post({ action: "add", capability, operation, revision: "0", comment });
+				const annotationId = await savedDocumentId(session);
+				const remove = { action: "delete", capability, operation: nextOperation, revision: "1", annotationId };
+				await session.submitDocument(
+					{ operationId: operationId("1"), expectedRevision: 1, userComment: "Later" },
+					{
+						signal: session.signal,
+						requireCurrent: () => {
+							session.requireDelivery();
+						},
+					},
+				);
+				const latestId = await savedDocumentId(session);
+				const stale = { kind: "error", reason: "stale" };
+				expect({
+					rejected: await review.post(remove),
+					refresh: await review.post({ action: "read", capability }),
+					retry: await review.post(remove),
+				}).toStrictEqual({
+					rejected: stale,
+					refresh: {
+						kind: "page",
+						capability,
+						operation: operationId("e"),
+						revision: 2,
+						comments: [
+							{ kind: "document", annotationId: latestId, comment: "Later" },
+							{ kind: "document", annotationId, comment },
+						],
+					},
+					retry: stale,
+				});
+			} finally {
+				await review.viewer.close();
+			}
+		});
 	});
 
 	it("replays a committed Add after the page read reports a revision conflict", async () => {

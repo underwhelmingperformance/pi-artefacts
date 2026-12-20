@@ -269,24 +269,49 @@ export class ExactReviewSession {
 		return result;
 	}
 
-	async replayDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt | undefined> {
+	replayDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt | undefined> {
+		return this.#replayDocument(access, (annotations, authority) => annotations.replay(input, authority));
+	}
+
+	replayDocumentRevision(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt | undefined> {
+		return this.#replayDocument(access, (annotations, authority) => annotations.replayRevision(input, authority));
+	}
+
+	async #replayDocument(
+		access: DraftRequestAuthority,
+		replay: (
+			annotations: DocumentAnnotations,
+			authority: AnnotationBindingAuthority,
+		) => Promise<ReviewReceipt | undefined>,
+	): Promise<ReviewReceipt | undefined> {
 		const annotations = this.#selectedAnnotations();
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		const receipt = await this.#root.run(
-			(scope) => annotations.replay(input, this.#annotationAuthority(scope, signal, access)),
+			(scope) => replay(annotations, this.#annotationAuthority(scope, signal, access)),
 			signal,
 		);
 		this.requireDelivery(access);
 		return receipt;
 	}
 
-	async submitDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt> {
+	submitDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt> {
+		return this.#writeDocument(access, (annotations, authority) => annotations.submit(input, authority));
+	}
+
+	reviseDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt> {
+		return this.#writeDocument(access, (annotations, authority) => annotations.revise(input, authority));
+	}
+
+	async #writeDocument(
+		access: DraftRequestAuthority,
+		write: (annotations: DocumentAnnotations, authority: AnnotationBindingAuthority) => Promise<ReviewReceipt>,
+	): Promise<ReviewReceipt> {
 		const annotations = this.#selectedAnnotations();
 		const result: { receipt?: ReviewReceipt } = {};
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		try {
 			await this.#root.run(async (scope) => {
-				result.receipt = await annotations.submit(input, this.#annotationAuthority(scope, signal, access));
+				result.receipt = await write(annotations, this.#annotationAuthority(scope, signal, access));
 			}, signal);
 		} catch (error) {
 			if (result.receipt !== undefined) {

@@ -8,8 +8,29 @@ const comment = "Please review &pin= here + café";
 const pin = { nodeId: "1".repeat(64), position: { x: 0.25, y: 1 } };
 const quote = { start: 0, end: 7, digest: "a".repeat(64) };
 const add = { operation, comment, revision: "2", capability, action: "add" };
+const annotationId = "annotation_12345678-1234-4234-8234-123456789abc";
+const deletion = { action: "delete", annotationId, capability, operation, revision: "2" };
+const edit = { ...deletion, action: "edit", comment };
 
 describe("viewer comment forms", () => {
+	it.each([deletion, edit])("accepts a comment $action", (fields) => {
+		expect(viewerCommentInput(new URLSearchParams(fields).toString())).toStrictEqual({ ...fields, revision: 2 });
+	});
+
+	it.each([
+		{ ...deletion, comment },
+		{ ...deletion, annotationId: operation },
+		{ ...deletion, revision: "01" },
+		{ ...deletion, action: "edit" },
+		{ ...edit, comment: "\u001B" },
+		{ ...edit, pin: JSON.stringify(pin) },
+		{ ...edit, quote: JSON.stringify(quote) },
+		{ ...edit, draftRevision: "1" },
+		{ ...add, annotationId },
+	])("rejects conflicting or malformed comment fields %j", (fields) => {
+		expect(viewerCommentInput(new URLSearchParams(fields).toString())).toBeUndefined();
+	});
+
 	it("accepts a full-length comment with a pin and both revisions", () => {
 		const maximum = Number.MAX_SAFE_INTEGER;
 		const point = { ...pin, position: { x: 1.0000000000000001e-100, y: 1.0000000000000001e-100 } };

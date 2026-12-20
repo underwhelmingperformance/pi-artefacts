@@ -44,7 +44,7 @@ function parseRevision(value: string | undefined): number | undefined {
 function parseMutation(
 	fields: ReadonlyMap<string, string>,
 	capability: string,
-	action: "add" | "save-draft" | "discard-draft",
+	action: "add" | "edit" | "delete" | "save-draft" | "discard-draft",
 ): Input | undefined {
 	const operation = parseIdentifier("operation", fields.get("operation"));
 	const revision = parseRevision(fields.get("revision"));
@@ -56,6 +56,10 @@ function parseMutation(
 		return fields.size === 4 ? { action, ...mutation } : undefined;
 	}
 
+	if (action === "delete") {
+		const id = parseIdentifier("annotation", fields.get("annotationId"));
+		return fields.size === 5 && id.ok ? { ...mutation, action, annotationId: id.value } : undefined;
+	}
 	const draftRevision = parseRevision(fields.get("draftRevision"));
 	if (fields.has("draftRevision") && (action !== "add" || draftRevision === undefined || draftRevision === 0)) {
 		return undefined;
@@ -64,8 +68,7 @@ function parseMutation(
 	const pin = fields.get("pin");
 	const quote = fields.get("quote");
 	const target = pin ?? quote;
-	const size = (target === undefined ? 5 : 6) + (draftRevision === undefined ? 0 : 1);
-	if (comment === undefined || fields.size !== size || (target !== undefined && target.length > 150)) {
+	if (comment === undefined) {
 		return undefined;
 	}
 
@@ -74,6 +77,15 @@ function parseMutation(
 			...mutation,
 			comment: exactReviewComment(comment.replaceAll(/\r\n?/gu, "\n")),
 		};
+		if (action === "edit") {
+			const id = parseIdentifier("annotation", fields.get("annotationId"));
+			return fields.size === 6 && id.ok ? { ...submission, action, annotationId: id.value } : undefined;
+		}
+
+		const size = (target === undefined ? 5 : 6) + (draftRevision === undefined ? 0 : 1);
+		if (fields.size !== size || (target !== undefined && target.length > 150)) {
+			return undefined;
+		}
 		const addition =
 			action === "save-draft"
 				? ({ ...submission, action } as const)
@@ -144,7 +156,13 @@ export function viewerCommentInput(body: string): Input | undefined {
 			throw error;
 		}
 	}
-	if (action === "add" || action === "save-draft" || action === "discard-draft") {
+	if (
+		action === "add" ||
+		action === "edit" ||
+		action === "delete" ||
+		action === "save-draft" ||
+		action === "discard-draft"
+	) {
 		return parseMutation(fields, capability, action);
 	}
 	if (action === "close") {
