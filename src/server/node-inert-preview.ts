@@ -6,6 +6,7 @@ import type { Socket } from "node:net";
 
 import type { Scope } from "../api/types.ts";
 import type { ReviewContent } from "../export/static-html.ts";
+import type { PageDataGrant } from "../service/app-data-service.ts";
 import { startGallery } from "./gallery.ts";
 import type { GalleryRead } from "./gallery.ts";
 import { previewResponse, startInertPreview } from "./inert-preview.ts";
@@ -22,6 +23,7 @@ import { listenNodeLocalApproval } from "./node-local-approval.ts";
 import { PrivateReviewFormError } from "./private-review-form.ts";
 import { ViewerComments } from "./viewer-comments.ts";
 import type { ViewerCommentHost } from "./viewer-comments.ts";
+import { ViewerPageData } from "./viewer-page-data.ts";
 
 export function responseDisconnectSignal(
 	socket: Readonly<Pick<Socket, "destroyed" | "off" | "once">>,
@@ -118,11 +120,22 @@ export const listenNodeResources: LoopbackListener<ResourceResult | Promise<Reso
 
 export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<LoopbackResponse>> = listenNodeResources;
 
-function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
-	const state: { route?: { readonly path: string; readonly original: string; readonly comments: ViewerComments } } = {};
+interface ViewerHost extends Omit<ViewerCommentHost, "capability"> {
+	readonly grantPageData?: (signal: Readonly<AbortSignal>) => Promise<PageDataGrant>;
+}
+
+function viewerCommentListener({ grantPageData, ...host }: ViewerHost) {
+	const state: {
+		route?: { readonly path: string; readonly original: string; readonly comments: ViewerComments };
+		data?: { readonly path: string; readonly viewer: ViewerPageData };
+	} = {};
 	const listen: typeof listenNodeLoopback = async (handler) => {
 		const listener = await listenNodeLocalApproval(async (exchange) => {
-			const { route } = state;
+			const { route, data } = state;
+			if (data !== undefined && exchange.target === data.path) {
+				await data.viewer.handle(exchange);
+				return;
+			}
 			if (route !== undefined && exchange.target === route.path) {
 				await route.comments.handle(exchange);
 				return;
@@ -143,14 +156,21 @@ function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 		return {
 			origin: listener.origin,
 			close: async () => {
-				const [server] = await Promise.allSettled([listener.close(), state.route?.comments.close()]);
+				const [server, data] = await Promise.allSettled([
+					listener.close(),
+					state.data?.viewer.close(),
+					state.route?.comments.close(),
+				]);
 				if (server.status === "rejected") {
 					throw new PrivateReviewFormError("Could not close the preview listener", server.reason);
+				}
+				if (data.status === "rejected") {
+					throw new PrivateReviewFormError("Could not close page data access", data.reason);
 				}
 			},
 		};
 	};
-	return {
+	const review = {
 		listen,
 		comments: (
 			path: string,
@@ -164,6 +184,15 @@ function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 				original: `${renditionPath}?original=`,
 				comments: new ViewerComments(origin, { ...host, capability: nodePreviewCapability }, content, earlierAvailable),
 			};
+		},
+	};
+	if (grantPageData === undefined) {
+		return review;
+	}
+	return {
+		...review,
+		pageData: (path: string, origin: string) => {
+			state.data = { path, viewer: new ViewerPageData(origin, grantPageData, nodePreviewCapability) };
 		},
 	};
 }
@@ -194,7 +223,7 @@ export function startNodeInertPreview(
 export function startNodeReviewableInertPreview(
 	ref: unknown,
 	reader: PreviewReader,
-	review: Omit<ViewerCommentHost, "capability">,
+	review: ViewerHost,
 ): Promise<InertPreview> {
 	const dependencies = {
 		...previewReader(reader),

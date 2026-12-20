@@ -5,10 +5,13 @@ import { connect, Socket } from "node:net";
 
 import { describe, expect, it } from "vitest";
 
+import { newOperationId } from "../../src/api/identifiers.ts";
+import { startInteractivePreview } from "../../src/server/interactive-preview.ts";
 import {
 	listenNodeResources,
 	responseDisconnectSignal,
 	startNodeInertPreview,
+	startNodeReviewableInertPreview,
 } from "../../src/server/node-inert-preview.ts";
 import { publishedPreviewFixture, sourceFragmentUrl } from "./published-preview-fixture.ts";
 
@@ -214,6 +217,61 @@ describe("node inert preview", () => {
 			await preview.close();
 		}
 		await expect(observe(preview.url)).rejects.toMatchObject({ code: "ECONNREFUSED" });
+	});
+
+	it("cancels outstanding page approval when the exact data listener closes", async () => {
+		const snapshot = publishedPreviewFixture("<p>Published</p>");
+		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
+		const preview = await startNodeReviewableInertPreview(
+			snapshot.version.ref,
+			{
+				readPublished: () => Promise.resolve({ ...snapshot, version: { ...snapshot.version, appData: true } }),
+				readLibraries: () => Promise.reject(new Error("Unexpected library read")),
+				startInteractivePreview,
+			},
+			{
+				monotonicNow: () => 0,
+				scheduleExpiry: () => () => {},
+				newOperationId,
+				run: () => Promise.reject(new Error("Unexpected review")),
+				grantPageData: (signal) => {
+					const pending = Promise.withResolvers<never>();
+					signal.addEventListener(
+						"abort",
+						() => {
+							pending.reject(new Error("Approval cancelled"));
+						},
+						{ once: true },
+					);
+					entered.resolve(signal);
+					return pending.promise;
+				},
+			},
+		);
+		const endpoint = new URL("data", preview.url);
+		const post = (url: string) =>
+			fetch(url, {
+				method: "POST",
+				redirect: "error",
+				headers: { Origin: endpoint.origin, "Content-Type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ request: JSON.stringify({ action: "grant" }) }),
+			});
+		try {
+			const other = await post(`${endpoint.href}?other`);
+			expect(other.status).toBe(404);
+			const result = Promise.allSettled([post(endpoint.href)]);
+			const signal = await Promise.race([
+				entered.promise,
+				result.then(() => {
+					throw new Error("Page approval did not start");
+				}),
+			]);
+			await preview.close();
+			await result;
+			expect(signal.aborted).toBe(true);
+		} finally {
+			await preview.close();
+		}
 	});
 
 	it("closes incomplete connections without waiting for client activity", async () => {

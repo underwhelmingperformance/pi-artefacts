@@ -16,6 +16,11 @@ import { validateInput } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import type { AppDataStore } from "../storage/app-data-store.ts";
 
+export interface PageDataGrant extends Pick<AppDataService, "get" | "list" | "create" | "update" | "delete"> {
+	readonly signal: Readonly<AbortSignal>;
+	readonly close: () => Promise<void>;
+}
+
 export type AppDataAccess = "read" | "write";
 
 export type AppDataInspection =

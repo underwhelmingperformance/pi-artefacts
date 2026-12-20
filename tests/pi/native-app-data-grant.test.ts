@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { basename } from "node:path";
 
-import type { ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -10,6 +11,7 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot } from "../../src/api/types.ts";
 import type { AppDataReceipt } from "../../src/domain/app-data.ts";
 import type { AppDataGrantApprovalPresenter } from "../../src/server/app-data-grant-approval.ts";
+import { AppDataAuthorityError } from "../../src/service/app-data-service.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { seedInspectionData } from "./native-app-data-fixture.ts";
@@ -26,6 +28,14 @@ async function grantFixture(options: Parameters<typeof fixture>[0]) {
 	const value = await fixture(options);
 	return {
 		...value,
+		requestPageData: (binding: BindingSnapshot, approved: boolean) =>
+			value.host.active().grantPageData(
+				value.host.runtime.session.extensionRunner.createCommandContext(),
+				grantSelection(binding),
+				() => true,
+				() => Promise.resolve(approved),
+				new AbortController().signal,
+			),
 		readAgentData: (id: string, binding: BindingSnapshot, key = "private-key") => {
 			const { session } = value.host.runtime;
 			return invokeTool(
@@ -284,6 +294,56 @@ describe("native Pi agent application data grant", () => {
 				{ message: "Agent read access to application data granted for this version and binding.", type: "info" },
 				{ message: "Agent read access to application data granted for this version and binding.", type: "info" },
 			],
+		});
+	});
+
+	it("keeps the document but requires separate page and agent approvals after reopening a saved Pi session", async () => {
+		const first = await grantFixture({ persistent: true, presentAppDataGrant: approveGrant });
+		const { session } = first.host.runtime;
+		await observeTui(session, first.ui, waitForGrantDismissal);
+		const { binding } = await publishForInspection(first.host, true);
+		const page = await first.requestPageData(binding, true);
+		const key = "private-key";
+		const receipt = await page.create({ key, value: "private-value", operationId: newOperationId() });
+		await session.prompt(grantCommand(binding));
+		const beforeRestart = await first.readAgentData("before-restart", binding);
+		const sessionId = session.sessionManager.getSessionId();
+		const path = session.sessionManager.getSessionFile();
+		assert.ok(path !== undefined);
+		await first.host.runtime.dispose();
+
+		const reopened = await grantFixture({
+			storageRoot: lastRoot(first.roots).path,
+			initialManager: (cwd, sessionDir) => SessionManager.open(path, sessionDir, cwd),
+			presentAppDataGrant: approveGrant,
+		});
+		const resumed = reopened.host.runtime.session;
+		const notices = await observeTui(resumed, reopened.ui, waitForGrantDismissal);
+		expect({ sessionId: resumed.sessionManager.getSessionId(), errors: reopened.host.errors }).toStrictEqual({
+			sessionId,
+			errors: [],
+		});
+		await expect(page.get({ key })).rejects.toThrow(AppDataAuthorityError);
+		const afterRestart = await reopened.readAgentData("after-restart", binding);
+		await resumed.prompt(grantCommand(binding));
+		expect(notices).toStrictEqual([
+			{ message: "Agent read access to application data granted for this version and binding.", type: "info" },
+		]);
+		const afterApproval = await reopened.readAgentData("after-approval", binding);
+		await expect(reopened.requestPageData(binding, false)).rejects.toThrow(AppDataAuthorityError);
+		const approved = await reopened.requestPageData(binding, true);
+		expect({
+			beforeRestart,
+			afterRestart,
+			afterApproval,
+			revoked: page.signal.aborted,
+			page: await approved.get({ key }),
+		}).toStrictEqual({
+			beforeRestart: dataReadResult(receipt),
+			afterRestart: dataDenied,
+			afterApproval: dataReadResult(receipt),
+			revoked: true,
+			page: { incarnation: receipt.incarnation, document: { key, revision: 1, value: "private-value" } },
 		});
 	});
 

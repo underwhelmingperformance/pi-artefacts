@@ -31,6 +31,7 @@ import type { OperationKey } from "../domain/storage-model.ts";
 import { bindingChange } from "../domain/stored-operation.ts";
 import type { BindingChange } from "../domain/stored-operation.ts";
 import { loadOfflineLibraries } from "../offline-libraries/catalogue.ts";
+import type { PageDataGrant } from "../service/app-data-service.ts";
 import {
 	AuthoringAdmissionError,
 	AuthoringCallCancelledError,
@@ -65,8 +66,10 @@ import type {
 	AppDataGrantPresentation,
 	AppDataInspectionPresentation,
 	AppDataRemovalPresentation,
+	PageDataConfirmation,
 	PiAgentReadOrigin,
 	PiAppDataOptions,
+	PiPageDataOrigin,
 } from "./app-data.ts";
 import { branchExtends, PiBranchSelection, registryCurrent } from "./branch-selection.ts";
 import type { PiCommandOrigin } from "./branch-selection.ts";
@@ -156,6 +159,7 @@ export type {
 	AppDataRemovalDecision,
 	AppDataRemovalPresentation,
 	AppDataRemovalRequest,
+	PageDataConfirmation,
 } from "./app-data.ts";
 
 export interface PiAuthoringComposition extends PiAppDataOptions {
@@ -263,6 +267,7 @@ export class PiAuthoringRuntime {
 			{
 				...commandHost,
 				admitAgentRead: this.#agentOperationOrigin.bind(this),
+				admitPage: this.#pageOperationOrigin.bind(this),
 				diagnose: (error) => this.#diagnose(error),
 			},
 			composition,
@@ -964,6 +969,47 @@ export class PiAuthoringRuntime {
 			}
 		};
 		return { origin, projector, cancellation, requireRecipient, requireRegistry };
+	}
+
+	#pageOperationOrigin(
+		ctx: PiRegistryContext,
+		granted: PiRegistryBranch,
+		isCurrentUi: () => boolean,
+		signal: Readonly<AbortSignal>,
+	): PiPageDataOrigin {
+		const projector = this.#projector;
+		if (signal.aborted || !this.#selection.ready || projector === undefined) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		const origin = branchOf(ctx);
+		const requireOrigin = () => {
+			if (signal.aborted || !this.#selection.ready || this.sessionTransitioning || !isCurrentUi()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			const current = branchOf(ctx);
+			const branch = branchOf(this.#ctx);
+			if (
+				!branchExtends(granted, origin) ||
+				!branchExtends(origin, current) ||
+				!branchExtends(current, branch) ||
+				current.leafId !== branch.leafId ||
+				!this.#selection.isCompatible(branch)
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+		};
+		return { origin, projector, signal, requireOrigin, currentBranch: () => branchOf(this.#ctx) };
+	}
+
+	grantPageData(
+		ctx: PiRegistryContext,
+		input: unknown,
+		isCurrentUi: () => boolean,
+		confirm: PageDataConfirmation,
+		signal: Readonly<AbortSignal>,
+	): Promise<PageDataGrant> {
+		const lifetime = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, signal]);
+		return this.#appData.grantPageData(ctx, input, isCurrentUi, confirm, lifetime);
 	}
 
 	grantAgentAppData(ctx: PiRegistryContext, input: unknown, present: AppDataGrantPresentation): Promise<boolean> {

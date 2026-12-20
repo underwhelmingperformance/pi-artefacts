@@ -38,6 +38,41 @@ function enforcedPolicy(): boolean {
 	}
 }
 
+function connectData(documentWindow: () => WindowProxy | null) {
+	const channel = location.hash === "#data" ? new MessageChannel() : undefined;
+	if (channel) {
+		parent.postMessage({ kind: "pi-data-ready" }, "*", [channel.port2]);
+	}
+	addEventListener("message", (event) => {
+		const [reply] = event.ports;
+		const data: unknown = event.data;
+		if (
+			event.source === null ||
+			event.source !== documentWindow() ||
+			event.origin !== "null" ||
+			event.ports.length !== 1 ||
+			!reply ||
+			typeof data !== "object" ||
+			data === null ||
+			!("kind" in data) ||
+			data.kind !== "pi-data"
+		) {
+			return;
+		}
+		if (!channel) {
+			reply.postMessage({ ok: false, code: "denied" }, []);
+			reply.close();
+			return;
+		}
+		try {
+			channel.port1.postMessage(data, [reply]);
+		} catch {
+			reply.postMessage({ ok: false, code: "invalid" }, []);
+			reply.close();
+		}
+	});
+}
+
 async function showDocument() {
 	const status = document.querySelector<HTMLElement>("[role=status]");
 	if (!status) {
@@ -63,6 +98,7 @@ async function showDocument() {
 			frame.referrerPolicy = "no-referrer";
 			// A srcdoc frame inherits the enclosing response's network restrictions and resolves relative assets against its URL.
 			frame.srcdoc = html;
+			connectData(() => frame.contentWindow);
 			status.replaceWith(frame);
 			return;
 		}

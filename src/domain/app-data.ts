@@ -4,28 +4,12 @@ import { createHash } from "node:crypto";
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { ArtefactId, OperationId } from "../api/types.ts";
 import { appDataOperationId } from "./app-data-selection.ts";
-import {
-	arrayValues,
-	dataFields,
-	fixedDataFields,
-	InputLimitError,
-	InputValidationError,
-	requireWellFormedText,
-} from "./input-errors.ts";
+import { APP_DATA_LIMITS, appDataIncarnation, detachedJson, documentKey, positiveRevision } from "./app-data-value.ts";
+import type { AppDataAction, AppDataDocument, AppDataJson, AppDataPage, AppDataReceipt } from "./app-data-value.ts";
+import { fixedDataFields, InputValidationError } from "./input-errors.ts";
 
-type AppDataJson = null | boolean | number | string | readonly AppDataJson[] | { readonly [key: string]: AppDataJson };
-export type AppDataAction = "create" | "update" | "delete";
-
-export const APP_DATA_LIMITS = Object.freeze({
-	keyLength: 64,
-	inputBytes: 16 * 1024,
-	depth: 12,
-	nodes: 1024,
-	stringBytes: 8 * 1024,
-	pageItems: 16,
-	pageBytes: 32 * 1024,
-	cursorBytes: 256,
-});
+export type { AppDataAction, AppDataDocument, AppDataGet, AppDataPage, AppDataReceipt } from "./app-data-value.ts";
+export { APP_DATA_LIMITS, appDataIncarnation, parseAppDataDocument } from "./app-data-value.ts";
 
 export class AppDataConflictError extends Error {
 	override readonly name = "AppDataConflictError";
@@ -34,31 +18,6 @@ export class AppDataConflictError extends Error {
 		super("Application data precondition no longer matches");
 		this.kind = kind;
 	}
-}
-
-export interface AppDataDocument {
-	readonly key: string;
-	readonly revision: number;
-	readonly value: AppDataJson;
-}
-
-export interface AppDataGet {
-	readonly incarnation?: string;
-	readonly document?: AppDataDocument;
-}
-
-export interface AppDataPage {
-	readonly incarnation?: string;
-	readonly revision: number;
-	readonly items: readonly AppDataDocument[];
-	readonly nextCursor?: string;
-}
-
-export interface AppDataReceipt {
-	readonly action: AppDataAction;
-	readonly key: string;
-	readonly incarnation: string;
-	readonly revision: number;
 }
 
 interface MutationFields {
@@ -108,98 +67,12 @@ export interface AppDataRemovalCommit extends AppDataRemovalReceipt {
 	readonly stateDigest: string;
 }
 
-function bounded(actual: number, maximum: number, kind: ConstructorParameters<typeof InputLimitError>[0]): void {
-	if (actual > maximum) {
-		throw new InputLimitError(kind, maximum, actual);
-	}
-}
-
-function detachedJson(value: unknown): AppDataJson {
-	let nodes = 0;
-	let bytes = 0;
-	const ancestors = new Set<object>();
-	const inspectText = (text: string): void => {
-		bounded(bytes + text.length, APP_DATA_LIMITS.stringBytes, "canonicalStringBytes");
-		bytes += Buffer.byteLength(requireWellFormedText(text), "utf8");
-		bounded(bytes, APP_DATA_LIMITS.stringBytes, "canonicalStringBytes");
-	};
-	const visit = (current: unknown, depth: number): AppDataJson => {
-		bounded(depth, APP_DATA_LIMITS.depth, "canonicalDepth");
-		nodes += 1;
-		bounded(nodes, APP_DATA_LIMITS.nodes, "canonicalNodes");
-		if (typeof current === "string") {
-			inspectText(current);
-			return current;
-		}
-		if (current === null || typeof current === "boolean") {
-			return current;
-		}
-		if (typeof current === "number" && Number.isFinite(current)) {
-			return current === 0 ? 0 : current;
-		}
-		if (typeof current !== "object" || ancestors.has(current)) {
-			throw new InputValidationError("Application data must be acyclic JSON");
-		}
-		ancestors.add(current);
-		try {
-			if (Array.isArray(current)) {
-				return arrayValues(current, Number.MAX_SAFE_INTEGER, (length) => {
-					bounded(nodes + length, APP_DATA_LIMITS.nodes, "canonicalNodes");
-				}).map((item) => visit(item, depth + 1));
-			}
-			const fields = dataFields(current, {
-				inspectSize: (size) => {
-					nodes += size;
-					bounded(nodes, APP_DATA_LIMITS.nodes, "canonicalNodes");
-				},
-				inspectKey: inspectText,
-			});
-			return Object.fromEntries([...fields.keys()].toSorted().map((key) => [key, visit(fields.get(key), depth + 1)]));
-		} finally {
-			ancestors.delete(current);
-		}
-	};
-	const owned = visit(value, 1);
-	bounded(encodedBytes(owned), APP_DATA_LIMITS.inputBytes, "canonicalBytes");
-	return owned;
-}
-
 function encodedBytes(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
 export function appDataDigest(value: unknown): string {
 	return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
-}
-
-function documentKey(value: unknown): string {
-	if (
-		typeof value !== "string" ||
-		value.length > APP_DATA_LIMITS.keyLength ||
-		!/^[a-zA-Z0-9]/u.test(value) ||
-		/[^a-zA-Z0-9_-]/u.test(value)
-	) {
-		throw new InputValidationError("Invalid application data document key");
-	}
-	return value;
-}
-
-function positiveRevision(value: unknown): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-		throw new InputValidationError("Invalid application data revision");
-	}
-	return value;
-}
-
-export function appDataIncarnation(value: unknown): string {
-	if (
-		typeof value !== "string" ||
-		value.length !== 36 ||
-		!/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/u.test(value)
-	) {
-		throw new InputValidationError("Invalid application data incarnation");
-	}
-	return value;
 }
 
 export function parseAppDataGet(value: unknown): string {
@@ -314,15 +187,6 @@ export function parseAppDataCommit(value: unknown): AppDataCommit {
 		digest: digestField(fields.get("digest")),
 		action,
 		key: documentKey(fields.get("key")),
-	};
-}
-
-export function parseAppDataDocument(value: unknown): AppDataDocument {
-	const fields = fixedDataFields(value, [["key", "revision", "value"]]);
-	return {
-		key: documentKey(fields.get("key")),
-		revision: positiveRevision(fields.get("revision")),
-		value: detachedJson(fields.get("value")),
 	};
 }
 

@@ -72,6 +72,33 @@ describe("published interactive resources", () => {
 		await expect(fetch(listener.url)).rejects.toBeInstanceOf(TypeError);
 	});
 
+	it("serves the page data API only at its exact preview URL", async () => {
+		const snapshot = version('<script src="../libraries/pi-data.js"></script>');
+		const listener = await startInteractivePreview(origin, snapshot, () =>
+			Promise.reject(new Error("Unexpected library read for the page data API")),
+		);
+		try {
+			const url = new URL("../libraries/pi-data.js", listener.url);
+			const script = await fetch(url);
+			const body = await script.arrayBuffer();
+			expect({
+				status: script.status,
+				type: script.headers.get("content-type"),
+				cors: script.headers.get("access-control-allow-origin"),
+				cache: script.headers.get("cache-control"),
+				empty: body.byteLength === 0,
+			}).toStrictEqual({ status: 200, type: "text/javascript", cors: "null", cache: "no-store", empty: false });
+			const rejected = await Promise.all([
+				fetch(new URL("?extra", url)),
+				fetch(new URL("/libraries/pi-data.js", url)),
+				fetch(url, { method: "POST" }),
+			]);
+			expect(rejected.map(({ status }) => status)).toStrictEqual([404, 404, 404]);
+		} finally {
+			await listener.close();
+		}
+	});
+
 	it("offers Run for a published entry beyond the static preview and default renderer limits", async () => {
 		const snapshot = publishedPreviewFixture("<!doctype html><p>Chart</p>".padEnd(1_048_577, " "));
 		const viewer = await startNodeInertPreview(snapshot.version.ref, {

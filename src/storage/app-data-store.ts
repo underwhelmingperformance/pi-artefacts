@@ -32,6 +32,7 @@ type AppDataQueries = Pick<
 export interface AppDataStoreOptions {
 	readonly directoryIo?: ManagedDirectoryIo;
 	readonly newIncarnation?: () => string;
+	readonly withMutationFence?: (use: (operations: LockScope) => Promise<AppDataReceipt>) => Promise<AppDataReceipt>;
 	readonly queries?: (database: AppDataQueries) => Partial<AppDataQueries>;
 }
 
@@ -74,7 +75,7 @@ function checkCancellation(path: string, signal?: Readonly<AbortSignal>): void {
 	}
 }
 
-/** Removal enters with the operations writer fence held and must never wait for a data writer. */
+/** A caller with the operations writer fence must never wait for a data writer. */
 export class AppDataStore {
 	readonly #root: StoreRoot;
 	readonly #options: AppDataStoreOptions;
@@ -237,38 +238,39 @@ export class AppDataStore {
 		recheck: () => void,
 		signal?: Readonly<AbortSignal>,
 	): Promise<AppDataReceipt> {
-		return this.#run(
-			artefactId,
-			(scope) => {
-				recheck();
-				const change = {
-					artefactId,
-					authorityScope,
-					mutation,
-					newIncarnation: mutation.incarnation ?? (this.#options.newIncarnation ?? randomUUID)(),
-				};
-				return this.#commit(
-					scope,
-					(db, approve) => db.mutateAppData(change, approve),
-					recheck,
-					async (failure) => {
-						const [proof] = await Promise.allSettled([this.#queries(scope).appDataReceipt(change)]);
-						if (proof.status === "rejected") {
-							throw new AggregateError(
-								[failure, errorCause(proof.reason)],
-								"Application data commit and recovery failed",
-								{ cause: failure },
-							);
-						}
-						if (!proof.value) {
-							throw errorCause(failure);
-						}
-						return proof.value;
-					},
-				);
-			},
-			signal,
-		);
+		const write = (scope: LockScope) => {
+			recheck();
+			const change = {
+				artefactId,
+				authorityScope,
+				mutation,
+				newIncarnation: mutation.incarnation ?? (this.#options.newIncarnation ?? randomUUID)(),
+			};
+			return this.#commit(
+				scope,
+				(db, approve) => db.mutateAppData(change, approve),
+				recheck,
+				async (failure) => {
+					const [proof] = await Promise.allSettled([this.#queries(scope).appDataReceipt(change)]);
+					if (proof.status === "rejected") {
+						throw new AggregateError(
+							[failure, errorCause(proof.reason)],
+							"Application data commit and recovery failed",
+							{ cause: failure },
+						);
+					}
+					if (!proof.value) {
+						throw errorCause(failure);
+					}
+					return proof.value;
+				},
+			);
+		};
+		const { withMutationFence } = this.#options;
+		if (withMutationFence) {
+			return withMutationFence((operations) => this.#locked(artefactId, operations, "mutation", write));
+		}
+		return this.#run(artefactId, write, signal);
 	}
 
 	async #commit<Result>(
@@ -316,7 +318,7 @@ export class AppDataStore {
 	async #locked<Value>(
 		artefactId: ArtefactId,
 		admission: LockScope,
-		mode: "standard" | "usage" | Pick<AppDataRemovalObserver, "releaseFailed">,
+		mode: "standard" | "usage" | "mutation" | Pick<AppDataRemovalObserver, "releaseFailed">,
 		use: (scope: LockScope) => Promise<Value>,
 		recoverReleaseFailure?: (value: Value, failure: Readonly<Error>) => Value | undefined,
 	): Promise<Value> {
@@ -341,7 +343,7 @@ export class AppDataStore {
 			.acquire(path, {
 				...(admission.signal ? { signal: admission.signal } : {}),
 				...(existingOnly ? { existingOnly } : {}),
-				...(removal === undefined ? {} : { waitMs: 0 }),
+				...(removal !== undefined || mode === "mutation" ? { waitMs: 0 } : {}),
 			})
 			.catch((error: unknown) => {
 				if (removal === undefined) {

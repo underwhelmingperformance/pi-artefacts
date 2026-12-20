@@ -608,6 +608,19 @@ Set `app_data: true` when publishing with `artefact` to opt in. Omitting `app_da
 head's setting and defaults to off on the first publication. Explicit `false` disables access without deleting records.
 Publication does not grant access.
 
+### Let a page use its documents
+
+Use a saved Pi session. The viewer omits **Run with data** in `--no-session` mode. Open the current version from its
+original binding with `/artefacts open`. While Pi is idle, choose **Run with data** and check the artefact ID and
+version in Pi before approving. The page can read, create, update and delete its local documents. Changes persist across
+runs. **Close** ends access for that run. A new run needs fresh approval. **Run** and automated screenshots never
+receive access.
+
+This approval is independent of the agent's read permission. For example, a notebook can save an entry locally even when
+the agent cannot read it. To inspect a saved value with Pi, approve the agent separately.
+
+### Let the agent read documents
+
 Use `/artefacts data-grant` with the same JSON selection from the idle native TUI. The selection must be the originating
 binding at the exact current published head with application data enabled. Pi opens a separate trusted local review page
 that shows the selection and warns that values read by the agent can enter the model context and Pi transcript. The page
@@ -621,11 +634,10 @@ Results are in key order. A page can contain fewer items to keep its compact JSO
 and formatting to this page. Pass `nextCursor` as `cursor` with the same prefix (or still omit the prefix for an
 unfiltered list). Restart without the cursor if the prefix or database changes.
 
-There is no agent write access, and authored pages do not gain any database capability. Only one grant is active at a
-time. The grant remains in memory and applies only to the original session, branch, binding generation and enabled
-published head. A new head, changed binding generation, branch navigation or reload requires fresh consent. An already
-admitted read can still finish after a later publication, but only for its original Pi run, after storage work has
-drained.
+The agent can only read documents. Only one agent grant is active at a time. The grant remains in memory and applies
+only to the original session, branch, binding generation and enabled published head. A new head, changed binding
+generation, branch navigation or reload requires fresh consent. An already admitted read can still finish after a later
+publication, but only for its original Pi run, after storage work has drained.
 
 If you reopen a user or custom message while its parent is current, Pi can leave the same branch selected even when the
 editor opens. The extension revokes the grant and existing clients when you start that navigation. If another extension
@@ -883,7 +895,8 @@ starts afresh from the published `index.html`, even if you are reading another f
 viewer uses the local assets and offline libraries from that version. To run a later publication, open the new version
 in Pi. Choose **Close** to discard the interactive state and return to the viewer. When **Close** has focus, Enter or
 Escape closes the preview. Inside the artefact, scripts can handle keystrokes, including Escape. Use Shift+Tab to move
-back through the controls to **Close**. Use the limited preview for annotations.
+back through the controls to **Close**. Use the limited preview for annotations. For an artefact with [local
+documents][local-documents], **Run with data** requests separate approval in Pi.
 
 The viewer adjusts fragment links in the published HTML and SVG to scroll within the running document. If a script
 creates a link, use `link.href = new URL("#details", location.href).href`. Assigning `"#details"` directly resolves the
@@ -897,6 +910,7 @@ Expand **Run unavailable** to see why the viewer could not prepare the document,
 invalid. **HTML diagnostics** lists up to 50 parser messages for `index.html`, with line and column numbers when
 available and a count of omitted messages. These messages do not cover JavaScript errors at runtime.
 
+[local-documents]: #private-application-data
 [Connection-Allowlist]: https://developer.chrome.com/blog/connection-allowlist-announcement
 
 When the limited preview is available, choose **Whole artefact** to comment on the version. If the preview has
@@ -1178,7 +1192,8 @@ pairing credentials or comment submission authority. Authored scripts, network, 
 unavailable in the reviewable rendition.
 
 When the viewer prepares **Run**, a second loopback listener serves the rendered document, published non-HTML assets and
-requested libraries under a separate random URL. The interactive frame has no review bridge or Pi API. Closing the
+requested libraries under a separate random URL. The interactive frame has no review controls. For **Run with data**,
+the viewer sends document requests on behalf of the approved frame and keeps the grant token in the viewer. Closing the
 interactive preview removes the frame. Use `/artefacts close` to revoke the URLs. Pi cannot close pages that are already
 loaded in your browser.
 

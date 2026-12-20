@@ -48,8 +48,9 @@ features. Each milestone can include several independently testable commits.
     libraries. It reports HTML diagnostics and checks browser support before loading authored scripts. **Follow**
     preserves the reading position across revisions and keeps the last successful preview on failure. The Pi tool
     reports runtime diagnostics and captures light and dark screenshots at 1280×800 and 390×844.
-11. **Application documents**. Support local reads, edits, revision conflicts, backup and authorised deletion.
-    Demonstrate separate page and agent permissions across navigation and restart.
+11. **Application documents** (in progress). A page can request access for one run. Pi checks the selected version and
+    branch before asking for approval. Ordinary runs and automated checks have no access. Exercise local reads, edits,
+    conflicts, backup and authorised deletion across navigation and restart with separate page and agent permissions.
 12. **Library, cleanup and export**. Search and browse by origin, inspect usage and preview removals before
     confirmation. Protect retained and active versions. Default to self-contained static HTML. Require explicit
     activation for interactive HTML and explain the weaker isolation. Support PNG and PDF. Verify offline behaviour on

@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import type { ReadonlyDeep } from "type-fest";
 
 import { interactiveBootstrap } from "#interactive-bootstrap-script";
+import { pageDataApi } from "#page-data-api-script";
 
 import type { ReadSnapshot } from "../api/types.ts";
 import type { OwnedFiles } from "../domain/owned-files.ts";
@@ -46,11 +47,15 @@ function publicationRoutes(shellOrigin: string, base: string, publication: Rende
 		policy,
 	);
 	const source = previewResponse(200, publication.html, undefined, "text/plain; charset=utf-8");
+	const api = previewResponse(200, pageDataApi, undefined, "text/javascript");
 	const cors = { "Access-Control-Allow-Origin": "null" };
 	return (path: string): ResourceResponse => {
 		switch (path) {
 			case "files/index.html": {
 				return { ...page, headers: { ...page.headers, ...headers } };
+			}
+			case "libraries/pi-data.js": {
+				return { ...api, headers: { ...api.headers, ...cors } };
 			}
 			case "document": {
 				return {

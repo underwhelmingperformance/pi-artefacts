@@ -7,6 +7,7 @@ import { startInteractivePreview } from "../server/interactive-preview.ts";
 import type { LocalApprovalHost } from "../server/local-approval.ts";
 import { startNodeInertPreview, startNodeReviewableInertPreview } from "../server/node-inert-preview.ts";
 import type { RunViewerComments } from "../server/viewer-comments.ts";
+import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
 import { errorCause } from "../storage/errors.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
@@ -86,10 +87,34 @@ export function nativeViewerStart(
 		) {
 			return startNodeInertPreview(ref, reader, previous);
 		}
+		const { ui } = context;
+		const isCurrentUi = () =>
+			currentRuntime() === runtime &&
+			currentContext() === context &&
+			context.mode === "tui" &&
+			context.hasUI &&
+			context.ui === ui;
 		return startNodeReviewableInertPreview(ref, reader, {
 			...timing,
 			newOperationId,
 			run: viewerReviewRunner(context, runtime, selection),
+			grantPageData: (signal) => {
+				if (!isCurrentUi()) {
+					throw new AppDataAuthorityError();
+				}
+				return runtime.grantPageData(
+					context,
+					selection,
+					isCurrentUi,
+					({ ref: page }, cancellation) =>
+						ui.confirm(
+							"Allow local data access for this run?",
+							`Artefact ${page.artefactId}\nVersion ${page.version}\nThe page can read and change local data during this run. Changes persist. This does not grant the agent access.`,
+							{ signal: cancellation },
+						),
+					signal,
+				);
+			},
 		});
 	};
 }

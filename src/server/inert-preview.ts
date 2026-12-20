@@ -8,6 +8,7 @@ import type { ReadonlyDeep } from "type-fest";
 
 import { followingBridge } from "#following-bridge-script";
 import { followingView } from "#following-view-script";
+import { pageDataView } from "#page-data-view-script";
 import { reviewStylesheet as commentStylesheet } from "#review-stylesheet";
 import { reviewScript } from "#viewer-comments-script";
 import { sourceViewScript } from "#viewer-script";
@@ -102,6 +103,7 @@ type PreviewRouteResult = LoopbackResponse | Promise<LoopbackResponse>;
 type InertPreviewDependencies = PreviewReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
+	readonly pageData?: (path: string, origin: string) => void;
 	readonly comments?: (
 		path: string,
 		origin: string,
@@ -191,6 +193,7 @@ function notFound(): PreviewResponse {
 
 const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
 const followingBridgeHash = createHash("sha256").update(followingBridge).digest("base64");
+const pageDataViewHash = createHash("sha256").update(pageDataView).digest("base64");
 const followingViewHash = createHash("sha256").update(followingView).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
 const reviewStylesheet = `${sourceViewStylesheet}\n${commentStylesheet}\n${viewerElementPickerStylesheet}`;
@@ -658,12 +661,21 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			interactiveUrl === undefined
 				? ""
 				: ` <button type="button" id="run-artefact" data-url="${interactiveUrl}" hidden>Run</button>`;
+		const dataPath = `/p/${capability}/data`;
+		const pageData =
+			interactiveUrl !== undefined && publication.version.appData === true && comments !== undefined
+				? dependencies.pageData
+				: undefined;
+		const dataControl =
+			pageData === undefined
+				? ""
+				: ` <button type="button" id="run-with-data" data-endpoint="${dataPath}" hidden>Run with data</button>`;
 		const followControl =
 			follow === undefined
 				? ""
 				: ` <button type="button" id="follow-artefact" data-url="${followPath}" data-frame="${renditionPath}" data-version="${ref.version}" hidden>Follow</button>`;
 		const frameSources = `${shell.origin}${renditionPath}${interactiveUrl === undefined ? "" : ` ${interactiveUrl}`}`;
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${followControl}${commentControl}${pickControl}</div>`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
 		const commentsMarkup =
@@ -677,6 +689,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 </details>
 </header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
+		const dataScript = pageData === undefined ? "" : `<script>${pageDataView}</script>`;
+		const dataPolicy = pageData === undefined ? "" : ` 'sha256-${pageDataViewHash}'`;
 		const followScript = follow === undefined ? "" : `<script>${followingView}</script>`;
 		const followPolicy = follow === undefined ? "" : ` 'sha256-${followingViewHash}'`;
 		const script = comments === undefined ? sourceViewScript : reviewScript;
@@ -707,12 +721,13 @@ ${commentsMarkup}
 </section>
 ${renditionMarkup}
 </div>
-${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script>${followScript}</body></html>`,
-					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script>${followScript}${dataScript}</body></html>`,
+					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}${dataPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});
 		}
 		comments?.(commentsPath, shell.origin, content, earlierAvailable, renditionPath);
+		pageData?.(dataPath, shell.origin);
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {

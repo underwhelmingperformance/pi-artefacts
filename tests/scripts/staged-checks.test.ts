@@ -14,6 +14,7 @@ const formSpecs = [...editingSpecs, focusSpec, geometrySpec];
 const reviewSpecs = [...formSpecs, ...sessionSpecs];
 const following = "tests/browser/following.spec.ts";
 const interactivePreview = "tests/browser/interactive-preview.spec.ts";
+const pageData = "tests/browser/page-data.spec.ts";
 const interactiveView = "tests/browser/interactive-view.spec.ts";
 const interactiveTest = "tests/server/interactive-preview.test.ts";
 const managedCheck = "tests/browser/managed-check.spec.ts";
@@ -31,6 +32,7 @@ const previewSpecs = [
 	"tests/browser/source-position.spec.ts",
 	"tests/browser/source-position-relocation.spec.ts",
 	interactivePreview,
+	pageData,
 	following,
 ];
 const viewerSpecs = [...previewSpecs, interactiveView];
@@ -75,6 +77,7 @@ const nativeDataTests = [
 const nativeTests = ["tests/pi/native-authoring.test.ts", ...nativeDataTests];
 const authoringTests = [
 	"tests/pi/authoring-runtime.test.ts",
+	"tests/pi/authoring-runtime-page-data.test.ts",
 	"tests/pi/authoring-runtime-private-draft.test.ts",
 	...recoveryTests,
 	"tests/pi/artefact-tool.test.ts",
@@ -111,12 +114,19 @@ const backupTests = [
 	"tests/storage/sqlite-app-data.test.ts",
 ];
 const appDataTests = [
-	...nativeDataTests,
+	...nativeTests,
 	"tests/service/app-data-service.test.ts",
 	"tests/storage/sqlite-app-data.test.ts",
 	"tests/pi/artefact-data-tool.test.ts",
 	"tests/pi/authoring-runtime-app-data-removal.test.ts",
+	"tests/pi/authoring-runtime-page-data.test.ts",
 	"tests/pi/authoring-runtime-published-content-usage.test.ts",
+	"tests/server/viewer-page-data.test.ts",
+];
+const pageDataTests = [
+	"tests/server/viewer-page-data.test.ts",
+	"tests/server/node-inert-preview.test.ts",
+	"tests/pi/native-authoring.test.ts",
 ];
 const viewerTests = [
 	"tests/server/inert-preview.test.ts",
@@ -129,6 +139,7 @@ const viewerTests = [
 	"tests/server/viewer-earlier-pins.test.ts",
 	"tests/server/viewer-feedback.test.ts",
 	"tests/server/viewer-frame-connection.test.ts",
+	"tests/server/viewer-page-data.test.ts",
 	"tests/server/viewer-pairing.test.ts",
 	"tests/server/viewer-pick-session.test.ts",
 ];
@@ -296,7 +307,7 @@ describe("staged checks", () => {
 				packed: false,
 			},
 		},
-		...[...formSpecs, interactivePreview, interactiveView].map((spec) => ({
+		...[...formSpecs, interactivePreview, pageData, interactiveView].map((spec) => ({
 			change: spec,
 			diff: `A\0${spec}\0`,
 			expected: { tests: [], browser: [spec], packed: false },
@@ -313,7 +324,7 @@ describe("staged checks", () => {
 		},
 		...[
 			{ module: "native-review-draft-command", browser: sessionSpecs },
-			{ module: "native-viewer-review", browser: [...reviewSpecs, interactivePreview] },
+			{ module: "native-viewer-review", browser: [...reviewSpecs, interactivePreview, pageData] },
 			{ module: "artefact-viewer-command", browser: [commandSpec] },
 			{ module: "unknown-review-bridge", browser: "all" },
 		].map(({ module, browser }) => ({
@@ -358,7 +369,7 @@ describe("staged checks", () => {
 			diff: "M\0src/service/static-previews.ts\0",
 			expected: {
 				tests: ["src/service/static-previews.ts"],
-				browser: ["tests/browser/gallery.spec.ts", ...sessionSpecs, interactivePreview],
+				browser: ["tests/browser/gallery.spec.ts", ...sessionSpecs, interactivePreview, pageData],
 				packed: false,
 			},
 		},
@@ -581,6 +592,11 @@ describe("staged checks", () => {
 			expected: { tests: appDataTests, browser: [], packed: false },
 		},
 		{
+			change: "application data values in the host and the page",
+			diff: "M\0src/domain/app-data-value.ts\0",
+			expected: { tests: appDataTests, browser: [pageData], packed: false },
+		},
+		{
 			change: "the Pi application data workflows",
 			diff: "M\0src/pi/app-data.ts\0",
 			expected: { tests: appDataTests, browser: configurationSpecs.slice(1), packed: false },
@@ -654,7 +670,7 @@ describe("staged checks", () => {
 		...[
 			{ module: "source-view", browser: viewerSpecs },
 			{ module: "following-view", browser: [following] },
-			{ module: "interactive-view", browser: [interactivePreview, interactiveView] },
+			{ module: "interactive-view", browser: [interactivePreview, pageData, interactiveView] },
 		].map(({ module, browser }) => ({
 			change: module,
 			diff: `M\0src/browser/${module}.ts\0`,
@@ -671,7 +687,18 @@ describe("staged checks", () => {
 		].map(({ path, tests, packed }) => ({
 			change: path,
 			diff: `A\0${path}\0`,
-			expected: { tests, browser: [interactivePreview], packed },
+			expected: { tests, browser: [interactivePreview, pageData], packed },
+		})),
+		...[
+			{ path: "src/browser/page-data-api.ts", tests: [interactiveTest], packed: true },
+			{ path: "src/browser/page-data-view.ts", tests: pageDataTests, packed: true },
+			{ path: "src/protocol/page-data-operation.ts", tests: [...pageDataTests, interactiveTest], packed: false },
+			{ path: "src/protocol/page-data.ts", tests: [...pageDataTests, interactiveTest], packed: false },
+			{ path: "src/server/viewer-page-data.ts", tests: pageDataTests, packed: false },
+		].map(({ path, tests, packed }) => ({
+			change: path,
+			diff: `A\0${path}\0`,
+			expected: { tests, browser: [pageData], packed },
 		})),
 		...[
 			{ path: "server/capture-preview", tests: [checkPreview], browser: captureSpecs },
@@ -818,7 +845,7 @@ describe("staged checks", () => {
 			diff: "M\0src/render/bounds.ts\0M\0src/render/html.ts\0M\0src/render/document.ts\0",
 			expected: {
 				tests: ["tests/render/document.test.ts", "tests/render/publication.test.ts", interactiveTest],
-				browser: ["tests/browser/render-document.spec.ts", interactivePreview],
+				browser: ["tests/browser/render-document.spec.ts", interactivePreview, pageData],
 				packed: true,
 			},
 		},
@@ -853,6 +880,7 @@ describe("staged checks", () => {
 				...toolTests,
 				"tests/pi/authoring-runtime-open.test.ts",
 				...appDataTests,
+				...pageDataTests,
 				...sessionTests,
 				...placementTests,
 				...viewerTests,

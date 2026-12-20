@@ -18,7 +18,8 @@ const reviewForm = [...formSpecs, reviewLifecycle];
 const reviewSpecs = [...reviewForm, reviewCommand];
 const reviewSessions = [reviewLifecycle, reviewCommand];
 const following = "tests/browser/following.spec.ts";
-const interactivePreview = "tests/browser/interactive-preview.spec.ts";
+const pageData = "tests/browser/page-data.spec.ts";
+const interactiveSpecs = ["tests/browser/interactive-preview.spec.ts", pageData];
 const interactiveView = "tests/browser/interactive-view.spec.ts";
 const managedCheck = "tests/browser/managed-check.spec.ts";
 const captureSpecs = ["tests/browser/capture-preview.spec.ts", managedCheck];
@@ -31,7 +32,7 @@ const previewSpecs = [
 	"tests/browser/source-highlighting.spec.ts",
 	"tests/browser/source-position.spec.ts",
 	"tests/browser/source-position-relocation.spec.ts",
-	interactivePreview,
+	...interactiveSpecs,
 	following,
 ];
 const viewerSpecs = [...previewSpecs, interactiveView];
@@ -41,7 +42,7 @@ const nativeAuthoringSpecs = ["tests/browser/gallery.spec.ts", ...appDataSpecs, 
 const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/extension.ts", ["tests/browser/standalone-removal.spec.ts", reviewCommand]],
 	["src/service/library-service.ts", ["tests/browser/gallery.spec.ts"]],
-	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions, interactivePreview]],
+	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions, ...interactiveSpecs]],
 	["src/service/document-annotations.ts", reviewSessions],
 	["src/server/private-review-form.ts", [reviewCommand]],
 	["src/server/node-private-review-form.ts", [reviewCommand]],
@@ -55,15 +56,21 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/browser/rendition-text.ts", ["tests/browser/rendition-text.spec.ts"]],
 	["src/browser/viewer-dom.ts", viewerSpecs],
 	["src/browser/source-view.ts", viewerSpecs],
-	["src/browser/interactive-view.ts", [interactivePreview, interactiveView]],
-	["src/browser/interactive-bootstrap.ts", [interactivePreview]],
-	["src/server/interactive-preview.ts", [interactivePreview]],
+	["src/browser/interactive-view.ts", [...interactiveSpecs, interactiveView]],
+	["src/browser/interactive-bootstrap.ts", interactiveSpecs],
+	["src/browser/page-data-api.ts", [pageData]],
+	["src/browser/page-data-view.ts", [pageData]],
+	["src/domain/app-data-value.ts", [pageData]],
+	["src/protocol/page-data-operation.ts", [pageData]],
+	["src/protocol/page-data.ts", [pageData]],
+	["src/server/viewer-page-data.ts", [pageData]],
+	["src/server/interactive-preview.ts", interactiveSpecs],
 	["src/server/capture-preview.ts", captureSpecs],
 	["src/server/check-preview.ts", captureSpecs],
 	["src/server/node-check-images.ts", [managedCheck]],
 	["src/server/node-preview-checks.ts", [managedCheck]],
 	["src/service/preview-checks.ts", [managedCheck]],
-	["src/render/publication.ts", [interactivePreview]],
+	["src/render/publication.ts", interactiveSpecs],
 	["src/domain/review-text.ts", ["tests/browser/rendition-text.spec.ts"]],
 	["src/server/viewer-comments.ts", reviewSpecs],
 	["src/server/viewer-comments-view.ts", reviewSpecs],
@@ -78,7 +85,7 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/pi/artefact-viewer-command.ts", [reviewCommand]],
 	["src/pi/native-authoring.ts", nativeAuthoringSpecs],
 	["src/pi/native-review-draft-command.ts", reviewSessions],
-	["src/pi/native-viewer-review.ts", [...reviewSpecs, interactivePreview]],
+	["src/pi/native-viewer-review.ts", [...reviewSpecs, ...interactiveSpecs]],
 	["src/pi/exact-review-session.ts", reviewSessions],
 	["src/pi/private-review-commands.ts", reviewSessions],
 	["src/pi/review-saved-points.ts", reviewSessions],
@@ -147,6 +154,7 @@ const reviewSessionTests = [
 const interactiveTests = ["tests/server/interactive-preview"];
 const checkPreview = "tests/server/check-preview";
 const imageTests = [checkPreview, "tests/server/node-check-images"];
+const pageDataTests = ["tests/server/viewer-page-data", "tests/server/node-inert-preview", "tests/pi/native-authoring"];
 const previewTests = [
 	"tests/server/inert-preview",
 	...interactiveTests,
@@ -172,11 +180,13 @@ const nativeTests = ["tests/pi/native-authoring.test.ts", ...nativeDataTests];
 const dataStoreTests = ["tests/service/app-data-service", "tests/storage/sqlite-app-data"];
 const backupTests = ["tests/pi/native-app-data-backup.test.ts", ...dataStoreTests];
 const appDataTests = [
-	...nativeDataTests,
+	...nativeTests,
 	...dataStoreTests,
 	"tests/pi/artefact-data-tool",
 	"tests/pi/authoring-runtime-app-data-removal",
+	"tests/pi/authoring-runtime-page-data",
 	"tests/pi/authoring-runtime-published-content-usage",
+	"tests/server/viewer-page-data",
 ];
 const protectionTests = ["tests/storage/active-use", "tests/storage/retained-reference"];
 const toolTests = ["tests/pi/artefact-tool", ...nativeTests];
@@ -196,6 +206,7 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["tests/pi/native-authoring-fixture.ts", nativeTests],
 	["tests/pi/native-app-data-fixture.ts", nativeDataTests],
 	["src/domain/app-data.ts", appDataTests],
+	["src/domain/app-data-value.ts", appDataTests],
 	["src/domain/app-data-backup.ts", backupTests],
 	["src/storage/app-data-backup.ts", backupTests],
 	["src/storage/app-data-store.ts", appDataTests],
@@ -253,6 +264,11 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/following-preview.ts", ["tests/server/inert-preview"]],
 	["src/browser/interactive-view.ts", ["tests/server/inert-preview"]],
 	["src/browser/interactive-bootstrap.ts", interactiveTests],
+	["src/browser/page-data-api.ts", interactiveTests],
+	["src/browser/page-data-view.ts", pageDataTests],
+	["src/protocol/page-data-operation.ts", [...pageDataTests, ...interactiveTests]],
+	["src/protocol/page-data.ts", [...pageDataTests, ...interactiveTests]],
+	["src/server/viewer-page-data.ts", pageDataTests],
 	["src/server/interactive-preview.ts", interactiveTests],
 	["src/server/capture-preview.ts", [checkPreview]],
 	["src/server/check-preview.ts", imageTests],
@@ -376,7 +392,9 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 				tests.add(file);
 			}
 			browser.add("tests/browser/render-document.spec.ts");
-			browser.add(interactivePreview);
+			for (const spec of interactiveSpecs) {
+				browser.add(spec);
+			}
 			packed = true;
 			continue;
 		}

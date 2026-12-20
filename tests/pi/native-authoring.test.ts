@@ -1143,6 +1143,65 @@ describe("native Pi authoring", () => {
 		},
 	);
 
+	it("asks the original Pi UI for native page data access on each run", async () => {
+		const { host, ui, unsubscribe } = await fixture({
+			persistent: true,
+			composition: { nativeReview: { pointIo: nodePiSavedPointIo } },
+			viewerCommentTiming: { monotonicNow: () => 0, scheduleExpiry: () => () => {} },
+		});
+		const { session } = host.runtime;
+		const confirm = vi.fn<ExtensionUIContext["confirm"]>(() => Promise.resolve(true)).mockResolvedValueOnce(false);
+		const replacement = vi.fn<ExtensionUIContext["confirm"]>(() => Promise.resolve(true));
+		await session.bindExtensions({ mode: "tui", uiContext: { ...ui(), confirm } });
+		const { binding, client, version } = await publishForInspection(host, true);
+		const { url } = await client.open({ target: { kind: "binding", bindingId: binding.id }, viewer: "static" });
+		const viewer = await fetchLoopback(url);
+		const page = await viewer.text();
+		const run = elements(page, ["button"]).find(({ attributes }) => attributes["id"] === "run-with-data");
+		const path = run?.attributes["data-endpoint"];
+		assert.ok(path !== undefined);
+		const endpoint = new URL(path, url);
+		assert.equal(endpoint.origin, new URL(url).origin);
+		const post = async (request: unknown) => {
+			const response = await fetch(endpoint, {
+				method: "POST",
+				headers: { Origin: endpoint.origin, "Content-Type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ request: JSON.stringify(request) }),
+				redirect: "error",
+			});
+			const body: unknown = await response.json();
+			return { status: response.status, body };
+		};
+		const denied = { status: 403, body: { ok: false, code: "denied" } };
+		const grant = { action: "grant" };
+		await expect(post(grant)).resolves.toStrictEqual(denied);
+		const approved = await post(grant);
+		const token = dataFields(dataFields(approved.body).get("value")).get("token");
+		expect(approved).toStrictEqual({ status: 200, body: { ok: true, value: { token } } });
+		const get = { action: "get", token, input: { key: "notes" } };
+		await expect(post(get)).resolves.toStrictEqual({ status: 200, body: { ok: true, value: {} } });
+		session.extensionRunner.setUIContext({ ...ui(), confirm: replacement }, "tui");
+		const stale = await post(get);
+		const refused = await post(grant);
+		const original = confirm.mock.calls.map(([title, message, options]) => ({
+			title,
+			message,
+			cancellable: options?.signal instanceof AbortSignal,
+		}));
+		const prompt = {
+			title: "Allow local data access for this run?",
+			message: `Artefact ${version.ref.artefactId}\nVersion ${version.ref.version}\nThe page can read and change local data during this run. Changes persist. This does not grant the agent access.`,
+			cancellable: true,
+		};
+		expect({ stale, refused, original, replacement: replacement.mock.calls }).toStrictEqual({
+			stale: denied,
+			refused: denied,
+			original: [prompt, prompt],
+			replacement: [],
+		});
+		unsubscribe();
+	});
+
 	it.each([
 		{
 			change: "same-leaf UI rebind",

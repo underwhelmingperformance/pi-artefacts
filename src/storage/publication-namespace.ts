@@ -260,7 +260,7 @@ export class PublicationNamespace {
 		);
 	}
 
-	/** Use exact-generation evidence under the canonical writer fence. Only removal may try a data fence without waiting. */
+	/** Use exact-generation evidence under the canonical writer fence. Never wait for a data fence here. */
 	async withCommittedBindingAdvances<Value>(
 		binding: BindingSnapshot,
 		admission: LockScope,

@@ -15,7 +15,7 @@ import { validateInput } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import type { AppDataGrantApprovalPresenter, AppDataGrantApprovalRequest } from "../server/app-data-grant-approval.ts";
 import { AppDataAuthorityError, AppDataService } from "../service/app-data-service.ts";
-import type { AppDataInspection } from "../service/app-data-service.ts";
+import type { AppDataInspection, PageDataGrant } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { AppDataBackups, backupDocuments } from "../storage/app-data-backup.ts";
 import type { AppDataBackupIo, AppDataBackupReceipt } from "../storage/app-data-backup.ts";
@@ -113,7 +113,7 @@ function isAgentAppDataCancellation(
 	}
 }
 
-function isAppDataRemovalAuthorityDenial(error: unknown): boolean {
+function isAppDataAuthorityDenial(error: unknown): boolean {
 	return error instanceof AppDataAuthorityError || error instanceof PublishedReferenceMissingError;
 }
 
@@ -127,7 +127,7 @@ function isAppDataRemovalRevocation(
 		if (stage !== "work" && error instanceof AuthoringAdmissionError && error.reason === "stale_runtime") {
 			return true;
 		}
-		if (stage === "delivery" && isAppDataRemovalAuthorityDenial(error)) {
+		if (stage === "delivery" && isAppDataAuthorityDenial(error)) {
 			return true;
 		}
 		if (reason !== undefined && error === reason) {
@@ -139,7 +139,7 @@ function isAppDataRemovalRevocation(
 				// Atomic staging wraps a pre-rename authority guard in an I/O error.
 				return (
 					(cause instanceof AuthoringAdmissionError && cause.reason === "stale_runtime") ||
-					isAppDataRemovalAuthorityDenial(cause)
+					isAppDataAuthorityDenial(cause)
 				);
 			}
 			return reason !== undefined && error.kind === "cancelled" && cause === reason;
@@ -188,6 +188,8 @@ export interface AppDataGrantPresentation {
 	readonly confirm: AppDataGrantApprovalPresenter;
 }
 
+export type PageDataConfirmation = (selection: AppDataSelection, signal: Readonly<AbortSignal>) => Promise<boolean>;
+
 interface AgentAppDataGrant {
 	readonly origin: PiRegistryBranch;
 	readonly selection: AppDataSelection;
@@ -197,6 +199,10 @@ type AgentAppDataRead<Snapshot> = (
 	service: Readonly<Pick<AppDataService, "get" | "list">>,
 	signal: Readonly<AbortSignal>,
 ) => Promise<Snapshot>;
+
+export interface PiPageDataOrigin extends PiCommandOrigin {
+	readonly currentBranch: () => PiRegistryBranch;
+}
 
 interface AppDataCommandSelection {
 	readonly selection: AppDataSelection;
@@ -232,6 +238,12 @@ interface PiAppDataHost {
 	readonly root: Promise<StoreRoot>;
 	readonly limits: PublicationOperationLimits;
 	readonly admitCommand: (ctx: PiRegistryContext, isCurrentUi?: () => boolean) => PiCommandOrigin;
+	readonly admitPage: (
+		ctx: PiRegistryContext,
+		granted: PiRegistryBranch,
+		isCurrentUi: () => boolean,
+		signal: Readonly<AbortSignal>,
+	) => PiPageDataOrigin;
 	readonly admitAgentRead: (
 		ctx: PiRegistryContext,
 		granted: PiRegistryBranch,
@@ -261,7 +273,10 @@ export class PiAppData {
 		await Promise.all(this.#commands);
 	}
 
-	async #selectAppData(admission: PiCommandOrigin, selection: AppDataSelection): Promise<AppDataCommandSelection> {
+	async #selectAppData(
+		admission: PiCommandOrigin | PiPageDataOrigin,
+		selection: AppDataSelection,
+	): Promise<AppDataCommandSelection> {
 		const { origin, projector, requireOrigin, signal } = admission;
 		const { bindingId, expectedBindingGeneration, ref } = selection;
 		const root = await this.#host.root;
@@ -283,19 +298,18 @@ export class PiAppData {
 			throw new AppDataAuthorityError();
 		}
 		const { binding } = projected;
-		const requireSelection = (): void => {
+		const requireSelection = (advances: readonly CommittedPredecessor[] = []): void => {
 			requireOrigin();
-			if (this.#host.consumed(binding, origin)) {
+			// A checkout can commit after a new conversation entry and before Pi records the binding change.
+			const branch = "currentBranch" in admission ? admission.currentBranch() : origin;
+			if (
+				this.#host.consumed(binding, branch) ||
+				advances.some((candidate) => this.#host.available(candidate, branch))
+			) {
 				throw new AppDataAuthorityError();
 			}
 		};
-		const requireUnadvanced = (advances: readonly CommittedPredecessor[]): void => {
-			requireSelection();
-			if (advances.some((candidate) => this.#host.available(candidate, origin))) {
-				throw new AppDataAuthorityError();
-			}
-		};
-		return { selection, root, namespace, binding, admission, requireSelection, requireUnadvanced };
+		return { selection, root, namespace, binding, admission, requireSelection, requireUnadvanced: requireSelection };
 	}
 
 	#withAppDataSelectedReference(
@@ -341,7 +355,15 @@ export class PiAppData {
 		);
 	}
 
-	#withAgentAppDataHead(checked: AppDataCommandSelection, admit?: () => void): Promise<void> {
+	#withEnabledAppDataHead(checked: AppDataCommandSelection): Promise<void>;
+	#withEnabledAppDataHead<Value>(
+		checked: AppDataCommandSelection,
+		use: (scope: LockScope) => Value | Promise<Value>,
+	): Promise<Value>;
+	#withEnabledAppDataHead<Value>(
+		checked: AppDataCommandSelection,
+		use?: (scope: LockScope) => Value | Promise<Value>,
+	): Promise<Value | undefined> {
 		const { root, namespace, binding, selection, admission, requireUnadvanced } = checked;
 		return root.run(
 			(scope) =>
@@ -360,7 +382,7 @@ export class PiAppData {
 							throw new AppDataAuthorityError();
 						}
 						requireUnadvanced(advances);
-						admit?.();
+						return use?.(fenceScope);
 					},
 					admission.requireOrigin,
 				),
@@ -390,7 +412,7 @@ export class PiAppData {
 			};
 			const check = (async () => {
 				requireForm();
-				await this.#withAgentAppDataHead(
+				await this.#withEnabledAppDataHead(
 					{ ...checked, admission: { ...checked.admission, signal: formSignal, requireOrigin: requireForm } },
 					() => {
 						requireForm();
@@ -460,18 +482,23 @@ export class PiAppData {
 		return true;
 	}
 
-	async grantAgentAppData(ctx: PiRegistryContext, input: unknown, present: AppDataGrantPresentation): Promise<boolean> {
-		const origin = this.#host.admitCommand(ctx, present.isCurrentUi);
+	async #requestGrant(
+		ctx: PiRegistryContext,
+		input: unknown,
+		isCurrentUi: () => boolean,
+		cancellation: Readonly<AbortSignal>,
+		confirm: (checked: AppDataCommandSelection) => Promise<boolean>,
+	): Promise<AppDataCommandSelection | undefined> {
+		const origin = this.#host.admitCommand(ctx, isCurrentUi);
 		const admission: PiCommandOrigin = {
 			...origin,
-			signal: AbortSignal.any([origin.signal, present.cancellation]),
+			signal: AbortSignal.any([origin.signal, cancellation]),
 			requireOrigin: () => {
 				origin.requireOrigin();
-				present.cancellation.throwIfAborted();
+				cancellation.throwIfAborted();
 			},
 		};
 		admission.requireOrigin();
-		const previous = this.#grant;
 		const selection = appDataInspectionSelection(input);
 		Object.freeze(selection.ref);
 		Object.freeze(selection);
@@ -479,21 +506,136 @@ export class PiAppData {
 		this.#commands.add(drained.promise);
 		try {
 			const checked = await this.#selectAppData(admission, selection);
-			await this.#withAgentAppDataHead(checked);
-			if (!(await this.#confirmAppDataGrant(checked, present.confirm))) {
-				return false;
-			}
-			await this.#withAgentAppDataHead(checked);
+			await this.#withEnabledAppDataHead(checked);
 			checked.requireSelection();
-			if (this.#grant !== previous) {
-				throw new AppDataAuthorityError();
+			if (!(await confirm(checked))) {
+				return undefined;
 			}
-			this.#grant = { origin: admission.origin, selection };
-			return true;
+			checked.requireSelection();
+			await this.#withEnabledAppDataHead(checked);
+			return checked;
 		} finally {
 			this.#commands.delete(drained.promise);
 			drained.resolve();
 		}
+	}
+
+	async grantPageData(
+		ctx: PiRegistryContext,
+		input: unknown,
+		isCurrentUi: () => boolean,
+		confirm: PageDataConfirmation,
+		lifetime: Readonly<AbortSignal>,
+	): Promise<PageDataGrant> {
+		const checked = await this.#requestGrant(ctx, input, isCurrentUi, lifetime, ({ selection, admission }) =>
+			confirm(selection, admission.signal),
+		);
+		if (!checked) {
+			throw new AppDataAuthorityError();
+		}
+		checked.requireSelection();
+		return this.#pageGrant(checked.selection, lifetime, (signal) =>
+			this.#host.admitPage(ctx, checked.admission.origin, isCurrentUi, signal),
+		);
+	}
+
+	#pageService(checked: AppDataCommandSelection): AppDataService {
+		const { selection, admission } = checked;
+		const store = new AppDataStore(checked.root, {
+			withMutationFence: (write) => this.#withEnabledAppDataHead(checked, write),
+		});
+		return new AppDataService(store, {
+			admit: async (access) => {
+				if (access === "read") {
+					await this.#withEnabledAppDataHead(checked);
+				}
+				return {
+					ref: selection.ref,
+					bindingId: selection.bindingId,
+					bindingGeneration: selection.expectedBindingGeneration,
+					authority: appDataDigest(["pi-page-data-v1", admission.origin.sessionId]),
+					recheck: () => {
+						checked.requireSelection();
+						return true;
+					},
+				};
+			},
+		});
+	}
+
+	#pageGrant(
+		selection: AppDataSelection,
+		lifetime: Readonly<AbortSignal>,
+		admit: (signal: Readonly<AbortSignal>) => PiPageDataOrigin,
+	): PageDataGrant {
+		const revoked = new AbortController();
+		const signal = AbortSignal.any([lifetime, revoked.signal]);
+		const calls = new Set<Promise<void>>();
+		const request = async <Result>(
+			use: (service: AppDataService, signal: Readonly<AbortSignal>) => Promise<Result>,
+			caller?: Readonly<AbortSignal>,
+		): Promise<Result> => {
+			if (signal.aborted) {
+				throw new AppDataAuthorityError();
+			}
+			const cancellation = caller ? AbortSignal.any([signal, caller]) : signal;
+			cancellation.throwIfAborted();
+			const drained = Promise.withResolvers<void>();
+			calls.add(drained.promise);
+			this.#commands.add(drained.promise);
+			try {
+				const admission = admit(cancellation);
+				admission.requireOrigin();
+				const checked = await this.#selectAppData(admission, selection);
+				const [result] = await Promise.allSettled([use(this.#pageService(checked), cancellation)]);
+				if (result.status === "rejected" && !(result.reason instanceof AppDataConflictError)) {
+					throw errorCause(result.reason);
+				}
+				await this.#withEnabledAppDataHead(checked);
+				checked.requireSelection();
+				if (result.status === "rejected") {
+					throw errorCause(result.reason);
+				}
+				return result.value;
+			} catch (error) {
+				if (isAppDataAuthorityDenial(error) || (error instanceof AuthoringAdmissionError && !cancellation.aborted)) {
+					revoked.abort();
+				}
+				throw error;
+			} finally {
+				this.#commands.delete(drained.promise);
+				calls.delete(drained.promise);
+				drained.resolve();
+			}
+		};
+		return {
+			signal,
+			get: (input, caller) => request((service, active) => service.get(input, active), caller),
+			list: (input, caller) => request((service, active) => service.list(input, active), caller),
+			create: (input, caller) => request((service, active) => service.create(input, active), caller),
+			update: (input, caller) => request((service, active) => service.update(input, active), caller),
+			delete: (input, caller) => request((service, active) => service.delete(input, active), caller),
+			close: async () => {
+				revoked.abort();
+				await Promise.all(calls);
+			},
+		};
+	}
+
+	async grantAgentAppData(ctx: PiRegistryContext, input: unknown, present: AppDataGrantPresentation): Promise<boolean> {
+		const previous = this.#grant;
+		const checked = await this.#requestGrant(ctx, input, present.isCurrentUi, present.cancellation, (candidate) =>
+			this.#confirmAppDataGrant(candidate, present.confirm),
+		);
+		if (!checked) {
+			return false;
+		}
+		checked.requireSelection();
+		if (this.#grant !== previous) {
+			throw new AppDataAuthorityError();
+		}
+		this.#grant = { origin: checked.admission.origin, selection: checked.selection };
+		return true;
 	}
 
 	getAgentAppData<Result>(
@@ -580,7 +722,7 @@ export class PiAppData {
 		try {
 			requireOrigin();
 			const checked = await this.#selectAppData({ origin, projector, signal, requireOrigin }, selection);
-			await this.#withAgentAppDataHead(checked);
+			await this.#withEnabledAppDataHead(checked);
 			const { ref, bindingId, expectedBindingGeneration } = selection;
 			const service = new AppDataService(new AppDataStore(checked.root), {
 				admit: (access) =>
@@ -606,7 +748,7 @@ export class PiAppData {
 				}
 				throw error;
 			});
-			await this.#withAgentAppDataHead(checked);
+			await this.#withEnabledAppDataHead(checked);
 			requireRecipient();
 			if (snapshot instanceof AppDataConflictError) {
 				throw snapshot;
@@ -1081,7 +1223,7 @@ export class PiAppData {
 			if (result.status === "failed") {
 				diagnoseUndelivered(result.error);
 			}
-			const denied = isAppDataRemovalAuthorityDenial(failure);
+			const denied = isAppDataAuthorityDenial(failure);
 			if (failure instanceof AuthoringAdmissionError) {
 				if (result.status === "failed") {
 					throw failure;
