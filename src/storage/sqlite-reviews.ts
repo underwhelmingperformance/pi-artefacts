@@ -35,6 +35,8 @@ export interface ReviewJournalKey {
 	readonly scopeId: string;
 }
 
+export const REVIEW_DRAFT_SCOPE_BATCH = 100;
+
 export interface SavedDraftSubmission {
 	readonly scope: string;
 	readonly revision: number;
@@ -236,6 +238,18 @@ export class SqliteReviews {
 		} catch (error) {
 			throw new StorageRecordError(id, errorCause(error));
 		}
+	}
+
+	lastDraftScope(scopes: readonly string[]): string | undefined {
+		if (scopes.length === 0 || scopes.length > REVIEW_DRAFT_SCOPE_BATCH) {
+			throw new InputValidationError("Invalid private draft lookup batch size");
+		}
+		const row = this.#database
+			.prepare(`SELECT candidate.value FROM json_each(?) AS candidate
+				WHERE EXISTS (SELECT 1 FROM exact_review_draft WHERE scope = candidate.value)
+				ORDER BY candidate.key DESC LIMIT 1`)
+			.get(JSON.stringify(scopes.map((id) => reviewHash(id))));
+		return row && reviewHash(row["value"]);
 	}
 
 	replaceExactDraft(input: ExactReviewDraftRecord): ReviewReceipt {

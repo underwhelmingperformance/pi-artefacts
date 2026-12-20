@@ -84,6 +84,7 @@ const dispatch: Dispatch = {
 	mutateAppData: (store, query, port) => store.mutateAppData(query.args[0], mutationAuthority(port)),
 	removeAppData: (store, query, port) => store.removeAppData(query.args[0], mutationAuthority(port)),
 	exactReviewDraft: (store, query) => store.exactReviewDraft(...query.args),
+	lastReviewDraftScope: (store, query) => store.lastReviewDraftScope(...query.args),
 	replaceExactReviewDraft: (store, query, port) =>
 		store.replaceExactReviewDraft(query.args[0], mutationAuthority(port)),
 	reviewHead: (store, query) => store.reviewHead(...query.args),

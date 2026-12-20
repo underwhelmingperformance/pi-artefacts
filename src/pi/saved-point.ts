@@ -49,7 +49,11 @@ interface PiSavedPointOptions {
 	readonly expectedFile?: PiSavedPointFileIdentity;
 	readonly expectedCustomEntry?: ExpectedCustomEntry;
 	/** Final use must be synchronous here. The evidence itself grants no authority and the fence is not a file lock. */
-	readonly atFence?: (evidence: PiSavedPointEvidence, recheck: () => undefined) => undefined;
+	readonly atFence?: (
+		evidence: PiSavedPointEvidence,
+		recheck: () => undefined,
+		ancestors: Iterable<ReviewAncestryPoint>,
+	) => undefined;
 }
 
 export class PiSavedPointError extends Error {
@@ -395,6 +399,22 @@ interface BranchSnapshot {
 	readonly ancestryDigest: string;
 }
 
+function verifiedAncestors(snapshot: BranchSnapshot, leafId: string): Iterable<ReviewAncestryPoint> {
+	return Object.freeze({
+		*[Symbol.iterator]() {
+			// Only checkedRow guarantees that JSON.stringify reproduces the original bytes in disk key order.
+			const digest = createHash("sha256").update(JSON.stringify(snapshot.header)).update("\n");
+			for (const [id, row] of snapshot.entries) {
+				if (id === leafId) {
+					return;
+				}
+				digest.update(JSON.stringify(row)).update("\n");
+				yield Object.freeze({ leafId: id, ancestryDigest: digest.copy().digest("hex") });
+			}
+		},
+	});
+}
+
 function checkedHeader(line: string): Readonly<Record<string, unknown>> {
 	const header = checkedRow(line);
 	if (
@@ -609,6 +629,7 @@ export async function observePiSavedPoint(
 		| {
 				readonly evidence: PiSavedPointEvidence;
 				readonly recheck: () => undefined;
+				readonly ancestors: Iterable<ReviewAncestryPoint>;
 		  }
 		| undefined = undefined;
 	try {
@@ -668,6 +689,7 @@ export async function observePiSavedPoint(
 				file,
 				point: Object.freeze({ sessionId: head.sessionId, ...disk }),
 			}),
+			ancestors: verifiedAncestors(snapshot, head.leafId),
 			recheck: (): undefined => {
 				try {
 					checkFence(active, head, file, stamp, io, lifetime);
@@ -682,6 +704,6 @@ export async function observePiSavedPoint(
 	} catch (error) {
 		throw savedPointIoFailure(error);
 	}
-	atFence?.(observed.evidence, observed.recheck);
+	atFence?.(observed.evidence, observed.recheck, observed.ancestors);
 	return observed.evidence;
 }

@@ -299,6 +299,10 @@ class PublicationQueries {
 		return this.#send<"exactReviewDraft">(() => ({ query: { method: "exactReviewDraft", args } }));
 	}
 
+	lastReviewDraftScope(...args: Queries["lastReviewDraftScope"]["args"]): Promise<Result<"lastReviewDraftScope">> {
+		return this.#send<"lastReviewDraftScope">(() => ({ query: { method: "lastReviewDraftScope", args } }));
+	}
+
 	replaceExactReviewDraft(
 		input: Queries["replaceExactReviewDraft"]["args"][0],
 		requireAuthority: () => void,

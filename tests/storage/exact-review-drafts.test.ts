@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
+import { draftIdentifier } from "../../src/domain/draft.ts";
 import { exactReviewMutation } from "../../src/domain/exact-review-draft.ts";
 import type { DraftTarget, ExactReviewDraftKey } from "../../src/domain/exact-review-draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
@@ -39,6 +40,70 @@ const point = { nodeId: "a".repeat(64), position: { x: 0, y: 0.5 } };
 const pin = { kind: "pin", point } as const;
 
 describe("exact private review drafts", () => {
+	it("offers only the nearest saved ancestor across a long branch until that draft is discarded", async () => {
+		await withReferenceStore(async (root) => {
+			const store = new ExactReviewDrafts(root);
+			const earlier = { ...key, point: { ...key.point, leafId: "earlier" } };
+			const parent = { ...key, point: { ...key.point, leafId: "parent" } };
+			const gap = Array.from({ length: 1024 }, (_, index) => ({
+				leafId: String(index),
+				ancestryDigest: reviewDigest(index),
+			}));
+			const ancestors = [earlier.point, ...gap.slice(0, 512), key.point, parent.point, ...gap.slice(512)];
+			const saved = mutation();
+			await root.run(async (scope) => {
+				const access = { scope, requireAuthority, committed: () => {} };
+				await store.mutate(earlier, { action: "save", input: mutation() }, access);
+				await store.mutate(key, { action: "save", input: mutation(), target: pin }, access);
+				await store.mutate(parent, { action: "save", input: saved, target: quote }, access);
+				const current = { ...key, point: { ...key.point, leafId: "current" } };
+				const offer = await store.findAncestor(current, ancestors, access);
+				const before = await store.read(current, access);
+				const input = {
+					ref: key.ref,
+					operationId: newOperationId(),
+					expectedRevision: 1,
+					expectedBindingGeneration: binding.generation,
+				};
+				await store.mutate(parent, { action: "discard", input }, access);
+				const after = await store.findAncestor(current, ancestors, access);
+				expect({ offer, before, after }).toStrictEqual({
+					offer: { status: "saved", revision: 1, userComment: saved.userComment, target: quote },
+					before: { status: "empty", revision: 0 },
+					after: undefined,
+				});
+			});
+		});
+	});
+
+	it("checks authority after searching the entire branch", async () => {
+		await withReferenceStore(async (root) => {
+			const store = new ExactReviewDrafts(root);
+			const authority = new AbortController();
+			const denied = new ReviewConflictError("authority");
+			function* ancestors() {
+				yield key.point;
+				authority.abort(denied);
+			}
+			await root.run(async (scope) => {
+				await store.mutate(
+					key,
+					{ action: "save", input: mutation() },
+					{ scope, requireAuthority, committed: () => {} },
+				);
+				const current = { ...key, point: { ...key.point, leafId: "current" } };
+				await expect(
+					store.findAncestor(current, ancestors(), {
+						scope,
+						requireAuthority: () => {
+							authority.signal.throwIfAborted();
+						},
+					}),
+				).rejects.toBe(denied);
+			});
+		});
+	});
+
 	it.each([
 		{ target: pin, changed: { ...pin, point: { ...point, position: { x: 1, y: 0.5 } } } },
 		{ target: quote, changed: { ...quote, digest: reviewDigest("🦉") } },
@@ -275,6 +340,11 @@ describe("exact private review drafts", () => {
 		["replacement file instance", { ...key, file: { ...key.file, ino: "4" } }],
 		["different leaf", { ...key, point: { ...key.point, leafId: "other" } }],
 		["different ancestry", { ...key, point: { ...key.point, ancestryDigest: "b".repeat(64) } }],
+		["different session", { ...key, point: { ...key.point, sessionId: "other" } }],
+		[
+			"different binding",
+			{ ...key, bindingId: draftIdentifier("binding", "binding_22222222-2222-4222-8222-222222222222") },
+		],
 		["different version", { ...key, ref: { ...key.ref, version: 2 } }],
 	] as const)("does not restore private text for a %s", async (_description, other) => {
 		await withReferenceStore(async (root) => {
@@ -287,6 +357,10 @@ describe("exact private review drafts", () => {
 				status: "empty",
 				revision: 0,
 			});
+			const current = { ...other, point: { ...other.point, leafId: "current" } };
+			await expect(
+				root.run((scope) => store.findAncestor(current, [other.point], { scope, requireAuthority })),
+			).resolves.toBeUndefined();
 			await expect(root.run((scope) => store.read(key, { scope, requireAuthority }))).resolves.toStrictEqual({
 				status: "saved",
 				target: { kind: "document" },

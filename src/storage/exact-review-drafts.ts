@@ -11,12 +11,14 @@ import type {
 	ExactReviewDraftMutation,
 	ExactReviewDraftRecord,
 	ExactReviewDraftState,
+	ReviewAncestryPoint,
 } from "../domain/exact-review-draft.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import type { LockScope } from "./kernel-lock.ts";
 import { withReviewLock } from "./review-journals.ts";
+import { REVIEW_DRAFT_SCOPE_BATCH } from "./sqlite-reviews.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 interface DraftAccess {
@@ -64,6 +66,39 @@ export class ExactReviewDrafts {
 			present?.(state);
 			return state;
 		});
+	}
+
+	async findAncestor(
+		key: ExactReviewDraftKey,
+		ancestors: Iterable<ReviewAncestryPoint>,
+		access: DraftAccess,
+	): Promise<Extract<ExactReviewDraftState, { status: "saved" }> | undefined> {
+		let nearest: string | undefined = undefined;
+		for await (const match of this.#ancestorScopes(key, ancestors, access.scope)) {
+			nearest = match ?? nearest;
+		}
+		const state =
+			nearest === undefined ? undefined : await this.#root.publications(access.scope).exactReviewDraft(nearest);
+		access.scope.signal?.throwIfAborted();
+		access.requireAuthority();
+		return state?.status === "saved" ? state : undefined;
+	}
+
+	async *#ancestorScopes(key: ExactReviewDraftKey, ancestors: Iterable<ReviewAncestryPoint>, scope: LockScope) {
+		const database = this.#root.publications(scope);
+		let batch: string[] = [];
+		for (const { leafId, ancestryDigest } of ancestors) {
+			scope.signal?.throwIfAborted();
+			const point = { sessionId: key.point.sessionId, leafId, ancestryDigest };
+			batch.push(exactReviewDraftScope({ ...key, point }));
+			if (batch.length === REVIEW_DRAFT_SCOPE_BATCH) {
+				yield database.lastReviewDraftScope(batch);
+				batch = [];
+			}
+		}
+		if (batch.length > 0) {
+			yield database.lastReviewDraftScope(batch);
+		}
 	}
 
 	mutate(

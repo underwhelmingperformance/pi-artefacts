@@ -21,10 +21,11 @@ import { setImmediate } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { ReviewAncestryPoint } from "../../src/domain/exact-review-draft.ts";
 import { LinuxSavedPointStatx } from "../../src/pi/linux-saved-point-stat.ts";
 import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import type { PiSavedPointDescriptor, PiSavedPointIo } from "../../src/pi/saved-point-io.ts";
-import { observePiSavedPoint, pinPiSavedPointFile } from "../../src/pi/saved-point.ts";
+import { observePiSavedPoint, PiSavedPointCache, pinPiSavedPointFile } from "../../src/pi/saved-point.ts";
 import type { PiSavedPointError, PiSavedPointEvidence, PiSavedPointManager } from "../../src/pi/saved-point.ts";
 import { NativeSyscallError } from "../../src/storage/native-integer.ts";
 
@@ -247,6 +248,40 @@ describe("saved Pi point evidence", () => {
 			freshManager.branch(label);
 			const returned = await observed(freshManager);
 			expect(returned).toStrictEqual(saved);
+		});
+
+		it("reproduces only the earlier saved points on the active branch, in root order", async () => {
+			const { manager, flush } = await fixture();
+			const root = flush();
+			const original = await observed(manager);
+			manager.appendCustomEntry("sibling");
+			manager.branch(root);
+			const parent = manager.appendCustomEntry("fixture", { text: "é 💡", count: 1 });
+			const earlier = await observed(manager);
+			const leaf = manager.appendLabelChange(parent, "Review");
+			manager.appendCustomEntry("descendant");
+			manager.branch(leaf);
+			const entry = manager.getEntry(parent);
+			assert.equal(entry?.type, "custom");
+			entry.data = { count: 1, text: "é 💡" };
+
+			const cache = new PiSavedPointCache();
+			const current = await observePiSavedPoint(() => manager, nodePiSavedPointIo, { cache });
+			assert.equal(current.status, "observed");
+			const traversals: ReviewAncestryPoint[][] = [];
+			const result = await observePiSavedPoint(() => manager, nodePiSavedPointIo, {
+				cache,
+				atFence: (_evidence, recheck, ancestors) => {
+					traversals.push([...ancestors]);
+					recheck();
+					traversals.push([...ancestors]);
+				},
+			});
+			const expected = [
+				{ leafId: root, ancestryDigest: original.point.ancestryDigest },
+				{ leafId: parent, ancestryDigest: earlier.point.ancestryDigest },
+			];
+			expect({ result, traversals }).toStrictEqual({ result: current, traversals: [expected, expected] });
 		});
 
 		it("separates a real SDK fork, byte-identical clone and hard-link alias from the source", async () => {

@@ -482,6 +482,10 @@ export class SqlitePublications {
 		return this.#transaction("read", () => this.#reviews.exactDraft(scope)?.state);
 	}
 
+	lastReviewDraftScope(scopes: readonly string[]) {
+		return this.#transaction("read", () => this.#reviews.lastDraftScope(scopes));
+	}
+
 	replaceExactReviewDraft(record: ExactReviewDraftRecord, requireAuthority: () => void) {
 		return this.#transaction("publish", () => {
 			const receipt = this.#reviews.replaceExactDraft(record);
