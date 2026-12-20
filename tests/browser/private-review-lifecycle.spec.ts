@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
+import type { Locator } from "@playwright/test";
 import pMap from "p-map";
 
 import { earlierNotes, originalComment } from "./earlier-pin-notes.ts";
@@ -40,7 +41,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			pane.getByText("Earlier comments", { exact: true }).click(),
 		]);
 		expect(historical.status()).toBe(200);
-		await expect(pane.getByRole("listitem")).toHaveCount(earlierNotes.length + 2);
+		await expect(pane.getByRole("listitem")).toHaveCount(earlierNotes.length + 4);
 		const quoted = pane.getByRole("listitem").filter({ hasText: "Check the weekend timetable." });
 		await expect(quoted.locator("blockquote")).toHaveText("Saturday sailings only.");
 		await quoted.getByRole("button", { name: "Locate text" }).click();
@@ -606,6 +607,276 @@ test("keeps both edits when another tab saves first and checks the revision on d
 	await terminal.quit();
 });
 
+function quoteHighlight(passage: Readonly<Locator>) {
+	return passage.evaluate((node) => ({
+		dimmed: CSS.highlights.has("review-quote-background"),
+		text: Array.from(CSS.highlights.get("review-quote") ?? [], (range) =>
+			range instanceof Range && node.contains(range.commonAncestorContainer) ? range.toString() : undefined,
+		),
+	}));
+}
+
+test("coalesces earlier quote navigation while a match is pending", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-match-quote-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	await page.locator("#comments > summary").click();
+	const pane = page.locator("#earlier-pins");
+	await pane.locator("summary").click();
+	const row = pane.getByRole("listitem").filter({ hasText: "Identify the quay under review." });
+	const review = row.getByRole("button", { name: "Review matches" });
+	const chooser = page.getByRole("region", { name: "Place earlier quote" });
+	const confirm = chooser.getByRole("button", { name: "Confirm placement" });
+	await routeNextComment(page, "quote-match", (route) => route.abort());
+	await review.click();
+	await expect(chooser).toContainText("Could not load this match.");
+	await expect(confirm).toBeDisabled();
+	await page.keyboard.press("Escape");
+	await expect(review).toBeFocused();
+
+	const pending = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	page.on("request", (request) => {
+		if (isCommentAction(request, "quote-match")) {
+			requests.push(new URLSearchParams(request.postData() ?? "").get("index") ?? "");
+		}
+	});
+	await routeNextComment(page, "quote-match", async (route) => {
+		const response = await route.fetch();
+		expect(response.ok()).toBe(true);
+		pending.resolve();
+		await release.promise;
+		await route.fulfill({ response });
+	});
+	try {
+		await review.click();
+		await pending.promise;
+		await expect(confirm).toBeFocused();
+		await page.keyboard.press("ArrowRight");
+		await page.keyboard.press("ArrowLeft");
+		await page.keyboard.press("ArrowLeft");
+		await expect(confirm).toBeDisabled();
+	} finally {
+		release.resolve();
+	}
+	await expect(chooser).toContainText("3 of 3");
+	await expect(confirm).toBeEnabled();
+	expect(requests).toStrictEqual(["0", "2"]);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const last = frame.getByText("Field review", { exact: true }).last();
+	await expect.poll(() => quoteHighlight(last)).toStrictEqual({ dimmed: true, text: ["Field review"] });
+	const loading = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	await routeNextComment(page, "quote-match", async (route) => {
+		const response = await route.fetch();
+		expect(response.ok()).toBe(true);
+		loading.resolve();
+		await finish.promise;
+		await route.fulfill({ response });
+	});
+	try {
+		await last.click();
+		await page.keyboard.press("ArrowLeft");
+		await loading.promise;
+		await expect(confirm).toBeDisabled();
+		await page.keyboard.press("Escape");
+		await expect(review).toBeFocused();
+	} finally {
+		finish.resolve();
+	}
+	await closeReview(page);
+	await terminal.quit();
+});
+
+function delayPlacementReports() {
+	const held: { event?: MessageEvent<unknown> } = {};
+	addEventListener("message", (event) => {
+		const data: unknown = event.data;
+		const { dataset } = document.documentElement;
+		const delay = dataset["delayReport"];
+		if (
+			delay === undefined ||
+			data === null ||
+			typeof data !== "object" ||
+			!("kind" in data) ||
+			data.kind !== delay ||
+			(delay === "spotlight-visibility" && "point" in data && data.point !== "outside")
+		) {
+			return;
+		}
+		event.stopImmediatePropagation();
+		dataset["reportPending"] = delay;
+		held.event = new MessageEvent("message", { data, origin: event.origin, source: event.source });
+	});
+	addEventListener("release-report", () => {
+		const { dataset } = document.documentElement;
+		delete dataset["delayReport"];
+		delete dataset["reportPending"];
+		if (held.event) {
+			dispatchEvent(held.event);
+			delete held.event;
+		}
+	});
+}
+
+test("confirms a quotation across inline markup only while the text is visible in its scroll container", async ({
+	page,
+}) => {
+	await page.addInitScript(delayPlacementReports);
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-clip-quote-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	await page.locator("#comments > summary").click();
+	const pane = page.locator("#earlier-pins");
+	await pane.locator("summary").click();
+	const row = pane.getByRole("listitem").filter({ hasText: "Include a scale on the map." });
+	await row.getByRole("button", { name: "Choose passage" }).click();
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const block = frame.locator("pre");
+	await block.evaluate((node) => {
+		document.getSelection()?.setBaseAndExtent(node.firstChild!, 0, node.lastChild!, 2);
+	});
+	await page.getByRole("button", { name: "Use selection", exact: true }).press("Enter");
+	const confirm = page.getByRole("button", { name: "Confirm placement" });
+	await expect(confirm).toBeEnabled();
+	await expect.poll(() => quoteHighlight(block)).toStrictEqual({ dimmed: true, text: ["Harbour"] });
+	const placements: string[] = [];
+	page.on("request", (request) => {
+		if (isCommentAction(request, "place-quote")) {
+			placements.push(new URLSearchParams(request.postData() ?? "").get("source") ?? "");
+		}
+	});
+	const root = page.locator("html");
+	const chooser = page.getByRole("region", { name: "Place earlier quote" });
+	await pMap(
+		["quote-preview", "confirm-quote-ack"],
+		async (delay) => {
+			await expect(confirm).toBeFocused();
+			await root.evaluate((node, kind) => {
+				node.dataset["delayReport"] = kind;
+			}, delay);
+			if (delay === "confirm-quote-ack") {
+				await page.keyboard.press("Enter");
+				await expect(root).toHaveAttribute("data-report-pending", delay);
+			}
+			await block.evaluate((node) => {
+				const [quote] = CSS.highlights.get("review-quote")!;
+				if (!(quote instanceof Range)) {
+					throw new Error("Missing quotation");
+				}
+				node.scrollLeft = quote.getBoundingClientRect().right - node.getBoundingClientRect().left / 2;
+			});
+			if (delay === "quote-preview") {
+				await expect(root).toHaveAttribute("data-report-pending", delay);
+				await expect(confirm).toBeEnabled();
+				await page.keyboard.press("Enter");
+			}
+			await expect(chooser).toContainText("Bring the passage into view");
+			await page.evaluate(() => dispatchEvent(new Event("release-report")));
+			await expect(confirm).toBeDisabled();
+			expect(placements).toStrictEqual([]);
+			await block.evaluate((node) => {
+				node.scrollLeft = 0;
+			});
+			await expect(confirm).toBeEnabled();
+		},
+		{ concurrency: 1 },
+	);
+	await confirm.press("Enter");
+	await expect(row.getByRole("button", { name: "Locate text" })).toBeFocused();
+	expect(placements).toStrictEqual(["manual"]);
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("remembers the chosen occurrence and replacement passage for earlier quotes", async ({ page }) => {
+	await page.addInitScript(delayPlacementReports);
+	await page.setViewportSize({ width: 1360, height: 850 });
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-place-quote-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	const pane = page.locator("#earlier-pins");
+	const openEarlier = async () => {
+		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+		await pairPreview(page, terminal);
+		await page.locator("#comments > summary").click();
+		await pane.locator("summary").click();
+	};
+	await openEarlier();
+	const repeated = pane.getByRole("listitem").filter({ hasText: "Identify the quay under review." });
+	const missing = pane.getByRole("listitem").filter({ hasText: "Include a scale on the map." });
+	const locateMatch = repeated.getByRole("button", { name: "Locate text" });
+	const locateReplacement = missing.getByRole("button", { name: "Locate text" });
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const matches = frame.getByText("Field review", { exact: true });
+	const replacement = frame.getByText("Updated map", { exact: true });
+	const chooser = page.getByRole("region", { name: "Place earlier quote" });
+	const confirm = chooser.getByRole("button", { name: "Confirm placement" });
+	const review = repeated.getByRole("button", { name: "Review matches" });
+	await expect(review).toBeEnabled();
+	await review.press("Enter");
+	await expect(chooser).toContainText("1 of 3");
+	await expect(confirm).toBeFocused();
+	await expect.poll(() => quoteHighlight(matches.first())).toStrictEqual({ dimmed: true, text: ["Field review"] });
+	const root = page.locator("html");
+	await root.evaluate((node) => {
+		node.dataset["delayReport"] = "confirm-quote-ack";
+	});
+	await page.keyboard.press("Enter");
+	await expect(root).toHaveAttribute("data-report-pending", "confirm-quote-ack");
+	await chooser.getByRole("button", { name: "Next match" }).press("Enter");
+	await expect(chooser).toContainText("2 of 3");
+	await expect.poll(() => quoteHighlight(matches.nth(1))).toStrictEqual({ dimmed: true, text: ["Field review"] });
+	await page.evaluate(() => dispatchEvent(new Event("release-report")));
+	await expect(confirm).toBeEnabled();
+	await confirm.press("Enter");
+	await expect(locateMatch).toBeFocused();
+	await expect.poll(() => quoteHighlight(matches.nth(1))).toStrictEqual({ dimmed: false, text: [] });
+
+	await missing.getByRole("button", { name: "Choose passage" }).click();
+	await replacement.selectText();
+	await page.getByRole("button", { name: "Use selection", exact: true }).click();
+	await expect(chooser.locator("blockquote")).toHaveText("Updated map");
+	await expect.poll(() => quoteHighlight(replacement)).toStrictEqual({ dimmed: true, text: ["Updated map"] });
+	const disclosure = frame.getByText("Map details", { exact: true });
+	await disclosure.click();
+	await expect(confirm).toBeDisabled();
+	await disclosure.click();
+	await expect(confirm).toBeEnabled();
+	await confirm.click();
+	await expect(locateReplacement).toBeFocused();
+	const choose = missing.getByRole("button", { name: "Choose passage" });
+	await choose.click();
+	await matches.first().selectText();
+	const use = page.getByRole("button", { name: "Use selection", exact: true });
+	await expect(use).toBeVisible();
+	await use.press("Escape");
+	await expect(chooser).toBeHidden();
+	await expect(choose).toBeFocused();
+	await closeReview(page);
+	await page.reload();
+	await openEarlier();
+	await expect(locateMatch).toBeEnabled();
+	await locateMatch.press("Enter");
+	await expect.poll(() => quoteHighlight(matches.nth(1))).toStrictEqual({ dimmed: false, text: ["Field review"] });
+	await expect(missing.locator("blockquote")).toHaveText(["Old map", "Updated map"]);
+	await locateReplacement.press("Enter");
+	await expect.poll(() => quoteHighlight(replacement)).toStrictEqual({ dimmed: false, text: ["Updated map"] });
+	await closeReview(page);
+	await terminal.quit();
+});
+
 test("reviews competing matches and manually places a missing pin without editing a draft", async ({ page }) => {
 	await page.setViewportSize({ width: 1360, height: 850 });
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-confirm-"));
@@ -771,36 +1042,7 @@ for (const change of ["review ends", "binding changes", "request fails"] as cons
 }
 
 test("confirms a manual placement only while the selected point on a tall element is visible", async ({ page }) => {
-	await page.addInitScript(() => {
-		const held: { event?: MessageEvent<unknown> } = {};
-		addEventListener("message", (event) => {
-			const data: unknown = event.data;
-			const { dataset } = document.documentElement;
-			const delay = dataset["delayReport"];
-			if (
-				delay === undefined ||
-				data === null ||
-				typeof data !== "object" ||
-				!("kind" in data) ||
-				data.kind !== delay ||
-				(delay === "spotlight-visibility" && "point" in data && data.point !== "outside")
-			) {
-				return;
-			}
-			event.stopImmediatePropagation();
-			dataset["reportPending"] = delay;
-			held.event = new MessageEvent("message", { data, origin: event.origin, source: event.source });
-		});
-		addEventListener("release-report", () => {
-			const { dataset } = document.documentElement;
-			delete dataset["delayReport"];
-			delete dataset["reportPending"];
-			if (held.event) {
-				dispatchEvent(held.event);
-				delete held.event;
-			}
-		});
-	});
+	await page.addInitScript(delayPlacementReports);
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-place-point-"));
 	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -888,44 +1130,51 @@ test("confirms a manual placement only while the selected point on a tall elemen
 	await terminal.quit();
 });
 
-test("reloads earlier comments after the preview disconnects during confirmation", async ({ page }) => {
-	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-place-reload-"));
-	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
-	assert.ok(typeof (await terminal.reply("ready")) === "string");
-	await publishLaterPreview(terminal, 2);
-	await openPreview(page, terminal);
-	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
-	await pairPreview(page, terminal);
-	await page.locator("#comments > summary").click();
-	const pane = page.locator("#earlier-pins");
-	await pane.locator("summary").click();
-	const row = pane.getByRole("listitem").filter({ hasText: "Clarify which route is step-free." });
-	await row.getByRole("button", { name: "Review matches" }).click();
-	const saved = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	await routeNextComment(page, "place", async (route) => {
-		const response = await route.fetch();
-		expect(response.ok()).toBe(true);
-		saved.resolve();
-		await release.promise;
-	});
-	try {
-		await page.getByRole("button", { name: "Confirm placement" }).click();
-		await saved.promise;
-		const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
-		await frame.locator("body").evaluate(() => {
-			location.reload();
+for (const { target, comment, action, locate } of [
+	{ target: "pin", comment: "Clarify which route is step-free.", action: "place", locate: "Locate Field review" },
+	{ target: "passage", comment: "Identify the quay under review.", action: "place-quote", locate: "Locate text" },
+] as const) {
+	test(`reloads earlier comments after the preview disconnects during confirmation of a ${target}`, async ({
+		page,
+	}) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-place-reload-"));
+		await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await publishLaterPreview(terminal, 2);
+		await openPreview(page, terminal);
+		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+		await pairPreview(page, terminal);
+		await page.locator("#comments > summary").click();
+		const pane = page.locator("#earlier-pins");
+		await pane.locator("summary").click();
+		const row = pane.getByRole("listitem").filter({ hasText: comment });
+		await row.getByRole("button", { name: "Review matches" }).click();
+		const saved = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		await routeNextComment(page, action, async (route) => {
+			const response = await route.fetch();
+			expect(response.ok()).toBe(true);
+			saved.resolve();
+			await release.promise;
 		});
-		await expect(pane.locator("#earlier-pins-status")).toContainText("Could not verify the pin placement.");
-		await expect(row).toHaveCount(0);
-	} finally {
-		release.resolve();
-	}
-	await pane.getByRole("button", { name: "Newest earlier comments" }).click();
-	await expect(row.getByRole("button", { name: "Locate Field review" })).toBeEnabled();
-	await closeReview(page);
-	await terminal.quit();
-});
+		try {
+			await page.getByRole("button", { name: "Confirm placement" }).click();
+			await saved.promise;
+			const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+			await frame.locator("body").evaluate(() => {
+				location.reload();
+			});
+			await expect(pane.locator("#earlier-pins-status")).toContainText(`Could not verify the ${target} placement.`);
+			await expect(row).toHaveCount(0);
+		} finally {
+			release.resolve();
+		}
+		await pane.getByRole("button", { name: "Newest earlier comments" }).click();
+		await expect(row.getByRole("button", { name: locate })).toBeEnabled();
+		await closeReview(page);
+		await terminal.quit();
+	});
+}
 
 for (const draft of ["empty", "saved", "reloaded"]) {
 	test(`quotes a Unicode selection across paragraphs and locates it after reopening review (draft: ${draft})`, async ({

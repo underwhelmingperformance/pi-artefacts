@@ -28,6 +28,10 @@ interface Watch {
 }
 
 interface Review {
+	placement:
+		| { readonly kind: "select-quote" | "compare-quote"; readonly request: number }
+		| { readonly kind: "preview-quote"; readonly request: number; shown?: boolean }
+		| undefined;
 	channel: string | undefined;
 	picking: ActivePick | undefined;
 	spotlight: Spotlight | undefined;
@@ -117,6 +121,7 @@ function listen(route: FrameRoute) {
 	const text = new RenditionText();
 	const targets = targetsById();
 	const review: Review = {
+		placement: undefined,
 		channel: undefined,
 		picking: undefined,
 		spotlight: undefined,
@@ -130,15 +135,24 @@ function listen(route: FrameRoute) {
 			return;
 		}
 		selectionScheduled = true;
+		const current = review.placement;
 		requestAnimationFrame(() => {
 			selectionScheduled = false;
-			if (!review.picking && !review.spotlight) {
+			if (review.picking || review.spotlight || current !== review.placement) {
+				return;
+			}
+			if (current?.kind === "select-quote") {
+				emit({ kind: "quote-selection", request: current.request, quote: text.selection() });
+			}
+			if (!current) {
 				parent.postMessage({ ...route, kind: "selection", quote: text.selection() }, shellOrigin);
 			}
 		});
 	});
 	document.addEventListener("pointerdown", () => {
-		text.clear();
+		if (!review.placement) {
+			text.clear();
+		}
 	});
 	let selectionSerial = 0;
 	const pickTabStops = new Map<string, { readonly attribute: string | null; readonly index: number }>();
@@ -171,12 +185,12 @@ function listen(route: FrameRoute) {
 		const box = node.getBoundingClientRect();
 		return box.width > 0 && box.height > 0 ? box : undefined;
 	}
-	function* clippingAncestors(id: string) {
-		for (
-			let ancestor = targets.get(id)?.parentElement;
-			ancestor && ancestor !== root;
-			ancestor = ancestor.parentElement
-		) {
+	type ClipTarget =
+		| { readonly kind: "element"; readonly id: string }
+		| { readonly kind: "quote"; readonly node: () => Node };
+	function* clippingAncestors(target: ClipTarget) {
+		const node = target.kind === "quote" ? target.node() : targets.get(target.id);
+		for (let ancestor = node?.parentElement; ancestor && ancestor !== root; ancestor = ancestor.parentElement) {
 			const { overflowX, overflowY } = getComputedStyle(ancestor);
 			if (overflowX !== "visible" || overflowY !== "visible") {
 				yield { ancestor, overflowX, overflowY };
@@ -184,9 +198,9 @@ function listen(route: FrameRoute) {
 		}
 	}
 
-	function clipFor(id: string): Clip {
+	function clipFor(target: ClipTarget): Clip {
 		let { left, top, right, bottom } = frameClip();
-		for (const { ancestor, overflowX, overflowY } of clippingAncestors(id)) {
+		for (const { ancestor, overflowX, overflowY } of clippingAncestors(target)) {
 			const clip = paddingBox(ancestor);
 			if (overflowX !== "visible") {
 				left = Math.max(left, clip.left);
@@ -205,7 +219,7 @@ function listen(route: FrameRoute) {
 		if (!box) {
 			return undefined;
 		}
-		const { left, top, right, bottom } = clipFor(id);
+		const { left, top, right, bottom } = clipFor({ kind: "element", id });
 		const rectangle = checkedRectangle([box.left, box.top, box.width, box.height, left, top, right, bottom]);
 		return rectangle && intersect(rectangle.box, rectangle.clip) ? rectangle : undefined;
 	}
@@ -449,6 +463,20 @@ function listen(route: FrameRoute) {
 			if (!event.isTrusted) {
 				return;
 			}
+			const { key } = event;
+			if (
+				review.placement &&
+				!event.altKey &&
+				!event.metaKey &&
+				!event.ctrlKey &&
+				(key === "Escape" ||
+					(review.placement.kind !== "select-quote" && (key === "ArrowRight" || key === "ArrowLeft")))
+			) {
+				event.preventDefault();
+				event.stopImmediatePropagation();
+				emit({ kind: "quote-key", request: review.placement.request, key });
+				return;
+			}
 			if (
 				review.spotlight &&
 				!event.altKey &&
@@ -526,15 +554,58 @@ function listen(route: FrameRoute) {
 		emit({ kind: "spotlight-visibility", ...measurement });
 	}
 
+	function quoteVisible(): boolean {
+		const range = text.preview;
+		if (!range) {
+			return false;
+		}
+		const walker = document.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+		walker.currentNode = range.startContainer;
+		const fragment = new Range();
+		const target: ClipTarget = { kind: "quote", node: () => fragment.startContainer };
+		for (let node: Node | null = walker.currentNode; node instanceof Text; node = walker.nextNode()) {
+			const start = node === range.startContainer ? range.startOffset : 0;
+			const end = node === range.endContainer ? range.endOffset : node.length;
+			if (start < end && node.parentElement?.checkVisibility({ visibilityProperty: true }) === true) {
+				fragment.setStart(node, start);
+				fragment.setEnd(node, end);
+				const clip = clipFor(target);
+				if ([...fragment.getClientRects()].some((rect) => intersect(rect, clip) !== undefined)) {
+					return true;
+				}
+			}
+			if (node === range.endContainer) {
+				break;
+			}
+		}
+		return false;
+	}
+
+	function updateQuoteVisibility(confirmation?: number) {
+		const { placement } = review;
+		if (placement?.kind !== "preview-quote") {
+			return;
+		}
+		const shown = quoteVisible();
+		if (placement.shown !== shown) {
+			placement.shown = shown;
+			emit({ kind: "quote-preview", request: placement.request, shown });
+		}
+		if (confirmation !== undefined) {
+			emit({ kind: "confirm-quote-ack", request: placement.request, confirmation, shown });
+		}
+	}
+
 	function refreshPicker() {
 		refreshOutline();
-		if ((!review.watch && !review.spotlight) || review.geometryFrame !== undefined) {
+		if ((!review.watch && !review.spotlight && !text.preview) || review.geometryFrame !== undefined) {
 			return;
 		}
 		review.geometryFrame = requestAnimationFrame(() => {
 			review.geometryFrame = undefined;
 			measureGeometry();
 			renderSpotlight();
+			updateQuoteVisibility();
 		});
 	}
 	const resize = new ResizeObserver(refreshPicker);
@@ -560,7 +631,7 @@ function listen(route: FrameRoute) {
 				continue;
 			}
 			observed.add(node);
-			for (const { ancestor } of clippingAncestors(id)) {
+			for (const { ancestor } of clippingAncestors({ kind: "element", id })) {
 				observed.add(ancestor);
 			}
 		}
@@ -610,7 +681,7 @@ function listen(route: FrameRoute) {
 				top: rect.top + rect.height * point.y - (top + bottom) / 2,
 			};
 		};
-		for (const { ancestor, overflowX, overflowY } of clippingAncestors(id)) {
+		for (const { ancestor, overflowX, overflowY } of clippingAncestors({ kind: "element", id })) {
 			const { left, top } = pointOffset(paddingBox(ancestor));
 			ancestor.scrollBy({
 				left: scrollable(overflowX) ? left : 0,
@@ -677,6 +748,7 @@ function listen(route: FrameRoute) {
 		switch (data.kind) {
 			case "connect":
 			case "disconnect": {
+				review.placement = undefined;
 				text.clear();
 				clearSpotlight();
 				stop();
@@ -700,6 +772,34 @@ function listen(route: FrameRoute) {
 					interaction <= selections.last &&
 					document.hasFocus();
 				emit({ kind: "confirm-focus-ack", request, pick, interaction, owned });
+				return;
+			}
+			case "confirm-quote": {
+				if (review.placement?.request === data.request) {
+					updateQuoteVisibility(data.confirmation);
+				}
+				return;
+			}
+			case "clear-quote": {
+				review.placement = undefined;
+				text.clear();
+				return;
+			}
+			case "compare-quote":
+			case "select-quote":
+			case "preview-quote": {
+				if (picking || review.spotlight) {
+					return;
+				}
+				const { kind, request } = data;
+				review.placement = { kind, request };
+				document.getSelection()?.removeAllRanges();
+				if (data.kind === "preview-quote") {
+					text.reveal(data, true);
+					updateQuoteVisibility();
+					return;
+				}
+				text.clear();
 				return;
 			}
 			case "locate-quote": {

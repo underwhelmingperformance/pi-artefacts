@@ -264,6 +264,22 @@ export class ExactReviewSession {
 		return original;
 	}
 
+	async confirmEarlierQuote(
+		item: EarlierAnnotation,
+		choice: unknown,
+		access: DraftRequestAuthority,
+		text: string,
+	): Promise<EarlierAnnotation> {
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		const result = await this.#root.run(
+			(scope) => annotations.confirmEarlierQuote(item, choice, this.#annotationAuthority(scope, signal, access), text),
+			signal,
+		);
+		this.requireDelivery(access);
+		return result;
+	}
+
 	async confirmEarlierPin(
 		pin: EarlierAnnotation,
 		choice: unknown,

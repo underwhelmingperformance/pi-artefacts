@@ -13,6 +13,37 @@ const annotationId = "annotation_12345678-1234-4234-8234-123456789abc";
 const deletion = { action: "delete", annotationId, capability, operation, revision: "2" };
 const edit = { ...deletion, action: "edit", comment };
 
+describe("earlier quote placement", () => {
+	const placement = "a".repeat(64);
+	const candidate = { action: "quote-match", capability, placement, index: "0" };
+	const range = { start: 1, end: 7 };
+	const choice = {
+		action: "place-quote",
+		capability,
+		placement,
+		source: "manual",
+		range: JSON.stringify(range),
+		digest: quote.digest,
+	};
+
+	it("accepts a single match index or a confirmed range with a digest", () => {
+		expect(viewerCommentInput(new URLSearchParams(candidate).toString())).toStrictEqual({ ...candidate, index: 0 });
+		expect(viewerCommentInput(new URLSearchParams(choice).toString())).toStrictEqual({ ...choice, range });
+	});
+
+	it.each([
+		{ ...candidate, index: "-1" },
+		{ ...candidate, index: "1e2" },
+		{ ...choice, source: "unknown" },
+		{ ...choice, digest: "bad" },
+		{ ...choice, range: "{}" },
+		{ ...choice, range: "[" },
+		{ ...choice, index: "2" },
+	])("refuses invalid quotation choices %#", (input) => {
+		expect(viewerCommentInput(new URLSearchParams(input).toString())).toBeUndefined();
+	});
+});
+
 describe("viewer feedback forms", () => {
 	const batchId = "batch_12345678-1234-4234-8234-123456789abc";
 	const send = { action: "send", capability, operation, revision: "2", annotationIds: annotationId };

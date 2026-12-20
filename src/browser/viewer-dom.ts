@@ -13,3 +13,15 @@ export function data(node: { readonly dataset: Readonly<DOMStringMap> }, key: st
 	}
 	return value;
 }
+
+export function placementButton(label: string, activate: () => void) {
+	const control = document.createElement("button");
+	control.type = "button";
+	control.textContent = label;
+	control.addEventListener("click", (event) => {
+		if (event.isTrusted) {
+			activate();
+		}
+	});
+	return control;
+}

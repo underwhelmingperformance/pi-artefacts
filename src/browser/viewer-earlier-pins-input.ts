@@ -1,8 +1,9 @@
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
-import type { EarlierCommentSummary, EarlierPinSummary } from "../protocol/viewer-comments.ts";
+import type { EarlierCommentSummary, EarlierPinSummary, Reply } from "../protocol/viewer-comments.ts";
 import { pinPoint, pinPosition, record } from "./viewer-comment-reply.ts";
+import type { SelectedText } from "./viewer-quote.ts";
 import { selectedText } from "./viewer-quote.ts";
 
 type AcceptPoint = (point: ElementPinPoint) => boolean;
@@ -13,10 +14,16 @@ export type EarlierCapability = string & { readonly [checkedCapability]: true };
 export type EarlierComment = EarlierCommentSummary<string>;
 export type EarlierPin = EarlierPinSummary<string>;
 
+export type EarlierQuote = Extract<EarlierComment, { readonly kind: "quote" }>;
 export type EarlierAuthorityLoss = "binding-changed" | "unavailable";
+interface PlacementFailure {
+	readonly kind: EarlierAuthorityLoss | "stale" | "unverified";
+}
+type QuoteMatchResult = Extract<Reply, { readonly kind: "quote-match" }> | PlacementFailure;
+export type QuotePlacementResult = Extract<Reply, { readonly kind: "placed-quote" }> | PlacementFailure;
 export type PlacementResult =
 	| { readonly kind: "placed"; readonly placement: string; readonly point: ElementPinPoint }
-	| { readonly kind: EarlierAuthorityLoss | "stale" | "unverified" };
+	| PlacementFailure;
 
 export type EarlierResult =
 	| { readonly kind: "page"; readonly pins: readonly EarlierComment[]; readonly cursor?: string }
@@ -38,18 +45,55 @@ function checkedPoint(value: unknown, accept?: AcceptPoint): value is ElementPin
 	return pinPoint(value) && isToken(value.nodeId) && accept?.(value) === true;
 }
 
-export function decodePlacementResult(value: unknown, accept: AcceptPoint): PlacementResult {
-	if (!record(value)) {
-		return { kind: "unverified" };
-	}
-	const { kind, reason, placement, point } = value;
-	if (kind === "error" && (reason === "binding-changed" || reason === "unavailable" || reason === "stale")) {
-		return { kind: reason };
-	}
-	if (kind === "placed" && isToken(placement) && checkedPoint(point, accept)) {
-		return { kind, placement, point };
+function placementFailure(value: unknown): PlacementFailure {
+	if (record(value) && value["kind"] === "error") {
+		const { reason } = value;
+		if (reason === "binding-changed" || reason === "unavailable" || reason === "stale") {
+			return { kind: reason };
+		}
 	}
 	return { kind: "unverified" };
+}
+
+export function decodePlacementResult(value: unknown, accept: AcceptPoint): PlacementResult {
+	if (record(value)) {
+		const { kind, placement, point } = value;
+		if (kind === "placed" && isToken(placement) && checkedPoint(point, accept)) {
+			return { kind, placement, point };
+		}
+	}
+	return placementFailure(value);
+}
+
+function checkedRange(range: unknown): range is SelectedText {
+	return selectedText(range) && Object.keys(range).length === 3;
+}
+
+export function decodeQuoteMatch(value: unknown, index: number, exact: string): QuoteMatchResult {
+	if (record(value) && Object.keys(value).length === 3) {
+		const { kind, range } = value;
+		if (kind === "quote-match" && value["index"] === index && checkedRange(range) && range.exact === exact) {
+			return { kind, index, range };
+		}
+	}
+	return placementFailure(value);
+}
+
+export function decodeQuotePlacement(value: unknown, choice: SelectedText): QuotePlacementResult {
+	if (record(value) && Object.keys(value).length === 3) {
+		const { kind, range, placement } = value;
+		if (
+			kind === "placed-quote" &&
+			isToken(placement) &&
+			checkedRange(range) &&
+			range.start === choice.start &&
+			range.end === choice.end &&
+			range.exact === choice.exact
+		) {
+			return { kind, range, placement };
+		}
+	}
+	return placementFailure(value);
 }
 
 function decodeCandidates(
@@ -70,7 +114,7 @@ function decodeCandidates(
 	return [...checked];
 }
 
-type QuoteMatch = Extract<EarlierComment, { readonly kind: "quote" }>["match"];
+type QuoteMatch = EarlierQuote["match"];
 
 function decodeMatch(value: unknown, exact: string): QuoteMatch | undefined {
 	if (!record(value)) {
@@ -89,8 +133,7 @@ function decodeMatch(value: unknown, exact: string): QuoteMatch | undefined {
 	}
 	if (
 		(kind === "unique" || kind === "confirmed") &&
-		selectedText(range) &&
-		Object.keys(range).length === 3 &&
+		checkedRange(range) &&
 		(kind === "confirmed" || range.exact === exact)
 	) {
 		return { kind, range };

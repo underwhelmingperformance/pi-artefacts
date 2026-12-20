@@ -4,6 +4,7 @@ import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import { exactReviewComment } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import { pinChoice } from "../domain/pin-placement.ts";
+import { quoteRange } from "../domain/review-text.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type { ViewerCommentInput, ViewerDraftInput, ViewerEarlierDraftInput } from "../protocol/viewer-comments.ts";
@@ -13,24 +14,13 @@ import { formValue } from "./review-form-input.ts";
 const token = /^[a-f0-9]{64}$/u;
 export const viewerCommentBodyLimit = privateReviewCommentUnits * 9 + 436;
 
-function quoteRange(value: unknown): QuoteRange & { readonly digest: string } {
+function submittedQuote(value: unknown): QuoteRange & { readonly digest: string } {
 	const fields = fixedDataFields(value, [["start", "end", "digest"]]);
 	const digest = fields.get("digest");
-	const start = fields.get("start");
-	const end = fields.get("end");
-	if (
-		typeof digest !== "string" ||
-		!token.test(digest) ||
-		typeof start !== "number" ||
-		typeof end !== "number" ||
-		!Number.isSafeInteger(start) ||
-		!Number.isSafeInteger(end) ||
-		start < 0 ||
-		end <= start
-	) {
-		throw new InputValidationError("Expected a non-empty range of UTF-16 offsets.");
+	if (typeof digest !== "string" || !token.test(digest)) {
+		throw new InputValidationError("Expected the digest of the selected passage.");
 	}
-	return { start: start === 0 ? 0 : start, end, digest };
+	return { ...quoteRange({ start: fields.get("start"), end: fields.get("end") }), digest };
 }
 
 type Input = ViewerCommentInput | ViewerDraftInput | ViewerEarlierDraftInput;
@@ -113,7 +103,7 @@ function parseMutation(
 				? ({ ...submission, action } as const)
 				: ({ ...submission, action, ...(draftRevision === undefined ? {} : { draftRevision }) } as const);
 		if (quote !== undefined) {
-			return { ...addition, quote: quoteRange(JSON.parse(quote)) };
+			return { ...addition, quote: submittedQuote(JSON.parse(quote)) };
 		}
 		return pin === undefined ? addition : { ...addition, pin: elementPinPoint(JSON.parse(pin)) };
 	} catch (error) {
@@ -133,7 +123,10 @@ export function viewerCommentInput(body: string): Input | undefined {
 			return undefined;
 		}
 		const raw = field.slice(separator + 1);
-		const value = key === "pin" || key === "quote" || key === "comment" || key === "choice" ? formValue(raw, "") : raw;
+		const value =
+			key === "pin" || key === "quote" || key === "comment" || key === "choice" || key === "range"
+				? formValue(raw, "")
+				: raw;
 		if (value === undefined) {
 			return undefined;
 		}
@@ -174,7 +167,7 @@ export function viewerCommentInput(body: string): Input | undefined {
 		const batch = parseIdentifier("batch", fields.get("batchId"));
 		return fields.size === 3 && batch.ok ? { action, capability, batchId: batch.value } : undefined;
 	}
-	if (action === "place" || action === "original") {
+	if (action === "place" || action === "original" || action === "quote-match" || action === "place-quote") {
 		const placement = fields.get("placement");
 		if (placement === undefined || !token.test(placement)) {
 			return undefined;
@@ -182,11 +175,30 @@ export function viewerCommentInput(body: string): Input | undefined {
 		if (action === "original") {
 			return fields.size === 3 ? { action, capability, placement } : undefined;
 		}
-		const choice = fields.get("choice");
-		if (fields.size !== 4 || choice === undefined) {
-			return undefined;
+		if (action === "quote-match") {
+			const index = parseRevision(fields.get("index"));
+			return fields.size === 4 && index !== undefined ? { action, capability, placement, index } : undefined;
 		}
 		try {
+			if (action === "place-quote") {
+				const source = fields.get("source");
+				const digest = fields.get("digest");
+				const range = fields.get("range");
+				if (
+					fields.size !== 6 ||
+					(source !== "manual" && source !== "candidate") ||
+					digest === undefined ||
+					!token.test(digest) ||
+					range === undefined
+				) {
+					return undefined;
+				}
+				return { action, capability, placement, source, range: quoteRange(JSON.parse(range)), digest };
+			}
+			const choice = fields.get("choice");
+			if (fields.size !== 4 || choice === undefined) {
+				return undefined;
+			}
 			return { action, capability, placement, choice: pinChoice(JSON.parse(choice)) };
 		} catch (error) {
 			if (error instanceof InputValidationError || error instanceof SyntaxError) {

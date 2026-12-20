@@ -102,6 +102,15 @@ export type ViewerCommentInput<
 	| { readonly action: "pair"; readonly ticket: string }
 	| { readonly action: "check"; readonly capability: string; readonly original?: string }
 	| { readonly action: "read"; readonly capability: string; readonly cursor?: string }
+	| { readonly action: "quote-match"; readonly capability: string; readonly placement: string; readonly index: number }
+	| {
+			readonly action: "place-quote";
+			readonly capability: string;
+			readonly placement: string;
+			readonly source: "manual" | "candidate";
+			readonly range: QuoteRange;
+			readonly digest: string;
+	  }
 	| { readonly action: "original"; readonly capability: string; readonly placement: string }
 	| { readonly action: "place"; readonly capability: string; readonly placement: string; readonly choice: Choice }
 	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
@@ -152,6 +161,12 @@ export type Reply =
 	| { readonly kind: "replies"; readonly comments: readonly string[]; readonly next?: ReplyId }
 	| { readonly kind: "original"; readonly ticket: string; readonly version: number }
 	| { readonly kind: "earlier"; readonly pins: readonly EarlierCommentSummary[]; readonly cursor?: string }
+	| { readonly kind: "quote-match"; readonly index: number; readonly range: QuoteRange & { readonly exact: string } }
+	| {
+			readonly kind: "placed-quote";
+			readonly placement: string;
+			readonly range: QuoteRange & { readonly exact: string };
+	  }
 	| { readonly kind: "placed"; readonly placement: string; readonly point: ElementPinPoint }
 	| { readonly kind: "prepared"; readonly ticket: string }
 	| { readonly kind: "pair"; readonly code: string; readonly ticket: string }

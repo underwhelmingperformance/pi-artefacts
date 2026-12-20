@@ -28,10 +28,33 @@ export interface Placement {
 type Reveal = (buttons: readonly LocateControl[]) => void;
 export type RestoreFocus = boolean | "removed-pin";
 
+type QuoteKey = (key: "Escape" | "ArrowLeft" | "ArrowRight") => void;
+interface PendingConfirmation {
+	readonly confirmation: number;
+	readonly accept: () => void;
+}
+interface QuotePreview {
+	readonly shown: (visible: boolean) => void;
+	readonly key: QuoteKey;
+}
+interface QuoteSelection {
+	readonly select: (range: SelectedText) => void;
+	readonly key: QuoteKey;
+}
+type QuoteMode = { readonly request: number } & (
+	| { readonly kind: "compare"; readonly key: QuoteKey }
+	| ({ readonly kind: "preview" } & QuotePreview)
+	| ({ readonly kind: "select" } & QuoteSelection)
+);
+
 export interface ElementPicker {
 	readonly button: HTMLButtonElement | undefined;
 	readonly enableQuote: (enabled: boolean) => void;
-	readonly revealQuote: (range: SelectedText) => void;
+	readonly revealQuote: (range: SelectedText, preview?: QuotePreview) => void;
+	readonly compareQuote: (key: QuoteKey) => void;
+	readonly selectQuote: (selection: QuoteSelection) => void;
+	readonly confirmQuote: (accept: () => void) => void;
+	readonly clearQuote: () => void;
 	readonly start: () => void;
 	readonly spotlight: (
 		keys: readonly string[],
@@ -184,14 +207,43 @@ export function createElementPicker(
 	quoteButton.hidden = true;
 	quoteButton.setAttribute("aria-controls", "comment-composer");
 	let offered: SelectedText | undefined = undefined;
+	let quoteMode: QuoteMode | undefined = undefined;
+	let pendingQuote: PendingConfirmation | undefined = undefined;
+	let quoteEnabled = false;
+	function setQuoteMode(mode?: QuoteMode) {
+		quoteMode = mode;
+		pendingQuote = undefined;
+		offer();
+		const selecting = mode?.kind === "select";
+		quoteButton.textContent = selecting ? "Use selection" : "Comment on selection";
+		quoteButton.setAttribute("aria-controls", selecting ? "quote-choice" : "comment-composer");
+		quoteButton.disabled = !selecting && !quoteEnabled;
+	}
 	function offer(quote?: SelectedText) {
 		offered = quote;
 		quoteButton.hidden = !quote;
 	}
+	quoteButton.addEventListener("keydown", (event) => {
+		if (
+			event.isTrusted &&
+			event.key === "Escape" &&
+			!event.altKey &&
+			!event.metaKey &&
+			!event.ctrlKey &&
+			quoteMode?.kind === "select"
+		) {
+			event.preventDefault();
+			quoteMode.key(event.key);
+		}
+	});
 	quoteButton.addEventListener("click", (event) => {
 		if (event.isTrusted && !quoteButton.disabled && offered && visible() && !picking && !spotlight) {
 			const quote = offered;
 			offer();
+			if (quoteMode?.kind === "select") {
+				quoteMode.select(quote);
+				return;
+			}
 			selectText(quote);
 		}
 	});
@@ -209,7 +261,7 @@ export function createElementPicker(
 				readonly cancel: () => void;
 				visible: boolean | undefined;
 				point: { readonly viewport: string; readonly x: number; readonly y: number } | "outside" | undefined;
-				pending: { readonly confirmation: number; readonly accept: () => void } | undefined;
+				pending: PendingConfirmation | undefined;
 		  }
 		| undefined = undefined;
 	let serial = 0;
@@ -365,7 +417,7 @@ export function createElementPicker(
 		status.textContent = "";
 		post({ kind: "disconnect" });
 		connection = next;
-		offer();
+		setQuoteMode();
 		budget.clear();
 		invalidatePoint();
 		if (pins.some(({ locate }) => Object.is(locate, document.activeElement))) {
@@ -810,7 +862,7 @@ export function createElementPicker(
 		if (data["navigation"] !== navigation || data["version"] !== version) {
 			return;
 		}
-		if (data["kind"] === "selection") {
+		if (data["kind"] === "selection" && !quoteMode) {
 			const { quote } = data;
 			offer(connection.kind !== "unloaded" && !picking && !spotlight && selectedText(quote) ? quote : undefined);
 			return;
@@ -841,6 +893,42 @@ export function createElementPicker(
 			return;
 		}
 		if (connection.kind !== "ready") {
+			return;
+		}
+		if (quoteMode && data["request"] === quoteMode.request && size === 6) {
+			const { kind, key, shown, quote } = data;
+			if (kind === "quote-key" && (key === "Escape" || key === "ArrowLeft" || key === "ArrowRight")) {
+				quoteMode.key(key);
+				return;
+			}
+			if (kind === "quote-selection" && quoteMode.kind === "select") {
+				offer(selectedText(quote) && Object.keys(quote).length === 3 ? quote : undefined);
+				return;
+			}
+			if (kind === "quote-preview" && quoteMode.kind === "preview" && typeof shown === "boolean") {
+				if (!shown) {
+					pendingQuote = undefined;
+				}
+				quoteMode.shown(shown);
+				return;
+			}
+		}
+		if (
+			data["kind"] === "confirm-quote-ack" &&
+			size === 7 &&
+			quoteMode?.kind === "preview" &&
+			data["request"] === quoteMode.request &&
+			pendingQuote &&
+			data["confirmation"] === pendingQuote.confirmation &&
+			typeof data["shown"] === "boolean"
+		) {
+			const { accept } = pendingQuote;
+			pendingQuote = undefined;
+			if (!data["shown"]) {
+				quoteMode.shown(false);
+				return;
+			}
+			accept();
 			return;
 		}
 		if (data["kind"] === "quote-unavailable" && size === 4) {
@@ -993,14 +1081,44 @@ export function createElementPicker(
 	return {
 		button,
 		enableQuote(enabled) {
-			quoteButton.disabled = !enabled;
+			quoteEnabled = enabled;
+			quoteButton.disabled = !enabled && quoteMode?.kind !== "select";
 		},
-		revealQuote(range) {
+		compareQuote(key) {
+			const request = quoteMode?.request ?? ++serial;
+			setQuoteMode({ kind: "compare", request, key });
+			post({ kind: "compare-quote", request });
+		},
+		selectQuote(selection) {
+			const request = ++serial;
+			setQuoteMode({ kind: "select", request, ...selection });
+			status.textContent = "";
+			post({ kind: "select-quote", request });
+		},
+		confirmQuote(accept) {
+			if (quoteMode?.kind !== "preview" || !ready() || pendingQuote) {
+				return;
+			}
+			const confirmation = ++serial;
+			pendingQuote = { confirmation, accept };
+			post({ kind: "confirm-quote", request: quoteMode.request, confirmation });
+		},
+		clearQuote() {
+			setQuoteMode();
+			post({ kind: "clear-quote" });
+		},
+		revealQuote(range, preview) {
 			if (!ready() || picking || spotlight) {
 				return;
 			}
 			offer();
 			status.textContent = "";
+			if (preview) {
+				const request = ++serial;
+				setQuoteMode({ kind: "preview", request, ...preview });
+				post({ kind: "preview-quote", request, start: range.start, end: range.end, exact: range.exact });
+				return;
+			}
 			frame.scrollIntoView({ block: "center" });
 			post({ kind: "locate-quote", start: range.start, end: range.end, exact: range.exact });
 		},

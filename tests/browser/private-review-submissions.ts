@@ -41,17 +41,21 @@ export async function submitEarlierPins(
 		},
 		{ concurrency: 1 },
 	);
-	const passage = "Saturday sailings only.";
-	const start = text.indexOf(passage);
-	const quote = quoteAt(text, { start, end: start + passage.length });
-	assert.ok(quote);
-	await review.submitDocument(
-		{
-			operationId: newOperationId(),
-			expectedRevision: earlierNotes.length + 1,
-			userComment: "Check the weekend timetable.",
-			quote,
+	await pMap(
+		[
+			["Saturday sailings only.", "Check the weekend timetable."],
+			["Field review", "Identify the quay under review."],
+			["Old map", "Include a scale on the map."],
+		] as const,
+		([passage, userComment], index) => {
+			const start = text.indexOf(passage);
+			const quote = quoteAt(text, { start, end: start + passage.length });
+			assert.ok(quote, passage);
+			return review.submitDocument(
+				{ operationId: newOperationId(), expectedRevision: earlierNotes.length + 1 + index, userComment, quote },
+				authority,
+			);
 		},
-		authority,
+		{ concurrency: 1 },
 	);
 }

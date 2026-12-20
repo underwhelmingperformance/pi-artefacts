@@ -180,6 +180,7 @@ function fixture(
 	content?: ReviewContent,
 	annotations?: Session | NonNullable<Session["earlierAnnotations"]>,
 	viewerOrigin = origin,
+	quotePlacement?: Pick<Session, "originalAnnotation" | "confirmEarlierQuote">,
 ) {
 	const revoked = new AbortController();
 	const pairing = Promise.withResolvers<ConfirmViewerReviewPairing>();
@@ -252,6 +253,7 @@ function fixture(
 					feedback,
 					replies,
 					...(annotations === undefined ? {} : { earlierAnnotations: annotations }),
+					...quotePlacement,
 					replayDocument: replay,
 					reviseDocument: vi.fn<Session["reviseDocument"]>(),
 					replayDocumentRevision: vi.fn<Session["replayDocumentRevision"]>(),
@@ -3704,6 +3706,70 @@ describe("viewer comments", () => {
 			await expect(review.post(check)).resolves.toStrictEqual(outcome);
 			expect(review.read).not.toHaveBeenCalled();
 		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("rechecks the binding for each quotation while the previous match drains", async () => {
+		const row = { annotationId: reviewAnnotationId(capability, operation), version: 1, comment: "Which total?" };
+		const exact = "Total";
+		const annotation = {
+			...row,
+			resolvedAgainst: { artefactId: binding.artefactId, version: 2 },
+			bindingGeneration: binding.generation,
+			match: { kind: "quote", anchor: { kind: "quote", start: 0, exact } },
+		} as const;
+		const review = fixture(
+			undefined,
+			undefined,
+			[],
+			{ text: "Total or Total" },
+			(_input, authority, _targets, present) => {
+				authority.requireCurrent();
+				const page = { items: [annotation] };
+				present(page);
+				return Promise.resolve(page);
+			},
+			origin,
+			{
+				originalAnnotation: vi.fn<NonNullable<Session["originalAnnotation"]>>(),
+				confirmEarlierQuote: vi.fn<NonNullable<Session["confirmEarlierQuote"]>>(),
+			},
+		);
+		const release = Promise.withResolvers<void>();
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			await expect(review.post({ action: "earlier", capability, view: "1".repeat(64) })).resolves.toStrictEqual({
+				kind: "earlier",
+				pins: [{ ...row, kind: "quote", exact, placement: replacementTicket, match: { kind: "ambiguous", count: 2 } }],
+			});
+			const match = { action: "quote-match", capability, placement: replacementTicket, index: "0" };
+			review.pairingBinding.mockImplementationOnce(async (effect, authority) => {
+				authority.requireCurrent();
+				effect();
+				await release.promise;
+			});
+			const first = review.request(match);
+			const response = await first.response;
+			const initial: unknown = JSON.parse(response.body);
+			const next = review.post({ ...match, index: "1" });
+			const excess = await review.post(match);
+			release.resolve();
+			await first.handled;
+			expect({ initial, next: await next, excess }).toStrictEqual({
+				initial: { kind: "quote-match", index: 0, range: { start: 0, end: 5, exact } },
+				next: { kind: "quote-match", index: 1, range: { start: 9, end: 14, exact } },
+				excess: { kind: "error", reason: "conflict" },
+			});
+			review.pairingBinding.mockRejectedValueOnce(new ReviewConflictError("binding"));
+			await expect(review.post({ ...match, index: "1" })).resolves.toStrictEqual({
+				kind: "error",
+				reason: "binding-changed",
+			});
+		} finally {
+			release.resolve();
 			await review.viewer.close();
 		}
 	});

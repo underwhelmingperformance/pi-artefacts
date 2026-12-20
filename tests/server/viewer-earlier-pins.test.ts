@@ -7,6 +7,8 @@ import {
 	decodeEarlierResult,
 	decodeOriginalResult,
 	decodePlacementResult,
+	decodeQuoteMatch,
+	decodeQuotePlacement,
 } from "../../src/browser/viewer-earlier-pins-input.ts";
 import {
 	earlierDisclosureClosed,
@@ -47,6 +49,10 @@ const placed = { kind: "placed" as const, placement: "6".repeat(64), point: targ
 const restart = "Could not read checked history. Start again with Newest earlier comments.";
 const reading = "Reading earlier comments…";
 
+const passage = { start: 5, end: 10, exact: "café!" };
+const ambiguous = { ...pin, kind: "quote", exact: "Hello", placement, match: { kind: "ambiguous", count: 3 } } as const;
+const confirmed = { kind: "placed-quote", range: passage, placement: placed.placement } as const;
+
 function transitions() {
 	let state = initialEarlierState;
 	let context: EarlierContext = { visible: false, capability, selectedIdle: true };
@@ -80,6 +86,38 @@ function pageWithChoice() {
 }
 
 describe(transitionEarlier, () => {
+	it("keeps the original passage and attaches the confirmed range only to the chosen row", () => {
+		const owner = transitions();
+		owner.send({ kind: "settled", read: owner.open(), result: { kind: "page", pins: [ambiguous, other], cursor } });
+		const event = { kind: "quote-placement", quote: ambiguous, result: confirmed } as const;
+		expect([
+			owner.send(event),
+			owner.send({ ...event, result: { kind: "stale" } }),
+			owner.display(),
+			owner.started("page"),
+		]).toStrictEqual([
+			undefined,
+			undefined,
+			{
+				pins: [{ ...ambiguous, placement: confirmed.placement, match: { kind: "confirmed", range: passage } }, other],
+				status: "Passage placed on this version.",
+				more: true,
+				disabled: false,
+			},
+			{ capability, page: { kind: "continuation", view: firstView, cursor } },
+		]);
+	});
+
+	it("ignores a late quote placement after the page changes", () => {
+		const owner = transitions();
+		owner.send({ kind: "settled", read: owner.open(), result: { kind: "page", pins: [ambiguous], cursor } });
+		owner.send({ kind: "settled", read: owner.started("page"), result: { kind: "page", pins: [other] } });
+		expect([
+			owner.send({ kind: "quote-placement", quote: ambiguous, result: { kind: "binding-changed" } }),
+			owner.display(),
+		]).toStrictEqual([undefined, { pins: [other], status: "", more: false, disabled: false }]);
+	});
+
 	it("replaces the chosen pin and keeps its neighbours and continuation", () => {
 		const owner = pageWithChoice();
 		expect([
@@ -616,4 +654,48 @@ describe(decodeOriginalResult, () => {
 			expect(decodeOriginalResult(value, pin.version)).toStrictEqual({ kind: "failed" });
 		},
 	);
+});
+
+describe(decodeQuoteMatch, () => {
+	const candidate = { kind: "quote-match", index: 1, range: { ...passage, exact: ambiguous.exact } };
+
+	it("checks the requested index and original passage", () => {
+		expect(decodeQuoteMatch(candidate, 1, ambiguous.exact)).toStrictEqual(candidate);
+	});
+
+	it.each([
+		{ ...candidate, index: 0 },
+		{ ...candidate, range: passage },
+		{ ...candidate, range: { ...candidate.range, end: 8 } },
+		{ ...candidate, range: { ...candidate.range, extra: true } },
+		{ ...candidate, placement },
+		undefined,
+	])("rejects an unrelated or malformed candidate %#", (value) => {
+		expect(decodeQuoteMatch(value, 1, ambiguous.exact)).toStrictEqual({ kind: "unverified" });
+	});
+});
+
+describe(decodeQuotePlacement, () => {
+	it("accepts confirmation for the selected passage", () => {
+		expect(decodeQuotePlacement(confirmed, passage)).toStrictEqual(confirmed);
+	});
+
+	it.each([
+		{ ...confirmed, placement: "bad" },
+		{ ...confirmed, range: { ...passage, start: 6, end: 11 } },
+		{ ...confirmed, range: { ...passage, exact: "Hello" } },
+		{ ...confirmed, range: { ...passage, extra: 1 } },
+		{ ...confirmed, index: 1 },
+		undefined,
+	])("rejects an unrelated or malformed confirmation %#", (value) => {
+		expect(decodeQuotePlacement(value, passage)).toStrictEqual({ kind: "unverified" });
+	});
+
+	it.each(["binding-changed", "unavailable", "stale"])("reports %s while choosing or saving a passage", (reason) => {
+		const reply = { kind: "error", reason };
+		expect([decodeQuoteMatch(reply, 1, ambiguous.exact), decodeQuotePlacement(reply, passage)]).toStrictEqual([
+			{ kind: reason },
+			{ kind: reason },
+		]);
+	});
 });

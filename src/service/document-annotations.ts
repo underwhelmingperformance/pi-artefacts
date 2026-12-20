@@ -12,7 +12,7 @@ import type {
 	ReplyReceipt,
 	VersionRef,
 } from "../api/types.ts";
-import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
+import { matchQuote, submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type { ElementPinPoint, OriginalPinAnchor, OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
 import { exactReviewDraftScope } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
@@ -39,6 +39,7 @@ import type {
 	SubmitReviewInput,
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import { quoteAt, quoteRange } from "../domain/review-text.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
@@ -48,6 +49,7 @@ import type { ReferenceFence } from "../storage/retained-references.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
 import { ReviewJournals } from "../storage/review-journals.ts";
 import type {
+	SavedPlacement,
 	CheckedDocumentJournal,
 	FeedbackJournal,
 	DocumentJournalSnapshot,
@@ -512,21 +514,64 @@ export class DocumentAnnotations {
 		}
 	}
 
-	async confirmEarlierPin(
+	confirmEarlierQuote(
+		item: EarlierAnnotation,
+		value: unknown,
+		authority: AnnotationBindingAuthority,
+		text: string,
+	): Promise<EarlierAnnotation> {
+		return this.#savePlacement(item, authority, ({ match, resolvedAgainst }) => {
+			if (match.kind !== "quote") {
+				throw new InputValidationError("Choose a quotation to move.");
+			}
+			const fields = fixedDataFields(value, [["source", "range", "digest"]]);
+			const source = fields.get("source");
+			const range = quoteRange(fields.get("range"));
+			const passage = quoteAt(text, range);
+			if (
+				!passage ||
+				(source !== "manual" && source !== "candidate") ||
+				reviewDigest(passage.exact) !== fields.get("digest")
+			) {
+				throw new InputValidationError("Select a passage in the current preview.");
+			}
+			if (source === "candidate") {
+				const located = matchQuote(match.anchor, { ref: resolvedAgainst, text, elements: [] });
+				if (match.confirmed || located.kind !== "ambiguous" || !located.candidates.has(range)) {
+					throw new InputValidationError("Choose a matching passage in the current preview.");
+				}
+			}
+			return { kind: "quote", source, range };
+		});
+	}
+
+	confirmEarlierPin(
 		pin: EarlierAnnotation,
 		value: unknown,
-		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
+		authority: AnnotationBindingAuthority,
 		pinTargets: PinTargets,
 	): Promise<EarlierAnnotation> {
+		return this.#savePlacement(pin, authority, (annotation) => {
+			const { ref } = this.#selection.key;
+			const target = { ref, bindingGeneration: this.#selection.generation, pinTargets };
+			const previous = annotation.match;
+			if (previous.kind === "quote" || previous.kind === "document") {
+				throw new InputValidationError("Choose an element pin to move.");
+			}
+			const { match } = confirmPinPlacement({ ...annotation, match: previous }, target, pinChoice(value));
+			return match;
+		});
+	}
+
+	async #savePlacement(
+		item: EarlierAnnotation,
+		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
+		choose: (annotation: EarlierAnnotation) => SavedPlacement["match"],
+	): Promise<EarlierAnnotation> {
 		requireCurrent();
-		const issued = this.#issuedAnnotation(pin);
+		const issued = this.#issuedAnnotation(item);
+		const match = choose(issued.annotation);
 		const { ref } = this.#selection.key;
-		const target = { ref, bindingGeneration: this.#selection.generation, pinTargets };
-		const previous = issued.annotation.match;
-		if (previous.kind === "quote" || previous.kind === "document") {
-			throw new InputValidationError("Choose an element pin to move.");
-		}
-		const { match } = confirmPinPlacement({ ...issued.annotation, match: previous }, target, pinChoice(value));
 		const change = {
 			commitId: issued.commitId,
 			sourceOwner: this.#ownerFor({ artefactId: ref.artefactId, version: issued.annotation.version }),
@@ -544,7 +589,12 @@ export class DocumentAnnotations {
 					await this.#retainReview(fence, head, requireCurrent);
 					requireCurrent();
 					const saved = await this.#journals.savePlacement(this.#owner, fenceScope, change, requireCurrent);
-					if (saved.match.kind !== "confirmed") {
+					const previous = issued.annotation.match;
+					if (saved.match.kind === "quote" && previous.kind === "quote") {
+						result.value = this.#issueAnnotation(issued, { ...previous, confirmed: saved.match.range }, saved.revision);
+						return;
+					}
+					if (saved.match.kind !== "confirmed" || match.kind !== "confirmed") {
 						throw new ReviewConflictError("revision");
 					}
 					result.value = this.#issueAnnotation(issued, saved.match, saved.revision);

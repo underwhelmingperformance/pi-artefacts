@@ -929,6 +929,45 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
+	it("checks the selected quotation against the revised text and preserves the original across competing placements", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root, "😀 café\n🌍 !");
+			const origin = new DocumentAnnotations(root, annotationSelection(version.ref));
+			await submit(root, origin, {
+				expectedRevision: 0,
+				operationId: newOperationId(),
+				userComment: "New caption",
+				quote,
+			});
+			const text = `New${quote.exact}or${quote.exact}`;
+			const { version: revised } = await seedReferenceVersion(root, text);
+			const selection = annotationSelection(revised.ref);
+			const reader = new DocumentAnnotations(root, selection);
+			await readPage(root, reader, {});
+			const {
+				items: [item],
+			} = await earlier(root, reader);
+			assert.ok(item);
+			const range = { start: text.lastIndexOf(quote.exact), end: text.length };
+			const manual = { source: "manual", range: { start: 0, end: 3 }, digest: reviewDigest("New") };
+			const confirm = (row: EarlierAnnotation, choice: unknown) =>
+				root.run((scope) => reader.confirmEarlierQuote(row, choice, bindingAuthority(root, scope), text));
+			await expect(confirm(item, { ...manual, source: "candidate" })).rejects.toBeInstanceOf(InputValidationError);
+			await expect(confirm(item, { ...manual, digest: reviewDigest("Old") })).rejects.toBeInstanceOf(
+				InputValidationError,
+			);
+			const placed = await confirm(item, { source: "candidate", range, digest: reviewDigest(quote.exact) });
+			expect(placed).toStrictEqual({ ...item, match: { kind: "quote", anchor: quote, confirmed: range } });
+			await expect(confirm(item, manual)).rejects.toStrictEqual(new ReviewConflictError("revision"));
+			await confirm(placed, manual);
+			const reopened = new DocumentAnnotations(root, selection);
+			await readPage(root, reopened, {});
+			await expect(earlier(root, reopened)).resolves.toStrictEqual({
+				items: [{ ...item, match: { kind: "quote", anchor: quote, confirmed: manual.range } }],
+			});
+		});
+	});
+
 	it("keeps original passages and whole-document comments in earlier versions", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root, "😀 café\n🌍 !");

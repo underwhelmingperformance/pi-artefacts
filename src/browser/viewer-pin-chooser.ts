@@ -1,6 +1,7 @@
 import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import type { PinChoice } from "../domain/pin-placement.ts";
 import { adjacentCandidate } from "./rendition-messages.ts";
+import { placementButton } from "./viewer-dom.ts";
 import { decodePlacementResult } from "./viewer-earlier-pins-input.ts";
 import type { EarlierCapability, EarlierPin, PlacementResult } from "./viewer-earlier-pins-input.ts";
 import type { ElementPicker } from "./viewer-element-picker.ts";
@@ -37,39 +38,27 @@ export interface PlacementControls {
 	) => Promise<unknown>;
 }
 
-function button(label: string, activate: () => void) {
-	const control = document.createElement("button");
-	control.type = "button";
-	control.textContent = label;
-	control.addEventListener("click", (event) => {
-		if (event.isTrusted) {
-			activate();
-		}
-	});
-	return control;
-}
-
 export class ViewerPinChooser {
 	readonly #controls: PlacementControls;
 	readonly #finish: (pin: EarlierPin, result: PlacementResult) => void;
 	readonly #panel = document.createElement("section");
 	readonly #comment = document.createElement("p");
 	readonly #status = document.createElement("strong");
-	readonly #previous = button("Previous match", () => {
+	readonly #previous = placementButton("Previous match", () => {
 		this.#step(-1);
 	});
-	readonly #next = button("Next match", () => {
+	readonly #next = placementButton("Next match", () => {
 		this.#step(1);
 	});
-	readonly #manual = button("Pick another element", () => {
+	readonly #manual = placementButton("Pick another element", () => {
 		this.#pick();
 	});
-	readonly #confirm = button("Confirm placement", () => {
+	readonly #confirm = placementButton("Confirm placement", () => {
 		this.#controls.picker.confirmSpotlight(() => {
 			void this.#save();
 		});
 	});
-	readonly #cancel = button("Cancel", () => {
+	readonly #cancel = placementButton("Cancel", () => {
 		this.#dismiss();
 	});
 	#state: State = { kind: "idle" };
@@ -122,7 +111,7 @@ export class ViewerPinChooser {
 			return undefined;
 		}
 		const label = pin.point ? "Move pin" : "Place pin";
-		const origin = button(candidates ? "Review matches" : label, () => {
+		const origin = placementButton(candidates ? "Review matches" : label, () => {
 			const current = capability();
 			const { picker } = this.#controls;
 			if (this.active || !current || !picker.canSubmit() || !picker.visible()) {

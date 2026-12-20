@@ -14,6 +14,8 @@ import type { RequestOriginal } from "./viewer-original-pin.ts";
 import { ViewerPinChooser } from "./viewer-pin-chooser.ts";
 import type { PlacementControls } from "./viewer-pin-chooser.ts";
 import type { ViewerPinPages } from "./viewer-pin-pages.ts";
+import { ViewerQuoteChooser } from "./viewer-quote-chooser.ts";
+import type { QuoteControls } from "./viewer-quote-chooser.ts";
 import type { SelectedText } from "./viewer-quote.ts";
 
 interface EarlierFields {
@@ -54,6 +56,7 @@ function earlierRow(
 		item.append(target);
 	}
 	if (row.kind === "quote") {
+		item.id = `quote-${row.annotationId}`;
 		const passage = document.createElement("blockquote");
 		passage.dir = "auto";
 		passage.textContent = row.exact;
@@ -75,6 +78,13 @@ function earlierRow(
 				: `This passage appears ${match.count} times in this version.`;
 		item.append(status);
 		return item;
+	}
+	if (match.kind === "confirmed" && match.range.exact !== row.exact) {
+		const passage = document.createElement("blockquote");
+		passage.dir = "auto";
+		passage.textContent = match.range.exact;
+		passage.setAttribute("aria-label", "Passage on this version");
+		item.append(passage);
 	}
 	const locate = quoteControl(match.range);
 	if (locate) {
@@ -126,7 +136,7 @@ export function createViewerEarlierPins(
 	useCapability: () => unknown,
 	selectedIdle: () => boolean,
 	loseAuthority: (reason: EarlierAuthorityLoss) => void,
-	placement: PlacementControls | undefined,
+	placement: (PlacementControls & QuoteControls & { readonly canPickElements: boolean }) | undefined,
 ): EarlierControls | undefined {
 	const elements = earlierElements(commentsElement, panelElement);
 	if (!elements) {
@@ -147,9 +157,15 @@ export function createViewerEarlierPins(
 	const rendition = panel.dataset["url"];
 	const original =
 		rendition === undefined ? undefined : new OriginalPinViewer(version, rendition, requests.original, loseAuthority);
-	const chooser = placement
-		? new ViewerPinChooser(placement, (pin, result) => {
-				afterDisclosureChanges({ kind: "placement", pin, result });
+	const chooser =
+		placement?.canPickElements === true
+			? new ViewerPinChooser(placement, (pin, result) => {
+					afterDisclosureChanges({ kind: "placement", pin, result });
+				})
+			: undefined;
+	const quotes = placement
+		? new ViewerQuoteChooser(placement, (quote, result) => {
+				afterDisclosureChanges({ kind: "quote-placement", quote, result });
 			})
 		: undefined;
 	const admit = () => {
@@ -160,6 +176,7 @@ export function createViewerEarlierPins(
 		const capability = input.visible ? input.capability : undefined;
 		original?.sync(capability);
 		chooser?.sync(capability);
+		quotes?.sync(earlierPresentation(state, input).disabled ? undefined : capability);
 		const display = earlierPresentation(state, input);
 		if (display.pins !== renderedPins || visible !== input.visible) {
 			renderedPins = display.pins;
@@ -174,7 +191,10 @@ export function createViewerEarlierPins(
 				if (show) {
 					item.append(show);
 				}
-				const choose = row.kind === "pin" ? chooser?.control(row, admit) : undefined;
+				if (row.kind === "document") {
+					return item;
+				}
+				const choose = row.kind === "pin" ? chooser?.control(row, admit) : quotes?.control(row, admit);
 				if (choose) {
 					item.append(choose);
 				}
@@ -192,7 +212,7 @@ export function createViewerEarlierPins(
 		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-original-pin]")) {
 			control.disabled = display.disabled || placement?.picker.picking() === true;
 		}
-		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-place-pin]")) {
+		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-place-pin], [data-place-quote]")) {
 			control.disabled = display.disabled || placement?.picker.canSubmit() !== true;
 		}
 		if (status.textContent !== display.status) {

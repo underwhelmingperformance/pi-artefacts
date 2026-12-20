@@ -27,14 +27,19 @@ import { createFeedbackControls } from "./viewer-feedback-controls.ts";
 import type { FeedbackOutcome, FeedbackReply, FeedbackRequest } from "./viewer-feedback.ts";
 import { createViewerPairing } from "./viewer-pairing.ts";
 import { ViewerPinPages } from "./viewer-pin-pages.ts";
+import type { QuoteRequest } from "./viewer-quote-chooser.ts";
 import type { SelectedText } from "./viewer-quote.ts";
 import { createViewerReplies } from "./viewer-replies.ts";
 
 type Request = ViewerCommentInput<string, string, string, SelectedText>;
-type WireRequest = Request | ViewerDraftInput<string, string, SelectedText> | ViewerEarlierDraftInput;
+type WireRequest =
+	| Exclude<Request, { readonly action: "place-quote" }>
+	| QuoteRequest
+	| ViewerDraftInput<string, string, SelectedText>
+	| ViewerEarlierDraftInput;
 type SelectedRequest = Exclude<
 	Request,
-	{ readonly action: "earlier" | "place" | "original" | FeedbackRequest["action"] }
+	{ readonly action: "earlier" | "place" | QuoteRequest["action"] | "original" | FeedbackRequest["action"] }
 >;
 type Authority =
 	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
@@ -92,11 +97,10 @@ type ControlOrigin = FocusSnapshot & { readonly kind: "control" };
 type FocusOrigin = ControlOrigin | PickCheck;
 type Apply = (result: SelectedReply | undefined) => HTMLElement | undefined;
 
-async function encodeQuote({ start, end, exact }: SelectedText): Promise<string> {
+async function quoteDigest(exact: string): Promise<string> {
 	const bytes = new TextEncoder().encode(JSON.stringify(exact));
 	const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-	const digest = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
-	return JSON.stringify({ start, end, digest });
+	return Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function encodeRequest(
@@ -106,16 +110,25 @@ async function encodeRequest(
 	| ViewerDraftInput<string, string, string>
 	| ViewerEarlierDraftInput
 > {
+	if (input.action === "place-quote") {
+		const { start, end, exact } = input.range;
+		return { ...input, range: { start, end }, digest: await quoteDigest(exact) };
+	}
 	if ((input.action !== "add" && input.action !== "save-draft") || input.quote === undefined) {
 		return input;
 	}
-	return { ...input, quote: await encodeQuote(input.quote) };
+	const { start, end, exact } = input.quote;
+	return { ...input, quote: JSON.stringify({ start, end, digest: await quoteDigest(exact) }) };
 }
 
 async function request(endpoint: string, input: WireRequest, signal: Readonly<AbortSignal>): Promise<unknown> {
 	try {
 		const fields = new URLSearchParams();
 		for (const [key, value] of Object.entries(await encodeRequest(input))) {
+			if (key === "range" && input.action === "place-quote") {
+				fields.set(key, JSON.stringify(value));
+				continue;
+			}
 			fields.set(
 				key,
 				key === "annotationIds" && input.action === "send" ? input.annotationIds.join(",") : String(value),
@@ -640,8 +653,13 @@ function reviewComments() {
 			}
 			syncControls();
 		},
-		picker?.button
-			? { picker, save: (fields, signal) => request(endpoint, { action: "place", ...fields }, signal) }
+		picker
+			? {
+					picker,
+					canPickElements: picker.button !== undefined,
+					save: (fields, signal) => request(endpoint, { action: "place", ...fields }, signal),
+					quote: (fields, signal) => request(endpoint, fields, signal),
+				}
 			: undefined,
 	);
 

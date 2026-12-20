@@ -40,6 +40,7 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/private-review-form-view.ts", reviewSpecs],
 	["src/server/rendition-review-bridge.ts", reviewSpecs],
 	["src/browser/rendition-text.ts", ["tests/browser/rendition-text.spec.ts"]],
+	["src/browser/viewer-dom.ts", previewSpecs],
 	["src/domain/review-text.ts", ["tests/browser/rendition-text.spec.ts"]],
 	["src/server/viewer-comments.ts", reviewSpecs],
 	["src/server/viewer-comments-view.ts", reviewSpecs],
@@ -87,6 +88,7 @@ const reviewScripts: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/browser/rendition-text.ts", ["tests/server/rendition-messages"]],
 	["src/domain/review-text.ts", ["tests/export/static-html", "tests/server/viewer-comments.test.ts"]],
 	["src/browser/viewer-quote.ts", reviewScriptTests],
+	["src/browser/viewer-dom.ts", reviewScriptTests],
 	["src/browser/rendition-review-bridge.ts", pickingTests],
 	["src/browser/rendition-spotlight.ts", pickingTests],
 	["src/browser/review-pin-geometry.ts", pickingTests],
@@ -109,6 +111,7 @@ const reviewScripts: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/browser/viewer-pairing.ts", ["tests/server/viewer-pairing"]],
 	["src/browser/viewer-pick-session.ts", pickingTests],
 	["src/browser/viewer-pin-chooser.ts", pickingTests],
+	["src/browser/viewer-quote-chooser.ts", pickingTests],
 	["src/browser/viewer-pin-pages.ts", pickingTests],
 ]);
 const reviewSessionTests = [

@@ -3,8 +3,10 @@ import type {
 	EarlierCapability,
 	EarlierComment,
 	EarlierPin,
+	EarlierQuote,
 	EarlierResult,
 	PlacementResult,
+	QuotePlacementResult,
 } from "./viewer-earlier-pins-input.ts";
 
 interface Continuation {
@@ -58,9 +60,13 @@ export interface EarlierContext {
 	readonly selectedIdle: boolean;
 }
 
+type PlacementEvent =
+	| { readonly kind: "placement"; readonly pin: EarlierPin; readonly result: PlacementResult }
+	| { readonly kind: "quote-placement"; readonly quote: EarlierQuote; readonly result: QuotePlacementResult };
+
 export type EarlierEvent =
 	| { readonly kind: "clear" | "hide" | "collapse" | "disclosure" | "sync" | "resume" | "page" }
-	| { readonly kind: "placement"; readonly pin: EarlierPin; readonly result: PlacementResult }
+	| PlacementEvent
 	| { readonly kind: "settled"; readonly read: EarlierRead; readonly result: EarlierResult };
 
 export type EarlierEffect =
@@ -277,30 +283,36 @@ function settle(state: EarlierState, read: EarlierRead, result: EarlierResult, c
 	};
 }
 
-function applyPlacement(
-	state: EarlierState,
-	pin: EarlierPin,
-	result: PlacementResult,
-	context: EarlierContext,
-): Transition {
+function applyPlacement(state: EarlierState, event: PlacementEvent, context: EarlierContext): Transition {
 	if (state.kind !== "idle" || state.presentation.kind !== "paged" || !context.visible || !context.capability) {
 		return { state };
 	}
 	const { batch } = state.presentation;
-	if (!batch.pins.includes(pin)) {
+	const original = event.kind === "placement" ? event.pin : event.quote;
+	if (!batch.pins.includes(original)) {
 		return { state };
 	}
+	const { result } = event;
 	if (result.kind === "binding-changed" || result.kind === "unavailable") {
 		return loseAuthority(result.kind);
 	}
-	if (result.kind !== "placed") {
-		const message = result.kind === "stale" ? "This placement is out of date." : "Could not verify the pin placement.";
-		return { state: idle({ kind: "open", status: `${message} Start again with Newest earlier comments.` }) };
+	function replace(updated: EarlierComment, status: string): Transition {
+		const pins = batch.pins.map((row) => (row === original ? updated : row));
+		return { state: idle({ kind: "paged", status, batch: { ...batch, pins } }) };
 	}
-	const { kind, annotationId, version, comment } = pin;
-	const updated = { kind, annotationId, version, comment, placement: result.placement, point: result.point };
-	const pins = batch.pins.map((row) => (row === pin ? updated : row));
-	return { state: idle({ kind: "paged", status: "Pin placed on this version.", batch: { ...batch, pins } }) };
+	if (event.kind === "placement" && result.kind === "placed") {
+		const { kind, annotationId, version, comment } = event.pin;
+		const updated = { kind, annotationId, version, comment, placement: result.placement, point: result.point };
+		return replace(updated, "Pin placed on this version.");
+	}
+	if (event.kind === "quote-placement" && result.kind === "placed-quote") {
+		const match = { kind: "confirmed" as const, range: result.range };
+		return replace({ ...event.quote, placement: result.placement, match }, "Passage placed on this version.");
+	}
+	const target = event.kind === "placement" ? "pin" : "passage";
+	const message =
+		result.kind === "stale" ? "This placement is out of date." : `Could not verify the ${target} placement.`;
+	return { state: idle({ kind: "open", status: `${message} Start again with Newest earlier comments.` }) };
 }
 
 export function transitionEarlier(
@@ -310,8 +322,9 @@ export function transitionEarlier(
 	freshView: () => string,
 ): Transition {
 	switch (event.kind) {
+		case "quote-placement":
 		case "placement": {
-			return applyPlacement(state, event.pin, event.result, context);
+			return applyPlacement(state, event, context);
 		}
 		case "settled": {
 			return settle(state, event.read, event.result, context);

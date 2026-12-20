@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { AnnotationId, BatchId, Generation, OperationId, ReplyId, VersionRef } from "../api/types.ts";
 import { QuoteMatcher } from "../domain/annotation-resolution.ts";
-import type { OriginalAnnotationAnchor } from "../domain/annotation-resolution.ts";
+import type { OriginalAnnotationAnchor, QuoteMatch } from "../domain/annotation-resolution.ts";
 import type {
 	DraftRequestAuthority,
 	DraftTarget,
@@ -77,6 +77,12 @@ interface ViewerAnnotationSession {
 		pin: EarlierAnnotation,
 		authority: DraftRequestAuthority,
 	) => Promise<OriginalAnnotation>;
+	readonly confirmEarlierQuote?: (
+		item: EarlierAnnotation,
+		choice: Pick<Extract<Input, { readonly action: "place-quote" }>, "source" | "range" | "digest">,
+		authority: DraftRequestAuthority,
+		text: string,
+	) => Promise<EarlierAnnotation>;
 	readonly confirmEarlierPin?: (
 		pin: EarlierAnnotation,
 		choice: PinChoice,
@@ -155,6 +161,7 @@ type SubmissionInput = Extract<Input, { readonly action: "add" | "edit" | "delet
 type AdmittedInput = Exclude<Input, { readonly action: "prepare" | "start" }>;
 type CloseInput = Extract<Input, { readonly action: "close" }>;
 type AdmissionResult = ViewerCommentScope | "unavailable" | "binding-changed";
+type AmbiguousQuote = Extract<QuoteMatch, { readonly kind: "ambiguous" }>;
 type OriginalPreview =
 	| { readonly kind: "issued"; readonly ticket: string; readonly html: string }
 	| { readonly kind: "served"; readonly ticket: string };
@@ -182,7 +189,10 @@ interface ViewerOfferRequest {
 	readonly drained: ViewerCompletion<void>;
 }
 
-type PairedRequestKind = "draft" | "comments";
+interface PairedRequest {
+	readonly ready?: ViewerCompletion<void>;
+	readonly finish: () => void;
+}
 
 interface WaitingPairedRequest {
 	readonly ready: ViewerCompletion<void>;
@@ -317,6 +327,48 @@ class ViewerCompletion<Value> {
 	}
 }
 
+class ViewerRequests<Kind extends string> {
+	#active: WaitingPairedRequest | undefined;
+	readonly #waiting = new Map<Kind, WaitingPairedRequest>();
+
+	get busy(): boolean {
+		return this.#active !== undefined;
+	}
+
+	drains(): readonly (Promise<void> | undefined)[] {
+		return [this.#active?.drained.promise, ...this.#waiting.values().map(({ drained }) => drained.promise)];
+	}
+
+	// Each browser action can follow its previous response before the native operation releases the binding.
+	admit(kind: Kind | undefined): PairedRequest | undefined {
+		const request = { ready: new ViewerCompletion<void>(), drained: Promise.withResolvers<void>() };
+		const finish = () => {
+			request.drained.resolve();
+			if (this.#active !== request) {
+				if (kind !== undefined) {
+					this.#waiting.delete(kind);
+				}
+				return;
+			}
+			const next = this.#waiting.entries().next().value;
+			this.#active = next?.[1];
+			if (next !== undefined) {
+				this.#waiting.delete(next[0]);
+				next[1].ready.resolve();
+			}
+		};
+		if (this.#active === undefined) {
+			this.#active = request;
+			return { finish };
+		}
+		if (kind === undefined || this.#waiting.has(kind)) {
+			return undefined;
+		}
+		this.#waiting.set(kind, request);
+		return { ready: request.ready, finish };
+	}
+}
+
 class ViewerCloseAcknowledgements {
 	readonly #pending = new Map<string, ViewerCompletion<true>>();
 	#activeRetries = 0;
@@ -386,15 +438,16 @@ class PairedViewerComments {
 	readonly #closeAcknowledgements: ViewerCloseAcknowledgements;
 	readonly #content: ReviewContent;
 	readonly #earlierAvailable: boolean;
-	readonly #placements = new Map<string, EarlierAnnotation>();
+	readonly #placements = new Map<
+		string,
+		{ readonly item: EarlierAnnotation; readonly matches: AmbiguousQuote | undefined }
+	>();
 	#original: OriginalPreview | undefined;
 	#earlierContinuation: { readonly view: string; readonly token: string; readonly cursor: string } | undefined;
 	#admission: ViewerCommentAdmission | undefined;
 	#confirmation: ViewerPairingConfirmation | undefined;
-	#activeRequest: Promise<void> | undefined;
-	// Autosave and the foreground action can both follow a reply before its native work drains.
-	readonly #waitingRequests = new Map<PairedRequestKind, WaitingPairedRequest>();
-	#activeEarlier: Promise<void> | undefined;
+	readonly #requests = new ViewerRequests<"draft" | "comments">();
+	readonly #earlierRequests = new ViewerRequests<"quotation">();
 	#operation: IssuedOperation | undefined;
 	#previous: IssuedOperation | undefined;
 	#retired: readonly (IssuedOperation | undefined)[] = [];
@@ -616,7 +669,7 @@ class PairedViewerComments {
 	}
 
 	#hasRequests(): boolean {
-		return this.#activeRequest !== undefined || this.#waitingRequests.size > 0 || this.#activeEarlier !== undefined;
+		return this.#requests.busy || this.#earlierRequests.busy;
 	}
 
 	#available(): boolean {
@@ -725,16 +778,7 @@ class PairedViewerComments {
 	}
 
 	#pairedDrains(): readonly (Promise<void> | undefined)[] {
-		return [
-			this.#activeRequest,
-			...this.#waitingRequests.values().map(({ drained }) => drained.promise),
-			this.#activeEarlier,
-		];
-	}
-
-	#removeWaiting(kind: PairedRequestKind): void {
-		this.#waitingRequests.get(kind)?.drained.resolve();
-		this.#waitingRequests.delete(kind);
+		return [...this.#requests.drains(), ...this.#earlierRequests.drains()];
 	}
 
 	#canStart(ticket: string): boolean {
@@ -899,8 +943,7 @@ class PairedViewerComments {
 	): Promise<void> {
 		const delivery = AbortSignal.any([scope.signal, admission.signal, exchange.disconnected]);
 		let paired: AbortController | undefined = undefined;
-		let waiting: PairedRequestKind | undefined = undefined;
-		let completed: PromiseWithResolvers<void> | undefined = undefined;
+		let request: PairedRequest | undefined = undefined;
 		try {
 			delivery.throwIfAborted();
 			this.#requireCurrent(scope);
@@ -952,46 +995,35 @@ class PairedViewerComments {
 					this.#requireCurrent(scope);
 				},
 			};
-			if (input.action === "earlier" || input.action === "place" || input.action === "original") {
-				signal.throwIfAborted();
-				if (this.#activeEarlier !== undefined) {
-					await exchange.respond(conflict, signal);
-					return;
-				}
-				const drained = Promise.withResolvers<void>();
-				this.#activeEarlier = drained.promise;
-				this.#original = undefined;
-				try {
-					if (input.action === "original") {
-						await this.#openOriginal(exchange, scope.session, input.placement, authority);
-					} else if (input.action === "place") {
-						const response = await this.#place(scope.session, input, authority);
-						await exchange.respond(response, signal);
-					} else {
-						await this.#earlierPage(exchange, scope.session, input, authority);
-					}
-				} finally {
-					this.#activeEarlier = undefined;
-					drained.resolve();
-				}
-				return;
-			}
-			const kind = isDraftRequest(input) ? "draft" : "comments";
-			if (this.#waitingRequests.has(kind)) {
+			signal.throwIfAborted();
+			const quotation = input.action === "quote-match" || input.action === "place-quote";
+			const earlier =
+				quotation || input.action === "earlier" || input.action === "place" || input.action === "original";
+			request = earlier
+				? this.#earlierRequests.admit(quotation ? "quotation" : undefined)
+				: this.#requests.admit(isDraftRequest(input) ? "draft" : "comments");
+			if (request === undefined) {
 				await exchange.respond(conflict, signal);
 				return;
 			}
-			if (this.#activeRequest !== undefined || this.#waitingRequests.size > 0) {
-				const ready = new ViewerCompletion<void>();
-				waiting = kind;
-				this.#waitingRequests.set(kind, { ready, drained: Promise.withResolvers<void>() });
-				await ready.wait(signal);
+			if (request.ready !== undefined) {
+				await request.ready.wait(signal);
 				authority.requireCurrent();
-				this.#removeWaiting(kind);
-				waiting = undefined;
 			}
-			completed = Promise.withResolvers<void>();
-			this.#activeRequest = completed.promise;
+			if (earlier) {
+				this.#original = undefined;
+				if (input.action === "original") {
+					await this.#openOriginal(exchange, scope.session, input.placement, authority);
+				} else if (input.action === "quote-match") {
+					await this.#deliverBound(exchange, scope.session, authority, () => this.#quoteMatch(input));
+				} else if (input.action === "earlier") {
+					await this.#earlierPage(exchange, scope.session, input, authority);
+				} else {
+					const response = await this.#place(scope.session, input, authority);
+					await exchange.respond(response, signal);
+				}
+				return;
+			}
 			await this.#pairedRequest(exchange, scope.session, input, authority);
 		} catch (error) {
 			const changed = reviewConflict(error, "binding");
@@ -1003,16 +1035,7 @@ class PairedViewerComments {
 			}
 			await exchange.respond(changed ? bindingChanged : unavailable, paired?.signal);
 		} finally {
-			if (waiting !== undefined) {
-				this.#removeWaiting(waiting);
-			}
-			if (completed !== undefined) {
-				this.#activeRequest = undefined;
-				completed.resolve();
-			}
-			if (this.#activeRequest === undefined) {
-				this.#waitingRequests.values().next().value?.ready.resolve();
-			}
+			request?.finish();
 		}
 	}
 
@@ -1049,7 +1072,10 @@ class PairedViewerComments {
 	async #pairedRequest(
 		exchange: LocalApprovalExchange,
 		session: ViewerAnnotationSession,
-		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" | "place" | "original" }>,
+		input: Exclude<
+			AdmittedInput,
+			{ readonly action: "close" | "earlier" | "place" | "original" | "quote-match" | "place-quote" }
+		>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
 		if (isDraftRequest(input)) {
@@ -1127,7 +1153,7 @@ class PairedViewerComments {
 		placement: string,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
-		const pin = this.#placements.get(placement);
+		const pin = this.#placements.get(placement)?.item;
 		if (!pin || !session.originalAnnotation) {
 			await exchange.respond(stale, authority.signal);
 			return;
@@ -1154,9 +1180,9 @@ class PairedViewerComments {
 		});
 	}
 
-	#offerPlacement(pin: EarlierAnnotation): string {
+	#offerPlacement(item: EarlierAnnotation, matches?: AmbiguousQuote): string {
 		const ticket = this.#host.capability();
-		this.#placements.set(ticket, pin);
+		this.#placements.set(ticket, { item, matches });
 		return ticket;
 	}
 
@@ -1164,19 +1190,21 @@ class PairedViewerComments {
 		const { annotationId, comment, version, match } = pin;
 		const row = { annotationId, comment, version };
 		if (match.kind === "document" || match.kind === "quote") {
-			const original = offer ? { placement: this.#offerPlacement(pin) } : {};
+			const original = (matches?: AmbiguousQuote) => (offer ? { placement: this.#offerPlacement(pin, matches) } : {});
 			if (match.kind === "document") {
-				return { ...row, ...original, kind: "document" };
+				return { ...row, ...original(), kind: "document" };
 			}
 			const { anchor, confirmed } = match;
-			const quote = { ...row, ...original, kind: "quote", exact: anchor.exact } as const;
+			const summary = { ...row, kind: "quote", exact: anchor.exact } as const;
 			if (confirmed) {
+				const quote = { ...summary, ...original() };
 				const passage = quoteAt(this.#content.text ?? "", confirmed);
 				return passage
 					? { ...quote, match: { kind: "confirmed", range: { ...confirmed, exact: passage.exact } } }
 					: { ...quote, match: { kind: "missing" } };
 			}
 			const located = quotes.match(anchor);
+			const quote = { ...summary, ...original(located.kind === "ambiguous" ? located : undefined) };
 			switch (located.kind) {
 				case "missing": {
 					return { ...quote, match: located };
@@ -1200,17 +1228,59 @@ class PairedViewerComments {
 			: { ...summary, placement, ...current };
 	}
 
-	async #place(
+	#quoteMatch({ placement, index }: Extract<Input, { readonly action: "quote-match" }>): PreviewResponse {
+		const offer = this.#placements.get(placement);
+		const match = offer?.item.match;
+		if (!offer?.matches || match?.kind !== "quote") {
+			return stale;
+		}
+		const range = offer.matches.candidates.at(index);
+		return range
+			? jsonReply(200, { kind: "quote-match", index, range: { ...range, exact: match.anchor.exact } })
+			: invalid;
+	}
+
+	async #placeQuote(
 		session: ViewerAnnotationSession,
-		input: Extract<Input, { readonly action: "place" }>,
+		item: EarlierAnnotation,
+		input: Extract<Input, { readonly action: "place-quote" }>,
 		authority: DraftRequestAuthority,
 	): Promise<PreviewResponse> {
-		const pin = this.#placements.get(input.placement);
-		const { targets } = this.#content;
-		if (pin === undefined || !targets || targets.size === 0 || !session.confirmEarlierPin) {
+		const { text } = this.#content;
+		const { match } = item;
+		if (match.kind !== "quote" || text === undefined || !session.confirmEarlierQuote) {
+			return stale;
+		}
+		const { source, range, digest } = input;
+		const saved = await session.confirmEarlierQuote(item, { source, range, digest }, authority, text);
+		authority.requireCurrent();
+		const confirmed = saved.match.kind === "quote" ? saved.match.confirmed : undefined;
+		const passage = confirmed && quoteAt(text, confirmed);
+		if (!passage || !isDeepStrictEqual(confirmed, range) || reviewDigest(passage.exact) !== digest) {
+			return unverified;
+		}
+		this.#placements.delete(input.placement);
+		const placement = this.#offerPlacement(saved);
+		return jsonReply(200, { kind: "placed-quote", placement, range: { ...range, exact: passage.exact } });
+	}
+
+	async #place(
+		session: ViewerAnnotationSession,
+		input: Extract<Input, { readonly action: "place" | "place-quote" }>,
+		authority: DraftRequestAuthority,
+	): Promise<PreviewResponse> {
+		const pin = this.#placements.get(input.placement)?.item;
+		if (!pin) {
 			return stale;
 		}
 		try {
+			if (input.action !== "place") {
+				return await this.#placeQuote(session, pin, input, authority);
+			}
+			const { targets } = this.#content;
+			if (!targets || targets.size === 0 || !session.confirmEarlierPin) {
+				return stale;
+			}
 			const saved = await session.confirmEarlierPin(pin, input.choice, authority, targets);
 			authority.requireCurrent();
 			if (saved.match.kind !== "confirmed") {

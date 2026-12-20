@@ -7,6 +7,7 @@ interface TextRun extends QuoteRange {
 }
 
 const highlight = "review-quote";
+const background = "review-quote-background";
 
 function focusQuote(
 	node: Readonly<
@@ -29,6 +30,11 @@ function focusQuote(
 export class RenditionText {
 	readonly #runs: TextRun[] = [];
 	readonly #text: string;
+	#preview: Range | undefined;
+
+	get preview(): Range | undefined {
+		return this.#preview;
+	}
 
 	constructor() {
 		const text = new ReviewText();
@@ -86,7 +92,7 @@ export class RenditionText {
 		return quote && { start, end, exact: quote.exact };
 	}
 
-	reveal(range: SelectedText): boolean {
+	reveal(range: SelectedText, preview = false): boolean {
 		this.clear();
 		if (!("highlights" in CSS) || quoteAt(this.#text, range)?.exact !== range.exact) {
 			return false;
@@ -112,8 +118,16 @@ export class RenditionText {
 		if (selected.getClientRects().length === 0) {
 			return false;
 		}
+		if (preview) {
+			this.#preview = selected;
+			const page = new Range();
+			page.selectNodeContents(document.body);
+			CSS.highlights.set(background, new Highlight(page));
+		}
 		CSS.highlights.set(highlight, new Highlight(selected));
-		focusQuote(target);
+		if (!preview) {
+			focusQuote(target);
+		}
 		const root = document.documentElement;
 		for (let parent: HTMLElement | null = target; parent; parent = parent.parentElement) {
 			if (parent.scrollWidth <= parent.clientWidth && parent.scrollHeight <= parent.clientHeight) {
@@ -137,6 +151,8 @@ export class RenditionText {
 	}
 
 	clear(): void {
+		this.#preview = undefined;
+		CSS.highlights?.delete(background);
 		CSS.highlights?.delete(highlight);
 	}
 }

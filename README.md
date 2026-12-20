@@ -899,8 +899,13 @@ passage and opens any enclosing disclosures. For a whole-artefact comment, the v
 if it cannot render the original. If the file contains binary data or invalid UTF-8, the viewer explains why it cannot
 show the source. Choose **Return to version** to resume the current preview with your draft and reading position intact.
 
-For a quoted passage, **Locate text** highlights the matching passage in the current version. If the text is missing or
-several passages match, the original quotation remains available.
+For a quoted passage, **Locate text** highlights the matching passage in the current version. If several passages match,
+choose **Review matches**. Use **Previous match** and **Next match** or the left and right arrow keys to compare the
+highlighted passages. Choose **Confirm placement** to save the selection or press Escape to cancel.
+
+If the text is missing or the suggestions are wrong, choose **Choose passage**. Select text in the preview, choose **Use
+selection** and check the highlighted passage before confirming. The change applies only to the displayed version.
+**View original** still shows the original quotation.
 
 When a single element matches the original evidence, the preview shows a marker and **Locate** takes you to that
 element. If several elements match or the evidence conflicts, choose **Review matches**. The viewer dims the rest of the

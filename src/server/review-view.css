@@ -174,37 +174,38 @@
 	@apply me-2 mb-2;
 }
 
-main:has(#pin-choice:not([hidden])) {
+main:has(:is(#pin-choice, #quote-choice):not([hidden])) {
 	@apply fixed inset-0 flex max-w-none flex-col bg-surface p-2;
 }
 
-main:has(#pin-choice:not([hidden])) > :not(#review-layout),
-#review-layout:has(#pin-choice:not([hidden])) > :not(#rendition-panel, #pin-choice),
-#review-layout:has(#pin-choice:not([hidden])) #pin-markers {
+main:has(:is(#pin-choice, #quote-choice):not([hidden])) > :not(#review-layout),
+#review-layout:has(:is(#pin-choice, #quote-choice):not([hidden]))
+	> :not(#rendition-panel, :is(#pin-choice, #quote-choice)),
+#review-layout:has(:is(#pin-choice, #quote-choice):not([hidden])) #pin-markers {
 	@apply hidden;
 }
 
-#review-layout:has(#pin-choice:not([hidden])) {
+#review-layout:has(:is(#pin-choice, #quote-choice):not([hidden])) {
 	@apply flex min-h-0 flex-1 flex-col items-stretch gap-2 pt-0;
 }
 
-#review-layout:has(#pin-choice:not([hidden])) :is(#rendition-panel, #rendition-viewport) {
+#review-layout:has(:is(#pin-choice, #quote-choice):not([hidden])) :is(#rendition-panel, #rendition-viewport) {
 	@apply h-full min-h-0;
 }
 
-#review-layout:has(#pin-choice:not([hidden])) iframe {
+#review-layout:has(:is(#pin-choice, #quote-choice):not([hidden])) iframe {
 	@apply box-border h-full w-full;
 }
 
-#pin-choice:not([hidden]) {
+:is(#pin-choice, #quote-choice):not([hidden]) {
 	@apply flex max-h-[50dvh] shrink-0 flex-wrap items-center gap-1.5 overflow-auto rounded-[0.625rem] border border-solid border-divider bg-subtle p-2;
 }
 
-#pin-choice p {
+:is(#pin-choice, #quote-choice) p {
 	@apply m-0 max-h-[4.5em] w-full overflow-auto px-1 text-[0.9375rem];
 }
 
-#pin-choice strong {
+:is(#pin-choice, #quote-choice) strong {
 	@apply me-auto min-w-0 px-1 text-[0.875rem] text-accent;
 }
 
@@ -212,21 +213,29 @@ main:has(#pin-choice:not([hidden])) > :not(#review-layout),
 	@apply invisible;
 }
 
-#pin-choice .confirm-pin {
+:is(#pin-choice, #quote-choice) .confirm-pin {
 	@apply bg-accent text-surface;
 }
 
 @media (max-width: 48rem) {
-	#pin-choice strong {
+	:is(#pin-choice, #quote-choice) strong {
 		@apply w-full;
 	}
-	#pin-choice button {
+	:is(#pin-choice, #quote-choice) button {
 		@apply grow px-2;
 	}
 }
 
-#pin-choice button[aria-disabled="true"] {
+:is(#pin-choice, #quote-choice) button[aria-disabled="true"] {
 	@apply cursor-default opacity-60;
+}
+
+#quote-choice blockquote {
+	@apply m-0 max-h-[4.5em] w-full overflow-auto border-s-2 border-solid border-accent px-2 whitespace-pre-wrap wrap-anywhere;
+}
+
+#review-layout:has(#quote-choice:not([hidden])) #comment-selection[aria-controls="comment-composer"] {
+	@apply hidden;
 }
 
 #original-version[open] {

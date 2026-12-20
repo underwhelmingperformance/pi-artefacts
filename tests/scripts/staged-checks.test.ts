@@ -586,6 +586,11 @@ describe("staged checks", () => {
 			},
 		})),
 		{
+			change: "shared viewer DOM controls",
+			diff: "M\0src/browser/viewer-dom.ts\0",
+			expected: { tests: viewerTests, browser: previewSpecs, packed: true },
+		},
+		{
 			change: "the rendition bridge before text selection",
 			diff: "M\0src/server/rendition-review-bridge.ts\0",
 			expected: {
@@ -658,7 +663,13 @@ describe("staged checks", () => {
 				packed: true,
 			},
 		})),
-		...["rendition-messages", "viewer-element-picker", "viewer-pin-chooser", "viewer-pin-pages"].map((module) => ({
+		...[
+			"rendition-messages",
+			"viewer-element-picker",
+			"viewer-pin-chooser",
+			"viewer-quote-chooser",
+			"viewer-pin-pages",
+		].map((module) => ({
 			change: module,
 			diff: `A\0src/browser/${module}.ts\0`,
 			expected: {

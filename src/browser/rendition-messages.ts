@@ -38,10 +38,12 @@ export function adjacentCandidate(
 }
 
 export type FrameCommand =
-	| { readonly kind: "connect" | "disconnect" | "stop" | "clear-spotlight" }
+	| { readonly kind: "connect" | "disconnect" | "stop" | "clear-spotlight" | "clear-quote" }
 	| ({ readonly kind: "locate-quote" } & SelectedText)
+	| ({ readonly kind: "preview-quote"; readonly request: number } & SelectedText)
+	| { readonly kind: "select-quote" | "compare-quote"; readonly request: number }
 	| SpotlightCommand
-	| { readonly kind: "confirm-spotlight"; readonly request: number; readonly confirmation: number }
+	| { readonly kind: "confirm-spotlight" | "confirm-quote"; readonly request: number; readonly confirmation: number }
 	| PickCommand
 	| ({ readonly kind: "confirm-focus" } & Confirmation)
 	| { readonly kind: "watch"; readonly watch: number; readonly keys: readonly string[] }
@@ -61,6 +63,15 @@ interface SpotlightMeasurement {
 }
 
 export type FrameEvent =
+	| { readonly kind: "quote-preview"; readonly request: number; readonly shown: boolean }
+	| {
+			readonly kind: "confirm-quote-ack";
+			readonly request: number;
+			readonly confirmation: number;
+			readonly shown: boolean;
+	  }
+	| { readonly kind: "quote-selection"; readonly request: number; readonly quote: SelectedText | undefined }
+	| { readonly kind: "quote-key"; readonly request: number; readonly key: "Escape" | "ArrowRight" | "ArrowLeft" }
 	| ({ readonly kind: "spotlight-visibility" } & SpotlightMeasurement)
 	| ({ readonly kind: "confirm-spotlight-ack"; readonly confirmation: number } & SpotlightMeasurement)
 	| { readonly kind: "candidate"; readonly request: number; readonly nodeId: string }
@@ -141,9 +152,19 @@ export function frameCommand(value: unknown, route: FrameRoute): (Envelope & Fra
 	switch (kind) {
 		case "connect":
 		case "disconnect":
+		case "clear-quote":
 		case "clear-spotlight":
 		case "stop": {
 			return { ...envelope, kind };
+		}
+		case "compare-quote":
+		case "select-quote": {
+			return serial(request) ? { ...envelope, kind, request } : undefined;
+		}
+		case "preview-quote": {
+			return serial(request) && selectedText(value)
+				? { ...envelope, kind, request, start: value.start, end: value.end, exact: value.exact }
+				: undefined;
 		}
 		case "locate-quote": {
 			return selectedText(value)
@@ -155,6 +176,7 @@ export function frameCommand(value: unknown, route: FrameRoute): (Envelope & Fra
 				? { ...envelope, kind, pick, interaction, request }
 				: undefined;
 		}
+		case "confirm-quote":
 		case "confirm-spotlight": {
 			const { confirmation } = value;
 			return serial(request) && serial(confirmation) && confirmation > request

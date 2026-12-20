@@ -7,6 +7,7 @@ export { renditionReviewBridge } from "#rendition-review-bridge-script";
 export const renditionReviewBridgeHash = createHash("sha256").update(renditionReviewBridge).digest("base64");
 
 export const renditionReviewOutline = `[data-review-outline],[data-review-hover]{outline:2px solid CanvasText!important;outline-offset:2px!important;box-shadow:0 0 0 4px Canvas!important}[data-review-hover]{outline-style:dashed!important}[data-review-interior]{position:fixed;z-index:1;pointer-events:none;box-sizing:border-box;border:2px solid CanvasText;box-shadow:inset 0 0 0 2px Canvas}[data-review-interior=pointer]{border-style:dashed}
+@media (forced-colors:none){::highlight(review-quote-background){color:color-mix(in srgb,CanvasText 45%,Canvas);background-color:Canvas}}
 ::highlight(review-quote){background-color:Highlight;color:HighlightText}
 [data-review-spotlight]{position:fixed;inset:0;z-index:2;overflow:clip;pointer-events:none}
 [data-review-spotlight] canvas{position:absolute;inset:0;color-scheme:only light;color:CanvasText;opacity:.48}
