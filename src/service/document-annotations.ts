@@ -1,6 +1,8 @@
-import type { AnnotationSnapshot, Generation, Page, VersionRef } from "../api/types.ts";
+import { isDeepStrictEqual } from "node:util";
+
+import type { AnnotationSnapshot, Generation, Page, ReadSnapshot, VersionRef } from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
-import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
+import type { ElementPinPoint, OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { confirmPinPlacement, pinChoice, placePin } from "../domain/pin-placement.ts";
@@ -25,6 +27,7 @@ import type {
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
+import { PublishedReads } from "../storage/published-reads.ts";
 import { checkedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import type { ReferenceFence } from "../storage/retained-references.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
@@ -104,6 +107,11 @@ export interface EarlierDocumentPin extends PinPlacement {
 
 export type EarlierDocumentPins = Page<EarlierDocumentPin>;
 
+export interface OriginalDocumentPin {
+	readonly snapshot: ReadSnapshot;
+	readonly point: ElementPinPoint;
+}
+
 interface EarlierHistoryPosition {
 	readonly throughVersion: number;
 	readonly at?: ReviewJournalContinuation;
@@ -112,6 +120,11 @@ interface EarlierHistoryPosition {
 interface EarlierPinSource {
 	readonly commitId: string;
 	readonly pin: EarlierDocumentPin;
+	readonly point: ElementPinPoint;
+}
+
+interface IssuedPin extends EarlierPinSource {
+	readonly revision: number;
 }
 
 interface EarlierPinBatch {
@@ -163,7 +176,7 @@ export class DocumentAnnotations {
 		| "savePinPlacement"
 	>;
 	readonly #retained: Pick<RetainedReferences, "run">;
-	readonly #issuedPins = new WeakMap<EarlierDocumentPin, { readonly commitId: string; readonly revision: number }>();
+	readonly #issuedPins = new WeakMap<EarlierDocumentPin, IssuedPin>();
 	#earlierContinuation: EarlierPinContinuation | undefined;
 	#continuations: AnnotationPageContinuations | undefined;
 
@@ -318,16 +331,54 @@ export class DocumentAnnotations {
 			scope,
 			sources.map(({ commitId }) => commitId),
 		);
-		return sources.map(({ commitId, pin }) => {
-			const choice = saved.get(commitId);
-			let { match } = pin;
+		return sources.map((source) => {
+			const choice = saved.get(source.commitId);
+			let { match } = source.pin;
 			if (choice !== undefined) {
 				match = targets.has(choice.match.point.nodeId) ? choice.match : { kind: "missing" };
 			}
-			const item = { ...pin, match };
-			this.#issuedPins.set(item, { commitId, revision: choice?.revision ?? 0 });
-			return item;
+			return this.#issuePin(source, match, choice?.revision ?? 0);
 		});
+	}
+
+	#issuePin(source: EarlierPinSource, match: PinPlacement["match"], revision: number): EarlierDocumentPin {
+		const pin = { ...source.pin, match };
+		const item = structuredClone(pin);
+		this.#issuedPins.set(item, { ...source, pin, revision });
+		return item;
+	}
+
+	#issuedPin(pin: EarlierDocumentPin): IssuedPin {
+		const issued = this.#issuedPins.get(pin);
+		if (issued === undefined || !isDeepStrictEqual(issued.pin, pin)) {
+			throw new ReviewConflictError("authority");
+		}
+		return issued;
+	}
+
+	async originalPin(pin: EarlierDocumentPin, authority: AnnotationBindingAuthority): Promise<OriginalDocumentPin> {
+		authority.requireCurrent();
+		const issued = this.#issuedPin(pin);
+		const ref = { artefactId: this.#selection.key.ref.artefactId, version: issued.pin.version };
+		await this.#checkSelection(authority);
+		const snapshot = await new PublishedReads(this.#root).read({ ref }, authority.scope);
+		await this.#checkSelection(authority);
+		return { snapshot, point: structuredClone(issued.point) };
+	}
+
+	async #checkSelection({ useBinding, requireCurrent }: AnnotationBindingAuthority): Promise<void> {
+		let admitted = false;
+		await useBinding((scope) =>
+			this.#retained.run(scope, async (_fence, fenceScope) => {
+				requireCurrent();
+				await checkedPublishedReference(this.#root, this.#selection.key.ref, fenceScope);
+				admitted = true;
+			}),
+		);
+		requireCurrent();
+		if (!admitted) {
+			throw new ReviewConflictError("authority");
+		}
 	}
 
 	async confirmEarlierPin(
@@ -337,16 +388,13 @@ export class DocumentAnnotations {
 		pinTargets: PinTargets,
 	): Promise<EarlierDocumentPin> {
 		requireCurrent();
-		const issued = this.#issuedPins.get(pin);
-		if (issued === undefined) {
-			throw new ReviewConflictError("authority");
-		}
+		const issued = this.#issuedPin(pin);
 		const { ref } = this.#selection.key;
 		const target = { ref, bindingGeneration: this.#selection.generation, pinTargets };
-		const { match } = confirmPinPlacement(pin, target, pinChoice(value));
+		const { match } = confirmPinPlacement(issued.pin, target, pinChoice(value));
 		const change = {
 			commitId: issued.commitId,
-			sourceOwner: this.#ownerFor({ artefactId: ref.artefactId, version: pin.version }),
+			sourceOwner: this.#ownerFor({ artefactId: ref.artefactId, version: issued.pin.version }),
 			target: ref,
 			expectedRevision: issued.revision,
 			match,
@@ -361,8 +409,7 @@ export class DocumentAnnotations {
 					await this.#retainReview(fence, head, requireCurrent);
 					requireCurrent();
 					const saved = await this.#journals.savePinPlacement(this.#owner, fenceScope, change, requireCurrent);
-					result.value = { ...pin, match: saved.match };
-					this.#issuedPins.set(result.value, { commitId: issued.commitId, revision: saved.revision });
+					result.value = this.#issuePin(issued, saved.match, saved.revision);
 				}),
 			),
 		);
@@ -435,6 +482,7 @@ export class DocumentAnnotations {
 				return [
 					{
 						commitId: reviewDigest(record),
+						point: { nodeId: submitted.anchor.nodeId, position: submitted.anchor.position },
 						pin: { ...placement, comment: submitted.annotation.userComment, version: ref.version },
 					},
 				];

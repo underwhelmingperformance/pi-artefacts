@@ -15,10 +15,13 @@ import type {
 	DocumentAnnotationPage,
 	EarlierDocumentPin,
 	EarlierDocumentPins,
+	OriginalDocumentPin,
 } from "../service/document-annotations.ts";
-import { previewResponse } from "./inert-preview.ts";
+import { previewResponse, renditionPolicy } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
+import { headersMatch } from "./local-approval.ts";
 import type { LocalApprovalExchange, LocalApprovalHost } from "./local-approval.ts";
+import { originalPinRendition } from "./original-pin.ts";
 import { maxPendingReviewTabs, PrivateReviewPairing } from "./private-review-pairing.ts";
 import type { ConfirmViewerReviewPairing, ViewerReviewPairingResult } from "./private-review-pairing.ts";
 import { formLength, reviewConflict, revisionConflict } from "./review-form-input.ts";
@@ -32,6 +35,7 @@ interface ViewerAnnotationSubmission {
 }
 
 interface ViewerAnnotationSession {
+	readonly originalPin?: (pin: EarlierDocumentPin, authority: DraftRequestAuthority) => Promise<OriginalDocumentPin>;
 	readonly confirmEarlierPin?: (
 		pin: EarlierDocumentPin,
 		choice: PinChoice,
@@ -82,10 +86,15 @@ interface IssuedOperation {
 	submission?: { readonly input: ViewerAnnotationSubmission; outcome: "unknown" | "stale" };
 }
 
-type Input = NonNullable<ReturnType<typeof viewerCommentInput>>;
+type Input =
+	| NonNullable<ReturnType<typeof viewerCommentInput>>
+	| { readonly action: "rendition"; readonly ticket: string; readonly origin: string };
 type AdmittedInput = Exclude<Input, { readonly action: "prepare" | "start" }>;
 type CloseInput = Extract<Input, { readonly action: "close" }>;
 type AdmissionResult = ViewerCommentScope | "unavailable" | "binding-changed";
+type OriginalPreview =
+	| { readonly kind: "issued"; readonly ticket: string; readonly html: string }
+	| { readonly kind: "served"; readonly ticket: string };
 
 interface ViewerCommentAdmission {
 	readonly signal: Readonly<AbortSignal>;
@@ -266,6 +275,7 @@ class PairedViewerComments {
 	readonly #targets: ReadonlyMap<string, RenditionTarget> | undefined;
 	readonly #earlierAvailable: boolean;
 	readonly #placements = new Map<string, EarlierDocumentPin>();
+	#original: OriginalPreview | undefined;
 	#earlierContinuation: { readonly view: string; readonly token: string; readonly cursor: string } | undefined;
 	#admission: ViewerCommentAdmission | undefined;
 	#confirmation: ViewerPairingConfirmation | undefined;
@@ -362,6 +372,7 @@ class PairedViewerComments {
 		if (this.#lifetime.signal.aborted) {
 			return;
 		}
+		this.#original = undefined;
 		this.#lifetime.abort(reason);
 		this.#cancelExpiry();
 		const admission = this.#admission;
@@ -441,6 +452,7 @@ class PairedViewerComments {
 				}
 				this.#earlierContinuation = undefined;
 				this.#placements.clear();
+				this.#original = undefined;
 				confirmed.pairing = new AbortController();
 				this.#paired = confirmed.pairing;
 				for (const request of [...this.#starting.values(), ...this.#offerRequests]) {
@@ -802,7 +814,11 @@ class PairedViewerComments {
 				}
 			}
 			paired = this.#paired;
-			if (paired === undefined || (input.action !== "pair" && input.capability !== this.#pairing.decision)) {
+			const rejects =
+				input.action === "rendition"
+					? this.#original?.kind !== "issued" || input.ticket !== this.#original.ticket
+					: input.action !== "pair" && input.capability !== this.#pairing.decision;
+			if (paired === undefined || rejects) {
 				await exchange.respond(unavailable);
 				return;
 			}
@@ -814,7 +830,7 @@ class PairedViewerComments {
 					this.#requireCurrent(scope);
 				},
 			};
-			if (input.action === "earlier" || input.action === "place") {
+			if (input.action === "earlier" || input.action === "place" || input.action === "original") {
 				signal.throwIfAborted();
 				if (this.#activeEarlier !== undefined) {
 					await exchange.respond(conflict, signal);
@@ -822,8 +838,11 @@ class PairedViewerComments {
 				}
 				const drained = Promise.withResolvers<void>();
 				this.#activeEarlier = drained.promise;
+				this.#original = undefined;
 				try {
-					if (input.action === "place") {
+					if (input.action === "original") {
+						await this.#openOriginal(exchange, scope.session, input.placement, authority);
+					} else if (input.action === "place") {
 						const response = await this.#place(scope.session, input, authority);
 						await exchange.respond(response, signal);
 					} else {
@@ -896,6 +915,7 @@ class PairedViewerComments {
 		this.#retired = [];
 		this.#earlierContinuation = undefined;
 		this.#placements.clear();
+		this.#original = undefined;
 		// Another pairing cannot be confirmed until the former pairing's active and queued requests drain.
 		const drains = this.#pairedDrains();
 		paired.abort(new ReviewConflictError("authority"));
@@ -905,7 +925,7 @@ class PairedViewerComments {
 	async #pairedRequest(
 		exchange: LocalApprovalExchange,
 		session: ViewerAnnotationSession,
-		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" | "place" }>,
+		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" | "place" | "original" }>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
 		if (input.action === "add") {
@@ -916,18 +936,90 @@ class PairedViewerComments {
 			}
 		}
 		if (input.action === "check") {
-			const observation: { delivery?: Promise<boolean> } = {};
+			await this.#deliverBound(exchange, session, authority, () => {
+				if (
+					input.original !== undefined &&
+					(this.#original?.kind !== "served" || input.original !== this.#original.ticket)
+				) {
+					return unverified;
+				}
+				return authorityChecked;
+			});
+			return;
+		}
+		if (input.action === "rendition") {
+			const original = this.#original;
+			if (original?.kind !== "issued" || original.ticket !== input.ticket) {
+				await exchange.respond(unavailable, authority.signal);
+				return;
+			}
+			let sent = false;
 			try {
-				await session.withAnnotationPairingBinding(() => {
-					authority.requireCurrent();
-					observation.delivery = exchange.respond(authorityChecked, authority.signal);
-				}, authority);
+				sent = await this.#deliverBound(exchange, session, authority, () =>
+					this.#original === original
+						? previewResponse(200, original.html, `${renditionPolicy(input.origin)} sandbox;`)
+						: unavailable,
+				);
 			} finally {
-				await observation.delivery;
+				if (this.#original === original) {
+					this.#original = sent ? { kind: "served", ticket: input.ticket } : undefined;
+				}
 			}
 			return;
 		}
 		await this.#page(exchange, session, authority, input);
+	}
+
+	async #deliverBound(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		authority: DraftRequestAuthority,
+		reply: () => PreviewResponse,
+	): Promise<boolean> {
+		const observation: { delivery?: Promise<boolean> } = {};
+		let sent: boolean | undefined = undefined;
+		try {
+			await session.withAnnotationPairingBinding(() => {
+				authority.requireCurrent();
+				observation.delivery = exchange.respond(reply(), authority.signal);
+			}, authority);
+		} finally {
+			sent = await observation.delivery;
+		}
+		return sent === true;
+	}
+
+	async #openOriginal(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		placement: string,
+		authority: DraftRequestAuthority,
+	): Promise<void> {
+		const pin = this.#placements.get(placement);
+		if (!pin || !session.originalPin) {
+			await exchange.respond(stale, authority.signal);
+			return;
+		}
+		let html: string | undefined = undefined;
+		try {
+			const original = await session.originalPin(pin, authority);
+			authority.requireCurrent();
+			html = await originalPinRendition(pin, original);
+		} catch (error) {
+			if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
+				throw error;
+			}
+		}
+		authority.requireCurrent();
+		if (html === undefined) {
+			await exchange.respond(unverified, authority.signal);
+			return;
+		}
+		await this.#deliverBound(exchange, session, authority, () => {
+			const ticket = this.#host.capability();
+			this.#original = { kind: "issued", ticket, html };
+			return jsonReply(200, { kind: "original", ticket, version: pin.version });
+		});
 	}
 
 	#offerPlacement(pin: EarlierDocumentPin): string {
@@ -936,11 +1028,11 @@ class PairedViewerComments {
 		return ticket;
 	}
 
-	#earlierSummary(pin: EarlierDocumentPin, canPlace: boolean): EarlierPinSummary {
+	#earlierSummary(pin: EarlierDocumentPin, offer: boolean): EarlierPinSummary {
 		const { annotationId, comment, version, match } = pin;
 		const summary = { annotationId, comment, version };
 		const current = match.kind === "unique" || match.kind === "confirmed" ? { point: match.point } : {};
-		if (!canPlace) {
+		if (!offer) {
 			return { ...summary, ...current };
 		}
 		const placement = this.#offerPlacement(pin);
@@ -1007,7 +1099,7 @@ class PairedViewerComments {
 						nextCursor === undefined || token === undefined ? undefined : { view, cursor: nextCursor, token };
 					this.#placements.clear();
 					const canPlace = session.confirmEarlierPin !== undefined && (this.#targets?.size ?? 0) > 0;
-					const pins = items.map((pin) => this.#earlierSummary(pin, canPlace));
+					const pins = items.map((pin) => this.#earlierSummary(pin, canPlace || session.originalPin !== undefined));
 					delivery = exchange.respond(
 						jsonReply(200, { kind: "earlier", pins, ...(token === undefined ? {} : { cursor: token }) }),
 						authority.signal,
@@ -1203,6 +1295,19 @@ export class ViewerComments {
 		this.#host = host;
 		this.#origin = origin;
 		this.#authority = new URL(origin).host;
+	}
+
+	async handleOriginal(exchange: LocalApprovalExchange, ticket: string): Promise<void> {
+		if (
+			this.#closed ||
+			exchange.method !== "GET" ||
+			!headersMatch(exchange.rawHeaders, { host: this.#authority }) ||
+			!this.#current
+		) {
+			await exchange.respond(unavailable);
+			return;
+		}
+		await this.#current.handle(exchange, { action: "rendition", ticket, origin: this.#origin });
 	}
 
 	async handle(exchange: LocalApprovalExchange): Promise<void> {

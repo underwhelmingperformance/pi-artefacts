@@ -27,8 +27,9 @@ export type ViewerCommentInput<Operation extends string = OperationId, Pin = Ele
 	| { readonly action: "prepare" }
 	| { readonly action: "start"; readonly ticket: string }
 	| { readonly action: "pair"; readonly ticket: string }
-	| { readonly action: "check"; readonly capability: string }
+	| { readonly action: "check"; readonly capability: string; readonly original?: string }
 	| { readonly action: "read"; readonly capability: string; readonly cursor?: string }
+	| { readonly action: "original"; readonly capability: string; readonly placement: string }
 	| { readonly action: "place"; readonly capability: string; readonly placement: string; readonly choice: Choice }
 	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
 	| {
@@ -51,6 +52,7 @@ export type Failure =
 	| "binding-changed"
 	| "attempt-unavailable";
 export type Reply =
+	| { readonly kind: "original"; readonly ticket: string; readonly version: number }
 	| { readonly kind: "earlier"; readonly pins: readonly EarlierPinSummary[]; readonly cursor?: string }
 	| { readonly kind: "placed"; readonly placement: string; readonly point: ElementPinPoint }
 	| { readonly kind: "prepared"; readonly ticket: string }

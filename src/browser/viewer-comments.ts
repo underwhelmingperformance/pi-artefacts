@@ -13,7 +13,7 @@ import { createViewerPairing } from "./viewer-pairing.ts";
 import { ViewerPinPages } from "./viewer-pin-pages.ts";
 
 type Request = ViewerCommentInput<string, string, string>;
-type SelectedRequest = Exclude<Request, { readonly action: "earlier" | "place" }>;
+type SelectedRequest = Exclude<Request, { readonly action: "earlier" | "place" | "original" }>;
 type Authority =
 	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
 	| { readonly kind: "paired"; readonly page: CommentPage; readonly older: boolean }
@@ -182,7 +182,10 @@ function reviewComments() {
 		pinPages,
 		details,
 		document.querySelector("#rendition-panel"),
-		(fields, signal) => request(endpoint, { action: "earlier", ...fields }, signal),
+		{
+			earlier: (fields, signal) => request(endpoint, { action: "earlier", ...fields }, signal),
+			original: (fields, signal) => request(endpoint, fields, signal),
+		},
 		() =>
 			actions.current?.action === "close" || authority.kind === "uncertain" || authority.kind === "changed"
 				? undefined

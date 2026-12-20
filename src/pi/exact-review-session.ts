@@ -18,6 +18,7 @@ import type {
 	DocumentAnnotationPage,
 	EarlierDocumentPin,
 	EarlierDocumentPins,
+	OriginalDocumentPin,
 } from "../service/document-annotations.ts";
 import { ExactReviewDrafts } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
@@ -189,6 +190,17 @@ export class ExactReviewSession {
 		);
 		this.requireDelivery(access);
 		return page;
+	}
+
+	async originalPin(pin: EarlierDocumentPin, access: DraftRequestAuthority): Promise<OriginalDocumentPin> {
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		const original = await this.#root.run(
+			(scope) => annotations.originalPin(pin, this.#annotationAuthority(scope, signal, access)),
+			signal,
+		);
+		this.requireDelivery(access);
+		return original;
 	}
 
 	async confirmEarlierPin(

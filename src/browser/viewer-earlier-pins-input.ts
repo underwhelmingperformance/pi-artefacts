@@ -137,3 +137,20 @@ export function decodeEarlierResult(value: unknown, openingVersion: number, acce
 	}
 	return { kind: "page", pins: checked, ...(cursor === undefined ? {} : { cursor }) };
 }
+
+type OriginalResult =
+	| { readonly kind: "original"; readonly version: number; readonly ticket: string }
+	| { readonly kind: "failed" | EarlierAuthorityLoss };
+
+export function decodeOriginalResult(value: unknown, version: number): OriginalResult {
+	if (isRecord(value)) {
+		const { kind, ticket, reason } = value;
+		if (kind === "original" && value["version"] === version && isToken(ticket)) {
+			return { kind, version, ticket };
+		}
+		if (kind === "error" && (reason === "binding-changed" || reason === "unavailable")) {
+			return { kind: reason };
+		}
+	}
+	return { kind: "failed" };
+}

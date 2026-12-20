@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
 	decodeEarlierCapability,
 	decodeEarlierResult,
+	decodeOriginalResult,
 	decodePlacementResult,
 } from "../../src/browser/viewer-earlier-pins-input.ts";
 import {
@@ -548,4 +549,19 @@ describe(decodePlacementResult, () => {
 	])("cannot verify reply %#", (value) => {
 		expect(decodePlacementResult(value, () => true)).toStrictEqual({ kind: "unverified" });
 	});
+});
+
+describe(decodeOriginalResult, () => {
+	const original = { kind: "original", version: pin.version, ticket: firstView };
+
+	it("accepts the checked original version", () => {
+		expect(decodeOriginalResult(original, pin.version)).toStrictEqual(original);
+	});
+
+	it.each([{ ...original, version: 3 }, { ...original, ticket: "../preview" }, undefined])(
+		"rejects invalid original preview replies %#",
+		(value) => {
+			expect(decodeOriginalResult(value, pin.version)).toStrictEqual({ kind: "failed" });
+		},
+	);
 });

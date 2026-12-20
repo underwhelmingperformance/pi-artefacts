@@ -364,6 +364,26 @@ test("reviews competing matches and manually places a missing pin without editin
 	await expect(chooser).toContainText("New route");
 	await confirm.click();
 	await expect(missing.getByRole("button", { name: "Locate New route" })).toBeFocused();
+	await page.setViewportSize({ width: 390, height: 400 });
+	const original = missing.getByRole("button", { name: "View original" });
+	const position = await frame.locator("body").evaluate(() => scrollY);
+	await original.focus();
+	await page.keyboard.down("Enter");
+	const dialog = page.getByRole("dialog", { name: "Original version 1" });
+	await expect(dialog).toContainText("Explain why the former path is closed.");
+	await page.keyboard.down("Enter");
+	await page.keyboard.up("Enter");
+	const historical = dialog.getByTitle("Version 1 preview");
+	await expect(historical).toHaveAttribute("sandbox", "");
+	await expect(historical).toBeVisible();
+	const preview = historical.contentFrame();
+	await expect(preview.locator("#original-pin")).toHaveText("Closed path");
+	await expect(preview.locator("#original-pin")).toBeInViewport();
+	await expect(preview.getByText("New route", { exact: true })).toHaveCount(0);
+	await dialog.getByRole("button", { name: "Return to version 2" }).press("Enter");
+	await expect(dialog).toHaveCount(0);
+	await expect(original).toBeFocused();
+	expect(await frame.locator("body").evaluate(() => scrollY)).toBe(position);
 	await expect(editor).toHaveValue(draft);
 	await pane.getByRole("button", { name: "Newest earlier pins" }).click();
 	await expect(pane.locator("#earlier-pins-status")).toHaveText("");
@@ -372,6 +392,58 @@ test("reviews competing matches and manually places a missing pin without editin
 	await closeReview(page);
 	await terminal.quit();
 });
+
+for (const change of ["review ends", "binding changes", "request fails"] as const) {
+	test(`recovers when the ${change} while opening an original pin`, async ({ page }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-original-pin-"));
+		await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await publishLaterPreview(terminal, 2);
+		await openPreview(page, terminal);
+		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+		await pairPreview(page, terminal);
+		const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+		const draft = "Keep this private draft.";
+		await editor.fill(draft);
+		await page.locator("#comments > summary").click();
+		const pane = page.locator("#earlier-pins");
+		await pane.locator("summary").click();
+		const row = pane.getByRole("listitem").filter({ hasText: "Explain why the former path is closed." });
+		await page.route(/\/rendition\?original=/u, async (route) => {
+			if (change === "request fails") {
+				await route.abort();
+				return;
+			}
+			if (change === "binding changes") {
+				await publishLaterPreview(terminal, 3);
+			} else {
+				const ended = terminal.reply("viewer-review-ended");
+				terminal.send({ endViewerReview: true });
+				expect(await ended).toBe(true);
+			}
+			await route.continue();
+		});
+		const original = row.getByRole("button", { name: "View original" });
+		await original.click();
+		const dialog = page.getByRole("dialog", { name: "Original version 1" });
+		if (change === "request fails") {
+			await expect(dialog.getByRole("status")).toContainText("Return to the current version and refresh Earlier pins.");
+			await expect(dialog.locator("iframe")).toHaveCount(0);
+			await dialog.getByRole("button", { name: "Return to version 2" }).click();
+			await expect(original).toBeFocused();
+			await closeReview(page);
+		} else {
+			await expect(page.locator("#comment-status")).toContainText(
+				change === "binding changes" ? "The binding changed." : "Review ended.",
+			);
+			await expect(dialog).toHaveCount(0);
+			await expect(row).toHaveCount(0);
+			await expect(page.getByRole("button", { name: "Add comment" })).toBeDisabled();
+		}
+		await expect(editor).toHaveValue(draft);
+		await terminal.quit();
+	});
+}
 
 test("confirms a manual placement only while the selected point on a tall element is visible", async ({ page }) => {
 	await page.addInitScript(() => {

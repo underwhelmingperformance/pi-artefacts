@@ -196,22 +196,26 @@ export async function transformStaticHtml(
 	snapshot: ReadonlyDeep<ReadSnapshot>,
 	overrides: Readonly<Partial<StaticHtmlLimits>> = {},
 ): Promise<StaticHtmlDocument> {
-	const { document } = await transform(snapshot, overrides, false);
+	const { document } = await transform(snapshot, overrides, "static");
 	return document;
 }
 
-export function transformReviewRendition(snapshot: ReadonlyDeep<ReadSnapshot>): Promise<{
+export function transformReviewRendition(
+	snapshot: ReadonlyDeep<ReadSnapshot>,
+	options: { readonly originalPin: string } | "review" = "review",
+): Promise<{
 	readonly document: StaticHtmlDocument;
 	readonly targets?: ReadonlyMap<string, RenditionTarget>;
 }> {
-	return transform(snapshot, {}, true);
+	return transform(snapshot, {}, options);
 }
 
 async function transform(
 	snapshot: ReadonlyDeep<ReadSnapshot>,
 	overrides: Readonly<Partial<StaticHtmlLimits>>,
-	review: boolean,
+	mode: "static" | "review" | { readonly originalPin: string },
 ): Promise<{ readonly document: StaticHtmlDocument; readonly targets?: ReadonlyMap<string, RenditionTarget> }> {
+	const review = mode !== "static";
 	const limits = limitsFor(overrides);
 	const files = checkedFiles(snapshot, limits);
 	const source = files.get("index.html");
@@ -293,6 +297,14 @@ async function transform(
 		targets?.add(element.tagName, authoredElement, (nodeId) => {
 			reserve(`data-review-node${nodeId}`);
 			element.attrs.push({ name: "data-review-node", value: nodeId });
+			if (typeof mode === "object" && mode.originalPin === nodeId) {
+				element.attrs.push({ name: "id", value: "original-pin" });
+				for (let parent = element.parentNode; parent !== null && "tagName" in parent; parent = parent.parentNode) {
+					if (parent.tagName === "details" && !parent.attrs.some(({ name }) => name === "open")) {
+						parent.attrs.push({ name: "open", value: "" });
+					}
+				}
+			}
 		});
 	}
 	const content = add(1, "article");

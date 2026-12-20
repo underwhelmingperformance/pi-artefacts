@@ -112,12 +112,16 @@ export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<Loo
 };
 
 function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
-	const state: { route?: { readonly path: string; readonly comments: ViewerComments } } = {};
+	const state: { route?: { readonly path: string; readonly original: string; readonly comments: ViewerComments } } = {};
 	const listen: typeof listenNodeLoopback = async (handler) => {
 		const listener = await listenNodeLocalApproval(async (exchange) => {
 			const { route } = state;
 			if (route !== undefined && exchange.target === route.path) {
 				await route.comments.handle(exchange);
+				return;
+			}
+			if (route !== undefined && exchange.target.startsWith(route.original)) {
+				await route.comments.handleOriginal(exchange, exchange.target.slice(route.original.length));
 				return;
 			}
 			const hosts: string[] = [];
@@ -146,9 +150,11 @@ function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 			origin: string,
 			targets: ReadonlyMap<string, RenditionTarget> | undefined,
 			earlierAvailable: boolean,
+			renditionPath: string,
 		) => {
 			state.route = {
 				path,
+				original: `${renditionPath}?original=`,
 				comments: new ViewerComments(origin, { ...host, capability: nodePreviewCapability }, targets, earlierAvailable),
 			};
 		},

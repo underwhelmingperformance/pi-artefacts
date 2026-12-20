@@ -10,6 +10,7 @@ import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
 import { reviewAnnotationId, ReviewConflictError } from "../../src/domain/review-journal.ts";
 import type { RenditionTarget } from "../../src/export/rendition-targets.ts";
+import { transformReviewRendition } from "../../src/export/static-html.ts";
 import { ExactReviewSession } from "../../src/pi/exact-review-session.ts";
 import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
 import { listenNodeLocalApproval } from "../../src/server/node-local-approval.ts";
@@ -21,10 +22,12 @@ import { DocumentAnnotationSubmissionUnverifiedError } from "../../src/service/d
 import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
+import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
+import { elements } from "../render/fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 import { reviewQueries } from "../storage/review-queries.ts";
 
@@ -350,7 +353,7 @@ function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: Review
 
 const totalContext = { text: "Total", digest: "c".repeat(64), unique: false };
 
-async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: string) {
+async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: string, nodeId = "1".repeat(64)) {
 	const session = nativeReviewSession(root, ref);
 	const { annotationId } = await session.submitDocument(
 		{
@@ -361,7 +364,7 @@ async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: s
 				kind: "pin",
 				context: totalContext,
 				structure: "f".repeat(64),
-				nodeId: "1".repeat(64),
+				nodeId,
 				position: { x: 0.2, y: 0.75 },
 			},
 		},
@@ -2773,6 +2776,140 @@ describe("viewer comments", () => {
 		}
 	});
 
+	it("serves the marked original once to the paired viewer and revokes outstanding tickets", async () => {
+		await withReferenceStore(async (root) => {
+			const html =
+				'<details><summary>Section</summary><p id="original-pin">Total</p></details><pre>\n\n\nFirst line</pre><script>secret()</script>';
+			const { version } = await seedReferenceVersion(root, html);
+			const { version: selected } = await seedReferenceVersion(root, "No targets here");
+			const snapshot = await root.run((scope) => new PublishedReads(root).read({ ref: version.ref }, scope));
+			const { targets } = await transformReviewRendition(snapshot);
+			const nodeId = targets?.entries().find(([, target]) => target.label === "Total")?.[0];
+			assert.ok(nodeId !== undefined);
+			const pin = await seedNativeEarlierPin(root, version.ref, "Check the total", nodeId);
+			const interrupted = "4".repeat(64);
+			const last = "5".repeat(64);
+			const review = fixture(
+				undefined,
+				undefined,
+				[interrupted, last],
+				undefined,
+				nativeReviewSession(root, selected.ref),
+			);
+			const get = async (token: string, host = origin.host, delivered = true) => {
+				const reply = Promise.withResolvers<LocalApprovalResponse>();
+				await review.viewer.handleOriginal(
+					{
+						method: "GET",
+						target: `/rendition?original=${token}`,
+						rawHeaders: ["Host", host],
+						disconnected: new AbortController().signal,
+						readBody: () => Promise.resolve(""),
+						respond: (response) => {
+							reply.resolve(response);
+							return Promise.resolve(delivered);
+						},
+					},
+					token,
+				);
+				return reply.promise;
+			};
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				const read = { action: "earlier", capability, view: "8".repeat(64) };
+				await expect(review.post(read)).resolves.toStrictEqual({
+					kind: "earlier",
+					pins: [{ ...pin, placement: replacementTicket }],
+				});
+				const open = { action: "original", capability, placement: replacementTicket };
+				expect({
+					other: await review.post({ ...open, capability: "9".repeat(64) }),
+					suppliedVersion: await review.post({ ...open, version: "1" }),
+					unknown: await review.post({ ...open, placement: "7".repeat(64) }),
+				}).toStrictEqual({
+					other: unavailable,
+					suppliedVersion: { kind: "error", reason: "invalid" },
+					unknown: { kind: "error", reason: "stale" },
+				});
+				const first = "e".repeat(64);
+				const check = { action: "check", capability, original: replacementCapability };
+				const unverified = { kind: "error", reason: "unverified" };
+				const denied = { status: 404, body: JSON.stringify(unavailable) };
+				const refused = async (token: string, host?: string) => {
+					const { status, body } = await get(token, host);
+					return { status, body };
+				};
+				expect({
+					first: await review.post(open),
+					second: await review.post(open),
+					replaced: await refused(first),
+					wrongHost: await refused(replacementCapability, "other.example"),
+					pending: await review.post(check),
+					malformed: await review.post({ ...check, original: "invalid" }),
+				}).toStrictEqual({
+					first: { kind: "original", version: 1, ticket: first },
+					second: { kind: "original", version: 1, ticket: replacementCapability },
+					replaced: denied,
+					wrongHost: denied,
+					pending: unverified,
+					malformed: { kind: "error", reason: "invalid" },
+				});
+				const response = await get(replacementCapability);
+				const nodes = elements(response.body, ["details", "p", "pre", "script"]);
+				expect({
+					status: response.status,
+					policy: response.headers["Content-Security-Policy"],
+					nodes: nodes.map(({ tag, attributes, text }) => ({
+						tag,
+						open: attributes["open"],
+						id: attributes["id"],
+						text,
+					})),
+					repeated: await refused(replacementCapability),
+					served: await review.post(check),
+					wrongTicket: await review.post({ ...check, original: first }),
+				}).toStrictEqual({
+					status: 200,
+					policy: `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${origin.origin}; sandbox;`,
+					nodes: [
+						{ tag: "details", open: "", id: undefined, text: "SectionTotal" },
+						{ tag: "p", open: undefined, id: "original-pin", text: "Total" },
+						{ tag: "pre", open: undefined, id: undefined, text: "\nFirst line" },
+					],
+					repeated: denied,
+					served: { kind: "checked" },
+					wrongTicket: unverified,
+				});
+				const issued = await review.post(open);
+				const replaced = await review.post(check);
+				const attempted = await get(interrupted, origin.host, false);
+				expect({
+					issued,
+					replaced,
+					attempted: attempted.status,
+					checked: await review.post({ ...check, original: interrupted }),
+					repeated: await refused(interrupted),
+					next: await review.post(open),
+					close: await review.post({ action: "close", capability }),
+					revoked: await refused(last),
+				}).toStrictEqual({
+					issued: { kind: "original", version: 1, ticket: interrupted },
+					replaced: unverified,
+					attempted: 200,
+					checked: unverified,
+					repeated: denied,
+					next: { kind: "original", version: 1, ticket: last },
+					close: { kind: "closed" },
+					revoked: denied,
+				});
+			} finally {
+				await review.viewer.close();
+			}
+		});
+	});
+
 	it("places an earlier pin only with the paired tab's current choice and restores it on the next read", async () => {
 		await withReferenceStore(async (root) => {
 			const { version: original } = await seedReferenceVersion(root);
@@ -2871,7 +3008,7 @@ describe("viewer comments", () => {
 				const fields = { action: "earlier", capability, view: "1".repeat(64) };
 				await expect(review.post(fields)).resolves.toStrictEqual({
 					kind: "earlier",
-					pins: [pin],
+					pins: [{ ...pin, placement: replacementTicket }],
 				});
 				io.arm();
 				const reading = review.post(fields, connections.reading);
@@ -2918,7 +3055,7 @@ describe("viewer comments", () => {
 					],
 					lock: "free",
 					oldRecipient: unavailable,
-					prepared: { kind: "prepared", ticket: "e".repeat(64) },
+					prepared: { kind: "prepared", ticket: replacementCapability },
 				});
 			} finally {
 				io.release();
@@ -2964,7 +3101,7 @@ describe("viewer comments", () => {
 					]);
 					await expect(originalRead.reply).resolves.toStrictEqual({
 						status: 200,
-						body: { kind: "earlier", pins: [pin] },
+						body: { kind: "earlier", pins: [{ ...pin, placement: replacementTicket }] },
 					});
 					await expect(locks.probe(referenceLock)).resolves.toBe("held");
 
@@ -2993,7 +3130,7 @@ describe("viewer comments", () => {
 						lockAfterDrain: "free",
 						add: { status: 200, body: { ...saved, saved: true } },
 						selected: { status: 200, body: saved },
-						retried: { status: 200, body: { kind: "earlier", pins: [pin] } },
+						retried: { status: 200, body: { kind: "earlier", pins: [{ ...pin, placement: "e".repeat(64) }] } },
 					});
 				} finally {
 					barrier.release();

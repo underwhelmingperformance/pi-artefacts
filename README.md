@@ -860,11 +860,14 @@ comments in that group. Activate a marker to open its comment or show the corres
 does not change saved points.
 
 In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
-binding's checked history. Each pin shows its original version and comment. When a single element matches the original
-evidence, the preview shows a marker and **Locate** takes you to that element. If several elements match or the evidence
-conflicts, choose **Review matches**. The viewer dims the rest of the page and numbers the candidates. Click a candidate
-or use the left and right arrow keys to compare matches. Choose **Confirm placement** to save the selection or press
-Escape to cancel.
+binding's checked history. Choose **View original** to open a read-only preview of the version where you placed the pin.
+The preview highlights the original element and opens any enclosing disclosures. Choose **Return to version** to resume
+the current preview with your draft and reading position intact.
+
+When a single element matches the original evidence, the preview shows a marker and **Locate** takes you to that
+element. If several elements match or the evidence conflicts, choose **Review matches**. The viewer dims the rest of the
+page and numbers the candidates. Click a candidate or use the left and right arrow keys to compare matches. Choose
+**Confirm placement** to save the selection or press Escape to cancel.
 
 Choose **Place pin** if the original element has gone, **Move pin** to adjust a marker, or **Pick another element** if
 the suggestions are wrong. Pick the element and confirm. The new position applies only to the displayed version. The

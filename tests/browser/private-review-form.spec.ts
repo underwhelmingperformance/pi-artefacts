@@ -434,7 +434,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const row = pane.getByRole("listitem");
 			await expect(row.getByText("Original version 1", { exact: true })).toBeVisible();
 			await expect(row.getByText(note, { exact: true })).toBeVisible();
-			await expect(row.getByRole("button", { includeHidden: true })).toHaveCount(0);
+			await expect(row.getByRole("button", { includeHidden: true })).toHaveText(["View original"]);
 			await expect(page.locator("#pin-markers button")).toHaveCount(0);
 			await page.getByRole("button", { name: "Exact source", exact: true }).click();
 			await expect(pane).toBeHidden();

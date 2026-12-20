@@ -77,10 +77,16 @@ export function viewerCommentInput(body: string): ViewerCommentInput | undefined
 	if (capability === undefined || !token.test(capability)) {
 		return undefined;
 	}
-	if (action === "place") {
+	if (action === "place" || action === "original") {
 		const placement = fields.get("placement");
+		if (placement === undefined || !token.test(placement)) {
+			return undefined;
+		}
+		if (action === "original") {
+			return fields.size === 3 ? { action, capability, placement } : undefined;
+		}
 		const choice = fields.get("choice");
-		if (fields.size !== 4 || placement === undefined || !token.test(placement) || choice === undefined) {
+		if (fields.size !== 4 || choice === undefined) {
 			return undefined;
 		}
 		try {
@@ -99,7 +105,13 @@ export function viewerCommentInput(body: string): ViewerCommentInput | undefined
 		return fields.size === 2 ? { action, capability } : undefined;
 	}
 	if (action === "check") {
-		return fields.size === 2 ? { action, capability } : undefined;
+		if (fields.size === 2) {
+			return { action, capability };
+		}
+		const original = fields.get("original");
+		return fields.size === 3 && original !== undefined && token.test(original)
+			? { action, capability, original }
+			: undefined;
 	}
 
 	const cursor = fields.get("cursor");

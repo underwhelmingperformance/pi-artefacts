@@ -9,6 +9,8 @@ import {
 } from "./viewer-earlier-pins-state.ts";
 import type { EarlierContext, EarlierEvent, EarlierRead } from "./viewer-earlier-pins-state.ts";
 import type { Placement } from "./viewer-element-picker.ts";
+import { OriginalPinViewer } from "./viewer-original-pin.ts";
+import type { RequestOriginal } from "./viewer-original-pin.ts";
 import { ViewerPinChooser } from "./viewer-pin-chooser.ts";
 import type { PlacementControls } from "./viewer-pin-chooser.ts";
 import type { ViewerPinPages } from "./viewer-pin-pages.ts";
@@ -83,7 +85,7 @@ export function createViewerEarlierPins(
 	pages: ViewerPinPages | undefined,
 	commentsElement: unknown,
 	panelElement: unknown,
-	request: RequestEarlier,
+	requests: { readonly earlier: RequestEarlier; readonly original: RequestOriginal },
 	useCapability: () => unknown,
 	selectedIdle: () => boolean,
 	loseAuthority: (reason: EarlierAuthorityLoss) => void,
@@ -105,13 +107,22 @@ export function createViewerEarlierPins(
 		selectedIdle: selectedIdle(),
 	});
 
+	const rendition = panel.dataset["url"];
+	const original =
+		rendition === undefined ? undefined : new OriginalPinViewer(version, rendition, requests.original, loseAuthority);
 	const chooser = placement
 		? new ViewerPinChooser(placement, (pin, result) => {
 				afterDisclosureChanges({ kind: "placement", pin, result });
 			})
 		: undefined;
+	const admit = () => {
+		const current = context();
+		return earlierPresentation(state, current).disabled ? undefined : current.capability;
+	};
 	function render(input: EarlierContext): void {
-		chooser?.sync(input.visible ? input.capability : undefined);
+		const capability = input.visible ? input.capability : undefined;
+		original?.sync(capability);
+		chooser?.sync(capability);
 		const display = earlierPresentation(state, input);
 		if (display.pins !== renderedPins || visible !== input.visible) {
 			renderedPins = display.pins;
@@ -122,10 +133,11 @@ export function createViewerEarlierPins(
 				if (visible && pin.point && pages) {
 					placements.push(pages.control(item, pin.annotationId, pin.point));
 				}
-				const choose = chooser?.control(pin, () => {
-					const current = context();
-					return earlierPresentation(state, current).disabled ? undefined : current.capability;
-				});
+				const show = original?.control(pin, admit);
+				if (show) {
+					item.append(show);
+				}
+				const choose = chooser?.control(pin, admit);
 				if (choose) {
 					item.append(choose);
 				}
@@ -139,6 +151,9 @@ export function createViewerEarlierPins(
 			} else {
 				showRows();
 			}
+		}
+		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-original-pin]")) {
+			control.disabled = display.disabled || placement?.picker.picking() === true;
 		}
 		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-place-pin]")) {
 			control.disabled = display.disabled || placement?.picker.canSubmit() !== true;
@@ -186,7 +201,7 @@ export function createViewerEarlierPins(
 		const fields = { capability, view: page.view, ...(page.kind === "continuation" ? { cursor: page.cursor } : {}) };
 		let payload: unknown = undefined;
 		try {
-			payload = await request(fields, controller.signal);
+			payload = await requests.earlier(fields, controller.signal);
 		} catch {
 			// A failed exchange cannot establish whether its continuation was consumed.
 		}

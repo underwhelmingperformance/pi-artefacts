@@ -83,6 +83,7 @@ type InertPreviewDependencies = CheckedPublishedReader & {
 		origin: string,
 		targets: ReadonlyMap<string, RenditionTarget> | undefined,
 		earlierAvailable: boolean,
+		renditionPath: string,
 	) => void;
 } & (
 		| { readonly listen: LoopbackListener; readonly previousSource?: undefined }
@@ -336,6 +337,10 @@ async function closeListeners(
 	}
 }
 
+export function renditionPolicy(origin: string): string {
+	return `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${origin};`;
+}
+
 /** One checked immutable version; exact source and an inert rendition, never raw-file/asset routes. */
 export async function startInertPreview(value: unknown, dependencies: InertPreviewDependencies): Promise<InertPreview> {
 	const parsed = parseVersionRef(value);
@@ -436,7 +441,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		listeners.push(shell);
 		shellHost = checkedLoopbackHost(shell);
 		if (rendition.kind === "available") {
-			const policy = `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${shell.origin};`;
+			const policy = renditionPolicy(shell.origin);
 			const response =
 				navigation === undefined
 					? previewResponse(200, rendition.html, `${policy} sandbox;`)
@@ -520,7 +525,7 @@ ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite
 				);
 			});
 		}
-		comments?.(commentsPath, shell.origin, targets, earlierAvailable);
+		comments?.(commentsPath, shell.origin, targets, earlierAvailable, renditionPath);
 		ready = true;
 		let closing: Promise<void> | undefined = undefined;
 		const drain = async (): Promise<void> => {

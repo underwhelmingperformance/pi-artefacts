@@ -297,6 +297,70 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
+	it("opens the published original at the submitted point before and after moving a pin", async () => {
+		await withReferenceStore(async (root) => {
+			const text = "<p>Original publication</p>";
+			const { version } = await seedReferenceVersion(root, text);
+			const origin = new DocumentAnnotations(root, annotationSelection(version.ref));
+			await addNumberedComments(root, origin, 1, 0, true);
+			await seedReferenceVersion(root, "Intermediate");
+			const { version: selected } = await seedReferenceVersion(root, "Selected review");
+			const reader = new DocumentAnnotations(root, annotationSelection(selected.ref));
+			await readPage(root, reader, {});
+			const {
+				items: [pin],
+			} = await earlier(root, reader);
+			assert.ok(pin);
+			const open = (item: EarlierDocumentPin) =>
+				root.run((scope) => reader.originalPin(item, bindingAuthority(root, scope)));
+			const original = {
+				snapshot: {
+					version,
+					files: [{ info: version.files[0], data: new TextEncoder().encode(text) }],
+					truncated: false,
+				},
+				point: { nodeId: oldAnchor.nodeId, position: oldAnchor.position },
+			};
+			const first = await open(pin);
+			expect(first).toStrictEqual(original);
+			Object.assign(first.point.position, { x: 0 });
+			const point = { nodeId: "a".repeat(64), position: { x: 0.1, y: 0.2 } };
+			const targets = new Map([[point.nodeId, { structure: oldAnchor.structure }]]);
+			const moved = await root.run((scope) =>
+				reader.confirmEarlierPin(pin, { kind: "manual", point }, bindingAuthority(root, scope), targets),
+			);
+			await expect(open(moved)).resolves.toStrictEqual(original);
+			await expect(readPage(root, reader, {})).resolves.toStrictEqual({ revision: 0, items: [] });
+		});
+	});
+
+	it("refuses an original if the pin changed or review authority expired", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			await addNumberedComments(root, new DocumentAnnotations(root, annotationSelection(version.ref)), 1, 0, true);
+			const { version: selected } = await seedReferenceVersion(root, "Selected review");
+			const reader = new DocumentAnnotations(root, annotationSelection(selected.ref));
+			await readPage(root, reader, {});
+			const {
+				items: [pin],
+			} = await earlier(root, reader);
+			assert.ok(pin);
+			const open = (item: EarlierDocumentPin) =>
+				root.run((scope) => reader.originalPin(item, bindingAuthority(root, scope)));
+			const expired = new ReviewConflictError("binding");
+			const stale = root.run((scope) =>
+				reader.originalPin(
+					pin,
+					bindingAuthority(root, scope, () => Promise.reject(expired)),
+				),
+			);
+			await expect(stale).rejects.toBe(expired);
+			await expect(open({ ...pin })).rejects.toStrictEqual(new ReviewConflictError("authority"));
+			Object.assign(pin, { version: selected.ref.version });
+			await expect(open(pin)).rejects.toStrictEqual(new ReviewConflictError("authority"));
+		});
+	});
+
 	it("saves the chosen point only on the selected version and detects a conflicting move", async () => {
 		await withReferenceStore(async (root) => {
 			const { version: original } = await seedReferenceVersion(root);
