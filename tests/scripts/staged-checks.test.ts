@@ -13,6 +13,8 @@ const geometrySpec = "tests/browser/private-review-geometry.spec.ts";
 const formSpecs = [...editingSpecs, focusSpec, geometrySpec];
 const reviewSpecs = [...formSpecs, ...sessionSpecs];
 const following = "tests/browser/following.spec.ts";
+const interactiveExport = "tests/browser/interactive-export.spec.ts";
+const exportTest = "tests/export/interactive-html.test.ts";
 const interactivePreview = "tests/browser/interactive-preview.spec.ts";
 const pageData = "tests/browser/page-data.spec.ts";
 const interactiveView = "tests/browser/interactive-view.spec.ts";
@@ -28,6 +30,7 @@ const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
 	"tests/browser/static-export.spec.ts",
+	interactiveExport,
 	"tests/browser/inert-rendition.spec.ts",
 	"tests/browser/locked-inert-preview.spec.ts",
 	"tests/browser/previous-source.spec.ts",
@@ -682,17 +685,30 @@ describe("staged checks", () => {
 			expected: { tests: ["tests/server/inert-preview.test.ts"], browser, packed: true },
 		})),
 		...[
-			{ path: "src/browser/interactive-bootstrap.ts", tests: [interactiveTest], packed: true },
+			{ path: "src/browser/interactive-export.ts", tests: [exportTest], packed: true },
+			{ path: "src/export/interactive-html.ts", tests: [exportTest], packed: false },
+			{ path: "src/export/interactive-modules.ts", tests: [exportTest], packed: false },
+		].map(({ path, tests, packed }) => ({
+			change: path,
+			diff: `A\0${path}\0`,
+			expected: { tests, browser: [interactiveExport], packed },
+		})),
+		{
+			change: "the interactive bootstrap",
+			diff: "M\0src/browser/interactive-bootstrap.ts\0",
+			expected: { tests: [interactiveTest], browser: [interactivePreview, pageData], packed: true },
+		},
+		...[
 			{ path: "src/server/interactive-preview.ts", tests: [interactiveTest], packed: false },
 			{
 				path: "src/render/publication.ts",
-				tests: [interactiveTest, "tests/render/publication.test.ts"],
+				tests: [interactiveTest, exportTest, "tests/render/publication.test.ts"],
 				packed: false,
 			},
 		].map(({ path, tests, packed }) => ({
 			change: path,
 			diff: `A\0${path}\0`,
-			expected: { tests, browser: [interactivePreview, pageData], packed },
+			expected: { tests, browser: [interactivePreview, pageData, interactiveExport], packed },
 		})),
 		...[
 			{ path: "src/browser/page-data-api.ts", tests: [interactiveTest], packed: true },
@@ -903,6 +919,7 @@ describe("staged checks", () => {
 				...viewerTests,
 				"tests/browser/reading-position.test.ts",
 				interactiveTest,
+				exportTest,
 				checkPreview,
 				checkImages,
 				renderedExport,

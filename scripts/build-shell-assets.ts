@@ -61,6 +61,7 @@ export async function buildShellAssets(): Promise<void> {
 		buildShellScript({ entry: "following-bridge", exportName: "followingBridge" }),
 		buildShellScript({ entry: "page-data-view", exportName: "pageDataView" }),
 		buildShellScript({ entry: "page-data-api", exportName: "pageDataApi" }),
+		buildShellScript({ entry: "interactive-export", exportName: "interactiveExport" }),
 		buildShellScript({ entry: "interactive-bootstrap", exportName: "interactiveBootstrap" }),
 		buildShellScript({ entry: "rendition-review-bridge", exportName: "renditionReviewBridge" }),
 		buildShellScript({ entry: "viewer", exportName: "sourceViewScript" }),

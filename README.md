@@ -213,9 +213,9 @@ The extension targets [Pi 1.10.0][pi].
 
 ### Offline export check
 
-Run `pnpm test:integration:offline` on Linux with only the loopback interface present. Chromium downloads the static
-HTML from the viewer. After the viewer stops, the test opens the file in a fresh offline browser context and checks the
-text, embedded PNG and requests.
+Run `pnpm test:integration:offline` on Linux with only the loopback interface present. Chromium downloads static and
+interactive HTML from the viewer. After the viewer stops, the tests open each file in a fresh offline browser context.
+They check images, scripts, fonts, offline libraries, activation and network requests.
 
 With Docker, use the Playwright image that matches the locked version. The first container needs registry access to
 install pnpm and the locked dependencies. The second container runs the test without external networking. Both use a
@@ -1155,6 +1155,22 @@ unavailable, you can still download static HTML.
 The PNG includes the full page in light mode at a viewport of 1280 × 800. Pi limits the image to 33,554,432 pixels
 because the uncompressed pixels alone require 128 MiB at that size. Choose PDF for longer documents. The PDF uses A4
 pages. If the content exceeds the printable width, use PNG or static HTML.
+
+**Download interactive HTML** saves a separate file with the published scripts. Open the file directly in a browser. The
+file asks you to choose **Run** each time. **Close** stops the scripts and discards their changes. The file has weaker
+isolation than the Pi viewer because a local file cannot enforce the same network policy. Run only scripts that you
+trust, preferably offline. The file excludes comments and app data.
+
+The interactive file embeds local scripts, stylesheets and images referenced directly in the HTML, including pinned
+libraries and KaTeX fonts. It also bundles preloads for scripts, modules, stylesheets, images and fonts. The download
+rejects other preload types, conflicting link types and scripts or stylesheets loaded from data URLs. In a browser with
+import map support, module scripts can use relative static imports and re-exports of published JavaScript files. The
+download rejects authored import maps, SVG module scripts, bare module specifiers, imports outside the publication,
+query strings and imports of other file types. Bundling changes the contents of external modules and the KaTeX
+stylesheet. The download stops if either resource has an integrity check. Relative URLs in authored CSS, dynamic imports
+and requests from scripts can fail. The download rejects image sets (`srcset`), references to the Pi data API and
+missing or incompatible assets. Repeated references can copy the same asset into the file many times. Pi limits the
+source and embedded URLs to 64 MiB before encoding the document.
 
 For native opens by exact `version`, the runtime selects the greatest published version number below the opening version
 from the checked publication history. The lookup skips uncommitted reservations. The earlier-source control is absent if

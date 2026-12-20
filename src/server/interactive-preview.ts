@@ -7,6 +7,7 @@ import { pageDataApi } from "#page-data-api-script";
 
 import type { ReadSnapshot } from "../api/types.ts";
 import type { OwnedFiles } from "../domain/owned-files.ts";
+import { transformInteractiveHtml } from "../export/interactive-html.ts";
 import { renderPublication } from "../render/publication.ts";
 import type { RenderedPublication } from "../render/publication.ts";
 import { RenderError } from "../render/types.ts";
@@ -126,7 +127,13 @@ export async function startInteractivePreview(
 			return documents(path);
 		};
 		const { diagnostics, omittedDiagnostics } = publication;
-		return { url: base + entry, close: listener.close, diagnostics, omittedDiagnostics };
+		return {
+			url: base + entry,
+			close: listener.close,
+			diagnostics,
+			omittedDiagnostics,
+			exportHtml: () => transformInteractiveHtml(publication, base),
+		};
 	} catch (error) {
 		try {
 			await listener.close();

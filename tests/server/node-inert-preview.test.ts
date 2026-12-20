@@ -219,6 +219,24 @@ describe("node inert preview", () => {
 		await expect(observe(preview.url)).rejects.toMatchObject({ code: "ECONNREFUSED" });
 	});
 
+	it("reports a missing image without suggesting an unavailable static download", async () => {
+		const snapshot = publishedPreviewFixture('<img src="missing.png">');
+		const preview = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			readLibraries: () => Promise.reject(new Error("Unexpected library read")),
+			startInteractivePreview,
+		});
+		try {
+			const response = await fetch(new URL("export/interactive.html", preview.url));
+			expect({ status: response.status, message: await response.text() }).toStrictEqual({
+				status: 422,
+				message: "Interactive HTML is unavailable. Interactive HTML requires local assets from the published version.",
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("cancels outstanding page approval when the exact data listener closes", async () => {
 		const snapshot = publishedPreviewFixture("<p>Published</p>");
 		const entered = Promise.withResolvers<Readonly<AbortSignal>>();

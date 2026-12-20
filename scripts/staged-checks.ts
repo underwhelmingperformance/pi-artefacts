@@ -21,6 +21,7 @@ const following = "tests/browser/following.spec.ts";
 const pageData = "tests/browser/page-data.spec.ts";
 const interactiveSpecs = ["tests/browser/interactive-preview.spec.ts", pageData];
 const interactiveView = "tests/browser/interactive-view.spec.ts";
+const interactiveExport = "tests/browser/interactive-export.spec.ts";
 const managedExport = "tests/browser/managed-export.spec.ts";
 const managedCheck = "tests/browser/managed-check.spec.ts";
 const captureSpecs = ["tests/browser/capture-preview.spec.ts", managedCheck];
@@ -28,6 +29,7 @@ const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
 	"tests/browser/static-export.spec.ts",
+	interactiveExport,
 	"tests/browser/inert-rendition.spec.ts",
 	"tests/browser/locked-inert-preview.spec.ts",
 	"tests/browser/previous-source.spec.ts",
@@ -68,7 +70,10 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/protocol/page-data-operation.ts", [pageData]],
 	["src/protocol/page-data.ts", [pageData]],
 	["src/server/viewer-page-data.ts", [pageData]],
-	["src/server/interactive-preview.ts", interactiveSpecs],
+	["src/server/interactive-preview.ts", [...interactiveSpecs, interactiveExport]],
+	["src/browser/interactive-export.ts", [interactiveExport]],
+	["src/export/interactive-html.ts", [interactiveExport]],
+	["src/export/interactive-modules.ts", [interactiveExport]],
 	["src/server/capture-preview.ts", captureSpecs],
 	["src/server/check-preview.ts", captureSpecs],
 	["src/server/node-check-images.ts", [managedCheck]],
@@ -77,7 +82,7 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/node-render-export.ts", [managedExport]],
 	["src/server/render-export.ts", [managedExport]],
 	["src/service/preview-checks.ts", [managedCheck]],
-	["src/render/publication.ts", interactiveSpecs],
+	["src/render/publication.ts", [...interactiveSpecs, interactiveExport]],
 	["src/domain/review-text.ts", ["tests/browser/rendition-text.spec.ts"]],
 	["src/server/viewer-comments.ts", reviewSpecs],
 	["src/server/viewer-comments-view.ts", reviewSpecs],
@@ -158,6 +163,7 @@ const reviewSessionTests = [
 	"tests/pi/native-authoring",
 	"tests/server/viewer-comments.test.ts",
 ];
+const exportTest = "tests/export/interactive-html";
 const interactiveTests = ["tests/server/interactive-preview"];
 const renderedExport = "tests/server/node-render-export";
 const checkPreview = "tests/server/check-preview";
@@ -288,7 +294,10 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/node-render-export.ts", [renderedExport]],
 	["src/server/render-export.ts", [renderedExport]],
 	["src/service/preview-checks.ts", ["tests/service/preview-checks", checkPreview, "tests/pi/authoring-runtime-open"]],
-	["src/render/publication.ts", interactiveTests],
+	["src/render/publication.ts", [...interactiveTests, exportTest]],
+	["src/browser/interactive-export.ts", [exportTest]],
+	["src/export/interactive-html.ts", [exportTest]],
+	["src/export/interactive-modules.ts", [exportTest]],
 	["src/server/inert-preview.ts", previewTests],
 	["src/server/node-inert-preview.ts", previewTests],
 	[

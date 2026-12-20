@@ -21,7 +21,8 @@ import { decodeVersionInfo } from "../domain/storage-model.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../export/static-html.ts";
 import type { ReviewContent } from "../export/static-html.ts";
-import type { RenderError, RenderResult } from "../render/types.ts";
+import { RenderError } from "../render/types.ts";
+import type { RenderResult } from "../render/types.ts";
 import { FollowingPreview } from "./following-preview.ts";
 import type { ReadFollowing } from "./following.ts";
 import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutline } from "./rendition-review-bridge.ts";
@@ -50,7 +51,7 @@ export interface CheckedPublishedReader {
 }
 
 export type InteractivePreview = Pick<StaticViewer, "url" | "close"> &
-	Pick<RenderResult, "diagnostics" | "omittedDiagnostics">;
+	Pick<RenderResult, "diagnostics" | "omittedDiagnostics"> & { readonly exportHtml?: () => string };
 
 export interface PreviewReader extends CheckedPublishedReader {
 	readonly readFollowing?: ReadFollowing;
@@ -352,15 +353,26 @@ async function preparePreview(
 	return { publication, sources, rendition, download };
 }
 
-function staticAttachment(ref: VersionRef, html: string): PreviewResponse {
+function htmlAttachment(ref: VersionRef, html: string, kind: "static" | "interactive"): PreviewResponse {
 	const response = previewResponse(200, html);
 	return {
 		...response,
 		headers: {
 			...response.headers,
-			"Content-Disposition": `attachment; filename="${ref.artefactId}-v${ref.version}.html"`,
+			"Content-Disposition": `attachment; filename="${ref.artefactId}-v${ref.version}${kind === "interactive" ? "-interactive" : ""}.html"`,
 		},
 	};
+}
+
+function interactiveAttachment(ref: VersionRef, exportHtml: () => string): PreviewResponse {
+	try {
+		return htmlAttachment(ref, exportHtml(), "interactive");
+	} catch (error) {
+		if (error instanceof RenderError) {
+			return previewResponse(422, `Interactive HTML is unavailable. ${error.message}`);
+		}
+		throw error;
+	}
 }
 
 function exportControl(
@@ -368,6 +380,7 @@ function exportControl(
 	path: string,
 	download: InertRendition,
 	renderPath: string | undefined,
+	interactivePath: string | undefined,
 ): string {
 	const { version } = ref;
 	const formats =
@@ -384,7 +397,12 @@ function exportControl(
 			? `<p>Static HTML is unavailable for version ${version}.</p><p>${escapeSource(download.error.message)}.</p>`
 			: `<p id="static-export-help">The file uses the published index.html. It omits scripts, comments and app data. Generated visuals may be missing and the layout may differ.</p>
 <p><a href="${path}" target="_blank" rel="noopener noreferrer" aria-describedby="static-export-help">Download static HTML (version ${version})</a></p>${formats}`;
-	return `<details><summary>Export</summary>${content}</details>`;
+	const interactive =
+		interactivePath === undefined
+			? ""
+			: `<p id="interactive-export-help">Interactive HTML has weaker isolation. The file cannot enforce the viewer’s network restrictions. Choose Run in the saved file only if you trust its scripts. Comments and app data are excluded.</p>
+<p><a href="${interactivePath}" target="_blank" rel="noopener noreferrer" aria-describedby="interactive-export-help">Download interactive HTML (version ${version})</a></p>`;
+	return `<details><summary>Export</summary>${content}${interactive}</details>`;
 }
 
 // The viewer controller reuses this file query on the corresponding source route.
@@ -489,7 +507,7 @@ async function interactiveFrame(
 	capability: string,
 	publication: ReadonlyDeep<ReadSnapshot>,
 	own: (listener: OwnedListener) => void,
-): Promise<{ readonly url?: string; readonly notice: string }> {
+): Promise<{ readonly url?: string; readonly notice: string; readonly exportHtml?: () => string }> {
 	const { startInteractivePreview: start, readLibraries } = reader;
 	if (start === undefined || readLibraries === undefined) {
 		return { notice: "" };
@@ -508,7 +526,11 @@ async function interactiveFrame(
 		) {
 			throw new InertPreviewError("Expected a separate loopback URL for the interactive preview.");
 		}
-		return { url, notice: interactiveDiagnostics(interactive) };
+		return {
+			url,
+			notice: interactiveDiagnostics(interactive),
+			...(interactive.exportHtml === undefined ? {} : { exportHtml: interactive.exportHtml }),
+		};
 	} catch (error) {
 		if (error instanceof InteractivePreviewUnavailableError) {
 			const reason = preparationFailures[error.reason];
@@ -543,6 +565,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	}
 	const shellPath = `/p/${capability}/viewer`;
 	const exportPath = `/p/${capability}/export/static.html`;
+	const interactivePath = `/p/${capability}/export/interactive.html`;
+	const isDownload = (target: string) => target === exportPath || target === interactivePath;
 	const sourcePath = `/p/${capability}/source`;
 	const content = rendition.kind === "available" ? rendition.content : {};
 	const { targets } = content;
@@ -572,7 +596,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		request.method === "GET" &&
 		request.hosts.length === 1 &&
 		request.hosts[0] === shellHost &&
-		(request.target !== exportPath || request.disconnectSignal?.aborted !== true);
+		(!isDownload(request.target) || request.disconnectSignal?.aborted !== true);
 	const route = (request: PreviewRequest): PreviewResponse =>
 		(accepts(request) ? documents.get(request.target)?.() : undefined) ?? notFound();
 	async function readPreviousEntry(
@@ -646,7 +670,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			if (!accepts(request)) {
 				return notFound();
 			}
-			if (comments !== undefined && request.target === exportPath && download.kind === "available") {
+			if (comments !== undefined && isDownload(request.target) && documents.has(request.target)) {
 				return () => route(request);
 			}
 			const asPage = request.target === previousPagePath;
@@ -668,13 +692,11 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		own(shell);
 		shellHost = checkedLoopbackHost(shell);
 		({ origin } = shell);
-		const { url: interactiveUrl, notice } = await interactiveFrame(
-			dependencies,
-			shell.origin,
-			capability,
-			publication,
-			own,
-		);
+		const {
+			url: interactiveUrl,
+			notice,
+			exportHtml,
+		} = await interactiveFrame(dependencies, shell.origin, capability, publication, own);
 		if (rendition.kind === "available") {
 			const policy = renditionPolicy(shell.origin);
 			const response =
@@ -692,7 +714,10 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			if (renderPath !== undefined) {
 				dependencies.renderedExport?.(renderPath, shell.origin, download.html);
 			}
-			documents.set(exportPath, () => staticAttachment(ref, download.html));
+			documents.set(exportPath, () => htmlAttachment(ref, download.html, "static"));
+		}
+		if (exportHtml !== undefined) {
+			documents.set(interactivePath, () => interactiveAttachment(ref, exportHtml));
 		}
 		const pickerData = navigation === undefined ? "" : ` data-navigation="${navigation}" data-version="${ref.version}"`;
 		const pickerMarkup =
@@ -751,7 +776,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 <details><summary>Scripts off</summary>
 <p>The preview uses index.html. It omits authored scripts, form controls and navigation. Images and layout may differ from the original. Choose Exact source to inspect the published files.</p>
 </details>
-${exportControl(ref, exportPath, download, renderPath)}
+${exportControl(ref, exportPath, download, renderPath, exportHtml === undefined ? undefined : interactivePath)}
 </header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
 		const dataScript = pageData === undefined ? "" : `<script>${pageDataView}</script>`;

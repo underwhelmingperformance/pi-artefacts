@@ -16,6 +16,7 @@ interface PublicationAsset {
 }
 
 export interface RenderedPublication extends RenderResult {
+	readonly libraryNotices?: Readonly<Uint8Array>;
 	readonly lookup: (path: string) => PublicationAsset | undefined;
 }
 
@@ -60,14 +61,10 @@ function mathsFonts(css: Readonly<Uint8Array>): readonly string[] {
 
 type ReadLibraries = (id: string) => Promise<OwnedFiles>;
 
-async function libraryAssets(
-	result: RenderResult,
-	id: string,
-	readLibraries: ReadLibraries,
-): Promise<Map<string, PublicationAsset>> {
+async function libraryAssets(result: RenderResult, id: string, readLibraries: ReadLibraries) {
 	const assets = new Map<string, PublicationAsset>();
 	if (result.requiredResources.length === 0) {
-		return assets;
+		return { assets };
 	}
 
 	const libraries = await readLibraries(id);
@@ -93,7 +90,7 @@ async function libraryAssets(
 			}
 		}
 	}
-	return assets;
+	return { assets, notices: files.get("NOTICES.txt") };
 }
 
 export async function renderPublication(
@@ -117,10 +114,11 @@ export async function renderPublication(
 		signal,
 		"srcdoc",
 	);
-	const bundled = await libraryAssets(result, libraryBundleId, readLibraries);
+	const { assets: bundled, notices } = await libraryAssets(result, libraryBundleId, readLibraries);
 	signal?.throwIfAborted();
 	return {
 		...result,
+		...(notices && { libraryNotices: notices }),
 		lookup(path) {
 			// Browser URLs leave punctuation such as + and @ unescaped in path segments.
 			const key = path.replaceAll(/[$&+,:;=@[\]\\^|]/gu, (character) => encodeURIComponent(character));

@@ -169,6 +169,9 @@ importers:
       effect:
         specifier: 4.2.1
         version: 4.2.1
+      es-module-lexer:
+        specifier: 2.3.2
+        version: 2.3.2
       fs-native-extensions:
         specifier: 1.5.3
         version: 1.5.3

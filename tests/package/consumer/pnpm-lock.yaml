@@ -298,6 +298,9 @@ packages:
     resolution: {integrity: sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==}
     engines: {node: '>=20.19.0'}
 
+  es-module-lexer@2.3.2:
+    resolution: {integrity: sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw==}
+
   fs-native-extensions@1.5.3:
     resolution: {integrity: sha512-pl39uoPqAdANcule683Wghiw3UlQc+tDagBtKT8ltKaK/Jxu9cDL5sMjca+4eTgrHnn3I7qRO5jPG/658GOsdg==}
 
@@ -407,6 +410,8 @@ snapshots:
 
   entities@9.0.0: {}
 
+  es-module-lexer@2.3.2: {}
+
   fs-native-extensions@1.5.3:
     dependencies:
       require-addon: 1.3.0
@@ -446,6 +451,7 @@ snapshots:
   pi-artefacts@file:../unpacked/package:
     dependencies:
       effect: 4.2.1
+      es-module-lexer: 2.3.2
       fs-native-extensions: 1.5.3
       koffi: 3.3.7
       p-map: 7.1.1
