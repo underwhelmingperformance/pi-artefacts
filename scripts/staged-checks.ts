@@ -9,7 +9,8 @@ interface Checks {
 // Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
 const reviewCommand = "tests/browser/private-review-command.spec.ts";
 const reviewLifecycle = "tests/browser/private-review-lifecycle.spec.ts";
-const reviewForm = ["tests/browser/private-review-form.spec.ts", reviewLifecycle];
+const formSpecs = ["tests/browser/private-review-form.spec.ts"];
+const reviewForm = [...formSpecs, reviewLifecycle];
 const reviewSpecs = [...reviewForm, reviewCommand];
 const reviewSessions = [reviewLifecycle, reviewCommand];
 const previewSpecs = [
@@ -192,6 +193,25 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 ]);
 
 const complete: Checks = { tests: "all", browser: "all", packed: true };
+
+interface BrowserRuns {
+	readonly smoke: readonly string[];
+	readonly full: Suite;
+}
+
+export function browserRuns(browser: Suite, diff: string): BrowserRuns {
+	if (browser === "all") {
+		return { smoke: [], full: browser };
+	}
+	const changedTests = new Set(
+		diff
+			.split("\0")
+			.filter((path) => path.startsWith("tests/browser/"))
+			.flatMap((path) => browserSpecs.get(path) ?? [path]),
+	);
+	const smoke = browser.filter((spec) => formSpecs.includes(spec) && !changedTests.has(spec));
+	return { smoke, full: browser.filter((spec) => !smoke.includes(spec)) };
+}
 
 function moduleTests(inventory: readonly string[], path: string): string[] {
 	return matchingTests(inventory, path.replace(/^src\//u, "tests/").replace(/\.ts$/u, ""));

@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { selectChecks } from "../../scripts/staged-checks.ts";
+import { browserRuns, selectChecks } from "../../scripts/staged-checks.ts";
 
 const sqliteTests = ["tests/storage/sqlite-publications.test.ts", "tests/storage/sqlite-references.test.ts"];
 const commandSpec = "tests/browser/private-review-command.spec.ts";
 const sessionSpecs = ["tests/browser/private-review-lifecycle.spec.ts", commandSpec];
-const reviewSpecs = ["tests/browser/private-review-form.spec.ts", ...sessionSpecs];
+const formSpec = "tests/browser/private-review-form.spec.ts";
+const reviewSpecs = [formSpec, ...sessionSpecs];
 const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
@@ -682,5 +683,44 @@ describe("staged checks", () => {
 			browser: "all",
 			packed: true,
 		});
+	});
+});
+
+describe("staged browser runs", () => {
+	it.each([
+		{
+			change: "a shared viewer style",
+			diff: "M\0src/server/review-view.css\0",
+			expected: { smoke: [formSpec], full: sessionSpecs },
+		},
+		{
+			change: "a shared style and the form tests",
+			diff: `M\0src/server/review-view.css\0M\0${formSpec}\0`,
+			expected: { smoke: [], full: reviewSpecs },
+		},
+		{
+			change: "a form test alone",
+			diff: `A\0${formSpec}\0`,
+			expected: { smoke: [], full: [formSpec] },
+		},
+		{
+			change: "a shared style and the Pi terminal fixture",
+			diff: "M\0src/server/review-view.css\0M\0tests/browser/private-review-terminal.ts\0",
+			expected: { smoke: [], full: reviewSpecs },
+		},
+		{
+			change: "the form terminal",
+			diff: "M\0tests/browser/private-review-form-terminal.ts\0",
+			expected: { smoke: [], full: [formSpec, sessionSpecs[0]] },
+		},
+		{
+			change: "the browser harness",
+			diff: "M\0tests/harness/browser-setup.ts\0",
+			expected: { smoke: [], full: "all" },
+		},
+		{ change: "documentation", diff: "M\0README.md\0", expected: { smoke: [], full: [] } },
+	])("selects browser cases for $change", ({ diff, expected }) => {
+		const checks = selectChecks(diff, []);
+		expect(browserRuns(checks.browser, diff)).toStrictEqual(expected);
 	});
 });

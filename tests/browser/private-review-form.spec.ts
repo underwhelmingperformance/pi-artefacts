@@ -17,6 +17,7 @@ import {
 	publishLaterPreview,
 } from "./private-review-fixture.ts";
 
+const smoke = { tag: "@smoke" };
 const launchPi = launchReviewTerminal.bind(undefined, new URL("private-review-form-terminal.ts", import.meta.url));
 
 test("reports a Pi terminal fixture exit before ready", async () => {
@@ -28,7 +29,7 @@ test("reports a Pi terminal fixture exit before ready", async () => {
 	});
 });
 
-test("locates an annotated data point inside a collapsed chart", async ({ page }) => {
+test("locates an annotated data point inside a collapsed chart", smoke, async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-chart-"));
 	await using terminal = launchPi("regular", scratch.path, "chart");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -725,7 +726,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 
-	test(`retires Earlier on a coalesced disclosure close and reopen in ${tuiMode} Pi`, async ({ page }) => {
+	test(`retires Earlier on a coalesced disclosure close and reopen in ${tuiMode} Pi`, smoke, async ({ page }) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-coalesced-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -1486,7 +1487,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await resources.disposeAsync();
 		});
 
-		test("preserves the displayed Comments continuation through Pick", async ({ page }) => {
+		test("preserves the displayed Comments continuation through Pick", smoke, async ({ page }) => {
 			const { terminal } = review;
 			assert.ok(terminal);
 			await openPreview(page, terminal);
@@ -1868,7 +1869,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 
-	test(`keeps marker focus through a pending Comments read in ${tuiMode} Pi`, async ({ page }) => {
+	test(`keeps marker focus through a pending Comments read in ${tuiMode} Pi`, smoke, async ({ page }) => {
 		await holdFrameGeometry(page);
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-pin-read-focus-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
@@ -4061,7 +4062,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 
-	test(`applies inner clipping at the trusted pick in ${tuiMode} Pi`, async ({ page }) => {
+	test(`applies inner clipping at the trusted pick in ${tuiMode} Pi`, smoke, async ({ page }) => {
 		await page.addInitScript(() => {
 			if (parent !== document.defaultView) {
 				addEventListener(
@@ -5071,7 +5072,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 
 	test.describe("element pins with mouse, touch and keyboard", () => {
 		test.use({ hasTouch: true });
-		test(`picks and reopens original element pins in ${tuiMode} Pi`, async ({ page }) => {
+		test(`picks and reopens original element pins in ${tuiMode} Pi`, smoke, async ({ page }) => {
 			await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-pin-terminal-"));
 			await using terminal = launchPi(tuiMode, scratch.path, "initial");
 			assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -5536,7 +5537,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 
-	test(`keeps unsent text after closing and reopening review in ${tuiMode} Pi`, async ({ page }) => {
+	test(`keeps unsent text after closing and reopening review in ${tuiMode} Pi`, smoke, async ({ page }) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-viewer-disconnect-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -5824,7 +5825,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 	});
 }
 
-test("the review opens with the artefact in view on mobile and desktop", async ({ page }) => {
+test("the review opens with the artefact in view on mobile and desktop", smoke, async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-layout-"));
 	await using terminal = launchPi("regular", scratch.path, "chart");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");

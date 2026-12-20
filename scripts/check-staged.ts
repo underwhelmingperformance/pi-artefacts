@@ -4,7 +4,7 @@ import { readdir } from "node:fs/promises";
 import { relative } from "node:path";
 import { text } from "node:stream/consumers";
 
-import { selectChecks } from "./staged-checks.ts";
+import { browserRuns, selectChecks } from "./staged-checks.ts";
 
 async function run(command: string, ...args: readonly string[]): Promise<void> {
 	process.stdout.write(`$ ${[command, ...args].join(" ")}\n`);
@@ -40,7 +40,8 @@ const inventory = files
 	.filter((file) => file.endsWith(".test.ts"))
 	.map((file) => `tests/${file}`)
 	.toSorted();
-const checks = selectChecks(await text(process.stdin), inventory);
+const diff = await text(process.stdin);
+const checks = selectChecks(diff, inventory);
 await run("pnpm", "format:check");
 await run("pnpm", "lint:markdown");
 if (checks.tests.length > 0 || checks.browser.length > 0 || checks.packed) {
@@ -51,8 +52,12 @@ if (checks.tests.length > 0) {
 	const tests = checks.tests === "all" ? [] : await relatedTests(checks.tests);
 	await run("vitest", "run", ...tests);
 }
-if (checks.browser.length > 0) {
-	const specs = checks.browser === "all" ? [] : checks.browser.map((spec) => RegExp.escape(spec));
+const { smoke, full } = browserRuns(checks.browser, diff);
+if (smoke.length > 0) {
+	await run("playwright", "test", ...smoke.map((spec) => RegExp.escape(spec)), "--grep", "@smoke");
+}
+if (full.length > 0) {
+	const specs = full === "all" ? [] : full.map((spec) => RegExp.escape(spec));
 	await run("playwright", "test", ...specs);
 }
 if (checks.packed) {

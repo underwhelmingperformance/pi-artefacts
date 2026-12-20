@@ -183,6 +183,10 @@ direct callers. The hook selects preview and review tests for HTML renderer chan
 specific rule applies. The hook runs changed tests and selects browser, native and package checks by path. Deletions,
 renames and unrecognised inputs run all suites.
 
+When a shared viewer change selects the review form, the hook runs its `@smoke` cases. These exercise picking, focus,
+drafts, history and layout. Changing the form spec or its fixtures runs the whole file. Run the full review suite with
+`pnpm test:browser private-review-` when integrating viewer changes.
+
 At feature completion run `pnpm check` for all unit and integration tests and static checks. Exercise the affected
 browser workflows with `pnpm test:browser` and check changes to the installed extension or its build outputs with
 `pnpm test:package`. Install Chromium before running browser tests. Use `pnpm format` to format the project.
