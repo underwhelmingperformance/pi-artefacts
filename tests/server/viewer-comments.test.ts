@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
 import { reviewAnnotationId, ReviewConflictError, reviewDigest } from "../../src/domain/review-journal.ts";
+import type { ReplyPage } from "../../src/domain/review-reply.ts";
 import { STATIC_HTML_LIMITS } from "../../src/export/static-html-types.ts";
 import { transformReviewRendition } from "../../src/export/static-html.ts";
 import type { ReviewContent } from "../../src/export/static-html.ts";
@@ -29,7 +30,6 @@ import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../.
 import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts";
-import type { ReplyPage } from "../../src/storage/sqlite-reviews.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation, binding } from "../domain/storage-model-fixtures.ts";
 import { elements, htmlElement } from "../render/fixtures.ts";

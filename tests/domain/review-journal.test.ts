@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
+import type { SubmittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
+import { draftIdentifier } from "../../src/domain/draft.ts";
+import {
+	consumeExactReviewDraft,
+	exactReviewMutationDigest,
+	prepareExactReviewDraft,
+} from "../../src/domain/exact-review-draft.ts";
+import type { DraftTarget } from "../../src/domain/exact-review-draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import {
 	decodeReviewCommit,
@@ -172,5 +180,72 @@ describe("review journal checked records", () => {
 			reviewAnnotationId(scope, newOperationId()),
 		];
 		expect(new Set(identities).size).toBe(4);
+	});
+});
+
+function submission(anchor: SubmittedAnnotationAnchor) {
+	const annotation = { ...commit.submitted.annotation, kind: anchor.kind };
+	const submitted = { ...commit.submitted, anchor, annotation };
+	return decodeReviewCommit({ ...commit, submitted }, scope);
+}
+
+describe("submitting a saved review draft", () => {
+	const point = { nodeId: reviewDigest("node"), position: { x: 0.25, y: 0.6 } };
+	const pin = { kind: "pin", ...point, structure: reviewDigest("structure") } as const;
+	const quote = { kind: "quote", start: 3, exact: "🦊", prefix: "fox" } as const;
+	const passage = { kind: "quote", start: 3, end: 5, digest: reviewDigest(quote.exact) } as const;
+	const document = { kind: "document" } as const;
+	const draftScope = reviewDigest("private draft");
+	const input = { ...save, operationId: newOperationId(), expectedRevision: 3 };
+	const otherGeneration = draftIdentifier("generation", "generation_22222222-2222-4222-8222-222222222222");
+
+	function saved(target: DraftTarget, request = input) {
+		return prepareExactReviewDraft(draftScope, { action: "save", input: request, target });
+	}
+
+	it.each([
+		{ anchor: document, target: document },
+		{ anchor: pin, target: { kind: "pin", point } },
+		{ anchor: quote, target: passage },
+	] as const)("clears the matching $anchor.kind draft under the submission operation", ({ anchor, target }) => {
+		const cleared = {
+			schemaVersion: 1,
+			scope: draftScope,
+			generation: binding.generation,
+			operationId: commit.operation.operationId,
+			state: { status: "empty", revision: 5 },
+		} as const;
+		expect(consumeExactReviewDraft(saved(target), 4, submission(anchor))).toStrictEqual({
+			...cleared,
+			digest: exactReviewMutationDigest(cleared),
+		});
+	});
+
+	it.each([
+		{ reason: "revision", anchor: document, current: saved(document, { ...input, expectedRevision: 2 }) },
+		{
+			reason: "generation",
+			anchor: document,
+			current: saved(document, { ...input, expectedBindingGeneration: otherGeneration }),
+		},
+		{ reason: "text", anchor: document, current: saved(document, { ...input, userComment: "Other" }) },
+		{ reason: "quote text", anchor: quote, current: saved({ ...passage, digest: reviewDigest("🦉") }) },
+		{ reason: "quote range", anchor: quote, current: saved({ ...passage, end: 6 }) },
+		{ reason: "target kind", anchor: quote, current: saved(document) },
+		{
+			reason: "element",
+			anchor: pin,
+			current: saved({ kind: "pin", point: { ...point, nodeId: reviewDigest("other") } }),
+		},
+		{
+			reason: "pin position",
+			anchor: pin,
+			current: saved({ kind: "pin", point: { ...point, position: { x: 0.25, y: 0.8 } } }),
+		},
+	])("rejects a change to the draft $reason", ({ current, anchor }) => {
+		const next = submission(anchor);
+		expect(() => consumeExactReviewDraft(current, 4, next)).toThrow(
+			expect.objectContaining({ name: "ReviewConflictError", kind: "draft" }),
+		);
 	});
 });

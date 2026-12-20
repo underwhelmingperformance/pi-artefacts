@@ -1,15 +1,9 @@
 import { join } from "node:path";
 
-import {
-	decodeExactReviewDraft,
-	exactReviewDraftScope,
-	exactReviewMutation,
-	exactReviewMutationDigest,
-} from "../domain/exact-review-draft.ts";
+import { exactReviewDraftScope, exactReviewMutation, prepareExactReviewDraft } from "../domain/exact-review-draft.ts";
 import type {
 	ExactReviewDraftKey,
 	ExactReviewDraftMutation,
-	ExactReviewDraftRecord,
 	ExactReviewDraftState,
 	ReviewAncestryPoint,
 } from "../domain/exact-review-draft.ts";
@@ -28,22 +22,6 @@ interface DraftAccess {
 
 interface DraftMutationAccess extends DraftAccess {
 	readonly committed: (receipt: ReviewReceipt) => void;
-}
-
-function prepare(scope: string, mutation: ExactReviewDraftMutation): ExactReviewDraftRecord {
-	const { operationId, expectedRevision, expectedBindingGeneration } = mutation.input;
-	const revision = expectedRevision + 1;
-	const state: ExactReviewDraftState =
-		mutation.action === "save"
-			? {
-					status: "saved",
-					revision,
-					userComment: mutation.input.userComment,
-					target: mutation.target ?? { kind: "document" },
-				}
-			: { status: "empty", revision };
-	const next = { schemaVersion: 1 as const, scope, operationId, generation: expectedBindingGeneration, state };
-	return decodeExactReviewDraft({ ...next, digest: exactReviewMutationDigest(next) }, scope);
 }
 
 export class ExactReviewDrafts {
@@ -111,7 +89,7 @@ export class ExactReviewDrafts {
 			throw new ReviewConflictError("authority");
 		}
 		const id = exactReviewDraftScope(key);
-		const replacement = prepare(id, mutation);
+		const replacement = prepareExactReviewDraft(id, mutation);
 		return this.#withLock(id, access.scope, async (scope) => {
 			const receipt = await this.#root
 				.publications(scope)

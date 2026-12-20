@@ -646,6 +646,25 @@ describe("staged checks", () => {
 			},
 		},
 		{
+			change: "private review draft decisions",
+			diff: "M\0src/domain/exact-review-draft.ts\0",
+			expected: {
+				tests: [
+					...sessionTests,
+					"tests/domain/review-journal.test.ts",
+					"tests/server/private-review-form.test.ts",
+					"tests/server/node-private-review-form.test.ts",
+					"tests/server/viewer-comment-input.test.ts",
+					"tests/server/viewer-draft.test.ts",
+					"tests/service/document-annotations.test.ts",
+					"tests/storage/exact-review-drafts.test.ts",
+					"tests/storage/sqlite-reviews.test.ts",
+				],
+				browser: [],
+				packed: false,
+			},
+		},
+		{
 			change: "annotation journals",
 			diff: "M\0src/storage/review-journals.ts\0",
 			expected: {
@@ -941,6 +960,8 @@ describe("staged checks", () => {
 				"tests/render/document.test.ts",
 				"tests/render/publication.test.ts",
 				"tests/domain/review-text.test.ts",
+				"tests/domain/review-journal.test.ts",
+				"tests/server/node-private-review-form.test.ts",
 				"tests/export/static-html.test.ts",
 				"tests/server/private-review-form.test.ts",
 				"tests/storage/exact-review-drafts.test.ts",

@@ -1,10 +1,17 @@
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BindingId, Generation, OperationId, VersionRef } from "../api/types.ts";
 import { elementPinPoint } from "./annotation-resolution.ts";
-import type { ElementPinPoint } from "./annotation-resolution.ts";
+import type { ElementPinPoint, SubmittedAnnotationAnchor } from "./annotation-resolution.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
-import { discardReviewInput, reviewDigest, reviewHash, reviewPlainComment, saveReviewInput } from "./review-journal.ts";
-import type { DiscardReviewDraftInput, SaveReviewDraftInput } from "./review-journal.ts";
+import {
+	discardReviewInput,
+	ReviewConflictError,
+	reviewDigest,
+	reviewHash,
+	reviewPlainComment,
+	saveReviewInput,
+} from "./review-journal.ts";
+import type { DiscardReviewDraftInput, ReviewCommit, SaveReviewDraftInput } from "./review-journal.ts";
 
 export interface ReviewAncestryPoint {
 	readonly leafId: string;
@@ -139,6 +146,80 @@ export function exactReviewMutation(input: unknown): ExactReviewDraftMutation {
 		}
 		throw new InputValidationError("Invalid private draft mutation");
 	});
+}
+
+export function prepareExactReviewDraft(scope: string, mutation: ExactReviewDraftMutation): ExactReviewDraftRecord {
+	const { operationId, expectedRevision, expectedBindingGeneration } = mutation.input;
+	const revision = expectedRevision + 1;
+	const state: ExactReviewDraftState =
+		mutation.action === "save"
+			? {
+					status: "saved",
+					revision,
+					userComment: mutation.input.userComment,
+					target: mutation.target ?? { kind: "document" },
+				}
+			: { status: "empty", revision };
+	const next = { schemaVersion: 1 as const, scope, operationId, generation: expectedBindingGeneration, state };
+	return decodeExactReviewDraft({ ...next, digest: exactReviewMutationDigest(next) }, scope);
+}
+
+function matchesTarget(target: DraftTarget, anchor: SubmittedAnnotationAnchor): boolean {
+	if (target.kind === "pin") {
+		const { nodeId, position } = target.point;
+		return (
+			anchor.kind === "pin" &&
+			nodeId === anchor.nodeId &&
+			position.x === anchor.position.x &&
+			position.y === anchor.position.y
+		);
+	}
+	if (target.kind === "quote") {
+		return (
+			anchor.kind === "quote" &&
+			target.start === anchor.start &&
+			target.end === anchor.start + anchor.exact.length &&
+			target.digest === reviewDigest(anchor.exact)
+		);
+	}
+	return anchor.kind === "document";
+}
+
+export function consumeExactReviewDraft(
+	draft: ExactReviewDraftRecord | undefined,
+	expectedRevision: number,
+	commit: ReviewCommit,
+): ExactReviewDraftRecord {
+	const { submitted, bindingGeneration, operation, ref } = commit;
+	if (
+		draft?.state.status !== "saved" ||
+		draft.generation !== bindingGeneration ||
+		draft.state.revision !== expectedRevision ||
+		draft.state.userComment !== submitted.annotation.userComment ||
+		!matchesTarget(draft.state.target, submitted.anchor)
+	) {
+		throw new ReviewConflictError("draft");
+	}
+	return prepareExactReviewDraft(draft.scope, {
+		action: "discard",
+		input: { ref, operationId: operation.operationId, expectedBindingGeneration: bindingGeneration, expectedRevision },
+	});
+}
+
+export function exactReviewDraftChange(
+	previous: ExactReviewDraftRecord | undefined,
+	record: ExactReviewDraftRecord,
+): "replace" | "replay" {
+	if (previous?.operationId === record.operationId) {
+		if (previous.digest !== record.digest) {
+			throw new ReviewConflictError("operation");
+		}
+		return "replay";
+	}
+	if (record.state.revision !== (previous?.state.revision ?? 0) + 1) {
+		throw new ReviewConflictError("revision");
+	}
+	return "replace";
 }
 
 export function exactReviewMutationDigest(record: Omit<ExactReviewDraftRecord, "digest">): string {

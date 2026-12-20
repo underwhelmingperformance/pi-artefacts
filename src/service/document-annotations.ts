@@ -39,6 +39,7 @@ import type {
 	SubmitReviewInput,
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { ReplyPage } from "../domain/review-reply.ts";
 import { quoteAt, quoteRange } from "../domain/review-text.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
@@ -55,7 +56,6 @@ import type {
 	DocumentJournalSnapshot,
 	ReviewJournalContinuation,
 } from "../storage/review-journals.ts";
-import type { ReplyPage } from "../storage/sqlite-reviews.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { deliverFeedback, feedbackRequest } from "./annotation-feedback.ts";
 import type { ObserveFeedback, FeedbackResult } from "./annotation-feedback.ts";

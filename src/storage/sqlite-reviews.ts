@@ -13,9 +13,12 @@ import type {
 	VersionRef,
 } from "../api/types.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
-import type { SubmittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
-import { decodeExactReviewDraft, exactReviewMutationDigest } from "../domain/exact-review-draft.ts";
-import type { DraftTarget, ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
+import {
+	consumeExactReviewDraft,
+	decodeExactReviewDraft,
+	exactReviewDraftChange,
+} from "../domain/exact-review-draft.ts";
+import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
 import { decodeFeedbackSelection } from "../domain/feedback.ts";
 import type { FeedbackRecord, FeedbackSelection } from "../domain/feedback.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
@@ -40,7 +43,7 @@ import type {
 	ReviewRevisionReceipt,
 } from "../domain/review-journal.ts";
 import { replyReceipt } from "../domain/review-reply.ts";
-import type { ReviewReply } from "../domain/review-reply.ts";
+import type { ReplyPage, ReviewReply } from "../domain/review-reply.ts";
 import { quoteRange } from "../domain/review-text.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -88,11 +91,6 @@ export interface ReviewSubmissionPage {
 interface ReplyThread {
 	readonly commit: string;
 	readonly selection: FeedbackSelection;
-}
-
-export interface ReplyPage {
-	readonly items: readonly ReplyReceipt[];
-	readonly next?: ReplyId;
 }
 
 interface FeedbackStatus {
@@ -231,18 +229,6 @@ export const reviewSchema = `
 
 type Row = Readonly<Record<string, unknown>>;
 type Connection = Readonly<Pick<DatabaseSync, "prepare">>;
-
-function draftTarget(anchor: SubmittedAnnotationAnchor): DraftTarget {
-	const { kind } = anchor;
-	if (kind === "pin") {
-		return { kind, point: { nodeId: anchor.nodeId, position: anchor.position } };
-	}
-	if (kind === "quote") {
-		const { start, exact } = anchor;
-		return { kind, start, end: start + exact.length, digest: reviewDigest(exact) };
-	}
-	return { kind };
-}
 
 const boundedRecord = `CASE WHEN octet_length(record) <= ${REVIEW_RECORD_MAXIMUM_BYTES} THEN record END AS record`;
 
@@ -478,14 +464,8 @@ export class SqliteReviews {
 
 	#replaceDraft(record: ExactReviewDraftRecord, previous: ExactReviewDraftRecord | undefined): ReviewReceipt {
 		const receipt = { operationId: record.operationId, revision: record.state.revision };
-		if (previous?.operationId === record.operationId) {
-			if (previous.digest !== record.digest) {
-				throw new ReviewConflictError("operation");
-			}
+		if (exactReviewDraftChange(previous, record) === "replay") {
 			return receipt;
-		}
-		if (record.state.revision !== (previous?.state.revision ?? 0) + 1) {
-			throw new ReviewConflictError("revision");
 		}
 		const text = JSON.stringify(record);
 		checkSize(Buffer.byteLength(text), record);
@@ -494,28 +474,6 @@ export class SqliteReviews {
 				ON CONFLICT(scope) DO UPDATE SET record = excluded.record`)
 			.run(record.scope, text);
 		return receipt;
-	}
-
-	#consumeDraft(value: ReviewCommit, { scope: draftScope, revision }: SavedDraftSubmission): void {
-		const { submitted, bindingGeneration: generation } = value;
-		const draft = this.exactDraft(draftScope);
-		if (
-			draft?.state.status !== "saved" ||
-			draft.generation !== generation ||
-			draft.state.revision !== revision ||
-			draft.state.userComment !== submitted.annotation.userComment ||
-			!isDeepStrictEqual(draft.state.target, draftTarget(submitted.anchor))
-		) {
-			throw new ReviewConflictError("draft");
-		}
-		const next = {
-			schemaVersion: 1 as const,
-			scope: draftScope,
-			operationId: value.operation.operationId,
-			generation,
-			state: { status: "empty" as const, revision: revision + 1 },
-		};
-		this.#replaceDraft(decodeExactReviewDraft({ ...next, digest: exactReviewMutationDigest(next) }, draftScope), draft);
 	}
 
 	#current(scopeId: string, annotationId: string): CurrentReview | undefined {
@@ -942,7 +900,8 @@ export class SqliteReviews {
 		const content = annotationContent(value, Buffer.byteLength(record), submitted.annotation.userComment);
 		const id = reviewDigest(value);
 		if (savedDraft !== undefined) {
-			this.#consumeDraft(value, savedDraft);
+			const draft = this.exactDraft(savedDraft.scope);
+			this.#replaceDraft(consumeExactReviewDraft(draft, savedDraft.revision, value), draft);
 		}
 		this.#database.prepare("INSERT INTO review_commit(id, record) VALUES (?, ?)").run(id, record);
 		this.#database.prepare("INSERT INTO review_annotation(commit_id, content) VALUES (?, ?)").run(id, content);

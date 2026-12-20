@@ -8,13 +8,12 @@ import { sameReference } from "../domain/retained-reference.ts";
 import { reviewDigest, reviewScope, ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewCommit, ReviewHead, ReviewOperation, SubmittedReview } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
-import type { ReviewReply } from "../domain/review-reply.ts";
+import type { ReplyPage, ReviewReply } from "../domain/review-reply.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
 import type {
-	ReplyPage,
 	PlacementChange,
 	ReviewChange,
 	ReviewCommitEntry,

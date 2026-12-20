@@ -14,6 +14,7 @@ import { InputValidationError } from "../domain/input-errors.ts";
 import type { PinChoice, PinTargets } from "../domain/pin-placement.ts";
 import { ReviewConflictError, reviewDigest } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
+import type { ReplyPage } from "../domain/review-reply.ts";
 import { quoteAt } from "../domain/review-text.ts";
 import type { ReviewContent } from "../export/static-html.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
@@ -37,7 +38,6 @@ import type {
 	ReviseDocumentAnnotationInput,
 	SubmitDocumentAnnotationInput,
 } from "../service/document-annotations.ts";
-import type { ReplyPage } from "../storage/sqlite-reviews.ts";
 import { previewResponse, renditionPolicy } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
 import { headersMatch } from "./local-approval.ts";

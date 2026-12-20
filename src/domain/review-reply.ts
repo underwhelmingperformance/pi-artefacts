@@ -1,11 +1,16 @@
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { AnnotationId, ReplyReceipt } from "../api/types.ts";
+import type { AnnotationId, ReplyId, ReplyReceipt } from "../api/types.ts";
 import { decodeFeedbackSelection } from "./feedback.ts";
 import type { FeedbackSelection } from "./feedback.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 import { reviewDigest, reviewHash, reviewPlainComment } from "./review-journal.ts";
 import { parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
+
+export interface ReplyPage {
+	readonly items: readonly ReplyReceipt[];
+	readonly next?: ReplyId;
+}
 
 export interface ReviewReply {
 	readonly selection: FeedbackSelection;
