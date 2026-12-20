@@ -54,12 +54,19 @@ const recoveryTests = [
 	"tests/pi/authoring-runtime-recovery-cancellation.test.ts",
 	"tests/pi/authoring-runtime-recovery-pages.test.ts",
 ];
+const nativeDataTests = [
+	"tests/pi/native-app-data-backup.test.ts",
+	"tests/pi/native-app-data-grant.test.ts",
+	"tests/pi/native-app-data-inspection.test.ts",
+	"tests/pi/native-app-data-removal.test.ts",
+];
+const nativeTests = ["tests/pi/native-authoring.test.ts", ...nativeDataTests];
 const authoringTests = [
 	"tests/pi/authoring-runtime.test.ts",
 	"tests/pi/authoring-runtime-private-draft.test.ts",
 	...recoveryTests,
 	"tests/pi/artefact-tool.test.ts",
-	"tests/pi/native-authoring.test.ts",
+	...nativeTests,
 	"tests/pi/native-catalogue.test.ts",
 	"tests/pi/capture-cleanup-command.test.ts",
 	"tests/pi/artefact-data-tool.test.ts",
@@ -74,19 +81,21 @@ const sessionTests = [
 	"tests/server/viewer-comments.test.ts",
 ];
 const configurationTests = [
-	"tests/pi/native-authoring.test.ts",
+	...nativeTests,
 	"tests/pi/native-catalogue.test.ts",
 	"tests/pi/artefact-catalogue-command.test.ts",
 	"tests/pi/capture-cleanup-command.test.ts",
 	"tests/pi/published-content-usage-command.test.ts",
 ];
 const backupTests = [
-	"tests/pi/native-authoring.test.ts",
+	"tests/pi/native-app-data-backup.test.ts",
 	"tests/service/app-data-service.test.ts",
 	"tests/storage/sqlite-app-data.test.ts",
 ];
 const appDataTests = [
-	...backupTests,
+	...nativeDataTests,
+	"tests/service/app-data-service.test.ts",
+	"tests/storage/sqlite-app-data.test.ts",
 	"tests/pi/artefact-data-tool.test.ts",
 	"tests/pi/authoring-runtime-app-data-removal.test.ts",
 	"tests/pi/authoring-runtime-published-content-usage.test.ts",
@@ -278,13 +287,31 @@ describe("staged checks", () => {
 			{ module: "private-review-commands", browser: sessionSpecs },
 			{ module: "native-review-draft-command", browser: sessionSpecs },
 			{ module: "native-viewer-review", browser: reviewSpecs },
-			{ module: "native-authoring", browser: [...configurationSpecs, commandSpec] },
 			{ module: "unknown-review-bridge", browser: "all" },
 		].map(({ module, browser }) => ({
 			change: module,
 			diff: `M\0src/pi/${module}.ts\0`,
 			expected: { tests: [`src/pi/${module}.ts`, "tests/pi/native-authoring.test.ts"], browser, packed: false },
 		})),
+		{
+			change: "the native command entry point",
+			diff: "M\0src/pi/native-authoring.ts\0",
+			expected: {
+				tests: ["src/pi/native-authoring.ts", ...nativeTests],
+				browser: [...configurationSpecs, commandSpec],
+				packed: false,
+			},
+		},
+		{
+			change: "the common native fixture",
+			diff: "M\0tests/pi/native-authoring-fixture.ts\0",
+			expected: { tests: nativeTests, browser: [], packed: false },
+		},
+		{
+			change: "the native application data fixture",
+			diff: "M\0tests/pi/native-app-data-fixture.ts\0",
+			expected: { tests: nativeDataTests, browser: [], packed: false },
+		},
 		{
 			change: "the private review session reader",
 			diff: "M\0src/pi/review-saved-points.ts\0",
@@ -302,7 +329,7 @@ describe("staged checks", () => {
 			change: "the extension entry point and a selected browser spec",
 			diff: "M\0src/extension.ts\0M\0tests/browser/standalone-removal.spec.ts\0",
 			expected: {
-				tests: ["src/extension.ts", "tests/package.test.ts", "tests/pi/native-authoring.test.ts"],
+				tests: ["src/extension.ts", "tests/package.test.ts", ...nativeTests],
 				browser: ["tests/browser/standalone-removal.spec.ts", commandSpec],
 				packed: true,
 			},

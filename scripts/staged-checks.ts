@@ -125,9 +125,18 @@ const previewTests = [
 	"tests/pi/native-authoring",
 	"tests/pi/artefact-tool",
 ];
-const backupTests = ["tests/pi/native-authoring", "tests/service/app-data-service", "tests/storage/sqlite-app-data"];
+const nativeDataTests = [
+	"tests/pi/native-app-data-backup.test.ts",
+	"tests/pi/native-app-data-grant.test.ts",
+	"tests/pi/native-app-data-inspection.test.ts",
+	"tests/pi/native-app-data-removal.test.ts",
+];
+const nativeTests = ["tests/pi/native-authoring.test.ts", ...nativeDataTests];
+const dataStoreTests = ["tests/service/app-data-service", "tests/storage/sqlite-app-data"];
+const backupTests = ["tests/pi/native-app-data-backup.test.ts", ...dataStoreTests];
 const appDataTests = [
-	...backupTests,
+	...nativeDataTests,
+	...dataStoreTests,
 	"tests/pi/artefact-data-tool",
 	"tests/pi/authoring-runtime-app-data-removal",
 	"tests/pi/authoring-runtime-published-content-usage",
@@ -136,7 +145,7 @@ const protectionTests = ["tests/storage/active-use", "tests/storage/retained-ref
 const authoringTests = [
 	"tests/pi/authoring-runtime",
 	"tests/pi/artefact-tool",
-	"tests/pi/native-authoring",
+	...nativeTests,
 	"tests/pi/native-catalogue",
 	"tests/pi/capture-cleanup-command",
 	"tests/pi/artefact-data-tool",
@@ -144,6 +153,8 @@ const authoringTests = [
 	"tests/service/binding-operation-read",
 ];
 const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
+	["tests/pi/native-authoring-fixture.ts", nativeTests],
+	["tests/pi/native-app-data-fixture.ts", nativeDataTests],
 	["src/domain/app-data.ts", appDataTests],
 	["src/domain/app-data-backup.ts", backupTests],
 	["src/storage/app-data-backup.ts", backupTests],
@@ -153,7 +164,7 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	[
 		"src/pi/artefact-configuration-command.ts",
 		[
-			"tests/pi/native-authoring",
+			...nativeTests,
 			"tests/pi/native-catalogue",
 			"tests/pi/artefact-catalogue-command",
 			"tests/pi/capture-cleanup-command",
@@ -436,13 +447,20 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		if (path === "src/extension.ts") {
 			tests.add(path);
 			tests.add("tests/package.test.ts");
-			tests.add("tests/pi/native-authoring.test.ts");
+			for (const test of nativeTests) {
+				tests.add(test);
+			}
 			packed = true;
 			continue;
 		}
 		if (/^src\/pi\/.*\.ts$/u.test(path)) {
 			tests.add(path);
 			tests.add("tests/pi/native-authoring.test.ts");
+			if (path === "src/pi/native-authoring.ts") {
+				for (const test of nativeDataTests) {
+					tests.add(test);
+				}
+			}
 			if (path.includes("saved-point")) {
 				tests.add("tests/pi/linux-saved-point-io.test.ts");
 				packed = true;
