@@ -37,11 +37,10 @@ features. Each milestone can include several independently testable commits.
 7. **Use the extension** (trials complete). The four trials below cover creation, revision, opening and retries. Narrow
    previews now preserve diagram spacing and short table labels. A compact toolbar leaves most of the opening screen for
    the artefact.
-8. **Viewer and annotations** (in progress). The viewer supports keyboard navigation in light, dark and forced colours.
-   Unify private review, autosave and conflict handling. Support document, element and cross-node Unicode text
-   selection. Show the original version with a return action. Match unique targets with consistent evidence. For
-   ambiguous matches, dim the page around numbered candidates and allow keyboard confirmation or manual placement. Keep
-   missing targets recoverable.
+8. **Viewer and annotations** (implemented). The viewer supports keyboard navigation in light, dark and forced colours.
+   Users can comment on the whole artefact, an element or a passage across text nodes. The viewer saves drafts privately
+   and lets users resolve conflicting edits. Earlier comments link to the original version. On a revision, users can
+   compare highlighted matches by keyboard or choose a replacement. Each placement applies only to that revision.
 9. **Send and reply** (implemented). Users can edit and delete private comments. Send shows the selected comments and
    their targets before adding them to the paired Pi conversation. Check delivery compares the live conversation and
    saved session before marking a batch as sent or returning missing comments to private editing. Pi can answer a shared
@@ -142,4 +141,9 @@ feature still needs the browser and installation checks.
 
 Changes to the Pi review session select the command and lifecycle suites. These cover private draft recovery, a branch
 switch, a lost submission response, an interrupted review and a read of pins from an earlier version. The viewer and its
-shared test fixture still select the layout tests. Linux CI discovers all three private review suites.
+shared test fixture still select the layout tests. Linux CI runs all private review specs.
+
+The Pi workflow tests use small files at the eight offline library entry points. These tests exercise publication,
+storage and review without copying the full library bundle into every temporary store. Tests of the library catalogue
+and the installed extension still use the packaged files. Changing the shared library fixture runs all the browser specs
+that use it.
