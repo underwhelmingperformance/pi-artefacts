@@ -16,6 +16,7 @@ import {
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
@@ -30,7 +31,10 @@ function barrier() {
 	return deferred;
 }
 async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = {}) {
-	const host = await authoringRuntimeFixture(options);
+	const host = await authoringRuntimeFixture({
+		...options,
+		create: { loadLibraries: loadFixtureLibraries, ...options.create },
+	});
 	fixtures.push(host);
 	const manager = host.runtime.session.sessionManager;
 	manager.appendCustomEntry("Versions anchor", {});

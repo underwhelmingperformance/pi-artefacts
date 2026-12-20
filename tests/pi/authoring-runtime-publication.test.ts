@@ -14,7 +14,6 @@ import {
 	PublicationConflictError,
 	publicationRecordId,
 } from "../../src/domain/publication.ts";
-import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE, bindingMutationRecordId } from "../../src/pi/binding-mutation-registry.ts";
 import { PUBLICATION_REFERENCE_TYPE } from "../../src/pi/publication-registry.ts";
 import {
@@ -30,6 +29,7 @@ import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { observePublications } from "../storage/publication-evidence.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
@@ -55,7 +55,10 @@ function filesRequest(binding: { readonly id: string; readonly generation: strin
 	};
 }
 async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = {}) {
-	const host = await authoringRuntimeFixture(options);
+	const host = await authoringRuntimeFixture({
+		...options,
+		create: { loadLibraries: loadFixtureLibraries, ...options.create },
+	});
 	fixtures.push(host);
 	host.runtime.session.sessionManager.appendCustomEntry("Publication anchor", {});
 	const client = host.active().connect("publication-consumer");
@@ -358,7 +361,7 @@ async function verifyCommitment(fault: "throw" | "cancel") {
 async function verifyCanonicalPredecessor(branch: "active" | "inactive" | "abandoned") {
 	const entered = Promise.withResolvers<void>();
 	const release = barrier();
-	const libraries = await loadOfflineLibraries();
+	const libraries = await loadFixtureLibraries();
 	let blocked = false;
 	const { host, root, client } = await fixture({
 		create: {
@@ -558,7 +561,7 @@ async function verifySealedDraftReconciliation() {
 }
 
 async function verifyOwnedPublicationBytes() {
-	const libraries = await loadOfflineLibraries();
+	const libraries = await loadFixtureLibraries();
 	const entered = Promise.withResolvers<void>();
 	const release = barrier();
 	const { client, root, created } = await fixture({
@@ -590,7 +593,7 @@ async function verifyOwnedPublicationBytes() {
 }
 
 async function verifyOriginalBundleReplay(kind: "files" | "draft", catalogue: "changed" | "failed") {
-	const original = await loadOfflineLibraries();
+	const original = await loadFixtureLibraries();
 	const changed = {
 		...original,
 		files: new OwnedFiles([{ path: "changed.js", content: { kind: "utf8", text: "Changed catalogue" } }]),
@@ -648,7 +651,7 @@ async function verifyOriginalBundleRecovery(
 	catalogue: "changed" | "failed",
 	recovery: "retry" | "reconcile",
 ) {
-	const original = await loadOfflineLibraries();
+	const original = await loadFixtureLibraries();
 	const changed = {
 		...original,
 		files: new OwnedFiles([{ path: "changed.js", content: { kind: "utf8", text: "Changed catalogue" } }]),
@@ -711,7 +714,7 @@ async function verifyOriginalBundleRecovery(
 }
 
 async function verifyUnavailableOriginalBundle(kind: "files" | "draft", catalogue: "changed" | "failed" | "matching") {
-	const original = await loadOfflineLibraries();
+	const original = await loadFixtureLibraries();
 	const changed = {
 		...original,
 		files: new OwnedFiles([{ path: "changed.js", content: { kind: "utf8", text: "Changed catalogue" } }]),
@@ -781,7 +784,7 @@ async function verifyUnavailableOriginalBundle(kind: "files" | "draft", catalogu
 }
 
 async function verifyDamagedOriginalBundle(kind: "files" | "draft", damage: "missing" | "corrupt") {
-	const original = await loadOfflineLibraries();
+	const original = await loadFixtureLibraries();
 	let loads = 0;
 	const { client, root, created, draft, host } = await fixture({
 		create: {
@@ -837,7 +840,7 @@ async function verifyDrainedRecordedReplay(failure: "child" | "release") {
 	const { client, created, host } = await fixture({
 		composition: {
 			createService: (root, options) =>
-				new ObservedPublication(root, { ...options, loadLibraries: loadOfflineLibraries }),
+				new ObservedPublication(root, { ...options, loadLibraries: loadFixtureLibraries }),
 		},
 		store: {
 			locks: {
@@ -906,7 +909,7 @@ async function verifyRecordedReplayDuringBranchAdvance() {
 	const { client, root, created, host } = await fixture({
 		composition: {
 			createService: (store, options) =>
-				new ProjectedPublication(store, { ...options, loadLibraries: loadOfflineLibraries }),
+				new ProjectedPublication(store, { ...options, loadLibraries: loadFixtureLibraries }),
 		},
 		store: {
 			locks: {

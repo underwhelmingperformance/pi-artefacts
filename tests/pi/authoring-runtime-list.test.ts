@@ -19,6 +19,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_LIBRARY_BUNDLE_LIMITS, LibraryBundleEvidenceError } from "../../src/storage/library-bundles.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { CatalogueReceipt } from "../storage/catalogue-receipt-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
@@ -33,7 +34,10 @@ function barrier() {
 	return deferred;
 }
 async function fixture(options: Parameters<typeof authoringRuntimeFixture>[0] = {}) {
-	const host = await authoringRuntimeFixture(options);
+	const host = await authoringRuntimeFixture({
+		...options,
+		create: { loadLibraries: loadFixtureLibraries, ...options.create },
+	});
 	fixtures.push(host);
 	host.runtime.session.sessionManager.appendCustomEntry("Catalogue anchor", {});
 	const client = host.active().connect("catalogue-consumer");
