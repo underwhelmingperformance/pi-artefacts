@@ -170,6 +170,7 @@ const appDataTests = [
 	"tests/pi/authoring-runtime-published-content-usage",
 ];
 const protectionTests = ["tests/storage/active-use", "tests/storage/retained-reference"];
+const toolTests = ["tests/pi/artefact-tool", ...nativeTests];
 const authoringTests = [
 	"tests/pi/authoring-runtime",
 	"tests/pi/artefact-tool",
@@ -210,7 +211,9 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 			"tests/storage/sqlite-reviews",
 		],
 	],
+	["src/domain/review-reply.ts", ["tests/storage/sqlite-reviews", "tests/pi/native-authoring"]],
 	["src/pi/exact-review-session.ts", reviewSessionTests],
+	["src/pi/private-review-commands.ts", reviewSessionTests],
 	[
 		"src/service/document-annotations.ts",
 		[...reviewSessionTests, "tests/server/private-review-form", "tests/service/document-annotations"],
@@ -256,6 +259,21 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/storage/active-use-records.ts", protectionTests],
 	["src/storage/reference-snapshot.ts", protectionTests],
 	["src/storage/reference-protection.ts", protectionTests],
+	["src/pi/artefact-tool.ts", toolTests],
+	[
+		"src/pi/artefact-tool-schema.ts",
+		[...toolTests, "tests/pi/artefact-data-tool", "tests/pi/artefact-catalogue-command", "tests/pi/native-catalogue"],
+	],
+	[
+		"src/pi/native-authoring.ts",
+		[
+			...nativeTests,
+			"tests/pi/native-catalogue",
+			"tests/pi/capture-cleanup-command",
+			"tests/pi/authoring-runtime-open",
+			"tests/pi/authoring-runtime-private-draft",
+		],
+	],
 	["src/pi/authoring-runtime.ts", authoringTests],
 	[
 		"tests/pi/authoring-runtime-recovery-cancellation-fixture.ts",
@@ -538,11 +556,6 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		if (/^src\/pi\/.*\.ts$/u.test(path)) {
 			tests.add(path);
 			tests.add("tests/pi/native-authoring.test.ts");
-			if (path === "src/pi/native-authoring.ts") {
-				for (const test of nativeDataTests) {
-					tests.add(test);
-				}
-			}
 			if (path.includes("saved-point")) {
 				tests.add("tests/pi/linux-saved-point-io.test.ts");
 				packed = true;

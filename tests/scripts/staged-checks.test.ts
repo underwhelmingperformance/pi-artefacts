@@ -87,6 +87,12 @@ const sessionTests = [
 	"tests/pi/native-authoring.test.ts",
 	"tests/server/viewer-comments.test.ts",
 ];
+const toolTests = [
+	"tests/pi/artefact-tool-anthropic.test.ts",
+	"tests/pi/artefact-tool-schema.test.ts",
+	"tests/pi/artefact-tool.test.ts",
+	...nativeTests,
+];
 const configurationTests = [
 	...nativeTests,
 	"tests/pi/native-catalogue.test.ts",
@@ -301,7 +307,6 @@ describe("staged checks", () => {
 			expected: { tests: [], browser: [commandSpec], packed: false },
 		},
 		...[
-			{ module: "private-review-commands", browser: sessionSpecs },
 			{ module: "native-review-draft-command", browser: sessionSpecs },
 			{ module: "native-viewer-review", browser: [...reviewSpecs, interactivePreview] },
 			{ module: "artefact-viewer-command", browser: [commandSpec] },
@@ -311,15 +316,6 @@ describe("staged checks", () => {
 			diff: `M\0src/pi/${module}.ts\0`,
 			expected: { tests: [`src/pi/${module}.ts`, "tests/pi/native-authoring.test.ts"], browser, packed: false },
 		})),
-		{
-			change: "the native command entry point",
-			diff: "M\0src/pi/native-authoring.ts\0",
-			expected: {
-				tests: ["src/pi/native-authoring.ts", ...nativeTests],
-				browser: [...configurationSpecs, commandSpec],
-				packed: false,
-			},
-		},
 		{
 			change: "the common native fixture",
 			diff: "M\0tests/pi/native-authoring-fixture.ts\0",
@@ -516,6 +512,54 @@ describe("staged checks", () => {
 	});
 
 	it.each([
+		{
+			change: "the artefact tool",
+			diff: "M\0src/pi/artefact-tool.ts\0",
+			expected: { tests: toolTests, browser: [], packed: false },
+		},
+		{
+			change: "the tool schema shared by the data tool and catalogue",
+			diff: "M\0src/pi/artefact-tool-schema.ts\0",
+			expected: {
+				tests: [
+					...toolTests,
+					"tests/pi/artefact-data-tool.test.ts",
+					"tests/pi/artefact-catalogue-command.test.ts",
+					"tests/pi/native-catalogue.test.ts",
+				],
+				browser: [],
+				packed: false,
+			},
+		},
+		{
+			change: "native authoring",
+			diff: "M\0src/pi/native-authoring.ts\0",
+			expected: {
+				tests: [
+					...nativeTests,
+					"tests/pi/native-catalogue.test.ts",
+					"tests/pi/capture-cleanup-command.test.ts",
+					"tests/pi/authoring-runtime-open.test.ts",
+					"tests/pi/authoring-runtime-private-draft.test.ts",
+				],
+				browser: [...configurationSpecs, commandSpec],
+				packed: false,
+			},
+		},
+		{
+			change: "private review commands",
+			diff: "M\0src/pi/private-review-commands.ts\0",
+			expected: { tests: sessionTests, browser: sessionSpecs, packed: false },
+		},
+		{
+			change: "review replies shared through the publication store",
+			diff: "A\0src/domain/review-reply.ts\0",
+			expected: {
+				tests: ["tests/storage/sqlite-reviews.test.ts", "tests/pi/native-authoring.test.ts"],
+				browser: [],
+				packed: false,
+			},
+		},
 		{
 			change: "the Pi configuration command",
 			diff: "M\0src/pi/artefact-configuration-command.ts\0",
@@ -786,6 +830,8 @@ describe("staged checks", () => {
 		const available = [
 			...new Set([
 				...configurationTests,
+				...toolTests,
+				"tests/pi/authoring-runtime-open.test.ts",
 				...appDataTests,
 				...sessionTests,
 				...placementTests,
