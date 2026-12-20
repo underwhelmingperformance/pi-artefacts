@@ -4,6 +4,8 @@ import { bounded, checkedRectangle, intersect, visiblePoint } from "./review-pin
 import type { Clip, Rectangle } from "./review-pin-geometry.ts";
 import { pinPoint, record } from "./viewer-comment-reply.ts";
 import { element } from "./viewer-dom.ts";
+import { acknowledgeFrame, connectFrame, initialFrame, resetFrame } from "./viewer-frame-connection.ts";
+import type { FrameChange, FrameConnection } from "./viewer-frame-connection.ts";
 import { PickSession } from "./viewer-pick-session.ts";
 import type { PickViewport } from "./viewer-pick-session.ts";
 
@@ -71,23 +73,20 @@ interface MarkerState {
 	reveal: Reveal | undefined;
 }
 
-interface Channel {
-	review: string | undefined;
-	channel: string | undefined;
-	pending:
-		| {
-				readonly pick: number;
-				readonly interaction: number;
-				readonly request: number;
-				readonly finish: (owned: boolean) => void;
-		  }
-		| undefined;
-	frame: number | undefined;
+interface PendingFocus {
+	readonly pick: number;
+	readonly interaction: number;
+	readonly request: number;
+	readonly finish: (owned: boolean) => void;
 }
 
 interface Target {
 	readonly label: string;
 	readonly ordinal: number;
+}
+
+function newChannel() {
+	return Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function targets() {
@@ -151,7 +150,9 @@ export function createElementPicker(
 		return row;
 	}
 	const status = element("#element-picker-status", HTMLElement);
-	const connection: Channel = { review: undefined, channel: undefined, pending: undefined, frame: undefined };
+	let connection: FrameConnection = initialFrame;
+	let pendingFocus: PendingFocus | undefined = undefined;
+	let animation: number | undefined = undefined;
 	let picking: PickSession | undefined = undefined;
 	const marks: MarkerState = {
 		geometry: undefined,
@@ -163,13 +164,10 @@ export function createElementPicker(
 	const markers = document.createElement("div");
 	markers.id = "pin-markers";
 	frame.after(markers);
-	let viewEpoch = 0;
 	const viewportKey = () => `${frame.clientWidth}:${frame.clientHeight}`;
 	const pickHelp =
 		"Choose an element. Use Tab to move and Enter to select. Scroll the preview to see more targets. Press Escape to cancel.";
 	const pickAdvisory = "Select the element again when it’s visible in the preview.";
-	let loaded = false;
-	let ready = false;
 	let serial = 0;
 	let frameDepartedAt = 0;
 	let watchedKeys = new Set<string>();
@@ -183,8 +181,10 @@ export function createElementPicker(
 		frame.parentElement === markers.parentElement &&
 		frame.getAttribute("src") === (panel.dataset["url"] ?? "");
 
+	const ready = () => connection.kind === "ready" && visible();
+
 	function post(command: FrameCommand) {
-		if (connection.channel !== undefined && frame.isConnected) {
+		if ("channel" in connection && frame.isConnected) {
 			frame.contentWindow?.postMessage({ ...command, channel: connection.channel, navigation, version }, "*");
 		}
 	}
@@ -224,7 +224,7 @@ export function createElementPicker(
 		frameFocusSince(Math.floor(inputAt));
 
 	function confirmFocus({ pick: confirmedPick, interaction }: FrameInput, signal: Readonly<AbortSignal>) {
-		if (connection.pending || !ready || !visible() || !ownsPickFocus() || signal.aborted) {
+		if (pendingFocus || !ready() || !ownsPickFocus() || signal.aborted) {
 			return false;
 		}
 		const request = ++serial;
@@ -234,19 +234,19 @@ export function createElementPicker(
 		};
 		const timeout = setTimeout(cancel, 1000);
 		function finish(owned: boolean) {
-			connection.pending = undefined;
+			pendingFocus = undefined;
 			clearTimeout(timeout);
 			signal.removeEventListener("abort", cancel);
 			resolve(owned);
 		}
-		connection.pending = { pick: confirmedPick, interaction, request, finish };
+		pendingFocus = { pick: confirmedPick, interaction, request, finish };
 		signal.addEventListener("abort", cancel, { once: true });
 		post({ kind: "confirm-focus", pick: confirmedPick, interaction, request });
 		return promise;
 	}
 
 	function stop(restoreFocus = false) {
-		connection.pending?.finish(false);
+		pendingFocus?.finish(false);
 		if (picking === undefined) {
 			return;
 		}
@@ -261,11 +261,11 @@ export function createElementPicker(
 	}
 
 	function outerChanged() {
-		if (connection.frame !== undefined || (picking === undefined && !marks.geometry)) {
+		if (animation !== undefined || (picking === undefined && !marks.geometry)) {
 			return;
 		}
-		connection.frame = requestAnimationFrame(() => {
-			connection.frame = undefined;
+		animation = requestAnimationFrame(() => {
+			animation = undefined;
 			sendPickViewport();
 			refreshMarks();
 			if (picking !== undefined) {
@@ -297,58 +297,53 @@ export function createElementPicker(
 		marks.geometry = undefined;
 		hideMarks();
 		if (focused) {
-			marks.reveal?.(ready && visible() ? [focused.pin.locate] : []);
+			marks.reveal?.(ready() ? [focused.pin.locate] : []);
 		}
 	}
 
 	function updateWatch() {
 		invalidateWatch();
-		if (ready) {
+		if (connection.kind === "ready") {
 			post({ kind: "watch", watch, keys: [...watchedKeys] });
 		}
 	}
 
-	function reconnect() {
+	function reconnect(change: FrameChange) {
+		const next = resetFrame(connection, change);
+		if (!next) {
+			return;
+		}
+
 		stop();
 		status.textContent = "";
 		post({ kind: "disconnect" });
-		connection.channel = undefined;
-		ready = false;
+		connection = next;
 		budget.clear();
 		invalidatePoint();
 		if (pins.some(({ locate }) => Object.is(locate, document.activeElement))) {
 			commentsSummary.focus();
 		}
 		updateWatch();
-		if (connection.review !== undefined && loaded && visible()) {
-			connection.channel = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
-				byte.toString(16).padStart(2, "0"),
-			).join("");
+		connection = connectFrame(connection, visible(), newChannel);
+		if (connection.kind === "connecting") {
 			post({ kind: "connect" });
 		}
 		syncControls();
 	}
 
-	function viewChanged() {
-		viewEpoch++;
-		reconnect();
-	}
 	frame.addEventListener("load", () => {
-		loaded = true;
-		viewChanged();
+		reconnect({ kind: "load" });
 	});
-	panel.addEventListener("rendition-mode", viewChanged);
+	panel.addEventListener("rendition-mode", () => {
+		reconnect({ kind: "mode" });
+	});
 
-	function setReview(next: string | undefined) {
-		if (connection.review === next) {
-			return;
-		}
-		connection.review = next;
-		reconnect();
+	function setReview(review: string | undefined) {
+		reconnect({ kind: "review", review });
 	}
 
 	function start() {
-		if (!ready || connection.review === undefined || !visible() || picking !== undefined) {
+		if (!ready() || picking !== undefined) {
 			return;
 		}
 		const session = new PickSession(() => ++serial);
@@ -638,7 +633,7 @@ export function createElementPicker(
 	}
 
 	function refreshMarks(locate?: Pick<Marker, "annotationId" | "locate" | "position" | "nodeId">) {
-		if (!marks.geometry || !ready || !visible()) {
+		if (!marks.geometry || !ready()) {
 			return;
 		}
 		if (marks.geometry.viewport !== viewportKey()) {
@@ -722,13 +717,7 @@ export function createElementPicker(
 		}
 	}
 	addEventListener("message", (event) => {
-		if (
-			connection.review === undefined ||
-			connection.channel === undefined ||
-			!visible() ||
-			event.source !== frame.contentWindow ||
-			event.origin !== "null"
-		) {
+		if (!("channel" in connection) || !visible() || event.source !== frame.contentWindow || event.origin !== "null") {
 			return;
 		}
 		const data: unknown = event.data;
@@ -748,17 +737,19 @@ export function createElementPicker(
 			}
 		}
 		if (data["kind"] === "departed" && size === 4) {
-			loaded = false;
-			viewChanged();
+			reconnect({ kind: "departed" });
 			return;
 		}
-		if (data["kind"] === "ready" && size === 4 && !ready) {
-			ready = true;
-			updateWatch();
-			syncControls();
+		if (data["kind"] === "ready" && size === 4) {
+			const next = acknowledgeFrame(connection, data["channel"]);
+			if (next) {
+				connection = next;
+				updateWatch();
+				syncControls();
+			}
 			return;
 		}
-		if (!ready) {
+		if (connection.kind !== "ready") {
 			return;
 		}
 		if (
@@ -774,13 +765,13 @@ export function createElementPicker(
 		if (
 			data["kind"] === "confirm-focus-ack" &&
 			size === 8 &&
-			connection.pending &&
-			data["request"] === connection.pending.request &&
-			data["pick"] === connection.pending.pick &&
-			data["interaction"] === connection.pending.interaction &&
+			pendingFocus &&
+			data["request"] === pendingFocus.request &&
+			data["pick"] === pendingFocus.pick &&
+			data["interaction"] === pendingFocus.interaction &&
 			typeof data["owned"] === "boolean"
 		) {
-			connection.pending.finish(data["owned"] && ownsPickFocus());
+			pendingFocus.finish(data["owned"] && ownsPickFocus());
 			return;
 		}
 		if (
@@ -884,10 +875,10 @@ export function createElementPicker(
 		picking: () => picking !== undefined,
 		label: (point) => target(point.nodeId).label,
 		ordinal: (point) => target(point.nodeId).ordinal,
-		available: () => loaded && visible() && (connection.review === undefined || ready),
-		canSubmit: () => ready && Boolean(connection.review) && visible() && picking === undefined,
+		available: () => (connection.kind === "unpaired" || connection.kind === "ready") && visible(),
+		canSubmit: () => ready() && Boolean(connection.review) && picking === undefined,
 		visible,
-		viewEpoch: () => viewEpoch,
+		viewEpoch: () => connection.viewEpoch,
 		setPins(next, replaceEntries, reveal, restoreFocus = true) {
 			const focused = restoreFocus === true ? markerFocusOrigin() : undefined;
 			const active = document.activeElement;
@@ -938,7 +929,7 @@ export function createElementPicker(
 					}
 				});
 				locate.addEventListener("click", (event) => {
-					if (!event.isTrusted || !document.hasFocus() || !ready || !visible() || connection.review === undefined) {
+					if (!event.isTrusted || !document.hasFocus() || !ready()) {
 						return;
 					}
 					stop();
@@ -976,7 +967,7 @@ export function createElementPicker(
 				return;
 			}
 			if (activeLocate) {
-				const replacement = ready && visible() ? pinById(activeLocate.annotationId) : undefined;
+				const replacement = ready() ? pinById(activeLocate.annotationId) : undefined;
 				if (!replacement) {
 					commentsSummary.focus();
 					return;
@@ -1003,7 +994,7 @@ export function createElementPicker(
 				if (restoreMarkerFocus(annotationId, group, located)) {
 					return;
 				}
-				const replacement = ready && visible() ? pinById(annotationId) : undefined;
+				const replacement = ready() ? pinById(annotationId) : undefined;
 				if (marks.geometry && located && replacement) {
 					marks.reveal?.([replacement.locate]);
 					return;
