@@ -1,6 +1,7 @@
 import { exactReviewComment, exactReviewSelection } from "../domain/exact-review-draft.ts";
 import type {
 	DraftRequestAuthority,
+	DraftTarget,
 	ExactReviewDraftSelection,
 	ExactReviewDraftState,
 } from "../domain/exact-review-draft.ts";
@@ -28,7 +29,8 @@ import type { ConfirmReviewPairing } from "./private-review-pairing.ts";
 import { formLength, formValue, revisionConflict } from "./review-form-input.ts";
 
 export type PrivateReviewFormAction =
-	| { readonly kind: "save" | "annotate"; readonly userComment: string }
+	| { readonly kind: "save"; readonly userComment: string; readonly target?: DraftTarget }
+	| { readonly kind: "annotate"; readonly userComment: string }
 	| { readonly kind: "discard" };
 
 export interface PrivateReviewFormRequest {
@@ -102,10 +104,9 @@ const annotationSuperseded = approvalResponse(
 
 type ApplyResult = "applied" | "superseded" | "unverified";
 
-interface IssuedRevision {
-	readonly revision: number;
-	readonly status: ExactReviewDraftState["status"] | "annotations";
-}
+type IssuedRevision =
+	| { readonly revision: number; readonly status: "empty" | "annotations" }
+	| { readonly revision: number; readonly status: "saved"; readonly target: DraftTarget };
 type RenderResponse = () => LocalApprovalResponse;
 type StartResponse = (render: RenderResponse, onStart?: (response: LocalApprovalResponse) => void) => undefined;
 
@@ -123,10 +124,14 @@ function parseAction(
 		return undefined;
 	}
 	try {
-		return {
-			kind: initial === "annotate" ? "annotate" : "save",
-			userComment: exactReviewComment(text.replaceAll(/\r\n?/gu, "\n")),
-		};
+		const userComment = exactReviewComment(text.replaceAll(/\r\n?/gu, "\n"));
+		if (initial === "annotate") {
+			return { kind: "annotate", userComment };
+		}
+		if (state.status === "saved" && state.target.kind !== "document") {
+			return { kind: "save", userComment, target: state.target };
+		}
+		return { kind: "save", userComment };
 	} catch (error) {
 		if (error instanceof InputValidationError) {
 			return undefined;
@@ -277,9 +282,11 @@ export async function presentPrivateReviewForm(
 						return superseded;
 					}
 					const draft =
-						status === "saved" ? { status, revision, userComment: exactReviewComment(state.userComment) } : state;
+						status === "saved"
+							? { status, revision, target: state.target, userComment: exactReviewComment(state.userComment) }
+							: state;
 					const page = privateReviewPage(selection, mode, draft, origin, pairing.decision);
-					issued = { revision, status };
+					issued = draft.status === "saved" ? { revision, status: draft.status, target: draft.target } : draft;
 					return page;
 				});
 			}, authority),

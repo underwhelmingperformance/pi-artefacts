@@ -517,7 +517,7 @@ describe("whole-document annotations", () => {
 					},
 				],
 			},
-			draft: { status: "saved", revision: 1, userComment },
+			draft: { status: "saved", target: { kind: "document" }, revision: 1, userComment },
 			transcript,
 		});
 		const originalLeaf = manager.getLeafId();
@@ -929,7 +929,7 @@ describe("exact-point private draft runtime", () => {
 						transcript: await readFile(file, "utf8"),
 					}).toStrictEqual({
 						before: { status: "empty", revision: 0 },
-						after: { status: "saved", revision: 1, userComment },
+						after: { status: "saved", target: { kind: "document" }, revision: 1, userComment },
 						terminal: false,
 						transcript,
 					});
@@ -1369,7 +1369,12 @@ describe("exact-point private draft runtime", () => {
 				} finally {
 					await rename(displaced, envelope);
 				}
-				await expect(browserDraft(form)).resolves.toStrictEqual({ status: "saved", revision: 1, userComment });
+				await expect(browserDraft(form)).resolves.toStrictEqual({
+					status: "saved",
+					target: { kind: "document" },
+					revision: 1,
+					userComment,
+				});
 			} finally {
 				browser.finish();
 				await command;
@@ -1516,8 +1521,8 @@ describe("exact-point private draft runtime", () => {
 		const newerComment = "Different private comment";
 		await newer.mutate({ ...request, input: { ...request.input, userComment: newerComment } });
 		expect({ old: await older.read(), new: await newer.read() }).toStrictEqual({
-			old: { status: "saved", userComment, revision: 1 },
-			new: { status: "saved", userComment: newerComment, revision: 1 },
+			old: { status: "saved", target: { kind: "document" }, userComment, revision: 1 },
+			new: { status: "saved", target: { kind: "document" }, userComment: newerComment, revision: 1 },
 		});
 	});
 
@@ -1559,7 +1564,7 @@ describe("exact-point private draft runtime", () => {
 			errors: restored.errors,
 			appended: restored.appendCalls,
 		}).toStrictEqual({
-			current: { status: "saved", revision: 1, userComment },
+			current: { status: "saved", target: { kind: "document" }, revision: 1, userComment },
 			discarded: { operationId, revision: 2 },
 			cleared: { status: "empty", revision: 2 },
 			transcript: before,
@@ -1621,7 +1626,12 @@ describe("exact-point private draft runtime", () => {
 		await session.navigateTree(later);
 		await session.navigateTree(point);
 		const returned = await admit(original, selection);
-		await expect(returned.read()).resolves.toStrictEqual({ status: "saved", revision: 1, userComment });
+		await expect(returned.read()).resolves.toStrictEqual({
+			status: "saved",
+			target: { kind: "document" },
+			revision: 1,
+			userComment,
+		});
 	});
 
 	it.each([
@@ -1697,7 +1707,7 @@ describe("exact-point private draft runtime", () => {
 		expect({ settledBeforeRelease, result: await result, state: await review.read() }).toStrictEqual({
 			settledBeforeRelease: false,
 			result: [{ status: "fulfilled", value: { operationId: request.input.operationId, revision: 1 } }],
-			state: { status: "saved", userComment, revision: 1 },
+			state: { status: "saved", target: { kind: "document" }, userComment, revision: 1 },
 		});
 	});
 

@@ -4,12 +4,15 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { ExactReviewDraftKey } from "../../src/domain/exact-review-draft.ts";
-import { REVIEW_RECORD_MAXIMUM_BYTES, ReviewConflictError } from "../../src/domain/review-journal.ts";
+import { exactReviewMutation } from "../../src/domain/exact-review-draft.ts";
+import type { DraftTarget, ExactReviewDraftKey } from "../../src/domain/exact-review-draft.ts";
+import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { REVIEW_RECORD_MAXIMUM_BYTES, ReviewConflictError, reviewDigest } from "../../src/domain/review-journal.ts";
 import type { ReviewReceipt, SaveReviewDraftInput } from "../../src/domain/review-journal.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { StorageIoError } from "../../src/storage/errors.ts";
 import { ExactReviewDrafts } from "../../src/storage/exact-review-drafts.ts";
+import { StoreRoot } from "../../src/storage/store-root.ts";
 import { binding } from "../domain/storage-model-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
@@ -31,7 +34,78 @@ function mutation() {
 	};
 }
 
+const quote = { kind: "quote", start: 3, end: 5, digest: reviewDigest("🦊") } as const;
+const point = { nodeId: "a".repeat(64), position: { x: 0, y: 0.5 } };
+const pin = { kind: "pin", point } as const;
+
 describe("exact private review drafts", () => {
+	it.each([
+		{ target: pin, changed: { ...pin, point: { ...point, position: { x: 1, y: 0.5 } } } },
+		{ target: quote, changed: { ...quote, digest: reviewDigest("🦉") } },
+		{ target: quote, changed: { ...quote, start: 1, end: 3 } },
+		{ target: { kind: "document" }, changed: pin },
+	] as const)(
+		"checks the saved $target.kind target on retry after reopening SQLite (%#)",
+		async ({ target, changed }) => {
+			await withReferenceStore(async (root) => {
+				const input = mutation();
+				const save = (store: StoreRoot, destination: DraftTarget) =>
+					store.run((scope) =>
+						new ExactReviewDrafts(store).mutate(
+							key,
+							{ action: "save", input, target: destination },
+							{ scope, requireAuthority, committed: () => {} },
+						),
+					);
+				const receipt = await save(root, target);
+				await root.close();
+				const reopened = await StoreRoot.open(root.path);
+				try {
+					const retry = await save(reopened, target);
+					await expect(save(reopened, changed)).rejects.toMatchObject({
+						name: "ReviewConflictError",
+						kind: "operation",
+					});
+					const state = await reopened.run((scope) =>
+						new ExactReviewDrafts(reopened).read(key, { scope, requireAuthority }),
+					);
+					expect({ receipt, retry, state }).toStrictEqual({
+						receipt: { operationId: input.operationId, revision: 1 },
+						retry: { operationId: input.operationId, revision: 1 },
+						state: { status: "saved", revision: 1, userComment: input.userComment, target },
+					});
+				} finally {
+					await reopened.close();
+				}
+			});
+		},
+	);
+
+	it.each([
+		{ kind: "document", point },
+		{ kind: "pin", point: { ...point, position: { x: 0, y: 1.1 } } },
+		{ kind: "pin", point: { ...point, nodeId: "invalid" } },
+		{ ...quote, digest: "B".repeat(64) },
+		{ ...quote, digest: "a".repeat(63) },
+		{ ...quote, start: -1 },
+		{ ...quote, end: quote.start },
+		{ ...quote, start: 1.5 },
+		{ ...quote, end: Number.MAX_SAFE_INTEGER + 1 },
+		{ ...quote, exact: "🦊" },
+	])("rejects an invalid $kind draft target (%#)", (target) => {
+		expect(() => exactReviewMutation({ action: "save", input: mutation(), target })).toThrow(InputValidationError);
+	});
+
+	it("rejects a target on Discard", () => {
+		const input = {
+			operationId: newOperationId(),
+			expectedRevision: 1,
+			expectedBindingGeneration: binding.generation,
+			ref: key.ref,
+		};
+		expect(() => exactReviewMutation({ action: "discard", input, target: pin })).toThrow(InputValidationError);
+	});
+
 	it("rolls back a failed replacement and keeps the original revision available for retry", async () => {
 		await withReferenceStore(async (root) => {
 			const store = new ExactReviewDrafts(root);
@@ -61,7 +135,7 @@ describe("exact private review drafts", () => {
 			database.exec("DROP TRIGGER interrupt_draft");
 			await save(replacement);
 			expect({ state, receipts }).toStrictEqual({
-				state: { status: "saved", revision: 1, userComment: original.userComment },
+				state: { status: "saved", target: { kind: "document" }, revision: 1, userComment: original.userComment },
 				receipts: [
 					{ operationId: original.operationId, revision: 1 },
 					{ operationId: replacement.operationId, revision: 2 },
@@ -82,6 +156,7 @@ describe("exact private review drafts", () => {
 			expect(() => move.run("b".repeat(64))).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
 			await expect(root.run((scope) => store.read(key, { scope, requireAuthority }))).resolves.toStrictEqual({
 				status: "saved",
+				target: { kind: "document" },
 				revision: 1,
 				userComment: input.userComment,
 			});
@@ -89,6 +164,7 @@ describe("exact private review drafts", () => {
 	});
 
 	it.each([
+		{ damage: "changed target", update: `json_set(record, '$.state.target', json('${JSON.stringify(pin)}'))` },
 		{ damage: "changed text", update: "json_set(record, '$.state.userComment', 'changed')" },
 		{ damage: "oversized record", update: `printf('%*s', ${REVIEW_RECORD_MAXIMUM_BYTES}, '') || record` },
 	])("rejects a draft with $damage on read and before a replacement", async ({ update }) => {
@@ -146,7 +222,7 @@ describe("exact private review drafts", () => {
 			await expect(result).rejects.toBe(cancelled);
 			const state = await root.run((scope) => store.read(key, { scope, requireAuthority }));
 			expect({ state, receipts }).toStrictEqual({
-				state: { status: "saved", revision: 1, userComment: original.userComment },
+				state: { status: "saved", target: { kind: "document" }, revision: 1, userComment: original.userComment },
 				receipts: [],
 			});
 		});
@@ -187,7 +263,7 @@ describe("exact private review drafts", () => {
 			expect({ saved, reopened, discarded, cleared: await read(), records }).toStrictEqual({
 				records: [JSON.stringify({ status: "empty", revision: 2 })],
 				saved: [saveReceipt, saveReceipt],
-				reopened: { status: "saved", revision: 1, userComment: save.userComment },
+				reopened: { status: "saved", target: { kind: "document" }, revision: 1, userComment: save.userComment },
 				discarded: [discardReceipt, discardReceipt],
 				cleared: { status: "empty", revision: 2 },
 			});
@@ -213,6 +289,7 @@ describe("exact private review drafts", () => {
 			});
 			await expect(root.run((scope) => store.read(key, { scope, requireAuthority }))).resolves.toStrictEqual({
 				status: "saved",
+				target: { kind: "document" },
 				revision: 1,
 				userComment: save.userComment,
 			});

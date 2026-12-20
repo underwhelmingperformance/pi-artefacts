@@ -33,7 +33,12 @@ function prepare(scope: string, mutation: ExactReviewDraftMutation): ExactReview
 	const revision = expectedRevision + 1;
 	const state: ExactReviewDraftState =
 		mutation.action === "save"
-			? { status: "saved", revision, userComment: mutation.input.userComment }
+			? {
+					status: "saved",
+					revision,
+					userComment: mutation.input.userComment,
+					target: mutation.target ?? { kind: "document" },
+				}
 			: { status: "empty", revision };
 	const next = { schemaVersion: 1 as const, scope, operationId, generation: expectedBindingGeneration, state };
 	return decodeExactReviewDraft({ ...next, digest: exactReviewMutationDigest(next) }, scope);

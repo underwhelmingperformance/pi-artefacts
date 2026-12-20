@@ -1,7 +1,9 @@
 import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { BindingId, Generation, OperationId, VersionRef } from "../api/types.ts";
+import { elementPinPoint } from "./annotation-resolution.ts";
+import type { ElementPinPoint } from "./annotation-resolution.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
-import { discardReviewInput, reviewDigest, reviewPlainComment, saveReviewInput } from "./review-journal.ts";
+import { discardReviewInput, reviewDigest, reviewHash, reviewPlainComment, saveReviewInput } from "./review-journal.ts";
 import type { DiscardReviewDraftInput, SaveReviewDraftInput } from "./review-journal.ts";
 
 export interface ReviewAncestryPoint {
@@ -51,13 +53,18 @@ export interface DraftRequestAuthority {
 	readonly requireCurrent: () => void;
 }
 
+export type DraftTarget =
+	| { readonly kind: "document" }
+	| { readonly kind: "pin"; readonly point: ElementPinPoint }
+	| { readonly kind: "quote"; readonly start: number; readonly end: number; readonly digest: string };
+
 export type ExactReviewDraftState = { readonly revision: number } & (
 	| { readonly status: "empty" }
-	| { readonly status: "saved"; readonly userComment: string }
+	| { readonly status: "saved"; readonly userComment: string; readonly target: DraftTarget }
 );
 
 export type ExactReviewDraftMutation =
-	| { readonly action: "save"; readonly input: SaveReviewDraftInput }
+	| { readonly action: "save"; readonly input: SaveReviewDraftInput; readonly target?: DraftTarget }
 	| { readonly action: "discard"; readonly input: DiscardReviewDraftInput };
 
 export interface ExactReviewDraftRecord {
@@ -86,14 +93,48 @@ export function exactReviewDraftScope(key: ExactReviewDraftKey): string {
 	]);
 }
 
+function draftTarget(value: unknown): DraftTarget {
+	const fields = fixedDataFields(value, [["kind"], ["kind", "point"], ["kind", "start", "end", "digest"]]);
+	const kind = fields.get("kind");
+	if (kind === "document" && fields.size === 1) {
+		return { kind };
+	}
+	if (kind === "pin") {
+		return { kind, point: elementPinPoint(fields.get("point")) };
+	}
+	if (kind !== "quote") {
+		throw new InputValidationError("Invalid private draft target");
+	}
+	const start = fields.get("start");
+	const end = fields.get("end");
+	if (
+		typeof start !== "number" ||
+		typeof end !== "number" ||
+		!Number.isSafeInteger(start) ||
+		!Number.isSafeInteger(end) ||
+		start < 0 ||
+		end <= start
+	) {
+		throw new InputValidationError("Expected a non-empty range of UTF-16 offsets.");
+	}
+	return { kind, start: start === 0 ? 0 : start, end, digest: reviewHash(fields.get("digest")) };
+}
+
 export function exactReviewMutation(input: unknown): ExactReviewDraftMutation {
 	return validateInput(() => {
-		const fields = fixedDataFields(input, [["action", "input"]]);
+		const fields = fixedDataFields(input, [
+			["action", "input"],
+			["action", "input", "target"],
+		]);
 		const action = fields.get("action");
 		if (action === "save") {
-			return { action, input: saveReviewInput(fields.get("input")) };
+			return {
+				action,
+				input: saveReviewInput(fields.get("input")),
+				...(fields.has("target") ? { target: draftTarget(fields.get("target")) } : {}),
+			};
 		}
-		if (action === "discard") {
+		if (action === "discard" && !fields.has("target")) {
 			return { action, input: discardReviewInput(fields.get("input")) };
 		}
 		throw new InputValidationError("Invalid private draft mutation");
@@ -102,9 +143,7 @@ export function exactReviewMutation(input: unknown): ExactReviewDraftMutation {
 
 export function exactReviewMutationDigest(record: Omit<ExactReviewDraftRecord, "digest">): string {
 	const { scope, operationId, generation, state } = record;
-	const { status, revision } = state;
-	const text = status === "saved" ? state.userComment : undefined;
-	return reviewDigest([scope, operationId, generation, revision, status, text]);
+	return reviewDigest([scope, operationId, generation, state]);
 }
 
 export function decodeExactReviewDraft(value: unknown, scope: string): ExactReviewDraftRecord {
@@ -131,7 +170,7 @@ export function decodeExactReviewDraft(value: unknown, scope: string): ExactRevi
 function decodeState(value: unknown): ExactReviewDraftState {
 	const fields = fixedDataFields(value, [
 		["revision", "status"],
-		["revision", "status", "userComment"],
+		["revision", "status", "userComment", "target"],
 	]);
 	const revision = fields.get("revision");
 	const status = fields.get("status");
@@ -144,7 +183,12 @@ function decodeState(value: unknown): ExactReviewDraftState {
 	if (status !== "saved") {
 		throw new InputValidationError("Invalid private draft state");
 	}
-	return { status, revision, userComment: exactReviewComment(fields.get("userComment")) };
+	return {
+		status,
+		revision,
+		userComment: exactReviewComment(fields.get("userComment")),
+		target: draftTarget(fields.get("target")),
+	};
 }
 
 export function exactReviewComment(value: unknown): string {

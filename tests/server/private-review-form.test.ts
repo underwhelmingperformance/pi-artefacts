@@ -26,7 +26,12 @@ const reviewCode = "dddd0001";
 const otherTabKey = "c".repeat(64);
 const decisionKey = "b".repeat(64);
 const decisionBody = (fields: string) => `capability=${decisionKey}&${fields}`;
-const saved: ExactReviewDraftState = { status: "saved", revision: 4, userComment: sample };
+const saved: ExactReviewDraftState = {
+	status: "saved",
+	target: { kind: "document" },
+	revision: 4,
+	userComment: sample,
+};
 const post = (body: string) => [
 	"Host",
 	origin.host,
@@ -236,6 +241,23 @@ describe(PrivateReviewPairing, () => {
 });
 
 describe(presentPrivateReviewForm, () => {
+	it.each([
+		{ kind: "pin", point: { nodeId: "d".repeat(64), position: { x: 0.1, y: 0.2 } } },
+		{ kind: "quote", start: 0, end: 2, digest: "e".repeat(64) },
+	] as const)("keeps the saved $kind target when editing private text", async (target) => {
+		const form = fixture({ read: () => Promise.resolve({ ...saved, target }) });
+		try {
+			const path = await form.action();
+			const posted = await form.submit(path, "decision=save&userComment=Edited");
+			await posted.finished;
+			expect(form.commit.mock.calls.map(([action, revision]) => ({ action, revision }))).toStrictEqual([
+				{ action: { kind: "save", userComment: "Edited", target }, revision: saved.revision },
+			]);
+		} finally {
+			await form.clean();
+		}
+	});
+
 	it("returns to the newest annotations when an older page continuation has expired", async () => {
 		const pageRead = vi
 			.fn<NonNullable<PrivateReviewFormRequest["presentAnnotations"]>>()
@@ -402,6 +424,7 @@ describe(presentPrivateReviewForm, () => {
 			read: () =>
 				Promise.resolve({
 					status: "saved",
+					target: { kind: "document" },
 					revision: 4,
 					get userComment() {
 						advance();

@@ -267,7 +267,11 @@ function browserRequest(
 			const input = { operationId, expectedRevision, expectedBindingGeneration, ref };
 			const mutation =
 				action.kind === "save"
-					? { action: "save", input: { ...input, userComment: action.userComment } }
+					? {
+							action: "save",
+							input: { ...input, userComment: action.userComment },
+							...(action.target && { target: action.target }),
+						}
 					: { action: "discard", input };
 			await session.mutate(mutation, bind(access));
 		},
