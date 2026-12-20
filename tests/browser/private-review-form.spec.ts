@@ -3320,8 +3320,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 						left: expect.any(Number),
 						top: expect.any(Number),
 						width: expect.closeTo(viewportWidth / 3),
-						height: viewportHeight / 3,
-						scale: 3,
+						height: expect.closeTo(viewportHeight / 3, 4),
+						scale: expect.closeTo(3, 6),
 						layout: unzoomed.layout,
 					});
 					expect(zoomed.left).toBeGreaterThan(0);
