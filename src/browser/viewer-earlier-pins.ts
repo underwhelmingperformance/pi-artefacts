@@ -7,6 +7,8 @@ import {
 	transitionEarlier,
 } from "./viewer-earlier-pins-state.ts";
 import type { EarlierContext, EarlierEvent, EarlierRead } from "./viewer-earlier-pins-state.ts";
+import type { Placement } from "./viewer-element-picker.ts";
+import type { ViewerPinPages } from "./viewer-pin-pages.ts";
 
 interface EarlierFields {
 	readonly capability: EarlierCapability;
@@ -74,6 +76,7 @@ function earlierElements(comments: unknown, panel: unknown): EarlierElements | u
 }
 
 export function createViewerEarlierPins(
+	pages: ViewerPinPages | undefined,
 	commentsElement: unknown,
 	panelElement: unknown,
 	request: RequestEarlier,
@@ -88,6 +91,7 @@ export function createViewerEarlierPins(
 	const { comments, panel, disclosure, version, list, status, pager } = elements;
 	let state = initialEarlierState;
 	let renderedPins: readonly EarlierPin[] | undefined = undefined;
+	let visible = false;
 	let transport: { readonly read: EarlierRead; readonly controller: AbortController } | undefined = undefined;
 	const document = comments.ownerDocument;
 	const context = (): EarlierContext => ({
@@ -98,9 +102,25 @@ export function createViewerEarlierPins(
 
 	function render(input: EarlierContext): void {
 		const display = earlierPresentation(state, input);
-		if (display.pins !== renderedPins) {
+		if (display.pins !== renderedPins || visible !== input.visible) {
 			renderedPins = display.pins;
-			list.replaceChildren(...display.pins.map((pin) => earlierRow(document, pin)));
+			({ visible } = input);
+			const placements: Placement[] = [];
+			const items = display.pins.map((pin) => {
+				const item = earlierRow(document, pin);
+				if (visible && pin.point && pages) {
+					placements.push(pages.control(item, pin.annotationId, pin.point));
+				}
+				return item;
+			});
+			const showRows = () => {
+				list.replaceChildren(...items);
+			};
+			if (pages) {
+				pages.replace("earlier", placements, showRows);
+			} else {
+				showRows();
+			}
 		}
 		if (status.textContent !== display.status) {
 			status.textContent = display.status;
@@ -152,7 +172,11 @@ export function createViewerEarlierPins(
 		if (transport?.read === read) {
 			transport = undefined;
 		}
-		afterDisclosureChanges({ kind: "settled", read, result: decodeEarlierResult(payload, version) });
+		afterDisclosureChanges({
+			kind: "settled",
+			read,
+			result: decodeEarlierResult(payload, version, (point) => pages?.accepts(point) === true),
+		});
 	}
 
 	function dispatch(event: EarlierEvent): void {

@@ -10,6 +10,7 @@ import { createViewerEarlierPins } from "./viewer-earlier-pins.ts";
 import { createElementPicker } from "./viewer-element-picker.ts";
 import type { FrameInput, Placement, RestoreFocus } from "./viewer-element-picker.ts";
 import { createViewerPairing } from "./viewer-pairing.ts";
+import { ViewerPinPages } from "./viewer-pin-pages.ts";
 
 type Request = ViewerCommentInput<string, string>;
 type SelectedRequest = Exclude<Request, { readonly action: "earlier" }>;
@@ -156,7 +157,27 @@ function reviewComments() {
 		isPin: (pin): pin is ElementPinPoint => picker?.validPoint(pin) === true,
 	});
 
+	function syncLocate(locate: Readonly<Pick<HTMLButtonElement, "toggleAttribute">>) {
+		if (picker) {
+			locate.toggleAttribute("hidden", !picker.visible());
+			locate.toggleAttribute(
+				"disabled",
+				actions.current?.action === "close" || authority.kind === "uncertain" || !picker.available(),
+			);
+		}
+	}
+
+	const pinPages = picker
+		? new ViewerPinPages(picker, syncLocate, () => {
+				if (!details.open) {
+					revealingMarker = true;
+					details.open = true;
+				}
+				return summary;
+			})
+		: undefined;
 	const earlierPins = createViewerEarlierPins(
+		pinPages,
 		details,
 		document.querySelector("#rendition-panel"),
 		(fields, signal) => request(endpoint, { action: "earlier", ...fields }, signal),
@@ -267,9 +288,8 @@ function reviewComments() {
 			picker.button.disabled = busy(
 				pinsSuspended || !picker.available() || pendingAdd !== undefined || authority.kind === "changed",
 			);
-			for (const locate of list.querySelectorAll("button")) {
-				locate.hidden = !picker.visible();
-				locate.disabled = pinsSuspended || !picker.available();
+			for (const locate of details.querySelectorAll<HTMLButtonElement>("button[data-locate]")) {
+				syncLocate(locate);
 			}
 		}
 		newSubmission.hidden = authority.page === undefined || recovery !== "unverifiable";
@@ -358,13 +378,8 @@ function reviewComments() {
 			const item = document.createElement("li");
 			item.textContent = comment;
 			const pin = pins.get(index);
-			if (pin && picker) {
-				item.id = `submitted-pin-${index + 1}`;
-				const locate = document.createElement("button");
-				locate.type = "button";
-				locate.textContent = `Locate ${picker.label(pin.point)}`;
-				item.append(locate);
-				placements.push({ ...pin, locate, itemId: item.id });
+			if (pin && pinPages) {
+				placements.push(pinPages.control(item, pin.annotationId, pin.point));
 			}
 			return item;
 		});
@@ -373,25 +388,14 @@ function reviewComments() {
 			list.hidden = items.length === 0;
 			empty.hidden = !list.hidden;
 		};
-		if (!picker) {
+		if (!pinPages) {
 			replaceEntries();
 			return;
 		}
-		picker.setPins(placements, replaceEntries, (locates) => {
-			for (const { locate, itemId } of placements) {
-				document
-					.querySelector(`#${itemId}`)
-					?.toggleAttribute("data-marker-group", locates.length > 1 && locates.includes(locate));
-			}
-			if (!details.open) {
-				revealingMarker = true;
-				details.open = true;
-			}
-			const [locate] = locates;
-			(locate && !locate.disabled && locate.hidden === false ? locate : summary).focus();
-		});
+		pinPages.replace("selected", placements, replaceEntries);
 	}
 	const clearEntries = () => {
+		earlierPins?.clear();
 		list.replaceChildren();
 		list.hidden = true;
 		empty.hidden = true;
@@ -401,12 +405,9 @@ function reviewComments() {
 		clearPairingPick();
 		pairingFlow.clear();
 		authority = { kind: "unpaired" };
-		earlierPins?.clear();
-
 		submission.resetReview();
-
-		if (picker) {
-			picker.setPins([], clearEntries, undefined, restoreFocus);
+		if (pinPages) {
+			pinPages.clear(clearEntries, restoreFocus);
 		} else {
 			clearEntries();
 		}

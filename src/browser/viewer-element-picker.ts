@@ -26,7 +26,7 @@ export interface Placement {
 type Reveal = (buttons: readonly LocateControl[]) => void;
 export type RestoreFocus = boolean | "removed-pin";
 
-interface ElementPicker {
+export interface ElementPicker {
 	readonly button: HTMLButtonElement;
 	readonly start: () => void;
 	readonly stop: (restoreFocus?: boolean) => void;
@@ -172,6 +172,7 @@ export function createElementPicker(
 	let frameDepartedAt = 0;
 	let watchedKeys = new Set<string>();
 	let pins: Marker[] = [];
+	let locateHandlers: AbortController | undefined = undefined;
 	let groups = new Map<Marker, Marker[]>();
 	let watch = 0;
 	const budget = new Map<string, { start: number; count: number }>();
@@ -675,6 +676,16 @@ export function createElementPicker(
 		}
 	}
 
+	function pendingMarkerFocus() {
+		const pending = marks.focus;
+		return pending &&
+			document.hasFocus() &&
+			document.activeElement === commentsSummary &&
+			focusEpoch() === pending.epoch
+			? pending
+			: undefined;
+	}
+
 	function receiveGeometry(viewport: string, boxes: unknown) {
 		if (!Array.isArray(boxes) || boxes.length > watchedKeys.size) {
 			return;
@@ -698,18 +709,11 @@ export function createElementPicker(
 		}
 		marks.geometry = { viewport, boxes: checked };
 		const locate = pinById(marks.locating);
-		const handoff = marks.focus;
+		const handoff = pendingMarkerFocus();
 		marks.locating = undefined;
 		marks.focus = undefined;
 		refreshMarks(locate);
-		if (
-			handoff &&
-			document.hasFocus() &&
-			document.activeElement === commentsSummary &&
-			focusEpoch() === handoff.epoch &&
-			!restoreMarkerFocus(handoff.annotationId, handoff.group, handoff.located) &&
-			handoff.located
-		) {
+		if (handoff && !restoreMarkerFocus(handoff.annotationId, handoff.group, handoff.located) && handoff.located) {
 			const pin = pinById(handoff.annotationId);
 			if (pin) {
 				marks.reveal?.([pin.locate]);
@@ -881,6 +885,7 @@ export function createElementPicker(
 		viewEpoch: () => connection.viewEpoch,
 		setPins(next, replaceEntries, reveal, restoreFocus = true) {
 			const focused = restoreFocus === true ? markerFocusOrigin() : undefined;
+			const handoff = restoreFocus === true ? pendingMarkerFocus() : undefined;
 			const active = document.activeElement;
 			const activeLocate = pins.find((pin) => Object.is(pin.locate, active));
 			const removedFocus =
@@ -895,6 +900,9 @@ export function createElementPicker(
 			marks.located = undefined;
 			groups.clear();
 			marks.reveal = reveal;
+			locateHandlers?.abort();
+			locateHandlers = new AbortController();
+			const { signal } = locateHandlers;
 			pins = next.map(({ annotationId, point, locate, itemId }, index) => {
 				const marker = document.createElement("button");
 				marker.type = "button";
@@ -917,31 +925,42 @@ export function createElementPicker(
 					if (!event.isTrusted) {
 						return;
 					}
-					refreshMarks();
+					const keyboardActivation = event.detail === 0 && document.activeElement === marker;
+					if (!keyboardActivation) {
+						refreshMarks();
+					}
 					const group = groups.get(pin);
-					if (group && !Object.hasOwn(markers.dataset, "measuring")) {
+					if (group && (keyboardActivation || !Object.hasOwn(markers.dataset, "measuring"))) {
 						marks.reveal?.(group.map((entry) => entry.locate));
 					}
 				});
-				locate.addEventListener("blur", () => {
-					if (marks.locating === annotationId) {
-						marks.locating = undefined;
-					}
-				});
-				locate.addEventListener("click", (event) => {
-					if (!event.isTrusted || !document.hasFocus() || !ready()) {
-						return;
-					}
-					stop();
-					syncControls();
-					locate.focus({ preventScroll: true });
-					if (!ownsLocate(pin)) {
-						return;
-					}
-					invalidateWatch();
-					marks.locating = annotationId;
-					post({ kind: "locate", watch, nodeId: point.nodeId, ...point.position });
-				});
+				locate.addEventListener(
+					"blur",
+					() => {
+						if (marks.locating === annotationId) {
+							marks.locating = undefined;
+						}
+					},
+					{ signal },
+				);
+				locate.addEventListener(
+					"click",
+					(event) => {
+						if (!event.isTrusted || !document.hasFocus() || !ready()) {
+							return;
+						}
+						stop();
+						syncControls();
+						locate.focus({ preventScroll: true });
+						if (!ownsLocate(pin)) {
+							return;
+						}
+						invalidateWatch();
+						marks.locating = annotationId;
+						post({ kind: "locate", watch, nodeId: point.nodeId, ...point.position });
+					},
+					{ signal },
+				);
 				return pin;
 			});
 			replaceEntries();
@@ -955,6 +974,16 @@ export function createElementPicker(
 				updateWatch();
 			}
 			if (document.activeElement !== document.body) {
+				if (handoff && pinById(handoff.annotationId)) {
+					marks.focus = handoff;
+				}
+				if (
+					pendingLocate &&
+					ownsLocate(pendingLocate) &&
+					pinById(pendingLocate.annotationId)?.locate === pendingLocate.locate
+				) {
+					marks.locating = pendingLocate.annotationId;
+				}
 				return;
 			}
 			if (restoreFocus === "removed-pin") {

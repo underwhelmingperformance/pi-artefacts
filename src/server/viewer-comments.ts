@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { OperationId } from "../api/types.ts";
 import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { DraftRequestAuthority } from "../domain/exact-review-draft.ts";
+import type { PinTargets } from "../domain/pin-placement.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
@@ -29,6 +30,7 @@ interface ViewerAnnotationSession {
 	readonly earlierDocumentPins?: (
 		input: { readonly cursor?: string },
 		authority: DraftRequestAuthority,
+		pinTargets: PinTargets,
 		present: (page: EarlierDocumentPins) => undefined,
 	) => Promise<EarlierDocumentPins>;
 	readonly requireDelivery: (authority?: DraftRequestAuthority) => void;
@@ -929,13 +931,20 @@ class PairedViewerComments {
 			await session.earlierDocumentPins(
 				cursor === undefined || continuation === undefined ? {} : { cursor: continuation.cursor },
 				authority,
+				this.#targets ?? new Map(),
 				({ items, nextCursor }) => {
 					authority.requireCurrent();
 					const token = nextCursor === undefined ? undefined : this.#host.capability();
 					this.#earlierContinuation =
 						nextCursor === undefined || token === undefined ? undefined : { view, cursor: nextCursor, token };
+					const pins = items.map(({ annotationId, comment, version, match }) => ({
+						annotationId,
+						comment,
+						version,
+						...(match.kind === "unique" || match.kind === "confirmed" ? { point: match.point } : {}),
+					}));
 					delivery = exchange.respond(
-						jsonReply(200, { kind: "earlier", pins: items, ...(token === undefined ? {} : { cursor: token }) }),
+						jsonReply(200, { kind: "earlier", pins, ...(token === undefined ? {} : { cursor: token }) }),
 						authority.signal,
 					);
 				},

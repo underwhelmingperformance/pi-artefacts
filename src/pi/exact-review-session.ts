@@ -8,6 +8,7 @@ import type {
 	ExactReviewDraftState,
 	ReviewSavedPoint,
 } from "../domain/exact-review-draft.ts";
+import type { PinTargets } from "../domain/pin-placement.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
@@ -176,12 +177,13 @@ export class ExactReviewSession {
 	async earlierDocumentPins(
 		input: { readonly cursor?: string },
 		access: DraftRequestAuthority,
+		pinTargets: PinTargets,
 		present: (page: EarlierDocumentPins) => undefined,
 	): Promise<EarlierDocumentPins> {
 		const annotations = this.#selectedAnnotations();
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		const page = await this.#root.run(
-			(scope) => annotations.earlierPins(input, this.#annotationAuthority(scope, signal, access), present),
+			(scope) => annotations.earlierPins(input, this.#annotationAuthority(scope, signal, access), pinTargets, present),
 			signal,
 		);
 		this.requireDelivery(access);

@@ -123,7 +123,7 @@ function readPage(
 
 function earlier(root: StoreRoot, service: DocumentAnnotations, cursor?: string) {
 	return root.run((scope) =>
-		service.earlierPins(cursor === undefined ? {} : { cursor }, bindingAuthority(root, scope)),
+		service.earlierPins(cursor === undefined ? {} : { cursor }, bindingAuthority(root, scope), new Map()),
 	);
 }
 
@@ -230,6 +230,65 @@ describe(DocumentAnnotations, () => {
 				laterReplay: undefined,
 				retained: [{ kind: "published", ref, libraryBundleId }],
 			});
+		});
+	});
+
+	it("matches stored pins against the selected rendition without changing their original evidence", async () => {
+		await withReferenceStore(async (root) => {
+			const { version: original } = await seedReferenceVersion(root);
+			const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
+			const authorId = { text: "chart", digest: "a".repeat(64), unique: true };
+			const revenue = { text: "Revenue", digest: "b".repeat(64), unique: true };
+			const repeated = { text: "Total", digest: "c".repeat(64), unique: false };
+			const pins = [
+				{ ...oldAnchor, authorId, context: revenue },
+				{ ...oldAnchor, context: repeated },
+				{ ...oldAnchor, context: { text: "Costs", digest: "d".repeat(64), unique: true } },
+			];
+			await pMap(
+				pins,
+				(pin, expectedRevision) =>
+					submit(root, origin, {
+						expectedRevision,
+						operationId: newOperationId(),
+						userComment: pin.context.text,
+						pin,
+					}),
+				{ concurrency: 1 },
+			);
+			const before = await readPage(root, origin, {});
+			const { version: selected } = await seedReferenceVersion(root, "Selected review");
+			const reader = new DocumentAnnotations(root, annotationSelection(selected.ref));
+			await readPage(root, reader, {});
+			const chart = { nodeId: "a".repeat(64), position: oldAnchor.position };
+			const total = { nodeId: "b".repeat(64), position: oldAnchor.position };
+			const targets = new Map([
+				[chart.nodeId, { structure: oldAnchor.structure, authorId, context: revenue }],
+				[total.nodeId, { structure: oldAnchor.structure, context: { ...repeated, unique: true } }],
+			]);
+			const page = await root.run((scope) => reader.earlierPins({}, bindingAuthority(root, scope), targets));
+			const [costsPin, totalPin, chartPin] = before.items;
+			assert.ok(costsPin);
+			assert.ok(totalPin);
+			assert.ok(chartPin);
+			const scope = {
+				version: original.ref.version,
+				resolvedAgainst: selected.ref,
+				bindingGeneration: binding.generation,
+			};
+			expect(page).toStrictEqual({
+				items: [
+					{ ...scope, annotationId: costsPin.id, comment: "Costs", match: { kind: "missing" } },
+					{
+						...scope,
+						annotationId: totalPin.id,
+						comment: "Total",
+						match: { kind: "ambiguous", candidates: [total.nodeId], position: oldAnchor.position },
+					},
+					{ ...scope, annotationId: chartPin.id, comment: "Revenue", match: { kind: "unique", point: chart } },
+				],
+			});
+			await expect(readPage(root, origin, {})).resolves.toStrictEqual(before);
 		});
 	});
 
@@ -343,8 +402,16 @@ describe(DocumentAnnotations, () => {
 			const result = await earlier(root, new DocumentAnnotations(root, selection, reader));
 			assert.ok(writing.pending);
 			const { annotationId } = await writing.pending;
+			const missing = {
+				resolvedAgainst: selected.ref,
+				bindingGeneration: binding.generation,
+				match: { kind: "missing" },
+			};
 			expect(result).toStrictEqual({
-				items: [{ annotationId, comment: userComment, version: firstReview.ref.version }, pin],
+				items: [
+					{ ...missing, annotationId, comment: userComment, version: firstReview.ref.version },
+					{ ...missing, ...pin },
+				],
 			});
 		});
 	});
@@ -426,7 +493,7 @@ describe(DocumentAnnotations, () => {
 				const result = await root
 					.run((scope) => {
 						const authority = bindingAuthority(root, scope, () => refuseMode(++admissions));
-						return target.earlierPins({}, authority, (page) => {
+						return target.earlierPins({}, authority, new Map(), (page) => {
 							delivered.push(page);
 						});
 					})
@@ -479,7 +546,7 @@ describe(DocumentAnnotations, () => {
 					assert.ok(next !== undefined);
 					return next();
 				});
-				return reader.earlierPins({}, authority, (page) => {
+				return reader.earlierPins({}, authority, new Map(), (page) => {
 					delivered.push(page);
 				});
 			});
@@ -498,7 +565,11 @@ describe(DocumentAnnotations, () => {
 			}
 			await expect(reading).rejects.toStrictEqual(new ReviewConflictError("revision"));
 			expect(delivered).toStrictEqual([]);
-			await expect(earlier(root, reader)).resolves.toStrictEqual({ items: [pin] });
+			await expect(earlier(root, reader)).resolves.toStrictEqual({
+				items: [
+					{ ...pin, resolvedAgainst: selected.ref, bindingGeneration: binding.generation, match: { kind: "missing" } },
+				],
+			});
 		});
 	});
 

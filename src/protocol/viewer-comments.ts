@@ -7,6 +7,7 @@ interface EarlierDocumentPin {
 	readonly annotationId: AnnotationId;
 	readonly comment: string;
 	readonly version: number;
+	readonly point?: ElementPinPoint;
 }
 
 export type ViewerCommentInput<Operation extends string = OperationId, Pin = ElementPinPoint> =

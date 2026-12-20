@@ -2659,18 +2659,33 @@ describe("viewer comments", () => {
 		}
 	});
 
-	it("delivers metadata only to the paired Earlier recipient and binds its cursor to the view", async () => {
+	it("delivers the matched point only to the paired Earlier recipient and binds its cursor to the view", async () => {
 		const pin = { annotationId: reviewAnnotationId(capability, operation), version: 1, comment: "A prior pin" };
-		const pages = [{ items: [], nextCursor: "private cursor" }, { items: [pin] }].values();
-		const earlier = vi.fn<NonNullable<Session["earlierDocumentPins"]>>(async (_input, authority, present) => {
-			await Promise.resolve();
-			authority.requireCurrent();
-			const page = pages.next().value;
-			assert.ok(page !== undefined);
-			present(page);
-			return page;
-		});
-		const review = fixture(undefined, undefined, [], undefined, earlier);
+		const targets = new Map([
+			[
+				"a".repeat(64),
+				{ structure: "f".repeat(64), label: "Total", context: { text: "Total", digest: "c".repeat(64), unique: true } },
+			],
+		]);
+		const placement = {
+			...pin,
+			resolvedAgainst: { artefactId: binding.artefactId, version: 2 },
+			bindingGeneration: binding.generation,
+			match: { kind: "unique", point: { nodeId: "a".repeat(64), position: { x: 0, y: 1 } } },
+		} as const;
+		const pages = [{ items: [], nextCursor: "private cursor" }, { items: [placement] }].values();
+		const earlier = vi.fn<NonNullable<Session["earlierDocumentPins"]>>(
+			async (_input, authority, inventory, present) => {
+				assert.deepStrictEqual(inventory, targets);
+				await Promise.resolve();
+				authority.requireCurrent();
+				const page = pages.next().value;
+				assert.ok(page !== undefined);
+				present(page);
+				return page;
+			},
+		);
+		const review = fixture(undefined, undefined, [], targets, earlier);
 		try {
 			await review.start();
 			const fields = { action: "earlier", capability, view: "1".repeat(64) };
@@ -2687,7 +2702,7 @@ describe("viewer comments", () => {
 			}).toStrictEqual({
 				otherView: { kind: "error", reason: "invalid" },
 				otherRecipient: unavailable,
-				continuation: { kind: "earlier", pins: [pin] },
+				continuation: { kind: "earlier", pins: [{ ...pin, point: placement.match.point }] },
 				inputs: [{}, { cursor: "private cursor" }],
 			});
 		} finally {
@@ -2702,7 +2717,7 @@ describe("viewer comments", () => {
 		const entered = Promise.withResolvers<Readonly<AbortSignal>>();
 		const release = Promise.withResolvers<void>();
 		const { deliver, responses } = transport();
-		const review = fixture(deliver, undefined, [], undefined, async (_input, authority, present) => {
+		const review = fixture(deliver, undefined, [], undefined, async (_input, authority, _inventory, present) => {
 			entered.resolve(authority.signal);
 			await release.promise;
 			const page = { items: [] };

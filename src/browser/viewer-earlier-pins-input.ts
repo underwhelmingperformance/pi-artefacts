@@ -1,3 +1,9 @@
+import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
+import { commentPageSize } from "../protocol/viewer-comments.ts";
+import { pinPoint } from "./viewer-comment-reply.ts";
+
+type AcceptPoint = (point: ElementPinPoint) => boolean;
+
 declare const checkedCapability: unique symbol;
 export type EarlierCapability = string & { readonly [checkedCapability]: true };
 
@@ -5,6 +11,7 @@ export interface EarlierPin {
 	readonly annotationId: string;
 	readonly version: number;
 	readonly comment: string;
+	readonly point?: ElementPinPoint;
 }
 
 export type EarlierAuthorityLoss = "binding-changed" | "unavailable";
@@ -28,11 +35,11 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function decodePin(value: unknown, openingVersion: number): EarlierPin | undefined {
+function decodePin(value: unknown, openingVersion: number, accept?: AcceptPoint): EarlierPin | undefined {
 	if (!isRecord(value)) {
 		return undefined;
 	}
-	const { annotationId, version, comment } = value;
+	const { annotationId, version, comment, point } = value;
 	if (
 		typeof annotationId !== "string" ||
 		annotationId.length !== 47 ||
@@ -46,10 +53,13 @@ function decodePin(value: unknown, openingVersion: number): EarlierPin | undefin
 	) {
 		return undefined;
 	}
-	return { annotationId, version, comment };
+	if (point === undefined) {
+		return { annotationId, version, comment };
+	}
+	return pinPoint(point) && accept?.(point) === true ? { annotationId, version, comment, point } : undefined;
 }
 
-export function decodeEarlierResult(value: unknown, openingVersion: number): EarlierResult {
+export function decodeEarlierResult(value: unknown, openingVersion: number, accept?: AcceptPoint): EarlierResult {
 	if (!isRecord(value)) {
 		return { kind: "restart" };
 	}
@@ -58,13 +68,18 @@ export function decodeEarlierResult(value: unknown, openingVersion: number): Ear
 	if (kind === "error" && (reason === "binding-changed" || reason === "unavailable" || reason === "conflict")) {
 		return { kind: reason };
 	}
-	if (kind !== "earlier" || !Array.isArray(pins) || pins.length > 10 || (cursor !== undefined && !isToken(cursor))) {
+	if (
+		kind !== "earlier" ||
+		!Array.isArray(pins) ||
+		pins.length > commentPageSize ||
+		(cursor !== undefined && !isToken(cursor))
+	) {
 		return { kind: "restart" };
 	}
 	const checked: EarlierPin[] = [];
 	const seen = new Set<string>();
 	for (const valuePin of pins) {
-		const pin = decodePin(valuePin, openingVersion);
+		const pin = decodePin(valuePin, openingVersion, accept);
 		if (!pin || seen.has(pin.annotationId)) {
 			return { kind: "restart" };
 		}

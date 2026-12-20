@@ -1,8 +1,10 @@
-import type { AnnotationId, AnnotationSnapshot, Generation, Page, VersionRef } from "../api/types.ts";
+import type { AnnotationSnapshot, Generation, Page, VersionRef } from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { placePin } from "../domain/pin-placement.ts";
+import type { PinDocument, PinPlacement, PinTargets } from "../domain/pin-placement.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import {
 	ReviewConflictError,
@@ -94,8 +96,7 @@ interface AnnotationPageContinuations {
 	readonly next: ReviewJournalContinuation | undefined;
 }
 
-export interface EarlierDocumentPin {
-	readonly annotationId: AnnotationId;
+export interface EarlierDocumentPin extends PinPlacement {
 	readonly comment: string;
 	readonly version: number;
 }
@@ -238,6 +239,7 @@ export class DocumentAnnotations {
 	async earlierPins(
 		value: unknown,
 		authority: AnnotationBindingAuthority,
+		pinTargets: PinTargets,
 		present?: (page: EarlierDocumentPins) => undefined,
 	): Promise<EarlierDocumentPins> {
 		const fields = fixedDataFields(value, [[], ["cursor"]]);
@@ -250,7 +252,8 @@ export class DocumentAnnotations {
 		}
 		const { ref } = this.#selection.key;
 		const position = continuation?.position ?? { throughVersion: ref.version - 1 };
-		const batch = await this.#earlierPinBatch(position, authority);
+		const target = { ref, bindingGeneration: this.#selection.generation, pinTargets };
+		const batch = await this.#earlierPinBatch(position, authority, target);
 		const snapshot = await this.#journals.inspectDocumentHistoryHead(this.#owner, scope);
 		if (continuation !== undefined && !sameHead(continuation.head, snapshot.head)) {
 			throw new ReviewConflictError("revision");
@@ -299,11 +302,12 @@ export class DocumentAnnotations {
 	async #earlierPinBatch(
 		position: EarlierHistoryPosition,
 		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
+		target: PinDocument,
 	): Promise<EarlierPinBatch> {
 		const history: { refs?: readonly VersionRef[] } = {};
 		await useBinding((bindingScope) =>
 			this.#retained.run(bindingScope, async (_fence, fenceScope) => {
-				const { ref } = this.#selection.key;
+				const { ref } = target;
 				await checkedPublishedReference(this.#root, ref, fenceScope);
 				requireCurrent();
 				history.refs = await this.#root
@@ -319,7 +323,7 @@ export class DocumentAnnotations {
 		if (position.at !== undefined && refs[0]?.version !== position.throughVersion) {
 			throw new DocumentAnnotationCursorError();
 		}
-		return this.#scanEarlierPins(refs, position.at, [], earlierVersionLimit, scope, requireCurrent);
+		return this.#scanEarlierPins(refs, position.at, [], earlierVersionLimit, { scope, requireCurrent }, target);
 	}
 
 	async #scanEarlierPins(
@@ -327,9 +331,10 @@ export class DocumentAnnotations {
 		at: ReviewJournalContinuation | undefined,
 		pins: readonly EarlierDocumentPin[],
 		remaining: number,
-		scope: LockScope,
-		requireCurrent: () => void,
+		authority: AnnotationAuthority,
+		target: PinDocument,
 	): Promise<EarlierPinBatch> {
+		const { scope, requireCurrent } = authority;
 		const [ref, ...older] = refs;
 		if (ref === undefined) {
 			return { pins };
@@ -351,14 +356,14 @@ export class DocumentAnnotations {
 				if (submitted?.anchor.kind !== "pin") {
 					return [];
 				}
-				const { id, userComment } = submitted.annotation;
-				return [{ annotationId: id, comment: userComment, version: ref.version }];
+				const placement = placePin(submitted.annotation, submitted.anchor, target);
+				return [{ ...placement, comment: submitted.annotation.userComment, version: ref.version }];
 			}),
 		];
 		if (next !== undefined) {
 			return { pins: found, position: { throughVersion: ref.version, at: next } };
 		}
-		return this.#scanEarlierPins(older, undefined, found, remaining - 1, scope, requireCurrent);
+		return this.#scanEarlierPins(older, undefined, found, remaining - 1, authority, target);
 	}
 
 	#findContinuation(cursor: string | undefined): ReviewJournalContinuation | undefined {

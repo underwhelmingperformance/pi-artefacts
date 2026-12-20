@@ -1121,6 +1121,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 	test(`preserves row selection across panes and selected marker focus during Earlier in ${tuiMode} Pi`, async ({
 		page,
 	}) => {
+		await holdFrameGeometry(page);
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-selected-row-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -1193,7 +1194,20 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				expect(await markers.evaluate((item, previous) => item === previous, marker)).toBe(true);
 				expect(await row.evaluate((item, previous) => item === previous, selectedRow)).toBe(true);
 				expect(await page.evaluate(() => document.getSelection()?.toString())).toBe(selectedNote);
+				const root = page.locator("html");
+				await root.evaluate((node) => {
+					node.dataset["frameMessage"] = "hold-current";
+				});
+				await page.getByTitle("Limited source-derived preview", { exact: true }).evaluate((frame) => {
+					frame.style.width = `${frame.clientWidth - 20}px`;
+				});
+				await expect(root).toHaveAttribute("data-message-pending", "");
+				await expect(page.locator("#pin-markers")).toHaveCSS("opacity", "0");
+				await expect(markers).toBeFocused();
 				await markers.press("Enter");
+				await expect(locate).toBeFocused();
+				await root.evaluate(() => dispatchEvent(new Event("release-frame-message")));
+				await expect(page.locator("#pin-markers")).toHaveCSS("opacity", "1");
 				await expect(locate).toBeFocused();
 			} finally {
 				await Promise.all([selectedRow.dispose(), marker.dispose()]);
@@ -5854,6 +5868,161 @@ test("a long comment leaves the preview and source in view beside it", async ({ 
 	await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toBeInViewport({ ratio: 0.9 });
 	await page.getByRole("button", { name: "Exact source" }).click();
 	await expect(page.getByRole("region", { name: "Published source" })).toBeInViewport({ ratio: 0.9 });
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("collapsing earlier pins leaves the current comment and its marker usable", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-mixed-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await holdFrameGeometry(page);
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Pick element" }).click();
+	await pairPreview(page, terminal);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await addElementPin(page, frame, "Ferry times", "Check the new sailings.");
+	await page.locator("#comments > summary").click();
+	const selected = page.getByRole("list", { name: "Submitted annotations" });
+	const locate = selected.getByRole("button", { name: "Locate Ferry times" });
+	await expect(locate).toBeEnabled();
+	const disclosure = page.getByText("Earlier pins", { exact: true });
+	const arriving = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await page.route("**/comments", async (route) => {
+		if (!isEarlierRead(route.request())) {
+			await route.continue();
+			return;
+		}
+		const response = await route.fetch();
+		arriving.resolve();
+		await release.promise;
+		await route.fulfill({ response });
+	});
+	const root = page.locator("html");
+	let watch = "";
+	try {
+		await disclosure.press("Enter");
+		await arriving.promise;
+		await root.evaluate((node) => {
+			node.dataset["frameMessage"] = "hold";
+		});
+		await locate.press("Enter");
+		await expect(root).toHaveAttribute("data-message-pending", "");
+		await expect(locate).toBeFocused();
+		watch = (await root.getAttribute("data-message-watch")) ?? "";
+		assert.notEqual(watch, "");
+	} finally {
+		release.resolve();
+	}
+	const previous = page.locator("#earlier-pins").getByRole("button", { name: "Locate Ferry times" });
+	await expect(previous).toBeEnabled();
+	await expect(root).not.toHaveAttribute("data-message-watch", watch);
+	await root.evaluate(() => dispatchEvent(new Event("release-frame-message")));
+	const group = page.getByRole("button", { name: /Show 2 overlapping pin comments near Ferry times/u });
+	await expect(group).toBeFocused();
+	await previous.press("Enter");
+	await expect(group).toBeFocused();
+	await group.press("Enter");
+	await expect(locate).toBeFocused();
+	await disclosure.press("Enter");
+	await expect(page.locator("#pin-markers button")).toHaveCount(1);
+	await expect(selected.getByRole("listitem")).not.toHaveAttribute("data-marker-group");
+	await locate.press("Enter");
+	await expect(page.getByRole("button", { name: /^Show comment on Ferry times/u })).toBeFocused();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("keeps marker focus when earlier pins and an added comment arrive before the next measurement", async ({
+	page,
+}) => {
+	await page.setViewportSize({ width: 1360, height: 900 });
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-measurement-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await holdFrameGeometry(page);
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Pick element" }).click();
+	await pairPreview(page, terminal);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await addElementPin(page, frame, "New route", "Check this route.");
+	const summary = page.locator("#comments > summary");
+	await summary.click();
+	const locate = page.getByRole("button", { name: "Locate New route" });
+	await expect(locate).toBeEnabled();
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	const note = "Review the map.";
+	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(note);
+	const earlier = Promise.withResolvers<void>();
+	const added = Promise.withResolvers<void>();
+	const showEarlier = Promise.withResolvers<void>();
+	const showAdded = Promise.withResolvers<void>();
+	await page.route("**/comments", async (route) => {
+		const request = route.request();
+		const history = isEarlierRead(request);
+		if (!history && new URLSearchParams(request.postData() ?? "").get("action") !== "add") {
+			await route.continue();
+			return;
+		}
+		const response = await route.fetch();
+		(history ? earlier : added).resolve();
+		await (history ? showEarlier : showAdded).promise;
+		await route.fulfill({ response });
+	});
+	const root = page.locator("html");
+	const marker = page.getByRole("button", { name: /^Show comment on New route/u });
+	try {
+		await page.getByText("Earlier pins", { exact: true }).press("Enter");
+		await earlier.promise;
+		await page.getByRole("button", { name: "Add comment" }).click();
+		await added.promise;
+		await locate.press("Enter");
+		await expect(marker).toBeFocused();
+		await root.evaluate((node) => {
+			node.dataset["frameMessage"] = "hold";
+		});
+		showEarlier.resolve();
+		await expect(root).toHaveAttribute("data-message-pending", "");
+		await expect(summary).toBeFocused();
+	} finally {
+		showEarlier.resolve();
+		showAdded.resolve();
+	}
+	await expect(page.getByText(note, { exact: true })).toBeVisible();
+	await root.evaluate(() => dispatchEvent(new Event("release-frame-message")));
+	await expect(marker).toBeFocused();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("reopening earlier pins preserves the highlighted group of current comments", async ({ page }) => {
+	await page.setViewportSize({ width: 1360, height: 900 });
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-group-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Pick element" }).click();
+	await pairPreview(page, terminal);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await addElementPin(page, frame, "New route", "Check this route.");
+	await addElementPin(page, frame, "New route", "Include a scale.");
+	const summary = page.locator("#comments > summary");
+	await summary.click();
+	await page.getByText("Earlier pins", { exact: true }).press("Enter");
+	const earlier = page.locator("#earlier-pins").getByRole("button", { name: "Locate Ferry times" });
+	await expect(earlier).toBeEnabled();
+	await summary.press("Enter");
+	await expect(page.locator("#pin-markers button")).toHaveCount(2);
+	await page.getByRole("button", { name: /^Show 2 overlapping pin comments near New route/u }).press("Enter");
+	await expect(earlier).toBeEnabled();
+	await expect(page.locator("#submitted-annotations [data-marker-group]")).toHaveText([
+		/Include a scale/u,
+		/Check this route/u,
+	]);
 	await closeReview(page);
 	await terminal.quit();
 });

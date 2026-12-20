@@ -21,6 +21,7 @@ describe("commands from the preview shell", () => {
 		{ ...pick, kind: "pick-viewport", clip: "outside" },
 		locate,
 		{ ...envelope, kind: "watch", watch: 1, keys: ["target"] },
+		{ ...envelope, kind: "watch", watch: 1, keys: Array.from({ length: 20 }, (_, index) => String(index)) },
 		{ ...envelope, kind: "confirm-focus", request: 1, pick: 2, interaction: 3 },
 	])("accepts a complete $kind command", (input) => {
 		expect(frameCommand(input, route)).toStrictEqual(input);
@@ -36,6 +37,7 @@ describe("commands from the preview shell", () => {
 		{ ...pick, viewport: "100px" },
 		{ ...locate, y: 1.01 },
 		{ ...envelope, kind: "watch", watch: 1, keys: ["target", 0] },
+		{ ...envelope, kind: "watch", watch: 1, keys: Array.from({ length: 21 }, (_, index) => String(index)) },
 		{ ...envelope, kind: "confirm-focus", request: 1, pick: 2 },
 	])("rejects a mismatched or invalid command %j", (input) => {
 		expect(frameCommand(input, route)).toBeUndefined();

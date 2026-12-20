@@ -121,7 +121,8 @@ export function frameCommand(value: unknown, route: FrameRoute): (Envelope & Fra
 				: undefined;
 		}
 		case "watch": {
-			if (!serial(watch) || !Array.isArray(keys) || keys.length > commentPageSize) {
+			// The current comments and the expanded earlier pins each display one page.
+			if (!serial(watch) || !Array.isArray(keys) || keys.length > commentPageSize * 2) {
 				return undefined;
 			}
 			const checked: string[] = [];

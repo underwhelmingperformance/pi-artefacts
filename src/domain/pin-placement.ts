@@ -13,8 +13,10 @@ interface AnnotationTarget {
 	readonly bindingGeneration?: Generation;
 }
 
-interface PinDocument extends AnnotationTarget {
-	readonly pinTargets: ReadonlyMap<string, PinEvidence>;
+export type PinTargets = ReadonlyMap<string, PinEvidence>;
+
+export interface PinDocument extends AnnotationTarget {
+	readonly pinTargets: PinTargets;
 }
 
 type PinChoice =
@@ -26,7 +28,7 @@ type PinMatch =
 	| { readonly kind: "ambiguous"; readonly candidates: readonly string[]; readonly position: NormalisedElementPosition }
 	| { readonly kind: "unique"; readonly point: ElementPinPoint };
 
-interface PinPlacement extends Omit<AnnotationResolution, "status"> {
+export interface PinPlacement extends Omit<AnnotationResolution, "status"> {
 	readonly match:
 		| PinMatch
 		| { readonly kind: "confirmed"; readonly source: PinChoice["kind"]; readonly point: ElementPinPoint };
@@ -40,7 +42,7 @@ function resolutionScope(annotationId: AnnotationSnapshot["id"], target: Annotat
 	};
 }
 
-function matchPin(anchor: OriginalPinAnchor, targets: PinDocument["pinTargets"]): PinMatch {
+function matchPin(anchor: OriginalPinAnchor, targets: PinTargets): PinMatch {
 	const consistent: string[] = [];
 	const candidates: string[] = [];
 	for (const [nodeId, target] of targets) {

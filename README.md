@@ -860,11 +860,13 @@ comments in that group. Activate a marker to open its comment or show the corres
 does not change saved points.
 
 In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
-binding's checked history. Each shows its original version and text, without a marker or **Locate** button. **More
-earlier pins** continues to the next part, even if this part is empty. At the end, the same button becomes **Newest
-earlier pins**. The selected version's composer remains independent. **Earlier pins** is not available in exact source.
-If the rendition is unavailable, **Comment** still opens the whole-artefact composer in exact source. An open by version
-reference alone is read-only because it does not select a binding.
+binding's checked history. Each pin shows its original version and comment. When a single element matches the original
+evidence, the preview shows a marker and **Locate** takes you to that element. If several elements match or the evidence
+conflicts, the comment stays in the list without a marker. Collapsing **Earlier pins** removes only the earlier markers.
+**More earlier pins** continues to the next part, even if this part is empty. At the end, the same button becomes
+**Newest earlier pins**. The selected version's composer remains independent. **Earlier pins** is not available in exact
+source. If the rendition is unavailable, **Comment** still opens the whole-artefact composer in exact source. An open by
+version reference alone is read-only because it does not select a binding.
 
 On first use, enter the browser's pairing code in Pi and continue in the same tab. **Add comment** saves locally. It
 does not send feedback, change a private draft or start a model turn. **Close review** ends the paired review and leaves

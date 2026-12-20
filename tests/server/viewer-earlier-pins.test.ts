@@ -341,6 +341,24 @@ describe(decodeEarlierCapability, () => {
 });
 
 describe(decodeEarlierResult, () => {
+	it("admits an earlier pin only at a checked point in this preview", () => {
+		const point = { nodeId: "a".repeat(64), position: { x: 0, y: 1 } };
+		const pins = [{ ...pin, point }];
+		const reply = { kind: "earlier", pins };
+		expect(decodeEarlierResult(reply, 4, (value) => value.nodeId === point.nodeId)).toStrictEqual({
+			kind: "page",
+			pins,
+		});
+		expect(decodeEarlierResult(reply, 4, () => false)).toStrictEqual({ kind: "restart" });
+		expect(
+			decodeEarlierResult(
+				{ ...reply, pins: [{ ...pin, point: { ...point, position: { x: -1, y: 1 } } }] },
+				4,
+				() => true,
+			),
+		).toStrictEqual({ kind: "restart" });
+	});
+
 	it("constructs a checked page and keeps the checked cursor", () => {
 		expect(decodeEarlierResult({ kind: "earlier", pins: [{ ...pin, extra: "ignored" }], cursor }, 4)).toStrictEqual({
 			kind: "page",

@@ -208,7 +208,7 @@ button:disabled {
 	@apply my-2;
 }
 
-#submitted-annotations li[data-marker-group] {
+#comments li[data-marker-group] {
 	@apply ps-1.5;
 	border-inline-start: 3px solid var(--source-tag);
 }

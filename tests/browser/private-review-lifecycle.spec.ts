@@ -19,7 +19,7 @@ import {
 const launchPi = launchReviewTerminal.bind(undefined, new URL("private-review-form-terminal.ts", import.meta.url));
 
 for (const tuiMode of ["regular", "fullscreen"] as const) {
-	test(`shows only submitted earlier pins without Locate or markers in ${tuiMode} Pi`, async ({ page }) => {
+	test(`locates only unambiguous earlier pins on the new version in ${tuiMode} Pi`, async ({ page }) => {
 		const narrow = tuiMode === "fullscreen";
 		await page.setViewportSize(narrow ? { width: 390, height: 844 } : { width: 1360, height: 850 });
 		await page.emulateMedia({ colorScheme: narrow ? "dark" : "light", reducedMotion: "reduce" });
@@ -42,14 +42,27 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(pane.getByText(originalComment, { exact: true })).toHaveCount(0);
 		await pMap(
 			earlierNotes,
-			async ([, comment]) => {
+			async ([label, comment]) => {
 				const row = pane.getByRole("listitem").filter({ hasText: comment });
 				await expect(row.getByText("Original version 1", { exact: true })).toBeVisible();
 				await expect(row.getByText(comment, { exact: true })).toBeVisible();
+				if (["Ferry times", "Step-free access", "Read the harbour safety note"].includes(label)) {
+					await expect(row.getByRole("button", { name: `Locate ${label}` })).toBeVisible();
+					return;
+				}
 				await expect(row.getByRole("button", { includeHidden: true })).toHaveCount(0);
 			},
 			{ concurrency: 1 },
 		);
+		await expect(page.locator("#pin-markers button")).toHaveCount(3);
+		const locate = pane.getByRole("button", { name: "Locate Read the harbour safety note" });
+		await locate.press("Enter");
+		const marker = page.getByRole("button", { name: /^Show comment on Read the harbour safety note/u });
+		await expect(marker).toBeFocused();
+		await expect(marker).toBeInViewport();
+		await marker.press("Enter");
+		await expect(locate).toBeFocused();
+		await pane.getByText("Earlier pins", { exact: true }).press("Enter");
 		await expect(page.locator("#pin-markers button")).toHaveCount(0);
 		await expect(page.getByText("Version 2", { exact: true })).toBeVisible();
 		await expect(page.getByRole("region", { name: "Limited source-derived preview" })).toBeVisible();
