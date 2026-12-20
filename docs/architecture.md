@@ -19,7 +19,9 @@ This document describes the target design. The [roadmap] tracks implementation. 
   specific version. A separate placement records the result for each subsequent version. Moving a marker never changes
   the original evidence.
 - Feedback records exactly what the user chose to send and the destination at that moment. Only sent annotations appear
-  in the conversation. Retries reconcile delivery against Pi history before sending again.
+  in the conversation. Check delivery compares the selected batch with the live and saved session. A unique matching
+  message under the original parent proves delivery even after the user chooses another child of that parent. Pi can
+  only answer from a branch that includes the message.
 - Viewer owns browser connections, version retention and the trusted controls. Library owns browsing, search, usage and
   removal. Application data owns document revisions, access grants and backups. Export produces local files from a
   specific version.

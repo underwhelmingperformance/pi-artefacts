@@ -128,6 +128,20 @@ function plainComment(value: unknown, limit: number): value is string {
 	return text(value) && value.length <= limit && value.isWellFormed() && !/\p{Cc}/u.test(value.replaceAll("\n", ""));
 }
 
+function plainComments(value: unknown): readonly string[] | undefined {
+	if (!Array.isArray(value) || value.length > commentPageSize) {
+		return undefined;
+	}
+	const comments: string[] = [];
+	for (const comment of value) {
+		if (!plainComment(comment, 16_384)) {
+			return undefined;
+		}
+		comments.push(comment);
+	}
+	return comments;
+}
+
 export function decodeFeedbackReply(
 	value: unknown,
 ): Extract<Reply, { readonly kind: "feedback" | "error" }> | undefined {
@@ -151,6 +165,18 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 	const { kind, reason, ticket, code, capability, revision, cursor, saved, newest, canSend } = value;
 	if (kind === "error" && failure(reason)) {
 		return { kind, reason };
+	}
+	if (kind === "replies") {
+		const comments = plainComments(value["comments"]);
+		if (!comments) {
+			return undefined;
+		}
+		const fields = Object.keys(value).length;
+		if (fields === 2) {
+			return { kind, comments };
+		}
+		const next = parseIdentifier("reply", value["next"]);
+		return fields === 3 && next.ok && comments.length > 0 ? { kind, comments, next: next.value } : undefined;
 	}
 	if (kind === "checked" || kind === "closed") {
 		return { kind };

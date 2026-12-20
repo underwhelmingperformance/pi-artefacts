@@ -573,6 +573,7 @@ describe("staged checks", () => {
 			"src/browser/viewer-comment-revision.ts",
 			"src/browser/viewer-feedback.ts",
 			"src/browser/viewer-feedback-controls.ts",
+			"src/browser/viewer-replies.ts",
 			"src/browser/viewer-quote.ts",
 			"src/protocol/viewer-comments.ts",
 		].map((path) => ({

@@ -17,6 +17,12 @@ describe("viewer feedback forms", () => {
 	const batchId = "batch_12345678-1234-4234-8234-123456789abc";
 	const send = { action: "send", capability, operation, revision: "2", annotationIds: annotationId };
 	const check = { action: "check-send", capability, batchId };
+	const replies = { action: "replies", annotationId, capability };
+	const before = "reply_12345678-1234-8234-8234-123456789abc";
+
+	it.each([replies, { ...replies, before }])("accepts a request for replies %j", (fields) => {
+		expect(viewerCommentInput(new URLSearchParams(fields).toString())).toStrictEqual(fields);
+	});
 	const page = Array.from({ length: commentPageSize }, (_, index) =>
 		annotationId.replace("12345678", String(commentPageSize - index).padStart(8, "0")),
 	);
@@ -51,6 +57,10 @@ describe("viewer feedback forms", () => {
 		{ ...check, action: "retry-send" },
 		{ ...check, operation },
 		{ ...check, annotationIds: annotationId },
+		{ ...replies, annotationId: before },
+		{ ...replies, before: annotationId },
+		{ ...replies, batchId },
+		{ ...replies, before, operation },
 	])("rejects malformed feedback fields %j", (fields) => {
 		expect(viewerCommentInput(new URLSearchParams(fields).toString())).toBeUndefined();
 	});

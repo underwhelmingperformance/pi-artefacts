@@ -13,6 +13,7 @@ import type {
 	OperationReceipt,
 	Page,
 	ReadSnapshot,
+	ReplyReceipt,
 	Scope,
 } from "../api/types.ts";
 import { encodeWireReadSnapshot } from "../api/wire-read.ts";
@@ -25,6 +26,8 @@ import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import { PublicationConflictError, PublicationFailedError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
 import { ReferenceLimitError } from "../domain/retained-reference.ts";
+import { REVIEW_COMMENT_MAXIMUM_UNITS, ReviewConflictError } from "../domain/review-journal.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
 import {
 	AuthoringAdmissionError,
 	AuthoringCallCancelledError,
@@ -47,6 +50,8 @@ import {
 } from "./artefact-tool-schema.ts";
 import type { ArtefactToolOutput } from "./artefact-tool-schema.ts";
 import type { AuthoringClient, GalleryLaunchResult } from "./authoring-runtime.ts";
+import { PiFeedbackDeliveryError } from "./feedback-delivery.ts";
+import { ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import { resolveToolOperationKey } from "./tool-operation-identity.ts";
 import type { ToolOperationScope } from "./tool-operation-identity.ts";
 
@@ -76,6 +81,12 @@ export interface ArtefactToolAdmission {
 export interface ArtefactToolOptions {
 	/** The consumer supplies the client and the exact identity under which it was admitted. */
 	readonly resolve: (ctx: ReadonlyDeep<ExtensionToolContext>) => ArtefactToolAdmission;
+	readonly answer: (
+		ctx: ReadonlyDeep<ExtensionToolContext>,
+		operation: OperationKey,
+		input: Pick<ReplyReceipt, "batchId" | "annotationId" | "text">,
+		signal: Readonly<AbortSignal> | undefined,
+	) => Promise<ReplyReceipt>;
 	readonly onDiagnostic?: (error: Readonly<Error>) => void;
 }
 
@@ -117,6 +128,14 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 			...identity,
 		};
 	}
+	if (error instanceof ReviewSavedPointUnavailableError) {
+		return {
+			code: "unavailable",
+			message: "Pi could not verify the saved feedback destination.",
+			retryable: true,
+			...identity,
+		};
+	}
 	if (error instanceof HeadTextLimitError) {
 		return { code: "unavailable", message: error.message, retryable: false, ...identity };
 	}
@@ -135,7 +154,11 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 		error instanceof BindingCheckoutConflictError ||
 		error instanceof CopyAttachmentConflictError ||
 		error instanceof ReferenceAttachmentConflictError ||
-		error instanceof PublicationConflictError
+		error instanceof PublicationConflictError ||
+		error instanceof ReviewConflictError ||
+		(error instanceof PiFeedbackDeliveryError &&
+			error.stage === "observe" &&
+			error.cause instanceof InputValidationError)
 	) {
 		return {
 			code: "conflict",
@@ -268,7 +291,7 @@ function invalidAction(_input: never): never {
 
 async function invokeAuthoring(
 	client: Readonly<ArtefactToolClient>,
-	input: ReadonlyDeep<Exclude<ReturnType<typeof validateArtefactToolInput>, { action: "open" }>>,
+	input: ReadonlyDeep<Exclude<ReturnType<typeof validateArtefactToolInput>, { action: "open" | "answer" }>>,
 	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
 ): Promise<ClientSuccess> {
 	const options: CallOptions = mutation.signal === undefined ? {} : { signal: mutation.signal };
@@ -339,11 +362,12 @@ export function registerArtefactTool(
 		promptGuidelines: [
 			"Author artefacts as HTML with `index.html` at the root of the draft.",
 			"Use the draft directory from the tool result. Keep supporting files inside it and use relative paths in the HTML.",
-			"If a tool response is lost, inspect `bindings` and `operations` before repeating a mutation.",
+			"If a draft or publication response is lost, inspect `bindings` and `operations` before repeating a mutation.",
+			"Use `answer` with the batchId and annotationId from sent feedback and plain text. Reply on the receiving branch before publishing or checking out another version. Retry with the same operation_id and text before changing versions.",
 			"Use publish `app_data: true` to opt in to local application data. Omission preserves the previous head setting (off on first publish); false disables access without deleting records. Opt-in does not grant access.",
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
-		description: `Create, attach or check out HTML drafts in Pi. Publish drafts or UTF-8/base64 files. ${publicationGuidance} Read published content, open the exact publication source or browse a read-only gallery with target {kind:'gallery', scope:'session'|'workspace'|'global'}. Optional launch requests use the host opener when available. Gallery results never include the URL; if not launched, follow the instructions for the local /artefacts gallery command. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.`,
+		description: `Create, attach or check out HTML drafts in Pi. Publish drafts or UTF-8/base64 files. ${publicationGuidance} Use answer to reply to a comment with batchId, annotationId and text. Supply 1 to ${REVIEW_COMMENT_MAXIMUM_UNITS} UTF-16 code units of plain text. Only LF is allowed as a control character. Read published content, open the exact publication source or browse a read-only gallery with target {kind:'gallery', scope:'session'|'workspace'|'global'}. Optional launch requests use the host opener when available. Gallery results never include the URL; if not launched, follow the instructions for the local /artefacts gallery command. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.`,
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",
@@ -391,13 +415,20 @@ export function registerArtefactTool(
 					action === "attach" ||
 					action === "checkout" ||
 					action === "publish" ||
+					action === "answer" ||
 					action === "operation" ||
 					action === "reconcile"
 				) {
-					({ operationId: recovery.operationId } = resolveToolOperationKey(scope, {
+					const operation = resolveToolOperationKey(scope, {
 						toolCallId,
 						...(Object.hasOwn(input, "operation_id") ? { operation_id: input.operation_id } : {}),
-					}));
+					});
+					recovery.operationId = operation.operationId;
+					if (action === "answer") {
+						const { batchId, annotationId, text } = input;
+						const value = await options.answer(ctx, operation, { batchId, annotationId, text }, signal);
+						return successResult({ ...success, action, value }, toolCallId, scope);
+					}
 				}
 				const output = await invokeAuthoring(client, input, {
 					...(recovery.operationId === undefined ? {} : { operationId: recovery.operationId }),

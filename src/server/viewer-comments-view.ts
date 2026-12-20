@@ -60,6 +60,15 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 <div><button type="button" id="cancel-revision">Cancel</button>
 <button type="button" id="confirm-revision"></button></div>
 </dialog>
+<dialog id="comment-replies" aria-labelledby="reply-heading" aria-describedby="reply-status">
+<h2 id="reply-heading">Replies from Pi</h2>
+<blockquote dir="auto" tabindex="0"></blockquote>
+<p id="reply-status" role="status" tabindex="-1"></p>
+<ol aria-label="Pi replies" tabindex="0" hidden></ol>
+<div><button type="button" id="newest-replies">Newest replies</button>
+<button type="button" id="older-replies" hidden>Older replies</button>
+<button type="button" id="close-replies">Close</button></div>
+</dialog>
 <dialog id="send-comments" aria-labelledby="send-heading" aria-describedby="send-version send-status">
 <h2 id="send-heading"></h2>
 <p id="send-version"><bdi>${escapeSource(title)}</bdi> · Version ${version}</p>

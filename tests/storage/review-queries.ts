@@ -19,6 +19,8 @@ export function reviewQueries(
 				pinPlacements: (...args) => store.pinPlacements(...args),
 				savePinPlacement: (...args) => store.savePinPlacement(...args),
 				feedback: (...args) => store.feedback(...args),
+				reply: (...args) => store.reply(...args),
+				replies: (...args) => store.replies(...args),
 				freezeFeedback: (...args) => store.freezeFeedback(...args),
 				releaseFeedback: (...args) => store.releaseFeedback(...args),
 				deliverFeedback: (...args) => store.deliverFeedback(...args),

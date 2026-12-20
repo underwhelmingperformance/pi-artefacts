@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { SubmittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
+import { BindingCreateConflictError } from "../../src/domain/binding-create.ts";
 import { exactReviewMutationDigest } from "../../src/domain/exact-review-draft.ts";
 import type { ExactReviewDraftState } from "../../src/domain/exact-review-draft.ts";
 import type { FeedbackRecord, FeedbackSelection } from "../../src/domain/feedback.ts";
@@ -22,6 +23,7 @@ import {
 	reviewDigest,
 } from "../../src/domain/review-journal.ts";
 import type { ReviewCommit, ReviewHead } from "../../src/domain/review-journal.ts";
+import type { ReviewReply } from "../../src/domain/review-reply.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity } from "../../src/domain/storage-model.ts";
 import { STATIC_HTML_LIMITS } from "../../src/export/static-html-types.ts";
@@ -32,6 +34,7 @@ import type { SavedPinPlacement } from "../../src/storage/review-journals.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { reviewSchema, SqliteReviews } from "../../src/storage/sqlite-reviews.ts";
 import { allocation, binding, identity } from "../domain/storage-model-fixtures.ts";
+import { createProposal } from "./binding-create-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const documents = reviewDigest("documents");
@@ -171,6 +174,142 @@ function frozenPair(reviews: SqliteReviews) {
 function deliver(reviews: SqliteReviews, record: FeedbackRecord) {
 	return reviews.deliverFeedback(documents, record.selection.batchId, "entry");
 }
+
+function replyInput(selection: FeedbackSelection, annotation: ReviewCommit): ReviewReply {
+	return {
+		selection,
+		annotationId: annotation.operation.annotationId,
+		operation: { ...allocation.operation, operationId: newOperationId() },
+		text: "<b>Literal reply</b>\nSecond line",
+	};
+}
+
+function deliveredThread(store: SqlitePublications) {
+	const first = change(store.reviewHead(documents));
+	store.appendReview({ scopeId: documents, next: first }, () => {});
+	const second = change(store.reviewHead(documents));
+	store.appendReview({ scopeId: documents, next: second }, () => {});
+	const selection = send(2, [first, second]);
+	store.freezeFeedback(selection, () => {});
+	store.deliverFeedback({ scopeId: documents, batchId: selection.batchId, entryId: "entry" }, () => {});
+	return { first: replyInput(selection, first), second: replyInput(selection, second) };
+}
+
+describe("replies to sent comments", () => {
+	it("checks delivery and authority in the worker and returns the same receipt on retry", async () => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-replies-"));
+		const directory = await ManagedDirectory.admit(scratch.path);
+		const storage = decodeStorageIdentity(identity);
+		await using writer = await PublicationConnection.open(directory, storage);
+		await using reader = await PublicationConnection.open(directory, storage);
+		const next = change(await writer.reviewHead(documents));
+		await writer.appendReview({ scopeId: documents, next }, () => {});
+		const selection = send(1, [next]);
+		const input = replyInput(selection, next);
+		const { batchId, bindingId } = selection;
+		const { operation, annotationId, text } = input;
+		const observe = () => reader.replies(documents, annotationId, undefined, 1);
+		await writer.freezeFeedback(selection, () => {});
+		const pending = await reader.feedbackDestination(batchId);
+		await expect(writer.reply(input, () => {})).rejects.toStrictEqual(new ReviewConflictError("authority"));
+		await writer.deliverFeedback({ scopeId: documents, batchId, entryId: "entry" }, () => {});
+		const delivered = await reader.feedbackDestination(batchId);
+		const denied = new Error("Changed branch");
+		const deny = () => {
+			throw denied;
+		};
+		await expect(writer.reply(input, deny)).rejects.toBe(denied);
+		expect({ pending, delivered, afterDenial: await observe() }).toStrictEqual({
+			pending: undefined,
+			delivered: selection,
+			afterDenial: { items: [] },
+		});
+		const saved = await writer.reply(input, () => {});
+		const reply = parseIdentifier("reply", saved.replyId);
+		assert.ok(reply.ok);
+		const receipt = {
+			operationId: operation.operationId,
+			replyId: reply.value,
+			batchId,
+			bindingId,
+			annotationId,
+			text,
+		};
+		await expect(reader.reply(input, deny)).rejects.toBe(denied);
+		expect({ saved, retry: await reader.reply(input, () => {}), page: await observe() }).toStrictEqual({
+			saved: receipt,
+			retry: receipt,
+			page: { items: [receipt] },
+		});
+	});
+
+	it("restricts replies to the delivered selection, session and annotation", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
+		const { first } = deliveredThread(store);
+		const { selection, operation } = first;
+		const privateComment = change(store.reviewHead(documents));
+		store.appendReview({ scopeId: documents, next: privateComment }, () => {});
+		for (const difference of [
+			{ selection: { ...selection, leafId: "elsewhere" } },
+			{ selection: { ...selection, batchId: anotherBatch } },
+			{ selection: { ...selection, scopeId: draftScope } },
+			{ operation: { ...operation, sessionId: "other" } },
+			{ annotationId: privateComment.operation.annotationId },
+		]) {
+			expect(() => store.reply({ ...first, ...difference }, () => {})).toThrow(new ReviewConflictError("authority"));
+		}
+		expect(store.replies(documents, privateComment.operation.annotationId, undefined, 10)).toStrictEqual({ items: [] });
+	});
+
+	it("pages each thread newest first and rejects a cursor from another thread", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
+		const { first, second } = deliveredThread(store);
+		const oldest = store.reply(first, () => {});
+		const otherThread = store.reply(second, () => {});
+		const latest = store.reply({ ...first, operation: { ...first.operation, consumerId: "other" } }, () => {});
+		const reopened = new SqlitePublications(database, decodeStorageIdentity(identity));
+		const page = reopened.replies(documents, first.annotationId, undefined, 1);
+		expect({
+			page,
+			older: reopened.replies(documents, first.annotationId, page.next, 1),
+			other: reopened.replies(documents, second.annotationId, undefined, 10),
+			foreign: reopened.replies(draftScope, first.annotationId, undefined, 10),
+		}).toStrictEqual({
+			page: { items: [latest], next: latest.replyId },
+			older: { items: [oldest] },
+			other: { items: [otherThread] },
+			foreign: { items: [] },
+		});
+		expect(() => reopened.replies(documents, first.annotationId, otherThread.replyId, 1)).toThrow(InputValidationError);
+	});
+
+	it("rejects operation reuse across replies and authoring mutations in both directions", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
+		const { first, second } = deliveredThread(store);
+		const proposal = createProposal();
+		const input = { ...first, operation: proposal.operation };
+		const saved = store.reply(input, () => {});
+		expect(() => store.reserveCreate(proposal)).toThrow(new BindingCreateConflictError("operation"));
+		for (const difference of [{ text: "Changed" }, { annotationId: second.annotationId }]) {
+			expect(() => store.reply({ ...input, ...difference }, () => {})).toThrow(new ReviewConflictError("operation"));
+		}
+		const reserved = store.reserveCreate(createProposal());
+		expect(() => store.reply({ ...first, operation: reserved.operation }, () => {})).toThrow(
+			new ReviewConflictError("operation"),
+		);
+		expect(store.replies(documents, first.annotationId, undefined, 10)).toStrictEqual({ items: [saved] });
+	});
+
+	it.each(["", "bad\u0000text", "x".repeat(16_385)])("validates plain reply text (%#)", (text) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
+		const { first } = deliveredThread(store);
+		expect(() => store.reply({ ...first, text }, () => {})).toThrow(InputValidationError);
+	});
+});
 
 describe("review journals in SQLite", () => {
 	it("preserves an operation conflict even if the caller repeats the previous digest", async () => {

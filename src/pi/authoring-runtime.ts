@@ -73,6 +73,7 @@ import {
 	PUBLICATION_REFERENCE_TYPE,
 	readRegistryReference,
 } from "./registry-reference.ts";
+import { boundedReviewBranch, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import type { PiSavedPointIo } from "./saved-point-io.ts";
 import { PiTreeNavigation } from "./tree-navigation.ts";
 
@@ -246,7 +247,7 @@ export class PiAuthoringRuntime {
 		this.#appData = new PiAppData(
 			{
 				...commandHost,
-				admitAgentRead: this.#agentReadOrigin.bind(this),
+				admitAgentRead: this.#agentOperationOrigin.bind(this),
 				diagnose: (error) => this.#diagnose(error),
 			},
 			composition,
@@ -688,7 +689,28 @@ export class PiAuthoringRuntime {
 		return false;
 	}
 
-	#agentReadOrigin(
+	answer(ctx: PiRegistryContext, operation: OperationKey, input: unknown, toolSignal?: Readonly<AbortSignal>) {
+		if (!this.#review) {
+			throw new ReviewSavedPointUnavailableError();
+		}
+		const active = this.#agentOperationOrigin(ctx, boundedReviewBranch(ctx), toolSignal);
+		return this.#review.answer(
+			{
+				origin: active.origin,
+				projector: active.projector,
+				signal: active.cancellation,
+				requireOrigin: () => {
+					active.cancellation.throwIfAborted();
+					active.requireRecipient();
+					active.requireRegistry();
+				},
+			},
+			operation,
+			input,
+		);
+	}
+
+	#agentOperationOrigin(
 		ctx: PiRegistryContext,
 		granted: PiRegistryBranch,
 		toolSignal?: Readonly<AbortSignal>,

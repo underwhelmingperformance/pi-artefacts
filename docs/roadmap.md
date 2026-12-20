@@ -42,10 +42,10 @@ features. Each milestone can include several independently testable commits.
    selection. Show the original version with a return action. Match unique targets with consistent evidence. For
    ambiguous matches, dim the page around numbered candidates and allow keyboard confirmation or manual placement. Keep
    missing targets recoverable.
-9. **Send and reply** (in progress). Users can edit and delete private comments. Send shows the selected comments and
+9. **Send and reply** (implemented). Users can edit and delete private comments. Send shows the selected comments and
    their targets before adding them to the paired Pi conversation. Check delivery compares the live conversation and
-   saved session before marking a batch as sent or returning missing comments to private editing. Allow Pi to answer
-   shared comments and show the replies in the viewer.
+   saved session before marking a batch as sent or returning missing comments to private editing. Pi can answer a shared
+   comment on the receiving branch. The viewer displays replies in pages, newest first.
 10. **Interactive artefacts**. Support offline libraries and live updates. Preserve reading position and the last good
     preview on failure. Report diagnostics and capture light and dark screenshots at 1280×800 and 390×844.
 11. **Application documents**. Support local reads, edits, revision conflicts, backup and authorised deletion.

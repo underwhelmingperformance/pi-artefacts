@@ -17,6 +17,18 @@ const operationId = "operation_11800000-0000-8000-8000-000000000001";
 const bindingId = "binding_11800000-0000-8000-8000-000000000001";
 const artefactId = "artefact_11800000-0000-8000-8000-000000000001";
 const generation = "generation_11800000-0000-8000-8000-000000000001";
+const recipient = {
+	batchId: "batch_11800000-0000-8000-8000-000000000001",
+	annotationId: "annotation_11800000-0000-8000-8000-000000000001",
+};
+const answer = { action: "answer", ...recipient, text: "Done.\nThank you 😀" };
+const reply = {
+	operationId,
+	bindingId,
+	...recipient,
+	replyId: "reply_11800000-0000-8000-8000-000000000001",
+	text: answer.text,
+};
 const binding = {
 	id: bindingId,
 	artefactId,
@@ -118,6 +130,13 @@ describe("artefact tool portable schemas", () => {
 		>();
 	});
 
+	it("applies the UTF-16 limit to reply receipts even when the code point count fits", () => {
+		const value = { ...reply, text: "😀".repeat(8193) };
+		expect(() => {
+			validateArtefactToolOutput({ schemaVersion: 1, ok: true, action: "answer", value });
+		}).toThrow(InputValidationError);
+	});
+
 	it("rejects nested output proxies", () => {
 		const files = new Proxy(read.files, {});
 		expect(() => {
@@ -163,6 +182,8 @@ describe("artefact tool portable schemas", () => {
 		{ action: "attach", ref: { artefactId, version: 1 }, mode: "reference" },
 		{ action: "attach", ref: { artefactId, version: 1 }, mode: "copy", operation_id: operationId },
 		{ action: "checkout", bindingId, expectedBindingGeneration: generation, ref: { artefactId, version: 2 } },
+		answer,
+		{ ...answer, text: "😀".repeat(8192), operation_id: operationId },
 		{ action: "versions", artefactId },
 		{ action: "versions", artefactId, limit: 100, cursor: versionCursor },
 		{
@@ -210,6 +231,16 @@ describe("artefact tool portable schemas", () => {
 	});
 
 	it.each([
+		{ action: "answer", ...recipient },
+		{ ...answer, batchId: bindingId },
+		{ ...answer, annotationId: recipient.batchId },
+		{ ...answer, bindingId },
+		{ ...answer, replyId: reply.replyId },
+		{ ...answer, operation_id: "invalid" },
+		{ ...answer, text: "" },
+		{ ...answer, text: "a\rb" },
+		{ ...answer, text: "a\u009F" },
+		{ ...answer, text: "x".repeat(16_385) },
 		{ action: "versions" },
 		{ action: "versions", artefactId: "bad" },
 		{ action: "versions", artefactId, limit: 0 },
@@ -281,6 +312,7 @@ describe("artefact tool portable schemas", () => {
 	});
 
 	it.each([
+		{ schemaVersion: 1, ok: true, action: "answer", value: reply },
 		{ schemaVersion: 1, ok: true, action: "create", value: receipt },
 		{ schemaVersion: 1, ok: true, action: "attach", value: receipt },
 		{ schemaVersion: 1, ok: true, action: "checkout", value: receipt },
@@ -327,6 +359,9 @@ describe("artefact tool portable schemas", () => {
 	});
 
 	it.each([
+		{ schemaVersion: 1, ok: true, action: "answer", value: { ...reply, replyId: bindingId } },
+		{ schemaVersion: 1, ok: true, action: "answer", value: { ...reply, text: "\t" } },
+		{ schemaVersion: 1, ok: true, action: "answer", value: { ...reply, extra: true } },
 		{ schemaVersion: 1, ok: true, action: "create", value: { ...receipt, extra: true } },
 		{ schemaVersion: 1, ok: true, action: "bindings", value: { items: [{ ...binding, generation: "bad" }] } },
 		{

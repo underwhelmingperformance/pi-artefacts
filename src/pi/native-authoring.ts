@@ -225,6 +225,17 @@ export function registerNativePiAuthoring(
 	});
 	let admission: ArtefactToolAdmission | undefined = undefined;
 	registerArtefactTool(pi, {
+		answer(ctx, operation, input, signal) {
+			const runtime = lifecycle.current();
+			if (
+				!runtime ||
+				activeStore?.sessionId !== ctx.sessionManager.getSessionId() ||
+				operation.storageId !== activeStore.storageId
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.answer(ctx, operation, input, signal);
+		},
 		resolve(ctx) {
 			const runtime = lifecycle.current();
 			const sessionId = ctx.sessionManager.getSessionId();

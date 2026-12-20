@@ -3,7 +3,15 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { AnnotationId, BatchId, Generation, OperationId, VersionRef } from "../api/types.ts";
+import type {
+	AnnotationId,
+	BatchId,
+	Generation,
+	OperationId,
+	ReplyId,
+	ReplyReceipt,
+	VersionRef,
+} from "../api/types.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import type { SubmittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import { decodeExactReviewDraft, exactReviewMutationDigest } from "../domain/exact-review-draft.ts";
@@ -31,6 +39,8 @@ import type {
 	ReviewReceipt,
 	ReviewRevisionReceipt,
 } from "../domain/review-journal.ts";
+import { replyReceipt } from "../domain/review-reply.ts";
+import type { ReviewReply } from "../domain/review-reply.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import { errorCause } from "./errors.ts";
@@ -71,6 +81,16 @@ export interface ReviewJournalPosition {
 export interface ReviewSubmissionPage {
 	readonly entries: readonly ReviewCommitEntry[];
 	readonly position?: ReviewJournalPosition;
+}
+
+interface ReplyThread {
+	readonly commit: string;
+	readonly selection: FeedbackSelection;
+}
+
+export interface ReplyPage {
+	readonly items: readonly ReplyReceipt[];
+	readonly next?: ReplyId;
 }
 
 interface FeedbackStatus {
@@ -164,6 +184,21 @@ export const reviewSchema = `
 	CREATE TRIGGER IF NOT EXISTS preserve_feedback_content BEFORE UPDATE ON review_annotation
 	WHEN EXISTS (SELECT 1 FROM review_feedback_member WHERE commit_id = OLD.commit_id) BEGIN
 		SELECT RAISE(ABORT, 'Cannot change a selected annotation');
+	END;
+	CREATE TABLE IF NOT EXISTS review_reply (
+		sequence INTEGER PRIMARY KEY,
+		commit_id TEXT NOT NULL REFERENCES review_feedback_member(commit_id),
+		operation_key TEXT NOT NULL UNIQUE CHECK (octet_length(operation_key) = 64),
+		operation_id TEXT NOT NULL CHECK (octet_length(operation_id) <= 64),
+		reply_id TEXT NOT NULL UNIQUE CHECK (octet_length(reply_id) <= 64),
+		text TEXT NOT NULL CHECK (octet_length(text) BETWEEN 1 AND 65536)
+	) STRICT;
+	CREATE INDEX IF NOT EXISTS review_thread ON review_reply(commit_id, sequence);
+	CREATE TRIGGER IF NOT EXISTS preserve_reply BEFORE UPDATE ON review_reply BEGIN
+		SELECT RAISE(ABORT, 'Cannot change a reply');
+	END;
+	CREATE TRIGGER IF NOT EXISTS retain_reply BEFORE DELETE ON review_reply BEGIN
+		SELECT RAISE(ABORT, 'Cannot delete a reply');
 	END;
 	CREATE TABLE IF NOT EXISTS review_pin_placement (
 		target_scope TEXT NOT NULL,
@@ -602,6 +637,111 @@ export class SqliteReviews {
 		} catch (error) {
 			throw new StorageRecordError(batchId, errorCause(error));
 		}
+	}
+
+	feedbackDestination(batchId: BatchId): FeedbackSelection | undefined {
+		const record = this.#feedback(batchId);
+		return record?.entryId === undefined ? undefined : record.selection;
+	}
+
+	hasReply(key: string): boolean {
+		return this.#database.prepare("SELECT 1 FROM review_reply WHERE operation_key = ?").get(key) !== undefined;
+	}
+
+	#thread(scopeId: string, annotationId: AnnotationId): ReplyThread | undefined {
+		const row = this.#database
+			.prepare(`SELECT member.commit_id, member.batch_id FROM review_commit AS original
+				JOIN review_feedback_member AS member ON member.commit_id = original.id
+				WHERE original.scope = ? AND original.annotation_id = ? AND original.action = 'submit'`)
+			.get(reviewHash(scopeId), annotationId);
+		if (!row) {
+			return undefined;
+		}
+		const batch = parseIdentifier("batch", row["batch_id"]);
+		if (!batch.ok) {
+			throw new StorageRecordError(scopeId, new InputValidationError("Invalid feedback batch"));
+		}
+		const selection = this.feedbackDestination(batch.value);
+		if (!selection) {
+			return undefined;
+		}
+		if (selection.scopeId !== scopeId || !selection.annotationIds.includes(annotationId)) {
+			throw new StorageRecordError(scopeId, new InputValidationError("Invalid feedback membership"));
+		}
+		return { commit: reviewHash(row["commit_id"]), selection };
+	}
+
+	reply({ selection, annotationId, operation, text }: ReviewReply, key: string): ReplyReceipt {
+		const thread = this.#thread(selection.scopeId, annotationId);
+		if (!thread || operation.sessionId !== selection.sessionId || !isDeepStrictEqual(thread.selection, selection)) {
+			throw new ReviewConflictError("authority");
+		}
+		const receipt = replyReceipt(selection, annotationId, key, operation.operationId, text);
+		const existing = this.#database
+			.prepare("SELECT commit_id, reply_id, operation_id, text FROM review_reply WHERE operation_key = ?")
+			.get(key);
+		if (existing) {
+			if (
+				existing["commit_id"] !== thread.commit ||
+				existing["reply_id"] !== receipt.replyId ||
+				existing["operation_id"] !== operation.operationId ||
+				existing["text"] !== text
+			) {
+				throw new ReviewConflictError("operation");
+			}
+			return receipt;
+		}
+		this.#database
+			.prepare(
+				"INSERT INTO review_reply(commit_id, operation_key, operation_id, reply_id, text) VALUES (?, ?, ?, ?, ?)",
+			)
+			.run(thread.commit, key, operation.operationId, receipt.replyId, text);
+		return receipt;
+	}
+
+	#replyRows(commit: string, before: ReplyId | undefined, limit: number) {
+		const query = "SELECT operation_key, operation_id, reply_id, text FROM review_reply WHERE commit_id = ?";
+		const order = "ORDER BY sequence DESC LIMIT ?";
+		if (before === undefined) {
+			return this.#database.prepare(`${query} ${order}`).all(commit, limit);
+		}
+		if (
+			!parseIdentifier("reply", before).ok ||
+			!this.#database.prepare("SELECT 1 FROM review_reply WHERE commit_id = ? AND reply_id = ?").get(commit, before)
+		) {
+			throw new InputValidationError("Invalid reply cursor");
+		}
+		return this.#database
+			.prepare(`${query} AND sequence < (SELECT sequence FROM review_reply WHERE reply_id = ?) ${order}`)
+			.all(commit, before, limit);
+	}
+
+	replies(scopeId: string, annotationId: AnnotationId, before: ReplyId | undefined, limit: number): ReplyPage {
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !parseIdentifier("annotation", annotationId).ok) {
+			throw new InputValidationError("Invalid reply page");
+		}
+		const thread = this.#thread(scopeId, annotationId);
+		if (!thread && before === undefined) {
+			return { items: [] };
+		}
+		if (!thread) {
+			throw new InputValidationError("Invalid reply cursor");
+		}
+		const { selection, commit } = thread;
+		const rows = this.#replyRows(commit, before, limit + 1);
+		const items = rows.slice(0, limit).map((row) => {
+			try {
+				const receipt = replyReceipt(selection, annotationId, row["operation_key"], row["operation_id"], row["text"]);
+				if (receipt.replyId !== row["reply_id"]) {
+					throw new InputValidationError("Invalid reply identity");
+				}
+				return receipt;
+			} catch (error) {
+				throw new StorageRecordError(commit, errorCause(error));
+			}
+		});
+		const last = items.at(-1);
+		return rows.length > limit && last ? { items, next: last.replyId } : { items };
 	}
 
 	freezeFeedback(input: FeedbackSelection): FeedbackRecord {

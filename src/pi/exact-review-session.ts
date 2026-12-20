@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
-import type { Generation, VersionRef } from "../api/types.ts";
+import type { AnnotationId, ReplyId, ReplyReceipt, Generation, VersionRef } from "../api/types.ts";
 import { exactReviewDraftScope, exactReviewMutation } from "../domain/exact-review-draft.ts";
 import type {
 	DraftRequestAuthority,
@@ -12,6 +12,7 @@ import type { PinTargets } from "../domain/pin-placement.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { ReviewConflictError, reviewDigest } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
 import type { FeedbackObservation, FeedbackResult } from "../service/annotation-feedback.ts";
 import { DocumentAnnotations } from "../service/document-annotations.ts";
 import type {
@@ -26,6 +27,7 @@ import type { LockScope } from "../storage/kernel-lock.ts";
 import { checkedPublishedReference } from "../storage/retained-reference-metadata.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
 import type { ReviewJournals } from "../storage/review-journals.ts";
+import type { ReplyPage } from "../storage/sqlite-reviews.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import type { PiFeedbackDelivery } from "./feedback-delivery.ts";
 import { feedbackTarget } from "./feedback-message.ts";
@@ -309,6 +311,46 @@ export class ExactReviewSession {
 
 	reviseDocument(input: unknown, access: DraftRequestAuthority): Promise<ReviewReceipt> {
 		return this.#writeDocument(access, (annotations, authority) => annotations.revise(input, authority));
+	}
+
+	answer(
+		operation: OperationKey,
+		input: Pick<ReplyReceipt, "batchId" | "annotationId" | "text">,
+	): Promise<ReplyReceipt> {
+		const delivery = this.#authority.feedback;
+		if (!delivery) {
+			return Promise.reject(new ReviewConflictError("authority"));
+		}
+		const annotations = this.#selectedAnnotations();
+		const access = { signal: this.signal, requireCurrent: this.#authority.requireOrigin };
+		return this.#root.run(
+			(scope) =>
+				annotations.answer(operation, input, this.#annotationAuthority(scope, this.signal, access), (record) => {
+					const evidence = feedbackProof(this.#proof, record, delivery, feedbackTarget(record));
+					if (evidence.kind !== "confirmed" || evidence.entryId !== record.entryId) {
+						throw new ReviewConflictError("authority");
+					}
+				}),
+			this.signal,
+		);
+	}
+
+	async replies(
+		annotationId: AnnotationId,
+		before: ReplyId | undefined,
+		limit: number,
+		access: DraftRequestAuthority,
+		present: (page: ReplyPage) => undefined,
+	): Promise<ReplyPage> {
+		const annotations = this.#selectedAnnotations();
+		const signal = AbortSignal.any([this.signal, access.signal]);
+		const page = await this.#root.run(
+			(scope) =>
+				annotations.replies(annotationId, before, limit, this.#annotationAuthority(scope, signal, access), present),
+			signal,
+		);
+		this.requireDelivery(access);
+		return page;
 	}
 
 	feedback(input: unknown, access: DraftRequestAuthority): Promise<FeedbackResult> {

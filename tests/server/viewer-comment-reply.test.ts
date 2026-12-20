@@ -6,6 +6,7 @@ import {
 	decodeEarlierDraftReply,
 	decodeFeedbackReply,
 } from "../../src/browser/viewer-comment-reply.ts";
+import { commentPageSize } from "../../src/protocol/viewer-comments.ts";
 
 const point = { nodeId: "a".repeat(64), position: { x: 0.25, y: 0.75 } };
 const pin = {
@@ -42,6 +43,30 @@ const page = {
 const batchId = "batch_12345678-1234-4234-8234-123456789abc";
 
 describe(decodeCommentReply, () => {
+	const next = "reply_12345678-1234-8234-8234-123456789abc";
+	const texts = Array.from({ length: commentPageSize }, (_, index) => String(index));
+
+	it.each([{ comments: [] }, { comments: ["<p>🌍</p>\n"] }, { comments: texts, next }])(
+		"accepts literal replies and their continuation %j",
+		(fields) => {
+			const reply = { kind: "replies", ...fields };
+			expect(decodeCommentReply(reply)).toStrictEqual(reply);
+		},
+	);
+
+	it.each([
+		{ comments: texts, next: page.operation },
+		{ comments: [], next },
+		{ comments: texts, batchId },
+		{ comments: [...texts, "extra"] },
+		{ comments: [""] },
+		{ comments: ["\u001B"] },
+		{ comments: ["x".repeat(16_385)] },
+		{ comments: [{ text: "private" }] },
+	])("rejects malformed replies %#", (fields) => {
+		expect(decodeCommentReply({ kind: "replies", ...fields })).toBeUndefined();
+	});
+
 	it.each(["pending", "sent"])("keeps the %s batch on each selected row", (status) => {
 		const comments = page.comments.map((row) => ({ ...row, feedback: { batchId, status } }));
 		const reply = { ...page, comments };

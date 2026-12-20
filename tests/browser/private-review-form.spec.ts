@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import type { Page, Route } from "@playwright/test";
 
+import { commentPageSize } from "../../src/protocol/viewer-comments.ts";
 import { closeReview, isCommentAction, openPreview, pairPreview, routeNextComment } from "./private-review-fixture.ts";
 import { addElementPin, holdRenditionLoad, launchPi, smoke, submitComment } from "./private-review-form-fixture.ts";
 
@@ -56,6 +57,67 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem").first();
 	await expect(row).toContainText("Sent");
 	await expect(row.getByRole("button", { name: "Edit comment" })).toHaveCount(0);
+	const replies = row.getByRole("button", { name: "Replies" });
+	await replies.click();
+	const thread = page.getByRole("dialog", { name: "Replies from Pi" });
+	await expect(thread).toContainText("Comment 20");
+	await expect(thread).toContainText("No replies yet.");
+	await expect(thread.getByRole("button", { name: "Newest replies" })).toBeFocused();
+	await page.keyboard.press("Escape");
+	await expect(thread).toBeHidden();
+	await expect(replies).toBeFocused();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("pages through literal Pi replies to a sent comment in newest-first order", smoke, async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-replies-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	const comments = page.getByText("Comments", { exact: true });
+	await comments.click();
+	await pairPreview(page, terminal);
+	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
+	await page.getByRole("button", { name: "Send selected" }).click();
+	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
+	await comments.click();
+	await pairPreview(page, terminal);
+
+	const next = "reply_12345678-1234-8234-8234-123456789abc";
+	const oldest = ["<em>Second reply</em> & details", "First reply"];
+	const total = commentPageSize + oldest.length;
+	const newest = Array.from({ length: commentPageSize }, (_, index) => `Reply ${total - index}`);
+	await routeNextComment(
+		page,
+		"replies",
+		async (route) => {
+			const before = new URLSearchParams(route.request().postData() ?? "").get("before");
+			if (before === null) {
+				await route.fulfill({ json: { kind: "replies", comments: newest, next } });
+				return;
+			}
+			expect(before).toBe(next);
+			await route.fulfill({ json: { kind: "replies", comments: oldest } });
+		},
+		3,
+	);
+	await page.getByRole("button", { name: "Replies", exact: true }).click();
+	const thread = page.getByRole("dialog", { name: "Replies from Pi" });
+	await expect(thread.locator("blockquote")).toHaveText("Comment 20");
+	const items = thread.getByRole("listitem");
+	await expect(items).toHaveText(newest);
+	const older = thread.getByRole("button", { name: "Older replies" });
+	await older.click();
+	await expect(items).toHaveText(oldest);
+	await expect(items.locator("em")).toHaveCount(0);
+	await expect(older).toBeHidden();
+	await thread.getByRole("button", { name: "Newest replies" }).click();
+	await expect(items).toHaveText(newest);
+	await expect(older).toBeVisible();
+	await page.keyboard.press("Escape");
 	await closeReview(page);
 	await terminal.quit();
 });

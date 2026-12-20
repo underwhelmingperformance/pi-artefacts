@@ -104,6 +104,7 @@ export class ReviewConflictError extends Error {
 }
 
 export const REVIEW_RECORD_MAXIMUM_BYTES = 131_072;
+export const REVIEW_COMMENT_MAXIMUM_UNITS = 16_384;
 
 function identifier<Kind extends keyof IdentifierTypes>(kind: Kind, value: unknown): IdentifierTypes[Kind] {
 	const result = parseIdentifier(kind, value);
@@ -147,7 +148,7 @@ function reviewComment(value: unknown): string {
 	if (
 		typeof value !== "string" ||
 		value.length === 0 ||
-		value.length > 16_384 ||
+		value.length > REVIEW_COMMENT_MAXIMUM_UNITS ||
 		!value.isWellFormed() ||
 		Buffer.byteLength(value, "utf8") > 65_536
 	) {

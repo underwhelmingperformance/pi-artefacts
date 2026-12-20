@@ -157,6 +157,19 @@ export function viewerCommentInput(body: string): Input | undefined {
 	if (capability === undefined || !token.test(capability)) {
 		return undefined;
 	}
+	if (action === "replies") {
+		const id = parseIdentifier("annotation", fields.get("annotationId"));
+		if (!id.ok) {
+			return undefined;
+		}
+		if (fields.size === 3) {
+			return { action, capability, annotationId: id.value };
+		}
+		const before = parseIdentifier("reply", fields.get("before"));
+		return fields.size === 4 && before.ok
+			? { action, capability, annotationId: id.value, before: before.value }
+			: undefined;
+	}
 	if (action === "check-send") {
 		const batch = parseIdentifier("batch", fields.get("batchId"));
 		return fields.size === 3 && batch.ok ? { action, capability, batchId: batch.value } : undefined;

@@ -8,7 +8,7 @@ import type { AgentSession, AgentSessionEvent, ToolCallEvent } from "@earendil-w
 import type { ReadonlyDeep } from "type-fest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { newOperationId } from "../../src/api/identifiers.ts";
+import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type {
 	ArtefactSummary,
 	BindingReceipt,
@@ -23,12 +23,15 @@ import { DraftDirectoryLimitError } from "../../src/domain/draft.ts";
 import { dataFields, InputValidationError } from "../../src/domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-files.ts";
 import { ReferenceLimitError } from "../../src/domain/retained-reference.ts";
+import { ReviewConflictError } from "../../src/domain/review-journal.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
 import { registerArtefactTool, ArtefactToolOutputError } from "../../src/pi/artefact-tool.ts";
+import type { ArtefactToolOptions } from "../../src/pi/artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import type { AuthoringClient, GalleryLaunchResult, PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE } from "../../src/pi/registry-reference.ts";
+import { ReviewSavedPointUnavailableError } from "../../src/pi/review-saved-points.ts";
 import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
 import { startNodeGallery, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
 import {
@@ -69,6 +72,11 @@ type Call = Pick<Extract<Assistant["content"][number], { type: "toolCall" }>, "i
 const hosts: Host[] = [];
 const cleanups: (() => Promise<void>)[] = [];
 const explicitId = "operation_11800000-0000-8000-8000-000000000001";
+const answerRequest = {
+	batchId: "batch_11800000-0000-8000-8000-000000000001",
+	annotationId: "annotation_11800000-0000-8000-8000-000000000001",
+	text: "Done.\nThanks!",
+};
 const createInput = { action: "create", format: "html", title: "Tool draft", description: "Editable HTML" };
 const cancellableCallCases = [
 	{ action: "bindings", input: { action: "bindings" }, operationId: undefined },
@@ -168,6 +176,7 @@ function observedOutput(event: Readonly<Extract<AgentSessionEvent, { type: "tool
 
 async function fixture(
 	options: {
+		readonly answer?: ArtefactToolOptions["answer"];
 		readonly hook?: (event: ReadonlyDeep<ToolCallEvent>) => void;
 		readonly client?: (client: Readonly<AuthoringClient>) => AuthoringClient;
 		readonly diagnostic?: () => void;
@@ -197,6 +206,11 @@ async function fixture(
 			},
 		});
 		registerArtefactTool(pi, {
+			answer:
+				options.answer ??
+				(() => {
+					throw new Error("Unexpected feedback answer");
+				}),
 			resolve: (ctx) => {
 				const runtime = lifecycle.current();
 				const { root } = state;
@@ -1090,6 +1104,82 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		});
 		expect(signature.get("text")).toMatch(/artefact[\s\S]*publish[\s\S]*schemaVersion/u);
 		expect(signature.get("text")).toMatch(/200 files[\s\S]*16 MiB/u);
+	});
+
+	it.each([{}, { operation_id: explicitId }])(
+		"answers a feedback item with the scoped operation key %#",
+		async (identity) => {
+			const binding = parseIdentifier("binding", "binding_11800000-0000-8000-8000-000000000001");
+			const reply = parseIdentifier("reply", "reply_11800000-0000-8000-8000-000000000001");
+			assert.ok(binding.ok);
+			assert.ok(reply.ok);
+			const toolCallId = "feedback-answer";
+			const requests: unknown[] = [];
+			const value = await fixture({
+				answer: (ctx, operation, request, signal) => {
+					requests.push({ sessionId: ctx.sessionManager.getSessionId(), operation, request, aborted: signal?.aborted });
+					return Promise.resolve({
+						operationId: operation.operationId,
+						bindingId: binding.value,
+						replyId: reply.value,
+						...request,
+					});
+				},
+			});
+			const output = await value.dispatch({
+				id: toolCallId,
+				name: "artefact",
+				arguments: { action: "answer", ...answerRequest, ...identity },
+			});
+			const scope = value.scope();
+			const operation = resolveToolOperationKey(scope, { toolCallId, ...identity });
+			expect(requests).toStrictEqual([
+				{ sessionId: scope.sessionId, operation, request: answerRequest, aborted: false },
+			]);
+			const result = success("answer", {
+				operationId: operation.operationId,
+				bindingId: binding.value,
+				replyId: reply.value,
+				...answerRequest,
+			});
+			expect(output).toStrictEqual({
+				toolCallId,
+				toolName: "artefact",
+				isError: false,
+				result: {
+					content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
+					structuredContent: result,
+					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope, result },
+				},
+			});
+		},
+	);
+
+	it.each([
+		{
+			error: new ReviewConflictError("authority"),
+			result: failure("conflict", "Artefact operation conflicts with current state.", false, explicitId),
+		},
+		{
+			error: new ReviewSavedPointUnavailableError(),
+			result: failure("unavailable", "Pi could not verify the saved feedback destination.", true, explicitId),
+		},
+	])("reports a rejected feedback answer with its operation ID %#", async ({ error, result }) => {
+		const value = await fixture({ answer: () => Promise.reject(error) });
+		const output = await value.dispatch({
+			id: "rejected-answer",
+			name: "artefact",
+			arguments: { action: "answer", ...answerRequest, operation_id: explicitId },
+		});
+		expect({
+			isError: output.isError,
+			result: output.result.structuredContent,
+			diagnostics: value.diagnostics,
+		}).toStrictEqual({
+			isError: true,
+			result,
+			diagnostics: [error],
+		});
 	});
 
 	it("closes an exact preview and releases its pin if Pi cannot return its receipt", async () => {
@@ -2331,6 +2421,8 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 	});
 
 	it.each([
+		{ action: "answer", ...answerRequest, text: "😀".repeat(8193) },
+		{ action: "answer", ...answerRequest, bindingId: "binding_11800000-0000-8000-8000-000000000001" },
 		{ action: "versions", artefactId: "bad" },
 		{ action: "versions", artefactId: "artefact_11800000-0000-8000-8000-000000000099", operation_id: explicitId },
 		{ action: "publish" },

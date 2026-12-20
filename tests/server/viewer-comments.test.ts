@@ -12,6 +12,7 @@ import { reviewAnnotationId, ReviewConflictError, reviewDigest } from "../../src
 import { transformReviewRendition } from "../../src/export/static-html.ts";
 import type { ReviewContent } from "../../src/export/static-html.ts";
 import { ExactReviewSession } from "../../src/pi/exact-review-session.ts";
+import { commentPageSize } from "../../src/protocol/viewer-comments.ts";
 import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
 import { listenNodeLocalApproval } from "../../src/server/node-local-approval.ts";
 import { PrivateReviewFormError } from "../../src/server/private-review-form.ts";
@@ -25,6 +26,7 @@ import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../.
 import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
 import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts";
+import type { ReplyPage } from "../../src/storage/sqlite-reviews.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation, binding } from "../domain/storage-model-fixtures.ts";
 import { elements } from "../render/fixtures.ts";
@@ -204,6 +206,7 @@ function fixture(
 	const earlierDraft = vi.fn<Session["earlierDraft"]>();
 	const mutateDraft = vi.fn<Session["mutate"]>();
 	const feedback = vi.fn<Session["feedback"]>();
+	const replies = vi.fn<Session["replies"]>();
 	const recipient = { canSend: false };
 	const replay = vi.fn<Session["replayDocument"]>();
 	const read = vi.fn<Session["documentAnnotations"]>(async (_input, authority, present) => {
@@ -243,6 +246,7 @@ function fixture(
 					withAnnotationPairingBinding: pairingBinding,
 					documentAnnotations: read,
 					feedback,
+					replies,
 					...(annotations === undefined ? {} : { earlierDocumentPins: annotations }),
 					replayDocument: replay,
 					reviseDocument: vi.fn<Session["reviseDocument"]>(),
@@ -303,6 +307,7 @@ function fixture(
 		mutateDraft,
 		recipient,
 		feedback,
+		replies,
 		replay,
 		submit,
 		requireDelivery,
@@ -532,6 +537,20 @@ function blockedAdmission() {
 	return { review, responses, opening: opening.promise, cancelled: cancelled.promise, release: release.resolve };
 }
 
+function replyId() {
+	const id = parseIdentifier("reply", "reply_12345678-1234-8234-8234-123456789abc");
+	assert.ok(id.ok);
+	return id.value;
+}
+
+function replyPage(page: ReplyPage): Session["replies"] {
+	return (_id, _before, _limit, authority, present) => {
+		authority.requireCurrent();
+		present(page);
+		return Promise.resolve(page);
+	};
+}
+
 describe("viewer feedback", () => {
 	const first = reviewAnnotationId("fixture", operation);
 	const second = reviewAnnotationId("fixture", nextOperation);
@@ -595,6 +614,99 @@ describe("viewer feedback", () => {
 			await review.viewer.close();
 		}
 	});
+
+	const thread = { action: "replies", capability, annotationId: delivered };
+	const receipt = {
+		bindingId: binding.id,
+		batchId: sent.batchId,
+		annotationId: delivered,
+		operationId: operation,
+		replyId: replyId(),
+		text: "<p>Reply</p>\n",
+	};
+
+	it("returns only the reply text and continuation for a sent comment on the delivered page", async () => {
+		const review = feedbackReview();
+		try {
+			review.recipient.canSend = false;
+			await review.pair();
+			review.replies
+				.mockImplementationOnce(replyPage({ items: [receipt], next: receipt.replyId }))
+				.mockImplementationOnce(replyPage({ items: [] }));
+			expect({
+				private: await review.post({ ...thread, annotationId: first }),
+				pending: await review.post({ ...thread, annotationId: reserved }),
+				unseen: await review.post({ ...thread, annotationId: reviewAnnotationId("other", operation) }),
+				unpaired: await review.post({ ...thread, capability: replacementCapability }),
+				newest: await review.post(thread),
+				older: await review.post({ ...thread, before: receipt.replyId }),
+				requests: review.replies.mock.calls.map(([annotationId, before, limit]) => ({ annotationId, before, limit })),
+			}).toStrictEqual({
+				private: stale,
+				pending: stale,
+				unseen: stale,
+				unpaired: unavailable,
+				newest: { kind: "replies", comments: [receipt.text], next: receipt.replyId },
+				older: { kind: "replies", comments: [] },
+				requests: [
+					{ annotationId: delivered, before: undefined, limit: commentPageSize },
+					{ annotationId: delivered, before: receipt.replyId, limit: commentPageSize },
+				],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("changes the readable threads only when a new comment page reaches the viewer", async () => {
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const review = feedbackReview(deliver);
+		try {
+			await review.pair();
+			review.read.mockImplementation((_input, _authority, present) => {
+				const page = { items: [], revision: 4 };
+				present(page);
+				return Promise.resolve(page);
+			});
+			review.replies.mockImplementation(replyPage({ items: [receipt] }));
+			const read = { action: "read", capability, cursor: "older" };
+			deliver.mockResolvedValueOnce(false);
+			await review.post(read);
+			const lost = await review.post(thread);
+			await review.post(read);
+			expect({ lost, replaced: await review.post(thread) }).toStrictEqual({
+				lost: { kind: "replies", comments: [receipt.text] },
+				replaced: stale,
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it("withholds replies if the binding changes before delivery", async () => {
+		const review = feedbackReview();
+		try {
+			await review.pair();
+			review.replies.mockRejectedValueOnce(new ReviewConflictError("binding"));
+			await expect(review.post(thread)).resolves.toStrictEqual({ kind: "error", reason: "binding-changed" });
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
+	it.each([{ annotationId: reserved }, { batchId: pending.batchId }])(
+		"withholds replies for a different thread %j",
+		async (change) => {
+			const review = feedbackReview();
+			try {
+				await review.pair();
+				review.replies.mockImplementation(replyPage({ items: [{ ...receipt, ...change }] }));
+				await expect(review.post(thread)).resolves.toStrictEqual(stale);
+			} finally {
+				await review.viewer.close();
+			}
+		},
+	);
 
 	it("refuses a different selection or mutation for the same stale Send", async () => {
 		const review = feedbackReview();

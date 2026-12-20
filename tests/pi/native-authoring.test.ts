@@ -26,6 +26,7 @@ import { handoffDesktopUrl } from "../../src/pi/desktop-url-handoff.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
+import { nativeReviewCommands } from "../../src/pi/private-review-commands.ts";
 import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
 import { InertPreviewError } from "../../src/server/inert-preview.ts";
@@ -466,6 +467,88 @@ function viewerConfirmation(label: string) {
 describe("native Pi authoring", () => {
 	afterEach(closeNativePiFixtures);
 
+	it("records a Pi tool reply only on the shared comment and replays the same receipt", async () => {
+		const { host, unsubscribe } = await fixture({
+			persistent: true,
+			composition: { nativeReview: { pointIo: nodePiSavedPointIo } },
+		});
+		const { session } = host.runtime;
+		session.sessionManager.appendMessage({ role: "user", content: "Review the tracker", timestamp: 1 });
+		const { binding, version } = await publishForInspection(host);
+		const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref };
+		const openReview = () =>
+			nativeReviewCommands(host.active()).admit(session.extensionRunner.createCommandContext(), selection);
+		const authority = { signal: new AbortController().signal, requireCurrent: () => {} };
+		const review = await openReview();
+		const { annotationId } = await review.submitDocument(
+			{ operationId: newOperationId(), expectedRevision: 0, userComment: "Change the title." },
+			authority,
+		);
+		assert.ok(annotationId);
+		const originalLeaf = session.sessionManager.getLeafId();
+		assert.ok(originalLeaf !== null);
+		const batchId = "batch_11111111-1111-4111-8111-111111111111";
+		await expect(
+			review.feedback({ action: "send", batchId, annotationIds: [annotationId], expectedRevision: 1 }, authority),
+		).resolves.toStrictEqual({ status: "sent" });
+		const operationId = newOperationId();
+		const input = {
+			action: "answer",
+			batchId,
+			annotationId,
+			text: "The heading now matches the title.",
+			operation_id: operationId,
+		};
+		const answer = (id: string, request = input) =>
+			invokeTool(
+				session,
+				(stream) => {
+					const previous = session.agent.streamFunction;
+					session.agent.streamFunction = stream;
+					return () => {
+						session.agent.streamFunction = previous;
+					};
+				},
+				id,
+				request,
+			);
+		const initial = await answer("answer-1");
+		expect(initial.map((item) => item.isError)).toStrictEqual([false]);
+		const repeated = await answer("answer-2");
+		await session.navigateTree(originalLeaf);
+		const siblingId = newOperationId();
+		const sibling = await answer("answer-3", { ...input, operation_id: siblingId, text: "On another branch" });
+		expect(sibling).toStrictEqual([
+			{
+				isError: true,
+				structuredContent: {
+					schemaVersion: 1,
+					ok: false,
+					error: {
+						code: "conflict",
+						message: "Artefact operation conflicts with current state.",
+						retryable: false,
+						operationId: siblingId,
+					},
+				},
+			},
+		]);
+		const reopened = await openReview();
+		const page = await reopened.replies(annotationId, undefined, 10, authority, () => {});
+		const replyId = page.items[0]?.replyId;
+		assert.ok(replyId);
+		const receipt = { replyId, bindingId: binding.id, batchId, annotationId, text: input.text, operationId };
+		const outcome = [
+			{ isError: false, structuredContent: { schemaVersion: 1, ok: true, action: "answer", value: receipt } },
+		];
+		expect({ initial, repeated, page }).toStrictEqual({
+			initial: outcome,
+			repeated: outcome,
+			page: { items: [receipt] },
+		});
+		unsubscribe();
+	});
+
 	it("makes both tool signatures discoverable through Pi", async () => {
 		const value = await fixture();
 		const { session } = value.host.runtime;
@@ -507,16 +590,19 @@ describe("native Pi authoring", () => {
 		const { host, unsubscribe } = await fixture();
 		const { session } = host.runtime;
 		const authoring = "Author artefacts as HTML with `index.html` at the root of the draft.";
-		const recovery = "If a tool response is lost, inspect `bindings` and `operations` before repeating a mutation.";
+		const recovery =
+			"If a draft or publication response is lost, inspect `bindings` and `operations` before repeating a mutation.";
+		const answering =
+			"Use `answer` with the batchId and annotationId from sent feedback and plain text. Reply on the receiving branch before publishing or checking out another version. Retry with the same operation_id and text before changing versions.";
 		const hostGuidance = "Show file paths clearly when working with files";
 		session.setActiveToolsByName(["artefact"]);
 		const active = session.systemPrompt;
 		session.setActiveToolsByName([]);
 		const inactive = session.systemPrompt;
 		expect({
-			active: [authoring, recovery, hostGuidance].map((guideline) => active.includes(guideline)),
-			inactive: [authoring, recovery, hostGuidance].map((guideline) => inactive.includes(guideline)),
-		}).toStrictEqual({ active: [true, true, true], inactive: [false, false, true] });
+			active: [authoring, recovery, answering, hostGuidance].map((guideline) => active.includes(guideline)),
+			inactive: [authoring, recovery, answering, hostGuidance].map((guideline) => inactive.includes(guideline)),
+		}).toStrictEqual({ active: [true, true, true, true], inactive: [false, false, false, true] });
 		unsubscribe();
 	});
 

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
+	AnnotationId,
 	ArtefactId,
 	BatchId,
 	BindingId,
@@ -14,6 +15,7 @@ import type {
 	OperationsInput,
 	Page,
 	RegistryStatus,
+	ReplyId,
 	VersionInfo,
 	VersionRef,
 	VersionsInput,
@@ -78,6 +80,9 @@ import {
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { DurableReference } from "../domain/retained-reference.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
+import { ReviewConflictError } from "../domain/review-journal.ts";
+import { decodeReviewReply } from "../domain/review-reply.ts";
+import type { ReviewReply } from "../domain/review-reply.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import {
 	decodeBindingSnapshot,
@@ -349,6 +354,18 @@ export function decodePendingCleanup(value: unknown, limits: FileInputLimits): P
 	return record;
 }
 
+function operationConflict(current: StoredOperation): Error {
+	if (current.kind === "capture-cleanup") {
+		return new CaptureCleanupConflictError("operation");
+	}
+	if (current.kind === "create" || current.kind === "attach") {
+		return bindingConflict(current, "operation");
+	}
+	return current.kind === "checkout"
+		? new BindingCheckoutConflictError("operation")
+		: new PublicationConflictError("operation");
+}
+
 function bindingConflict(record: NewBinding, kind: "operation" | "origin"): Error {
 	if (record.kind === "create") {
 		return new BindingCreateConflictError(kind);
@@ -522,6 +539,27 @@ export class SqlitePublications {
 
 	feedback(scopeId: string, batchId: BatchId) {
 		return this.#transaction("read", () => this.#reviews.feedback(scopeId, batchId));
+	}
+
+	feedbackDestination(batchId: BatchId) {
+		return this.#transaction("read", () => this.#reviews.feedbackDestination(batchId));
+	}
+
+	reply(input: ReviewReply, requireAuthority: () => void) {
+		const value = decodeReviewReply(input);
+		const key = this.#key(value.operation);
+		return this.#transaction("publish", () => {
+			if (this.#database.prepare("SELECT 1 FROM operation WHERE operation_key = ?").get(key)) {
+				throw new ReviewConflictError("operation");
+			}
+			const receipt = this.#reviews.reply(value, key);
+			requireAuthority();
+			return receipt;
+		});
+	}
+
+	replies(scopeId: string, annotationId: AnnotationId, before: ReplyId | undefined, limit: number) {
+		return this.#transaction("read", () => this.#reviews.replies(scopeId, annotationId, before, limit));
 	}
 
 	freezeFeedback(selection: FeedbackSelection, requireAuthority: () => void) {
@@ -1188,13 +1226,17 @@ export class SqlitePublications {
 	}
 
 	#insert(record: StoredOperation): void {
+		const key = this.#key(record.operation);
+		if (this.#reviews.hasReply(key)) {
+			throw operationConflict(record);
+		}
 		if (record.kind === "publish" || record.kind === "checkout") {
 			this.#requireSource(record.kind === "publish" ? record.binding : record.expectedBinding);
 		}
 		const text = JSON.stringify(record);
 		this.#database
 			.prepare("INSERT INTO operation(operation_key, receipt, checksum) VALUES (?, ?, ?)")
-			.run(this.#key(record.operation), text, checksum(text));
+			.run(key, text, checksum(text));
 	}
 
 	reserveCreate(input: BindingCreateRecord): BindingCreateRecord {
@@ -1408,15 +1450,7 @@ export class SqlitePublications {
 			`)
 			.run(text, checksum(text), this.#key(current.operation), current.state);
 		if (result.changes !== 1) {
-			if (current.kind === "capture-cleanup") {
-				throw new CaptureCleanupConflictError("operation");
-			}
-			if (current.kind === "create" || current.kind === "attach") {
-				throw bindingConflict(current, "operation");
-			}
-			throw current.kind === "checkout"
-				? new BindingCheckoutConflictError("operation")
-				: new PublicationConflictError("operation");
+			throw operationConflict(current);
 		}
 	}
 

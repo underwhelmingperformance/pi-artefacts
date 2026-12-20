@@ -1,9 +1,11 @@
 import { types } from "node:util";
 
 import { decodeWireFiles } from "../api/wire-files.ts";
+import { answerInput } from "../domain/answer-input.ts";
 import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
 import { arrayValues, dataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
+import { REVIEW_COMMENT_MAXIMUM_UNITS, reviewPlainComment } from "../domain/review-journal.ts";
 import { RECOVERY_CURSOR_LIMIT, RECOVERY_PAGE_LIMIT } from "../service/recovery-page.ts";
 import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 
@@ -76,6 +78,17 @@ export const id = (kind: string) =>
 		pattern: `^${kind}_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
 	}) as const;
 const operationId = id("operation");
+const answerFields = {
+	batchId: id("batch"),
+	annotationId: id("annotation"),
+	text: {
+		type: "string",
+		minLength: 1,
+		maxLength: REVIEW_COMMENT_MAXIMUM_UNITS,
+		pattern: "^[^\\u0000-\\u0009\\u000B-\\u001F\\u007F-\\u009F\\uD800-\\uDFFF]+$",
+	},
+} as const;
+const replyReceipt = object({ operationId, replyId: id("reply"), bindingId: id("binding"), ...answerFields });
 const catalogueText: Schema = { type: "string", maxLength: 1024 };
 const catalogueScopes = ["session", "workspace", "global"] as const;
 const catalogueScope = literal(...catalogueScopes);
@@ -245,6 +258,7 @@ export const artefactToolParameters = {
 				"attach",
 				"checkout",
 				"publish",
+				"answer",
 				"read",
 				"open",
 				"bindings",
@@ -265,6 +279,7 @@ export const artefactToolParameters = {
 			bindingId: id("binding"),
 			expectedBindingGeneration: id("generation"),
 			operation_id: operationId,
+			...answerFields,
 			...versionPageInput,
 			status: operationStatus,
 			base_version: versionNumber,
@@ -287,6 +302,9 @@ export const artefactToolParameters = {
 			"bindingId",
 			"expectedBindingGeneration",
 			"operation_id",
+			"batchId",
+			"annotationId",
+			"text",
 			"cursor",
 			"limit",
 			"status",
@@ -348,6 +366,7 @@ export const artefactToolParameters = {
 			},
 			["base_version", "title", "app_data", "operation_id"],
 		),
+		object({ action: literal("answer"), ...answerFields, operation_id: operationId }, ["operation_id"]),
 		object({ action: literal("open"), target: openTarget, viewer: literal("static"), launch: literal(true, false) }, [
 			"launch",
 		]),
@@ -416,6 +435,7 @@ export const artefactToolOutputSchema = {
 		}),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("versions"), value: versionItems }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("publish"), value: publicationReceipt }),
+		object({ schemaVersion: literal(1), ok: literal(true), action: literal("answer"), value: replyReceipt }),
 		object({ schemaVersion: literal(1), ok: literal(true), action: literal("read"), value: readSnapshot }),
 		object({
 			schemaVersion: literal(1),
@@ -527,6 +547,10 @@ export function validateArtefactToolInput(value: unknown) {
 			throw new InputValidationError("Invalid artefact tool arguments");
 		}
 		switch (value.action) {
+			case "answer": {
+				const { batchId, annotationId } = value;
+				return { ...value, ...answerInput({ batchId, annotationId, text: value.text }) };
+			}
 			case "attach":
 			case "checkout": {
 				return { ...value, ref: { ...value.ref } };
@@ -580,6 +604,9 @@ function requireOutputShape(output: unknown): asserts output is ArtefactToolOutp
 export function validateArtefactToolOutput(output: unknown): asserts output is ArtefactToolOutput {
 	validateInput(() => {
 		requireOutputShape(output);
+		if (output.ok && output.action === "answer") {
+			reviewPlainComment(output.value.text);
+		}
 		if (output.ok && output.action === "read" && output.value.files.length > 0) {
 			decodeWireFiles(output.value.files.map(({ info, content }) => ({ path: info.path, content })));
 		}

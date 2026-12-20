@@ -34,6 +34,10 @@ function response(): Response {
 	);
 }
 
+function unexpectedExecution(): never {
+	throw new Error("Request construction must not execute the tool");
+}
+
 describe("artefact tool Anthropic request", () => {
 	it("advertises every implemented root argument in the released ordinary non-strict provider request", async () => {
 		const state: { definition?: Pick<ToolDefinition, "name" | "description" | "parameters"> } = {};
@@ -43,11 +47,7 @@ describe("artefact tool Anthropic request", () => {
 					state.definition = definition;
 				},
 			},
-			{
-				resolve: () => {
-					throw new Error("Request construction must not execute the tool");
-				},
-			},
+			{ resolve: unexpectedExecution, answer: unexpectedExecution },
 		);
 		const { definition } = state;
 		assert.ok(definition !== undefined);
@@ -113,9 +113,11 @@ describe("artefact tool Anthropic request", () => {
 			required: ["action"],
 			properties: [
 				"action",
+				"annotationId",
 				"app_data",
 				"artefactId",
 				"base_version",
+				"batchId",
 				"bindingId",
 				"cursor",
 				"description",
@@ -133,6 +135,7 @@ describe("artefact tool Anthropic request", () => {
 				"source",
 				"status",
 				"target",
+				"text",
 				"title",
 				"versionDescription",
 				"viewer",
@@ -155,6 +158,7 @@ describe("artefact tool Anthropic request", () => {
 					"attach",
 					"checkout",
 					"publish",
+					"answer",
 					"read",
 					"open",
 					"bindings",

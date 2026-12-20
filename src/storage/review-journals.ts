@@ -1,18 +1,20 @@
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import type { BatchId, OperationId, VersionRef } from "../api/types.ts";
+import type { AnnotationId, BatchId, OperationId, VersionRef, ReplyId, ReplyReceipt } from "../api/types.ts";
 import type { FeedbackSelection, FeedbackRecord } from "../domain/feedback.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
 import { reviewDigest, reviewScope, ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewCommit, ReviewHead, ReviewOperation, SubmittedReview } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { ReviewReply } from "../domain/review-reply.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
 import type {
+	ReplyPage,
 	PinPlacementChange,
 	ReviewChange,
 	ReviewCommitEntry,
@@ -35,6 +37,8 @@ export type ReviewQueries = Pick<
 	| "freezeFeedback"
 	| "deliverFeedback"
 	| "releaseFeedback"
+	| "reply"
+	| "replies"
 >;
 
 export type { SavedPinPlacement } from "./sqlite-reviews.ts";
@@ -58,6 +62,8 @@ interface CheckedDocumentContinuation {
 }
 
 export interface FeedbackJournal {
+	readonly reply: (input: ReviewReply, validate: () => void) => Promise<ReplyReceipt>;
+	readonly replies: (id: AnnotationId, before: ReplyId | undefined, limit: number) => Promise<ReplyPage>;
 	readonly scopeId: string;
 	readonly get: (id: BatchId) => Promise<FeedbackRecord | undefined>;
 	readonly freeze: (selection: FeedbackSelection, validate: () => void) => Promise<FeedbackRecord>;
@@ -213,6 +219,8 @@ export class ReviewJournals {
 				{
 					scopeId,
 					get: (id) => queries.feedback(scopeId, id),
+					reply: (input, validate) => queries.reply(input, validate),
+					replies: (id, cursor, limit) => queries.replies(scopeId, id, cursor, limit),
 					freeze: (selection, validate) => queries.freezeFeedback({ ...selection, scopeId }, validate),
 					release: (batchId, validate) => queries.releaseFeedback({ scopeId, batchId }, validate),
 					deliver: (batchId, entryId, validate) => queries.deliverFeedback({ scopeId, batchId, entryId }, validate),

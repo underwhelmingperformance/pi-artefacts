@@ -1,9 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import type { BindingSnapshot } from "../api/types.ts";
+import { answerInput } from "../domain/answer-input.ts";
 import { exactReviewSelection } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
+import { parseOperationKey } from "../domain/storage-model.ts";
 import type { PrivateReviewFormPresenter } from "../server/private-review-form.ts";
 import { PublicationNamespace } from "../storage/publication-namespace.ts";
 import type { CommittedPredecessor, PublicationOperationLimits } from "../storage/publication-namespace.ts";
@@ -144,6 +146,38 @@ export class PiPrivateReview {
 		}
 	}
 
+	async answer(admission: PiCommandOrigin, operation: unknown, input: unknown) {
+		const checked = answerInput(input);
+		const key = parseOperationKey(operation);
+		const root = await this.#host.root;
+		admission.requireOrigin();
+		if (key.sessionId !== admission.origin.sessionId || key.storageId !== root.identity.storageId) {
+			throw new ReviewConflictError("authority");
+		}
+		const destination = await root.run(
+			(scope) => root.publications(scope).feedbackDestination(checked.batchId),
+			admission.signal,
+		);
+		admission.requireOrigin();
+		if (
+			!destination ||
+			destination.sessionId !== key.sessionId ||
+			!destination.annotationIds.includes(checked.annotationId)
+		) {
+			throw new ReviewConflictError("authority");
+		}
+		const session = await this.#open(
+			root,
+			{
+				bindingId: destination.bindingId,
+				expectedBindingGeneration: destination.bindingGeneration,
+				ref: destination.ref,
+			},
+			admission,
+		);
+		return session.answer(key, checked);
+	}
+
 	async #admit(
 		ctx: PiRegistryContext,
 		input: unknown,
@@ -152,9 +186,19 @@ export class PiPrivateReview {
 	): Promise<ExactReviewSession> {
 		const selection = exactReviewSelection(input);
 		const admission = this.#host.admitCommand(ctx, isCurrentUi, boundedReviewBranch);
+		const root = await this.#host.root;
+		return this.#open(root, selection, admission, isCurrentUi, lifetime);
+	}
+
+	async #open(
+		root: StoreRoot,
+		selection: ExactReviewDraftSelection,
+		admission: PiCommandOrigin,
+		isCurrentUi?: () => boolean,
+		lifetime?: Readonly<AbortSignal>,
+	): Promise<ExactReviewSession> {
 		const { origin, projector, requireOrigin } = admission;
 		const signal = lifetime === undefined ? admission.signal : AbortSignal.any([admission.signal, lifetime]);
-		const root = await this.#host.root;
 		requireOrigin();
 		const { bindingId, expectedBindingGeneration, ref } = selection;
 		const projection = await root.run((scope) => projector.project(origin, scope, { bindingId, signal }), signal);

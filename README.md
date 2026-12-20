@@ -888,6 +888,11 @@ could not confirm delivery, choose **Check delivery**. If Pi confirms that the m
 and the saved session, the comments become private and editable again. Select them again to send them. If Pi cannot
 verify the result, the comments stay pending. Pi never sends a comment automatically during a delivery check.
 
+To read an answer, choose **Replies** beside a sent comment. The viewer shows the newest replies first. Choose **Older
+replies** to continue or **Newest replies** to refresh. Press Escape to return to the comment. Pi can answer using the
+`answer` action of the `artefact` tool on the branch that received the comment. If you want both a reply and a revision,
+ask Pi to reply first. Publishing or checking out another version prevents further replies to that batch.
+
 In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
 binding's checked history. Choose **View original** to open a read-only preview of the version where you placed the pin.
 The preview highlights the original element and opens any enclosing disclosures. Choose **Return to version** to resume

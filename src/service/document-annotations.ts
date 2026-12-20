@@ -8,12 +8,15 @@ import type {
 	Generation,
 	Page,
 	ReadSnapshot,
+	ReplyId,
+	ReplyReceipt,
 	VersionRef,
 } from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type { ElementPinPoint, OriginalPinAnchor, OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
 import { exactReviewDraftScope } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
+import type { FeedbackRecord } from "../domain/feedback.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { confirmPinPlacement, pinChoice, placePin } from "../domain/pin-placement.ts";
 import type { PinDocument, PinPlacement, PinTargets } from "../domain/pin-placement.ts";
@@ -36,6 +39,7 @@ import type {
 	SubmitReviewInput,
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { PublishedReads } from "../storage/published-reads.ts";
 import { checkedPublishedReference } from "../storage/retained-reference-metadata.ts";
@@ -44,9 +48,11 @@ import { RetainedReferences } from "../storage/retained-references.ts";
 import { ReviewJournals } from "../storage/review-journals.ts";
 import type {
 	CheckedDocumentJournal,
+	FeedbackJournal,
 	DocumentJournalSnapshot,
 	ReviewJournalContinuation,
 } from "../storage/review-journals.ts";
+import type { ReplyPage } from "../storage/sqlite-reviews.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { deliverFeedback, feedbackRequest } from "./annotation-feedback.ts";
 import type { ObserveFeedback, FeedbackResult } from "./annotation-feedback.ts";
@@ -635,29 +641,79 @@ export class DocumentAnnotations {
 		};
 	}
 
-	async feedback(
-		value: unknown,
-		{ requireCurrent, useBinding }: AnnotationBindingAuthority,
-		observe: ObserveFeedback,
-	): Promise<FeedbackResult> {
+	feedback(value: unknown, authority: AnnotationBindingAuthority, observe: ObserveFeedback): Promise<FeedbackResult> {
 		const request = feedbackRequest(value);
-		requireCurrent();
 		const { key, generation } = this.#selection;
-		let result: FeedbackResult | undefined = undefined;
+		return this.#withFeedback(authority, (journal) =>
+			deliverFeedback(
+				request,
+				journal,
+				{ ...key.point, ref: key.ref, bindingId: key.bindingId, bindingGeneration: generation },
+				observe,
+				authority.requireCurrent,
+			),
+		);
+	}
+
+	answer(
+		operation: OperationKey,
+		input: Pick<ReplyReceipt, "batchId" | "annotationId" | "text">,
+		authority: AnnotationBindingAuthority,
+		verify: (record: FeedbackRecord) => void,
+	): Promise<ReplyReceipt> {
+		return this.#withFeedback(authority, async (journal) => {
+			const record = await journal.get(input.batchId);
+			if (
+				!record ||
+				record.entryId === undefined ||
+				record.selection.bindingGeneration !== this.#selection.generation ||
+				record.selection.bindingId !== this.#selection.key.bindingId ||
+				!sameReference(record.selection.ref, this.#selection.key.ref) ||
+				!record.selection.annotationIds.includes(input.annotationId)
+			) {
+				throw new ReviewConflictError("authority");
+			}
+			const validate = () => {
+				authority.requireCurrent();
+				verify(record);
+			};
+			validate();
+			return journal.reply(
+				{ operation, selection: record.selection, annotationId: input.annotationId, text: input.text },
+				validate,
+			);
+		});
+	}
+
+	replies(
+		id: AnnotationId,
+		before: ReplyId | undefined,
+		limit: number,
+		authority: AnnotationBindingAuthority,
+		present: (page: ReplyPage) => undefined,
+	): Promise<ReplyPage> {
+		return this.#withFeedback(authority, async (journal) => {
+			const page = await journal.replies(id, before, limit);
+			authority.requireCurrent();
+			present(page);
+			return page;
+		});
+	}
+
+	async #withFeedback<Value extends object>(
+		{ requireCurrent, useBinding }: AnnotationBindingAuthority,
+		use: (journal: FeedbackJournal) => Promise<Value>,
+	): Promise<Value> {
+		requireCurrent();
+		let result: Value | undefined = undefined;
 		await useBinding(async (bindingScope) => {
 			result = await this.#journals.withFeedback(this.#owner, bindingScope, (journal, journalScope) =>
 				this.#retained.run(
 					journalScope,
 					async (_fence, fenceScope) => {
-						await checkedPublishedReference(this.#root, key.ref, fenceScope);
+						await checkedPublishedReference(this.#root, this.#selection.key.ref, fenceScope);
 						requireCurrent();
-						return deliverFeedback(
-							request,
-							journal,
-							{ ...key.point, ref: key.ref, bindingId: key.bindingId, bindingGeneration: generation },
-							observe,
-							requireCurrent,
-						);
+						return use(journal);
 					},
 					{ existingOnly: true },
 				),

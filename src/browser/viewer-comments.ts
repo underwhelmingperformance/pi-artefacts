@@ -28,6 +28,7 @@ import type { FeedbackOutcome, FeedbackReply, FeedbackRequest } from "./viewer-f
 import { createViewerPairing } from "./viewer-pairing.ts";
 import { ViewerPinPages } from "./viewer-pin-pages.ts";
 import type { SelectedText } from "./viewer-quote.ts";
+import { createViewerReplies } from "./viewer-replies.ts";
 
 type Request = ViewerCommentInput<string, string, string, SelectedText>;
 type WireRequest = Request | ViewerDraftInput<string, string, SelectedText> | ViewerEarlierDraftInput;
@@ -284,6 +285,22 @@ function reviewComments() {
 		expire: () => {
 			endExpiredReview();
 			syncControls();
+		},
+	});
+
+	const replies = createViewerReplies({
+		read: (input, apply) => {
+			void act(input, apply);
+		},
+		interrupt: () => {
+			if (actions.current?.action === "replies") {
+				actions.cancel()?.abort();
+				syncControls();
+			}
+		},
+		expire: () => endExpiredReview(),
+		stale: () => {
+			finishFeedback("stale");
 		},
 	});
 
@@ -720,7 +737,7 @@ function reviewComments() {
 		);
 		const locked = busy(stale || authority.kind !== "paired" || picking || recovery !== "editable");
 		feedback.sync(locked, drafts.feedbackState);
-		for (const button of list.querySelectorAll<HTMLButtonElement>("button[data-revision]")) {
+		for (const button of list.querySelectorAll<HTMLButtonElement>("button[data-revision], button[data-replies]")) {
 			button.disabled = locked;
 		}
 		const pinsSuspended = closing || authority.kind === "uncertain";
@@ -891,7 +908,7 @@ function reviewComments() {
 		const items = result.comments.map((row, index) => {
 			const item = document.createElement("li");
 			item.textContent = row.comment;
-			const control = result.canSend ? feedback.control(row, index) : undefined;
+			const control = result.canSend && row.feedback?.status !== "sent" ? feedback.control(row, index) : undefined;
 			if (control && !row.feedback) {
 				item.append(control);
 			}
@@ -918,6 +935,8 @@ function reviewComments() {
 			}
 			if (!row.feedback) {
 				item.append(revision.controls(result, row));
+			} else if (row.feedback.status === "sent") {
+				item.append(replies.control(result.capability, row));
 			} else if (control) {
 				item.append(control);
 			}
@@ -945,6 +964,7 @@ function reviewComments() {
 		if (feedback.pending) {
 			actions.cancel()?.abort();
 		}
+		replies.close();
 		feedback.replace();
 		revision.endReview();
 		drafts.stop();
@@ -1044,7 +1064,14 @@ function reviewComments() {
 	const readFailed = "Could not read comments. Try again.";
 
 	function read(cursor: string | undefined, moveFocus: boolean) {
-		if (revision.active || feedback.active || actions.current || !authority.page || submission.state.kind === "retry") {
+		if (
+			revision.active ||
+			feedback.active ||
+			replies.active ||
+			actions.current ||
+			!authority.page ||
+			submission.state.kind === "retry"
+		) {
 			return;
 		}
 		const fields =

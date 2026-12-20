@@ -343,6 +343,21 @@ class PublicationQueries {
 		return this.#send<"feedback">(() => ({ query: { method: "feedback", args } }));
 	}
 
+	feedbackDestination(...args: Queries["feedbackDestination"]["args"]): Promise<Result<"feedbackDestination">> {
+		return this.#send<"feedbackDestination">(() => ({ query: { method: "feedbackDestination", args } }));
+	}
+
+	reply(input: Queries["reply"]["args"][0], requireAuthority: () => void): Promise<Result<"reply">> {
+		return this.#send<"reply">(() => ({
+			query: { method: "reply", args: [input] },
+			handler: { kind: "mutation", requireAuthority },
+		}));
+	}
+
+	replies(...args: Queries["replies"]["args"]): Promise<Result<"replies">> {
+		return this.#send<"replies">(() => ({ query: { method: "replies", args } }));
+	}
+
 	freezeFeedback(
 		input: Queries["freezeFeedback"]["args"][0],
 		requireAuthority: () => void,

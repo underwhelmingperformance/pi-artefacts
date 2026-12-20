@@ -165,12 +165,6 @@ export function createFeedbackControls(host: FeedbackHost) {
 	});
 
 	function control(row: ViewerCommentRow, index: number) {
-		if (row.feedback?.status === "sent") {
-			const sent = document.createElement("span");
-			sent.className = "feedback-status";
-			sent.textContent = "Sent";
-			return sent;
-		}
 		if (row.feedback) {
 			const check = document.createElement("button");
 			check.type = "button";

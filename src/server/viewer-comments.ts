@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { AnnotationId, Generation, OperationId, VersionRef } from "../api/types.ts";
+import type { AnnotationId, BatchId, Generation, OperationId, ReplyId, VersionRef } from "../api/types.ts";
 import type { OriginalAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type {
 	DraftRequestAuthority,
@@ -36,6 +36,7 @@ import type {
 	ReviseDocumentAnnotationInput,
 	SubmitDocumentAnnotationInput,
 } from "../service/document-annotations.ts";
+import type { ReplyPage } from "../storage/sqlite-reviews.ts";
 import { previewResponse, renditionPolicy } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
 import { headersMatch } from "./local-approval.ts";
@@ -47,6 +48,13 @@ import { formLength, reviewConflict, revisionConflict } from "./review-form-inpu
 import { viewerCommentBodyLimit, viewerCommentInput } from "./viewer-comment-input.ts";
 
 interface ViewerAnnotationSession {
+	readonly replies: (
+		annotationId: AnnotationId,
+		before: ReplyId | undefined,
+		limit: number,
+		authority: DraftRequestAuthority,
+		present: (page: ReplyPage) => undefined,
+	) => Promise<ReplyPage>;
 	readonly feedback: (input: unknown, authority: DraftRequestAuthority) => Promise<FeedbackResult>;
 	readonly canSend: boolean;
 	readonly canSaveDrafts: boolean;
@@ -1044,7 +1052,7 @@ class PairedViewerComments {
 			await this.#draft(exchange, session, input, authority);
 			return;
 		}
-		if (input.action === "send" || input.action === "check-send") {
+		if (input.action === "send" || input.action === "check-send" || input.action === "replies") {
 			await this.#feedback(exchange, session, input, authority);
 			return;
 		}
@@ -1359,13 +1367,54 @@ class PairedViewerComments {
 		await (delivery ?? exchange.respond(unavailable, authority.signal));
 	}
 
+	async #replies(
+		exchange: LocalApprovalExchange,
+		session: ViewerAnnotationSession,
+		input: Extract<Input, { readonly action: "replies" }>,
+		batchId: BatchId,
+		authority: DraftRequestAuthority,
+	): Promise<void> {
+		let delivery: Promise<boolean> | undefined = undefined;
+		const { annotationId, before } = input;
+		const present = ({ items, next }: ReplyPage): undefined => {
+			authority.requireCurrent();
+			if (
+				items.length > commentPageSize ||
+				items.some((item) => item.annotationId !== annotationId || item.batchId !== batchId) ||
+				(next !== undefined && next !== items.at(-1)?.replyId)
+			) {
+				delivery = exchange.respond(stale, authority.signal);
+				return;
+			}
+			const reply = jsonReply(200, {
+				kind: "replies",
+				comments: items.map((item) => item.text),
+				...(next === undefined ? {} : { next }),
+			});
+			delivery = exchange.respond(reply, authority.signal);
+		};
+		try {
+			await session.replies(annotationId, before, commentPageSize, authority, present);
+		} catch (error) {
+			if (delivery === undefined) {
+				if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
+					throw error;
+				}
+				authority.requireCurrent();
+				await exchange.respond(error instanceof InputValidationError ? stale : unverified, authority.signal);
+				return;
+			}
+		}
+		await (delivery ?? exchange.respond(unavailable, authority.signal));
+	}
+
 	async #feedback(
 		exchange: LocalApprovalExchange,
 		session: ViewerAnnotationSession,
-		input: FeedbackInput,
+		input: FeedbackInput | Extract<Input, { readonly action: "replies" }>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
-		if (!session.canSend) {
+		if (input.action !== "replies" && !session.canSend) {
 			await exchange.respond(unavailable, authority.signal);
 			return;
 		}
@@ -1378,6 +1427,16 @@ class PairedViewerComments {
 			page.revision !== operation.latestRevision
 		) {
 			await exchange.respond(stale, authority.signal);
+			return;
+		}
+
+		if (input.action === "replies") {
+			const feedback = page.annotations.get(input.annotationId);
+			if (feedback?.status !== "sent") {
+				await exchange.respond(stale, authority.signal);
+				return;
+			}
+			await this.#replies(exchange, session, input, feedback.batchId, authority);
 			return;
 		}
 
