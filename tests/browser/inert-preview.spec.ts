@@ -21,6 +21,8 @@ test("keyboard file selection shows one exact inert source and one unavailable m
 		await page.keyboard.press("Tab");
 		await expect(page.getByText("Scripts off", { exact: true })).toBeFocused();
 		await page.keyboard.press("Tab");
+		await expect(page.getByText("Export", { exact: true })).toBeFocused();
+		await page.keyboard.press("Tab");
 		await expect(links.nth(0)).toBeFocused();
 		await page.keyboard.press("Tab");
 		await expect(links.nth(1)).toBeFocused();

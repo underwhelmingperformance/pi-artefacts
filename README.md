@@ -211,6 +211,38 @@ The extension targets [Pi 1.10.0][pi].
 
 [pi]: https://pi.dev
 
+### Offline export check
+
+Run `pnpm test:integration:offline` on Linux with only the loopback interface present. Chromium downloads the static
+HTML from the viewer. After the viewer stops, the test opens the file in a fresh offline browser context and checks the
+text, embedded PNG and requests.
+
+With Docker, use the Playwright image that matches the locked version. The first container needs registry access to
+install pnpm and the locked dependencies. The second container runs the test without external networking. Both use a
+temporary volume. Run these commands from the repository root to test the committed revision at `HEAD`.
+
+```sh
+(
+  set -e
+  image=mcr.microsoft.com/playwright:v1.65.0-noble
+  volume=$(docker volume create)
+  trap 'docker volume rm "$volume"' EXIT
+  git archive HEAD package.json pnpm-lock.yaml pnpm-workspace.yaml |
+    docker run --rm -i -v "$volume:/work" -w /work/repo -e HOME=/work/home "$image" sh -ec '
+      tar xf -
+      npm install --prefix /work/tools --ignore-scripts --no-audit --no-fund pnpm@12.11.2
+      /work/tools/node_modules/.bin/pnpm install --frozen-lockfile --ignore-scripts
+    '
+  git archive HEAD |
+    docker run --rm -i --pull never --network none -v "$volume:/work" -w /work/repo -e HOME=/work/home "$image" sh -ec '
+      tar xf -
+      export PATH=/work/tools/node_modules/.bin:$PATH
+      pnpm install --offline --frozen-lockfile
+      pnpm test:integration:offline
+    '
+)
+```
+
 ### Nix
 
 The flake supplies Node and pnpm from pinned inputs, plus the C compiler and binary tools for native-interface tests.
@@ -1109,6 +1141,12 @@ retains supported semantic content, inline styles and re-encoded local PNGs. It 
 controls, active links and external resources. The read-only rendition lists individual warnings. The review preview
 shows the general limitations. If the transform refuses the document, the viewer explains why and still offers exact
 source and file selection. Corrupt reads fail before the viewer opens. The viewer never substitutes an earlier version.
+
+Choose **Export** and then **Download static HTML** to save a self-contained copy of the version that opened the viewer.
+The link shows the version number. The download uses the published `index.html`, even when you are inspecting another
+file. It excludes review comments, application data and changes made during a run. Charts that depend on scripts may be
+missing. The viewer prepares the download from the same checked files as the preview. If it cannot create the static
+document, **Export** explains why.
 
 For native opens by exact `version`, the runtime selects the greatest published version number below the opening version
 from the checked publication history. The lookup skips uncommitted reservations. The earlier-source control is absent if

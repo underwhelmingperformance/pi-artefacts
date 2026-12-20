@@ -100,27 +100,41 @@ export interface PreviousSource {
 
 type PreviewRouteResult = LoopbackResponse | Promise<LoopbackResponse>;
 
+type RegisterComments = (
+	path: string,
+	origin: string,
+	content: ReviewContent,
+	earlierAvailable: boolean,
+	renditionPath: string,
+) => void;
+
 type InertPreviewDependencies = PreviewReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
 	readonly pageData?: (path: string, origin: string) => void;
-	readonly comments?: (
-		path: string,
-		origin: string,
-		content: ReviewContent,
-		earlierAvailable: boolean,
-		renditionPath: string,
-	) => void;
 } & (
-		| { readonly listen: LoopbackListener; readonly previousSource?: undefined; readonly readFollowing?: undefined }
+		| {
+				readonly listen: LoopbackListener;
+				readonly comments?: undefined;
+				readonly previousSource?: undefined;
+				readonly readFollowing?: undefined;
+		  }
 		| {
 				readonly listen: LoopbackListener<PreviewRouteResult>;
+				readonly comments?: RegisterComments;
 				readonly previousSource?: undefined;
 				readonly readFollowing: ReadFollowing;
 		  }
 		| {
 				readonly listen: LoopbackListener<PreviewRouteResult>;
+				readonly comments?: RegisterComments;
 				readonly previousSource: PreviousSource;
+				readonly readFollowing?: undefined;
+		  }
+		| {
+				readonly listen: LoopbackListener<PreviewRouteResult>;
+				readonly comments: RegisterComments;
+				readonly previousSource?: undefined;
 				readonly readFollowing?: undefined;
 		  }
 	);
@@ -274,7 +288,7 @@ function checkedSource(bytes: Readonly<Buffer>, info: FileInfo, highlighter: Sou
 
 type InertRendition =
 	| { readonly kind: "available"; readonly html: string; readonly content: ReviewContent }
-	| { readonly kind: "unavailable"; readonly reason: string };
+	| { readonly kind: "unavailable"; readonly error: Readonly<StaticHtmlError> };
 
 function checkedPublication(snapshot: CheckedPublishedSnapshot, ref: VersionRef) {
 	const version = checkedVersion(snapshot, ref);
@@ -294,7 +308,25 @@ function checkedPublication(snapshot: CheckedPublishedSnapshot, ref: VersionRef)
 	return { version, checkedFiles, entry };
 }
 
-async function readPublication(
+async function prepareRendition(
+	publication: ReadonlyDeep<ReadSnapshot>,
+	mode: "review" | "static",
+): Promise<InertRendition> {
+	try {
+		const { document, ...content } =
+			mode === "review"
+				? await transformReviewRendition(publication)
+				: { document: await transformStaticHtml(publication) };
+		return { kind: "available", html: document.html, content };
+	} catch (error) {
+		if (!(error instanceof StaticHtmlError)) {
+			throw error;
+		}
+		return { kind: "unavailable", error };
+	}
+}
+
+async function preparePreview(
 	ref: VersionRef,
 	reader: CheckedPublishedReader,
 	review: boolean,
@@ -302,6 +334,7 @@ async function readPublication(
 	readonly publication: ReadonlyDeep<ReadSnapshot>;
 	readonly sources: readonly PublishedSource[];
 	readonly rendition: InertRendition;
+	readonly download: InertRendition;
 }> {
 	const snapshot = await reader.readPublished({
 		ref: { ...ref },
@@ -313,28 +346,29 @@ async function readPublication(
 		.toSorted((left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"))
 		.map(({ info, data }) => ({ info, content: checkedSource(data, info, highlighter) }));
 	const publication = { version, files: checkedFiles, truncated: false };
-	try {
-		const { document, ...content } = review
-			? await transformReviewRendition(publication)
-			: { document: await transformStaticHtml(publication) };
-		return {
-			publication,
-			sources,
-			rendition: { kind: "available", html: document.html, content },
-		};
-	} catch (error) {
-		if (!(error instanceof StaticHtmlError)) {
-			throw error;
-		}
-		return {
-			publication,
-			sources,
-			rendition: {
-				kind: "unavailable",
-				reason: `Limited source-derived preview unavailable (${error.code}); exact source remains available.`,
-			},
-		};
-	}
+	const download = await prepareRendition(publication, "static");
+	const rendition = review ? await prepareRendition(publication, "review") : download;
+	return { publication, sources, rendition, download };
+}
+
+function staticAttachment(ref: VersionRef, html: string): PreviewResponse {
+	const response = previewResponse(200, html);
+	return {
+		...response,
+		headers: {
+			...response.headers,
+			"Content-Disposition": `attachment; filename="${ref.artefactId}-v${ref.version}.html"`,
+		},
+	};
+}
+
+function exportControl(version: number, path: string, download: InertRendition): string {
+	const content =
+		download.kind === "unavailable"
+			? `<p>Static HTML is unavailable for version ${version}.</p><p>${escapeSource(download.error.message)}.</p>`
+			: `<p id="static-export-help">The file uses the published index.html. It omits scripts, comments and app data. Generated visuals may be missing and the layout may differ.</p>
+<p><a href="${path}" target="_blank" rel="noopener noreferrer" aria-describedby="static-export-help">Download static HTML (version ${version})</a></p>`;
+	return `<details><summary>Export</summary>${content}</details>`;
 }
 
 // The viewer controller reuses this file query on the corresponding source route.
@@ -485,13 +519,14 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		}
 		previous = candidate.value;
 	}
-	const { publication, sources, rendition } = await readPublication(ref, dependencies, comments !== undefined);
+	const { publication, sources, rendition, download } = await preparePreview(ref, dependencies, comments !== undefined);
 	const { title } = publication.version;
 	const capability = dependencies.capability();
 	if (!/^[0-9a-f]{64}$/u.test(capability)) {
 		throw new InertPreviewError("Invalid preview capability.");
 	}
 	const shellPath = `/p/${capability}/viewer`;
+	const exportPath = `/p/${capability}/export/static.html`;
 	const sourcePath = `/p/${capability}/source`;
 	const content = rendition.kind === "available" ? rendition.content : {};
 	const { targets } = content;
@@ -517,7 +552,11 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	// Retain each checked escaped file once, not the entire corpus in every selectable page.
 	const documents = new Map<string, () => PreviewResponse>();
 	const accepts = (request: PreviewRequest): boolean =>
-		ready && request.method === "GET" && request.hosts.length === 1 && request.hosts[0] === shellHost;
+		ready &&
+		request.method === "GET" &&
+		request.hosts.length === 1 &&
+		request.hosts[0] === shellHost &&
+		(request.target !== exportPath || request.disconnectSignal?.aborted !== true);
 	const route = (request: PreviewRequest): PreviewResponse =>
 		(accepts(request) ? documents.get(request.target)?.() : undefined) ?? notFound();
 	async function readPreviousEntry(
@@ -580,21 +619,23 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 					renditionPath,
 				);
 	const listen = () => {
-		if (dependencies.readFollowing !== undefined && follow !== undefined) {
-			return dependencies.listen((request) =>
-				accepts(request) ? (follow.route(request) ?? route(request)) : notFound(),
-			);
-		}
-		if (previous === undefined || previousSource === undefined) {
+		if (
+			dependencies.readFollowing === undefined &&
+			dependencies.previousSource === undefined &&
+			dependencies.comments === undefined
+		) {
 			return dependencies.listen(route);
 		}
 		return dependencies.listen((request) => {
-			const asPage = request.target === previousPagePath;
-			if (!asPage && request.target !== previousPath) {
-				return route(request);
-			}
 			if (!accepts(request)) {
 				return notFound();
+			}
+			if (comments !== undefined && request.target === exportPath && download.kind === "available") {
+				return () => route(request);
+			}
+			const asPage = request.target === previousPagePath;
+			if (previous === undefined || previousSource === undefined || (!asPage && request.target !== previousPath)) {
+				return follow?.route(request) ?? route(request);
 			}
 			if (activeSourceRead !== undefined) {
 				return previewResponse(429, "An earlier source read is in progress.");
@@ -630,6 +671,9 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 						);
 			documents.set(renditionPath, () => response);
 		}
+		if (download.kind === "available") {
+			documents.set(exportPath, () => staticAttachment(ref, download.html));
+		}
 		const pickerData = navigation === undefined ? "" : ` data-navigation="${navigation}" data-version="${ref.version}"`;
 		const pickerMarkup =
 			targets === undefined
@@ -638,7 +682,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		const renditionMarkup =
 			rendition.kind === "available"
 				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}"${pickerData} hidden><div id="rendition-viewport"></div>${pickerMarkup}</section>`
-				: `<p role="status">${escapeSource(rendition.reason)}</p>`;
+				: `<p role="status">Limited source-derived preview unavailable (${escapeSource(rendition.error.code)}); exact source remains available.</p>`;
 		const previousSourceControl =
 			previous === undefined
 				? ""
@@ -687,6 +731,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 <details><summary>Scripts off</summary>
 <p>The preview uses index.html. It omits authored scripts, form controls and navigation. Images and layout may differ from the original. Choose Exact source to inspect the published files.</p>
 </details>
+${exportControl(ref.version, exportPath, download)}
 </header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
 		const dataScript = pageData === undefined ? "" : `<script>${pageDataView}</script>`;

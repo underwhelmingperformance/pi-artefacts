@@ -33,6 +33,7 @@
 		"test": "vitest run",
 		"test:package": "pnpm build && vitest run --config vitest.package.config.ts",
 		"test:browser": "pnpm build && playwright test",
+		"test:integration:offline": "node scripts/require-offline-linux.ts && pnpm test:browser --grep @offline",
 		"check": "pnpm typecheck && pnpm lint && pnpm lint:markdown && pnpm format:check && vitest run",
 		"check:staged": ".githooks/pre-commit",
 		"setup:hooks": "git config --local core.hooksPath .githooks",

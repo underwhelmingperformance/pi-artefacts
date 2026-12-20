@@ -26,6 +26,7 @@ const captureSpecs = ["tests/browser/capture-preview.spec.ts", managedCheck];
 const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
+	"tests/browser/static-export.spec.ts",
 	"tests/browser/inert-rendition.spec.ts",
 	"tests/browser/locked-inert-preview.spec.ts",
 	"tests/browser/previous-source.spec.ts",
@@ -506,6 +507,7 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add("tests/pi/authoring-runtime-open.test.ts");
 			tests.add("tests/pi/native-authoring.test.ts");
 			browser.add("tests/browser/inert-preview.spec.ts");
+			browser.add("tests/browser/static-export.spec.ts");
 			browser.add("tests/browser/inert-rendition.spec.ts");
 			browser.add("tests/browser/locked-inert-preview.spec.ts");
 			browser.add("tests/browser/previous-source.spec.ts");

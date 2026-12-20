@@ -25,6 +25,7 @@ const previewChecks = "tests/service/preview-checks.test.ts";
 const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
+	"tests/browser/static-export.spec.ts",
 	"tests/browser/inert-rendition.spec.ts",
 	"tests/browser/locked-inert-preview.spec.ts",
 	"tests/browser/previous-source.spec.ts",
@@ -57,6 +58,7 @@ const renditionChecks = {
 	],
 	browser: [
 		"tests/browser/inert-preview.spec.ts",
+		"tests/browser/static-export.spec.ts",
 		"tests/browser/inert-rendition.spec.ts",
 		"tests/browser/locked-inert-preview.spec.ts",
 		"tests/browser/previous-source.spec.ts",

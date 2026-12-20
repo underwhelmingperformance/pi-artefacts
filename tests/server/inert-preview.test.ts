@@ -58,6 +58,134 @@ function listeners(onClose?: () => void) {
 }
 
 describe(startInertPreview, () => {
+	it("downloads the existing read-only rendition as a versioned attachment", async () => {
+		const snapshot = publishedPreviewFixture("<p>Opening source</p>");
+		const expected = await transformStaticHtml(snapshot);
+		const sockets = listeners();
+		let reads = 0;
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => {
+				reads++;
+				return Promise.resolve(snapshot);
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		const url = preview.url.replace("/viewer", "/export/static.html");
+		try {
+			const attachment = sockets.request(0, url);
+			const response = previewResponse(200, expected.html);
+			expect({ reads, attachment }).toStrictEqual({
+				reads: 1,
+				attachment: {
+					...response,
+					headers: {
+						...response.headers,
+						"Content-Disposition": `attachment; filename="${snapshot.version.ref.artefactId}-v1.html"`,
+					},
+				},
+			});
+		} finally {
+			await preview.close();
+		}
+		expect(sockets.request(0, url)).toStrictEqual(previewResponse(404, "Not found"));
+	});
+
+	it("keeps review exports on the detached opening publication without reopening storage", async () => {
+		const snapshot = publishedPreviewFixture("<p>Opening source</p>");
+		const expected = await transformStaticHtml(snapshot);
+		let published = snapshot;
+		const sockets = listeners();
+		let reads = 0;
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => {
+				reads++;
+				return Promise.resolve(published);
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+			comments() {},
+		});
+		const url = preview.url.replace("/viewer", "/export/static.html");
+		try {
+			snapshot.files[0]!.data.fill(0);
+			published = publishedPreviewFixture("<p>Different bytes under the same reference</p>");
+			const download = await sockets.dispatch(0, url);
+			assert.ok(typeof download === "function");
+			const retry = await sockets.dispatch(0, url);
+			assert.ok(typeof retry === "function");
+			expect({ reads, html: [download().body, retry().body] }).toStrictEqual({
+				reads: 1,
+				html: [expected.html, expected.html],
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it("checks review export requests at admission and dispatch", async () => {
+		const snapshot = publishedPreviewFixture("<p>Opening source</p>");
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+			comments() {},
+		});
+		const url = preview.url.replace("/viewer", "/export/static.html");
+		try {
+			for (const change of [
+				{ target: `/p/${capability}/export/static.html?version=2` },
+				{ target: `/p/${"ff".repeat(32)}/export/static.html` },
+				{ method: "POST" },
+				{ hosts: ["localhost:41000"] },
+				{ disconnectSignal: AbortSignal.abort() },
+			]) {
+				expect(sockets.request(0, url, change)).toStrictEqual(previewResponse(404, "Not found"));
+			}
+			const controller = new AbortController();
+			const disconnected = await sockets.dispatch(0, url, { disconnectSignal: controller.signal });
+			assert.ok(typeof disconnected === "function");
+			controller.abort();
+			expect(disconnected()).toStrictEqual(previewResponse(404, "Not found"));
+			const pending = await sockets.dispatch(0, url);
+			assert.ok(typeof pending === "function");
+			await preview.close();
+			expect(pending()).toStrictEqual(previewResponse(404, "Not found"));
+			expect(sockets.request(0, url)).toStrictEqual(previewResponse(404, "Not found"));
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it("keeps the review preview when the static export cannot include a meter fallback", async () => {
+		const snapshot = publishedPreviewFixture('<meter value="0.5"><img src="missing.png" alt="50%"></meter>');
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+			comments() {},
+		});
+		try {
+			const { body } = sockets.request(0, preview.url);
+			const url = preview.url.replace("/viewer", "/export/static.html");
+			expect({
+				preview: elements(body, ["section"]).some(({ attributes }) => attributes["id"] === "rendition-panel"),
+				download: elements(body, ["a"]).some(({ text }) => text.startsWith("Download static HTML")),
+				unavailable: elements(body, ["p"]).some(({ text }) => text === "Static HTML is unavailable for version 1."),
+				response: await sockets.dispatch(0, url),
+			}).toStrictEqual({
+				preview: true,
+				download: false,
+				unavailable: true,
+				response: previewResponse(404, "Not found"),
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("checks follow requests at dispatch and again before serving the selected rendition", async () => {
 		const snapshot = publishedPreviewFixture("<p>Read this version</p>");
 		const sockets = listeners();
@@ -143,7 +271,7 @@ describe(startInertPreview, () => {
 				interactiveStatus: sockets.request(0, interactiveUrl).status,
 			}).toStrictEqual({
 				starts: [{ origin: "http://127.0.0.1:41000", publication: expected, libraries: readLibraries }],
-				summaries: ["Scripts off"],
+				summaries: ["Scripts off", "Export"],
 				run: [
 					htmlElement("button", { type: "button", id: "run-artefact", "data-url": interactiveUrl, hidden: "" }, "Run"),
 				],
@@ -405,6 +533,7 @@ describe(startInertPreview, () => {
 			}).toStrictEqual({
 				buttons: ["Exact source", "Preview", "Read version 1 entry source"],
 				links: [
+					{ href: `/p/${capability}/export/static.html`, hidden: false, text: "Download static HTML (version 4)" },
 					{ href: "viewer", hidden: false, text: "index.html" },
 					{ href: earlierPagePath, hidden: false, text: "Open version 1 entry source" },
 				],
@@ -549,7 +678,7 @@ describe(startInertPreview, () => {
 				earlier: sockets.request(0, preview.url, { target: `/p/${capability}/versions/3/entry-source` }).status,
 			}).toStrictEqual({
 				buttons: ["Exact source", "Preview"],
-				links: ["index.html"],
+				links: ["Download static HTML (version 4)", "index.html"],
 				earlier: 404,
 			});
 		} finally {
