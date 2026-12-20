@@ -135,6 +135,32 @@ function edited(original: ReviewCommit, userComment: string) {
 }
 
 describe("review journals in SQLite", () => {
+	it("preserves an operation conflict even if the caller repeats the previous digest", async () => {
+		await withReferenceStore(async (root) => {
+			const journals = new ReviewJournals(root);
+			const owner = { bindingId: binding.id, sessionId: "session", workspaceId: "space", branchId: "v1" };
+			const { snapshot, update } = await root.run(async (scope) => {
+				const page = await journals.inspectDocumentPage(owner, scope, { limit: 1, continuation: undefined });
+				const original = change(page.snapshot.head);
+				const revision = edit(original, 1);
+				await page.snapshot.run(scope, async (journal) => {
+					await journal.append(
+						original,
+						() => {},
+						() => {},
+					);
+					await journal.revise(revision, () => {});
+				});
+				return { snapshot: page.snapshot, update: revision };
+			});
+			await expect(
+				root.run((scope) =>
+					snapshot.run(scope, (journal) => journal.revise({ ...update, userComment: "Different" }, () => {})),
+				),
+			).rejects.toStrictEqual(new ReviewConflictError("operation"));
+		});
+	});
+
 	it("commits explicit pin choices only while the target binding is current", async () => {
 		await withReferenceStore(async (root) => {
 			const journals = new ReviewJournals(root);
@@ -413,7 +439,9 @@ describe("review journals in SQLite", () => {
 			expectedRevision: 0,
 			match: manual,
 		};
+		reviews.savePinPlacement(input);
 		reviews.revise({ ...revisionInput(original, 1), action: "delete" });
+		expect(reviews.pinPlacements(input.targetScope, [input.commitId])).toStrictEqual(new Map());
 		expect(() => reviews.savePinPlacement(input)).toThrow(new ReviewConflictError("revision"));
 	});
 

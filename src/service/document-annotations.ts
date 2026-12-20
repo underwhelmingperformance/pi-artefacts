@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
-import type { AnnotationSnapshot, Generation, Page, ReadSnapshot, VersionRef } from "../api/types.ts";
+import { parseIdentifier } from "../api/identifiers.ts";
+import type { AnnotationId, AnnotationSnapshot, Generation, Page, ReadSnapshot, VersionRef } from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type { ElementPinPoint, OriginalPinAnchor, OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
 import { exactReviewDraftScope } from "../domain/exact-review-draft.ts";
@@ -65,6 +66,39 @@ export type SubmitDocumentAnnotationInput = SubmitReviewInput & {
 	readonly draftRevision?: number;
 } & AnnotationTarget;
 
+export type ReviseDocumentAnnotationInput = SubmitReviewInput & { readonly annotationId: AnnotationId } & (
+		| { readonly action: "edit"; readonly userComment: string }
+		| { readonly action: "delete" }
+	);
+
+type AnnotationInput = SubmitDocumentAnnotationInput | ReviseDocumentAnnotationInput;
+
+function checkedRevision(value: unknown): ReviseDocumentAnnotationInput {
+	return validateInput(() => {
+		const base = ["operationId", "expectedRevision", "annotationId", "action"];
+		const fields = fixedDataFields(value, [base, [...base, "userComment"]]);
+		const id = parseIdentifier("annotation", fields.get("annotationId"));
+		if (!id.ok) {
+			throw new InputValidationError("Expected an annotation identifier.");
+		}
+		const identity = {
+			...submitReviewInput({
+				operationId: fields.get("operationId"),
+				expectedRevision: fields.get("expectedRevision"),
+			}),
+			annotationId: id.value,
+		};
+		const action = fields.get("action");
+		if (action === "edit" && fields.has("userComment")) {
+			return { ...identity, action, userComment: reviewPlainComment(fields.get("userComment")) };
+		}
+		if (action === "delete" && !fields.has("userComment")) {
+			return { ...identity, action };
+		}
+		throw new InputValidationError("Supply comment text only when editing an annotation.");
+	});
+}
+
 function submissionTarget(fields: ReadonlyMap<string, unknown>): AnnotationTarget {
 	if (fields.has("pin")) {
 		const pin = submittedAnnotationAnchor(fields.get("pin"));
@@ -116,13 +150,20 @@ function sameHead(left: ReviewHead, right: ReviewHead): boolean {
 }
 
 interface InspectedSubmission {
-	readonly input: SubmitDocumentAnnotationInput;
+	readonly input: AnnotationInput;
 	readonly digest: string;
 	readonly snapshot: DocumentJournalSnapshot;
 	readonly operation: ReviewOperation | undefined;
 }
 
-type AnnotationOperationMode = "submit" | "replay";
+type AnnotationOperationMode = "write" | "replay";
+
+function requireReceipt({ receipt }: CheckedOperation): ReviewReceipt {
+	if (receipt === undefined) {
+		throw new ReviewConflictError("authority");
+	}
+	return receipt;
+}
 
 interface CheckedOperation {
 	readonly receipt: ReviewReceipt | undefined;
@@ -574,25 +615,29 @@ export class DocumentAnnotations {
 	}
 
 	async submit(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt> {
-		const { receipt } = await this.#checkOperation(value, authority, "submit");
-		if (receipt === undefined) {
-			throw new ReviewConflictError("authority");
-		}
+		return requireReceipt(await this.#checkOperation(checkedSubmission(value), authority, "write"));
+	}
+
+	async revise(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt> {
+		return requireReceipt(await this.#checkOperation(checkedRevision(value), authority, "write"));
+	}
+
+	async replayRevision(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt | undefined> {
+		const { receipt } = await this.#checkOperation(checkedRevision(value), authority, "replay");
 		return receipt;
 	}
 
 	async replay(value: unknown, authority: AnnotationBindingAuthority): Promise<ReviewReceipt | undefined> {
-		const { receipt } = await this.#checkOperation(value, authority, "replay");
+		const { receipt } = await this.#checkOperation(checkedSubmission(value), authority, "replay");
 		return receipt;
 	}
 
 	async #checkOperation(
-		value: unknown,
+		input: AnnotationInput,
 		authority: AnnotationBindingAuthority,
 		mode: AnnotationOperationMode,
 	): Promise<CheckedOperation> {
-		const input = checkedSubmission(value);
-		if (input.draftRevision !== undefined && !this.#selection.canSaveDrafts) {
+		if ("draftRevision" in input && input.draftRevision !== undefined && !this.#selection.canSaveDrafts) {
 			throw new ReviewConflictError("authority");
 		}
 		const checked =
@@ -604,7 +649,7 @@ export class DocumentAnnotations {
 	}
 
 	async #checkAtHead(
-		input: SubmitDocumentAnnotationInput,
+		input: AnnotationInput,
 		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
 		mode: AnnotationOperationMode,
 	): Promise<CheckedOperation | undefined> {
@@ -680,6 +725,20 @@ export class DocumentAnnotations {
 					}
 					if (input.expectedRevision !== head.revision) {
 						throw new ReviewConflictError("revision");
+					}
+					if ("action" in input) {
+						const revised = await journal.revise(
+							{
+								...input,
+								ref,
+								scopeId: head.scope,
+								bindingGeneration: this.#selection.generation,
+								digest,
+							},
+							requireCurrent,
+						);
+						checked({ receipt: reviewReceipt(revised) });
+						return;
 					}
 					const next = this.#commit(journal, input, digest);
 					const savedDraft =

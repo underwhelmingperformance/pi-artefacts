@@ -16,6 +16,7 @@ import type {
 	ReviewChange,
 	ReviewCommitEntry,
 	ReviewJournalPosition,
+	ReviewRevision,
 	SavedDraftSubmission,
 	SavedPinPlacement,
 } from "./sqlite-reviews.ts";
@@ -58,6 +59,7 @@ interface DocumentPageRequest {
 
 export interface CheckedDocumentJournal {
 	readonly head: ReviewHead;
+	readonly revise: (change: ReviewRevision, validate: () => void) => Promise<ReviewOperation>;
 	readonly append: (
 		next: ReviewCommit,
 		validate: () => void,
@@ -112,25 +114,41 @@ export class ReviewJournals {
 		return Object.freeze(head);
 	}
 
-	async #append(scope: LockScope, change: ReviewChange, validate: () => void, committed: () => void): Promise<void> {
+	async #append(
+		scope: LockScope,
+		change: ReviewChange | ReviewRevision,
+		validate: () => void,
+	): Promise<ReviewOperation> {
 		const queries = this.#queries(scope);
 		try {
-			await queries.appendReview(change, validate);
+			return await queries.appendReview(change, validate);
 		} catch (error) {
-			const { scopeId, next } = change;
-			const [receipt] = await Promise.allSettled([
-				queries.reviewOperation(scopeId, next.operation.operationId, next.ref),
-			]);
+			if (error instanceof ReviewConflictError) {
+				throw error;
+			}
+			const { scopeId } = change;
+			const ref = "next" in change ? change.next.ref : change.ref;
+			const expected =
+				"next" in change
+					? change.next.operation
+					: {
+							action: change.action,
+							operationId: change.operationId,
+							annotationId: change.annotationId,
+							digest: change.digest,
+							revision: change.expectedRevision + 1,
+						};
+			const [receipt] = await Promise.allSettled([queries.reviewOperation(scopeId, expected.operationId, ref)]);
 			if (receipt.status === "rejected") {
 				throw new AggregateError([errorCause(error), errorCause(receipt.reason)], "Annotation commit recovery failed", {
 					cause: error,
 				});
 			}
-			if (!isDeepStrictEqual(receipt.value, next.operation)) {
+			if (!receipt.value || !isDeepStrictEqual(receipt.value, expected)) {
 				throw error;
 			}
+			return receipt.value;
 		}
-		committed();
 	}
 
 	#snapshot(scopeId: string, head: ReviewHead): DocumentJournalSnapshot {
@@ -141,8 +159,11 @@ export class ReviewJournals {
 					use(
 						{
 							head: await this.#head(scopeId, scope),
-							append: (next, validate, committed, savedDraft) =>
-								this.#append(scope, { scopeId, next, ...(savedDraft ? { savedDraft } : {}) }, validate, committed),
+							append: async (next, validate, committed, savedDraft) => {
+								await this.#append(scope, { scopeId, next, ...(savedDraft ? { savedDraft } : {}) }, validate);
+								committed();
+							},
+							revise: (change, validate) => this.#append(scope, { ...change, scopeId }, validate),
 						},
 						scope,
 					),

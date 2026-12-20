@@ -407,6 +407,121 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
+	it.each(["submit", "revise"] as const)("rejects invalid %s input through its promise", async (method) => {
+		await withReferenceStore(async (root) => {
+			const service = new DocumentAnnotations(root, annotationSelection(allocation.ref));
+			await root.run(async (scope) => {
+				await expect(service[method]({}, bindingAuthority(root, scope))).rejects.toBeInstanceOf(InputValidationError);
+			});
+		});
+	});
+
+	it.each([{ action: "edit", userComment: "Replacement" }, { action: "delete" }])(
+		"rolls back $action if the paired viewer loses authority before commit",
+		async (change) => {
+			await withReferenceStore(async (root) => {
+				const { version } = await seedReferenceVersion(root);
+				const selection = annotationSelection(version.ref);
+				const writer = new DocumentAnnotations(root, selection);
+				const { annotationId } = await submit(root, writer, {
+					operationId: newOperationId(),
+					expectedRevision: 0,
+					userComment: "Keep me",
+				});
+				const before = await readPage(root, writer, {});
+				const available = new AbortController();
+				const denied = new ReviewConflictError("authority");
+				const journal = beforeApproval(root, () => {
+					available.abort(denied);
+				});
+				const service = new DocumentAnnotations(root, selection, journal);
+				const input = { ...change, annotationId, operationId: newOperationId(), expectedRevision: 1 };
+				await expect(
+					root.run((scope) =>
+						service.revise(input, {
+							...bindingAuthority(root, scope),
+							requireCurrent: () => {
+								available.signal.throwIfAborted();
+							},
+						}),
+					),
+				).rejects.toStrictEqual(denied);
+				await expect(readPage(root, writer, {})).resolves.toStrictEqual(before);
+			});
+		},
+	);
+
+	it("refuses stale deletes, unexpected fields and changed retries", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const service = new DocumentAnnotations(root, annotationSelection(version.ref));
+			const { annotationId } = await submit(root, service, {
+				operationId: newOperationId(),
+				expectedRevision: 0,
+				userComment: "Private",
+			});
+			const revise = (value: unknown) => root.run((scope) => service.revise(value, bindingAuthority(root, scope)));
+			const edit = {
+				action: "edit",
+				operationId: newOperationId(),
+				expectedRevision: 1,
+				annotationId,
+				userComment: "Edited",
+			};
+			const remove = { action: "delete", expectedRevision: 1, annotationId, operationId: newOperationId() };
+			await revise(edit);
+			await expect(revise(remove)).rejects.toStrictEqual(new ReviewConflictError("revision"));
+			await expect(revise({ ...remove, userComment: "Extra" })).rejects.toBeInstanceOf(InputValidationError);
+			await expect(revise({ ...edit, userComment: "Changed" })).rejects.toStrictEqual(
+				new ReviewConflictError("operation"),
+			);
+		});
+	});
+
+	it("edits and deletes a local comment without reviving it on retry", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const service = new DocumentAnnotations(root, selection);
+			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Original" };
+			const added = await submit(root, service, input);
+			const { annotationId } = added;
+			assert.ok(annotationId);
+			const revise = (value: unknown) => root.run((scope) => service.revise(value, bindingAuthority(root, scope)));
+			const edit = {
+				action: "edit",
+				operationId: newOperationId(),
+				expectedRevision: 1,
+				annotationId,
+				userComment: "Edited",
+			};
+			const remove = { action: "delete", operationId: newOperationId(), expectedRevision: 2, annotationId };
+			const edited = await revise(edit);
+			expect(edited).toStrictEqual({ operationId: edit.operationId, annotationId, revision: 2 });
+			await expect(readPage(root, service, {})).resolves.toStrictEqual({
+				revision: 2,
+				items: [
+					{
+						id: annotationId,
+						ref: version.ref,
+						kind: "document",
+						userComment: edit.userComment,
+						submittedFrom: "trusted-shell",
+					},
+				],
+			});
+			const removed = await revise(remove);
+			expect(removed).toStrictEqual({ operationId: remove.operationId, annotationId, revision: 3 });
+			const reader = new DocumentAnnotations(root, selection);
+			expect({
+				add: await submit(root, reader, input),
+				edit: await root.run((scope) => reader.replayRevision(edit, bindingAuthority(root, scope))),
+				remove: await revise(remove),
+				page: await readPage(root, reader, {}),
+			}).toStrictEqual({ add: added, edit: edited, remove: removed, page: { revision: 3, items: [] } });
+		});
+	});
+
 	it("reopens a checked pin and its exact replay only in the original version journal", async () => {
 		await withReferenceStore(async (root) => {
 			const original = await seedReferenceVersion(root);
@@ -1382,7 +1497,8 @@ describe(DocumentAnnotations, () => {
 				})),
 			);
 			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Committed once" };
-			const receipt = await submit(root, new DocumentAnnotations(root, selection, journal), input);
+			const interrupted = new DocumentAnnotations(root, selection, journal);
+			const receipt = await submit(root, interrupted, input);
 			const reopened = new DocumentAnnotations(root, selection);
 			await expect(submit(root, reopened, input)).resolves.toStrictEqual(receipt);
 			await expect(readPage(root, reopened, {})).resolves.toStrictEqual({
@@ -1397,6 +1513,18 @@ describe(DocumentAnnotations, () => {
 					},
 				],
 			});
+			const edit = {
+				action: "edit",
+				annotationId: receipt.annotationId,
+				operationId: newOperationId(),
+				userComment: "Edited once",
+				expectedRevision: 1,
+			};
+			const revised = await root.run((scope) => interrupted.revise(edit, bindingAuthority(root, scope)));
+			expect(revised).toStrictEqual({ operationId: edit.operationId, annotationId: receipt.annotationId, revision: 2 });
+			await expect(root.run((scope) => reopened.revise(edit, bindingAuthority(root, scope)))).resolves.toStrictEqual(
+				revised,
+			);
 		});
 	});
 
