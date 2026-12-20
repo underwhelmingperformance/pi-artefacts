@@ -13,6 +13,7 @@ const geometrySpec = "tests/browser/private-review-geometry.spec.ts";
 const formSpecs = [...editingSpecs, focusSpec, geometrySpec];
 const reviewSpecs = [...formSpecs, ...sessionSpecs];
 const following = "tests/browser/following.spec.ts";
+const installed = "tests/browser/installed-package.spec.ts";
 const interactiveExport = "tests/browser/interactive-export.spec.ts";
 const exportTest = "tests/export/interactive-html.test.ts";
 const interactivePreview = "tests/browser/interactive-preview.spec.ts";
@@ -322,7 +323,22 @@ describe("staged checks", () => {
 		{
 			change: "the shared form helpers",
 			diff: "M\0tests/browser/private-review-form-fixture.ts\0",
-			expected: { tests: [], browser: [...formSpecs, following], packed: false },
+			expected: { tests: [], browser: [...formSpecs, following, installed], packed: false },
+		},
+		{
+			change: "the shared review terminal",
+			diff: "M\0tests/browser/private-review-fixture.ts\0",
+			expected: { tests: [], browser: [...reviewSpecs, following, installed], packed: false },
+		},
+		...["pi-host.mts", "packed-consumer.ts", "consumer/pnpm-lock.yaml"].map((file) => ({
+			change: `the installed workflow dependency ${file}`,
+			diff: `M\0tests/package/${file}\0`,
+			expected: { tests: [], browser: [installed], packed: true },
+		})),
+		{
+			change: "the installed browser driver",
+			diff: "M\0tests/package/pi-workflow.mts\0",
+			expected: { tests: [], browser: [installed], packed: false },
 		},
 		{
 			change: "the private review command terminal",
@@ -389,11 +405,11 @@ describe("staged checks", () => {
 				packed: false,
 			},
 		},
-		...["terminal", "fixture"].map((helper) => ({
-			change: `the shared private review ${helper}`,
-			diff: `M\0tests/browser/private-review-${helper}.ts\0`,
+		{
+			change: "the shared private review terminal",
+			diff: "M\0tests/browser/private-review-terminal.ts\0",
 			expected: { tests: [], browser: [...reviewSpecs, following], packed: false },
-		})),
+		},
 		...["inline-style", "png", "rendition-targets", "static-html", "static-html-types"].map((module) => ({
 			change: `the ${module} rendition module`,
 			diff: `M\0src/export/${module}.ts\0`,
@@ -592,10 +608,18 @@ describe("staged checks", () => {
 				packed: false,
 			},
 		},
-		...["capture-cleanup", "capture-cleanup-command", "capture-cleanup-confirmation"].map((module) => ({
+		...[
+			{ module: "capture-cleanup", browser: [] },
+			{ module: "capture-cleanup-command", browser: [installed] },
+			{ module: "capture-cleanup-confirmation", browser: [installed] },
+		].map(({ module, browser }) => ({
 			change: module,
 			diff: `M\0src/pi/${module}.ts\0`,
-			expected: { tests: ["tests/pi/capture-cleanup-command.test.ts"], browser: [], packed: false },
+			expected: {
+				tests: ["tests/pi/capture-cleanup-command.test.ts"],
+				browser,
+				packed: false,
+			},
 		})),
 		{
 			change: "the Pi configuration command",

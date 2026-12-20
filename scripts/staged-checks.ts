@@ -17,6 +17,7 @@ const formSpecs = [...editingSpecs, reviewFocus, reviewGeometry];
 const reviewForm = [...formSpecs, reviewLifecycle];
 const reviewSpecs = [...reviewForm, reviewCommand];
 const reviewSessions = [reviewLifecycle, reviewCommand];
+const installed = "tests/browser/installed-package.spec.ts";
 const following = "tests/browser/following.spec.ts";
 const pageData = "tests/browser/page-data.spec.ts";
 const interactiveSpecs = ["tests/browser/interactive-preview.spec.ts", pageData];
@@ -96,6 +97,8 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/pi/artefact-configuration-command.ts", nativeAuthoringSpecs],
 	["src/pi/artefact-viewer-command.ts", [reviewCommand]],
 	["src/pi/artefact-title.ts", [reviewCommand]],
+	["src/pi/capture-cleanup-command.ts", [installed]],
+	["src/pi/capture-cleanup-confirmation.ts", [installed]],
 	["src/pi/native-authoring.ts", nativeAuthoringSpecs],
 	["src/pi/native-review-draft-command.ts", reviewSessions],
 	["src/pi/native-viewer-review.ts", [...reviewSpecs, ...interactiveSpecs]],
@@ -107,9 +110,9 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["tests/browser/private-review-submissions.ts", [reviewEarlier, reviewLifecycle]],
 	["tests/browser/earlier-pin-notes.ts", [reviewEarlier, reviewLifecycle]],
 	["tests/browser/private-review-terminal.ts", [...reviewSpecs, following]],
-	["tests/browser/private-review-fixture.ts", [...reviewSpecs, following]],
+	["tests/browser/private-review-fixture.ts", [...reviewSpecs, following, installed]],
 	["tests/browser/private-review-form-terminal.ts", [...reviewForm, following]],
-	["tests/browser/private-review-form-fixture.ts", [...formSpecs, following]],
+	["tests/browser/private-review-form-fixture.ts", [...formSpecs, following, installed]],
 	["tests/browser/private-review-command-terminal.ts", [reviewCommand]],
 	["tests/service/fixture-libraries.ts", [...reviewForm, following]],
 ]);
@@ -495,7 +498,18 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add("tests/scripts/staged-files.test.ts");
 			continue;
 		}
+		if (path === "tests/package/pi-workflow.mts") {
+			browser.add(installed);
+			continue;
+		}
 		if (path.startsWith("tests/package/")) {
+			if (
+				path === "tests/package/pi-host.mts" ||
+				path === "tests/package/packed-consumer.ts" ||
+				path.startsWith("tests/package/consumer/")
+			) {
+				browser.add(installed);
+			}
 			packed = true;
 			continue;
 		}

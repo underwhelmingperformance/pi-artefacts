@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { on, once } from "node:events";
 import { findPackageJSON } from "node:module";
 import { basename, dirname, join } from "node:path";
@@ -22,16 +23,22 @@ export function launchReviewTerminal(
 	const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
 	assert.ok(manifest !== undefined);
 	const script = directory === undefined ? entry : join(directory, `${basename(fileURLToPath(entry), ".ts")}.js`);
-	const child = fork(script, [tuiMode, scratch, phase], {
-		env: {
-			...testEnvironment(scratch, process.env),
-			PI_PACKAGE_DIR: dirname(manifest),
-			TMPDIR: scratch,
-			TMP: scratch,
-			TEMP: scratch,
-		},
-		stdio: ["ignore", "ignore", "pipe", "ipc"],
-	});
+	return reviewTerminal(() =>
+		fork(script, [tuiMode, scratch, phase], {
+			env: {
+				...testEnvironment(scratch, process.env),
+				PI_PACKAGE_DIR: dirname(manifest),
+				TMPDIR: scratch,
+				TMP: scratch,
+				TEMP: scratch,
+			},
+			stdio: ["ignore", "ignore", "pipe", "ipc"],
+		}),
+	);
+}
+
+export function reviewTerminal(start: () => ChildProcess) {
+	const child = start();
 	assert.ok(child.stderr);
 	let diagnostic = "";
 	child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
@@ -64,8 +71,12 @@ export function launchReviewTerminal(
 			assert.equal(message.kind, kind);
 			return message.value;
 		},
-		async quit(): Promise<void> {
-			this.command("/quit");
+		async quit(stop?: object): Promise<void> {
+			if (stop) {
+				this.send(stop);
+			} else {
+				this.command("/quit");
+			}
 			const [code] = await exited;
 			expect(code).toBe(0);
 		},

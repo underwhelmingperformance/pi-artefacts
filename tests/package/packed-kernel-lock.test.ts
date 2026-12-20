@@ -263,7 +263,7 @@ describe("packed kernel locks", () => {
 				env: environment,
 			});
 			await Promise.all(
-				[extensionFile, appDataFile, privateReviewFile, backupRenameFile, gioFixture].map((file) =>
+				[extensionFile, "pi-host.mts", appDataFile, privateReviewFile, backupRenameFile, gioFixture].map((file) =>
 					copyFile(join(fixtures, file), join(consumer, file)),
 				),
 			);
