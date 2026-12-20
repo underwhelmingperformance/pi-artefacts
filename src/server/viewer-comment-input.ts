@@ -2,6 +2,7 @@ import { parseIdentifier } from "../api/identifiers.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import { exactReviewComment } from "../domain/exact-review-draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import { pinChoice } from "../domain/pin-placement.ts";
 import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
 import { privateReviewCommentUnits } from "./private-review-form-view.ts";
 import { formValue } from "./review-form-input.ts";
@@ -52,7 +53,7 @@ export function viewerCommentInput(body: string): ViewerCommentInput | undefined
 			return undefined;
 		}
 		const raw = field.slice(separator + 1);
-		const value = key === "pin" || key === "comment" ? formValue(raw, "") : raw;
+		const value = key === "pin" || key === "comment" || key === "choice" ? formValue(raw, "") : raw;
 		if (value === undefined) {
 			return undefined;
 		}
@@ -75,6 +76,21 @@ export function viewerCommentInput(body: string): ViewerCommentInput | undefined
 	const capability = fields.get("capability");
 	if (capability === undefined || !token.test(capability)) {
 		return undefined;
+	}
+	if (action === "place") {
+		const placement = fields.get("placement");
+		const choice = fields.get("choice");
+		if (fields.size !== 4 || placement === undefined || !token.test(placement) || choice === undefined) {
+			return undefined;
+		}
+		try {
+			return { action, capability, placement, choice: pinChoice(JSON.parse(choice)) };
+		} catch (error) {
+			if (error instanceof InputValidationError || error instanceof SyntaxError) {
+				return undefined;
+			}
+			throw error;
+		}
 	}
 	if (action === "add") {
 		return parseAddition(fields, capability);

@@ -1,3 +1,4 @@
+import type { NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
 import { bounded, checkedClip } from "./review-pin-geometry.ts";
 
@@ -21,8 +22,23 @@ interface Confirmation {
 	readonly interaction: number;
 	readonly request: number;
 }
+export interface SpotlightCommand extends NormalisedElementPosition {
+	readonly kind: "spotlight";
+	readonly request: number;
+	readonly keys: readonly string[];
+	readonly current: string;
+}
+export function adjacentCandidate(
+	{ keys, current }: Pick<SpotlightCommand, "keys" | "current">,
+	direction: number,
+): string | undefined {
+	return keys[(keys.indexOf(current) + direction + keys.length) % keys.length];
+}
+
 export type FrameCommand =
-	| { readonly kind: "connect" | "disconnect" | "stop" }
+	| { readonly kind: "connect" | "disconnect" | "stop" | "clear-spotlight" }
+	| SpotlightCommand
+	| { readonly kind: "confirm-spotlight"; readonly request: number; readonly confirmation: number }
 	| PickCommand
 	| ({ readonly kind: "confirm-focus" } & Confirmation)
 	| { readonly kind: "watch"; readonly watch: number; readonly keys: readonly string[] }
@@ -35,7 +51,17 @@ export type FrameCommand =
 	  };
 
 export type FrameBox = readonly [string, number, number, number, number, number, number, number, number];
+interface SpotlightMeasurement {
+	readonly request: number;
+	readonly viewport: string;
+	readonly point: readonly [number, number] | "outside";
+}
+
 export type FrameEvent =
+	| ({ readonly kind: "spotlight-visibility" } & SpotlightMeasurement)
+	| ({ readonly kind: "confirm-spotlight-ack"; readonly confirmation: number } & SpotlightMeasurement)
+	| { readonly kind: "candidate"; readonly request: number; readonly nodeId: string }
+	| { readonly kind: "cancel-spotlight"; readonly request: number }
 	| { readonly kind: "ready" | "departed" }
 	| { readonly kind: "focus-lost"; readonly departedAt: number }
 	| {
@@ -112,12 +138,41 @@ export function frameCommand(value: unknown, route: FrameRoute): (Envelope & Fra
 	switch (kind) {
 		case "connect":
 		case "disconnect":
+		case "clear-spotlight":
 		case "stop": {
 			return { ...envelope, kind };
 		}
 		case "confirm-focus": {
 			return serial(pick) && serial(interaction) && serial(request)
 				? { ...envelope, kind, pick, interaction, request }
+				: undefined;
+		}
+		case "confirm-spotlight": {
+			const { confirmation } = value;
+			return serial(request) && serial(confirmation) && confirmation > request
+				? { ...envelope, kind, request, confirmation }
+				: undefined;
+		}
+		case "spotlight": {
+			const { current } = value;
+			if (
+				!serial(request) ||
+				typeof current !== "string" ||
+				!Array.isArray(keys) ||
+				!fraction(horizontal) ||
+				!fraction(vertical)
+			) {
+				return undefined;
+			}
+			const checked = new Set<string>();
+			for (const key of keys) {
+				if (typeof key !== "string" || checked.has(key)) {
+					return undefined;
+				}
+				checked.add(key);
+			}
+			return checked.has(current)
+				? { ...envelope, kind, request, keys: [...checked], current, x: horizontal, y: vertical }
 				: undefined;
 		}
 		case "watch": {

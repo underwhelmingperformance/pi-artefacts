@@ -14,12 +14,26 @@ const pick = {
 	origin: [-20, 5],
 };
 const locate = { ...envelope, kind: "locate", watch: 1, nodeId: "target", x: 0, y: 1 };
+const confirmation = { ...envelope, kind: "confirm-spotlight", request: 1, confirmation: 2 };
+const spotlight = {
+	...envelope,
+	kind: "spotlight",
+	request: 1,
+	keys: ["first", "second"],
+	current: "second",
+	x: 0.2,
+	y: 0.75,
+};
 
 describe("commands from the preview shell", () => {
 	it.each([
 		pick,
 		{ ...pick, kind: "pick-viewport", clip: "outside" },
 		locate,
+		spotlight,
+		confirmation,
+		{ ...spotlight, keys: ["second"] },
+		{ ...envelope, kind: "clear-spotlight" },
 		{ ...envelope, kind: "watch", watch: 1, keys: ["target"] },
 		{ ...envelope, kind: "watch", watch: 1, keys: Array.from({ length: 20 }, (_, index) => String(index)) },
 		{ ...envelope, kind: "confirm-focus", request: 1, pick: 2, interaction: 3 },
@@ -36,6 +50,15 @@ describe("commands from the preview shell", () => {
 		{ ...pick, revision: pick.pick },
 		{ ...pick, viewport: "100px" },
 		{ ...locate, y: 1.01 },
+		{ ...spotlight, request: 0 },
+		{ ...confirmation, request: 0 },
+		{ ...confirmation, confirmation: 1 },
+		{ ...spotlight, x: undefined },
+		{ ...spotlight, y: 1.01 },
+		{ ...spotlight, current: "other" },
+		{ ...spotlight, keys: ["second", "second"] },
+		{ ...spotlight, keys: [0, "second"] },
+		{ ...spotlight, keys: [] },
 		{ ...envelope, kind: "watch", watch: 1, keys: ["target", 0] },
 		{ ...envelope, kind: "watch", watch: 1, keys: Array.from({ length: 21 }, (_, index) => String(index)) },
 		{ ...envelope, kind: "confirm-focus", request: 1, pick: 2 },

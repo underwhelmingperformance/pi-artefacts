@@ -4,6 +4,7 @@ import { Buffer, isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
+import { reviewStylesheet as commentStylesheet } from "#review-stylesheet";
 import { sourceViewScript } from "#source-view-script";
 import { reviewScript } from "#viewer-comments-script";
 
@@ -132,7 +133,7 @@ function notFound(): PreviewResponse {
 
 const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
-const reviewStylesheet = `${sourceViewStylesheet}\n${viewerElementPickerStylesheet}`;
+const reviewStylesheet = `${sourceViewStylesheet}\n${commentStylesheet}\n${viewerElementPickerStylesheet}`;
 const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
 const reviewScriptHash = createHash("sha256").update(reviewScript).digest("base64");
 

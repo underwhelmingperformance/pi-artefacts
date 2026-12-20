@@ -1,5 +1,6 @@
 import type { FrameBox, FrameEvent, FrameRoute, PickCommand } from "./rendition-messages.ts";
-import { frameCommand } from "./rendition-messages.ts";
+import { adjacentCandidate, frameCommand } from "./rendition-messages.ts";
+import { Spotlight } from "./rendition-spotlight.ts";
 import { checkedClip, checkedRectangle, contains, intersect, visiblePoint } from "./review-pin-geometry.ts";
 import type { Clip, Rectangle } from "./review-pin-geometry.ts";
 
@@ -28,6 +29,7 @@ interface Watch {
 interface Review {
 	channel: string | undefined;
 	picking: ActivePick | undefined;
+	spotlight: Spotlight | undefined;
 	selections: { readonly pick: number; readonly first: number; last: number } | undefined;
 	watch: Watch | undefined;
 	geometryFrame: number | undefined;
@@ -115,6 +117,7 @@ function listen(route: FrameRoute) {
 	const review: Review = {
 		channel: undefined,
 		picking: undefined,
+		spotlight: undefined,
 		selections: undefined,
 		watch: undefined,
 		geometryFrame: undefined,
@@ -393,7 +396,20 @@ function listen(route: FrameRoute) {
 	addEventListener(
 		"click",
 		(event) => {
-			if (!review.picking || !event.isTrusted) {
+			if (!event.isTrusted) {
+				return;
+			}
+			const { spotlight } = review;
+			if (spotlight) {
+				const nodeId = spotlight.candidate(event.composedPath());
+				if (nodeId !== undefined && measure(nodeId)) {
+					event.preventDefault();
+					event.stopImmediatePropagation();
+					emit({ kind: "candidate", request: spotlight.view.request, nodeId });
+				}
+				return;
+			}
+			if (!review.picking) {
 				return;
 			}
 			event.preventDefault();
@@ -412,7 +428,33 @@ function listen(route: FrameRoute) {
 	addEventListener(
 		"keydown",
 		(event) => {
-			if (!review.picking || !event.isTrusted) {
+			if (!event.isTrusted) {
+				return;
+			}
+			if (
+				review.spotlight &&
+				!event.altKey &&
+				!event.metaKey &&
+				!event.ctrlKey &&
+				(event.key === "ArrowRight" || event.key === "ArrowLeft")
+			) {
+				event.preventDefault();
+				event.stopImmediatePropagation();
+				const { view } = review.spotlight;
+				const nodeId = adjacentCandidate(view, event.key === "ArrowRight" ? 1 : -1);
+				if (nodeId !== undefined) {
+					emit({ kind: "candidate", request: view.request, nodeId });
+				}
+				return;
+			}
+			if (review.spotlight && event.key === "Escape" && !event.repeat) {
+				event.preventDefault();
+				event.stopImmediatePropagation();
+				emit({ kind: "cancel-spotlight", request: review.spotlight.view.request });
+				clearSpotlight();
+				return;
+			}
+			if (!review.picking) {
 				return;
 			}
 			if (event.key === "Tab") {
@@ -452,14 +494,29 @@ function listen(route: FrameRoute) {
 		emit({ kind: "geometry", watch: watch.id, viewport: viewport(), boxes });
 	}
 
+	function renderSpotlight(confirmation?: number) {
+		const { spotlight } = review;
+		if (!spotlight) {
+			return;
+		}
+		const point = spotlight.render(measure, frameClip());
+		const measurement = { request: spotlight.view.request, viewport: viewport(), point };
+		if (confirmation !== undefined) {
+			emit({ kind: "confirm-spotlight-ack", confirmation, ...measurement });
+			return;
+		}
+		emit({ kind: "spotlight-visibility", ...measurement });
+	}
+
 	function refreshPicker() {
 		refreshOutline();
-		if (!review.watch || review.geometryFrame !== undefined) {
+		if ((!review.watch && !review.spotlight) || review.geometryFrame !== undefined) {
 			return;
 		}
 		review.geometryFrame = requestAnimationFrame(() => {
 			review.geometryFrame = undefined;
 			measureGeometry();
+			renderSpotlight();
 		});
 	}
 	const resize = new ResizeObserver(refreshPicker);
@@ -476,10 +533,10 @@ function listen(route: FrameRoute) {
 		true,
 	);
 	let observedGeometry = new Set<Element>();
-	function resetWatch(next?: Watch) {
-		review.watch = next;
-		const observed = new Set<Element>(next ? [document.body] : []);
-		for (const id of next?.keys ?? []) {
+	function observeTargets() {
+		const { watch, spotlight } = review;
+		const observed = new Set<Element>(watch || spotlight ? [document.body] : []);
+		for (const id of [...(watch?.keys ?? []), ...(spotlight?.view.keys ?? [])]) {
 			const node = targets.get(id);
 			if (!node) {
 				continue;
@@ -500,6 +557,19 @@ function listen(route: FrameRoute) {
 			}
 		}
 		observedGeometry = observed;
+	}
+
+	function clearSpotlight() {
+		if (review.spotlight) {
+			review.spotlight.remove();
+			review.spotlight = undefined;
+			observeTargets();
+		}
+	}
+
+	function resetWatch(next?: Watch) {
+		review.watch = next;
+		observeTargets();
 		// A replacement watch can complete Locate before an offscreen frame receives an animation frame.
 		measureGeometry();
 	}
@@ -539,6 +609,7 @@ function listen(route: FrameRoute) {
 	}
 
 	function begin(data: PickCommand) {
+		clearSpotlight();
 		stop();
 		review.selections = undefined;
 		const laidOut = updateTabStops();
@@ -588,6 +659,7 @@ function listen(route: FrameRoute) {
 		switch (data.kind) {
 			case "connect":
 			case "disconnect": {
+				clearSpotlight();
 				stop();
 				review.selections = undefined;
 				resetWatch();
@@ -620,6 +692,29 @@ function listen(route: FrameRoute) {
 					picking.view = data;
 					acknowledge(data);
 				}
+				return;
+			}
+			case "spotlight": {
+				if (!data.keys.every((key) => targets.has(key))) {
+					return;
+				}
+				stop();
+				review.selections = undefined;
+				review.spotlight?.remove();
+				review.spotlight = new Spotlight(data, targets);
+				locate(data.current, data);
+				observeTargets();
+				renderSpotlight();
+				return;
+			}
+			case "confirm-spotlight": {
+				if (review.spotlight?.view.request === data.request) {
+					renderSpotlight(data.confirmation);
+				}
+				return;
+			}
+			case "clear-spotlight": {
+				clearSpotlight();
 				return;
 			}
 			case "watch": {

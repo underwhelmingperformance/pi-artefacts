@@ -12,8 +12,8 @@ import type { FrameInput, Placement, RestoreFocus } from "./viewer-element-picke
 import { createViewerPairing } from "./viewer-pairing.ts";
 import { ViewerPinPages } from "./viewer-pin-pages.ts";
 
-type Request = ViewerCommentInput<string, string>;
-type SelectedRequest = Exclude<Request, { readonly action: "earlier" }>;
+type Request = ViewerCommentInput<string, string, string>;
+type SelectedRequest = Exclude<Request, { readonly action: "earlier" | "place" }>;
 type Authority =
 	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
 	| { readonly kind: "paired"; readonly page: CommentPage; readonly older: boolean }
@@ -131,7 +131,9 @@ function reviewComments() {
 	});
 	const picker = createElementPicker(
 		(point, frameInput) => {
-			requestPick({ kind: "select", point, frameInput });
+			if (earlierPins?.picked(point) !== true) {
+				requestPick({ kind: "select", point, frameInput });
+			}
 		},
 		() => {
 			actions.clearSelection();
@@ -194,6 +196,9 @@ function reviewComments() {
 			}
 			syncControls();
 		},
+		picker
+			? { picker, save: (fields, signal) => request(endpoint, { action: "place", ...fields }, signal) }
+			: undefined,
 	);
 
 	function syncComposerTarget(pendingAdd: typeof submission.attempt) {

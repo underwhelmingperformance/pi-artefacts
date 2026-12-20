@@ -5998,6 +5998,32 @@ test("keeps marker focus when earlier pins and an added comment arrive before th
 	await terminal.quit();
 });
 
+test("moving an earlier pin out of a group clears the highlight for both comments", async ({ page }) => {
+	await page.setViewportSize({ width: 1360, height: 900 });
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-move-group-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Pick element" }).click();
+	await pairPreview(page, terminal);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await addElementPin(page, frame, "Ferry times", "Check the new sailings.");
+	await page.locator("#comments > summary").click();
+	await page.getByText("Earlier pins", { exact: true }).press("Enter");
+	await page.getByRole("button", { name: /Show 2 overlapping pin comments near Ferry times/u }).press("Enter");
+	const highlighted = page.locator("#comments [data-marker-group]");
+	await expect(highlighted).toHaveCount(2);
+	const row = page.locator("#earlier-pins li").filter({ hasText: "Add the operator’s name." });
+	await row.getByRole("button", { name: "Move pin" }).click();
+	await frame.getByText("New route", { exact: true }).click();
+	await page.getByRole("button", { name: "Confirm placement" }).click();
+	await expect(row.getByRole("button", { name: "Locate New route" })).toBeEnabled();
+	await expect(highlighted).toHaveCount(0);
+	await closeReview(page);
+	await terminal.quit();
+});
+
 test("reopening earlier pins preserves the highlighted group of current comments", async ({ page }) => {
 	await page.setViewportSize({ width: 1360, height: 900 });
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-group-"));

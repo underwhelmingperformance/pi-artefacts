@@ -1,9 +1,9 @@
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
+import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type { Failure, Reply } from "../protocol/viewer-comments.ts";
 
-export type SelectedReply = Exclude<Reply, { readonly kind: "earlier" }>;
+export type SelectedReply = Exclude<Reply, { readonly kind: "earlier" | "placed" }>;
 export type CommentPage = Extract<SelectedReply, { readonly kind: "page" }>;
 type CommentPin = NonNullable<CommentPage["pins"]>[number];
 
@@ -19,18 +19,12 @@ function fraction(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
+export function pinPosition(value: unknown): value is NormalisedElementPosition {
+	return record(value) && Object.keys(value).length === 2 && fraction(value["x"]) && fraction(value["y"]);
+}
+
 export function pinPoint(value: unknown): value is ElementPinPoint {
-	if (!record(value) || Object.keys(value).length !== 2) {
-		return false;
-	}
-	const { nodeId, position } = value;
-	return (
-		text(nodeId) &&
-		record(position) &&
-		Object.keys(position).length === 2 &&
-		fraction(position["x"]) &&
-		fraction(position["y"])
-	);
+	return record(value) && Object.keys(value).length === 2 && text(value["nodeId"]) && pinPosition(value["position"]);
 }
 type AcceptPoint = (point: ElementPinPoint) => boolean;
 

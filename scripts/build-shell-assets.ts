@@ -56,6 +56,7 @@ export async function buildShellAssets(): Promise<void> {
 	await Promise.all([
 		buildShellStylesheet("gallery"),
 		buildShellStylesheet("viewer"),
+		buildShellStylesheet("review"),
 		buildShellScript({ entry: "rendition-review-bridge", exportName: "renditionReviewBridge" }),
 		buildShellScript({ entry: "viewer", exportName: "sourceViewScript" }),
 		buildShellScript({ entry: "viewer-comments", exportName: "reviewScript" }),

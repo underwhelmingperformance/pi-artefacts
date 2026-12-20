@@ -348,6 +348,8 @@ function nativeReviewSession(root: StoreRoot, ref: VersionRef, journals?: Review
 	);
 }
 
+const totalContext = { text: "Total", digest: "c".repeat(64), unique: false };
+
 async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: string) {
 	const session = nativeReviewSession(root, ref);
 	const { annotationId } = await session.submitDocument(
@@ -355,7 +357,13 @@ async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: s
 			operationId: operation,
 			expectedRevision: 0,
 			userComment: comment,
-			pin: { kind: "pin", structure: "f".repeat(64), nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } },
+			pin: {
+				kind: "pin",
+				context: totalContext,
+				structure: "f".repeat(64),
+				nodeId: "1".repeat(64),
+				position: { x: 0.2, y: 0.75 },
+			},
 		},
 		{
 			signal: session.signal,
@@ -2763,6 +2771,68 @@ describe("viewer comments", () => {
 		} finally {
 			await review.viewer.close();
 		}
+	});
+
+	it("places an earlier pin only with the paired tab's current choice and restores it on the next read", async () => {
+		await withReferenceStore(async (root) => {
+			const { version: original } = await seedReferenceVersion(root);
+			const { version: selected } = await seedReferenceVersion(root, "Updated chart");
+			const pin = await seedNativeEarlierPin(root, original.ref, "Which total?");
+			const first = "1".repeat(64);
+			const second = "2".repeat(64);
+			const target = { label: "Total", structure: "f".repeat(64), context: totalContext };
+			const targets = new Map([
+				[first, target],
+				[second, target],
+			]);
+			const review = fixture(undefined, undefined, ["5".repeat(64)], targets, nativeReviewSession(root, selected.ref));
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				const read = { action: "earlier", capability, view: "8".repeat(64) };
+				await expect(review.post(read)).resolves.toStrictEqual({
+					kind: "earlier",
+					pins: [{ ...pin, placement: replacementTicket, candidates: [first, second], position: { x: 0.2, y: 0.75 } }],
+				});
+				const place = {
+					action: "place",
+					capability,
+					placement: replacementTicket,
+					choice: JSON.stringify({ kind: "candidate", nodeId: second }),
+				};
+				const other = await review.post({ ...place, capability: "9".repeat(64) });
+				const invalid = await review.post({
+					...place,
+					choice: JSON.stringify({ kind: "candidate", nodeId: "6".repeat(64) }),
+				});
+				const confirmed = await review.post(place);
+				const stale = await review.post(place);
+				expect({ other, invalid, confirmed, stale }).toStrictEqual({
+					other: unavailable,
+					invalid: { kind: "error", reason: "invalid" },
+					confirmed: {
+						kind: "placed",
+						point: { nodeId: second, position: { x: 0.2, y: 0.75 } },
+						placement: "e".repeat(64),
+					},
+					stale: { kind: "error", reason: "stale" },
+				});
+				const point = { nodeId: first, position: { x: 0.3, y: 0.5 } };
+				const moved = await review.post({
+					...place,
+					placement: "e".repeat(64),
+					choice: JSON.stringify({ kind: "manual", point }),
+				});
+				expect(moved).toStrictEqual({ kind: "placed", point, placement: replacementCapability });
+				await expect(review.post({ ...read, view: "7".repeat(64) })).resolves.toStrictEqual({
+					kind: "earlier",
+					pins: [{ ...pin, point, placement: "5".repeat(64) }],
+				});
+			} finally {
+				await review.viewer.close();
+			}
+		});
 	});
 
 	it("drains native historical metadata before acknowledging paired Close", async () => {

@@ -1,21 +1,35 @@
 import type { AnnotationId, OperationId } from "../api/types.ts";
-import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
+import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
+import type { PinChoice } from "../domain/pin-placement.ts";
 
 export const commentPageSize = 10;
 
-interface EarlierDocumentPin {
-	readonly annotationId: AnnotationId;
+export type EarlierPinSummary<Id extends string = AnnotationId> = {
+	readonly annotationId: Id;
 	readonly comment: string;
 	readonly version: number;
-	readonly point?: ElementPinPoint;
-}
+} & (
+	| {
+			readonly point?: ElementPinPoint;
+			readonly candidates?: never;
+			readonly position?: never;
+			readonly placement?: string;
+	  }
+	| {
+			readonly candidates: readonly string[];
+			readonly position: NormalisedElementPosition;
+			readonly placement: string;
+			readonly point?: never;
+	  }
+);
 
-export type ViewerCommentInput<Operation extends string = OperationId, Pin = ElementPinPoint> =
+export type ViewerCommentInput<Operation extends string = OperationId, Pin = ElementPinPoint, Choice = PinChoice> =
 	| { readonly action: "prepare" }
 	| { readonly action: "start"; readonly ticket: string }
 	| { readonly action: "pair"; readonly ticket: string }
 	| { readonly action: "check"; readonly capability: string }
 	| { readonly action: "read"; readonly capability: string; readonly cursor?: string }
+	| { readonly action: "place"; readonly capability: string; readonly placement: string; readonly choice: Choice }
 	| { readonly action: "earlier"; readonly capability: string; readonly view: string; readonly cursor?: string }
 	| {
 			readonly action: "add";
@@ -37,7 +51,8 @@ export type Failure =
 	| "binding-changed"
 	| "attempt-unavailable";
 export type Reply =
-	| { readonly kind: "earlier"; readonly pins: readonly EarlierDocumentPin[]; readonly cursor?: string }
+	| { readonly kind: "earlier"; readonly pins: readonly EarlierPinSummary[]; readonly cursor?: string }
+	| { readonly kind: "placed"; readonly placement: string; readonly point: ElementPinPoint }
 	| { readonly kind: "prepared"; readonly ticket: string }
 	| { readonly kind: "pair"; readonly code: string; readonly ticket: string }
 	| { readonly kind: "checked" }

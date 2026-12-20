@@ -1,3 +1,4 @@
+import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
 import { decodeEarlierCapability, decodeEarlierResult } from "./viewer-earlier-pins-input.ts";
 import type { EarlierAuthorityLoss, EarlierCapability, EarlierPin } from "./viewer-earlier-pins-input.ts";
 import {
@@ -8,6 +9,8 @@ import {
 } from "./viewer-earlier-pins-state.ts";
 import type { EarlierContext, EarlierEvent, EarlierRead } from "./viewer-earlier-pins-state.ts";
 import type { Placement } from "./viewer-element-picker.ts";
+import { ViewerPinChooser } from "./viewer-pin-chooser.ts";
+import type { PlacementControls } from "./viewer-pin-chooser.ts";
 import type { ViewerPinPages } from "./viewer-pin-pages.ts";
 
 interface EarlierFields {
@@ -19,6 +22,7 @@ interface EarlierFields {
 type RequestEarlier = (fields: EarlierFields, signal: Readonly<AbortSignal>) => Promise<unknown>;
 
 interface EarlierControls {
+	readonly picked: (point: ElementPinPoint) => boolean;
 	readonly clear: () => void;
 	readonly sync: () => void;
 	readonly syncDisclosure: () => void;
@@ -83,6 +87,7 @@ export function createViewerEarlierPins(
 	useCapability: () => unknown,
 	selectedIdle: () => boolean,
 	loseAuthority: (reason: EarlierAuthorityLoss) => void,
+	placement: PlacementControls | undefined,
 ): EarlierControls | undefined {
 	const elements = earlierElements(commentsElement, panelElement);
 	if (!elements) {
@@ -100,7 +105,13 @@ export function createViewerEarlierPins(
 		selectedIdle: selectedIdle(),
 	});
 
+	const chooser = placement
+		? new ViewerPinChooser(placement, (pin, result) => {
+				afterDisclosureChanges({ kind: "placement", pin, result });
+			})
+		: undefined;
 	function render(input: EarlierContext): void {
+		chooser?.sync(input.visible ? input.capability : undefined);
 		const display = earlierPresentation(state, input);
 		if (display.pins !== renderedPins || visible !== input.visible) {
 			renderedPins = display.pins;
@@ -110,6 +121,13 @@ export function createViewerEarlierPins(
 				const item = earlierRow(document, pin);
 				if (visible && pin.point && pages) {
 					placements.push(pages.control(item, pin.annotationId, pin.point));
+				}
+				const choose = chooser?.control(pin, () => {
+					const current = context();
+					return earlierPresentation(state, current).disabled ? undefined : current.capability;
+				});
+				if (choose) {
+					item.append(choose);
 				}
 				return item;
 			});
@@ -121,6 +139,9 @@ export function createViewerEarlierPins(
 			} else {
 				showRows();
 			}
+		}
+		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-place-pin]")) {
+			control.disabled = display.disabled || placement?.picker.canSubmit() !== true;
 		}
 		if (status.textContent !== display.status) {
 			status.textContent = display.status;
@@ -230,6 +251,7 @@ export function createViewerEarlierPins(
 		}
 	});
 	return {
+		picked: (point) => chooser?.picked(point) === true,
 		clear() {
 			disclosure.open = false;
 			dispatch({ kind: "clear" });

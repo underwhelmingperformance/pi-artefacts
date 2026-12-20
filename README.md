@@ -862,11 +862,20 @@ does not change saved points.
 In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
 binding's checked history. Each pin shows its original version and comment. When a single element matches the original
 evidence, the preview shows a marker and **Locate** takes you to that element. If several elements match or the evidence
-conflicts, the comment stays in the list without a marker. Collapsing **Earlier pins** removes only the earlier markers.
-**More earlier pins** continues to the next part, even if this part is empty. At the end, the same button becomes
-**Newest earlier pins**. The selected version's composer remains independent. **Earlier pins** is not available in exact
-source. If the rendition is unavailable, **Comment** still opens the whole-artefact composer in exact source. An open by
-version reference alone is read-only because it does not select a binding.
+conflicts, choose **Review matches**. The viewer dims the rest of the page and numbers the candidates. Click a candidate
+or use the left and right arrow keys to compare matches. Choose **Confirm placement** to save the selection or press
+Escape to cancel.
+
+Choose **Place pin** if the original element has gone, **Move pin** to adjust a marker, or **Pick another element** if
+the suggestions are wrong. Pick the element and confirm. The new position applies only to the displayed version. The
+original pin and any unfinished comment stay unchanged. If the viewer cannot verify a save, choose **Newest earlier
+pins** to check the saved position before trying again.
+
+Collapsing **Earlier pins** removes only the earlier markers. **More earlier pins** continues to the next part, even if
+this part is empty. At the end, the same button becomes **Newest earlier pins**. The selected version's composer remains
+independent. **Earlier pins** is not available in exact source. If the rendition is unavailable, **Comment** still opens
+the whole-artefact composer in exact source. An open by version reference alone is read-only because it does not select
+a binding.
 
 On first use, enter the browser's pairing code in Pi and continue in the same tab. **Add comment** saves locally. It
 does not send feedback, change a private draft or start a model turn. **Close review** ends the paired review and leaves

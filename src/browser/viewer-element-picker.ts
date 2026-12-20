@@ -1,6 +1,6 @@
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
 import type { FrameCommand } from "./rendition-messages.ts";
-import { bounded, checkedRectangle, intersect, visiblePoint } from "./review-pin-geometry.ts";
+import { bounded, checkedRectangle, contains, intersect, visiblePoint } from "./review-pin-geometry.ts";
 import type { Clip, Rectangle } from "./review-pin-geometry.ts";
 import { pinPoint, record } from "./viewer-comment-reply.ts";
 import { element } from "./viewer-dom.ts";
@@ -29,6 +29,15 @@ export type RestoreFocus = boolean | "removed-pin";
 export interface ElementPicker {
 	readonly button: HTMLButtonElement;
 	readonly start: () => void;
+	readonly spotlight: (
+		keys: readonly string[],
+		point: ElementPinPoint,
+		select: (id: string) => void,
+		cancel: () => void,
+		visibility: (visible: boolean) => void,
+	) => void;
+	readonly confirmSpotlight: (accept: () => void) => void;
+	readonly clearSpotlight: () => void;
 	readonly stop: (restoreFocus?: boolean) => void;
 	readonly setReview: (next: string | undefined) => void;
 	readonly validPoint: (point: unknown) => point is ElementPinPoint;
@@ -168,6 +177,18 @@ export function createElementPicker(
 	const pickHelp =
 		"Choose an element. Use Tab to move and Enter to select. Scroll the preview to see more targets. Press Escape to cancel.";
 	const pickAdvisory = "Select the element again when it’s visible in the preview.";
+	let spotlight:
+		| {
+				readonly request: number;
+				readonly keys: readonly string[];
+				readonly select: (id: string) => void;
+				readonly visibility: (visible: boolean) => void;
+				readonly cancel: () => void;
+				visible: boolean | undefined;
+				point: { readonly viewport: string; readonly x: number; readonly y: number } | "outside" | undefined;
+				pending: { readonly confirmation: number; readonly accept: () => void } | undefined;
+		  }
+		| undefined = undefined;
 	let serial = 0;
 	let frameDepartedAt = 0;
 	let watchedKeys = new Set<string>();
@@ -262,12 +283,13 @@ export function createElementPicker(
 	}
 
 	function outerChanged() {
-		if (animation !== undefined || (picking === undefined && !marks.geometry)) {
+		if (animation !== undefined || (!picking && !spotlight && !marks.geometry)) {
 			return;
 		}
 		animation = requestAnimationFrame(() => {
 			animation = undefined;
 			sendPickViewport();
+			refreshSpotlight();
 			refreshMarks();
 			if (picking !== undefined) {
 				positionPickStatus();
@@ -316,6 +338,7 @@ export function createElementPicker(
 		}
 
 		stop();
+		spotlight = undefined;
 		status.textContent = "";
 		post({ kind: "disconnect" });
 		connection = next;
@@ -422,6 +445,37 @@ export function createElementPicker(
 			bottom: bottom - origin.y,
 		});
 		return clip && [clip.left, clip.top, clip.right, clip.bottom].every((value) => bounded(value)) ? clip : undefined;
+	}
+
+	function refreshSpotlight() {
+		if (!spotlight || spotlight.point === undefined) {
+			return false;
+		}
+		const { point } = spotlight;
+		const inView =
+			point !== "outside" && point.viewport === viewportKey() && contains(visibleFrame(), point.x, point.y);
+		if (!inView) {
+			spotlight.pending = undefined;
+		}
+		if (spotlight.visible !== inView) {
+			spotlight.visible = inView;
+			spotlight.visibility(inView);
+		}
+		return inView;
+	}
+
+	function receiveSpotlight(viewport: unknown, point: unknown) {
+		if (!spotlight || viewport !== viewportKey()) {
+			return false;
+		}
+		if (point === "outside") {
+			spotlight.point = "outside";
+		} else if (Array.isArray(point) && point.length === 2 && bounded(point[0]) && bounded(point[1])) {
+			spotlight.point = { viewport, x: point[0], y: point[1] };
+		} else {
+			return false;
+		}
+		return refreshSpotlight();
 	}
 
 	function samplePickViewport(): PickViewport | undefined {
@@ -788,6 +842,37 @@ export function createElementPicker(
 			receiveGeometry(data["viewport"], data["boxes"]);
 			return;
 		}
+		if (spotlight && data["request"] === spotlight.request) {
+			const id = data["nodeId"];
+			if (
+				data["kind"] === "candidate" &&
+				size === 6 &&
+				typeof id === "string" &&
+				spotlight.keys.includes(id) &&
+				!limited("candidate")
+			) {
+				spotlight.select(id);
+			}
+			if (data["kind"] === "spotlight-visibility" && size === 7) {
+				receiveSpotlight(data["viewport"], data["point"]);
+			}
+			if (
+				data["kind"] === "confirm-spotlight-ack" &&
+				size === 8 &&
+				spotlight.pending &&
+				data["confirmation"] === spotlight.pending.confirmation
+			) {
+				const { accept } = spotlight.pending;
+				spotlight.pending = undefined;
+				if (receiveSpotlight(data["viewport"], data["point"])) {
+					accept();
+				}
+			}
+			if (data["kind"] === "cancel-spotlight" && size === 5) {
+				spotlight.cancel();
+			}
+			return;
+		}
 		if (!picking) {
 			return;
 		}
@@ -883,6 +968,33 @@ export function createElementPicker(
 		canSubmit: () => ready() && Boolean(connection.review) && picking === undefined,
 		visible,
 		viewEpoch: () => connection.viewEpoch,
+		spotlight(keys, point, select, cancel, visibility) {
+			spotlight = {
+				request: ++serial,
+				keys,
+				select,
+				cancel,
+				visibility,
+				visible: undefined,
+				point: undefined,
+				pending: undefined,
+			};
+			post({ kind: "spotlight", request: spotlight.request, keys, current: point.nodeId, ...point.position });
+		},
+		confirmSpotlight(accept) {
+			if (spotlight?.visible !== true || !ready() || !refreshSpotlight()) {
+				return;
+			}
+			const confirmation = ++serial;
+			spotlight.pending = { confirmation, accept };
+			post({ kind: "confirm-spotlight", request: spotlight.request, confirmation });
+		},
+		clearSpotlight() {
+			if (spotlight) {
+				spotlight = undefined;
+				post({ kind: "clear-spotlight" });
+			}
+		},
 		setPins(next, replaceEntries, reveal, restoreFocus = true) {
 			const focused = restoreFocus === true ? markerFocusOrigin() : undefined;
 			const handoff = restoreFocus === true ? pendingMarkerFocus() : undefined;

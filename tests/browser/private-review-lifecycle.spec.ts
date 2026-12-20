@@ -50,7 +50,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					await expect(row.getByRole("button", { name: `Locate ${label}` })).toBeVisible();
 					return;
 				}
-				await expect(row.getByRole("button", { includeHidden: true })).toHaveCount(0);
+				await expect(row.getByRole("button", { name: /Locate/u, includeHidden: true })).toHaveCount(0);
+				const action = label === "Closed path" ? "Place pin" : "Review matches";
+				await expect(row.getByRole("button", { name: action, exact: true })).toBeEnabled();
 			},
 			{ concurrency: 1 },
 		);
@@ -282,3 +284,246 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 }
+
+test("reviews competing matches and manually places a missing pin without editing a draft", async ({ page }) => {
+	await page.setViewportSize({ width: 1360, height: 850 });
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-confirm-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+	const draft = "Private note about the map";
+	await editor.fill(draft);
+	await page.locator("#comments > summary").click();
+	const pane = page.locator("#earlier-pins");
+	await pane.locator("summary").click();
+	const row = pane.getByRole("listitem").filter({ hasText: "Clarify which route is step-free." });
+	const review = row.getByRole("button", { name: "Review matches" });
+	const confirm = page.getByRole("button", { name: "Confirm placement" });
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await review.focus();
+	await page.keyboard.down("Enter");
+	const chooser = page.getByRole("region", { name: "Place earlier pin" });
+	await expect(chooser).toContainText("1 of 4");
+	await expect(frame.locator('[data-review-candidate="1"][data-current]')).toBeVisible();
+	await expect(confirm).toBeFocused();
+	await page.keyboard.down("Enter");
+	await page.keyboard.up("Enter");
+	await expect(confirm).toBeFocused();
+	await frame.getByText("North quay access notes.", { exact: true }).click();
+	await page.keyboard.press("ArrowRight");
+	await expect(chooser).toContainText("2 of 4");
+	await expect(frame.locator('[data-review-candidate="2"][data-current]')).toBeVisible();
+	const [suggestion, point] = await Promise.all([
+		frame.locator("[data-review-option]").nth(1).boundingBox(),
+		frame.locator("[data-review-point]").boundingBox(),
+	]);
+	assert.ok(suggestion && point);
+	expect(point.x + point.width / 2).toBeCloseTo(suggestion.x + suggestion.width * 0.2, 0);
+	expect(point.y + point.height / 2).toBeCloseTo(suggestion.y + suggestion.height * 0.75, 0);
+	await expect(confirm).toBeEnabled();
+	const cdp = await page.context().newCDPSession(page);
+	await cdp.send("Input.synthesizePinchGesture", {
+		x: 1100,
+		y: 200,
+		scaleFactor: 3,
+		relativeSpeed: 2000,
+		gestureSourceType: "touch",
+	});
+	await expect.poll(() => page.evaluate(() => visualViewport?.offsetLeft)).toBeGreaterThan(point.x + point.width);
+	await expect(confirm).toBeDisabled();
+	await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+	await expect(confirm).toBeEnabled();
+	await frame.getByText("New route", { exact: true }).evaluate(() => {
+		window.scrollTo(0, document.body.scrollHeight);
+	});
+	await expect(confirm).toBeDisabled();
+	await expect(chooser).toContainText("Match out of view");
+	await page.keyboard.press("Escape");
+	await expect(frame.locator("[data-review-spotlight]")).toHaveCount(0);
+	await expect(review).toBeFocused();
+	await expect(row.getByRole("button", { name: /Locate/u })).toHaveCount(0);
+	await review.click();
+	await frame.locator('[data-review-candidate="2"] span').click();
+	await expect(chooser).toContainText("2 of 4 · Target 4");
+	await frame.locator('[data-review-candidate="1"] span').click();
+	await expect(chooser).toContainText("1 of 4 · Target 3");
+	await chooser.getByRole("button", { name: "Next match" }).click();
+	await expect(confirm).toBeEnabled();
+	await confirm.press("Enter");
+	await expect(row.getByRole("button", { name: "Locate Field review" })).toBeFocused();
+	await expect(editor).toHaveValue(draft);
+	await page.setViewportSize({ width: 390, height: 844 });
+	const missing = pane.getByRole("listitem").filter({ hasText: "Explain why the former path is closed." });
+	await missing.getByRole("button", { name: "Place pin" }).click();
+
+	await frame.getByText("New route", { exact: true }).click();
+	await expect(chooser).toContainText("New route");
+	await confirm.click();
+	await expect(missing.getByRole("button", { name: "Locate New route" })).toBeFocused();
+	await expect(editor).toHaveValue(draft);
+	await pane.getByRole("button", { name: "Newest earlier pins" }).click();
+	await expect(pane.locator("#earlier-pins-status")).toHaveText("");
+	await expect(missing.getByRole("button", { name: "Locate New route" })).toBeEnabled();
+	await expect(row.getByRole("button", { name: "Locate Field review" })).toBeEnabled();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("confirms a manual placement only while the selected point on a tall element is visible", async ({ page }) => {
+	await page.addInitScript(() => {
+		const held: { event?: MessageEvent<unknown> } = {};
+		addEventListener("message", (event) => {
+			const data: unknown = event.data;
+			const { dataset } = document.documentElement;
+			const delay = dataset["delayReport"];
+			if (
+				delay === undefined ||
+				data === null ||
+				typeof data !== "object" ||
+				!("kind" in data) ||
+				data.kind !== delay ||
+				(delay === "spotlight-visibility" && "point" in data && data.point !== "outside")
+			) {
+				return;
+			}
+			event.stopImmediatePropagation();
+			dataset["reportPending"] = delay;
+			held.event = new MessageEvent("message", { data, origin: event.origin, source: event.source });
+		});
+		addEventListener("release-report", () => {
+			const { dataset } = document.documentElement;
+			delete dataset["delayReport"];
+			delete dataset["reportPending"];
+			if (held.event) {
+				dispatchEvent(held.event);
+				delete held.event;
+			}
+		});
+	});
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-place-point-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	await page.locator("#comments > summary").click();
+	const pane = page.locator("#earlier-pins");
+	await pane.locator("summary").click();
+	const row = pane.getByRole("listitem").filter({ hasText: "Explain why the former path is closed." });
+	await row.getByRole("button", { name: "Place pin" }).click();
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const block = frame.locator("pre");
+	await block.click({ position: { x: 70, y: 25 } });
+	const confirm = page.getByRole("button", { name: "Confirm placement" });
+	await expect(confirm).toBeEnabled();
+	expect(await block.evaluate((node) => node.getBoundingClientRect().top + 25)).toBeGreaterThanOrEqual(0);
+	const marker = frame.locator("[data-review-point]");
+	await expect(marker).toBeInViewport();
+	const [target, point] = await Promise.all([block.boundingBox(), marker.boundingBox()]);
+	assert.ok(target && point);
+	const placements: string[] = [];
+	page.on("request", (request) => {
+		const fields = new URLSearchParams(request.postData() ?? "");
+		if (fields.get("action") === "place") {
+			placements.push(fields.get("choice") ?? "");
+		}
+	});
+	const root = page.locator("html");
+	await pMap(
+		["spotlight-visibility", "confirm-spotlight-ack"],
+		async (delay) => {
+			await expect(confirm).toBeFocused();
+			await expect(confirm).toBeEnabled();
+			await root.evaluate((node, kind) => {
+				node.dataset["delayReport"] = kind;
+			}, delay);
+			if (delay === "confirm-spotlight-ack") {
+				await page.keyboard.press("Enter");
+				await expect(root).toHaveAttribute("data-report-pending", delay);
+			}
+			await block.evaluate((node) => {
+				node.scrollIntoView({ block: "center" });
+			});
+			await expect(block).toBeInViewport();
+			await expect(marker).toBeHidden();
+			if (delay === "spotlight-visibility") {
+				await expect(root).toHaveAttribute("data-report-pending", delay);
+				await expect(confirm).toBeEnabled();
+				await page.keyboard.press("Enter");
+			}
+			await expect(page.locator("#pin-choice")).toContainText("Match out of view");
+			await page.evaluate(() => dispatchEvent(new Event("release-report")));
+			await expect(confirm).toBeDisabled();
+			expect(placements).toStrictEqual([]);
+			await block.evaluate((node) => {
+				node.scrollIntoView({ block: "start" });
+			});
+			await expect(marker).toBeInViewport();
+		},
+		{ concurrency: 1 },
+	);
+	const placed = page.waitForResponse(
+		(response) => new URLSearchParams(response.request().postData() ?? "").get("action") === "place",
+	);
+	await confirm.click();
+	const response = await placed;
+	const reply: unknown = await response.json();
+	assert.ok(typeof reply === "object" && reply && "point" in reply);
+	assert.ok(typeof reply.point === "object" && reply.point && "position" in reply.point);
+	const { position } = reply.point;
+	assert.ok(typeof position === "object" && position && "x" in position && "y" in position);
+	assert.ok(typeof position.x === "number" && typeof position.y === "number");
+	expect(point.x + point.width / 2).toBeCloseTo(target.x + target.width * position.x, 0);
+	expect(point.y + point.height / 2).toBeCloseTo(target.y + target.height * position.y, 0);
+	await expect(row.getByRole("button", { name: /Locate Harbour conditions/u })).toBeFocused();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("reloads earlier pins after the preview disconnects during confirmation", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-place-reload-"));
+	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	await page.locator("#comments > summary").click();
+	const pane = page.locator("#earlier-pins");
+	await pane.locator("summary").click();
+	const row = pane.getByRole("listitem").filter({ hasText: "Clarify which route is step-free." });
+	await row.getByRole("button", { name: "Review matches" }).click();
+	const saved = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await page.route(
+		"**/comments",
+		async (route) => {
+			const response = await route.fetch();
+			expect(response.ok()).toBe(true);
+			saved.resolve();
+			await release.promise;
+		},
+		{ times: 1 },
+	);
+	try {
+		await page.getByRole("button", { name: "Confirm placement" }).click();
+		await saved.promise;
+		const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+		await frame.locator("body").evaluate(() => {
+			location.reload();
+		});
+		await expect(pane.locator("#earlier-pins-status")).toContainText("Could not verify the pin placement.");
+		await expect(row).toHaveCount(0);
+	} finally {
+		release.resolve();
+	}
+	await pane.getByRole("button", { name: "Newest earlier pins" }).click();
+	await expect(row.getByRole("button", { name: "Locate Field review" })).toBeEnabled();
+	await closeReview(page);
+	await terminal.quit();
+});

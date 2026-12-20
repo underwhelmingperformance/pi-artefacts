@@ -1,6 +1,6 @@
 import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
 
-type Action = Exclude<ViewerCommentInput["action"], "earlier">;
+type Action = Exclude<ViewerCommentInput["action"], "earlier" | "place">;
 type Activity<Handle, Selection> =
 	| { readonly action: "read"; readonly handle: Handle; readonly selection?: Selection }
 	| { readonly action: Exclude<Action, "read">; readonly handle: Handle };

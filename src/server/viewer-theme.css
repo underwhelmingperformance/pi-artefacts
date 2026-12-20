@@ -1,0 +1,14 @@
+@theme {
+	--spacing: 0.25rem;
+	--font-sans: system-ui, sans-serif;
+	--leading-normal: 1.5;
+}
+
+@theme inline {
+	--color-surface: var(--source-bg);
+	--color-accent: var(--source-tag);
+	--color-control: var(--source-comment);
+	--color-divider: color-mix(in srgb, var(--source-fg) 23%, var(--source-bg));
+	--color-muted: color-mix(in srgb, var(--source-fg) 75%, var(--source-bg));
+	--color-subtle: color-mix(in srgb, var(--source-fg) 5%, var(--source-bg));
+}

@@ -7,7 +7,7 @@ export class ViewerPinPages {
 	readonly #picker: Pick<ElementPicker, "label" | "setPins" | "validPoint">;
 	readonly #sync: (locate: Readonly<Pick<HTMLButtonElement, "toggleAttribute">>) => void;
 	readonly #reveal: () => HTMLElement;
-	#highlighted: ReadonlySet<string> = new Set();
+	#highlighted: ReadonlyMap<string, ElementPinPoint> = new Map();
 	readonly #pages: Record<Page, readonly Placement[]> = { selected: [], earlier: [] };
 
 	constructor(
@@ -51,7 +51,14 @@ export class ViewerPinPages {
 			render();
 			this.#highlight(
 				placements,
-				placements.filter(({ itemId }) => this.#highlighted.has(itemId)),
+				placements.filter(({ itemId, point }) => {
+					const previous = this.#highlighted.get(itemId);
+					return (
+						previous?.nodeId === point.nodeId &&
+						previous.position.x === point.position.x &&
+						previous.position.y === point.position.y
+					);
+				}),
 			);
 		};
 		this.#picker.setPins(placements, showRows, (locates) => {
@@ -66,14 +73,14 @@ export class ViewerPinPages {
 	}
 
 	#highlight(placements: readonly Placement[], group: readonly Placement[]): void {
-		this.#highlighted = new Set(group.length > 1 ? group.map(({ itemId }) => itemId) : []);
+		this.#highlighted = new Map(group.length > 1 ? group.map(({ itemId, point }) => [itemId, point]) : []);
 		for (const { itemId } of placements) {
 			document.querySelector(`#${itemId}`)?.toggleAttribute("data-marker-group", this.#highlighted.has(itemId));
 		}
 	}
 
 	clear(render: () => void, restoreFocus: RestoreFocus): void {
-		this.#highlighted = new Set();
+		this.#highlighted = new Map();
 		this.#pages.selected = [];
 		this.#pages.earlier = [];
 		this.#picker.setPins([], render, undefined, restoreFocus);

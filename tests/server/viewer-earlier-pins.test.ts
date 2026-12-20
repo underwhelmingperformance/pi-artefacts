@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 
 import { describe, expect, it } from "vitest";
 
-import { decodeEarlierCapability, decodeEarlierResult } from "../../src/browser/viewer-earlier-pins-input.ts";
+import {
+	decodeEarlierCapability,
+	decodeEarlierResult,
+	decodePlacementResult,
+} from "../../src/browser/viewer-earlier-pins-input.ts";
 import {
 	earlierDisclosureClosed,
 	earlierPresentation,
@@ -15,6 +19,7 @@ import type {
 	EarlierEvent,
 	EarlierRead,
 } from "../../src/browser/viewer-earlier-pins-state.ts";
+import type { ElementPinPoint } from "../../src/domain/annotation-resolution.ts";
 
 function capabilityToken(character: string) {
 	const token = decodeEarlierCapability(character.repeat(64));
@@ -32,6 +37,11 @@ const pin = {
 	version: 2,
 	comment: "<em>Plain text</em>",
 };
+const placement = "4".repeat(64);
+const target = { nodeId: "5".repeat(64), position: { x: 0, y: 1 } };
+const offered = { ...pin, placement, candidates: [target.nodeId], position: target.position };
+const other = { ...pin, annotationId: "annotation_189cabd2-baf7-43c7-bc26-70b9a129b815" };
+const placed = { kind: "placed" as const, placement: "6".repeat(64), point: target };
 const restart = "Could not read checked history. Start again with Newest earlier pins.";
 const reading = "Reading earlier pins…";
 
@@ -61,7 +71,83 @@ function transitions() {
 	return { send, started, open, display: () => earlierPresentation(state, context) };
 }
 
+function pageWithChoice() {
+	const owner = transitions();
+	owner.send({ kind: "settled", read: owner.open(), result: { kind: "page", pins: [offered, other], cursor } });
+	return owner;
+}
+
 describe(transitionEarlier, () => {
+	it("replaces the chosen pin and keeps its neighbours and continuation", () => {
+		const owner = pageWithChoice();
+		expect([
+			owner.send({ kind: "placement", pin: offered, result: placed }),
+			owner.send({ kind: "placement", pin: offered, result: { kind: "stale" } }),
+			owner.display(),
+			owner.started("page"),
+		]).toStrictEqual([
+			undefined,
+			undefined,
+			{
+				pins: [{ ...pin, point: target, placement: placed.placement }, other],
+				status: "Pin placed on this version.",
+				more: true,
+				disabled: false,
+			},
+			{ capability, page: { kind: "continuation", view: firstView, cursor } },
+		]);
+	});
+
+	it("ignores placement results for a different row, a hidden page or a page being replaced", () => {
+		const owner = pageWithChoice();
+		const event = { kind: "placement" as const, pin: offered, result: { kind: "binding-changed" as const } };
+		expect([
+			owner.send({ ...event, pin: { ...offered } }),
+			owner.send(event, { visible: false }),
+			owner.send({ kind: "collapse" }),
+			owner.send(event, { visible: true }),
+			owner.send({ kind: "disclosure" }),
+			owner.display(),
+			owner.started("page"),
+			owner.send(event),
+			owner.display(),
+		]).toStrictEqual([
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ pins: [offered, other], status: "", more: true, disabled: false },
+			{ capability, page: { kind: "continuation", view: firstView, cursor } },
+			undefined,
+			{ pins: [offered, other], status: reading, more: true, disabled: true },
+		]);
+	});
+
+	it.each(["binding-changed", "unavailable"] as const)("withdraws authority on %s during placement", (reason) => {
+		const owner = pageWithChoice();
+		expect([owner.send({ kind: "placement", pin: offered, result: { kind: reason } }), owner.display()]).toStrictEqual([
+			{ kind: "lose-authority", reason },
+			{ pins: [], status: "", more: false, disabled: false },
+		]);
+	});
+
+	it.each([
+		["stale", "This placement is out of date."],
+		["unverified", "Could not verify the pin placement."],
+	] as const)("starts a fresh view when the placement is %s", (kind, message) => {
+		const owner = pageWithChoice();
+		expect([
+			owner.send({ kind: "placement", pin: offered, result: { kind } }),
+			owner.display(),
+			owner.started("page"),
+		]).toStrictEqual([
+			undefined,
+			{ pins: [], status: `${message} Start again with Newest earlier pins.`, more: false, disabled: false },
+			{ capability, page: { kind: "newest", view: nextView } },
+		]);
+	});
+
 	it("queues only explicit disclosure and yields to selected actions before resuming", () => {
 		const owner = transitions();
 		expect([
@@ -341,6 +427,47 @@ describe(decodeEarlierCapability, () => {
 });
 
 describe(decodeEarlierResult, () => {
+	it.each([{ ...pin, placement }, { ...pin, placement, point: target }, offered])(
+		"keeps the checked placement offer %#",
+		(row) => {
+			const pins = [row];
+			expect(decodeEarlierResult({ kind: "earlier", pins }, 4, () => true)).toStrictEqual({ kind: "page", pins });
+		},
+	);
+
+	it("checks every candidate at the original position even when there are more candidates than pins per page", () => {
+		const candidates = Array.from({ length: 11 }, (_, index) => index.toString(16).repeat(64));
+		const pins = [{ ...offered, candidates }];
+		const reply = { kind: "earlier", pins };
+		const checked: ElementPinPoint[] = [];
+		const accepted = decodeEarlierResult(reply, 4, (point) => {
+			checked.push(point);
+			return true;
+		});
+		expect(accepted).toStrictEqual({ kind: "page", pins });
+		expect(checked).toStrictEqual(candidates.map((nodeId) => ({ nodeId, position: target.position })));
+		expect(decodeEarlierResult(reply, 4, ({ nodeId }) => nodeId !== "a".repeat(64))).toStrictEqual({ kind: "restart" });
+		expect(decodeEarlierResult(reply, 4)).toStrictEqual({ kind: "restart" });
+	});
+
+	it.each(
+		[
+			[{ ...pin, placement: "bad" }],
+			[{ ...pin, candidates: [target.nodeId], position: target.position }],
+			[{ ...pin, placement, candidates: [target.nodeId] }],
+			[{ ...offered, position: { x: -1, y: 0.5 } }],
+			[{ ...pin, position: target.position }],
+			[{ ...offered, point: target }],
+			[{ ...offered, candidates: target.nodeId }],
+			[{ ...offered, candidates: [] }],
+			[{ ...offered, candidates: ["bad"] }],
+			[{ ...offered, candidates: [target.nodeId, target.nodeId] }],
+			[offered, { ...other, placement }],
+		].map((pins) => ({ pins })),
+	)("rejects inconsistent placement offers %#", ({ pins }) => {
+		expect(decodeEarlierResult({ kind: "earlier", pins }, 4, () => true)).toStrictEqual({ kind: "restart" });
+	});
+
 	it("admits an earlier pin only at a checked point in this preview", () => {
 		const point = { nodeId: "a".repeat(64), position: { x: 0, y: 1 } };
 		const pins = [{ ...pin, point }];
@@ -398,4 +525,27 @@ describe(decodeEarlierResult, () => {
 		expect(decodeEarlierResult(value, 4)).toStrictEqual({ kind: "restart" });
 	});
 	/* eslint-enable unicorn/no-null */
+});
+
+describe(decodePlacementResult, () => {
+	it("accepts a checked point in the current preview and the next placement token", () => {
+		expect([
+			decodePlacementResult(placed, ({ nodeId }) => nodeId === target.nodeId),
+			decodePlacementResult(placed, () => false),
+		]).toStrictEqual([placed, { kind: "unverified" }]);
+	});
+
+	it.each(["binding-changed", "unavailable", "stale", "unverified"] as const)("keeps %s", (reason) => {
+		expect(decodePlacementResult({ kind: "error", reason }, () => true)).toStrictEqual({ kind: reason });
+	});
+
+	it.each([
+		undefined,
+		{ kind: "error", reason: "invalid" },
+		{ ...placed, placement: "bad" },
+		{ ...placed, point: { ...target, nodeId: "bad" } },
+		{ ...placed, point: { ...target, position: { x: 2, y: 0 } } },
+	])("cannot verify reply %#", (value) => {
+		expect(decodePlacementResult(value, () => true)).toStrictEqual({ kind: "unverified" });
+	});
 });

@@ -1,0 +1,115 @@
+#viewer-comments {
+	@apply col-start-2 row-start-1 min-w-0 max-w-[44rem];
+}
+
+#viewer-comments:has(section:not([hidden]), #comments[open], #comment-status:not(:empty), > button:not([hidden])) {
+	@apply col-span-full row-start-2;
+}
+
+#viewer-comments section,
+#comments[open] {
+	@apply mb-2 rounded-[0.625rem] border border-solid border-divider p-3;
+}
+
+#viewer-comments h2,
+#review-pairing p {
+	@apply mt-0;
+}
+
+#comment-form textarea {
+	@apply my-2 block box-border w-full resize-y rounded-[0.375rem] border border-solid border-control bg-surface p-2 text-inherit;
+	font: inherit;
+}
+
+#earlier-pins {
+	@apply mt-3;
+}
+
+#earlier-pins li p,
+#submitted-annotations li {
+	@apply whitespace-pre-wrap;
+}
+
+#earlier-pins-pager[aria-disabled="true"] {
+	color: GrayText;
+}
+
+#submitted-annotations li {
+	@apply my-2;
+}
+
+#comments li[data-marker-group] {
+	@apply ps-1.5;
+	border-inline-start: 3px solid var(--source-tag);
+}
+
+@media (min-width: 70rem) {
+	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden])) {
+		@apply grid-cols-[minmax(0,1fr)_minmax(18rem,26rem)] gap-x-4;
+	}
+
+	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden])) #viewer-comments {
+		@apply col-start-2 col-end-3 row-span-2 row-start-1 overflow-auto p-1;
+		max-height: max(12rem, 100dvh - 4.25rem);
+	}
+
+	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden]))
+		:is(#rendition-panel, #source-panel) {
+		@apply col-start-1 col-end-2 row-start-2;
+	}
+}
+
+#earlier-pins li button {
+	@apply me-2 mb-2;
+}
+
+main:has(#pin-choice:not([hidden])) {
+	@apply fixed inset-0 flex max-w-none flex-col bg-surface p-2;
+}
+
+main:has(#pin-choice:not([hidden])) > :not(#review-layout),
+#review-layout:has(#pin-choice:not([hidden])) > :not(#rendition-panel, #pin-choice),
+#review-layout:has(#pin-choice:not([hidden])) #pin-markers {
+	@apply hidden;
+}
+
+#review-layout:has(#pin-choice:not([hidden])) {
+	@apply flex min-h-0 flex-1 flex-col items-stretch gap-2 pt-0;
+}
+
+#review-layout:has(#pin-choice:not([hidden])) :is(#rendition-panel, #rendition-viewport) {
+	@apply h-full min-h-0;
+}
+
+#review-layout:has(#pin-choice:not([hidden])) iframe {
+	@apply box-border h-full w-full;
+}
+
+#pin-choice:not([hidden]) {
+	@apply flex max-h-[50dvh] shrink-0 flex-wrap items-center gap-1.5 overflow-auto rounded-[0.625rem] border border-solid border-divider bg-subtle p-2;
+}
+
+#pin-choice p {
+	@apply m-0 max-h-[4.5em] w-full overflow-auto px-1 text-[0.9375rem];
+}
+
+#pin-choice strong {
+	@apply me-auto min-w-0 px-1 text-[0.875rem] text-accent;
+}
+
+#pin-choice .confirm-pin {
+	@apply bg-accent text-surface;
+}
+
+@media (max-width: 48rem) {
+	#pin-choice strong {
+		@apply w-full;
+	}
+	#pin-choice button {
+		@apply grow px-2;
+	}
+}
+
+#pin-choice button[aria-disabled="true"] {
+	@apply cursor-default opacity-60;
+}

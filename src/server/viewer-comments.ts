@@ -3,14 +3,19 @@ import { isDeepStrictEqual } from "node:util";
 import type { OperationId } from "../api/types.ts";
 import type { OriginalPinAnchor } from "../domain/annotation-resolution.ts";
 import type { DraftRequestAuthority } from "../domain/exact-review-draft.ts";
-import type { PinTargets } from "../domain/pin-placement.ts";
+import { InputValidationError } from "../domain/input-errors.ts";
+import type { PinChoice, PinTargets } from "../domain/pin-placement.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewReceipt } from "../domain/review-journal.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
-import type { Reply } from "../protocol/viewer-comments.ts";
+import type { EarlierPinSummary, Reply } from "../protocol/viewer-comments.ts";
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
-import type { DocumentAnnotationPage, EarlierDocumentPins } from "../service/document-annotations.ts";
+import type {
+	DocumentAnnotationPage,
+	EarlierDocumentPin,
+	EarlierDocumentPins,
+} from "../service/document-annotations.ts";
 import { previewResponse } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
 import type { LocalApprovalExchange, LocalApprovalHost } from "./local-approval.ts";
@@ -27,6 +32,12 @@ interface ViewerAnnotationSubmission {
 }
 
 interface ViewerAnnotationSession {
+	readonly confirmEarlierPin?: (
+		pin: EarlierDocumentPin,
+		choice: PinChoice,
+		authority: DraftRequestAuthority,
+		pinTargets: PinTargets,
+	) => Promise<EarlierDocumentPin>;
 	readonly earlierDocumentPins?: (
 		input: { readonly cursor?: string },
 		authority: DraftRequestAuthority,
@@ -254,6 +265,7 @@ class PairedViewerComments {
 	readonly #closeAcknowledgements: ViewerCloseAcknowledgements;
 	readonly #targets: ReadonlyMap<string, RenditionTarget> | undefined;
 	readonly #earlierAvailable: boolean;
+	readonly #placements = new Map<string, EarlierDocumentPin>();
 	#earlierContinuation: { readonly view: string; readonly token: string; readonly cursor: string } | undefined;
 	#admission: ViewerCommentAdmission | undefined;
 	#confirmation: ViewerPairingConfirmation | undefined;
@@ -428,6 +440,7 @@ class PairedViewerComments {
 					return;
 				}
 				this.#earlierContinuation = undefined;
+				this.#placements.clear();
 				confirmed.pairing = new AbortController();
 				this.#paired = confirmed.pairing;
 				for (const request of [...this.#starting.values(), ...this.#offerRequests]) {
@@ -801,7 +814,7 @@ class PairedViewerComments {
 					this.#requireCurrent(scope);
 				},
 			};
-			if (input.action === "earlier") {
+			if (input.action === "earlier" || input.action === "place") {
 				signal.throwIfAborted();
 				if (this.#activeEarlier !== undefined) {
 					await exchange.respond(conflict, signal);
@@ -810,7 +823,12 @@ class PairedViewerComments {
 				const drained = Promise.withResolvers<void>();
 				this.#activeEarlier = drained.promise;
 				try {
-					await this.#earlierPage(exchange, scope.session, input, authority);
+					if (input.action === "place") {
+						const response = await this.#place(scope.session, input, authority);
+						await exchange.respond(response, signal);
+					} else {
+						await this.#earlierPage(exchange, scope.session, input, authority);
+					}
 				} finally {
 					this.#activeEarlier = undefined;
 					drained.resolve();
@@ -877,6 +895,7 @@ class PairedViewerComments {
 		this.#previous = undefined;
 		this.#retired = [];
 		this.#earlierContinuation = undefined;
+		this.#placements.clear();
 		// Another pairing cannot be confirmed until the former pairing's active and queued requests drain.
 		const drains = this.#pairedDrains();
 		paired.abort(new ReviewConflictError("authority"));
@@ -886,7 +905,7 @@ class PairedViewerComments {
 	async #pairedRequest(
 		exchange: LocalApprovalExchange,
 		session: ViewerAnnotationSession,
-		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" }>,
+		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" | "place" }>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
 		if (input.action === "add") {
@@ -909,6 +928,55 @@ class PairedViewerComments {
 			return;
 		}
 		await this.#page(exchange, session, authority, input);
+	}
+
+	#offerPlacement(pin: EarlierDocumentPin): string {
+		const ticket = this.#host.capability();
+		this.#placements.set(ticket, pin);
+		return ticket;
+	}
+
+	#earlierSummary(pin: EarlierDocumentPin, canPlace: boolean): EarlierPinSummary {
+		const { annotationId, comment, version, match } = pin;
+		const summary = { annotationId, comment, version };
+		const current = match.kind === "unique" || match.kind === "confirmed" ? { point: match.point } : {};
+		if (!canPlace) {
+			return { ...summary, ...current };
+		}
+		const placement = this.#offerPlacement(pin);
+		return match.kind === "ambiguous"
+			? { ...summary, placement, candidates: match.candidates, position: match.position }
+			: { ...summary, placement, ...current };
+	}
+
+	async #place(
+		session: ViewerAnnotationSession,
+		input: Extract<Input, { readonly action: "place" }>,
+		authority: DraftRequestAuthority,
+	): Promise<PreviewResponse> {
+		const pin = this.#placements.get(input.placement);
+		if (pin === undefined || !this.#targets || !session.confirmEarlierPin) {
+			return stale;
+		}
+		try {
+			const saved = await session.confirmEarlierPin(pin, input.choice, authority, this.#targets);
+			authority.requireCurrent();
+			if (saved.match.kind !== "confirmed") {
+				return unverified;
+			}
+			this.#placements.delete(input.placement);
+			const placement = this.#offerPlacement(saved);
+			return jsonReply(200, { kind: "placed", placement, point: saved.match.point });
+		} catch (error) {
+			if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
+				throw error;
+			}
+			authority.requireCurrent();
+			if (error instanceof InputValidationError) {
+				return invalid;
+			}
+			return revisionConflict(error) ? stale : unverified;
+		}
 	}
 
 	async #earlierPage(
@@ -937,12 +1005,9 @@ class PairedViewerComments {
 					const token = nextCursor === undefined ? undefined : this.#host.capability();
 					this.#earlierContinuation =
 						nextCursor === undefined || token === undefined ? undefined : { view, cursor: nextCursor, token };
-					const pins = items.map(({ annotationId, comment, version, match }) => ({
-						annotationId,
-						comment,
-						version,
-						...(match.kind === "unique" || match.kind === "confirmed" ? { point: match.point } : {}),
-					}));
+					this.#placements.clear();
+					const canPlace = session.confirmEarlierPin !== undefined && (this.#targets?.size ?? 0) > 0;
+					const pins = items.map((pin) => this.#earlierSummary(pin, canPlace));
 					delivery = exchange.respond(
 						jsonReply(200, { kind: "earlier", pins, ...(token === undefined ? {} : { cursor: token }) }),
 						authority.signal,

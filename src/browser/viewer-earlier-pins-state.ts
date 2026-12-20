@@ -3,6 +3,7 @@ import type {
 	EarlierCapability,
 	EarlierPin,
 	EarlierResult,
+	PlacementResult,
 } from "./viewer-earlier-pins-input.ts";
 
 interface Continuation {
@@ -58,6 +59,7 @@ export interface EarlierContext {
 
 export type EarlierEvent =
 	| { readonly kind: "clear" | "hide" | "collapse" | "disclosure" | "sync" | "resume" | "page" }
+	| { readonly kind: "placement"; readonly pin: EarlierPin; readonly result: PlacementResult }
 	| { readonly kind: "settled"; readonly read: EarlierRead; readonly result: EarlierResult };
 
 export type EarlierEffect =
@@ -274,6 +276,32 @@ function settle(state: EarlierState, read: EarlierRead, result: EarlierResult, c
 	};
 }
 
+function applyPlacement(
+	state: EarlierState,
+	pin: EarlierPin,
+	result: PlacementResult,
+	context: EarlierContext,
+): Transition {
+	if (state.kind !== "idle" || state.presentation.kind !== "paged" || !context.visible || !context.capability) {
+		return { state };
+	}
+	const { batch } = state.presentation;
+	if (!batch.pins.includes(pin)) {
+		return { state };
+	}
+	if (result.kind === "binding-changed" || result.kind === "unavailable") {
+		return loseAuthority(result.kind);
+	}
+	if (result.kind !== "placed") {
+		const message = result.kind === "stale" ? "This placement is out of date." : "Could not verify the pin placement.";
+		return { state: idle({ kind: "open", status: `${message} Start again with Newest earlier pins.` }) };
+	}
+	const { annotationId, version, comment } = pin;
+	const updated = { annotationId, version, comment, placement: result.placement, point: result.point };
+	const pins = batch.pins.map((row) => (row === pin ? updated : row));
+	return { state: idle({ kind: "paged", status: "Pin placed on this version.", batch: { ...batch, pins } }) };
+}
+
 export function transitionEarlier(
 	state: EarlierState,
 	event: EarlierEvent,
@@ -281,6 +309,9 @@ export function transitionEarlier(
 	freshView: () => string,
 ): Transition {
 	switch (event.kind) {
+		case "placement": {
+			return applyPlacement(state, event.pin, event.result, context);
+		}
 		case "settled": {
 			return settle(state, event.read, event.result, context);
 		}
