@@ -355,7 +355,7 @@ async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: s
 			operationId: operation,
 			expectedRevision: 0,
 			userComment: comment,
-			pin: { kind: "pin", nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } },
+			pin: { kind: "pin", structure: "f".repeat(64), nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } },
 		},
 		{
 			signal: session.signal,
@@ -774,44 +774,57 @@ describe("viewer comments", () => {
 		}
 	});
 
-	it("admits only a checked rendition node and keeps its point in the exact Add identity", async () => {
-		const nodeId = "1".repeat(64);
-		const stableId = "chart";
-		const context = "Available document context";
-		const review = fixture(undefined, undefined, [], new Map([[nodeId, { label: "Chart", stableId, context }]]));
-		const point = { nodeId, position: { x: 0.25, y: 1 } };
-		const comment = "Separate user comment";
-		const add = { action: "add", capability, operation, revision: "0", comment, pin: JSON.stringify(point) };
-		try {
-			await review.start();
-			assert.strictEqual(await review.confirm(), true);
-			await review.post({ action: "pair", ticket });
-			const unknown = await review.post({ ...add, pin: JSON.stringify({ ...point, nodeId: "2".repeat(64) }) });
-			const outside = await review.post({ ...add, pin: JSON.stringify({ ...point, position: { x: 0.25, y: 1.1 } }) });
-			const saved = await review.post(add);
-			const changed = await review.post({ ...add, pin: JSON.stringify({ ...point, position: { x: 0, y: 1 } }) });
-			expect({ unknown, outside, saved, changed }).toStrictEqual({
-				unknown: { kind: "error", reason: "invalid" },
-				outside: { kind: "error", reason: "invalid" },
-				saved: { kind: "page", capability, operation: nextOperation, revision: 1, comments: [], saved: true },
-				changed: { kind: "error", reason: "conflict" },
-			});
-			expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([
-				{
-					operationId: operation,
-					expectedRevision: 0,
-					userComment: comment,
-					pin: { kind: "pin", ...point, stableId, context },
-				},
-			]);
-		} finally {
-			await review.viewer.close();
-		}
-	});
+	it.each([true, false])(
+		"records checked pin evidence in the Add identity when ID uniqueness is %j",
+		async (unique) => {
+			const authorId = { text: "chart", digest: "c".repeat(64), unique };
+			const nodeId = "1".repeat(64);
+			const context = { text: "Available document context", digest: "d".repeat(64), unique: false };
+			const review = fixture(
+				undefined,
+				undefined,
+				[],
+				new Map([[nodeId, { structure: "f".repeat(64), label: "Chart", authorId, context }]]),
+			);
+			const point = { nodeId, position: { x: 0.25, y: 1 } };
+			const comment = "Separate user comment";
+			const add = { action: "add", capability, operation, revision: "0", comment, pin: JSON.stringify(point) };
+			try {
+				await review.start();
+				assert.strictEqual(await review.confirm(), true);
+				await review.post({ action: "pair", ticket });
+				const unknown = await review.post({ ...add, pin: JSON.stringify({ ...point, nodeId: "2".repeat(64) }) });
+				const outside = await review.post({ ...add, pin: JSON.stringify({ ...point, position: { x: 0.25, y: 1.1 } }) });
+				const saved = await review.post(add);
+				const changed = await review.post({ ...add, pin: JSON.stringify({ ...point, position: { x: 0, y: 1 } }) });
+				expect({ unknown, outside, saved, changed }).toStrictEqual({
+					unknown: { kind: "error", reason: "invalid" },
+					outside: { kind: "error", reason: "invalid" },
+					saved: { kind: "page", capability, operation: nextOperation, revision: 1, comments: [], saved: true },
+					changed: { kind: "error", reason: "conflict" },
+				});
+				expect(review.submit.mock.calls.map(([input]) => input)).toStrictEqual([
+					{
+						operationId: operation,
+						expectedRevision: 0,
+						userComment: comment,
+						pin: { kind: "pin", structure: "f".repeat(64), ...point, authorId, context },
+					},
+				]);
+			} finally {
+				await review.viewer.close();
+			}
+		},
+	);
 
 	it("identifies checked pin annotations independently of their index or matching text and point", async () => {
 		const nodeId = "1".repeat(64);
-		const review = fixture(undefined, undefined, [], new Map([[nodeId, { label: "Chart" }]]));
+		const review = fixture(
+			undefined,
+			undefined,
+			[],
+			new Map([[nodeId, { structure: "f".repeat(64), label: "Chart" }]]),
+		);
 		const checked = parseIdentifier("artefact", "artefact_12345678-1234-4234-8234-123456789abc");
 		assert.ok(checked.ok);
 		const point = { nodeId, position: { x: 0.25, y: 1 } };
@@ -823,7 +836,7 @@ describe("viewer comments", () => {
 			kind: "pin" as const,
 			userComment: "Equal comments",
 			submittedFrom: "trusted-shell" as const,
-			pin: { kind: "pin" as const, ...point },
+			pin: { kind: "pin" as const, structure: "f".repeat(64), ...point },
 		}));
 		try {
 			await review.start();

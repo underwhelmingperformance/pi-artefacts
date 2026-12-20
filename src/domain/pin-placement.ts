@@ -1,9 +1,12 @@
 import type { AnnotationResolution, AnnotationSnapshot, Generation, VersionRef } from "../api/types.ts";
 import { elementPinPoint, submittedAnnotationAnchor } from "./annotation-resolution.ts";
-import type { ElementPinPoint, OriginalPinAnchor } from "./annotation-resolution.ts";
+import type {
+	ElementPinPoint,
+	NormalisedElementPosition,
+	OriginalPinAnchor,
+	PinEvidence,
+} from "./annotation-resolution.ts";
 import { InputValidationError } from "./input-errors.ts";
-
-type PinEvidence = Pick<OriginalPinAnchor, "stableId" | "context">;
 
 interface AnnotationTarget {
 	readonly ref: VersionRef;
@@ -20,7 +23,7 @@ type PinChoice =
 
 type PinMatch =
 	| { readonly kind: "missing" }
-	| { readonly kind: "ambiguous"; readonly candidates: readonly ElementPinPoint[] }
+	| { readonly kind: "ambiguous"; readonly candidates: readonly string[]; readonly position: NormalisedElementPosition }
 	| { readonly kind: "unique"; readonly point: ElementPinPoint };
 
 interface PinPlacement extends Omit<AnnotationResolution, "status"> {
@@ -38,28 +41,47 @@ function resolutionScope(annotationId: AnnotationSnapshot["id"], target: Annotat
 }
 
 function matchPin(anchor: OriginalPinAnchor, targets: PinDocument["pinTargets"]): PinMatch {
-	const consistent: ElementPinPoint[] = [];
-	const candidates: ElementPinPoint[] = [];
+	const consistent: string[] = [];
+	const candidates: string[] = [];
 	for (const [nodeId, target] of targets) {
-		const idMatches = anchor.stableId !== undefined && anchor.stableId === target.stableId;
-		const contextMatches = anchor.context !== undefined && anchor.context === target.context;
+		const idMatches = anchor.authorId !== undefined && anchor.authorId.digest === target.authorId?.digest;
+		const contextMatches = anchor.context !== undefined && anchor.context.digest === target.context?.digest;
 		if (!idMatches && !contextMatches) {
 			continue;
 		}
-		const point = elementPinPoint({ nodeId, position: anchor.position });
-		candidates.push(point);
-		if ((idMatches || anchor.stableId === undefined) && (contextMatches || anchor.context === undefined)) {
-			consistent.push(point);
+		candidates.push(nodeId);
+		if (
+			anchor.structure !== target.structure ||
+			anchor.authorId?.digest !== target.authorId?.digest ||
+			(anchor.context !== undefined && !contextMatches) ||
+			(anchor.images !== undefined && target.images !== undefined && anchor.images !== target.images)
+		) {
+			continue;
+		}
+		const uniqueText = contextMatches && anchor.context.unique && target.context.unique;
+		const sameScope = anchor.scope === target.scope;
+		if (anchor.authorId?.unique === true) {
+			if (target.authorId?.unique === true && (sameScope || uniqueText)) {
+				consistent.push(nodeId);
+			}
+			continue;
+		}
+		if (uniqueText && sameScope) {
+			consistent.push(nodeId);
 		}
 	}
-	const [point] = consistent;
-	if (point && consistent.length === 1) {
-		return { kind: "unique", point };
+	const [nodeId] = consistent;
+	if (nodeId !== undefined && consistent.length === 1) {
+		return { kind: "unique", point: elementPinPoint({ nodeId, position: anchor.position }) };
 	}
 	if (candidates.length === 0) {
 		return { kind: "missing" };
 	}
-	return { kind: "ambiguous", candidates: point ? consistent : candidates };
+	return {
+		kind: "ambiguous",
+		candidates: consistent.length > 0 ? consistent : candidates,
+		position: { ...anchor.position },
+	};
 }
 
 export function placePin(annotation: AnnotationSnapshot, anchor: OriginalPinAnchor, target: PinDocument): PinPlacement {
@@ -74,6 +96,16 @@ export function placePin(annotation: AnnotationSnapshot, anchor: OriginalPinAnch
 	return { ...resolutionScope(annotation.id, target), match: matchPin(anchor, target.pinTargets) };
 }
 
+function chosenPoint(match: PinPlacement["match"], choice: PinChoice): ElementPinPoint | undefined {
+	if (choice.kind === "manual") {
+		return choice.point;
+	}
+	if (match.kind === "ambiguous" && match.candidates.includes(choice.nodeId)) {
+		return { nodeId: choice.nodeId, position: match.position };
+	}
+	return undefined;
+}
+
 export function confirmPinPlacement(placement: PinPlacement, target: PinDocument, choice: PinChoice): PinPlacement {
 	const { resolvedAgainst, bindingGeneration, match } = placement;
 	if (
@@ -83,9 +115,8 @@ export function confirmPinPlacement(placement: PinPlacement, target: PinDocument
 	) {
 		throw new InputValidationError("The version or binding has changed since the pin was placed.");
 	}
-	const candidates = match.kind === "ambiguous" ? match.candidates : [];
-	const point = choice.kind === "manual" ? choice.point : candidates.find(({ nodeId }) => nodeId === choice.nodeId);
-	if (!point || !target.pinTargets.has(point.nodeId)) {
+	const point = chosenPoint(match, choice);
+	if (point === undefined || !target.pinTargets.has(point.nodeId)) {
 		throw new InputValidationError("Choose an available pin target in this version.");
 	}
 	return {

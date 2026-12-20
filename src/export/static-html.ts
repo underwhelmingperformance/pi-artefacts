@@ -9,7 +9,7 @@ import type { ReadSnapshot } from "../api/types.ts";
 import { normaliseFilePath } from "../domain/file-path.ts";
 import { staticInlineStyle } from "./inline-style.ts";
 import { staticPng } from "./png.ts";
-import { RenditionTargets } from "./rendition-targets.ts";
+import { REVIEW_PLACEHOLDER, RenditionTargets } from "./rendition-targets.ts";
 import type { RenditionTarget } from "./rendition-targets.ts";
 import { STATIC_HTML_LIMITS, StaticHtmlError } from "./static-html-types.ts";
 import type { StaticHtmlDocument, StaticHtmlLimits } from "./static-html-types.ts";
@@ -271,8 +271,15 @@ async function transform(
 		nodes.push(element);
 		return nodes.length - 1;
 	}
+	function addPlaceholderText(index: number, value: string, alternative = ""): void {
+		if (review) {
+			reserve(REVIEW_PLACEHOLDER + alternative);
+			nodes[index]!.attrs.push({ name: REVIEW_PLACEHOLDER, value: alternative });
+		}
+		addText(index, value);
+	}
 	function placeholder(parent: number, value: string): void {
-		addText(add(parent, "p"), value);
+		addPlaceholderText(add(parent, "p"), value);
 	}
 	addText(0, snapshot.version.title);
 	const notice = review ? undefined : add(1, "aside");
@@ -436,7 +443,7 @@ async function transform(
 			const url = await localImage(sourceUrl);
 			if (url === undefined) {
 				warnings.add(WARNINGS.images);
-				addText(slot, `Image omitted: ${alt || "no alternative text supplied"}`);
+				addPlaceholderText(slot, `Image omitted: ${alt || "no alternative text supplied"}`, alt);
 				return;
 			}
 			const image = add(slot, "img", [

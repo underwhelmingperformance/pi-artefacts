@@ -127,7 +127,7 @@ function earlier(root: StoreRoot, service: DocumentAnnotations, cursor?: string)
 	);
 }
 
-const oldAnchor = { kind: "pin", nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } };
+const oldAnchor = { kind: "pin", structure: "f".repeat(64), nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } };
 
 function addNumberedComments(root: StoreRoot, service: DocumentAnnotations, count: number, start = 0, pinned = false) {
 	return pMap(
@@ -195,7 +195,14 @@ describe(DocumentAnnotations, () => {
 			const later = await seedReferenceVersion(root, "later revision");
 			const { ref, libraryBundleId } = original.version;
 			const selection = annotationSelection(ref);
-			const pin = { kind: "pin", nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 }, context: "Published section" };
+			const pin = {
+				kind: "pin",
+				structure: "f".repeat(64),
+				nodeId: "1".repeat(64),
+				position: { x: 0.2, y: 0.75 },
+				authorId: { digest: "a".repeat(64), unique: false },
+				context: { text: "Published section", digest: "b".repeat(64), unique: true },
+			};
 			const operationId = newOperationId();
 			const userComment = "Private to local review";
 			const input = { expectedRevision: 0, operationId, userComment, pin };

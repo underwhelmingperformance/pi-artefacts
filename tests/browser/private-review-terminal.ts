@@ -197,13 +197,12 @@ async function reviewTarget(
 				([label, userComment], index) => {
 					const target = [...targets].find(([, item]) => item.label === label);
 					assert.ok(target, label);
-					const [nodeId, { stableId, context }] = target;
+					const [nodeId, { label: _label, ...evidence }] = target;
 					const pin = {
 						kind: "pin",
 						nodeId,
 						position: { x: 0.5, y: 0.5 },
-						...(stableId === undefined ? {} : { stableId }),
-						...(context === undefined ? {} : { context }),
+						...evidence,
 					};
 					return review.submitDocument(
 						{ operationId: newOperationId(), expectedRevision: index + 1, userComment, pin },

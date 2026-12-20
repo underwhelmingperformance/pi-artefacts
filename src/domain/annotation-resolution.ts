@@ -20,11 +20,24 @@ export interface ElementPinPoint {
 	readonly position: NormalisedElementPosition;
 }
 
-export interface OriginalPinAnchor extends ElementPinPoint {
-	readonly kind: "pin";
-	readonly stableId?: string;
-	readonly context?: string;
+export const PIN_CONTEXT_LIMIT = 160;
+export const PIN_ID_LIMIT = 128;
+
+export interface PinFingerprint {
+	readonly digest: string;
+	readonly unique: boolean;
+	readonly text?: string;
 }
+
+export interface PinEvidence {
+	readonly structure: string;
+	readonly scope?: string;
+	readonly images?: string;
+	readonly authorId?: PinFingerprint;
+	readonly context?: PinFingerprint;
+}
+
+export type OriginalPinAnchor = ElementPinPoint & PinEvidence & { readonly kind: "pin" };
 
 export type SubmittedAnnotationAnchor = { readonly kind: "document" } | OriginalPinAnchor;
 export type OriginalAnnotationAnchor = SubmittedAnnotationAnchor | OriginalQuoteAnchor;
@@ -46,7 +59,7 @@ function fraction(value: unknown): number {
 	return value === 0 ? 0 : value;
 }
 
-export function pinEvidence(value: unknown, limit: number): value is string {
+export function pinDisplayText(value: unknown, limit: number): value is string {
 	if (typeof value !== "string" || value.length === 0 || value.length > limit || !value.isWellFormed()) {
 		return false;
 	}
@@ -59,32 +72,46 @@ export function pinEvidence(value: unknown, limit: number): value is string {
 	return true;
 }
 
+function pinFingerprint(value: unknown, limit: number): PinFingerprint {
+	const base = ["digest", "unique"];
+	const fields = fixedDataFields(value, [base, [...base, "text"]]);
+	const digest = evidenceDigest(fields.get("digest"));
+	const unique = fields.get("unique");
+	const text = fields.get("text");
+	if (typeof unique !== "boolean" || (fields.has("text") && !pinDisplayText(text, limit))) {
+		throw new InputValidationError("Invalid pin evidence.");
+	}
+	return { digest, unique, ...(typeof text === "string" ? { text } : {}) };
+}
+
+const pinShapes = [["kind", "nodeId", "position", "structure"]];
+for (const optional of ["authorId", "context", "scope", "images"]) {
+	pinShapes.push(...pinShapes.map((shape) => [...shape, optional]));
+}
+
+function evidenceDigest(value: unknown): string {
+	if (typeof value !== "string" || !/^[a-f0-9]{64}$/u.test(value)) {
+		throw new InputValidationError("Invalid pin evidence digest.");
+	}
+	return value;
+}
+
 export function submittedAnnotationAnchor(value: unknown): SubmittedAnnotationAnchor {
-	const base = ["kind", "nodeId", "position"];
-	const fields = fixedDataFields(value, [
-		["kind"],
-		base,
-		[...base, "stableId"],
-		[...base, "context"],
-		[...base, "stableId", "context"],
-	]);
+	const fields = fixedDataFields(value, [["kind"], ...pinShapes]);
 	if (fields.get("kind") === "document" && fields.size === 1) {
 		return { kind: "document" };
 	}
-	const stableId = fields.get("stableId");
-	const context = fields.get("context");
-	if (
-		fields.get("kind") !== "pin" ||
-		(fields.has("stableId") && !pinEvidence(stableId, 128)) ||
-		(fields.has("context") && !pinEvidence(context, 160))
-	) {
+	if (fields.get("kind") !== "pin") {
 		throw new InputValidationError("Invalid original review anchor.");
 	}
 	return {
 		kind: "pin",
+		structure: evidenceDigest(fields.get("structure")),
+		...(fields.has("scope") ? { scope: evidenceDigest(fields.get("scope")) } : {}),
+		...(fields.has("images") ? { images: evidenceDigest(fields.get("images")) } : {}),
 		...elementPinPoint({ nodeId: fields.get("nodeId"), position: fields.get("position") }),
-		...(typeof stableId === "string" ? { stableId } : {}),
-		...(typeof context === "string" ? { context } : {}),
+		...(fields.has("authorId") ? { authorId: pinFingerprint(fields.get("authorId"), PIN_ID_LIMIT) } : {}),
+		...(fields.has("context") ? { context: pinFingerprint(fields.get("context"), PIN_CONTEXT_LIMIT) } : {}),
 	};
 }
 

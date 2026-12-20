@@ -967,13 +967,8 @@ class PairedViewerComments {
 			if (target === undefined) {
 				return invalid;
 			}
-			const { stableId, context } = target;
-			pin = {
-				kind: "pin",
-				...input.pin,
-				...(stableId === undefined ? {} : { stableId }),
-				...(context === undefined ? {} : { context }),
-			};
+			const { label: _label, ...evidence } = target;
+			pin = { ...evidence, ...input.pin, kind: "pin" };
 		}
 		const requested: ViewerAnnotationSubmission = {
 			operationId: input.operation,

@@ -65,11 +65,13 @@ function submittedAnnotation({ userComment, pin }: DocumentAnnotationPage["items
 		return `<li><p><strong>Whole-artefact comment</strong></p>${comment}</li>`;
 	}
 	const context =
-		pin.context === undefined
+		pin.context?.text === undefined
 			? "<p>Open the exact version in Preview to locate this pin.</p>"
-			: `<p>Original context: <q>${escapeSource(pin.context)}</q></p>`;
+			: `<p>Original context: <q>${escapeSource(pin.context.text)}</q></p>`;
 	const originalId =
-		pin.stableId === undefined ? "" : `<p>Original element ID: <code>${escapeSource(pin.stableId)}</code></p>`;
+		pin.authorId?.unique === true && pin.authorId.text !== undefined
+			? `<p>Original element ID: <code>${escapeSource(pin.authorId.text)}</code></p>`
+			: "";
 	return `<li><p><strong>Element pin</strong></p>${context}${originalId}${comment}</li>`;
 }
 

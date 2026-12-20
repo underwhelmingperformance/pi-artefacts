@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { AnnotationResolution, AnnotationSnapshot, VersionRef } from "../../src/api/types.ts";
-import { resolveAnnotation } from "../../src/domain/annotation-resolution.ts";
-import type { AnnotationDocument, OriginalAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
+import { resolveAnnotation, submittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
+import type {
+	AnnotationDocument,
+	OriginalAnnotationAnchor,
+	PinEvidence,
+} from "../../src/domain/annotation-resolution.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { confirmPinPlacement, placePin } from "../../src/domain/pin-placement.ts";
 
@@ -23,10 +27,13 @@ const laterRef: VersionRef = { ...originalRef, version: 2 };
 const generation = identifier("generation");
 const quote: OriginalAnnotationAnchor = { kind: "quote", exact: "hello", start: 0 };
 const nodeId = "a".repeat(64);
-const pin: OriginalAnnotationAnchor = { kind: "pin", nodeId, position: { x: 0.25, y: 0.75 } };
+const structure = "f".repeat(64);
+const pin = { kind: "pin", structure, nodeId, position: { x: 0.25, y: 0.75 } } satisfies OriginalAnnotationAnchor;
 const first = { nodeId: "b".repeat(64), position: pin.position };
 const second = { nodeId: "c".repeat(64), position: pin.position };
-const pinEvidence = { stableId: "chart", context: "Revenue" };
+const revenue = { text: "Revenue", digest: "c".repeat(64), unique: true };
+const chart = { text: "chart", digest: "d".repeat(64), unique: true };
+const pinEvidence = { structure, authorId: chart, context: revenue };
 const anchored = { ...pin, ...pinEvidence };
 const placementScope = {
 	annotationId: identifier("annotation"),
@@ -254,12 +261,78 @@ describe(resolveAnnotation, () => {
 });
 
 describe(placePin, () => {
+	it.each([{}, { structure: "short" }, { structure: "g".repeat(64) }])(
+		"requires a structural digest for a submitted pin %j",
+		(evidence) => {
+			expect(() => submittedAnnotationAnchor({ kind: "pin", nodeId, position: pin.position, ...evidence })).toThrow(
+				InputValidationError,
+			);
+		},
+	);
+
+	it.each([pin, anchored])("preserves the image digest for %j", (base) => {
+		const anchor = { ...base, images: "c".repeat(64) };
+		expect(submittedAnnotationAnchor(anchor)).toStrictEqual(anchor);
+	});
+
+	it.each(["short", "g".repeat(64), undefined])("rejects an invalid image digest %j", (images) => {
+		expect(() => submittedAnnotationAnchor({ ...pin, images })).toThrow(InputValidationError);
+	});
+
+	it.each([{}, { authorId: chart }, { context: revenue }])("preserves the pin scope with %j", (evidence) => {
+		const anchor = { ...pin, ...evidence, scope: "a".repeat(64) };
+		expect(submittedAnnotationAnchor(anchor)).toStrictEqual(anchor);
+	});
+
+	it.each(["short", "g".repeat(64), undefined])("rejects an invalid pin scope %j", (scope) => {
+		expect(() => submittedAnnotationAnchor({ ...pin, context: revenue, scope })).toThrow(InputValidationError);
+	});
+
+	it.each([
+		{ authorId: { ...chart, text: "a".repeat(129) } },
+		{ authorId: { ...chart, text: "bad\nvalue" } },
+		{ authorId: { ...chart, digest: "short" } },
+		{ authorId: { ...chart, unique: "yes" } },
+		{ stableId: "chart" },
+	])("rejects invalid author ID evidence %j", (evidence) => {
+		expect(() => submittedAnnotationAnchor({ ...pin, ...evidence })).toThrow(InputValidationError);
+	});
+
+	it.each([
+		{ targetId: { authorId: chart }, status: "unique" },
+		{ targetId: { authorId: { ...chart, unique: false } }, status: "unique" },
+		{ targetId: { authorId: { digest: "e".repeat(64), unique: true } }, status: "ambiguous" },
+		{ targetId: { authorId: { digest: "e".repeat(64), unique: false } }, status: "ambiguous" },
+		{ targetId: {}, status: "ambiguous" },
+	] as const)("checks unique text against an original duplicate ID and $targetId", ({ targetId, status }) => {
+		const anchor = { ...pin, authorId: { ...chart, unique: false }, context: revenue };
+		const target = {
+			ref: laterRef,
+			bindingGeneration: generation,
+			pinTargets: new Map([[first.nodeId, { structure, ...targetId, context: revenue }]]),
+		};
+		const matches = {
+			unique: { kind: "unique", point: first },
+			ambiguous: { kind: "ambiguous", candidates: [first.nodeId], position: pin.position },
+		};
+		expect(placePin(annotation("pin"), anchor, target)).toStrictEqual({ ...placementScope, match: matches[status] });
+	});
+
+	it.each([
+		{ context: "x".repeat(160) },
+		{ context: { text: "Total" } },
+		{ context: { ...revenue, text: "a".repeat(161) } },
+		{ context: { ...revenue, text: "bad\nvalue" } },
+	])("rejects inconsistent context evidence %j", (evidence) => {
+		expect(() => submittedAnnotationAnchor({ ...pin, ...evidence })).toThrow(InputValidationError);
+	});
+
 	it.each([
 		{
 			label: "consistent evidence",
 			targets: [
 				[first.nodeId, pinEvidence],
-				[second.nodeId, { context: "Revenue" }],
+				[second.nodeId, { structure, context: revenue }],
 			],
 			match: { kind: "unique", point: first },
 		},
@@ -269,38 +342,43 @@ describe(placePin, () => {
 				[second.nodeId, pinEvidence],
 				[first.nodeId, pinEvidence],
 			],
-			match: { kind: "ambiguous", candidates: [second, first] },
+			match: { kind: "ambiguous", candidates: [second.nodeId, first.nodeId], position: pin.position },
 		},
 		{
 			label: "conflicting evidence",
 			targets: [
-				[first.nodeId, { stableId: "chart" }],
-				[second.nodeId, { context: "Revenue" }],
+				[first.nodeId, { structure, authorId: chart }],
+				[second.nodeId, { structure, context: revenue }],
 			],
-			match: { kind: "ambiguous", candidates: [first, second] },
+			match: { kind: "ambiguous", candidates: [first.nodeId, second.nodeId], position: pin.position },
 		},
 		{
 			label: "an ID reused for different content",
-			targets: [[first.nodeId, { ...pinEvidence, context: "Expenses" }]],
-			match: { kind: "ambiguous", candidates: [first] },
+			targets: [
+				[first.nodeId, { ...pinEvidence, context: { text: "Expenses", digest: "e".repeat(64), unique: true } }],
+			],
+			match: { kind: "ambiguous", candidates: [first.nodeId], position: pin.position },
 		},
 		{
 			label: "a reused node key without supporting evidence",
-			targets: [[nodeId, {}]],
+			targets: [[nodeId, { structure }]],
 			match: { kind: "missing" },
 		},
 	] as const)("places a pin against $label", ({ targets, match }) => {
 		const target = {
 			ref: laterRef,
 			bindingGeneration: generation,
-			pinTargets: new Map<string, Partial<typeof pinEvidence>>(targets),
+			pinTargets: new Map<string, PinEvidence>(targets),
 		};
 		const recorded = annotation("pin");
 		expect(placePin(recorded, anchored, target)).toStrictEqual({ ...placementScope, match });
 	});
 
-	it.each([{ stableId: "chart" }, { context: "Revenue" }])("matches the only original evidence %j", (original) => {
-		const target = { ref: laterRef, pinTargets: new Map([[first.nodeId, pinEvidence]]) };
+	it.each([
+		{ original: { authorId: chart }, revised: pinEvidence },
+		{ original: { context: revenue }, revised: { structure, context: revenue } },
+	])("matches the only original evidence $original", ({ original, revised }) => {
+		const target = { ref: laterRef, pinTargets: new Map([[first.nodeId, revised]]) };
 		const placement = placePin(annotation("pin"), { ...pin, ...original }, target);
 		expect(placement).toStrictEqual({
 			annotationId: identifier("annotation"),
@@ -309,9 +387,50 @@ describe(placePin, () => {
 		});
 	});
 
+	it.each([
+		{ original: {}, revised: { authorId: chart } },
+		{ original: { authorId: chart }, revised: {} },
+	])("requires confirmation when only one version supplies an ID %j", ({ original, revised }) => {
+		const target = {
+			ref: laterRef,
+			pinTargets: new Map([[first.nodeId, { structure, context: revenue, ...revised }]]),
+		};
+		const placement = placePin(annotation("pin"), { ...pin, context: revenue, ...original }, target);
+		expect(placement).toStrictEqual({
+			annotationId: identifier("annotation"),
+			resolvedAgainst: laterRef,
+			match: { kind: "ambiguous", candidates: [first.nodeId], position: pin.position },
+		});
+	});
+
+	it.each([
+		{ original: { ...revenue, unique: false }, revised: revenue },
+		{ original: revenue, revised: { ...revenue, unique: false } },
+	])("requires confirmation for repeated text without an author ID: %j", ({ original, revised }) => {
+		const target = {
+			ref: laterRef,
+			bindingGeneration: generation,
+			pinTargets: new Map([[first.nodeId, { structure, context: revised }]]),
+		};
+		const placement = placePin(annotation("pin"), { ...pin, context: original }, target);
+		expect(placement).toStrictEqual({
+			...placementScope,
+			match: { kind: "ambiguous", candidates: [first.nodeId], position: pin.position },
+		});
+	});
+
+	it("uses a matching unique ID to distinguish repeated text", () => {
+		const evidence = { structure, authorId: chart, context: { ...revenue, unique: false } };
+		const target = { ref: laterRef, bindingGeneration: generation, pinTargets: new Map([[first.nodeId, evidence]]) };
+		expect(placePin(annotation("pin"), { ...pin, ...evidence }, target)).toStrictEqual({
+			...placementScope,
+			match: { kind: "unique", point: first },
+		});
+	});
+
 	it("keeps original evidence and each version's placement independent after confirmation and manual placement", () => {
 		const recorded = Object.freeze(annotation("pin"));
-		const anchor = Object.freeze({ ...pin, position: Object.freeze({ ...pin.position }), context: "Revenue" });
+		const anchor = Object.freeze({ ...pin, position: Object.freeze({ ...pin.position }), context: revenue });
 		const target = {
 			ref: laterRef,
 			bindingGeneration: generation,
@@ -320,7 +439,7 @@ describe(placePin, () => {
 				[second.nodeId, pinEvidence],
 			]),
 		};
-		const later = { ref: { ...laterRef, version: 4 }, pinTargets: new Map([[nodeId, {}]]) };
+		const later = { ref: { ...laterRef, version: 4 }, pinTargets: new Map([[nodeId, { structure }]]) };
 		const ambiguous = placePin(recorded, anchor, target);
 		const confirmed = confirmPinPlacement(ambiguous, target, { kind: "candidate", nodeId: second.nodeId });
 		const missing = placePin(recorded, anchor, later);
@@ -329,8 +448,11 @@ describe(placePin, () => {
 		const scope = { annotationId: recorded.id, resolvedAgainst: later.ref };
 		expect({ recorded, anchor, ambiguous, confirmed, missing, manual }).toStrictEqual({
 			recorded: annotation("pin"),
-			anchor: { ...pin, context: "Revenue" },
-			ambiguous: { ...placementScope, match: { kind: "ambiguous", candidates: [first, second] } },
+			anchor: { ...pin, context: revenue },
+			ambiguous: {
+				...placementScope,
+				match: { kind: "ambiguous", candidates: [first.nodeId, second.nodeId], position: pin.position },
+			},
 			confirmed: { ...placementScope, match: { kind: "confirmed", source: "candidate", point: second } },
 			missing: { ...scope, match: { kind: "missing" } },
 			manual: { ...scope, match: { kind: "confirmed", source: "manual", point } },
@@ -368,8 +490,8 @@ describe(placePin, () => {
 			ref: laterRef,
 			bindingGeneration: generation,
 			pinTargets: new Map([
-				[first.nodeId, { context: "Revenue" }],
-				[nodeId, {}],
+				[first.nodeId, { structure, context: revenue }],
+				[nodeId, { structure }],
 			]),
 		};
 		const placement = placePin(annotation("pin"), anchored, target);
