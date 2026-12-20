@@ -519,15 +519,14 @@ export class DocumentAnnotations {
 		);
 		const found = [
 			...pins,
-			...records.flatMap((record) => {
-				const { submitted } = record;
+			...records.flatMap(({ id: commitId, value: { submitted } }) => {
 				if (submitted.anchor.kind !== "pin") {
 					return [];
 				}
 				const placement = placePin(submitted.annotation, submitted.anchor, target);
 				return [
 					{
-						commitId: reviewDigest(record),
+						commitId,
 						point: { nodeId: submitted.anchor.nodeId, position: submitted.anchor.position },
 						pin: { ...placement, comment: submitted.annotation.userComment, version: ref.version },
 					},

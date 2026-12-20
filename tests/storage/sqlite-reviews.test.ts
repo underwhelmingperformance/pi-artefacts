@@ -16,6 +16,7 @@ import { referenceRef } from "../../src/domain/retained-reference.ts";
 import {
 	decodeReviewCommit,
 	reviewAnnotationId,
+	REVIEW_RECORD_MAXIMUM_BYTES,
 	ReviewConflictError,
 	reviewDigest,
 } from "../../src/domain/review-journal.ts";
@@ -154,7 +155,7 @@ describe("review journals in SQLite", () => {
 					new Map(),
 				);
 				await expect(journals.inspectDocumentHistory(sourceOwner, draft.ref, scope, 1)).resolves.toStrictEqual({
-					records: [original],
+					records: [{ id: commitId, value: original }],
 				});
 			});
 		});
@@ -379,28 +380,57 @@ describe("review journals in SQLite", () => {
 		expect(reviews.submitted(documents, { limit: 2 })).toStrictEqual([entry(second), entry(first)]);
 	});
 
-	it("prevents moving the latest receipt to another journal", () => {
+	it("retains only the Add receipt when the annotation content is removed", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), draft, quote);
+		reviews.append(documents, original);
+		const { submitted: _, ...receipt } = original;
+		const id = reviewDigest(original);
+
+		database.prepare("DELETE FROM review_annotation WHERE commit_id = ?").run(id);
+		const row = database.prepare("SELECT id, record FROM review_commit").get();
+		expect({ ...row }).toStrictEqual({ id, record: JSON.stringify(receipt) });
+		expect(() => reviews.head(documents)).toThrow(StorageRecordError);
+		expect(() => reviews.operation(documents, original.operation.operationId, draft.ref)).toThrow(StorageRecordError);
+		expect(() => reviews.submitted(documents, { limit: 1 })).toThrow(StorageRecordError);
+	});
+
+	it.each(["$.scope", "$.operation.digest"])("prevents changes to %s in an Add receipt", (field) => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
 		const first = change(reviews.head(documents));
 		reviews.append(documents, first);
-		const move = database.prepare("UPDATE review_commit SET record = json_set(record, '$.scope', ?)");
-		expect(() => move.run(reviewDigest("another owner"))).toThrow(
+		const update = database.prepare("UPDATE review_commit SET record = json_set(record, ?, ?)");
+		expect(() => update.run(field, reviewDigest("changed"))).toThrow(
 			expect.objectContaining({ code: "ERR_SQLITE_ERROR" }),
 		);
 		expect(reviews.operation(documents, first.operation.operationId, draft.ref)).toStrictEqual(first.operation);
 	});
 
-	it("checks a damaged receipt on lookup without decoding it for an unrelated page or operation", () => {
+	it("rejects oversized stored content even when the comment is short", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents));
+		reviews.append(documents, original);
+		database
+			.prepare("UPDATE review_annotation SET content = content || ?")
+			.run(" ".repeat(REVIEW_RECORD_MAXIMUM_BYTES));
+		expect(() => reviews.submitted(documents, { limit: 1 })).toThrow(StorageRecordError);
+	});
+
+	it("checks a damaged annotation on lookup without decoding it for an unrelated page or operation", () => {
 		using database = new DatabaseSync(":memory:");
 		const reviews = open(database);
 		const first = change(reviews.head(documents));
 		reviews.append(documents, first);
 		const next = change(reviews.head(documents));
 		reviews.append(documents, next);
-		database.exec(
-			"UPDATE review_commit SET record = json_set(record, '$.submitted.annotation.userComment', 'changed') WHERE revision = 1",
-		);
+		database
+			.prepare(
+				"UPDATE review_annotation SET content = json_set(content, '$.userComment', 'changed') WHERE commit_id = ?",
+			)
+			.run(reviewDigest(first));
 		expect(reviews.operation(documents, next.operation.operationId, draft.ref)).toStrictEqual(next.operation);
 		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual([entry(next)]);
 		expect(() => reviews.operation(documents, first.operation.operationId, draft.ref)).toThrow(StorageRecordError);

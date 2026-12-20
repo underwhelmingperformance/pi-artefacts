@@ -13,6 +13,7 @@ import type { PinPlacement } from "../domain/pin-placement.ts";
 import { referenceRef, sameReference } from "../domain/retained-reference.ts";
 import {
 	decodeReviewCommit,
+	decodeStoredReviewCommit,
 	REVIEW_RECORD_MAXIMUM_BYTES,
 	ReviewConflictError,
 	reviewDigest,
@@ -79,6 +80,10 @@ export const reviewSchema = `
 		UNIQUE (scope, revision),
 		UNIQUE (scope, operation_id)
 	) STRICT;
+	CREATE TABLE IF NOT EXISTS review_annotation (
+		commit_id TEXT PRIMARY KEY REFERENCES review_commit(id),
+		content TEXT NOT NULL CHECK (json_valid(content))
+	) STRICT;
 	CREATE TABLE IF NOT EXISTS review_pin_placement (
 		target_scope TEXT NOT NULL,
 		source_commit TEXT NOT NULL REFERENCES review_commit(id),
@@ -92,12 +97,8 @@ export const reviewSchema = `
 	CREATE TRIGGER IF NOT EXISTS preserve_review_commit BEFORE DELETE ON review_commit BEGIN
 		SELECT RAISE(ABORT, 'Cannot delete a review commit');
 	END;
-	CREATE TRIGGER IF NOT EXISTS preserve_review_identity BEFORE UPDATE OF id, record ON review_commit
-	WHEN (OLD.id, OLD.scope, OLD.revision, OLD.previous, OLD.operation_id, OLD.action, OLD.artefact, OLD.version)
-	     IS NOT
-	     (NEW.id, NEW.scope, NEW.revision, NEW.previous, NEW.operation_id, NEW.action, NEW.artefact, NEW.version)
-	BEGIN
-		SELECT RAISE(ABORT, 'Cannot change a review commit identity');
+	CREATE TRIGGER IF NOT EXISTS preserve_review_identity BEFORE UPDATE ON review_commit BEGIN
+		SELECT RAISE(ABORT, 'Cannot change a review commit');
 	END;
 `;
 
@@ -116,36 +117,37 @@ function draftTarget(anchor: SubmittedAnnotationAnchor): DraftTarget {
 	return { kind };
 }
 
-function boundedRecord(maximum = REVIEW_RECORD_MAXIMUM_BYTES): string {
-	return `CASE WHEN octet_length(record) > ${maximum} THEN 0 ELSE record END AS record`;
-}
+const boundedRecord = `CASE WHEN octet_length(record) <= ${REVIEW_RECORD_MAXIMUM_BYTES} THEN record END AS record`;
 
 // The rendition reserves six bytes per byte of text, enough for JSON Unicode escapes in a full selection.
 const quoteRecordMaximum = REVIEW_RECORD_MAXIMUM_BYTES + STATIC_HTML_LIMITS.outputBytes;
-const receiptColumns = `CASE WHEN octet_length(id) = 64 THEN id END AS id, ${boundedRecord(quoteRecordMaximum)}`;
+const readCommit = `SELECT CASE WHEN octet_length(id) = 64 THEN id END AS id, ${boundedRecord},
+	CASE WHEN octet_length(content) <= ${quoteRecordMaximum} THEN content END AS content
+	FROM review_commit LEFT JOIN review_annotation ON commit_id = id`;
 
 type ReviewRecord = ReviewCommit | ExactReviewDraftRecord;
 
-function checkSize(text: string, value: ReviewRecord): void {
+function checkSize(bytes: number, value: ReviewRecord): void {
 	const quoted = "submitted" in value && value.submitted.anchor.kind === "quote";
-	if (Buffer.byteLength(text) > (quoted ? quoteRecordMaximum : REVIEW_RECORD_MAXIMUM_BYTES)) {
+	if (bytes > (quoted ? quoteRecordMaximum : REVIEW_RECORD_MAXIMUM_BYTES)) {
 		throw new InputValidationError("Oversized review record");
 	}
 }
 
-function parse<Value extends ReviewRecord>(text: unknown, read: (input: unknown) => Value): Value {
+function recordText(text: unknown): string {
 	if (typeof text !== "string") {
 		throw new InputValidationError("Missing or oversized review record");
 	}
-	const value = read(JSON.parse(text));
-	checkSize(text, value);
-	return value;
+	return text;
 }
 
 function decode(scopeId: string, row: Row): ReviewCommitEntry {
 	try {
-		const { record, id } = row;
-		const value = parse(record, (input) => decodeReviewCommit(input, scopeId));
+		const { id } = row;
+		const record = recordText(row["record"]);
+		const content = recordText(row["content"]);
+		const value = decodeStoredReviewCommit(JSON.parse(record), JSON.parse(content), scopeId);
+		checkSize(Buffer.byteLength(record) + Buffer.byteLength(content), value);
 		if (typeof id !== "string" || reviewDigest(value) !== id) {
 			throw new InputValidationError("Invalid review commit identity");
 		}
@@ -153,12 +155,6 @@ function decode(scopeId: string, row: Row): ReviewCommitEntry {
 	} catch (error) {
 		throw new StorageRecordError(scopeId, errorCause(error));
 	}
-}
-
-function encode(value: ReviewRecord): string {
-	const text = JSON.stringify(value);
-	checkSize(text, value);
-	return text;
 }
 
 function placement(revision: unknown, match: unknown): SavedPinPlacement {
@@ -185,13 +181,13 @@ export class SqliteReviews {
 
 	exactDraft(id: string): ExactReviewDraftRecord | undefined {
 		const row = this.#database
-			.prepare(`SELECT ${boundedRecord()} FROM exact_review_draft WHERE scope = ?`)
+			.prepare(`SELECT ${boundedRecord} FROM exact_review_draft WHERE scope = ?`)
 			.get(reviewHash(id));
 		if (!row) {
 			return undefined;
 		}
 		try {
-			return parse(row["record"], (input) => decodeExactReviewDraft(input, id));
+			return decodeExactReviewDraft(JSON.parse(recordText(row["record"])), id);
 		} catch (error) {
 			throw new StorageRecordError(id, errorCause(error));
 		}
@@ -225,10 +221,12 @@ export class SqliteReviews {
 		if (record.state.revision !== (previous?.state.revision ?? 0) + 1) {
 			throw new ReviewConflictError("revision");
 		}
+		const text = JSON.stringify(record);
+		checkSize(Buffer.byteLength(text), record);
 		this.#database
 			.prepare(`INSERT INTO exact_review_draft(scope, record) VALUES (?, ?)
 				ON CONFLICT(scope) DO UPDATE SET record = excluded.record`)
-			.run(record.scope, encode(record));
+			.run(record.scope, text);
 		return receipt;
 	}
 
@@ -256,7 +254,7 @@ export class SqliteReviews {
 
 	#latest(scopeId: string): ReviewCommitEntry | undefined {
 		const row = this.#database
-			.prepare(`SELECT ${receiptColumns} FROM review_commit WHERE scope = ? ORDER BY revision DESC LIMIT 1`)
+			.prepare(`${readCommit} WHERE scope = ? ORDER BY revision DESC LIMIT 1`)
 			.get(reviewHash(scopeId));
 		return row && decode(scopeId, row);
 	}
@@ -276,7 +274,7 @@ export class SqliteReviews {
 			throw new InputValidationError("Invalid review operation identifier");
 		}
 		const row = this.#database
-			.prepare(`SELECT ${receiptColumns} FROM review_commit WHERE scope = ? AND operation_id = ?`)
+			.prepare(`${readCommit} WHERE scope = ? AND operation_id = ?`)
 			.get(reviewHash(scopeId), id);
 		if (!row) {
 			return undefined;
@@ -300,7 +298,7 @@ export class SqliteReviews {
 		}
 		const through = before === undefined ? Number.MAX_SAFE_INTEGER : before - 1;
 		const rows = this.#database
-			.prepare(`SELECT ${receiptColumns} FROM review_commit
+			.prepare(`${readCommit}
 			WHERE scope = ? AND revision <= ? ORDER BY revision DESC LIMIT ?`)
 			.iterate(reviewHash(scopeId), through, limit);
 		return Array.from(rows, (row) => decode(scopeId, row));
@@ -332,9 +330,7 @@ export class SqliteReviews {
 		const commitId = reviewHash(input.commitId);
 		const sourceScope = reviewHash(input.sourceScope);
 		const target = referenceRef(input.target);
-		const row = this.#database
-			.prepare(`SELECT ${receiptColumns} FROM review_commit WHERE id = ? AND scope = ?`)
-			.get(commitId, sourceScope);
+		const row = this.#database.prepare(`${readCommit} WHERE id = ? AND scope = ?`).get(commitId, sourceScope);
 		if (!row || sourceScope === targetScope) {
 			throw new InputValidationError("Expected an earlier review submission");
 		}
@@ -376,12 +372,18 @@ export class SqliteReviews {
 		if (this.operation(scopeId, value.operation.operationId, value.ref)) {
 			throw new ReviewConflictError("operation");
 		}
-		const record = encode(value);
+		checkSize(Buffer.byteLength(JSON.stringify(value)), value);
+		const { submitted, ...receipt } = value;
+		const { anchor, submissionPoint, annotation } = submitted;
+		const content = { anchor, submissionPoint, userComment: annotation.userComment };
 		const id = reviewDigest(value);
 		if (savedDraft !== undefined) {
 			this.#consumeDraft(value, savedDraft);
 		}
-		this.#database.prepare("INSERT INTO review_commit(id, record) VALUES (?, ?)").run(id, record);
+		this.#database.prepare("INSERT INTO review_commit(id, record) VALUES (?, ?)").run(id, JSON.stringify(receipt));
+		this.#database
+			.prepare("INSERT INTO review_annotation(commit_id, content) VALUES (?, ?)")
+			.run(id, JSON.stringify(content));
 		return value.operation;
 	}
 }

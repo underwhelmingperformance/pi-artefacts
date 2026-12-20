@@ -11,7 +11,13 @@ import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
-import type { PinPlacementChange, ReviewChange, SavedDraftSubmission, SavedPinPlacement } from "./sqlite-reviews.ts";
+import type {
+	PinPlacementChange,
+	ReviewChange,
+	ReviewCommitEntry,
+	SavedDraftSubmission,
+	SavedPinPlacement,
+} from "./sqlite-reviews.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export type ReviewQueries = Pick<
@@ -253,7 +259,7 @@ export class ReviewJournals {
 		admission: LockScope,
 		limit: number,
 		continuation?: ReviewJournalContinuation,
-	): Promise<{ records: ReviewCommit[]; next?: ReviewJournalContinuation }> {
+	): Promise<{ records: readonly ReviewCommitEntry[]; next?: ReviewJournalContinuation }> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
 			throw new InputValidationError("Invalid document annotation history limit");
 		}
@@ -281,13 +287,12 @@ export class ReviewJournals {
 			) {
 				throw new ReviewConflictError("revision");
 			}
-			const { entries, position } = await this.#documentEntries(scopeId, scope, start?.position, limit);
-			const records = entries.map(({ id, value }) => {
+			const { entries: records, position } = await this.#documentEntries(scopeId, scope, start?.position, limit);
+			for (const { id, value } of records) {
 				if (!sameReference(value.ref, ref)) {
 					throw new StorageRecordError(id, new InputValidationError("Invalid document annotation history"));
 				}
-				return value;
-			});
+			}
 			if (!position) {
 				return { records };
 			}

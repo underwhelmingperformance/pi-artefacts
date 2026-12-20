@@ -49,13 +49,16 @@ export interface ReviewHead {
 	readonly commit?: string;
 }
 
-export interface ReviewCommit {
+interface ReviewCommitReceipt {
 	readonly schemaVersion: 1;
 	readonly scope: string;
 	readonly previous?: string;
 	readonly operation: ReviewOperation;
 	readonly ref: VersionRef;
 	readonly bindingGeneration: Generation;
+}
+
+export interface ReviewCommit extends ReviewCommitReceipt {
 	readonly submitted: SubmittedReview;
 }
 
@@ -230,77 +233,102 @@ function checkedRecord<Value>(use: () => Value): Value {
 	}
 }
 
-function submittedReview(value: unknown): SubmittedReview {
-	const entry = fixedDataFields(value, [["bindingGeneration", "annotation", "anchor", "submissionPoint"]]);
-	const point = fixedDataFields(entry.get("submissionPoint"), [["leafDigest", "ancestryDigest"]]);
+const receiptFields = ["schemaVersion", "scope", "operation", "ref", "bindingGeneration"];
+
+function commitReceipt(fields: ReadonlyMap<string, unknown>, scope: string): ReviewCommitReceipt {
+	const entry = fixedDataFields(fields.get("operation"), [
+		["operationId", "revision", "action", "digest", "annotationId"],
+	]);
+	const action = entry.get("action");
+	const currentRevision = revision(entry.get("revision"));
+	if (
+		fields.get("schemaVersion") !== 1 ||
+		fields.get("scope") !== scope ||
+		currentRevision === 0 ||
+		fields.has("previous") !== currentRevision > 1 ||
+		action !== "submit"
+	) {
+		throw new InputValidationError("Invalid review commit");
+	}
+	const operationId = identifier("operation", entry.get("operationId"));
+	const operation: ReviewOperation = {
+		operationId,
+		revision: currentRevision,
+		action,
+		digest: reviewHash(entry.get("digest")),
+		annotationId: identifier("annotation", entry.get("annotationId")),
+	};
+	if (operation.annotationId !== reviewAnnotationId(scope, operationId)) {
+		throw new InputValidationError("Invalid review annotation identifier");
+	}
+	return {
+		schemaVersion: 1,
+		scope,
+		operation,
+		ref: referenceRef(fields.get("ref")),
+		bindingGeneration: identifier("generation", fields.get("bindingGeneration")),
+		...(fields.has("previous") ? { previous: reviewHash(fields.get("previous")) } : {}),
+	};
+}
+
+function withAnnotation(receipt: ReviewCommitReceipt, value: unknown): ReviewCommit {
+	const content = fixedDataFields(value, [["anchor", "submissionPoint", "userComment"]]);
+	const point = fixedDataFields(content.get("submissionPoint"), [["leafDigest", "ancestryDigest"]]);
 	const submissionPoint = {
 		leafDigest: reviewHash(point.get("leafDigest")),
 		ancestryDigest: reviewHash(point.get("ancestryDigest")),
 	};
-	const anchor = submittedAnnotationAnchor(entry.get("anchor"));
-	const annotation = fixedDataFields(entry.get("annotation"), [["id", "ref", "kind", "userComment", "submittedFrom"]]);
-	if (annotation.get("kind") !== anchor.kind || annotation.get("submittedFrom") !== "trusted-shell") {
-		throw new InputValidationError("Invalid original review annotation");
-	}
+	const anchor = submittedAnnotationAnchor(content.get("anchor"));
+	const { bindingGeneration, ref, operation } = receipt;
 	return {
-		bindingGeneration: identifier("generation", entry.get("bindingGeneration")),
-		anchor,
-		submissionPoint,
-		annotation: {
-			id: identifier("annotation", annotation.get("id")),
-			ref: referenceRef(annotation.get("ref")),
-			kind: anchor.kind,
-			userComment: reviewComment(annotation.get("userComment")),
-			submittedFrom: "trusted-shell",
+		...receipt,
+		submitted: {
+			bindingGeneration,
+			anchor,
+			submissionPoint,
+			annotation: {
+				id: operation.annotationId,
+				ref,
+				kind: anchor.kind,
+				userComment: reviewComment(content.get("userComment")),
+				submittedFrom: "trusted-shell",
+			},
 		},
 	};
 }
 
+export function decodeStoredReviewCommit(record: unknown, content: unknown, scope: string): ReviewCommit {
+	return checkedRecord(() => {
+		const fields = fixedDataFields(record, [receiptFields, [...receiptFields, "previous"]]);
+		return withAnnotation(commitReceipt(fields, scope), content);
+	});
+}
+
 export function decodeReviewCommit(value: unknown, scope: string): ReviewCommit {
 	return checkedRecord(() => {
-		const base = ["schemaVersion", "scope", "operation", "ref", "bindingGeneration", "submitted"];
+		const base = [...receiptFields, "submitted"];
 		const fields = fixedDataFields(value, [base, [...base, "previous"]]);
-		const entry = fixedDataFields(fields.get("operation"), [
-			["operationId", "revision", "action", "digest", "annotationId"],
+		const receipt = commitReceipt(fields, scope);
+		const submitted = fixedDataFields(fields.get("submitted"), [
+			["bindingGeneration", "annotation", "anchor", "submissionPoint"],
 		]);
-		const action = entry.get("action");
-		const currentRevision = revision(entry.get("revision"));
+		const annotation = fixedDataFields(submitted.get("annotation"), [
+			["id", "ref", "kind", "userComment", "submittedFrom"],
+		]);
+		const commit = withAnnotation(receipt, {
+			anchor: submitted.get("anchor"),
+			submissionPoint: submitted.get("submissionPoint"),
+			userComment: annotation.get("userComment"),
+		});
 		if (
-			fields.get("schemaVersion") !== 1 ||
-			fields.get("scope") !== scope ||
-			currentRevision === 0 ||
-			fields.has("previous") !== currentRevision > 1 ||
-			action !== "submit"
-		) {
-			throw new InputValidationError("Invalid review commit");
-		}
-		const operationId = identifier("operation", entry.get("operationId"));
-		const operation: ReviewOperation = {
-			operationId,
-			revision: currentRevision,
-			action,
-			digest: reviewHash(entry.get("digest")),
-			annotationId: identifier("annotation", entry.get("annotationId")),
-		};
-		const ref = referenceRef(fields.get("ref"));
-		const bindingGeneration = identifier("generation", fields.get("bindingGeneration"));
-		const submitted = submittedReview(fields.get("submitted"));
-		if (
-			submitted.annotation.id !== operation.annotationId ||
-			operation.annotationId !== reviewAnnotationId(scope, operationId) ||
-			!sameReference(submitted.annotation.ref, ref) ||
-			submitted.bindingGeneration !== bindingGeneration
+			annotation.get("id") !== receipt.operation.annotationId ||
+			!sameReference(referenceRef(annotation.get("ref")), receipt.ref) ||
+			submitted.get("bindingGeneration") !== receipt.bindingGeneration ||
+			annotation.get("kind") !== commit.submitted.anchor.kind ||
+			annotation.get("submittedFrom") !== "trusted-shell"
 		) {
 			throw new InputValidationError("Review annotation and receipt disagree");
 		}
-		return {
-			schemaVersion: 1,
-			scope,
-			operation,
-			ref,
-			bindingGeneration,
-			...(fields.has("previous") ? { previous: reviewHash(fields.get("previous")) } : {}),
-			submitted,
-		};
+		return commit;
 	});
 }

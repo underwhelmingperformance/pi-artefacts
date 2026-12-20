@@ -717,7 +717,8 @@ describe(DocumentAnnotations, () => {
 
 			using database = new DatabaseSync(join(root.paths.database, "artefacts.sqlite"));
 			database.exec(
-				"UPDATE review_commit SET record = json_set(record, '$.submitted.annotation.userComment', 'damaged') WHERE revision = 1",
+				`UPDATE review_annotation SET content = json_set(content, '$.userComment', 'damaged')
+				WHERE commit_id IN (SELECT id FROM review_commit WHERE revision = 1)`,
 			);
 
 			const expected = Array.from({ length: 10 }, (_, index) => `Comment ${11 - index}`);
