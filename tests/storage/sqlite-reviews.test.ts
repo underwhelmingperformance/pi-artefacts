@@ -111,6 +111,29 @@ function entry(value: ReviewCommit) {
 	return { id: reviewDigest(value), value };
 }
 
+function revisionInput(original: ReviewCommit, expectedRevision: number) {
+	const operationId = newOperationId();
+	return {
+		scopeId: original.scope,
+		ref: original.ref,
+		bindingGeneration: original.bindingGeneration,
+		annotationId: original.operation.annotationId,
+		expectedRevision,
+		operationId,
+		digest: reviewDigest(operationId),
+	};
+}
+
+function edit(original: ReviewCommit, expectedRevision: number) {
+	return { ...revisionInput(original, expectedRevision), action: "edit" as const, userComment: "Revised" };
+}
+
+function edited(original: ReviewCommit, userComment: string) {
+	const { submitted } = original;
+	const annotation = { ...submitted.annotation, userComment };
+	return { id: reviewDigest(original), value: { ...original, submitted: { ...submitted, annotation } } };
+}
+
 describe("review journals in SQLite", () => {
 	it("commits explicit pin choices only while the target binding is current", async () => {
 		await withReferenceStore(async (root) => {
@@ -290,6 +313,227 @@ describe("review journals in SQLite", () => {
 			draft: { status: "empty", revision: 2 },
 			submissions: { entries: [entry(next)] },
 		});
+	});
+
+	it("edits a pin without changing the Add receipt, original anchor or placement", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), draft, pin);
+		reviews.append(documents, original);
+		const commitId = reviewDigest(original);
+		const targetScope = reviewDigest("later");
+		const input = {
+			sourceScope: documents,
+			targetScope,
+			commitId,
+			target: other.ref,
+			expectedRevision: 0,
+			match: candidate,
+		};
+		const placement = reviews.savePinPlacement(input);
+		const update = edit(original, 1);
+		const { action, operationId, annotationId, digest, userComment } = update;
+		const receipt = { operationId, revision: 2, action, annotationId, digest };
+		expect(reviews.revise(update)).toStrictEqual(receipt);
+		database.exec("COMMIT");
+		const reopened = open(database);
+		expect({
+			add: reopened.operation(documents, original.operation.operationId, draft.ref),
+			edit: reopened.operation(documents, operationId, draft.ref),
+			page: reopened.submitted(documents, { limit: 1 }),
+			placements: reopened.pinPlacements(targetScope, [commitId]),
+		}).toStrictEqual({
+			add: original.operation,
+			edit: receipt,
+			page: { entries: [edited(original, userComment)] },
+			placements: new Map([[commitId, placement]]),
+		});
+		expect(reopened.savePinPlacement({ ...input, expectedRevision: 1, match: manual })).toStrictEqual({
+			revision: 2,
+			match: manual,
+		});
+	});
+
+	it("retains exact retries without restoring edited or deleted text", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), draft, quote);
+		reviews.append(documents, original);
+		const update = edit(original, 1);
+		const first = reviews.revise(update);
+		const again = { ...edit(original, 2), userComment: "Revised again" };
+		reviews.revise(again);
+		expect(reviews.revise(update)).toStrictEqual(first);
+		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual({
+			entries: [edited(original, again.userComment)],
+		});
+		const remove = { ...revisionInput(original, 3), action: "delete" as const };
+		const { action, operationId, annotationId, digest } = remove;
+		const deletion = { action, operationId, annotationId, digest, revision: 4 };
+		expect(reviews.revise(remove)).toStrictEqual(deletion);
+		expect({
+			remove: reviews.revise(remove),
+			update: reviews.revise(update),
+			original: reviews.operation(documents, original.operation.operationId, draft.ref),
+			deletion: reviews.operation(documents, operationId, draft.ref),
+			entries: reviews.submitted(documents, { limit: 1 }),
+		}).toStrictEqual({
+			remove: deletion,
+			update: first,
+			original: original.operation,
+			deletion,
+			entries: { entries: [] },
+		});
+	});
+
+	it("keeps the previous comment readable if an edit would exceed the record limit", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const size = STATIC_HTML_LIMITS.outputBytes + REVIEW_RECORD_MAXIMUM_BYTES - 8192;
+		const original = change(reviews.head(documents), draft, { ...quote, exact: "x".repeat(size) });
+		reviews.append(documents, original);
+		const head = reviews.head(documents);
+		const update = { ...edit(original, 1), userComment: "a".repeat(16_384) };
+		expect(() => reviews.revise(update)).toThrow(InputValidationError);
+		expect(reviews.head(documents)).toStrictEqual(head);
+		expect(reviews.operation(documents, original.operation.operationId, draft.ref)).toStrictEqual(original.operation);
+		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual({ entries: [entry(original)] });
+	});
+
+	it("reports a stale placement when the original pin has been deleted", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), draft, pin);
+		reviews.append(documents, original);
+		const input = {
+			sourceScope: documents,
+			targetScope: reviewDigest("later"),
+			commitId: reviewDigest(original),
+			target: other.ref,
+			expectedRevision: 0,
+			match: manual,
+		};
+		reviews.revise({ ...revisionInput(original, 1), action: "delete" });
+		expect(() => reviews.savePinPlacement(input)).toThrow(new ReviewConflictError("revision"));
+	});
+
+	it("rejects further changes to deleted annotations", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), draft, quote);
+		reviews.append(documents, original);
+		reviews.revise({ ...revisionInput(original, 1), action: "delete" });
+		const head = reviews.head(documents);
+		expect(() => reviews.revise(edit(original, 2))).toThrow(new ReviewConflictError("revision"));
+		expect(() => reviews.revise({ ...revisionInput(original, 2), action: "delete" })).toThrow(
+			new ReviewConflictError("revision"),
+		);
+		expect(reviews.head(documents)).toStrictEqual(head);
+	});
+
+	it("keeps immutable receipts without storing the comment or quotation after deletion", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const original = change(reviews.head(documents), draft, quote);
+		reviews.append(documents, original);
+		const update = edit(original, 1);
+		reviews.revise(update);
+		reviews.revise({ ...revisionInput(original, 2), action: "delete" });
+		expect(database.prepare("SELECT * FROM review_annotation").all()).toStrictEqual([]);
+		const records = database.prepare("SELECT record FROM review_commit").all();
+		for (const text of [draft.userComment, update.userComment, quote.exact]) {
+			expect(JSON.stringify(records)).not.toContain(text);
+		}
+		expect(() => {
+			database.exec("DELETE FROM review_commit WHERE action = 'delete'");
+		}).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
+		expect(() => {
+			database.exec("UPDATE review_commit SET record = record WHERE action = 'edit'");
+		}).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
+	});
+
+	it("pages by Add revision across edits, deletions and subsequent Adds", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const add = () => {
+			const next = change(reviews.head(documents));
+			reviews.append(documents, next);
+			return next;
+		};
+		const first = add();
+		const second = add();
+		const third = add();
+		const update = edit(first, 3);
+		reviews.revise(update);
+		reviews.revise({ ...revisionInput(second, 4), action: "delete" });
+		const fourth = add();
+		expect(reviews.submitted(documents, { limit: 2 })).toStrictEqual({
+			entries: [entry(fourth), entry(third)],
+			position: { id: reviewDigest(first), revision: 1 },
+		});
+		expect(reviews.submitted(documents, { limit: 1, before: 3 })).toStrictEqual({
+			entries: [edited(first, update.userComment)],
+		});
+	});
+
+	it("revises the selected annotation without reading unrelated content", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const first = change(reviews.head(documents));
+		reviews.append(documents, first);
+		const second = change(reviews.head(documents));
+		reviews.append(documents, second);
+		database.prepare("DELETE FROM review_annotation WHERE commit_id = ?").run(reviewDigest(second));
+		const update = edit(first, 2);
+		const receipt = reviews.revise(update);
+		expect(reviews.operation(documents, update.operationId, draft.ref)).toStrictEqual(receipt);
+		expect(reviews.submitted(documents, { limit: 1, before: 2 })).toStrictEqual({
+			entries: [edited(first, update.userComment)],
+		});
+		expect(() => reviews.submitted(documents, { limit: 1 })).toThrow(StorageRecordError);
+	});
+
+	it("rejects stale changes and retries with different inputs", () => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const first = change(reviews.head(documents));
+		reviews.append(documents, first);
+		const second = change(reviews.head(documents));
+		reviews.append(documents, second);
+		const update = edit(first, 2);
+		const receipt = reviews.revise(update);
+		const head = reviews.head(documents);
+		expect(() => reviews.revise(edit(first, 2))).toThrow(new ReviewConflictError("revision"));
+		for (const difference of [
+			{ userComment: "Different" },
+			{ digest: reviewDigest("different") },
+			{ annotationId: second.operation.annotationId },
+			{ expectedRevision: 3 },
+			{ operationId: first.operation.operationId },
+		]) {
+			expect(() => reviews.revise({ ...update, ...difference })).toThrow(new ReviewConflictError("operation"));
+		}
+		expect(reviews.revise(update)).toStrictEqual(receipt);
+		expect(reviews.head(documents)).toStrictEqual(head);
+	});
+
+	it.each([
+		"DELETE FROM review_annotation",
+		"UPDATE review_annotation SET content = json_set(content, '$.userComment', 'damaged')",
+		"UPDATE review_annotation SET content = json_set(content, '$.anchor.exact', 'Other')",
+	])("checks current edited content before use or replacement after %s", (sql) => {
+		using database = new DatabaseSync(":memory:");
+		const reviews = open(database);
+		const first = change(reviews.head(documents), draft, quote);
+		reviews.append(documents, first);
+		const update = edit(first, 1);
+		reviews.revise(update);
+		database.exec(sql);
+		expect(() => reviews.submitted(documents, { limit: 1 })).toThrow(StorageRecordError);
+		expect(() => reviews.operation(documents, first.operation.operationId, draft.ref)).toThrow(StorageRecordError);
+		expect(() => reviews.revise(update)).toThrow(StorageRecordError);
+		expect(() => reviews.revise({ ...revisionInput(first, 2), action: "delete" })).toThrow(StorageRecordError);
+		expect(() => reviews.revise(edit(first, 2))).toThrow(StorageRecordError);
 	});
 
 	it("pages a long history by exclusive revision and retains the oldest receipt", () => {

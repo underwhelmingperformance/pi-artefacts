@@ -139,6 +139,8 @@ describe("review journal checked records", () => {
 		{ ...commit, operation: { ...commit.operation, revision: 0 } },
 		{ ...commit, operation: { ...commit.operation, revision: 2 } },
 		{ ...commit, operation: { ...commit.operation, action: "discard" } },
+		{ ...commit, operation: { ...commit.operation, action: "edit" } },
+		{ ...commit, operation: { ...commit.operation, action: "delete" } },
 		{ ...commit, payloadDigest: undefined },
 		{ ...commit, userComment: draft.userComment },
 	])("rejects inconsistent bounded commits %#", (input) => {

@@ -25,7 +25,7 @@ export interface ReviewReceipt {
 }
 
 export interface ReviewOperation extends ReviewReceipt {
-	readonly action: "submit";
+	readonly action: "submit" | "edit" | "delete";
 	readonly annotationId: AnnotationId;
 	readonly digest: string;
 }
@@ -58,7 +58,19 @@ interface ReviewCommitReceipt {
 	readonly bindingGeneration: Generation;
 }
 
-export interface ReviewCommit extends ReviewCommitReceipt {
+export type ReviewRevisionReceipt = ReviewCommitReceipt & { readonly previous: string } & (
+		| {
+				readonly operation: ReviewOperation & { readonly action: "edit" };
+				readonly edit: { readonly targetDigest: string; readonly commentDigest: string };
+		  }
+		| { readonly operation: ReviewOperation & { readonly action: "delete" } }
+	);
+
+interface SubmissionReceipt extends ReviewCommitReceipt {
+	readonly operation: ReviewOperation & { readonly action: "submit" };
+}
+
+export interface ReviewCommit extends SubmissionReceipt {
 	readonly submitted: SubmittedReview;
 }
 
@@ -246,7 +258,7 @@ function commitReceipt(fields: ReadonlyMap<string, unknown>, scope: string): Rev
 		fields.get("scope") !== scope ||
 		currentRevision === 0 ||
 		fields.has("previous") !== currentRevision > 1 ||
-		action !== "submit"
+		(action !== "submit" && action !== "edit" && action !== "delete")
 	) {
 		throw new InputValidationError("Invalid review commit");
 	}
@@ -258,7 +270,7 @@ function commitReceipt(fields: ReadonlyMap<string, unknown>, scope: string): Rev
 		digest: reviewHash(entry.get("digest")),
 		annotationId: identifier("annotation", entry.get("annotationId")),
 	};
-	if (operation.annotationId !== reviewAnnotationId(scope, operationId)) {
+	if (action === "submit" && operation.annotationId !== reviewAnnotationId(scope, operationId)) {
 		throw new InputValidationError("Invalid review annotation identifier");
 	}
 	return {
@@ -271,7 +283,47 @@ function commitReceipt(fields: ReadonlyMap<string, unknown>, scope: string): Rev
 	};
 }
 
-function withAnnotation(receipt: ReviewCommitReceipt, value: unknown): ReviewCommit {
+function submissionReceipt(fields: ReadonlyMap<string, unknown>, scope: string): SubmissionReceipt {
+	const receipt = commitReceipt(fields, scope);
+	const { action } = receipt.operation;
+	if (action !== "submit") {
+		throw new InputValidationError("Expected a review submission");
+	}
+	return { ...receipt, operation: { ...receipt.operation, action } };
+}
+
+export function decodeReviewSubmissionReceipt(value: unknown, scope: string): SubmissionReceipt {
+	return checkedRecord(() =>
+		submissionReceipt(fixedDataFields(value, [receiptFields, [...receiptFields, "previous"]]), scope),
+	);
+}
+
+export function decodeReviewRevisionReceipt(value: unknown, scope: string): ReviewRevisionReceipt {
+	return checkedRecord(() => {
+		const base = [...receiptFields, "previous"];
+		const fields = fixedDataFields(value, [base, [...base, "edit"]]);
+		const receipt = commitReceipt(fields, scope);
+		const { action } = receipt.operation;
+		if (receipt.previous === undefined || action === "submit" || fields.has("edit") !== (action === "edit")) {
+			throw new InputValidationError("Invalid annotation revision");
+		}
+		const checked = { ...receipt, previous: receipt.previous };
+		if (action === "delete") {
+			return { ...checked, operation: { ...receipt.operation, action } };
+		}
+		const edit = fixedDataFields(fields.get("edit"), [["targetDigest", "commentDigest"]]);
+		return {
+			...checked,
+			operation: { ...receipt.operation, action },
+			edit: {
+				targetDigest: reviewHash(edit.get("targetDigest")),
+				commentDigest: reviewHash(edit.get("commentDigest")),
+			},
+		};
+	});
+}
+
+function withAnnotation(receipt: SubmissionReceipt, value: unknown): ReviewCommit {
 	const content = fixedDataFields(value, [["anchor", "submissionPoint", "userComment"]]);
 	const point = fixedDataFields(content.get("submissionPoint"), [["leafDigest", "ancestryDigest"]]);
 	const submissionPoint = {
@@ -297,18 +349,15 @@ function withAnnotation(receipt: ReviewCommitReceipt, value: unknown): ReviewCom
 	};
 }
 
-export function decodeStoredReviewCommit(record: unknown, content: unknown, scope: string): ReviewCommit {
-	return checkedRecord(() => {
-		const fields = fixedDataFields(record, [receiptFields, [...receiptFields, "previous"]]);
-		return withAnnotation(commitReceipt(fields, scope), content);
-	});
+export function decodeStoredReviewCommit(receipt: SubmissionReceipt, content: unknown): ReviewCommit {
+	return checkedRecord(() => withAnnotation(receipt, content));
 }
 
 export function decodeReviewCommit(value: unknown, scope: string): ReviewCommit {
 	return checkedRecord(() => {
 		const base = [...receiptFields, "submitted"];
 		const fields = fixedDataFields(value, [base, [...base, "previous"]]);
-		const receipt = commitReceipt(fields, scope);
+		const receipt = submissionReceipt(fields, scope);
 		const submitted = fixedDataFields(fields.get("submitted"), [
 			["bindingGeneration", "annotation", "anchor", "submissionPoint"],
 		]);
