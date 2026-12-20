@@ -42,6 +42,16 @@ export interface ReviewSubmissionRequest {
 	readonly limit: number;
 }
 
+export interface ReviewJournalPosition {
+	readonly id: string;
+	readonly revision: number;
+}
+
+export interface ReviewSubmissionPage {
+	readonly entries: readonly ReviewCommitEntry[];
+	readonly position?: ReviewJournalPosition;
+}
+
 export interface ReviewCommitEntry {
 	readonly id: string;
 	readonly value: ReviewCommit;
@@ -286,7 +296,7 @@ export class SqliteReviews {
 		return value.operation;
 	}
 
-	submitted(scopeId: string, request: ReviewSubmissionRequest): readonly ReviewCommitEntry[] {
+	submitted(scopeId: string, request: ReviewSubmissionRequest): ReviewSubmissionPage {
 		const { limit, before } = request;
 		if (
 			!Number.isSafeInteger(limit) ||
@@ -301,7 +311,27 @@ export class SqliteReviews {
 			.prepare(`${readCommit}
 			WHERE scope = ? AND revision <= ? ORDER BY revision DESC LIMIT ?`)
 			.iterate(reviewHash(scopeId), through, limit);
-		return Array.from(rows, (row) => decode(scopeId, row));
+		const entries = Array.from(rows, (row) => decode(scopeId, row));
+		const last = entries.at(-1);
+		if (!last || entries.length < limit) {
+			return { entries };
+		}
+		const next = this.#database
+			.prepare(`SELECT CASE WHEN octet_length(id) = 64 THEN id END AS id, revision FROM review_commit
+				WHERE scope = ? AND revision < ? ORDER BY revision DESC LIMIT 1`)
+			.get(scopeId, last.value.operation.revision);
+		if (!next) {
+			return { entries };
+		}
+		try {
+			const { id, revision } = next;
+			if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) {
+				throw new InputValidationError("Invalid annotation position");
+			}
+			return { entries, position: { id: reviewHash(id), revision } };
+		} catch (error) {
+			throw new StorageRecordError(scopeId, errorCause(error));
+		}
 	}
 
 	pinPlacements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPinPlacement> {

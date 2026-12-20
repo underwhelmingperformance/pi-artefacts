@@ -15,6 +15,7 @@ import type {
 	PinPlacementChange,
 	ReviewChange,
 	ReviewCommitEntry,
+	ReviewJournalPosition,
 	SavedDraftSubmission,
 	SavedPinPlacement,
 } from "./sqlite-reviews.ts";
@@ -33,11 +34,6 @@ export interface SavePinPlacement extends Omit<PinPlacementChange, "sourceScope"
 
 export interface ReviewJournalOptions {
 	readonly queries?: (scope: LockScope) => ReviewQueries;
-}
-
-interface ReviewJournalPosition {
-	readonly id: string;
-	readonly revision: number;
 }
 
 export interface ReviewJournalContinuation {
@@ -203,15 +199,13 @@ export class ReviewJournals {
 	}
 
 	async #documentEntries(scopeId: string, scope: LockScope, start: ReviewJournalPosition | undefined, limit: number) {
-		const entries = await this.#queries(scope).reviewSubmissions(scopeId, { ...before(start), limit });
+		const page = await this.#queries(scope).reviewSubmissions(scopeId, { ...before(start), limit });
+		const { entries } = page;
 		scope.signal?.throwIfAborted();
 		if (start && (entries[0]?.id !== start.id || entries[0].value.operation.revision !== start.revision)) {
 			throw new ReviewConflictError("revision");
 		}
-		const last = entries.at(-1)?.value;
-		const position =
-			last?.previous === undefined ? undefined : { id: last.previous, revision: last.operation.revision - 1 };
-		return { entries, position };
+		return page;
 	}
 
 	pinPlacements(

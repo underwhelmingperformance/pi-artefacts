@@ -278,7 +278,7 @@ describe("review journals in SQLite", () => {
 			head: initial,
 			operation: undefined,
 			draft: saved.state,
-			submissions: [],
+			submissions: { entries: [] },
 		});
 		await expect(writer.appendReview(request, () => {})).resolves.toStrictEqual(operation);
 		await expect(reader.appendReview({ ...request, next: change(initial) }, () => {})).rejects.toStrictEqual(
@@ -288,7 +288,7 @@ describe("review journals in SQLite", () => {
 			head: { ...initial, revision: 1, commit: reviewDigest(next) },
 			operation,
 			draft: { status: "empty", revision: 2 },
-			submissions: [entry(next)],
+			submissions: { entries: [entry(next)] },
 		});
 	});
 
@@ -302,8 +302,13 @@ describe("review journals in SQLite", () => {
 			return entry(next);
 		});
 		expect(Buffer.byteLength(body.userComment) * submissions.length).toBeGreaterThan(8_388_608);
-		expect(reviews.submitted(documents, { limit: 2 })).toStrictEqual(submissions.slice(-2).toReversed());
-		expect(reviews.submitted(documents, { limit: 100, before: 3 })).toStrictEqual(submissions.slice(0, 2).toReversed());
+		expect(reviews.submitted(documents, { limit: 2 })).toStrictEqual({
+			entries: submissions.slice(-2).toReversed(),
+			position: { id: submissions[254]!.id, revision: 255 },
+		});
+		expect(reviews.submitted(documents, { limit: 100, before: 3 })).toStrictEqual({
+			entries: submissions.slice(0, 2).toReversed(),
+		});
 		const first = submissions.at(0)?.value.operation;
 		assert.ok(first);
 		expect(reviews.operation(documents, first.operationId, draft.ref)).toStrictEqual(first);
@@ -341,7 +346,7 @@ describe("review journals in SQLite", () => {
 		reviews.append(documents, next);
 		database.exec("COMMIT");
 		const reopened = open(database);
-		expect(reopened.submitted(documents, { limit: 1 })).toStrictEqual([entry(next)]);
+		expect(reopened.submitted(documents, { limit: 1 })).toStrictEqual({ entries: [entry(next)] });
 	});
 
 	it("binds document receipts to one version", () => {
@@ -355,7 +360,7 @@ describe("review journals in SQLite", () => {
 		expect(() => {
 			reviews.append(documents, foreign);
 		}).toThrow(InputValidationError);
-		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual([entry(first)]);
+		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual({ entries: [entry(first)] });
 	});
 
 	it.each([{ limit: 0 }, { limit: 101 }, { limit: 1, before: -1 }, { limit: 2, before: 1.5 }])(
@@ -377,7 +382,7 @@ describe("review journals in SQLite", () => {
 		database.exec("COMMIT");
 		const remove = database.prepare("DELETE FROM review_commit WHERE revision = ?");
 		expect(() => remove.run(revision)).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR" }));
-		expect(reviews.submitted(documents, { limit: 2 })).toStrictEqual([entry(second), entry(first)]);
+		expect(reviews.submitted(documents, { limit: 2 })).toStrictEqual({ entries: [entry(second), entry(first)] });
 	});
 
 	it("retains only the Add receipt when the annotation content is removed", () => {
@@ -432,7 +437,10 @@ describe("review journals in SQLite", () => {
 			)
 			.run(reviewDigest(first));
 		expect(reviews.operation(documents, next.operation.operationId, draft.ref)).toStrictEqual(next.operation);
-		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual([entry(next)]);
+		expect(reviews.submitted(documents, { limit: 1 })).toStrictEqual({
+			entries: [entry(next)],
+			position: { id: reviewDigest(first), revision: 1 },
+		});
 		expect(() => reviews.operation(documents, first.operation.operationId, draft.ref)).toThrow(StorageRecordError);
 		expect(() => reviews.submitted(documents, { limit: 1, before: 2 })).toThrow(StorageRecordError);
 	});
