@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
+import type { DraftTarget, ExactReviewDraftKey } from "../../src/domain/exact-review-draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { ReviewConflictError, reviewAnnotationId, reviewDigest } from "../../src/domain/review-journal.ts";
 import type { ReviewCommit } from "../../src/domain/review-journal.ts";
@@ -22,6 +23,7 @@ import type {
 	DocumentAnnotationPage,
 	EarlierDocumentPin,
 } from "../../src/service/document-annotations.ts";
+import { ExactReviewDrafts } from "../../src/storage/exact-review-drafts.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
@@ -134,6 +136,36 @@ function earlier(root: StoreRoot, service: DocumentAnnotations, cursor?: string)
 
 const oldAnchor = { kind: "pin", structure: "f".repeat(64), nodeId: "1".repeat(64), position: { x: 0.2, y: 0.75 } };
 const quote = { kind: "quote", exact: " cafe\u0301\n🌍 ", start: 2, prefix: "😀", suffix: "!", stableId: "intro" };
+const quoteTarget = {
+	kind: "quote",
+	start: quote.start,
+	end: quote.start + quote.exact.length,
+	digest: reviewDigest(quote.exact),
+} as const;
+const pinTarget = { kind: "pin", point: { nodeId: oldAnchor.nodeId, position: oldAnchor.position } } as const;
+
+function privateDraft(root: StoreRoot, key: ExactReviewDraftKey) {
+	const drafts = new ExactReviewDrafts(root);
+	return {
+		read: () => root.run((scope) => drafts.read(key, { scope, requireAuthority: requireCurrent })),
+		save(userComment: string, target: DraftTarget, expectedRevision = 0) {
+			const input = {
+				ref: key.ref,
+				expectedBindingGeneration: binding.generation,
+				operationId: newOperationId(),
+				expectedRevision,
+				userComment,
+			};
+			return root.run((scope) =>
+				drafts.mutate(
+					key,
+					{ action: "save", input, target },
+					{ scope, requireAuthority: requireCurrent, committed: () => {} },
+				),
+			);
+		},
+	};
+}
 
 function addNumberedComments(root: StoreRoot, service: DocumentAnnotations, count: number, start = 0, pinned = false) {
 	return pMap(
@@ -195,6 +227,124 @@ function selectedOwnerModeRefusal(path: string, acquisition: number, disagreemen
 }
 
 describe(DocumentAnnotations, () => {
+	it.each([
+		{ target: { kind: "document" }, anchor: {} },
+		{ target: quoteTarget, anchor: { quote } },
+		{ target: pinTarget, anchor: { pin: oldAnchor } },
+	] as const)("consumes the saved $target.kind draft only on the first Add", async ({ target, anchor }) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const draft = privateDraft(root, selection.key);
+			const userComment = "Add this comment";
+			await draft.save(userComment, target);
+			const base = { expectedRevision: 0, operationId: newOperationId(), userComment, ...anchor };
+			const input = { ...base, draftRevision: 1 };
+			const receipt = await submit(root, new DocumentAnnotations(root, selection), input);
+			await expect(draft.read()).resolves.toStrictEqual({ status: "empty", revision: 2 });
+			await draft.save("New work", target, 2);
+			const reopened = new DocumentAnnotations(root, selection);
+			const recovered = await replay(root, reopened, input);
+			const retried = await submit(root, reopened, input);
+			expect({ recovered, retried }).toStrictEqual({ recovered: receipt, retried: receipt });
+			const conflict = new ReviewConflictError("operation");
+			await expect(submit(root, reopened, base)).rejects.toStrictEqual(conflict);
+			await expect(replay(root, reopened, { ...input, draftRevision: 3 })).rejects.toStrictEqual(conflict);
+			await expect(draft.read()).resolves.toStrictEqual({
+				status: "saved",
+				revision: 3,
+				userComment: "New work",
+				target,
+			});
+		});
+	});
+
+	it.each([
+		{ target: quoteTarget, change: { userComment: "Changed", quote } },
+		{ target: quoteTarget, change: { quote: { ...quote, exact: quote.exact.toUpperCase() } } },
+		{ target: quoteTarget, change: { quote: { ...quote, start: 1 } } },
+		{ target: { ...quoteTarget, end: quoteTarget.end + 1 }, change: { quote } },
+		{ target: pinTarget, change: { pin: { ...oldAnchor, position: { x: 0.3, y: 0.75 } } } },
+		{ target: pinTarget, change: {} },
+	] as const)("rejects a mismatch with the saved $target.kind draft (%#)", async ({ target, change }) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const draft = privateDraft(root, selection.key);
+			const service = new DocumentAnnotations(root, selection);
+			const userComment = "Original comment";
+			await draft.save(userComment, target);
+			const input = { operationId: newOperationId(), expectedRevision: 0, draftRevision: 1, userComment, ...change };
+			await expect(submit(root, service, input)).rejects.toStrictEqual(new ReviewConflictError("draft"));
+			await expect(readPage(root, service, {})).resolves.toStrictEqual({ revision: 0, items: [] });
+			await expect(draft.read()).resolves.toStrictEqual({ status: "saved", revision: 1, userComment, target });
+		});
+	});
+
+	it("rejects a draft replaced after Add inspected the journal", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const draft = privateDraft(root, selection.key);
+			const service = new DocumentAnnotations(root, selection);
+			const input = {
+				operationId: newOperationId(),
+				expectedRevision: 0,
+				draftRevision: 1,
+				userComment: "Text",
+				quote,
+			};
+			await draft.save(input.userComment, quoteTarget);
+			const pending = submit(root, service, input, async () => {
+				await draft.save(input.userComment, quoteTarget, 1);
+			});
+			await expect(pending).rejects.toStrictEqual(new ReviewConflictError("draft"));
+			await expect(readPage(root, service, {})).resolves.toStrictEqual({ revision: 0, items: [] });
+			await expect(draft.read()).resolves.toStrictEqual({
+				status: "saved",
+				revision: 2,
+				userComment: input.userComment,
+				target: quoteTarget,
+			});
+		});
+	});
+
+	it("isolates saved drafts by branch and generation and leaves them alone on ordinary Add", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const selection = annotationSelection(version.ref);
+			const draft = privateDraft(root, selection.key);
+			const base = { operationId: newOperationId(), expectedRevision: 0, userComment: "Review text" };
+			const input = { ...base, draftRevision: 1 };
+			await draft.save(base.userComment, { kind: "document" });
+			const saved = await draft.read();
+			const other = annotationSelection(version.ref);
+			other.key.point.leafId = "other-leaf";
+			await expect(
+				submit(root, new DocumentAnnotations(root, other), { ...input, draftScope: "f".repeat(64) }),
+			).rejects.toBeInstanceOf(InputValidationError);
+			const generation = parseIdentifier("generation", "generation_00000000-0000-4000-a000-ffffffffffff");
+			assert.ok(generation.ok);
+			const changed = { ...selection, generation: generation.value };
+			const conflict = new ReviewConflictError("draft");
+			await expect(submit(root, new DocumentAnnotations(root, other), input)).rejects.toStrictEqual(conflict);
+			await expect(submit(root, new DocumentAnnotations(root, changed), input)).rejects.toStrictEqual(conflict);
+			await submit(root, new DocumentAnnotations(root, selection), base);
+			await expect(draft.read()).resolves.toStrictEqual(saved);
+		});
+	});
+
+	it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, undefined, "1"])(
+		"rejects an invalid draft revision (%#)",
+		async (draftRevision) => {
+			await withReferenceStore(async (root) => {
+				const service = new DocumentAnnotations(root, annotationSelection(allocation.ref));
+				const input = { operationId: newOperationId(), expectedRevision: 0, userComment: "Comment", draftRevision };
+				await expect(submit(root, service, input)).rejects.toBeInstanceOf(InputValidationError);
+			});
+		},
+	);
+
 	it("preserves the exact quote and UTF-16 offset and binds replay to the original selection and branch", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root, "😀 cafe\u0301\n🌍 !");
@@ -807,7 +957,7 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it("retains the version without adding an annotation when authority expires during approval", async () => {
+	it.each([{}, { draftRevision: 1 }])("retains the version and draft if Add loses approval (%#)", async (source) => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root);
 			const { ref, libraryBundleId } = version;
@@ -818,7 +968,15 @@ describe(DocumentAnnotations, () => {
 				available.abort(new ReviewConflictError("authority"));
 			});
 			const service = new DocumentAnnotations(root, selection, journal);
-			const input = { expectedRevision: 0, operationId: newOperationId(), userComment: "Cancelled before head" };
+			const input = {
+				expectedRevision: 0,
+				operationId: newOperationId(),
+				userComment: "Cancelled before head",
+				...source,
+			};
+			const draft = privateDraft(root, selection.key);
+			await draft.save(input.userComment, { kind: "document" });
+			const saved = await draft.read();
 			const pending = root.run((scope) =>
 				service.submit(input, {
 					...bindingAuthority(root, scope),
@@ -828,6 +986,7 @@ describe(DocumentAnnotations, () => {
 				}),
 			);
 			await expect(pending).rejects.toStrictEqual(new ReviewConflictError("authority"));
+			await expect(draft.read()).resolves.toStrictEqual(saved);
 			const { records } = await root.run((scope) =>
 				new RetainedReferences(root).run(scope, (fence) => fence.inspect()),
 			);

@@ -76,7 +76,6 @@ import {
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { DurableReference } from "../domain/retained-reference.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
-import type { ReviewCommit, ReviewDraft } from "../domain/review-journal.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import {
 	decodeBindingSnapshot,
@@ -99,7 +98,7 @@ import type { AppDataChange, AppDataRemoval } from "./sqlite-app-data.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
 import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
-import type { PinPlacementChange, ReviewJournalKey, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
+import type { PinPlacementChange, ReviewChange, ReviewJournalKey, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
 
 type CatalogueEntry = {
@@ -151,12 +150,6 @@ interface StoredReceipt {
 
 export interface RecoveryReceipts extends Page<Exclude<StoredOperation, CaptureCleanupRecord>> {
 	readonly generation: string;
-}
-
-interface ReviewChange {
-	readonly key: ReviewJournalKey;
-	readonly next: ReviewCommit;
-	readonly draft: ReviewDraft | undefined;
 }
 
 interface ReceiptScope {
@@ -525,9 +518,9 @@ export class SqlitePublications {
 		});
 	}
 
-	appendReview({ key, next, draft }: ReviewChange, requireAuthority: () => void) {
+	appendReview({ key, next, draft, savedDraft }: ReviewChange, requireAuthority: () => void) {
 		return this.#transaction("publish", () => {
-			const operation = this.#reviews.append(key, next, draft);
+			const operation = this.#reviews.append(key, next, draft, savedDraft);
 			requireAuthority();
 			return operation;
 		});

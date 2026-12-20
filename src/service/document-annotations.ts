@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { AnnotationSnapshot, Generation, Page, ReadSnapshot, VersionRef } from "../api/types.ts";
 import { submittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type { ElementPinPoint, OriginalPinAnchor, OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
+import { exactReviewDraftScope } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftKey } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { confirmPinPlacement, pinChoice, placePin } from "../domain/pin-placement.ts";
@@ -58,7 +59,10 @@ type AnnotationTarget =
 	| { readonly pin?: OriginalPinAnchor; readonly quote?: never }
 	| { readonly pin?: never; readonly quote: OriginalQuoteAnchor };
 
-export type SubmitDocumentAnnotationInput = SubmitReviewInput & { readonly userComment: string } & AnnotationTarget;
+export type SubmitDocumentAnnotationInput = SubmitReviewInput & {
+	readonly userComment: string;
+	readonly draftRevision?: number;
+} & AnnotationTarget;
 
 function submissionTarget(fields: ReadonlyMap<string, unknown>): AnnotationTarget {
 	if (fields.has("pin")) {
@@ -81,13 +85,26 @@ function submissionTarget(fields: ReadonlyMap<string, unknown>): AnnotationTarge
 function checkedSubmission(value: unknown): SubmitDocumentAnnotationInput {
 	return validateInput(() => {
 		const base = ["operationId", "expectedRevision", "userComment"];
-		const fields = fixedDataFields(value, [base, [...base, "pin"], [...base, "quote"]]);
+		const shapes = [base, [...base, "draftRevision"]].flatMap((shape) => [
+			shape,
+			[...shape, "pin"],
+			[...shape, "quote"],
+		]);
+		const fields = fixedDataFields(value, shapes);
+		const draftRevision = fields.get("draftRevision");
+		if (
+			fields.has("draftRevision") &&
+			(typeof draftRevision !== "number" || !Number.isSafeInteger(draftRevision) || draftRevision < 1)
+		) {
+			throw new InputValidationError("Expected a positive private draft revision.");
+		}
 		return {
 			...submitReviewInput({
 				operationId: fields.get("operationId"),
 				expectedRevision: fields.get("expectedRevision"),
 			}),
 			userComment: reviewPlainComment(fields.get("userComment")),
+			...(typeof draftRevision === "number" ? { draftRevision } : {}),
 			...submissionTarget(fields),
 		};
 	});
@@ -662,11 +679,23 @@ export class DocumentAnnotations {
 						throw new ReviewConflictError("revision");
 					}
 					const next = this.#commit(journal, input, digest);
+					const savedDraft =
+						input.draftRevision === undefined
+							? undefined
+							: {
+									scope: exactReviewDraftScope(this.#selection.key),
+									revision: input.draftRevision,
+								};
 					await this.#retainReview(fence, head, requireCurrent);
 					requireCurrent();
-					await journal.append(next, requireCurrent, () => {
-						checked({ receipt: reviewReceipt(next.operation) });
-					});
+					await journal.append(
+						next,
+						requireCurrent,
+						() => {
+							checked({ receipt: reviewReceipt(next.operation) });
+						},
+						savedDraft,
+					);
 				},
 				{ existingOnly: mode === "replay" },
 			);

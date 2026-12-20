@@ -5,8 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { OperationId, VersionRef } from "../api/types.ts";
 import { elementPinPoint } from "../domain/annotation-resolution.ts";
-import { decodeExactReviewDraft } from "../domain/exact-review-draft.ts";
-import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
+import type { SubmittedAnnotationAnchor } from "../domain/annotation-resolution.ts";
+import { decodeExactReviewDraft, exactReviewMutationDigest } from "../domain/exact-review-draft.ts";
+import type { DraftTarget, ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import type { PinPlacement } from "../domain/pin-placement.ts";
 import { referenceRef, sameReference } from "../domain/retained-reference.ts";
@@ -32,6 +33,18 @@ import { errorCause } from "./errors.ts";
 export interface ReviewJournalKey {
 	readonly kind: "draft-review" | "document";
 	readonly scopeId: string;
+}
+
+export interface SavedDraftSubmission {
+	readonly scope: string;
+	readonly revision: number;
+}
+
+export interface ReviewChange {
+	readonly key: ReviewJournalKey;
+	readonly next: ReviewCommit;
+	readonly draft: ReviewDraft | undefined;
+	readonly savedDraft?: SavedDraftSubmission;
 }
 
 export interface ReviewSubmissionRequest {
@@ -118,6 +131,18 @@ function scope(key: ReviewJournalKey): string {
 
 function matchesKind(key: ReviewJournalKey, value: ReviewCommit): boolean {
 	return (key.kind === "document") === (value.submitted?.submissionPoint !== undefined);
+}
+
+function draftTarget(anchor: SubmittedAnnotationAnchor): DraftTarget {
+	const { kind } = anchor;
+	if (kind === "pin") {
+		return { kind, point: { nodeId: anchor.nodeId, position: anchor.position } };
+	}
+	if (kind === "quote") {
+		const { start, exact } = anchor;
+		return { kind, start, end: start + exact.length, digest: reviewDigest(exact) };
+	}
+	return { kind };
 }
 
 function matchesDraft(value: ReviewCommit, body: ReviewDraft | undefined): boolean {
@@ -215,7 +240,10 @@ export class SqliteReviews {
 
 	replaceExactDraft(input: ExactReviewDraftRecord): ReviewReceipt {
 		const record = decodeExactReviewDraft(input, reviewHash(input.scope));
-		const previous = this.exactDraft(record.scope);
+		return this.#replaceDraft(record, this.exactDraft(record.scope));
+	}
+
+	#replaceDraft(record: ExactReviewDraftRecord, previous: ExactReviewDraftRecord | undefined): ReviewReceipt {
 		const receipt = { operationId: record.operationId, revision: record.state.revision };
 		if (previous?.operationId === record.operationId) {
 			if (previous.digest !== record.digest) {
@@ -231,6 +259,31 @@ export class SqliteReviews {
 				ON CONFLICT(scope) DO UPDATE SET record = excluded.record`)
 			.run(record.scope, encode(record));
 		return receipt;
+	}
+
+	#consumeDraft(value: ReviewCommit, { scope: draftScope, revision }: SavedDraftSubmission): void {
+		const { submitted, bindingGeneration: generation } = value;
+		if (!submitted?.submissionPoint) {
+			throw new InputValidationError("Only a document annotation can consume a private draft.");
+		}
+		const draft = this.exactDraft(draftScope);
+		if (
+			draft?.state.status !== "saved" ||
+			draft.generation !== generation ||
+			draft.state.revision !== revision ||
+			draft.state.userComment !== submitted.annotation.userComment ||
+			!isDeepStrictEqual(draft.state.target, draftTarget(submitted.anchor))
+		) {
+			throw new ReviewConflictError("draft");
+		}
+		const next = {
+			schemaVersion: 1 as const,
+			scope: draftScope,
+			operationId: value.operation.operationId,
+			generation,
+			state: { status: "empty" as const, revision: revision + 1 },
+		};
+		this.#replaceDraft(decodeExactReviewDraft({ ...next, digest: exactReviewMutationDigest(next) }, draftScope), draft);
 	}
 
 	#latest(key: ReviewJournalKey): ReviewCommitEntry | undefined {
@@ -366,7 +419,12 @@ export class SqliteReviews {
 		return next;
 	}
 
-	append(key: ReviewJournalKey, next: ReviewCommit, draft?: ReviewDraft): ReviewOperation {
+	append(
+		key: ReviewJournalKey,
+		next: ReviewCommit,
+		draft?: ReviewDraft,
+		savedDraft?: SavedDraftSubmission,
+	): ReviewOperation {
 		const value = decodeReviewCommit(next, scope(key));
 		const body = draft === undefined ? undefined : reviewDraft(draft);
 		if (!matchesKind(key, value) || !matchesDraft(value, body)) {
@@ -385,6 +443,9 @@ export class SqliteReviews {
 		const record = encode(value);
 		const id = reviewDigest(value);
 		const payload = body && encode(body);
+		if (savedDraft !== undefined) {
+			this.#consumeDraft(value, savedDraft);
+		}
 		if (key.kind === "draft-review") {
 			this.#database
 				.prepare(`UPDATE review_commit SET draft = NULL

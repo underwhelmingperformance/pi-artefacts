@@ -17,7 +17,14 @@ import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
-import type { PinPlacementChange, ReviewCommitEntry, ReviewJournalKey, SavedPinPlacement } from "./sqlite-reviews.ts";
+import type {
+	PinPlacementChange,
+	ReviewChange,
+	ReviewCommitEntry,
+	ReviewJournalKey,
+	SavedDraftSubmission,
+	SavedPinPlacement,
+} from "./sqlite-reviews.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export type ReviewQueries = Pick<
@@ -81,7 +88,12 @@ export interface CheckedReviewJournal {
 
 export interface CheckedDocumentJournal {
 	readonly head: ReviewHead;
-	readonly append: (next: ReviewCommit, validate: () => void, committed: () => void) => Promise<void>;
+	readonly append: (
+		next: ReviewCommit,
+		validate: () => void,
+		committed: () => void,
+		savedDraft?: SavedDraftSubmission,
+	) => Promise<void>;
 }
 
 export interface DocumentJournalSnapshot {
@@ -156,18 +168,12 @@ export class ReviewJournals {
 		return Object.freeze(head);
 	}
 
-	async #append(
-		key: ReviewJournalKey,
-		scope: LockScope,
-		next: ReviewCommit,
-		draft: ReviewDraft | undefined,
-		validate: () => void,
-		committed: () => void,
-	): Promise<void> {
+	async #append(scope: LockScope, change: ReviewChange, validate: () => void, committed: () => void): Promise<void> {
 		const queries = this.#queries(scope);
 		try {
-			await queries.appendReview({ key, next, draft }, validate);
+			await queries.appendReview(change, validate);
 		} catch (error) {
+			const { key, next } = change;
 			if (key.kind !== "document") {
 				throw error;
 			}
@@ -203,7 +209,7 @@ export class ReviewJournals {
 						return draft;
 					},
 					submitted: (pageScope, limit, cursor) => this.#submitted(key, queries, pageScope, limit, cursor),
-					append: (next, draft, validate, committed) => this.#append(key, scope, next, draft, validate, committed),
+					append: (next, draft, validate, committed) => this.#append(scope, { key, next, draft }, validate, committed),
 				},
 				scope,
 			);
@@ -241,7 +247,13 @@ export class ReviewJournals {
 					use(
 						{
 							head: await this.#head(key, scope),
-							append: (next, validate, committed) => this.#append(key, scope, next, undefined, validate, committed),
+							append: (next, validate, committed, savedDraft) =>
+								this.#append(
+									scope,
+									{ key, next, draft: undefined, ...(savedDraft ? { savedDraft } : {}) },
+									validate,
+									committed,
+								),
 						},
 						scope,
 					),
