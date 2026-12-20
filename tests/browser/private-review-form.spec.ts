@@ -1128,7 +1128,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-selected-row-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
-		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+		const preview = frame.contentFrame();
 		await openPreview(page, terminal);
 		await page.getByRole("button", { name: "Pick element", exact: true }).click();
 		await pairPreview(page, terminal);
@@ -1178,6 +1179,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const locate = row.getByRole("button", { name: "Locate Harbour walking routes" });
 			await locate.click();
 			await expect(markers).toBeFocused();
+			await frame.scrollIntoViewIfNeeded();
 			const marker = await markers.elementHandle();
 			const selectedRow = await row.evaluateHandle((item) => {
 				const text = item.firstChild;
@@ -1192,6 +1194,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await expect(markers).toBeFocused();
 				release.resolve();
 				await expect(pane.getByText(earlierNote, { exact: true })).toBeVisible();
+				await expect(markers).toBeInViewport();
 				await expect(markers).toHaveCount(1);
 				await expect(markers).toBeFocused();
 				expect(await markers.evaluate((item, previous) => item === previous, marker)).toBe(true);
@@ -1201,8 +1204,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await root.evaluate((node) => {
 					node.dataset["frameMessage"] = "hold-current";
 				});
-				await page.getByTitle("Limited source-derived preview", { exact: true }).evaluate((frame) => {
-					frame.style.width = `${frame.clientWidth - 20}px`;
+				await frame.evaluate((node) => {
+					node.style.width = `${node.clientWidth - 20}px`;
 				});
 				await expect(root).toHaveAttribute("data-message-pending", "");
 				await expect(page.locator("#pin-markers")).toHaveCSS("opacity", "0");
