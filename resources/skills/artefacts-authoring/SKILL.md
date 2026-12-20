@@ -97,8 +97,8 @@ authored pages have no access.
 
 ## Bundled library markup
 
-The package documents local Mermaid, Chart.js, D3, highlight.js and KaTeX resources. Its HTML renderer recognises
-`data-artefact-library` on script and stylesheet tags, for example:
+Use `data-artefact-library` on scripts and stylesheet links to load bundled Mermaid, Chart.js, D3, highlight.js or KaTeX
+resources. For example, load D3 before the script that uses it.
 
 ```html
 <script data-artefact-library="d3"></script>
@@ -109,13 +109,21 @@ The package documents local Mermaid, Chart.js, D3, highlight.js and KaTeX resour
 
 The exact keys are `mermaid`, `chartjs`, `d3`, `highlight`, `highlightLightCss`, `highlightDarkCss`, `katex` and
 `katexCss`. Use script tags for JavaScript and `<link rel="stylesheet" data-artefact-library="katexCss">` (or a
-highlight CSS key) for styles. Write the initialisation yourself; there is no automatic diagram, maths or code
-conversion. Do not guess store paths or library URLs: a rendering host supplies version-scoped local URLs. Publication
-stores the offline bundle but does not run the document or demonstrate that its scripts work.
+highlight CSS key) for styles. Write the initialisation yourself. The viewer resolves the markers to local URLs for the
+offline bundle recorded at publication. Use relative paths without query strings for your own assets.
 
-## Current limits
+For links within the document, use `<a href="#details">` in HTML. When a script creates a link, set
+`link.href = new URL("#details", location.href).href`. A bare fragment assigned by a script resolves against the outer
+page in **Run** and can replace the running document.
 
-Use this workflow for creation, file editing, publication, inspection, replies to sent feedback and explicitly granted
-agent document reads. This package slice does not provide an executable preview, browser checks, export, cleanup or a
-discoverable runtime client. Do not promise those capabilities, call unregistered tools or infer execution safety from
-successful publication.
+## Preview a publication
+
+Keep the document useful without scripts. Include a table or text summary for a scripted chart. The user can open the
+published version with `/artefacts open` in Pi and choose **Run** in their usual browser. Each run starts from that
+version's `index.html`. Publish and open a new version to see revisions.
+
+**Run** requires a browser that enforces `Connection-Allowlist` and reports its active rules. If the browser checks
+fail, scripts stay off. The user can inspect **Exact source** and use **Preview** when available. **Run unavailable**
+explains preparation failures. **HTML diagnostics** reports parser messages. Publishing and opening a version do not
+verify script behaviour. The `artefact` tool cannot activate **Run**, check the result in the browser or export the
+document.

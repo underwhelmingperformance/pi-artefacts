@@ -5,7 +5,11 @@ import { connect, Socket } from "node:net";
 
 import { describe, expect, it } from "vitest";
 
-import { responseDisconnectSignal, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
+import {
+	listenNodeResources,
+	responseDisconnectSignal,
+	startNodeInertPreview,
+} from "../../src/server/node-inert-preview.ts";
 import { publishedPreviewFixture, sourceFragmentUrl } from "./published-preview-fixture.ts";
 
 interface HttpObservation {
@@ -126,6 +130,21 @@ describe(responseDisconnectSignal, () => {
 });
 
 describe("node inert preview", () => {
+	it("serves binary resource bytes without text conversion", async () => {
+		const body = Uint8Array.of(0, 255, 128, 10);
+		const resources = await listenNodeResources(() => ({
+			status: 200,
+			headers: { "Content-Type": "application/octet-stream" },
+			body,
+		}));
+		try {
+			const response = await fetch(resources.origin);
+			expect({ status: response.status, bytes: await response.bytes() }).toStrictEqual({ status: 200, bytes: body });
+		} finally {
+			await resources.close();
+		}
+	});
+
 	it("serves selected files only at exact capability and Host targets", async () => {
 		const snapshot = publishedPreviewFixture("<h1>Published entry</h1>", [
 			{ path: "notes & examples.txt", mediaType: "text/plain", data: "A < B & C\r\n" },

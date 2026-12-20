@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { PublicationReceipt, ReadSnapshot } from "../../src/api/types.ts";
+import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../../src/domain/owned-files.ts";
 import { PublicationConflictError } from "../../src/domain/publication.ts";
@@ -33,6 +34,7 @@ import { nodeKernelLockIo } from "../../src/storage/kernel-lock-io.ts";
 import { nativeLocks } from "../../src/storage/kernel-lock-native.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { libraryBundleInfo, LibraryBundles } from "../../src/storage/library-bundles.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
@@ -1148,6 +1150,56 @@ describe("native static open", () => {
 		{ removal: "succeeds", pinFailure: undefined },
 		{ removal: "fails", pinFailure: new Error("Pin removal failed") },
 	])("retries listener closure after session replacement when pin removal $removal", verifyShutdownRetry);
+
+	it("reads only the pinned library bundle and retains the pin until the interactive listener closes", async () => {
+		const entered = barrier();
+		const release = barrier();
+		const bundles: unknown[] = [];
+		const { host, client, published, roots } = await fixture({
+			start: (ref, reader) =>
+				startNodeInertPreview(ref, {
+					...reader,
+					startInteractivePreview: async (_origin, snapshot, readLibraries) => {
+						const files = await readLibraries(snapshot.version.libraryBundleId);
+						bundles.push(
+							parseCaptureInventory(files?.inventory).digest,
+							...(await Promise.allSettled([readLibraries(unrelated.id)])),
+						);
+						return {
+							url: `http://127.0.0.1:8080/${"cd".repeat(32)}/files/index.html`,
+							diagnostics: [],
+							omittedDiagnostics: 0,
+							close: () => {
+								entered.resolve();
+								return release.promise;
+							},
+						};
+					},
+				}),
+		});
+		const root = roots.at(-1);
+		assert.ok(root);
+		const unrelated = libraryBundleInfo(
+			await root.run((scope) =>
+				new LibraryBundles(root).ensure(
+					[{ path: "unrelated.js", content: { kind: "utf8", text: "export {};" } }],
+					scope,
+				),
+			),
+		);
+		await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
+		expect(bundles).toStrictEqual([
+			published.version.libraryBundleId,
+			{ status: "rejected", reason: new InputValidationError("Library bundle does not match the pinned version") },
+		]);
+		const closing = host.active().close();
+		await entered.promise;
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect(pins.records.map((pin) => pin.ref)).toStrictEqual([published.version.ref]);
+		release.resolve();
+		await closing;
+		await expect(probeRuntimeLease(root.paths.leases, root.leaseId)).resolves.toBe("free");
+	});
 
 	it("keeps the lease and pin until native listener closure drains", async () => {
 		const entered = barrier();

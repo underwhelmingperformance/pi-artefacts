@@ -32,6 +32,14 @@ function publication(source: string, bundle: OwnedFiles = libraries) {
 }
 
 describe("interactive publication", () => {
+	it("keeps fragment navigation local to the embedded document without changing asset URLs", async () => {
+		const source = `<!doctype html><a href='#a&amp;b'>Link</a><area href=&#35;top><img src="plot.svg#axis"><a href="plot.svg#axis">Plot</a>`;
+		const result = await renderPublication(publication(source), () => Promise.resolve(libraries));
+		expect(result.html).toBe(
+			'<!doctype html><a href="about:srcdoc#a&amp;b">Link</a><area href="about:srcdoc#top"><img src="plot.svg#axis"><a href="plot.svg#axis">Plot</a>',
+		);
+	});
+
 	it("resolves declared libraries and their local fonts relative to the version entry", async () => {
 		const snapshot = publication('<link data-artefact-library="katexCss"><script data-artefact-library="d3"></script>');
 		const { lookup, ...result } = await renderPublication(snapshot, () => Promise.resolve(libraries));

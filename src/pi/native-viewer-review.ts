@@ -3,6 +3,7 @@ import type { ReadonlyDeep } from "type-fest";
 
 import { newOperationId } from "../api/identifiers.ts";
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
+import { startInteractivePreview } from "../server/interactive-preview.ts";
 import type { LocalApprovalHost } from "../server/local-approval.ts";
 import { startNodeInertPreview, startNodeReviewableInertPreview } from "../server/node-inert-preview.ts";
 import type { RunViewerComments } from "../server/viewer-comments.ts";
@@ -70,7 +71,8 @@ export function nativeViewerStart(
 	currentRuntime: () => PiAuthoringRuntime | undefined,
 	timing: Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry"> | undefined,
 ): StaticPreviewDependencies["start"] {
-	return (ref, reader, previous, selection) => {
+	return (ref, publication, previous, selection) => {
+		const reader = { ...publication, startInteractivePreview };
 		const context = currentContext();
 		const runtime = currentRuntime();
 		if (

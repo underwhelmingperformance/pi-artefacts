@@ -36,6 +36,7 @@ import { LockCancelledError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
+import { elements } from "../render/fixtures.ts";
 import { reviewRecords } from "../storage/review-queries.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { captureTerminal } from "./interactive-terminal-fixture.ts";
@@ -1046,7 +1047,7 @@ describe("native Pi authoring", () => {
 						launch: "failed",
 						execution: {
 							status: "inert",
-							reason: "Exact source and limited source-derived preview; no authored execution.",
+							reason: "Authored scripts are off until you choose Run.",
 						},
 					},
 				},
@@ -1054,6 +1055,10 @@ describe("native Pi authoring", () => {
 		]);
 		const response = await fetch(url);
 		const source = await response.text();
+		const run = elements(source, ["button"]).find((button) => button.attributes["id"] === "run-artefact");
+		const interactiveUrl = run?.attributes["data-url"];
+		assert.ok(interactiveUrl !== undefined);
+		assert.notEqual(new URL(interactiveUrl, url).origin, new URL(url).origin);
 		expect({
 			status: response.status,
 			source: source.includes("Native tool source"),
@@ -1269,7 +1274,8 @@ describe("native Pi authoring", () => {
 			const response = await fetchLoopback(url);
 			assert.equal(response.status, 200);
 			const page = await response.text();
-			const path = /\bdata-url="(?<path>[^"]+)"/u.exec(page)?.groups?.["path"];
+			const comments = elements(page, ["div"]).find((div) => div.attributes["id"] === "viewer-comments");
+			const path = comments?.attributes["data-url"];
 			assert.ok(path !== undefined);
 			const endpoint = new URL(path, url);
 			assert.equal(endpoint.origin, new URL(url).origin);
@@ -3210,7 +3216,7 @@ describe("native Pi authoring", () => {
 				launch: "opened",
 				execution: {
 					status: "inert",
-					reason: "Exact source and limited source-derived preview; no authored execution.",
+					reason: "Authored scripts are off until you choose Run.",
 				},
 			}),
 			persistsUrl: true,

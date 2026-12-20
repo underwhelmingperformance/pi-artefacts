@@ -10,10 +10,10 @@ import { startGallery } from "./gallery.ts";
 import type { GalleryRead } from "./gallery.ts";
 import { previewResponse, startInertPreview } from "./inert-preview.ts";
 import type {
-	CheckedPublishedReader,
 	InertPreview,
 	LoopbackListener,
 	LoopbackResponse,
+	PreviewReader,
 	PreviewResponse,
 	PreviousSource,
 	StaticViewer,
@@ -50,7 +50,12 @@ export function responseDisconnectSignal(
 	return disconnect.signal;
 }
 
-export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<LoopbackResponse>> = async (handler) => {
+export interface ResourceResponse extends Omit<PreviewResponse, "body"> {
+	readonly body: string | Uint8Array;
+}
+type ResourceResult = ResourceResponse | (() => ResourceResponse);
+
+export const listenNodeResources: LoopbackListener<ResourceResult | Promise<ResourceResult>> = async (handler) => {
 	const sockets = new Set<Socket>();
 	const server = createServer((request, response) => {
 		const hosts: string[] = [];
@@ -60,7 +65,7 @@ export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<Loo
 			}
 		}
 		const dispatch = async (): Promise<void> => {
-			let result: PreviewResponse | undefined = undefined;
+			let result: ResourceResponse | undefined = undefined;
 			const lifetime: { disconnectSignal?: AbortSignal } = {};
 			try {
 				const routed = await handler({
@@ -110,6 +115,8 @@ export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<Loo
 		},
 	};
 };
+
+export const listenNodeLoopback: LoopbackListener<LoopbackResponse | Promise<LoopbackResponse>> = listenNodeResources;
 
 function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 	const state: { route?: { readonly path: string; readonly original: string; readonly comments: ViewerComments } } = {};
@@ -161,14 +168,20 @@ function viewerCommentListener(host: Omit<ViewerCommentHost, "capability">) {
 	};
 }
 
-/** Composition boundary: the caller supplies its admitted, checked published reader. */
+function previewReader(reader: PreviewReader): PreviewReader {
+	const { readPublished, readLibraries, startInteractivePreview } = reader;
+	return readLibraries === undefined || startInteractivePreview === undefined
+		? { readPublished }
+		: { readPublished, readLibraries, startInteractivePreview };
+}
+
 export function startNodeInertPreview(
 	ref: unknown,
-	reader: CheckedPublishedReader,
+	reader: PreviewReader,
 	previousSource?: PreviousSource,
 ): Promise<InertPreview> {
 	const dependencies = {
-		readPublished: reader.readPublished,
+		...previewReader(reader),
 		capability: nodePreviewCapability,
 		listen: listenNodeLoopback,
 	};
@@ -177,11 +190,11 @@ export function startNodeInertPreview(
 
 export function startNodeReviewableInertPreview(
 	ref: unknown,
-	reader: CheckedPublishedReader,
+	reader: PreviewReader,
 	review: Omit<ViewerCommentHost, "capability">,
 ): Promise<InertPreview> {
 	return startInertPreview(ref, {
-		readPublished: reader.readPublished,
+		...previewReader(reader),
 		capability: nodePreviewCapability,
 		...viewerCommentListener(review),
 	});

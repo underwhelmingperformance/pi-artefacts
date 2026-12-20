@@ -2,9 +2,12 @@
 
 A Pi extension for local HTML artefacts.
 
-The project includes typed contracts, local storage, native Pi authoring, bounded HTML rendering, a read-only browser
-gallery and private inert source preview. The Pi package resource `src/extension.ts` registers the `artefact` authoring
-tool and `/artefacts` command through Pi 1.10.0. The package does not provide active browser preview.
+The Pi package resource `src/extension.ts` registers the `artefact` authoring tool and `/artefacts` command through Pi
+1.10.0. Browse local publications in the read-only gallery or use `/artefacts open` to [view a published
+version][viewer] in your usual browser. Authored scripts stay off until you choose **Run** and the browser passes the
+compatibility checks.
+
+[viewer]: #exact-version-preview
 
 ## Pi package authoring
 
@@ -274,8 +277,8 @@ no automatic partial recovery, fsync or power-loss guarantee.
 
 A verified capability records verification at return, not a lifetime pin against later mutation or deletion. Bundle
 deletion is not implemented. Before enabling it, retained-reference protection must cover **every retained version**,
-pending publications and active uses, not only current heads. Renderer and browser wiring remain separate work. No
-renderer assets, library versions or resource catalogue are supplied by this primitive.
+pending publications and active uses, not only current heads. The native viewer reads the bundle recorded for the
+selected version.
 
 ## Durable retained references
 
@@ -749,8 +752,7 @@ KaTeX HTML/MathML and loaded fonts, connected fragment/note targets, Chart.js ca
 Library initialisation is authored HTML, not generated conversion metadata. No viewer controls or host capabilities are
 injected.
 
-This is offline **functional routing evidence**, not a browser network boundary, enforcement preflight or protection
-against privileged tampering. It does not exercise production serving, trusted UI or M5 execution authorisation.
+These fixtures check library loading and rendering. Separate browser tests exercise **Run** in the viewer.
 
 ## Document rendering
 
@@ -802,13 +804,9 @@ Diagnostic messages have a 1 KiB default bound with visible truncation; `omitted
 Cancellation is checked before work and after the asynchronous completion boundary; it cannot interrupt synchronous HTML
 parsing. No non-enforceable timer deadline is offered.
 
-Resource metadata is separate from document-controlled links. The serving layer must map library locations to immutable
-version-scoped local URLs and apply real execution authorisation, inert-mode transformations and network confinement.
-HTML transformation is **not** an outbound network boundary: authored links/images can still refer to remote
-destinations. Trusted link proposals and activation belong outside the document. The renderer injects no trusted UI
-controls or host capabilities. The separate browser suite checks renderer output against the actual offline catalogue;
-active production serving and execution authorisation remain later integration work. The inert preview below does not
-serve renderer output.
+For **Run**, the native viewer maps library markers to local URLs for the selected publication. The renderer leaves
+authored links and image references in the document, including remote URLs. The browser enforces network restrictions.
+The viewer keeps its controls outside the document and uses a separate static transform for **Preview**.
 
 ## Browser gallery
 
@@ -817,7 +815,7 @@ Use `/artefacts gallery workspace` or `/artefacts gallery global` to change the 
 gallery's search form can also change it. These are the same creation-provenance filters as
 [`/artefacts list`](#native-catalogue-command), not current branch bindings or access controls. The command reports
 whether the handoff succeeded, failed or had no configured opener. It does not check whether a browser loaded the page.
-The standalone package uses the same [desktop handoff](#inert-exact-version-preview) as an exact-version preview.
+The standalone package uses the same [desktop handoff][viewer] as an exact-version preview.
 
 The Pi `artefact` tool also accepts a gallery target:
 
@@ -831,9 +829,9 @@ runtime, session, leaf and run when Pi accepts it. A failed or revoked handoff c
 starts its own gallery; it does not reuse a tool-created URL. Pi does not show the private loopback URL in
 notifications, return it in model tool results or write it to the session.
 
-Embedded hosts can supply the same [launcher](#inert-exact-version-preview) for the native gallery. Trusted callers of
-the authoring runtime's `open` still receive the private URL directly, including when the requested launch fails. Treat
-that URL as private: possession grants access to the live gallery.
+Embedded hosts can supply the same [launcher][viewer] for the native gallery. Trusted callers of the authoring runtime's
+`open` still receive the private URL directly, including when the requested launch fails. Treat that URL as private:
+possession grants access to the live gallery.
 
 The gallery reads the current checked catalogue on every navigation. Search uses the same title, description and checked
 static text matching against current published heads as `/artefacts list`, with the same work limits. It does not
@@ -850,12 +848,33 @@ Once accepted, the URL belongs to the opening client and branch. Ordinary leaf a
 client disposal, branch replacement and runtime shutdown do. Pending reads are discarded on revocation. Reopen the
 gallery from the current session context after a transition that revoked the URL.
 
-## Inert exact-version preview
+## Exact-version preview
 
 When Pi is idle, type `/artefacts open` in the terminal. Use the arrow keys and Enter to choose a published artefact on
 the current branch. Each row shows the title, version and last eight characters of the binding ID. Use **Next page** or
 **Previous page** to browse five bindings at a time. Press Escape to cancel. Pi opens the selected version in your usual
 browser. The command keeps the viewer URL out of the conversation.
+
+**Preview** and **Exact source** leave authored scripts off. Choose **Run** to open **Interactive preview**. Each run
+starts afresh from the published `index.html`, even if you are reading another file or comparing earlier source. The
+viewer uses the local assets and offline libraries from that version. To run a later publication, open the new version
+in Pi. Choose **Close** to discard the interactive state and return to the viewer. When **Close** has focus, Enter or
+Escape closes the preview. Inside the artefact, scripts can handle keystrokes, including Escape. Use Shift+Tab to move
+back through the controls to **Close**. Use the limited preview for annotations.
+
+The viewer adjusts fragment links in the published HTML and SVG to scroll within the running document. If a script
+creates a link, use `link.href = new URL("#details", location.href).href`. Assigning `"#details"` directly resolves the
+link against the outer page and can discard the current run.
+
+**Run** needs JavaScript and a browser that enforces [Connection-Allowlist] and reports the active rules to the page. We
+tested Chromium 158. The viewer checks the report before loading the artefact. If you see **Scripts remain off**, close
+the interactive preview to inspect the source or use **Preview** when available.
+
+Expand **Run unavailable** to see why the viewer could not prepare the document, for example if a library marker is
+invalid. **HTML diagnostics** lists up to 50 parser messages for `index.html`, with line and column numbers when
+available and a count of omitted messages. These messages do not cover JavaScript errors at runtime.
+
+[Connection-Allowlist]: https://developer.chrome.com/blog/connection-allowlist-announcement
 
 When the limited preview is available, choose **Whole artefact** to comment on the version. If the preview has
 selectable elements, choose **Pick element** to pin a comment to a point. Open disclosures before picking and scroll the
@@ -1039,14 +1058,13 @@ the complete immutable version metadata under the existing 200-file/16 MiB limit
 metadata, byte length and digest. A different version, invalid metadata, truncation, missing or duplicate members and
 shared byte buffers fail closed before listening. The concrete `PublishedReads` adapter verifies the entire opening
 version and library bundle during startup, including unsupported members. The consumer detaches and checks all bytes
-before transforming the same snapshot. Only detached metadata, bounded escaped supported text and the static rendition
-are retained for the opening version. File selection within that version requires no further storage reads.
+before transforming the same snapshot. File selection within that version requires no further storage reads.
 
 The default URL still shows `index.html`. A labelled file navigation list uses ordinary keyboard-accessible links and
 marks the current file. Text HTML, CSS, JavaScript, Markdown, plain text, JSON and SVG members display only escaped
 source, including literal entities and carriage returns. Unsupported media types and binary/invalid UTF-8 text have an
-explicit unavailable message. The published source is never rewritten or executed. There are no raw-file, filesystem,
-publication-asset or library routes.
+explicit unavailable message. The source view never executes published code. The example above provides only
+`readPublished`. The native viewer also supplies `readLibraries` and `startInteractivePreview` to enable **Run**.
 
 Choose **Exact source** to inspect a file or **Preview** to see a limited rendition of `index.html`. Expand **Scripts
 off** to read about the limitations. The preview uses the static HTML export transform on the checked snapshot. It
@@ -1094,11 +1112,11 @@ scroll. If the anchor cannot be measured or restored at that offset, the viewer 
 vertical scroll. Both axes are clamped to the available scroll range. Memory is bounded by the opening file inventory
 and the optional earlier entry and belongs only to this open document. Switching to the limited preview preserves the
 source position; returning to that preview retains the same isolated frame and its browser-owned reading position. File
-selection returns to source. Cross-version semantic relocation, active preview, delayed authored layout and persisted
-last-good rendering remain separate work.
+selection returns to source. The viewer does not restore reading positions across versions or save the last successful
+interactive preview.
 
-Each preview binds one ephemeral IPv4 loopback listener. A fresh random 256-bit capability covers the opening version
-and at most one earlier entry source for the listener's lifetime. Every request must use the exact numeric Host. The
+The viewer binds an ephemeral IPv4 loopback listener. A fresh random 256-bit capability covers the opening version and
+at most one earlier entry source for the listener's lifetime. Every request must use the exact numeric Host. The
 listener serves the viewer, escaped source and inert rendition on exact GET targets. File selection admits only
 precomputed `?file=N` targets for the opening version. The optional earlier-source route serves only the admitted
 predecessor's entry. Filenames never become request paths. The listener rejects other queries, encoded aliases and
@@ -1107,17 +1125,17 @@ and assembles pages on demand. Selecting files requires no storage reads or brow
 
 An eligible binding viewer also accepts bounded, same-origin form POSTs on its capability-scoped comments route. The
 trusted controls use that route for pairing, local submissions, reads and review closure. The route returns JSON. The
-viewer URL authorises reading **inert source and its limited rendition**. It does not grant review or execution
-authority. Pi confirms the browser's pairing code before the tab can read or submit comments. Keep the viewer URL
-private. The listener uses no cookie, CORS API or execution activation parameter.
+viewer URL grants access to the published files and, when available, the interactive preview URL. Opening the viewer
+does not start authored scripts. Pi confirms the browser's pairing code before the tab can read or submit comments. Keep
+both URLs private. The viewer listener uses no cookie, CORS API or execution activation parameter.
 
 All application responses use `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
 `X-Content-Type-Options: nosniff`. Source, viewer and rendition GETs return UTF-8 HTML. Their error bodies use fixed
 UTF-8 plain text without authored data. The viewer CSP is `default-src 'none'` with exact SHA-256 hashes for the fixed
 build-owned controller and stylesheet, `connect-src 'self'`, `base-uri 'none'`, `form-action 'none'` and
-`frame-ancestors 'none'`. Its `frame-src` admits only the exact rendition route. The source controller validates the
-fixed wrapper and token grammar before attaching any escaped fragment. The source region never renders authored markup.
-Fragment and error policies retain
+`frame-ancestors 'none'`. Its `frame-src` admits the exact rendition route and, when available, the interactive preview
+entry. The source controller validates the fixed wrapper and token grammar before attaching any escaped fragment. The
+source region never renders authored markup. Fragment and error policies retain
 `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox`, so direct fragment
 navigation is opaque and script-free.
 
@@ -1131,17 +1149,21 @@ The reviewable rendition admits only one fixed build-owned bridge by exact CSP S
 sandboxes allow scripts but not same-origin access, so the frame remains opaque. The bridge is inactive on direct
 navigation. In the frame it exchanges selection and geometry messages with the trusted shell; it has no host API,
 pairing credentials or comment submission authority. Authored scripts, network, forms, popups and navigation remain
-unavailable. This is not new execution admission or an ordinary-browser enforcement profile.
+unavailable in the reviewable rendition.
 
-Closing revokes all routes immediately and drains the listener, destroying incomplete/keep-alive sockets. Startup
-failure closes any listener already created. The caller owns teardown, which cancels and drains any outstanding earlier
-source read. The opening version's source and rendition do not require continued storage access.
+When the viewer prepares **Run**, a second loopback listener serves the rendered document, published non-HTML assets and
+requested libraries under a separate random URL. The interactive frame has no review bridge or Pi API. Closing the
+interactive preview removes the frame. Use `/artefacts close` to revoke the URLs. Pi cannot close pages that are already
+loaded in your browser.
+
+Closing the viewer drains its listeners and destroys incomplete and keep-alive sockets. Startup failure closes any
+listener already created. The caller owns teardown, which cancels and drains any outstanding earlier source read. The
+opening version's source and rendition do not require continued storage access.
 
 Unit tests use injected readers/listeners, real loopback tests independently exercise route rejection and incomplete
 socket teardown, and Playwright checks canonical history, remembered positions, asynchronous selection, keyboard focus,
-no-script links, unavailable-file messages, exact escaped source, fixed token structure and listener closure. These
-tests verify inert serving only. Active browser preview requires separate verification of browser policy enforcement,
-preflight in the content frame and network restrictions for locked browser profiles.
+no-script links, unavailable-file messages, exact escaped source, fixed token structure and listener closure.
+Interactive tests cover a local script with pinned D3 and the fallback when the connection policy is absent.
 
 ## Licence
 

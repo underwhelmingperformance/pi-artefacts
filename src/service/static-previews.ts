@@ -36,6 +36,7 @@ import { ActiveUses } from "../storage/active-uses.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { errorCause, LockCancelledError, StorageIoError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
+import { LibraryBundles } from "../storage/library-bundles.ts";
 import { PublishedReads } from "../storage/published-reads.ts";
 import { TreeVerificationError } from "../storage/sealed-tree.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
@@ -583,10 +584,16 @@ export class StaticPreviews {
 				await new ActiveUses(store).use(
 					admission,
 					ref,
-					(_pin, scope, previousRef) => {
+					(pin, scope, previousRef) => {
 						const start = () => {
-							const reader = dependencies.reader?.(store, scope) ?? {
+							const reader: CheckedPublishedReader = dependencies.reader?.(store, scope) ?? {
 								readPublished: (read) => new PublishedReads(store).read(read, scope),
+								readLibraries: (id) => {
+									if (id !== pin.libraryBundleId) {
+										return Promise.reject(new InputValidationError("Library bundle does not match the pinned version"));
+									}
+									return new LibraryBundles(store).readExisting(id, scope);
+								},
 							};
 							const previousSource =
 								previousRef === undefined || readPreviousSource === undefined

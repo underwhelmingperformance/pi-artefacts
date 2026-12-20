@@ -1,3 +1,11 @@
+.viewer-files:has(#interactive-diagnostics:not([open])) {
+	@apply grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] items-center gap-x-3;
+}
+
+.viewer-files:has(#interactive-diagnostics:not([open])) nav ul {
+	@apply my-0 py-0.5;
+}
+
 #viewer-comments {
 	@apply col-start-2 row-start-1 min-w-0 max-w-[44rem];
 }

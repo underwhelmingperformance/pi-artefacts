@@ -1,3 +1,4 @@
+import { mountInteractiveView } from "./interactive-view.ts";
 import { data, element } from "./viewer-dom.ts";
 
 interface TextAnchor {
@@ -136,6 +137,7 @@ export function showSource() {
 		}
 	}
 
+	mountInteractiveView();
 	modeControls.hidden = false;
 	sourceButton.addEventListener("click", () => {
 		chooseMode("source");

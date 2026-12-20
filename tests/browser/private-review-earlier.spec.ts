@@ -753,6 +753,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 	});
 
 	test(`does not focus a late Earlier failure after a tab round trip in ${tuiMode} Pi`, async ({ context, page }) => {
+		await page.setViewportSize({ width: 1360, height: 900 });
 		await page.addInitScript(() => {
 			let shellFocusIns = 0;
 			document.addEventListener("focusin", () => {

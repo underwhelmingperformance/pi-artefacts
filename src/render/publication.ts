@@ -115,6 +115,7 @@ export async function renderPublication(
 			limits: { sourceBytes, outputBytes: 2 * sourceBytes },
 		},
 		signal,
+		"srcdoc",
 	);
 	const bundled = await libraryAssets(result, libraryBundleId, readLibraries);
 	signal?.throwIfAborted();

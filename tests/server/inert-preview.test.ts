@@ -6,6 +6,8 @@ import { Script } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
+import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
+import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { transformStaticHtml } from "../../src/export/static-html.ts";
 import { InertPreviewError, previewResponse, startInertPreview } from "../../src/server/inert-preview.ts";
 import type {
@@ -15,10 +17,14 @@ import type {
 	LoopbackResponse,
 	PreviewRequest,
 } from "../../src/server/inert-preview.ts";
-import { elements } from "../render/fixtures.ts";
+import { startInteractivePreview } from "../../src/server/interactive-preview.ts";
+import { elements, htmlElement } from "../render/fixtures.ts";
 import { publishedPreviewFixture, sourceFragmentUrl } from "./published-preview-fixture.ts";
 
 const capability = "ab".repeat(32);
+const interactiveUrl = `http://127.0.0.1:41001/${"cd".repeat(32)}/files/index.html`;
+const readLibraries = () => Promise.reject(new Error("Unexpected library read"));
+const bundle = new OwnedFiles([{ path: "d3/d3.min.js", content: { kind: "utf8", text: "unused" } }]);
 
 function listeners(onClose?: () => void) {
 	const handlers: LoopbackHandler<LoopbackResponse | Promise<LoopbackResponse>>[] = [];
@@ -52,6 +58,223 @@ function listeners(onClose?: () => void) {
 }
 
 describe(startInertPreview, () => {
+	it("offers Run only for a separate viewer of the checked opening bytes", async () => {
+		const snapshot = publishedPreviewFixture('<script src="main.js"></script>', [
+			{ path: "main.js", mediaType: "text/javascript", data: "document.title = 'Published';" },
+		]);
+		const expected = structuredClone(snapshot);
+		const sockets = listeners();
+		const starts: unknown[] = [];
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			readLibraries,
+			startInteractivePreview: (origin, publication, libraries) => {
+				starts.push({ origin, publication: structuredClone(publication), libraries });
+				return Promise.resolve({
+					url: interactiveUrl,
+					close: () => Promise.resolve(),
+					diagnostics: [],
+					omittedDiagnostics: 0,
+				});
+			},
+			listen: sockets.listen,
+			capability: () => {
+				for (const file of snapshot.files) {
+					file.data.fill(0);
+				}
+				return capability;
+			},
+		});
+		try {
+			const shell = sockets.request(0, preview.url);
+			const run = elements(shell.body, ["button"]).filter(({ attributes }) => attributes["id"] === "run-artefact");
+			const rendition = `/p/${capability}/rendition`;
+			expect({
+				starts,
+				run,
+				summaries: elements(shell.body, ["summary"]).map(({ text }) => text),
+				frames: shell.headers["Content-Security-Policy"]
+					?.split("; ")
+					.filter((directive) => directive.startsWith("frame-src")),
+				staticStatus: sockets.request(0, preview.url, { target: rendition }).status,
+				interactiveStatus: sockets.request(0, interactiveUrl).status,
+			}).toStrictEqual({
+				starts: [{ origin: "http://127.0.0.1:41000", publication: expected, libraries: readLibraries }],
+				summaries: ["Scripts off"],
+				run: [
+					htmlElement("button", { type: "button", id: "run-artefact", "data-url": interactiveUrl, hidden: "" }, "Run"),
+				],
+				frames: [`frame-src http://127.0.0.1:41000${rendition} ${interactiveUrl}`],
+				staticStatus: 200,
+				interactiveStatus: 404,
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it.each([
+		{ mode: "source", options: {} },
+		{ mode: "review", options: { comments() {} } },
+	])("offers collapsed HTML diagnostics in the $mode viewer", async ({ options }) => {
+		const snapshot = publishedPreviewFixture("<p>Published</p>");
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			...options,
+			readPublished: () => Promise.resolve(snapshot),
+			readLibraries,
+			startInteractivePreview: () =>
+				Promise.resolve({
+					url: interactiveUrl,
+					close: () => Promise.resolve(),
+					diagnostics: [{ code: "html-parse", message: "<img> & text", line: 2, column: 4 }],
+					omittedDiagnostics: 3,
+				}),
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		try {
+			const shell = sockets.request(0, preview.url);
+			expect({
+				details: elements(shell.body, ["details"]).filter(
+					({ attributes }) => attributes["id"] === "interactive-diagnostics",
+				),
+				list: elements(shell.body, ["ol"]).filter(({ attributes }) => attributes["aria-label"] === "HTML diagnostics"),
+				images: elements(shell.body, ["img"]),
+			}).toStrictEqual({
+				details: [
+					htmlElement(
+						"details",
+						{ id: "interactive-diagnostics" },
+						"HTML diagnostics (4)index.html, line 2, column 4: <img> & text3 more omitted.",
+					),
+				],
+				list: [
+					htmlElement(
+						"ol",
+						{ "aria-label": "HTML diagnostics", tabindex: "0" },
+						"index.html, line 2, column 4: <img> & text",
+					),
+				],
+				images: [],
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it.each([
+		{
+			failure: "missing libraries",
+			html: '<p>Published</p><script data-artefact-library="d3"></script>',
+			read: (id: string) => Promise.resolve(new Map<string, OwnedFiles>().get(id)),
+			reason: "The offline libraries for this version are unavailable.",
+		},
+		{
+			failure: "an unknown library",
+			html: '<p>Published</p><script data-artefact-library="missing"></script>',
+			read: () => Promise.resolve(bundle),
+			reason: "The document requests an unknown offline library.",
+		},
+		{
+			failure: "a port allocation failure",
+			html: "<p>Published</p>",
+			read: () => Promise.resolve(bundle),
+			reason: "Could not open a local port for this preview.",
+		},
+	])("keeps review and source available after $failure", async ({ read, reason, html: source }) => {
+		const snapshot = publishedPreviewFixture(source);
+		const libraryBundleId = parseCaptureInventory(bundle.inventory).digest;
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve({ ...snapshot, version: { ...snapshot.version, libraryBundleId } }),
+			readLibraries: read,
+			startInteractivePreview: (origin, publication, libraries) =>
+				startInteractivePreview(origin, publication, libraries, () =>
+					Promise.reject(new Error("Cannot bind /private/store")),
+				),
+			listen: sockets.listen,
+			capability: () => capability,
+			comments() {},
+		});
+		try {
+			const shell = sockets.request(0, preview.url);
+			const rendition = elements(shell.body, ["section"]).find(
+				({ attributes }) => attributes["id"] === "rendition-panel",
+			)?.attributes["data-url"];
+			assert.ok(rendition !== undefined);
+			const fragment = sockets.request(0, sourceFragmentUrl(preview.url));
+			expect({
+				details: elements(shell.body, ["details"]).filter(
+					({ attributes }) => attributes["id"] === "interactive-diagnostics",
+				),
+				comments: elements(shell.body, ["div"]).some(({ attributes }) => attributes["id"] === "viewer-comments"),
+				privatePath: shell.body.includes("/private/store"),
+				source: elements(fragment.body, ["code"]).map(({ text }) => text),
+				run: elements(shell.body, ["button"]).filter(({ attributes }) => attributes["id"] === "run-artefact"),
+				frames: shell.headers["Content-Security-Policy"]
+					?.split("; ")
+					.filter((directive) => directive.startsWith("frame-src")),
+				status: sockets.request(0, preview.url, { target: rendition }).status,
+			}).toStrictEqual({
+				details: [htmlElement("details", { id: "interactive-diagnostics" }, `Run unavailable${reason}`)],
+				comments: true,
+				privatePath: false,
+				source: [source],
+				run: [],
+				frames: [`frame-src http://127.0.0.1:41000${rendition}`],
+				status: 200,
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
+	it("closes the shell and reports an I/O failure during library admission", async () => {
+		const snapshot = publishedPreviewFixture('<script data-artefact-library="d3"></script>');
+		const sockets = listeners();
+		const failure = new Error("Cannot open /private/store/file");
+		await expect(
+			startInertPreview(snapshot.version.ref, {
+				readPublished: () => Promise.resolve(snapshot),
+				readLibraries: () => Promise.reject(failure),
+				startInteractivePreview,
+				listen: sockets.listen,
+				capability: () => capability,
+			}),
+		).rejects.toMatchObject({ name: "InertPreviewError", cause: failure });
+		expect(sockets.closed).toStrictEqual([0]);
+	});
+
+	it.each([
+		interactiveUrl.replace("41001", "41000"),
+		interactiveUrl.replace("cd".repeat(32), capability),
+		`${interactiveUrl}?extra=1`,
+	])("rejects an invalid interactive route and closes both listeners for %s", async (url) => {
+		const snapshot = publishedPreviewFixture("<p>Published</p>");
+		const sockets = listeners();
+		const closed: string[] = [];
+		await expect(
+			startInertPreview(snapshot.version.ref, {
+				readPublished: () => Promise.resolve(snapshot),
+				readLibraries,
+				startInteractivePreview: () =>
+					Promise.resolve({
+						url,
+						diagnostics: [],
+						omittedDiagnostics: 0,
+						close: () => {
+							closed.push(url);
+							return Promise.resolve();
+						},
+					}),
+				listen: sockets.listen,
+				capability: () => capability,
+			}),
+		).rejects.toBeInstanceOf(InertPreviewError);
+		expect({ shell: sockets.closed, interactive: closed }).toStrictEqual({ shell: [0], interactive: [url] });
+	});
+
 	it("enables the review bridge for text without pickable elements", async () => {
 		const snapshot = publishedPreviewFixture("<span>Text only</span>");
 		const sockets = listeners();
@@ -694,6 +917,7 @@ describe(startInertPreview, () => {
 		const content = sockets.request(0, sourceFragmentUrl(preview.url));
 		const styles = elements(shell.body, ["style"]);
 		const scripts = elements(shell.body, ["script"]);
+		const details = elements(shell.body, ["details"]);
 		const renditionPath = elements(shell.body, ["section"]).find(
 			({ attributes }) => attributes["id"] === "rendition-panel",
 		)?.attributes["data-url"];
@@ -702,10 +926,12 @@ describe(startInertPreview, () => {
 		expect({
 			styles: styles.length,
 			scripts: scripts.map(({ attributes }) => attributes),
-			earlierPanes: elements(shell.body, ["details"])
+			run: elements(shell.body, ["button"]).filter(({ attributes }) => attributes["id"] === "run-artefact"),
+			diagnostics: details.filter(({ attributes }) => attributes["id"] === "interactive-diagnostics"),
+			earlierPanes: details
 				.filter(({ attributes }) => attributes["id"] === "earlier-pins")
 				.map(({ attributes }) => attributes["data-version"]),
-		}).toStrictEqual({ styles: 1, scripts: [{}], earlierPanes });
+		}).toStrictEqual({ styles: 1, scripts: [{}], run: [], diagnostics: [], earlierPanes });
 		const [script] = scripts;
 		assert.ok(script);
 		assert.doesNotThrow(() => new Script(script.text));

@@ -25,8 +25,7 @@ features. Each milestone can include several independently testable commits.
    attachment, retention, active use, cleanup, review drafts, annotations and application documents. Tests cover
    crashes, concurrent writers, exact retries and growing histories. The viewer and document bridge compile from
    TypeScript. In a browser test, the user opens a chart with the keyboard, annotates a data point and locates the point
-   again after collapsing the chart. The example uses native HTML controls. Keep authored scripts disabled until the
-   browser can enforce isolation.
+   again after collapsing the chart. The example uses native HTML controls with authored scripts disabled.
 5. **Independent architecture review** (complete). Two independent reviewers assessed the combined implementation. Keep
    the single Pi extension, plain TypeScript domain models, Effect for host resource ownership, SQLite in a worker, and
    immutable files for published content. The findings below guide the rest of the conversion.
@@ -45,8 +44,10 @@ features. Each milestone can include several independently testable commits.
    their targets before adding them to the paired Pi conversation. Check delivery compares the live conversation and
    saved session before marking a batch as sent or returning missing comments to private editing. Pi can answer a shared
    comment on the receiving branch. The viewer displays replies in pages, newest first.
-10. **Interactive artefacts**. Support offline libraries and live updates. Preserve reading position and the last good
-    preview on failure. Report diagnostics and capture light and dark screenshots at 1280×800 and 390×844.
+10. **Interactive artefacts** (in progress). The native viewer offers **Run** for the selected version with its offline
+    libraries. It reports HTML diagnostics and checks browser support before loading authored scripts. Add live updates
+    that preserve the reading position and keep the last successful preview on failure. Report runtime diagnostics and
+    capture light and dark screenshots at 1280×800 and 390×844.
 11. **Application documents**. Support local reads, edits, revision conflicts, backup and authorised deletion.
     Demonstrate separate page and agent permissions across navigation and restart.
 12. **Library, cleanup and export**. Search and browse by origin, inspect usage and preview removals before

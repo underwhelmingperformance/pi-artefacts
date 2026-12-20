@@ -4,6 +4,8 @@ import { Buffer, isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
+import type { ReadonlyDeep } from "type-fest";
+
 import { reviewStylesheet as commentStylesheet } from "#review-stylesheet";
 import { sourceViewScript } from "#source-view-script";
 import { reviewScript } from "#viewer-comments-script";
@@ -11,10 +13,12 @@ import { reviewScript } from "#viewer-comments-script";
 import { parseVersionRef } from "../api/identifiers.ts";
 import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } from "../api/types.ts";
 import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
+import type { OwnedFiles } from "../domain/owned-files.ts";
 import { decodeVersionInfo } from "../domain/storage-model.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../export/static-html.ts";
 import type { ReviewContent } from "../export/static-html.ts";
+import type { RenderError, RenderResult } from "../render/types.ts";
 import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutline } from "./rendition-review-bridge.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
@@ -29,12 +33,26 @@ export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
 	}[];
 };
 
+type ReadLibraries = (id: string) => Promise<OwnedFiles | undefined>;
+
 /** Return one complete bounded checked publication, never draft or arbitrary filesystem reads. */
 export interface CheckedPublishedReader {
 	readonly readPublished: (input: {
 		readonly ref: VersionRef;
 		readonly limitBytes: number;
 	}) => Promise<CheckedPublishedSnapshot>;
+	readonly readLibraries?: ReadLibraries;
+}
+
+export type InteractivePreview = Pick<StaticViewer, "url" | "close"> &
+	Pick<RenderResult, "diagnostics" | "omittedDiagnostics">;
+
+export interface PreviewReader extends CheckedPublishedReader {
+	readonly startInteractivePreview?: (
+		shellOrigin: string,
+		publication: ReadonlyDeep<ReadSnapshot>,
+		readLibraries: ReadLibraries,
+	) => Promise<InteractivePreview>;
 }
 
 export interface PreviewRequest {
@@ -76,7 +94,7 @@ export interface PreviousSource {
 
 type PreviewRouteResult = LoopbackResponse | Promise<LoopbackResponse>;
 
-type InertPreviewDependencies = CheckedPublishedReader & {
+type InertPreviewDependencies = PreviewReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
 	readonly comments?: (
@@ -105,6 +123,30 @@ export class InertPreviewError extends Error {
 	constructor(message: string, options?: Readonly<ErrorOptions>) {
 		super(message, options);
 		this.name = "InertPreviewError";
+	}
+}
+
+type PreparationFailure = RenderError["reason"] | "libraries" | "listener";
+
+const preparationFailures: Readonly<Record<PreparationFailure, string>> = {
+	listener: "Could not open a local port for this preview.",
+	libraries: "The offline libraries for this version are unavailable.",
+	"invalid-input": "The published files or offline libraries are invalid.",
+	"invalid-utf8": "The index.html file is not valid UTF-8.",
+	limit: "The document exceeds a rendering limit.",
+	"unknown-resource": "The document requests an unknown offline library.",
+	"missing-resource": "This version lacks a required offline library file.",
+	"resource-placement": "An offline library is on the wrong HTML element.",
+	transform: "The viewer could not prepare this version for interactive viewing.",
+};
+
+export class InteractivePreviewUnavailableError extends Error {
+	override readonly name = "InteractivePreviewUnavailableError";
+	readonly reason: PreparationFailure;
+
+	constructor(reason: PreparationFailure, options?: Readonly<ErrorOptions>) {
+		super(preparationFailures[reason], options);
+		this.reason = reason;
 	}
 }
 
@@ -238,7 +280,7 @@ async function readPublication(
 	reader: CheckedPublishedReader,
 	review: boolean,
 ): Promise<{
-	readonly title: string;
+	readonly publication: ReadonlyDeep<ReadSnapshot>;
 	readonly sources: readonly PublishedSource[];
 	readonly rendition: InertRendition;
 }> {
@@ -251,13 +293,13 @@ async function readPublication(
 	const sources = checkedFiles
 		.toSorted((left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"))
 		.map(({ info, data }) => ({ info, content: checkedSource(data, info, highlighter) }));
+	const publication = { version, files: checkedFiles, truncated: false };
 	try {
-		const input = { version, files: checkedFiles, truncated: false };
 		const { document, ...content } = review
-			? await transformReviewRendition(input)
-			: { document: await transformStaticHtml(input) };
+			? await transformReviewRendition(publication)
+			: { document: await transformStaticHtml(publication) };
 		return {
-			title: version.title,
+			publication,
 			sources,
 			rendition: { kind: "available", html: document.html, content },
 		};
@@ -266,7 +308,7 @@ async function readPublication(
 			throw error;
 		}
 		return {
-			title: version.title,
+			publication,
 			sources,
 			rendition: {
 				kind: "unavailable",
@@ -328,9 +370,11 @@ export function checkedLoopbackHost(listener: PreviewListener): string {
 	return url.host;
 }
 
+type OwnedListener = Pick<PreviewListener, "close">;
+
 async function closeListeners(
-	listeners: readonly PreviewListener[],
-	release: (listener: PreviewListener) => void,
+	listeners: readonly OwnedListener[],
+	release: (listener: OwnedListener) => void,
 ): Promise<void> {
 	const results = await Promise.allSettled(
 		listeners.toReversed().map(async (listener) => {
@@ -354,7 +398,59 @@ export function renditionPolicy(origin: string): string {
 	return `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${origin};`;
 }
 
-/** One checked immutable version; exact source and an inert rendition, never raw-file/asset routes. */
+function interactiveDiagnostics({ diagnostics, omittedDiagnostics }: InteractivePreview): string {
+	const count = diagnostics.length + omittedDiagnostics;
+	if (count === 0) {
+		return "";
+	}
+	const items = diagnostics
+		.map(({ line, column, message }) => {
+			const row = line === undefined ? "" : `, line ${line}`;
+			const offset = column === undefined ? "" : `, column ${column}`;
+			return `<li>index.html${row}${offset}: ${escapeSource(message)}</li>`;
+		})
+		.join("");
+	const omitted = omittedDiagnostics === 0 ? "" : `<p>${omittedDiagnostics} more omitted.</p>`;
+	return `<details id="interactive-diagnostics"><summary>HTML diagnostics (${count})</summary><ol aria-label="HTML diagnostics" tabindex="0">${items}</ol>${omitted}</details>`;
+}
+
+async function interactiveFrame(
+	reader: PreviewReader,
+	origin: string,
+	capability: string,
+	publication: ReadonlyDeep<ReadSnapshot>,
+	own: (listener: OwnedListener) => void,
+): Promise<{ readonly url?: string; readonly notice: string }> {
+	const { startInteractivePreview: start, readLibraries } = reader;
+	if (start === undefined || readLibraries === undefined) {
+		return { notice: "" };
+	}
+	try {
+		const interactive = await start(origin, publication, readLibraries);
+		own(interactive);
+		const { url } = interactive;
+		const location = URL.parse(url);
+		if (
+			!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/[0-9a-f]{64}\/files\/index\.html$/u.test(url) ||
+			location === null ||
+			location.href !== url ||
+			location.origin === origin ||
+			url.includes(capability)
+		) {
+			throw new InertPreviewError("Expected a separate loopback URL for the interactive preview.");
+		}
+		return { url, notice: interactiveDiagnostics(interactive) };
+	} catch (error) {
+		if (error instanceof InteractivePreviewUnavailableError) {
+			const reason = preparationFailures[error.reason];
+			return {
+				notice: `<details id="interactive-diagnostics"><summary>Run unavailable</summary><p>${escapeSource(reason)}</p></details>`,
+			};
+		}
+		throw error;
+	}
+}
+
 export async function startInertPreview(value: unknown, dependencies: InertPreviewDependencies): Promise<InertPreview> {
 	const parsed = parseVersionRef(value);
 	if (!parsed.ok) {
@@ -370,7 +466,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		}
 		previous = candidate.value;
 	}
-	const { title, sources, rendition } = await readPublication(ref, dependencies, comments !== undefined);
+	const { publication, sources, rendition } = await readPublication(ref, dependencies, comments !== undefined);
+	const { title } = publication.version;
 	const capability = dependencies.capability();
 	if (!/^[0-9a-f]{64}$/u.test(capability)) {
 		throw new InertPreviewError("Invalid preview capability.");
@@ -387,7 +484,10 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 	const previousPagePath = previousPath === undefined ? undefined : `${previousPath}?page=1`;
 	const sourceReadCancellation = new AbortController();
 	let activeSourceRead: Promise<void> | undefined = undefined;
-	const listeners: PreviewListener[] = [];
+	const listeners: OwnedListener[] = [];
+	const own = (listener: OwnedListener) => {
+		listeners.push(listener);
+	};
 	const drainListeners = () =>
 		closeListeners(listeners, (listener) => {
 			listeners.splice(listeners.indexOf(listener), 1);
@@ -452,8 +552,15 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 						}
 						return readPreviousEntry(previous, previousSource.read, asPage, disconnectSignal);
 					});
-		listeners.push(shell);
+		own(shell);
 		shellHost = checkedLoopbackHost(shell);
+		const { url: interactiveUrl, notice } = await interactiveFrame(
+			dependencies,
+			shell.origin,
+			capability,
+			publication,
+			own,
+		);
 		if (rendition.kind === "available") {
 			const policy = renditionPolicy(shell.origin);
 			const response =
@@ -493,7 +600,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			targets === undefined || targets.size === 0
 				? ""
 				: ' <button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>';
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${commentControl}${pickControl}</div>`;
+		const runControl =
+			interactiveUrl === undefined
+				? ""
+				: ` <button type="button" id="run-artefact" data-url="${interactiveUrl}" hidden>Run</button>`;
+		const frameSources = `${shell.origin}${renditionPath}${interactiveUrl === undefined ? "" : ` ${interactiveUrl}`}`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
 		const commentsMarkup =
@@ -523,7 +635,8 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 					200,
 					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main>
 ${header}
-<nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${fileNavigation}</ul></nav>
+<div class="viewer-files">${notice}
+<nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${fileNavigation}</ul></nav></div>
 <div id="review-layout">
 ${modeControls}
 ${commentsMarkup}
@@ -535,7 +648,7 @@ ${commentsMarkup}
 ${renditionMarkup}
 </div>
 ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script></body></html>`,
-					`default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${shell.origin}${renditionPath}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+					`default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 			});
 		}
@@ -556,7 +669,13 @@ ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite
 		return {
 			ref: { ...ref },
 			url: `${shell.origin}${shellPath}`,
-			execution: { status: "inert", reason: "Exact source and limited source-derived preview; no authored execution." },
+			execution: {
+				status: "inert",
+				reason:
+					interactiveUrl === undefined
+						? "Exact source and limited source-derived preview; no authored execution."
+						: "Authored scripts are off until you choose Run.",
+			},
 			close: () => {
 				ready = false;
 				sourceReadCancellation.abort();

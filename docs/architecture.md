@@ -59,10 +59,27 @@ tool schema and guidance.
 
 ## Browser and Pi
 
-Compile trusted browser code and the isolated document bridge from TypeScript. Keep controls, drafts and host
-capabilities outside the generated document. Decode messages at both ends. Apply browser policy before running authored
-scripts. If the browser cannot enforce the required restrictions, offer inert viewing and source inspection. Managed
-headless browsers are for automated checks, tests and exports.
+Compile trusted browser code and the isolated review bridge from TypeScript. Keep controls, drafts and host capabilities
+outside the generated document. Decode messages at both ends. Use the user's usual browser for viewing. Reserve managed
+headless browsers for automated checks, tests and exports.
+
+The native viewer prepares **Preview** and **Run** separately from the same checked publication. **Preview** strips
+authored scripts. **Run** uses a separate loopback origin and a fresh URL for the rendered entry, published assets and
+requested libraries from the pinned bundle. The viewer keeps the version and bundle pinned until both listeners close.
+
+Only **Run** loads the interactive frame. The frame must have an opaque origin. Before fetching the document, it checks
+the browser's [Connection-Allowlist] enforcement report for its own response. [Chromium queues the report] when the
+frame creates a WebRTC peer connection. The viewer specifies no ICE servers, never initiates a call and closes the
+connection immediately. The report must identify an enforced policy with exactly the expected local URL patterns. The
+viewer declares a reporting group without a network endpoint. Missing or delayed reports leave scripts off.
+
+After the checks pass, the viewer loads the document in a sandboxed `srcdoc` frame without a review bridge. The viewer
+relies on the browser to enforce the inherited policy in that frame. If the checks fail, the user can return to the
+source and any available static preview.
+
+[Connection-Allowlist]: https://developer.chrome.com/blog/connection-allowlist-announcement
+[Chromium queues the report]:
+  https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
 
 The Pi adapter validates each action after hooks run and checks structured results before returning them. It keeps
 session lifecycle, branch selection, operation recovery and viewer ownership separate. Navigation invalidates stale

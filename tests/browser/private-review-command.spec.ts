@@ -115,7 +115,7 @@ async function saveDraft(page: ReviewPage, terminal: Readonly<Terminal>, args: s
 	await closed.wait();
 }
 
-async function addPins(page: ReviewPage, terminal: Readonly<Terminal>): Promise<void> {
+async function openSelected(page: ReviewPage, terminal: Readonly<Terminal>): Promise<void> {
 	terminal.command("/artefacts open");
 	expect(await terminal.reply("choose-artefact")).toBe(true);
 	terminal.send("\r");
@@ -123,6 +123,53 @@ async function addPins(page: ReviewPage, terminal: Readonly<Terminal>): Promise<
 	assert.ok(typeof url === "string");
 	expect(await terminal.reply("preview-ready")).toBe(true);
 	await page.goto(url);
+}
+
+test("Run opens the exact publication from the Pi viewer and returns to review", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-run-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openSelected(page, terminal);
+	await page.getByRole("button", { name: "Run", exact: true }).click();
+	const dialog = page.getByRole("dialog", { name: "Interactive preview" });
+	await expect(
+		dialog.frameLocator("iframe").frameLocator("iframe").getByText("Authored content", { exact: true }),
+	).toBeVisible();
+	await dialog.getByRole("button", { name: "Close" }).click();
+	await expect(page.getByRole("button", { name: "Pick element", exact: true })).toBeEnabled();
+	await terminal.quit();
+});
+
+test("Escape closes the Run dialog without cancelling the element picker", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-run-picker-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openSelected(page, terminal);
+	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	await pick.click();
+	await pairPreview(page, terminal);
+	await pick.click();
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	const target = preview.getByText(originalContext, { exact: true });
+	await expect(target).toHaveJSProperty("tabIndex", 0);
+
+	const runButton = page.getByRole("button", { name: "Run", exact: true });
+	await runButton.click();
+	const dialog = page.getByRole("dialog", { name: "Interactive preview" });
+	await expect(dialog.getByRole("button", { name: "Close" })).toBeFocused();
+	await page.keyboard.down("Escape");
+	await expect(runButton).toBeFocused();
+	await page.keyboard.down("Escape");
+	await page.keyboard.up("Escape");
+	await expect(pick).toHaveAttribute("aria-pressed", "true");
+	await target.click();
+	await expect(page.getByRole("textbox", { name: "Element comment" })).toBeVisible();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+async function addPins(page: ReviewPage, terminal: Readonly<Terminal>): Promise<void> {
+	await openSelected(page, terminal);
 	const pick = page.getByRole("button", { name: "Pick element", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);

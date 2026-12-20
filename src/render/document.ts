@@ -34,7 +34,11 @@ function decodeSource(source: string | Readonly<Uint8Array>, limits: RenderLimit
 }
 
 /** Transforms untrusted content, without authorising execution or enforcing a network boundary. */
-export async function renderDocument(value: unknown, signal?: Readonly<AbortSignal>): Promise<RenderResult> {
+export async function renderDocument(
+	value: unknown,
+	signal?: Readonly<AbortSignal>,
+	destination: "document" | "srcdoc" = "document",
+): Promise<RenderResult> {
 	signal?.throwIfAborted();
 	const input = parseRenderInput(value);
 	const { limits } = input;
@@ -44,7 +48,7 @@ export async function renderDocument(value: unknown, signal?: Readonly<AbortSign
 	const diagnostics = new Diagnostics(limits);
 	function transform(): string {
 		try {
-			return renderHtml(source, resources, diagnostics, limits);
+			return renderHtml(source, resources, diagnostics, limits, destination);
 		} catch (error) {
 			if (error instanceof RenderError) {
 				throw error;

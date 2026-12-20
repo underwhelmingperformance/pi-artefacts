@@ -104,6 +104,7 @@ export function renderHtml(
 	resources: Readonly<RenderResources>,
 	diagnostics: Readonly<Diagnostics>,
 	limits: RenderLimits,
+	destination: "document" | "srcdoc" = "document",
 ): string {
 	const parser = new ResourceHtmlParser({
 		treeAdapter: boundedTreeAdapter(limits),
@@ -116,9 +117,24 @@ export function renderHtml(
 	const { document } = parser;
 	// HTML error recovery can move nodes after the adapter checks their initial depth.
 	checkHtmlTreeBounds(document, limits);
-	const edits: { start: number; end: number; value: string }[] = [];
+	const edits = new Map<number, { end: number; value: string }>();
 	let bytes = Buffer.byteLength(source, "utf8");
 	let replacementBytes = 0;
+
+	function replace({ startOffset, endOffset }: Readonly<{ startOffset: number; endOffset: number }>, value: string) {
+		// HTML error recovery can create several elements from the same formatting tag.
+		if (edits.has(startOffset)) {
+			return;
+		}
+		const valueBytes = Buffer.byteLength(value, "utf8");
+		replacementBytes += valueBytes;
+		if (replacementBytes > limits.outputBytes) {
+			throw new RenderError("limit", `Rendered document exceeds ${limits.outputBytes} bytes`);
+		}
+		bytes += valueBytes - Buffer.byteLength(source.slice(startOffset, endOffset), "utf8");
+		edits.set(startOffset, { end: endOffset, value });
+	}
+
 	const pending: DefaultTreeAdapterTypes.Node[] = [document];
 	while (pending.length > 0) {
 		const node = pending.pop();
@@ -157,13 +173,22 @@ export function renderHtml(
 				const startTag = script ? serialised.slice(0, -"</script>".length) : serialised;
 				const selfClosingSvg = svgScript && parser.selfClosingScripts.has(location.startOffset);
 				const value = selfClosingSvg ? `${startTag.slice(0, -1)}/>` : startTag;
-				const valueBytes = Buffer.byteLength(value, "utf8");
-				replacementBytes += valueBytes;
-				if (replacementBytes > limits.outputBytes) {
-					throw new RenderError("limit", `Rendered document exceeds ${limits.outputBytes} bytes`);
+				replace(location, value);
+			}
+			if (destination === "srcdoc" && (node.tagName === "a" || node.tagName === "area")) {
+				// Relative URLs resolve against the bootstrap page. Fragment links must target the inner document.
+				for (const attribute of node.attrs) {
+					if (attribute.name !== "href") {
+						continue;
+					}
+					const key = attribute.prefix === "xlink" ? "xlink:href" : "href";
+					const location = node.sourceCodeLocation?.attrs?.[key];
+					const href = attribute.value.trimStart();
+					if (href.startsWith("#") && location) {
+						const fragment = href.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+						replace(location, `${key}="about:srcdoc${fragment}"`);
+					}
 				}
-				bytes += valueBytes - Buffer.byteLength(source.slice(location.startOffset, location.endOffset), "utf8");
-				edits.push({ start: location.startOffset, end: location.endOffset, value });
 			}
 			if ("content" in node && node.namespaceURI === html.NS.HTML) {
 				pending.push(defaultTreeAdapter.getTemplateContent(node));
@@ -181,9 +206,12 @@ export function renderHtml(
 	}
 
 	// Keep doctype identifiers, parsing escapes and all untouched authored text byte-for-byte.
-	let result = source;
-	for (const edit of edits.toSorted((left, right) => right.start - left.start)) {
-		result = result.slice(0, edit.start) + edit.value + result.slice(edit.end);
+	const parts: string[] = [];
+	let offset = 0;
+	for (const [start, edit] of [...edits].toSorted(([left], [right]) => left - right)) {
+		parts.push(source.slice(offset, start), edit.value);
+		offset = edit.end;
 	}
-	return result;
+	parts.push(source.slice(offset));
+	return parts.join("");
 }

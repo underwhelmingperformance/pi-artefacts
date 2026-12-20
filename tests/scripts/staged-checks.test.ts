@@ -12,6 +12,9 @@ const focusSpec = "tests/browser/private-review-focus.spec.ts";
 const geometrySpec = "tests/browser/private-review-geometry.spec.ts";
 const formSpecs = [...editingSpecs, focusSpec, geometrySpec];
 const reviewSpecs = [...formSpecs, ...sessionSpecs];
+const interactivePreview = "tests/browser/interactive-preview.spec.ts";
+const interactiveView = "tests/browser/interactive-view.spec.ts";
+const interactiveTest = "tests/server/interactive-preview.test.ts";
 const previewSpecs = [
 	...reviewSpecs,
 	"tests/browser/inert-preview.spec.ts",
@@ -21,7 +24,9 @@ const previewSpecs = [
 	"tests/browser/source-highlighting.spec.ts",
 	"tests/browser/source-position.spec.ts",
 	"tests/browser/source-position-relocation.spec.ts",
+	interactivePreview,
 ];
+const viewerSpecs = [...previewSpecs, interactiveView];
 const configurationSpecs = [
 	"tests/browser/gallery.spec.ts",
 	"tests/browser/app-data-grant.spec.ts",
@@ -121,7 +126,6 @@ const placementTests = [
 	"tests/storage/sqlite-reviews.test.ts",
 ];
 const inventory = [
-	"tests/render/publication.test.ts",
 	...serviceTests,
 	"tests/server/viewer-comments.test.ts",
 	"tests/storage/retained-references.test.ts",
@@ -139,20 +143,6 @@ const inventory = [
 describe("staged checks", () => {
 	it.each([
 		{
-			change: "rendering limits and HTML construction",
-			diff: "M\0src/render/bounds.ts\0M\0src/render/html.ts\0",
-			expected: {
-				tests: ["src/render/bounds.ts", "src/render/html.ts"],
-				browser: ["tests/browser/render-document.spec.ts"],
-				packed: true,
-			},
-		},
-		{
-			change: "publication rendering",
-			diff: "M\0src/render/publication.ts\0",
-			expected: { tests: ["tests/render/publication.test.ts"], browser: [], packed: false },
-		},
-		{
 			change: "prose",
 			diff: "M\0README.md\0A\0docs/architecture.md\0",
 			expected: { tests: [], browser: [], packed: false },
@@ -167,10 +157,10 @@ describe("staged checks", () => {
 			},
 		},
 		{
-			change: "a compiled browser module shared by several views",
-			diff: "M\0src/browser/source-view.ts\0",
+			change: "an unknown browser module",
+			diff: "M\0src/browser/unknown.ts\0",
 			expected: {
-				tests: ["src/browser/source-view.ts", "tests/server/inert-preview.test.ts"],
+				tests: ["src/browser/unknown.ts", "tests/server/inert-preview.test.ts"],
 				browser: "all",
 				packed: true,
 			},
@@ -293,7 +283,7 @@ describe("staged checks", () => {
 				packed: false,
 			},
 		},
-		...formSpecs.map((spec) => ({
+		...[...formSpecs, interactivePreview, interactiveView].map((spec) => ({
 			change: spec,
 			diff: `A\0${spec}\0`,
 			expected: { tests: [], browser: [spec], packed: false },
@@ -311,7 +301,7 @@ describe("staged checks", () => {
 		...[
 			{ module: "private-review-commands", browser: sessionSpecs },
 			{ module: "native-review-draft-command", browser: sessionSpecs },
-			{ module: "native-viewer-review", browser: reviewSpecs },
+			{ module: "native-viewer-review", browser: [...reviewSpecs, interactivePreview] },
 			{ module: "artefact-viewer-command", browser: [commandSpec] },
 			{ module: "unknown-review-bridge", browser: "all" },
 		].map(({ module, browser }) => ({
@@ -365,7 +355,7 @@ describe("staged checks", () => {
 			diff: "M\0src/service/static-previews.ts\0",
 			expected: {
 				tests: ["src/service/static-previews.ts"],
-				browser: ["tests/browser/gallery.spec.ts", ...sessionSpecs],
+				browser: ["tests/browser/gallery.spec.ts", ...sessionSpecs, interactivePreview],
 				packed: false,
 			},
 		},
@@ -610,10 +600,31 @@ describe("staged checks", () => {
 				packed: true,
 			},
 		})),
+		...[
+			{ module: "source-view", browser: viewerSpecs },
+			{ module: "interactive-view", browser: [interactivePreview, interactiveView] },
+		].map(({ module, browser }) => ({
+			change: module,
+			diff: `M\0src/browser/${module}.ts\0`,
+			expected: { tests: ["tests/server/inert-preview.test.ts"], browser, packed: true },
+		})),
+		...[
+			{ path: "src/browser/interactive-bootstrap.ts", tests: [interactiveTest], packed: true },
+			{ path: "src/server/interactive-preview.ts", tests: [interactiveTest], packed: false },
+			{
+				path: "src/render/publication.ts",
+				tests: [interactiveTest, "tests/render/publication.test.ts"],
+				packed: false,
+			},
+		].map(({ path, tests, packed }) => ({
+			change: path,
+			diff: `A\0${path}\0`,
+			expected: { tests, browser: [interactivePreview], packed },
+		})),
 		{
 			change: "shared viewer DOM controls",
 			diff: "M\0src/browser/viewer-dom.ts\0",
-			expected: { tests: viewerTests, browser: previewSpecs, packed: true },
+			expected: { tests: viewerTests, browser: viewerSpecs, packed: true },
 		},
 		{
 			change: "the rendition bridge before text selection",
@@ -709,8 +720,8 @@ describe("staged checks", () => {
 			},
 		})),
 		...[
-			{ sheet: "viewer-view", browser: previewSpecs },
-			{ sheet: "viewer-theme", browser: previewSpecs },
+			{ sheet: "viewer-view", browser: viewerSpecs },
+			{ sheet: "viewer-theme", browser: viewerSpecs },
 			{ sheet: "review-view", browser: reviewSpecs },
 		].map(({ sheet, browser }) => ({
 			change: sheet,
@@ -731,6 +742,15 @@ describe("staged checks", () => {
 			},
 		},
 		{
+			change: "rendering limits and HTML construction",
+			diff: "M\0src/render/bounds.ts\0M\0src/render/html.ts\0M\0src/render/document.ts\0",
+			expected: {
+				tests: ["tests/render/document.test.ts", "tests/render/publication.test.ts", interactiveTest],
+				browser: ["tests/browser/render-document.spec.ts", interactivePreview],
+				packed: true,
+			},
+		},
+		{
 			change: "the original pin viewer and route",
 			diff: "A\0src/browser/viewer-original-pin.ts\0A\0src/server/original-pin.ts\0",
 			expected: {
@@ -744,7 +764,12 @@ describe("staged checks", () => {
 				packed: true,
 			},
 		},
-		...["src/protocol/unrecognised.ts", "src/server/unrecognised.css", "package.json"].map((path) => ({
+		...[
+			"src/protocol/unrecognised.ts",
+			"src/server/unrecognised.css",
+			"package.json",
+			"scripts/build-shell-assets.ts",
+		].map((path) => ({
 			change: path,
 			diff: `M\0${path}\0`,
 			expected: { tests: "all", browser: "all", packed: true },
@@ -757,6 +782,9 @@ describe("staged checks", () => {
 				...sessionTests,
 				...placementTests,
 				...viewerTests,
+				interactiveTest,
+				"tests/render/document.test.ts",
+				"tests/render/publication.test.ts",
 				"tests/domain/review-text.test.ts",
 				"tests/export/static-html.test.ts",
 				"tests/server/private-review-form.test.ts",
@@ -787,9 +815,10 @@ describe("staged checks", () => {
 		});
 	});
 
-	it("checks ordinary preview after a failed Chromium launch when the viewer changes", () => {
+	it.each(["inert-preview", "node-inert-preview"])("checks all preview modes when %s changes", (module) => {
 		const tests = [
 			"tests/server/inert-preview.test.ts",
+			interactiveTest,
 			"tests/server/locked-inert-preview.test.ts",
 			"tests/server/node-inert-preview.test.ts",
 			"tests/server/published-inert-preview.test.ts",
@@ -802,7 +831,7 @@ describe("staged checks", () => {
 			"tests/pi/native-authoring.test.ts",
 			"tests/pi/artefact-tool.test.ts",
 		];
-		expect(selectChecks("M\0src/server/inert-preview.ts\0", tests)).toStrictEqual({
+		expect(selectChecks(`M\0src/server/${module}.ts\0`, tests)).toStrictEqual({
 			tests,
 			browser: [...previewSpecs, "tests/browser/gallery.spec.ts"],
 			packed: false,
