@@ -5363,6 +5363,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const paragraph = preview.getByText("Retained paragraph text", { exact: true });
 		await expect(paragraph).toBeVisible();
 		await expect(preview.getByText("Displaced key text", { exact: true })).toBeVisible();
+		await expect(pick).toBeEnabled();
 		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		const draft = "A note about the visible paragraph";
 		await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(draft);
@@ -6019,7 +6020,9 @@ test("moving an earlier pin out of a group clears the highlight for both comment
 	await expect(highlighted).toHaveCount(2);
 	const row = page.locator("#earlier-pins li").filter({ hasText: "Add the operator’s name." });
 	await row.getByRole("button", { name: "Move pin" }).click();
-	await frame.getByText("New route", { exact: true }).click();
+	const destination = frame.getByText("New route", { exact: true });
+	await expect(destination).toHaveJSProperty("tabIndex", 0);
+	await destination.click();
 	await page.getByRole("button", { name: "Confirm placement" }).click();
 	await expect(row.getByRole("button", { name: "Locate New route" })).toBeEnabled();
 	await expect(highlighted).toHaveCount(0);
