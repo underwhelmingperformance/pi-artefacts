@@ -6,8 +6,9 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expect } from "@playwright/test";
-import type { Page, Request } from "@playwright/test";
+import type { Page, Request, Route } from "@playwright/test";
 
+import type { ViewerCommentInput, ViewerDraftInput } from "../../src/protocol/viewer-comments.ts";
 import { testEnvironment } from "../harness/test-profile.ts";
 import type { ReviewFixturePhase } from "./private-review-terminal.ts";
 
@@ -115,12 +116,41 @@ export async function closeReview(page: Readonly<Pick<Page, "locator" | "getByRo
 	await expect(page.locator("#comment-status")).toHaveText("Review closed.");
 }
 
-export function isEarlierRead(request: Readonly<Pick<Request, "method" | "url" | "postData">>): boolean {
+type CommentRequest = Readonly<Pick<Request, "method" | "url" | "postData">>;
+type CommentAction = ViewerCommentInput["action"] | ViewerDraftInput["action"];
+
+export function isCommentAction(request: CommentRequest, action: CommentAction): boolean {
 	return (
 		request.method() === "POST" &&
 		new URL(request.url()).pathname.endsWith("/comments") &&
-		new URLSearchParams(request.postData() ?? "").get("action") === "earlier"
+		new URLSearchParams(request.postData() ?? "").get("action") === action
 	);
+}
+
+export function isEarlierRead(request: CommentRequest): boolean {
+	return isCommentAction(request, "earlier");
+}
+
+export async function routeNextComment(
+	page: Readonly<Pick<Page, "route" | "unroute">>,
+	action: CommentAction,
+	handle: (route: Route) => Promise<void>,
+	times = 1,
+): Promise<void> {
+	let remaining = times;
+	const intercept = async (route: Route) => {
+		if (remaining === 0 || !isCommentAction(route.request(), action)) {
+			await route.fallback();
+			return;
+		}
+		remaining--;
+		const last = remaining === 0;
+		await handle(route);
+		if (last) {
+			await page.unroute("**/comments", intercept);
+		}
+	};
+	await page.route("**/comments", intercept);
 }
 
 export async function publishLaterPreview(

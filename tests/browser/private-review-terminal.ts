@@ -359,6 +359,15 @@ async function run(register: ReviewRegistration): Promise<void> {
 			if (typeof message === "object" && message !== null && "watchPairingEntry" in message) {
 				watchPairingEntry = true;
 			}
+			if (typeof message === "object" && message !== null && "continueConversation" in message) {
+				sessionManager.appendMessage({ role: "user", content: "Continue the conversation", timestamp: 2 });
+				sessionManager.appendCustomEntry("fixture-review-continuation");
+				reply("continued", true);
+			}
+			if (typeof message === "object" && message !== null && "hiddenPoint" in message) {
+				sessionManager.appendMessage({ role: "user", content: "Check this version", timestamp: 3 });
+				reply("hidden", true);
+			}
 			if (phase === "initial" && typeof message === "object" && message !== null && "persistSibling" in message) {
 				const leaf = sessionManager.getLeafEntry();
 				assert.ok(leaf?.type === "custom" && leaf.customType === "fixture-review-point" && leaf.parentId !== null);

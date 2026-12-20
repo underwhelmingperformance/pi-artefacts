@@ -561,12 +561,12 @@ selectable bookkeeping entries and choose **No summary** if prompted. The comman
 directly after leaving it. Pi selects the parent of a user message or custom message, and hides some bookkeeping and
 assistant entries even in the `all` filter.
 
-Later conversation points, siblings, forks and copied or replaced session files cannot recover the draft. The extension
-does not add a conversation entry to save a draft. The form cannot open until Pi persists the point. There is no limit
-on the session size or entry count. Each fresh observation reads the entire file because a duplicate entry ID on another
-branch can change the point that Pi reopens. If the selected branch and the file are unchanged, the extension verifies
-the SHA-256 digest of the file and reuses the parsed entries. Changing branches or appending a message requires a fresh
-parse.
+The form opens only the draft at the selected conversation point. The viewer can also find an earlier draft on the same
+branch. Siblings, forks and copied or replaced session files cannot recover the draft. The extension does not add a
+conversation entry to save a draft. The form cannot open until Pi persists the point. There is no limit on the session
+size or entry count. Each fresh observation reads the entire file because a duplicate entry ID on another branch can
+change the point that Pi reopens. If the selected branch and the file are unchanged, the extension verifies the SHA-256
+digest of the file and reuses the parsed entries. Changing branches or appending a message requires a fresh parse.
 
 The form is separate from the artefact viewer and has no access to authored content. Enter the eight-character code from
 the browser in Pi, press Enter, then choose **Continue to private review** in the browser. Pi pairs only the tab with
@@ -889,9 +889,27 @@ independent. **Earlier pins** is not available in exact source. If the rendition
 the whole-artefact composer in exact source. An open by version reference alone is read-only because it does not select
 a binding.
 
-On first use, enter the browser's pairing code in Pi and continue in the same tab. **Add comment** saves locally. It
-does not send feedback, change a private draft or start a model turn. **Close review** ends the paired review and leaves
-the preview open.
+On first use, enter the browser's pairing code in Pi and continue in the same tab. The viewer saves your draft,
+including the selected text or element, as you type. Wait for **Draft saved privately** before reloading. Reopen the
+same binding and version at the original conversation point and pair again to resume. Clearing the editor leaves the
+saved draft intact. Choose **Discard draft** to remove it.
+
+If the conversation has moved on, open **Whole artefact** and choose **Find earlier draft**. The viewer checks the
+current branch for the most recent draft of that version and binding. Choose **Copy draft here** to save a copy at the
+current point or **Dismiss earlier draft** to leave both points unchanged. The viewer offers this search only before you
+save, discard or add a draft at the current point. A discard or an Add that used the draft also ends the search at that
+point on the branch.
+
+Pi hides some entries in its conversation tree. When Pi cannot reopen the current point, the viewer warns you that draft
+text stays in the tab. Reloading loses unsaved text. You can still choose **Add comment** to keep a local comment.
+
+If another tab changes the draft, compare the saved version with your edits. Choose **Use saved draft** to replace the
+editor contents or **Keep my edits** to save the text and target in this tab. If Pi cannot confirm a save, choose
+**Retry draft** to check the same change. If you select a passage before pairing and the saved draft refers to another
+target, choose **Use selected text** to move the draft or **Use saved draft** to keep the original target.
+
+**Add comment** saves the comment locally and removes the corresponding draft in the same transaction. No feedback goes
+to the model. **Close review** ends the paired review and leaves the preview open.
 
 The viewer keeps each pending Add in memory without allowing its text or target to change. When session storage is
 available, it also keeps the attempt there until Pi confirms the result or the user chooses a new submission. The record

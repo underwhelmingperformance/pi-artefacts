@@ -11,6 +11,7 @@ import { closeReview, launchReviewTerminal, openPreview, pairPreview } from "./p
 
 const launchPi = launchReviewTerminal.bind(undefined, new URL("private-review-command-terminal.ts", import.meta.url));
 
+const initialText = "Private notes from the viewer";
 const privateText = "\n<i>Private notes</i> 🦊\nA second line with & and quotes.";
 const originalContext = "<em>Original context</em> & details";
 const submittedComment = "<b>Submitted annotation</b> 🐿️\nSecond line.";
@@ -64,12 +65,10 @@ async function run(page: ReviewPage, terminal: Readonly<Terminal>, invocation: s
 	return { wait: () => terminal.reply("closed") };
 }
 
-async function saveDraft(page: ReviewPage, terminal: Readonly<Terminal>): Promise<string> {
-	const args = await terminal.reply("ready");
-	assert.ok(typeof args === "string");
+async function saveDraft(page: ReviewPage, terminal: Readonly<Terminal>, args: string): Promise<void> {
 	const closed = await run(page, terminal, `/artefacts-review ${args}`);
 	const editor = page.getByRole("textbox");
-	await expect(editor).toHaveValue("");
+	await expect(editor).toHaveValue(initialText);
 	await expect(page.locator("body")).not.toContainText("Authored content");
 	await editor.fill(privateText);
 	const save = page.getByRole("button", { name: "Save private draft" });
@@ -114,10 +113,9 @@ async function saveDraft(page: ReviewPage, terminal: Readonly<Terminal>): Promis
 	await page.keyboard.press("Enter");
 	await expect(page.getByRole("heading", { name: "Private draft form closed" })).toBeVisible();
 	await closed.wait();
-	return args;
 }
 
-async function addAnnotations(page: ReviewPage, terminal: Readonly<Terminal>, args: string): Promise<void> {
+async function addPins(page: ReviewPage, terminal: Readonly<Terminal>): Promise<void> {
 	await openPreview(page, terminal);
 	const pick = page.getByRole("button", { name: "Pick element", exact: true });
 	await pick.click();
@@ -134,8 +132,13 @@ async function addAnnotations(page: ReviewPage, terminal: Readonly<Terminal>, ar
 	};
 	await publishPin(preview.getByText(originalContext, { exact: true }), "Text pin");
 	await publishPin(preview.getByRole("separator"), "Rule pin");
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(initialText);
+	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
 	await closeReview(page);
+}
 
+async function addAnnotation(page: ReviewPage, terminal: Readonly<Terminal>, args: string): Promise<void> {
 	const closed = await run(page, terminal, `/artefacts-review annotate ${args}`);
 	await expect(page.getByRole("heading", { name: "Whole-document annotations" })).toBeVisible();
 	await expect(page.getByRole("button", { name: "Save private draft" })).toHaveCount(0);
@@ -201,14 +204,21 @@ function afterRestart(
 	test.describe(`Private review in ${tuiMode} Pi`, () => {
 		const review: { scratch?: DisposableTempDir; args?: string } = {};
 
-		test.beforeAll("Save a private draft, pins and an annotation before switching branches", async ({ browser }) => {
-			review.scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-terminal-"));
-			await using page = await browser.newPage();
-			await using terminal = launchPi(tuiMode, review.scratch.path, "initial");
-			review.args = await saveDraft(page, terminal);
-			await addAnnotations(page, terminal, review.args);
-			await switchBranchAndQuit(terminal);
-		});
+		test.beforeAll(
+			"Edit a viewer draft in the command and add a separate annotation before switching branches",
+			async ({ browser }) => {
+				review.scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-terminal-"));
+				await using page = await browser.newPage();
+				await using terminal = launchPi(tuiMode, review.scratch.path, "initial");
+				const args = await terminal.reply("ready");
+				assert.ok(typeof args === "string");
+				review.args = args;
+				await addPins(page, terminal);
+				await saveDraft(page, terminal, args);
+				await addAnnotation(page, terminal, args);
+				await switchBranchAndQuit(terminal);
+			},
+		);
 
 		test.afterAll(async () => {
 			await review.scratch?.remove();

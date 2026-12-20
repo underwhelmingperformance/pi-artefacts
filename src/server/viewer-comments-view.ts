@@ -24,7 +24,28 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 <form id="comment-form" method="post" autocomplete="off">
 <label id="comment-label" for="whole-artefact-comment">Whole-artefact comment</label>
 <textarea id="whole-artefact-comment" rows="4" maxlength="16384" required disabled spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" writingsuggestions="false"></textarea>
+<div id="draft-feedback">
+<p id="draft-status" role="status"></p>
+<button type="button" id="find-earlier-draft" hidden>Find earlier draft</button>
+<div id="earlier-draft" role="region" aria-labelledby="earlier-draft-title" tabindex="-1" hidden>
+<strong id="earlier-draft-title">Earlier private draft</strong>
+<p id="earlier-target"></p>
+<blockquote dir="auto"></blockquote>
+<button type="button" id="copy-earlier-draft">Copy draft here</button>
+<button type="button" id="dismiss-earlier-draft">Dismiss earlier draft</button>
+</div>
+<div id="draft-conflict" hidden>
+<p id="local-target"></p>
+<strong>Saved draft</strong>
+<p id="saved-target"></p>
+<blockquote dir="auto"></blockquote>
+<button type="button" id="use-saved">Use saved draft</button>
+<button type="button" id="keep-edits">Keep my edits</button>
+</div>
+<button type="button" id="retry-draft" hidden>Retry draft</button>
+</div>
 <button type="submit" id="add-comment" disabled>Add comment</button>
+<button type="button" id="discard-draft" hidden>Discard draft</button>
 <button type="button" id="new-submission" hidden>Use a new submission</button>
 <button type="button" id="refresh-comments" hidden>Refresh comments</button>
 </form>

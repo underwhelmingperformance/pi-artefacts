@@ -1,11 +1,18 @@
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
-import type { ViewerCommentInput } from "../protocol/viewer-comments.ts";
+import type {
+	ViewerCommentInput,
+	ViewerDraftInput,
+	ViewerDraftTarget,
+	ViewerEarlierDraftInput,
+} from "../protocol/viewer-comments.ts";
 import { showSource } from "./source-view.ts";
 import { ViewerActions } from "./viewer-actions.ts";
 import { createViewerAddSubmission } from "./viewer-add-submission.ts";
-import { decodeCommentReply, record } from "./viewer-comment-reply.ts";
+import { ViewerAutosave } from "./viewer-autosave.ts";
+import { decodeCommentReply, decodeDraftReply, decodeEarlierDraftReply, record } from "./viewer-comment-reply.ts";
 import type { CommentPage, SelectedReply } from "./viewer-comment-reply.ts";
 import { data, element } from "./viewer-dom.ts";
+import type { DraftContent } from "./viewer-draft.ts";
 import { createViewerEarlierPins } from "./viewer-earlier-pins.ts";
 import { createElementPicker } from "./viewer-element-picker.ts";
 import type { FrameInput, Placement, RestoreFocus } from "./viewer-element-picker.ts";
@@ -14,6 +21,7 @@ import { ViewerPinPages } from "./viewer-pin-pages.ts";
 import type { SelectedText } from "./viewer-quote.ts";
 
 type Request = ViewerCommentInput<string, string, string, SelectedText>;
+type WireRequest = Request | ViewerDraftInput<string, string, SelectedText> | ViewerEarlierDraftInput;
 type SelectedRequest = Exclude<Request, { readonly action: "earlier" | "place" | "original" }>;
 type Authority =
 	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
@@ -31,6 +39,13 @@ function selectionFields(selection: Selection) {
 	return selection.point ? { pin: selection.point } : {};
 }
 
+const earlierDraftMessages = {
+	loading: "Looking for an earlier private draft…",
+	empty: "No earlier private draft found.",
+	failed: "Could not check for an earlier private draft. Try again.",
+	found: "Earlier private draft found. Review the text and target before copying.",
+};
+
 const composerLabels = {
 	document: ["Whole artefact", "Whole-artefact comment"],
 	element: ["Element pin", "Element comment"],
@@ -38,7 +53,10 @@ const composerLabels = {
 	quote: ["Selected text", "Text comment"],
 } as const;
 
-type PairingOrigin = { readonly kind: "review" } | { readonly kind: "pick"; readonly view: number };
+type PairingOrigin =
+	| { readonly kind: "review" }
+	| { readonly kind: "quote"; readonly quote: SelectedText }
+	| { readonly kind: "pick"; readonly view: number };
 interface FocusSnapshot {
 	readonly active: EventTarget | null;
 	readonly epoch: number;
@@ -63,14 +81,20 @@ async function encodeQuote({ start, end, exact }: SelectedText): Promise<string>
 	return JSON.stringify({ start, end, digest });
 }
 
-async function encodeRequest(input: Request): Promise<ViewerCommentInput<string, string, string, string>> {
-	if (input.action !== "add" || input.quote === undefined) {
+async function encodeRequest(
+	input: WireRequest,
+): Promise<
+	| ViewerCommentInput<string, string, string, string>
+	| ViewerDraftInput<string, string, string>
+	| ViewerEarlierDraftInput
+> {
+	if ((input.action !== "add" && input.action !== "save-draft") || input.quote === undefined) {
 		return input;
 	}
 	return { ...input, quote: await encodeQuote(input.quote) };
 }
 
-async function request(endpoint: string, input: Request, signal: Readonly<AbortSignal>): Promise<unknown> {
+async function request(endpoint: string, input: WireRequest, signal: Readonly<AbortSignal>): Promise<unknown> {
 	try {
 		const fields = new URLSearchParams();
 		for (const [key, value] of Object.entries(await encodeRequest(input))) {
@@ -169,6 +193,7 @@ function reviewComments() {
 			actions.clearSelection();
 			if (selection.kind === "element") {
 				selection = { kind: "lost" };
+				drafts.edit();
 			}
 		},
 		syncControls,
@@ -177,8 +202,13 @@ function reviewComments() {
 			if (actions.current || submission.attempt || authority.kind === "changed" || authority.kind === "uncertain") {
 				return;
 			}
-			clearPairingPick();
 			selection = { kind: "quote", quote };
+			if (authority.page) {
+				resetPairingOrigin();
+				drafts.edit();
+			} else {
+				pairingOrigin = { kind: "quote", quote };
+			}
 			composer.hidden = false;
 			notice.textContent = "";
 			syncControls();
@@ -202,6 +232,270 @@ function reviewComments() {
 		recovery: data(review, "recovery"),
 		commentLimit: text.maxLength,
 		isPin: (pin): pin is ElementPinPoint => picker?.validPoint(pin) === true,
+	});
+
+	const discard = element("#discard-draft", HTMLButtonElement);
+	const retryDraft = element("#retry-draft", HTMLButtonElement);
+	const draftStatus = element("#draft-status", HTMLElement);
+	const findEarlier = element("#find-earlier-draft", HTMLButtonElement);
+	const earlierDraft = element("#earlier-draft", HTMLElement);
+	const earlierText = element("#earlier-draft blockquote", HTMLElement);
+	const earlierTarget = element("#earlier-target", HTMLElement);
+	const copyEarlier = element("#copy-earlier-draft", HTMLButtonElement);
+	const dismissEarlier = element("#dismiss-earlier-draft", HTMLButtonElement);
+	const conflict = element("#draft-conflict", HTMLElement);
+	const localTarget = element("#local-target", HTMLElement);
+	const savedText = element("#draft-conflict blockquote", HTMLElement);
+	const savedTarget = element("#saved-target", HTMLElement);
+	const useSaved = element("#use-saved", HTMLButtonElement);
+	const keepEdits = element("#keep-edits", HTMLButtonElement);
+	const rejectedDraft = document.createTextNode("This comment was not accepted. Check the text and try again.");
+
+	function draftContent(): DraftContent {
+		const userComment = text.value;
+		if (selection.kind === "quote") {
+			return { userComment, target: { kind: "quote", ...selection.quote } };
+		}
+		if (selection.kind === "element") {
+			return { userComment, target: { kind: "pin", point: selection.point } };
+		}
+		return { userComment, target: { kind: selection.kind } };
+	}
+
+	const drafts = new ViewerAutosave({
+		request: async (input, signal) => {
+			const decode = input.action === "earlier-draft" ? decodeEarlierDraftReply : decodeDraftReply;
+			return decode(
+				await request(endpoint, input, signal),
+				(point) => picker?.validPoint(point) === true,
+				text.maxLength,
+			);
+		},
+		schedule: (task) => {
+			const timer = globalThis.setTimeout(task, 350);
+			return () => {
+				globalThis.clearTimeout(timer);
+			};
+		},
+		content: draftContent,
+		restore: ({ userComment, target: anchor }) => {
+			if (text.value !== userComment) {
+				text.value = userComment;
+			}
+			if (userComment !== "") {
+				composer.hidden = false;
+			}
+			if (anchor.kind === "quote") {
+				const { end, exact } = anchor;
+				selection = { kind: "quote", quote: { start: anchor.start, end, exact } };
+			} else if (anchor.kind === "pin") {
+				selection = { kind: "element", point: anchor.point };
+			} else {
+				selection = { kind: anchor.kind };
+			}
+		},
+		update: syncControls,
+		refuse: (reason) => {
+			if (reason === "invalid") {
+				notice.replaceChildren(rejectedDraft);
+				return;
+			}
+			actions.cancel()?.abort();
+			if (reason === "unavailable") {
+				endExpiredReview();
+			} else {
+				endChangedBinding();
+			}
+			syncControls();
+		},
+	});
+
+	function describeTarget(anchor: ViewerDraftTarget) {
+		switch (anchor.kind) {
+			case "quote": {
+				return `Text at offsets ${anchor.start} to ${anchor.end} · ${anchor.exact}`;
+			}
+			case "pin": {
+				const { position } = anchor.point;
+				return picker
+					? `Target ${picker.ordinal(anchor.point)} · ${picker.label(anchor.point)} · x ${position.x}, y ${position.y}`
+					: "Element pin";
+			}
+			case "document": {
+				return "Whole artefact";
+			}
+			case "lost": {
+				return "Target unavailable";
+			}
+			default: {
+				return anchor satisfies never;
+			}
+		}
+	}
+
+	function draftMessage() {
+		const { unsaved } = drafts;
+		if (!submission.attempt && unsaved !== "none") {
+			return unsaved === "conflict"
+				? "Your edit conflicts with the saved draft. Pair again to compare them before reloading."
+				: "This edit may only be in this tab. Pair again to check it before reloading.";
+		}
+		if (drafts.status === "moved") {
+			return "Choose whether to copy your previous edit to this conversation point.";
+		}
+		if (drafts.status === "temporary") {
+			return "Draft stays in this tab until you reload. Pi cannot reopen this conversation point.";
+		}
+		if (drafts.status === "loading") {
+			return "Checking for a private draft…";
+		}
+		if (drafts.status === "failed") {
+			return "Could not load the private draft. Retry before editing.";
+		}
+		const { editor } = drafts;
+		if (!editor) {
+			return "";
+		}
+		if (drafts.earlier.kind !== "idle") {
+			return earlierDraftMessages[drafts.earlier.kind];
+		}
+		const { state } = editor;
+		switch (state.kind) {
+			case "clean": {
+				return editor.saved ? "Draft saved privately." : "";
+			}
+			case "dirty": {
+				if (editor.content.userComment === "") {
+					return editor.saved ? "The saved draft remains until you choose Discard draft." : "";
+				}
+				if (editor.content.target.kind === "lost") {
+					return "Choose a target to save your edits.";
+				}
+				return "Unsaved edits";
+			}
+			case "saving": {
+				return state.change.action === "save-draft" ? "Saving privately…" : "Discarding draft…";
+			}
+			case "uncertain": {
+				return "Could not confirm the draft change. Retry to check it.";
+			}
+			case "conflict": {
+				return state.saved.userComment === editor.content.userComment && editor.content.target.kind === "quote"
+					? "Choose the selected text or the saved target for this draft."
+					: "Choose which draft to keep.";
+			}
+			default: {
+				return state satisfies never;
+			}
+		}
+	}
+
+	function syncDraft() {
+		const { editor } = drafts;
+		const state = editor?.state;
+		if (state?.kind === "clean") {
+			rejectedDraft.remove();
+		}
+		const message = draftMessage();
+		if (draftStatus.textContent !== message) {
+			draftStatus.textContent = message;
+		}
+		const { moved } = drafts;
+		conflict.hidden = !moved && state?.kind !== "conflict";
+		if (moved) {
+			composer.hidden = false;
+			localTarget.textContent = "Edit from the previous conversation point";
+			savedTarget.textContent = moved.userComment ? describeTarget(moved.target) : "No draft here";
+			savedText.textContent = moved.userComment;
+			useSaved.textContent = moved.userComment ? "Use this point’s draft" : "Clear my editor";
+			keepEdits.textContent = "Copy to this point";
+		} else if (state?.kind === "conflict") {
+			const { userComment, target: anchor } = state.saved;
+			localTarget.textContent = `Your edit · ${describeTarget(draftContent().target)}`;
+			savedTarget.textContent =
+				userComment === "" ? "No draft is saved. Check Comments before adding this text." : describeTarget(anchor);
+			savedText.textContent = userComment;
+			useSaved.textContent = userComment === "" ? "Clear my editor" : "Use saved draft";
+			keepEdits.textContent =
+				userComment === text.value && selection.kind === "quote" ? "Use selected text" : "Keep my edits";
+		} else {
+			localTarget.textContent = "";
+			savedText.textContent = "";
+			savedTarget.textContent = "";
+		}
+		const locked = busy(authority.kind !== "paired" || submission.attempt !== undefined);
+		const { earlier } = drafts;
+		const found = earlier.kind === "found";
+		const disabled = locked || picker?.picking() === true;
+		findEarlier.hidden = found || !drafts.canFindEarlier;
+		findEarlier.disabled = disabled || earlier.kind === "loading";
+		earlierDraft.hidden = !found;
+		earlierText.textContent = found ? earlier.content.userComment : "";
+		earlierTarget.textContent = found ? describeTarget(earlier.content.target) : "";
+		copyEarlier.disabled = disabled || !found;
+		dismissEarlier.disabled = disabled || !found;
+		useSaved.disabled = locked;
+		keepEdits.disabled = locked;
+		if (drafts.status === "failed") {
+			composer.hidden = false;
+		}
+		retryDraft.hidden = state?.kind !== "uncertain" && drafts.status !== "failed";
+		retryDraft.disabled = locked;
+		discard.hidden = editor === undefined || (!editor.saved && !text.value) || submission.attempt !== undefined;
+		discard.disabled = locked || state?.kind === "conflict" || state?.kind === "saving" || state?.kind === "uncertain";
+	}
+
+	async function showEarlierDraft() {
+		const origin = focusOrigin();
+		const visit = pickWindowEpoch;
+		await drafts.findEarlier();
+		if (visit === pickWindowEpoch && document.hasFocus() && unchanged(origin)) {
+			(drafts.earlier.kind === "found" ? earlierDraft : findEarlier).focus();
+		}
+	}
+
+	findEarlier.addEventListener("click", (event) => {
+		if (event.isTrusted && !findEarlier.disabled) {
+			void showEarlierDraft();
+		}
+	});
+	copyEarlier.addEventListener("click", (event) => {
+		if (!event.isTrusted || copyEarlier.disabled) {
+			return;
+		}
+		void drafts.copyEarlier();
+		text.focus();
+	});
+	dismissEarlier.addEventListener("click", () => {
+		drafts.dismissEarlier();
+		findEarlier.focus();
+	});
+	text.addEventListener("input", () => {
+		drafts.edit();
+	});
+
+	function resolveDraft(choice: "saved" | "local") {
+		picker?.stop();
+		drafts.resolve(choice);
+		text.focus();
+	}
+
+	useSaved.addEventListener("click", () => {
+		resolveDraft("saved");
+	});
+	keepEdits.addEventListener("click", () => {
+		resolveDraft("local");
+	});
+	discard.addEventListener("click", () => {
+		picker?.stop();
+		void drafts.flush("discard");
+	});
+	retryDraft.addEventListener("click", () => {
+		const state = drafts.editor?.state;
+		if (state?.kind === "uncertain" && state.change.action === "discard-draft") {
+			picker?.stop();
+		}
+		void drafts.retry();
 	});
 
 	function syncLocate(locate: Readonly<Pick<HTMLButtonElement, "toggleAttribute">>) {
@@ -280,7 +574,17 @@ function reviewComments() {
 	const retryAdd = "A previous submission may have saved. Retry Add comment to check the same submission.";
 	const pickPaired = "Review paired. Choose Pick element in Preview to select a target.";
 
-	function clearPairingPick() {
+	function loadDraft(capability: string) {
+		if (pairingOrigin.kind === "quote") {
+			const selected = pairingOrigin;
+			resetPairingOrigin();
+			void drafts.open(capability, selected);
+			return;
+		}
+		void drafts.open(capability);
+	}
+
+	function resetPairingOrigin() {
 		pairingOrigin = { kind: "review" };
 		if (notice.textContent === pickPaired) {
 			notice.textContent = "";
@@ -320,15 +624,24 @@ function reviewComments() {
 		const pendingAdd = submission.attempt;
 		const recovery = submission.state.kind;
 		syncComposerTarget(pendingAdd);
+		syncDraft();
+		const draftState = drafts.editor?.state;
+		const draftPending =
+			authority.kind === "paired" &&
+			!pendingAdd &&
+			drafts.status !== "temporary" &&
+			(!draftState || (draftState.kind === "saving" && draftState.change.action === "discard-draft"));
 		const closing = actions.current?.action === "close";
 		syncPairing();
-		open.disabled = authority.kind === "changed";
+		open.disabled = authority.kind === "changed" || actions.savingDraft || draftPending;
 		text.disabled = authority.page === undefined && authority.kind !== "changed" && text.value.length === 0;
 		const picking = picker?.picking() === true;
-		text.readOnly =
-			authority.page === undefined || actions.current !== undefined || picking || pendingAdd !== undefined;
+		text.readOnly = authority.kind !== "paired" || busy() || picking || pendingAdd !== undefined || draftPending;
 		add.disabled = busy(
-			authority.page === undefined ||
+			authority.kind !== "paired" ||
+				draftPending ||
+				(!pendingAdd && draftState?.kind === "conflict") ||
+				(draftState?.kind === "uncertain" && draftState.change.action === "discard-draft") ||
 				picking ||
 				recovery === "refresh" ||
 				recovery === "unverifiable" ||
@@ -338,14 +651,20 @@ function reviewComments() {
 		const pinsSuspended = closing || authority.kind === "uncertain";
 		if (picker) {
 			if (pairingOrigin.kind === "pick" && pairingOrigin.view !== picker.viewEpoch()) {
-				clearPairingPick();
+				resetPairingOrigin();
 			}
 			picker.setReview(pinsSuspended ? undefined : authority.page?.capability);
-			picker.enableQuote(!busy(pinsSuspended || picking || pendingAdd !== undefined || authority.kind === "changed"));
+			picker.enableQuote(
+				!busy(draftPending || pinsSuspended || picking || pendingAdd !== undefined || authority.kind === "changed"),
+			);
 			if (picker.button) {
 				picker.button.hidden = !picker.visible();
 				picker.button.disabled = busy(
-					pinsSuspended || !picker.available() || pendingAdd !== undefined || authority.kind === "changed",
+					draftPending ||
+						pinsSuspended ||
+						!picker.available() ||
+						pendingAdd !== undefined ||
+						authority.kind === "changed",
 				);
 			}
 			for (const locate of details.querySelectorAll<HTMLButtonElement>("button[data-locate-quote]")) {
@@ -486,7 +805,8 @@ function reviewComments() {
 	};
 
 	function clearReview(restoreFocus: RestoreFocus = true) {
-		clearPairingPick();
+		drafts.stop();
+		resetPairingOrigin();
 		pairingFlow.clear();
 		authority = { kind: "unpaired" };
 		submission.resetReview();
@@ -650,6 +970,7 @@ function reviewComments() {
 					return undefined;
 				}
 				selection = { kind: "element", point: check.point };
+				drafts.edit();
 				composer.hidden = false;
 				notice.textContent = "";
 				return text;
@@ -662,7 +983,7 @@ function reviewComments() {
 			return;
 		}
 		if (authority.page) {
-			clearPairingPick();
+			resetPairingOrigin();
 			if (picker.picking()) {
 				picker.stop(true);
 				syncControls();
@@ -677,11 +998,12 @@ function reviewComments() {
 		}
 	});
 	open.addEventListener("click", () => {
-		clearPairingPick();
+		resetPairingOrigin();
 		picker?.stop();
 		actions.clearSelection();
-		if (!submission.attempt) {
+		if (!submission.attempt && (authority.page || text.value === "")) {
 			selection = { kind: "document" };
+			drafts.edit();
 		}
 		syncControls();
 		composer.hidden = false;
@@ -707,6 +1029,9 @@ function reviewComments() {
 		void act({ action: "pair", ...fields }, (result) => {
 			if (result?.kind === "page" && pairingFlow.admit()) {
 				showPage(result);
+				if (!submission.attempt) {
+					loadDraft(result.capability);
+				}
 				if (
 					!submission.attempt &&
 					picker?.visible() === true &&
@@ -724,7 +1049,7 @@ function reviewComments() {
 				return endExpiredReview();
 			}
 			if (outcome === "invalid") {
-				clearPairingPick();
+				resetPairingOrigin();
 				notice.textContent = `This pairing is no longer valid. Choose ${openLabel} to pair again.`;
 				return composer.hidden === false ? open : summary;
 			}
@@ -754,21 +1079,64 @@ function reviewComments() {
 		if (!pendingAdd && selection.point && picker?.canSubmit() !== true) {
 			return;
 		}
+		void submitComment(authority.page);
+	});
+
+	async function saveBefore(action: "save-before-add" | "save-before-close") {
+		const previous = actions.current;
+		const controller = new AbortController();
+		if (!actions.begin(action, controller)) {
+			return false;
+		}
+		previous?.handle.abort();
+		syncControls();
+		await drafts.flush();
+		return actions.finish(controller) !== undefined;
+	}
+
+	async function submitComment(page: CommentPage) {
+		if (!submission.attempt && drafts.status !== "temporary") {
+			const snapshot = focusOrigin();
+			if (!(await saveBefore("save-before-add"))) {
+				return;
+			}
+			syncControls();
+			if (
+				authority.kind !== "paired" ||
+				authority.page !== page ||
+				actions.current ||
+				drafts.editor?.state.kind !== "clean" ||
+				!drafts.editor.saved ||
+				(selection.point && picker?.canSubmit() !== true)
+			) {
+				if (unchanged(snapshot)) {
+					text.focus();
+				}
+				return;
+			}
+		}
+		const state = drafts.editor?.state;
 		const fields = submission.begin({
-			operation: authority.page.operation,
-			revision: authority.page.revision,
+			operation: page.operation,
+			revision: page.revision,
+			...(state?.kind === "clean" ? { draftRevision: state.revision } : {}),
 			comment: text.value,
 			...selectionFields(selection),
 		});
 		if (!fields) {
 			return;
 		}
-		void act({ action: "add", capability: authority.page.capability, ...fields }, (result) => {
+		drafts.stop();
+		void act({ action: "add", capability: page.capability, ...fields }, (result) => {
 			const outcome = submission.finish(result);
 			if ("hadTarget" in outcome && outcome.hadTarget && selection.kind === "document") {
 				selection = { kind: "lost" };
+				drafts.edit();
 			}
 			const { kind } = outcome;
+			if (kind === "invalid" || kind === "stale") {
+				void drafts.open(page.capability, "recover");
+			}
 			switch (kind) {
 				case "saved": {
 					if (result?.kind !== "page") {
@@ -779,6 +1147,7 @@ function reviewComments() {
 					}
 					showPage(result);
 					text.value = "";
+					void drafts.open(result.capability, "added");
 					notice.textContent = "Comment added locally";
 					return text;
 				}
@@ -810,7 +1179,7 @@ function reviewComments() {
 				}
 			}
 		});
-	});
+	}
 	newSubmission.addEventListener("click", () => {
 		if (!authority.page || actions.current) {
 			return;
@@ -822,6 +1191,7 @@ function reviewComments() {
 		if (next.hadTarget && selection.kind === "document") {
 			selection = { kind: "lost" };
 		}
+		void drafts.open(authority.page.capability, "recover");
 		notice.textContent = "Refresh comments before adding the text with a new submission.";
 		syncControls();
 		refresh.focus();
@@ -857,6 +1227,24 @@ function reviewComments() {
 		details.open = false;
 	}
 	close.addEventListener("click", () => {
+		void closeReview();
+	});
+
+	async function closeReview() {
+		if (
+			actions.current?.action !== "save-before-close" &&
+			!submission.attempt &&
+			authority.kind === "paired" &&
+			drafts.editor &&
+			(drafts.editor.state.kind === "dirty" ||
+				drafts.editor.state.kind === "saving" ||
+				drafts.editor.state.kind === "uncertain")
+		) {
+			if (!(await saveBefore("save-before-close"))) {
+				return;
+			}
+			syncControls();
+		}
 		if (actions.current?.action === "prepare") {
 			actions.cancel()?.abort();
 			hideReview();
@@ -869,7 +1257,8 @@ function reviewComments() {
 		if (actions.current?.action === "close" || !fields) {
 			return;
 		}
-		clearPairingPick();
+		resetPairingOrigin();
+		drafts.stop();
 		notice.textContent = "Closing review…";
 		void act(fields, (result) => {
 			if (result?.kind === "error" && result.reason === "unavailable") {
@@ -888,7 +1277,7 @@ function reviewComments() {
 			notice.textContent = withReloadWarning(`Review closed.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`);
 			return open;
 		});
-	});
+	}
 	dismiss.addEventListener("click", () => {
 		if (actions.current?.action !== "close" && authority.kind !== "uncertain") {
 			return;

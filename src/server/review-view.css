@@ -21,6 +21,26 @@
 	font: inherit;
 }
 
+#draft-status {
+	@apply my-2 text-[0.875rem];
+}
+
+#draft-status:empty {
+	@apply hidden;
+}
+
+#earlier-draft,
+#draft-conflict {
+	@apply mb-3 rounded-[0.5rem] border border-solid border-divider bg-subtle p-3;
+}
+
+#draft-feedback blockquote,
+#earlier-target,
+#local-target,
+#saved-target {
+	@apply mx-0 my-2 max-h-[10rem] overflow-auto whitespace-pre-wrap wrap-anywhere;
+}
+
 #earlier-pins {
 	@apply mt-3;
 }

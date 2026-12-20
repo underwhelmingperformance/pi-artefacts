@@ -247,10 +247,11 @@ export class ViewerAutosave {
 		}
 		const previous = this.#previous === "recover" ? undefined : this.#previous;
 		const changed = previous !== undefined && previous.owner !== reply.owner;
+		const unverified = this.#previous === "recover" && reply.kind === "temporary-draft";
 		const prior = changed ? undefined : previous;
 		const local = this.#controls.content();
 		if (
-			changed &&
+			(changed || unverified) &&
 			local.userComment &&
 			(mode === "recover" || !(previous instanceof DraftEditor) || previous.state.kind !== "clean")
 		) {

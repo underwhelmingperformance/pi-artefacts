@@ -143,12 +143,23 @@ interface ViewerOfferRequest {
 	readonly drained: ViewerCompletion<void>;
 }
 
+type PairedRequestKind = "draft" | "comments";
+
 interface WaitingPairedRequest {
 	readonly ready: ViewerCompletion<void>;
 	readonly drained: Readonly<PromiseWithResolvers<void>>;
 }
 
 const timeoutMs = 2 * 60_000;
+
+function isDraftRequest(input: AdmittedInput): input is ViewerDraftInput | ViewerEarlierDraftInput {
+	return (
+		input.action === "draft" ||
+		input.action === "earlier-draft" ||
+		input.action === "save-draft" ||
+		input.action === "discard-draft"
+	);
+}
 
 function draftTarget(input: Extract<Input, { readonly action: "add" | "save-draft" }>): DraftTarget {
 	if (input.quote !== undefined) {
@@ -314,7 +325,8 @@ class PairedViewerComments {
 	#admission: ViewerCommentAdmission | undefined;
 	#confirmation: ViewerPairingConfirmation | undefined;
 	#activeRequest: Promise<void> | undefined;
-	#waitingRequest: WaitingPairedRequest | undefined;
+	// Autosave and the foreground action can both follow a reply before its native work drains.
+	readonly #waitingRequests = new Map<PairedRequestKind, WaitingPairedRequest>();
 	#activeEarlier: Promise<void> | undefined;
 	#operation: IssuedOperation | undefined;
 	#previous: IssuedOperation | undefined;
@@ -537,7 +549,7 @@ class PairedViewerComments {
 	}
 
 	#hasRequests(): boolean {
-		return this.#activeRequest !== undefined || this.#waitingRequest !== undefined || this.#activeEarlier !== undefined;
+		return this.#activeRequest !== undefined || this.#waitingRequests.size > 0 || this.#activeEarlier !== undefined;
 	}
 
 	#available(): boolean {
@@ -646,7 +658,16 @@ class PairedViewerComments {
 	}
 
 	#pairedDrains(): readonly (Promise<void> | undefined)[] {
-		return [this.#activeRequest, this.#waitingRequest?.drained.promise, this.#activeEarlier];
+		return [
+			this.#activeRequest,
+			...this.#waitingRequests.values().map(({ drained }) => drained.promise),
+			this.#activeEarlier,
+		];
+	}
+
+	#removeWaiting(kind: PairedRequestKind): void {
+		this.#waitingRequests.get(kind)?.drained.resolve();
+		this.#waitingRequests.delete(kind);
 	}
 
 	#canStart(ticket: string): boolean {
@@ -811,7 +832,7 @@ class PairedViewerComments {
 	): Promise<void> {
 		const delivery = AbortSignal.any([scope.signal, admission.signal, exchange.disconnected]);
 		let paired: AbortController | undefined = undefined;
-		let waiting: WaitingPairedRequest | undefined = undefined;
+		let waiting: PairedRequestKind | undefined = undefined;
 		let completed: PromiseWithResolvers<void> | undefined = undefined;
 		try {
 			delivery.throwIfAborted();
@@ -888,17 +909,18 @@ class PairedViewerComments {
 				}
 				return;
 			}
-			if (this.#waitingRequest !== undefined) {
+			const kind = isDraftRequest(input) ? "draft" : "comments";
+			if (this.#waitingRequests.has(kind)) {
 				await exchange.respond(conflict, signal);
 				return;
 			}
-			if (this.#activeRequest !== undefined) {
-				waiting = { ready: new ViewerCompletion<void>(), drained: Promise.withResolvers<void>() };
-				this.#waitingRequest = waiting;
-				await waiting.ready.wait(signal);
+			if (this.#activeRequest !== undefined || this.#waitingRequests.size > 0) {
+				const ready = new ViewerCompletion<void>();
+				waiting = kind;
+				this.#waitingRequests.set(kind, { ready, drained: Promise.withResolvers<void>() });
+				await ready.wait(signal);
 				authority.requireCurrent();
-				this.#waitingRequest = undefined;
-				waiting.drained.resolve();
+				this.#removeWaiting(kind);
 				waiting = undefined;
 			}
 			completed = Promise.withResolvers<void>();
@@ -915,13 +937,14 @@ class PairedViewerComments {
 			await exchange.respond(changed ? bindingChanged : unavailable, paired?.signal);
 		} finally {
 			if (waiting !== undefined) {
-				this.#waitingRequest = undefined;
-				waiting.drained.resolve();
+				this.#removeWaiting(waiting);
 			}
 			if (completed !== undefined) {
 				this.#activeRequest = undefined;
 				completed.resolve();
-				this.#waitingRequest?.ready.resolve();
+			}
+			if (this.#activeRequest === undefined) {
+				this.#waitingRequests.values().next().value?.ready.resolve();
 			}
 		}
 	}
@@ -962,12 +985,7 @@ class PairedViewerComments {
 		input: Exclude<AdmittedInput, { readonly action: "close" | "earlier" | "place" | "original" }>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
-		if (
-			input.action === "draft" ||
-			input.action === "earlier-draft" ||
-			input.action === "save-draft" ||
-			input.action === "discard-draft"
-		) {
+		if (isDraftRequest(input)) {
 			await this.#draft(exchange, session, input, authority);
 			return;
 		}

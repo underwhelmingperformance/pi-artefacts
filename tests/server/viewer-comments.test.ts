@@ -3439,6 +3439,79 @@ describe("viewer comments", () => {
 		});
 	});
 
+	it.each([
+		{ first: "save", second: "check" },
+		{ first: "check", second: "save" },
+	] as const)(
+		"admits an autosave and a pick check while a Comments read drains, with $first first",
+		async ({ first, second }) => {
+			const barrier = nativeReferenceCloseBarrier();
+			await withReferenceStore(
+				async (root) => {
+					const { version } = await seedReferenceVersion(root);
+					const session = nativeReviewSession(root, version.ref);
+					const review = await loopbackReview(session);
+					try {
+						await review.exchange({ action: "prepare" });
+						await review.exchange({ action: "start", ticket });
+						assert.equal(await review.confirm(), true);
+						await review.exchange({ action: "pair", ticket });
+						const read = review.post({ action: "read", capability }, barrier.arm);
+						await Promise.race([
+							barrier.entered,
+							read.settled.then(() => assert.fail("Comments finished before the retention lock closed")),
+						]);
+						await expect(read.reply).resolves.toStrictEqual({
+							status: 200,
+							body: { kind: "page", capability, operation, revision: 0, comments: [] },
+						});
+
+						const comment = "Use the newly selected target";
+						const requests = {
+							save: { action: "save-draft", capability, operation: nextOperation, revision: "0", comment },
+							check: { action: "check", capability },
+						};
+						const order: string[] = [];
+						const post = (kind: keyof typeof requests) =>
+							review.post(requests[kind], () => {
+								order.push(kind);
+							});
+						const firstRequest = post(first);
+						const firstReply = await firstRequest.replyDuringAdmission();
+						const secondRequest = post(second);
+						const secondReply = await secondRequest.replyDuringAdmission();
+						const excessSave = await review.post(requests.save).replyDuringAdmission();
+						const excessCheck = await review.post(requests.check).replyDuringAdmission();
+						barrier.release();
+
+						const replies = await Promise.all([firstRequest.reply, secondRequest.reply]);
+						const conflict = { status: 409, body: { kind: "error", reason: "conflict" } };
+						const draft = { status: "saved", revision: 1, userComment: comment, target: { kind: "document" } };
+						const expected = {
+							save: {
+								status: 200,
+								body: { kind: "draft", owner: session.viewerDraftSelection.owner, operation: nextOperation, draft },
+							},
+							check: { status: 200, body: { kind: "checked" } },
+						};
+						expect({ firstReply, secondReply, excessSave, excessCheck, order, replies }).toStrictEqual({
+							firstReply: undefined,
+							secondReply: undefined,
+							excessSave: conflict,
+							excessCheck: conflict,
+							order: [first, second],
+							replies: [expected[first], expected[second]],
+						});
+					} finally {
+						barrier.release();
+						await review.close();
+					}
+				},
+				{ locks: barrier.locks },
+			);
+		},
+	);
+
 	it("saves selected Add while a replied Earlier drains and overlapping Earlier is refused on native loopback", async () => {
 		const barrier = nativeReferenceCloseBarrier();
 		const { locks } = barrier;

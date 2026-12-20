@@ -10,11 +10,13 @@ import pMap from "p-map";
 
 import {
 	closeReview,
+	isCommentAction,
 	isEarlierRead,
 	launchReviewTerminal,
 	openPreview,
 	pairPreview,
 	publishLaterPreview,
+	routeNextComment,
 } from "./private-review-fixture.ts";
 
 const smoke = { tag: "@smoke" };
@@ -87,22 +89,19 @@ function earlierPinPage(comment: string) {
 	};
 }
 
-async function failNextContinue(page: Readonly<Pick<Page, "route">>, failure: "read" | "disconnect"): Promise<void> {
-	await page.route(
-		"**/comments",
-		async (route) => {
-			const request = route.request();
-			expect(new URLSearchParams(request.postData() ?? "").get("action")).toBe("pair");
-			const continued = await route.fetch();
-			expect(continued.ok()).toBe(true);
-			if (failure === "disconnect") {
-				await route.abort();
-				return;
-			}
-			await route.fulfill({ status: 503, json: { kind: "error", reason: "unverified" } });
-		},
-		{ times: 1 },
-	);
+async function failNextContinue(
+	page: Readonly<Pick<Page, "route" | "unroute">>,
+	failure: "read" | "disconnect",
+): Promise<void> {
+	await routeNextComment(page, "pair", async (route) => {
+		const continued = await route.fetch();
+		expect(continued.ok()).toBe(true);
+		if (failure === "disconnect") {
+			await route.abort();
+			return;
+		}
+		await route.fulfill({ status: 503, json: { kind: "error", reason: "unverified" } });
+	});
 }
 
 async function holdFrameGeometry(page: Readonly<Pick<Page, "addInitScript">>): Promise<void> {
@@ -532,11 +531,15 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const pick = page.getByRole("button", { name: "Pick element", exact: true });
 			const items = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
 			const status = page.locator("#comment-status");
-			const expectAdd = async (text: string, code: number) => {
+			const expectAdd = async (text: string, code: 200 | 400) => {
 				const completed = page.waitForResponse((response) => {
 					const fields = new URLSearchParams(response.request().postData() ?? "");
-					return fields.get("action") === "add" && fields.get("comment") === text;
+					const action = code === 400 ? "save-draft" : "add";
+					return isCommentAction(response.request(), action) && fields.get("comment") === text;
 				});
+				if (code === 400) {
+					await editor.fill(text);
+				}
 				await add.focus();
 				await page.keyboard.press("Enter");
 				const response = await completed;
@@ -563,7 +566,6 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(add).toBeEnabled();
 			expect(earlierRequests, "pairing must not fetch history").toBe(0);
 			await expect(earlier).toHaveJSProperty("open", false);
-			await editor.fill("\t");
 			await expectAdd("\t", 400);
 			await expect(items).toHaveCount(0);
 			await editor.fill("Before opening Earlier.");
@@ -581,7 +583,6 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await pick.click();
 			await expect(pick).toHaveAttribute("aria-pressed", "false");
 			await expect(add).toBeEnabled();
-			await editor.fill("\t");
 			await expectAdd("\t", 400);
 			await expect(items).toHaveText(["Before opening Earlier."]);
 			const draft = "Keep this route step-free.";
@@ -620,9 +621,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const add = page.getByRole("button", { name: "Add comment", exact: true });
 		const openComments = async () => {
 			const [refreshed] = await Promise.all([
-				page.waitForResponse(
-					(response) => new URLSearchParams(response.request().postData() ?? "").get("action") === "read",
-				),
+				page.waitForResponse((response) => isCommentAction(response.request(), "read")),
 				comments.press("Enter"),
 			]);
 			expect(refreshed.status(), "selected refresh on Comments open").toBe(200);
@@ -686,9 +685,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await expect(editor).toBeEditable();
 				await editor.fill(draft);
 				const [saved] = await Promise.all([
-					page.waitForResponse(
-						(response) => new URLSearchParams(response.request().postData() ?? "").get("action") === "add",
-					),
+					page.waitForResponse((response) => isCommentAction(response.request(), "add")),
 					add.click(),
 				]);
 				expect(saved.status()).toBe(200);
@@ -1069,9 +1066,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await addElementPin(page, preview.contentFrame(), "Harbour walking routes", selectedNote);
 				const summary = page.locator("#comments > summary");
 				await Promise.all([
-					page.waitForResponse(
-						(response) => new URLSearchParams(response.request().postData() ?? "").get("action") === "read",
-					),
+					page.waitForResponse((response) => isCommentAction(response.request(), "read")),
 					summary.click(),
 				]);
 				await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
@@ -1443,22 +1438,23 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(pinEditor).toHaveValue(draft);
 		await expect(pinEditor).toHaveAccessibleDescription(/choose Pick element again/u);
 
-		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+		const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
+		await whole.click();
 		await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+		await expect(pinEditor).toHaveValue(draft);
+		await expect(pinEditor).toHaveJSProperty("readOnly", true);
+		await expect(page.getByRole("button", { name: "Add comment" })).toBeDisabled();
+		await pairPreview(page, terminal);
+		await expect(pinEditor).toHaveAccessibleDescription(/First target/u);
+		await whole.click();
 		const composer = page.getByRole("region", { name: "Whole artefact" });
 		await expect(composer).toBeVisible();
 		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
 		const add = composer.getByRole("button", { name: "Add comment" });
-		await expect(editor).toHaveValue(draft);
-		await expect(editor).toHaveJSProperty("readOnly", true);
-		await expect(add).toBeDisabled();
-		await pairPreview(page, terminal);
 		await expect(editor).toBeEditable();
 		await expect(editor).toHaveValue(draft);
 		await expect(add).toBeEnabled();
-		const submitted = page.waitForRequest(
-			(request) => request.url().endsWith("/comments") && request.method() === "POST",
-		);
+		const submitted = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
 		const request = await submitted;
 		const body = new URLSearchParams(request.postData() ?? "");
@@ -1542,16 +1538,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(first).toBeFocused();
 		const requested = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		await page.route(
-			"**/comments",
-			async (route) => {
-				expect(new URLSearchParams(route.request().postData() ?? "").get("action")).toBe("read");
-				requested.resolve();
-				await release.promise;
-				await route.continue();
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "read", async (route) => {
+			requested.resolve();
+			await release.promise;
+			await route.continue();
+		});
 		try {
 			await page.getByText("Comments", { exact: true }).click();
 			await requested.promise;
@@ -1760,32 +1751,27 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await addPin("Offscreen pin", far);
 		const requested = Promise.withResolvers<void>();
 		const releaseRead = Promise.withResolvers<void>();
-		await page.route(
-			"**/comments",
-			async (route) => {
-				expect(new URLSearchParams(route.request().postData() ?? "").get("action")).toBe("read");
-				const response = await route.fetch();
-				expect(response.ok()).toBe(true);
-				const result: unknown = await response.json();
-				assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
-				expect(result.comments).toStrictEqual(["Offscreen pin", "Newest pin", "Middle pin", "Located pin"]);
-				const { pins } = result;
-				assert.ok(Array.isArray(pins));
-				const reordered = [2, 1, 3].map((former, index) => {
-					const pin: unknown = pins[former];
-					assert.ok(typeof pin === "object" && pin !== null && "index" in pin && pin.index === former);
-					pin.index = index;
-					return pin;
-				});
-				requested.resolve();
-				await releaseRead.promise;
-				await route.fulfill({
-					response,
-					json: { ...result, comments: ["Middle pin", "Newest pin", "Located pin"], pins: reordered },
-				});
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "read", async (route) => {
+			const response = await route.fetch();
+			expect(response.ok()).toBe(true);
+			const result: unknown = await response.json();
+			assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
+			expect(result.comments).toStrictEqual(["Offscreen pin", "Newest pin", "Middle pin", "Located pin"]);
+			const { pins } = result;
+			assert.ok(Array.isArray(pins));
+			const reordered = [2, 1, 3].map((former, index) => {
+				const pin: unknown = pins[former];
+				assert.ok(typeof pin === "object" && pin !== null && "index" in pin && pin.index === former);
+				pin.index = index;
+				return pin;
+			});
+			requested.resolve();
+			await releaseRead.promise;
+			await route.fulfill({
+				response,
+				json: { ...result, comments: ["Middle pin", "Newest pin", "Located pin"], pins: reordered },
+			});
+		});
 		const summary = page.getByText("Comments", { exact: true });
 		const locate = page.getByRole("listitem").filter({ hasText: "Located pin" }).getByRole("button");
 		const marker = page.getByRole("button", { name: /^Show 3 overlapping pin comments/u });
@@ -1897,35 +1883,30 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const requested = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const entry = await page.locator("#submitted-annotations li").first().elementHandle();
-			await page.route(
-				"**/comments",
-				async (route) => {
-					expect(new URLSearchParams(route.request().postData() ?? "").get("action")).toBe("read");
-					const response = await route.fetch();
-					expect(response.ok()).toBe(true);
-					requested.resolve();
-					await release.promise;
-					if (change === "remove" || change === "remove-focused") {
-						const result: unknown = await response.json();
-						assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
-						assert.ok(Array.isArray(result.comments));
-						expect(result.comments).toStrictEqual(["An unrelated pin", "Retain this comment's marker focus"]);
-						assert.ok(Array.isArray(result.pins) && result.pins.length === 2);
-						const index = change === "remove" ? 1 : 0;
-						const retained: unknown = result.pins[index];
-						assert.ok(
-							typeof retained === "object" && retained !== null && "index" in retained && retained.index === index,
-						);
-						await route.fulfill({
-							response,
-							json: { ...result, comments: [result.comments[index]], pins: [{ ...retained, index: 0 }] },
-						});
-					} else {
-						await route.fulfill({ response });
-					}
-				},
-				{ times: 1 },
-			);
+			await routeNextComment(page, "read", async (route) => {
+				const response = await route.fetch();
+				expect(response.ok()).toBe(true);
+				requested.resolve();
+				await release.promise;
+				if (change === "remove" || change === "remove-focused") {
+					const result: unknown = await response.json();
+					assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
+					assert.ok(Array.isArray(result.comments));
+					expect(result.comments).toStrictEqual(["An unrelated pin", "Retain this comment's marker focus"]);
+					assert.ok(Array.isArray(result.pins) && result.pins.length === 2);
+					const index = change === "remove" ? 1 : 0;
+					const retained: unknown = result.pins[index];
+					assert.ok(
+						typeof retained === "object" && retained !== null && "index" in retained && retained.index === index,
+					);
+					await route.fulfill({
+						response,
+						json: { ...result, comments: [result.comments[index]], pins: [{ ...retained, index: 0 }] },
+					});
+				} else {
+					await route.fulfill({ response });
+				}
+			});
 			await summary.press("Enter");
 			try {
 				await requested.promise;
@@ -1997,31 +1978,26 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const checkRead = async (keepFocus: boolean, changeWatch = false) => {
 			const requested = Promise.withResolvers<void>();
 			const releaseRead = Promise.withResolvers<void>();
-			await page.route(
-				"**/comments",
-				async (route) => {
-					expect(new URLSearchParams(route.request().postData() ?? "").get("action")).toBe("read");
-					const response = await route.fetch();
-					expect(response.ok()).toBe(true);
-					requested.resolve();
-					await releaseRead.promise;
-					if (changeWatch) {
-						const result: unknown = await response.json();
-						assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
-						expect(result.comments).toStrictEqual(["Another annotation", "Locate this annotation"]);
-						assert.ok(Array.isArray(result.pins) && result.pins.length === 2);
-						const retained: unknown = result.pins[1];
-						assert.ok(typeof retained === "object" && retained !== null && "index" in retained && retained.index === 1);
-						await route.fulfill({
-							response,
-							json: { ...result, comments: ["Locate this annotation"], pins: [{ ...retained, index: 0 }] },
-						});
-					} else {
-						await route.fulfill({ response });
-					}
-				},
-				{ times: 1 },
-			);
+			await routeNextComment(page, "read", async (route) => {
+				const response = await route.fetch();
+				expect(response.ok()).toBe(true);
+				requested.resolve();
+				await releaseRead.promise;
+				if (changeWatch) {
+					const result: unknown = await response.json();
+					assert.ok(typeof result === "object" && result !== null && "comments" in result && "pins" in result);
+					expect(result.comments).toStrictEqual(["Another annotation", "Locate this annotation"]);
+					assert.ok(Array.isArray(result.pins) && result.pins.length === 2);
+					const retained: unknown = result.pins[1];
+					assert.ok(typeof retained === "object" && retained !== null && "index" in retained && retained.index === 1);
+					await route.fulfill({
+						response,
+						json: { ...result, comments: ["Locate this annotation"], pins: [{ ...retained, index: 0 }] },
+					});
+				} else {
+					await route.fulfill({ response });
+				}
+			});
 			await summary.press("Enter");
 			const original = await locate.elementHandle();
 			let locateWatch = "";
@@ -2225,16 +2201,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const leaveDuringCheck = async (interact: () => Promise<void>) => {
 			const requested = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			await page.route(
-				"**/comments",
-				async (route) => {
-					expect(new URLSearchParams(route.request().postData() ?? "").get("action")).toBe("check");
-					requested.resolve();
-					await release.promise;
-					await route.continue();
-				},
-				{ times: 1 },
-			);
+			await routeNextComment(page, "check", async (route) => {
+				requested.resolve();
+				await release.promise;
+				await route.continue();
+			});
 			try {
 				await interact();
 				await requested.promise;
@@ -2313,22 +2284,17 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			}
 			const held = Promise.withResolvers<unknown>();
 			const release = Promise.withResolvers<void>();
-			await page.route(
-				"**/comments",
-				async (route) => {
-					try {
-						expect(new URLSearchParams(route.request().postData() ?? "").get("action")).toBe("check");
-						const response = await route.fetch();
-						held.resolve(await response.json());
-						await release.promise;
-						await route.fulfill({ response });
-					} catch (error) {
-						held.reject(error);
-						throw error;
-					}
-				},
-				{ times: 1 },
-			);
+			await routeNextComment(page, "check", async (route) => {
+				try {
+					const response = await route.fetch();
+					held.resolve(await response.json());
+					await release.promise;
+					await route.fulfill({ response });
+				} catch (error) {
+					held.reject(error);
+					throw error;
+				}
+			});
 			const origin: { element?: JSHandle<Element | null> } = {};
 			try {
 				await (next === "start picking" ? pick.press("Enter") : page.keyboard.press("Enter"));
@@ -2491,7 +2457,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const teardown = reason === "unavailable" ? "review expiry" : "binding change";
 		test(`recovers ${focused} focus on ${teardown} in ${tuiMode} Pi`, async ({ page }) => {
 			await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-pin-expiry-"));
-			await using terminal = launchPi(tuiMode, scratch.path, "initial");
+			await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
 			assert.ok(typeof (await terminal.reply("ready")) === "string");
 			await openPreview(page, terminal);
 			const pick = page.getByRole("button", { name: "Pick element", exact: true });
@@ -2499,39 +2465,36 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await pairPreview(page, terminal);
 			await pick.click();
 			const frame = page.getByTitle("Limited source-derived preview", { exact: true });
-			await expect(frame.contentFrame().getByRole("heading", { name: "Demo report" })).toBeFocused();
+			await expect(frame.contentFrame().getByRole("heading", { name: "Harbour walking routes" })).toBeFocused();
 			await page.keyboard.press("Enter");
 			const editor = page.getByRole("textbox", { name: "Element comment" });
 			await editor.fill("Pin before expiry");
 			await page.getByRole("button", { name: "Add comment" }).click();
 			await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+			await expect(editor).toBeEditable();
 			const requested = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			await page.route(
-				"**/comments",
-				async (route) => {
-					const read = new URLSearchParams(route.request().postData() ?? "");
-					expect(read.get("action")).toBe("read");
-					requested.resolve();
-					await release.promise;
+			await routeNextComment(page, "read", async (route) => {
+				const read = new URLSearchParams(route.request().postData() ?? "");
+				expect(read.get("action")).toBe("read");
+				requested.resolve();
+				await release.promise;
+				if (reason === "binding-changed") {
+					await publishLaterPreview(terminal, 2);
+				} else {
 					const close = new URLSearchParams(read);
 					close.set("action", "close");
 					const closed = await route.fetch({ postData: close.toString() });
 					expect(await closed.json()).toStrictEqual({ kind: "closed" });
-					if (reason === "binding-changed") {
-						await route.fulfill({ status: 409, json: { kind: "error", reason } });
-						return;
-					}
-					const response = await route.fetch();
-					expect(await response.json()).toStrictEqual({ kind: "error", reason: "unavailable" });
-					await route.fulfill({ response });
-				},
-				{ times: 1 },
-			);
+				}
+				const response = await route.fetch();
+				expect(await response.json()).toStrictEqual({ kind: "error", reason });
+				await route.fulfill({ response });
+			});
 			const summary = page.getByText("Comments", { exact: true });
-			const marker = page.getByRole("button", { name: /^Show comment on Demo report/u });
+			const marker = page.getByRole("button", { name: /^Show comment on Harbour walking routes/u });
 			const source = page.getByRole("button", { name: "Exact source", exact: true });
-			const locate = page.getByRole("button", { name: "Locate Demo report", exact: true });
+			const locate = page.getByRole("button", { name: "Locate Harbour walking routes", exact: true });
 			const control = { marker, Locate: locate, "shell control": source }[focused];
 			try {
 				await summary.press("Enter");
@@ -2672,19 +2635,15 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await select();
 		const addBody = Promise.withResolvers<string>();
 		const release = Promise.withResolvers<void>();
-		await page.route(
-			"**/comments",
-			async (route) => {
-				const body = route.request().postData() ?? "";
-				expect(new URLSearchParams(body).get("action")).toBe("add");
-				const response = await route.fetch();
-				expect(response.ok()).toBe(true);
-				addBody.resolve(body);
-				await release.promise;
-				await route.abort();
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "add", async (route) => {
+			const body = route.request().postData() ?? "";
+			expect(new URLSearchParams(body).get("action")).toBe("add");
+			const response = await route.fetch();
+			expect(response.ok()).toBe(true);
+			addBody.resolve(body);
+			await release.promise;
+			await route.abort();
+		});
 		try {
 			await add.click();
 			await addBody.promise;
@@ -2693,9 +2652,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			release.resolve();
 		}
 		await expect(status).toContainText("Retry Add comment to check the same submission.");
-		const replay = page.waitForRequest(
-			(request) => new URLSearchParams(request.postData() ?? "").get("action") === "add",
-		);
+		const replay = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
 		const replayed = await replay;
 		expect(replayed.postData()).toBe(await addBody.promise);
@@ -2762,7 +2719,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await page.keyboard.press("Enter");
 		await expect(page.getByRole("region", { name: "Element pin" })).toContainText("Q1");
 		await page.getByRole("textbox", { name: "Element comment" }).fill("Visible part of Q1");
-		const add = page.waitForRequest((request) => new URLSearchParams(request.postData() ?? "").get("action") === "add");
+		const add = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await page.getByRole("button", { name: "Add comment" }).click();
 		const request = await add;
 		const pin: unknown = JSON.parse(new URLSearchParams(request.postData() ?? "").get("pin") ?? "null");
@@ -3103,7 +3060,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				const appliedRevision = Number(await root.getAttribute("data-applied-revision"));
 				const authorityRequests: string[] = [];
 				page.on("request", (request) => {
-					if (new URLSearchParams(request.postData() ?? "").get("action") === "check") {
+					if (isCommentAction(request, "check")) {
 						authorityRequests.push("check");
 					}
 				});
@@ -4312,19 +4269,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		});
 		const requested = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		await page.route(
-			"**/comments",
-			async (route) => {
-				const action = new URLSearchParams(route.request().postData() ?? "").get("action");
-				if (action !== "check") {
-					requested.reject(new Error(`Expected check; received ${action}`));
-				}
-				requested.resolve();
-				await release.promise;
-				await route.continue();
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "check", async (route) => {
+			requested.resolve();
+			await release.promise;
+			await route.continue();
+		});
 		const composer = page.getByRole("region", { name: "Element pin" });
 		try {
 			await page.keyboard.press("Enter");
@@ -4396,7 +4345,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const editor = page.getByRole("textbox", { name: "Element comment" });
 		await expect(editor).toBeFocused();
 		await editor.fill("Inside the visible cell");
-		const add = page.waitForRequest((request) => new URLSearchParams(request.postData() ?? "").get("action") === "add");
+		const add = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await page.getByRole("button", { name: "Add comment" }).click();
 		const request = await add;
 		const pin: unknown = JSON.parse(new URLSearchParams(request.postData() ?? "").get("pin") ?? "null");
@@ -4681,7 +4630,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(locate).toBeFocused();
 		await page.setViewportSize({ width: 540, height: 520 });
 		await checkLocate();
+		await expect(pick).toBeEnabled();
 		await pick.focus();
+		await expect(pick).toBeFocused();
 		await clipPoint();
 		await expect(pick).toBeFocused();
 		await closeReview(page);
@@ -4953,16 +4904,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 		const requested = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		await page.route(
-			"**/comments",
-			async (route) => {
-				expect(new URLSearchParams(route.request().postData() ?? "").get("action")).toBe("pair");
-				requested.resolve();
-				await release.promise;
-				await route.continue();
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "pair", async (route) => {
+			requested.resolve();
+			await release.promise;
+			await route.continue();
+		});
 		const showPreview = page.getByRole("button", { name: "Limited source-derived preview", exact: true });
 		try {
 			await pairPreview(page, terminal);
@@ -5010,8 +4956,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const locate = item.getByRole("button", { name: "Locate Demo report" });
 		await expect(locate).toBeFocused();
 		const bodies: (string | null)[] = [];
-		await page.route(
-			"**/comments",
+		await routeNextComment(
+			page,
+			"close",
 			async (route) => {
 				const body = route.request().postData();
 				expect(new URLSearchParams(body ?? "").get("action")).toBe("close");
@@ -5022,7 +4969,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				}
 				await route.abort();
 			},
-			{ times: 2 },
+			2,
 		);
 		const close = page.getByRole("button", { name: "Close review" });
 		const status = page.locator("#comment-status");
@@ -5153,21 +5100,16 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await preview.getByText("End of long paragraph", { exact: true }).tap();
 			await expect(composer).toContainText("Long paragraph");
 			await text.fill("A note near the end of the long paragraph");
-			await page.route(
-				"**/comments",
-				async (route) => {
-					const response = await route.fetch();
-					expect(response.ok()).toBe(true);
-					await route.abort();
-				},
-				{ times: 1 },
-			);
-			const first = page.waitForRequest(
-				(request) => request.url().endsWith("/comments") && request.method() === "POST",
-			);
+			await routeNextComment(page, "add", async (route) => {
+				const response = await route.fetch();
+				expect(response.ok()).toBe(true);
+				await route.abort();
+			});
+			const first = page.waitForRequest((request) => isCommentAction(request, "add"));
 			await add.click();
 			const firstRequest = await first;
 			const initialBody = new URLSearchParams(firstRequest.postData() ?? "");
+			expect(initialBody.get("draftRevision")).toMatch(/^[1-9]\d*$/u);
 			const point: unknown = JSON.parse(initialBody.get("pin") ?? "null");
 			assert.ok(typeof point === "object" && point !== null && "position" in point);
 			const { position } = point;
@@ -5186,9 +5128,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await pairPreview(page, terminal);
 			await expect(composer).toContainText("Long paragraph");
 			await expect(text).toHaveValue("A note near the end of the long paragraph");
-			const replay = page.waitForRequest(
-				(request) => request.url().endsWith("/comments") && request.method() === "POST",
-			);
+			const replay = page.waitForRequest((request) => isCommentAction(request, "add"));
 			await add.click();
 			const replayRequest = await replay;
 			const replayBody = new URLSearchParams(replayRequest.postData() ?? "");
@@ -5318,17 +5258,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(editor).toHaveValue(draft);
 		const held = Promise.withResolvers<string>();
 		const release = Promise.withResolvers<void>();
-		await page.route(
-			"**/comments",
-			async (route) => {
-				held.resolve(route.request().postData() ?? "");
-				await release.promise;
-				const response = await route.fetch();
-				expect(response.ok()).toBe(true);
-				await route.abort();
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "add", async (route) => {
+			held.resolve(route.request().postData() ?? "");
+			await release.promise;
+			const response = await route.fetch();
+			expect(response.ok()).toBe(true);
+			await route.abort();
+		});
 		try {
 			await add.click();
 			const original = new URLSearchParams(await held.promise);
@@ -5345,7 +5281,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		}
 		await expect(page.locator("#comment-status")).toContainText("Retry Add comment");
 		expect.soft(await pick.isEnabled()).toBe(false);
-		const replay = page.waitForRequest((request) => request.url().endsWith("/comments") && request.method() === "POST");
+		const replay = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
 		const request = await replay;
 		expect(request.postData()).toBe(await held.promise);
@@ -5408,15 +5344,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(submitted).toBeHidden();
 		const requested = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
-		await page.route(
-			"**/comments",
-			async (route) => {
-				requested.resolve();
-				await proceed.promise;
-				await route.continue();
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "prepare", async (route) => {
+			requested.resolve();
+			await proceed.promise;
+			await route.continue();
+		});
 		await comment.focus();
 		await page.keyboard.press("Enter");
 		await requested.promise;
@@ -5430,10 +5362,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(page.locator("#pairing-help")).toBeVisible();
 		await expect(source).toBeFocused();
 		const continueReview = page.getByRole("button", { name: "Continue review", exact: true });
-		await page.route(
-			"**/comments",
-			(route) => route.fulfill({ status: 409, json: { kind: "error", reason: "conflict" } }),
-			{ times: 1 },
+		await routeNextComment(page, "pair", (route) =>
+			route.fulfill({ status: 409, json: { kind: "error", reason: "conflict" } }),
 		);
 		await continueReview.click();
 		await expect(page.locator("#comment-status")).toHaveText("Could not continue review. Retry Continue review.");
@@ -5453,31 +5383,22 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
 		await editor.fill(commentText);
 		const add = composer.getByRole("button", { name: "Add comment" });
-		await page.route(
-			"**/comments",
-			(route) =>
-				route.fulfill({
-					status: 409,
-					json: { kind: "error", reason: "stale" },
-				}),
-			{ times: 1 },
+		await routeNextComment(page, "add", (route) =>
+			route.fulfill({
+				status: 409,
+				json: { kind: "error", reason: "stale" },
+			}),
 		);
 		await add.click();
 		await expect(add).toBeDisabled();
 		await composer.getByRole("button", { name: "Refresh comments" }).click();
 		await expect(editor).toHaveValue(commentText);
-		const submission = page.waitForRequest(
-			(request) => request.url().endsWith("/comments") && request.method() === "POST",
-		);
-		await page.route(
-			"**/comments",
-			async (route) => {
-				const response = await route.fetch();
-				expect(response.ok()).toBe(true);
-				await route.abort();
-			},
-			{ times: 1 },
-		);
+		const submission = page.waitForRequest((request) => isCommentAction(request, "add"));
+		await routeNextComment(page, "add", async (route) => {
+			const response = await route.fetch();
+			expect(response.ok()).toBe(true);
+			await route.abort();
+		});
 		await add.click();
 		const firstSubmission = await submission;
 		await expect(page.locator("#comment-status")).toContainText("Retry Add comment to check the same submission.");
@@ -5509,10 +5430,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		};
 		await restoreAfterReload();
 		await restoreAfterReload();
-		const replay = page.waitForRequest((request) => request.url().endsWith("/comments") && request.method() === "POST");
+		const replay = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
 		const retriedSubmission = await replay;
 		const originalFields = new URLSearchParams(firstSubmission.postData() ?? "");
+		expect(originalFields.get("draftRevision")).toMatch(/^[1-9]\d*$/u);
 		const retriedFields = new URLSearchParams(retriedSubmission.postData() ?? "");
 		expect(retriedFields.get("capability")).not.toBe(originalFields.get("capability"));
 		originalFields.delete("capability");
@@ -5569,19 +5491,15 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await comment.click();
 		const unsaved = "Keep this text after review ends";
 		await editor.fill(unsaved);
-		await page.route(
-			"**/comments",
-			async (route) => {
-				const original = new URLSearchParams(route.request().postData() ?? "");
-				const capability = original.get("capability");
-				assert.ok(capability !== null);
-				const body = new URLSearchParams({ action: "close", capability }).toString();
-				const closed = await route.fetch({ postData: body });
-				assert.ok(closed.ok());
-				await route.fulfill({ status: 404, json: { kind: "error", reason: "unavailable" } });
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "add", async (route) => {
+			const original = new URLSearchParams(route.request().postData() ?? "");
+			const capability = original.get("capability");
+			assert.ok(capability !== null);
+			const body = new URLSearchParams({ action: "close", capability }).toString();
+			const closed = await route.fetch({ postData: body });
+			assert.ok(closed.ok());
+			await route.fulfill({ status: 404, json: { kind: "error", reason: "unavailable" } });
+		});
 		await add.click();
 		const warning = page.getByRole("status").filter({ hasText: "A previous submission may have saved." });
 		await expect(warning).toBeVisible();
@@ -5676,15 +5594,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(second.locator("#pairing-code")).toHaveText(offeredCode ?? "");
 		await pairPreview(second, terminal);
 		await expect(second.getByRole("textbox", { name: "Whole-artefact comment" })).toBeEditable();
-		await second.route("**/comments", (route) => route.abort(), { times: 1 });
+		await routeNextComment(second, "read", (route) => route.abort());
 		const comments = second.getByText("Comments", { exact: true });
 		const status = second.locator("#comment-status");
 		await comments.click();
 		await expect(status).toHaveText("Could not read comments. Try again.");
 		await comments.click();
-		const read = second.waitForResponse(
-			(response) => new URLSearchParams(response.request().postData() ?? "").get("action") === "read",
-		);
+		const read = second.waitForResponse((response) => isCommentAction(response.request(), "read"));
 		await comments.click();
 		const response = await read;
 		expect(response.ok()).toBe(true);
@@ -5740,10 +5656,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await starting.promise;
 			const close = page.getByRole("button", { name: "Close review" });
 			await expect(close).toBeEnabled();
-			const cancelled = page.waitForEvent(
-				"requestfailed",
-				(request) => new URLSearchParams(request.postData() ?? "").get("action") === "start",
-			);
+			const cancelled = page.waitForEvent("requestfailed", (request) => isCommentAction(request, "start"));
 			await close.click();
 			await cancelled;
 			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
@@ -5760,26 +5673,31 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
 		const add = composer.getByRole("button", { name: "Add comment" });
 		const status = page.locator("#comment-status");
-		await editor.fill("\t");
-		const firstAdd = page.waitForRequest(
-			(request) => request.url().endsWith("/comments") && request.method() === "POST",
-		);
-		await page.route(
-			"**/comments",
+		await editor.fill("This Add will be refused");
+		const firstAdd = page.waitForRequest((request) => isCommentAction(request, "add"));
+		let lost = false;
+		await routeNextComment(
+			page,
+			"add",
 			async (route) => {
-				const refused = await route.fetch();
+				const fields = new URLSearchParams(route.request().postData() ?? "");
+				fields.set("comment", "\t");
+				const refused = await route.fetch({ postData: fields.toString() });
 				expect(refused.status()).toBe(400);
+				if (lost) {
+					await route.fulfill({ response: refused });
+					return;
+				}
+				lost = true;
 				await route.abort();
 			},
-			{ times: 1 },
+			2,
 		);
 		await add.click();
 		await expect(status).toHaveText(
 			"Could not verify that the comment was added. Retry Add comment to check the same submission. This tab cannot recover the submission after a reload.",
 		);
-		const retryAdd = page.waitForRequest(
-			(request) => request.url().endsWith("/comments") && request.method() === "POST",
-		);
+		const retryAdd = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
 		const retried = await retryAdd;
 		const original = await firstAdd;
@@ -5797,18 +5715,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await toolbar.getByRole("button", { name: "Comment", exact: true }).click();
 		await pairPreview(page, terminal);
 		await editor.fill("Keep this text on the original version");
-		await page.route(
-			"**/comments",
-			async (route) => {
-				const fields = new URLSearchParams(route.request().postData() ?? "");
-				const capability = fields.get("capability");
-				assert.ok(capability !== null);
-				const closed = await route.fetch({ postData: new URLSearchParams({ action: "close", capability }).toString() });
-				expect(closed.ok()).toBe(true);
-				await route.fulfill({ status: 409, json: { kind: "error", reason: "binding-changed" } });
-			},
-			{ times: 1 },
-		);
+		await routeNextComment(page, "add", async (route) => {
+			const fields = new URLSearchParams(route.request().postData() ?? "");
+			const capability = fields.get("capability");
+			assert.ok(capability !== null);
+			const closed = await route.fetch({ postData: new URLSearchParams({ action: "close", capability }).toString() });
+			expect(closed.ok()).toBe(true);
+			await route.fulfill({ status: 409, json: { kind: "error", reason: "binding-changed" } });
+		});
 		await add.click();
 		await expect(status).toHaveText(
 			"The binding changed. Reopen the artefact from Pi to review the current version. A previous submission may have saved on this version. This tab cannot recover the submission after a reload.",
