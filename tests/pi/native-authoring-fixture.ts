@@ -11,6 +11,7 @@ import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
 import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
@@ -54,6 +55,7 @@ export async function fixture(
 	const host = await nativeHost({
 		mode: "json",
 		...runtime,
+		create: { loadLibraries: loadFixtureLibraries, ...runtime.create },
 		composition,
 		extensionTools: true,
 		register: (pi, lifecycle, paths) => {

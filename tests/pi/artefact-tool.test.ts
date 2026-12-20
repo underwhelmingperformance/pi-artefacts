@@ -53,6 +53,7 @@ import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import type { StoreRootOptions } from "../../src/storage/store-root.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { blockedDraftClose, observeCreates } from "../storage/binding-create-fixtures.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { artefactToolFixture, loadSdkPublicExport } from "./artefact-tool-fixture.ts";
@@ -196,6 +197,7 @@ async function fixture(
 		const state: { root?: StoreRoot } = {};
 		const lifecycle = registerPiAuthoringLifecycle(pi, {
 			...lifecycleOptions,
+			createOptions: { loadLibraries: loadFixtureLibraries, ...lifecycleOptions.createOptions },
 			composition: {
 				...lifecycleOptions.composition,
 				...(options.staticPreview === undefined ? {} : { staticPreview: options.staticPreview }),

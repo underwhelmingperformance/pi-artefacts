@@ -29,6 +29,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { VersionEnvelopeError } from "../../src/storage/version-envelopes.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 import { captureTerminal } from "./interactive-terminal-fixture.ts";
@@ -39,6 +40,7 @@ const hosts: Host[] = [];
 async function host(options: Parameters<typeof authoringRuntimeFixture>[0] = {}) {
 	const fixture = await authoringRuntimeFixture({
 		persistent: true,
+		create: { loadLibraries: loadFixtureLibraries },
 		register: (pi, lifecycle) =>
 			registerPiAuthoringLifecycle(pi, {
 				...lifecycle,
@@ -75,6 +77,7 @@ async function nativeHost({
 			}
 			return registerNativePiAuthoring(pi, {
 				...options,
+				createOptions: { loadLibraries: loadFixtureLibraries },
 				getAgentDir: () => paths.agentDir,
 				composition: { nativeReview: { pointIo } },
 			});

@@ -67,6 +67,7 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["tests/browser/private-review-form-terminal.ts", reviewForm],
 	["tests/browser/private-review-form-fixture.ts", formSpecs],
 	["tests/browser/private-review-command-terminal.ts", [reviewCommand]],
+	["tests/service/fixture-libraries.ts", reviewForm],
 ]);
 
 const draftSpecs = [...editingSpecs, ...reviewSessions];
@@ -246,7 +247,7 @@ export function browserRuns(browser: Suite, diff: string): BrowserRuns {
 	const changedTests = new Set(
 		diff
 			.split("\0")
-			.filter((path) => path.startsWith("tests/browser/"))
+			.filter((path) => path.startsWith("tests/"))
 			.flatMap((path) => browserSpecs.get(path) ?? [path]),
 	);
 	const smoke = browser.filter((spec) => formSpecs.includes(spec) && !changedTests.has(spec));

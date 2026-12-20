@@ -10,6 +10,7 @@ import { nativeViewerStart } from "../../src/pi/native-viewer-review.ts";
 import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import { standaloneWorkspaceId } from "../../src/pi/standalone-workspace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { runReviewTerminal } from "./private-review-terminal.ts";
 
 await runReviewTerminal((pi, { handoff, agentDir, writeDiagnostic }) => {
@@ -19,6 +20,7 @@ await runReviewTerminal((pi, { handoff, agentDir, writeDiagnostic }) => {
 	});
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: standaloneWorkspaceId,
+		createOptions: { loadLibraries: loadFixtureLibraries },
 		openStore: () => StoreRoot.open(join(agentDir, "artefacts")),
 		onDiagnostic: (error) => {
 			writeDiagnostic(error.message);

@@ -269,6 +269,15 @@ describe("staged checks", () => {
 				packed: false,
 			},
 		},
+		{
+			change: "the library fixture for Pi and the private review form",
+			diff: "M\0tests/service/fixture-libraries.ts\0",
+			expected: {
+				tests: ["tests/service/fixture-libraries.ts"],
+				browser: [...formSpecs, "tests/browser/private-review-lifecycle.spec.ts"],
+				packed: false,
+			},
+		},
 		...formSpecs.map((spec) => ({
 			change: spec,
 			diff: `A\0${spec}\0`,
@@ -849,11 +858,11 @@ describe("staged browser runs", () => {
 			diff: "M\0src/server/review-view.css\0M\0tests/browser/private-review-terminal.ts\0",
 			expected: { smoke: [], full: reviewSpecs },
 		},
-		{
-			change: "the form terminal",
-			diff: "M\0tests/browser/private-review-form-terminal.ts\0",
+		...["tests/browser/private-review-form-terminal.ts", "tests/service/fixture-libraries.ts"].map((change) => ({
+			change,
+			diff: `M\0${change}\0`,
 			expected: { smoke: [], full: [...formSpecs, sessionSpecs[0]] },
-		},
+		})),
 		{
 			change: "the browser harness",
 			diff: "M\0tests/harness/browser-setup.ts\0",

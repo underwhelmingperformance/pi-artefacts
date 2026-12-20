@@ -36,6 +36,7 @@ import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { probeRuntimeLease } from "../../src/storage/runtime-lease.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
 
 const hosts: Awaited<ReturnType<typeof authoringRuntimeFixture>>[] = [];
@@ -84,6 +85,7 @@ async function fixture(
 ) {
 	const roots: StoreRoot[] = [];
 	const host = await authoringRuntimeFixture({
+		create: { loadLibraries: loadFixtureLibraries },
 		...(onDiagnostic === undefined ? {} : { onDiagnostic }),
 		register: (pi, lifecycle, paths) =>
 			registerNativePiAuthoring(pi, {
