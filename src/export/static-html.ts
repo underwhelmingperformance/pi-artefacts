@@ -6,9 +6,11 @@ import type { DefaultTreeAdapterMap, DefaultTreeAdapterTypes } from "parse5";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { ReadSnapshot } from "../api/types.ts";
+import type { OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
 import { normaliseFilePath } from "../domain/file-path.ts";
 import { ReviewText } from "../domain/review-text.ts";
 import { staticInlineStyle } from "./inline-style.ts";
+import { OriginalQuoteHighlight } from "./original-quote-highlight.ts";
 import { staticPng } from "./png.ts";
 import { REVIEW_PLACEHOLDER, RenditionTargets } from "./rendition-targets.ts";
 import type { RenditionTarget } from "./rendition-targets.ts";
@@ -86,6 +88,7 @@ const WARNINGS = {
 	other: "Unsupported elements are reduced to text and supported child content.",
 } as const;
 const BASE_STYLE = `:root{color-scheme:light dark}body{font:1rem/1.6 system-ui,sans-serif;max-width:72rem;margin:auto;padding:1.5rem min(1.5rem,3%);overflow-wrap:anywhere}img{max-width:100%;height:auto}figure{margin-inline:0}table{border-collapse:collapse;display:block;overflow:auto;overflow-wrap:normal}th,td{border:1px solid;padding:.4rem min(.7rem,2vw)}pre{overflow:auto;padding:1rem min(1rem,2%);background:#8882}blockquote{border-inline-start:3px solid;padding-inline-start:1rem}aside{border:1px solid;padding:1rem;margin-block:1rem}`;
+const QUOTE_STYLE = "mark[data-original-quote]{background-color:Highlight;color:HighlightText;scroll-margin:2rem}";
 const STATIC_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">`;
 const SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${STATIC_POLICY}<title></title><style>${BASE_STYLE}</style></head><body></body></html>`;
 
@@ -208,7 +211,12 @@ export interface ReviewContent {
 
 type RenderedHtml = ReviewContent & { readonly document: StaticHtmlDocument };
 
-function reviewText(document: ReadonlyDeep<DefaultTreeAdapterTypes.Document>): string {
+type ReviewMode = "review" | { readonly originalPin: string } | { readonly originalQuote: OriginalQuoteAnchor };
+
+function reviewText(
+	document: ReadonlyDeep<DefaultTreeAdapterTypes.Document>,
+	highlight?: OriginalQuoteHighlight,
+): string {
 	const text = new ReviewText();
 	const root = document.childNodes.find((node) => "tagName" in node);
 	const body = root?.childNodes.find((node) => "tagName" in node && node.tagName === "body");
@@ -218,7 +226,8 @@ function reviewText(document: ReadonlyDeep<DefaultTreeAdapterTypes.Document>): s
 
 	function visit(node: ReadonlyDeep<Node>): void {
 		if ("value" in node && node.value !== "") {
-			text.append(node.value);
+			const range = text.append(node.value);
+			highlight?.mark(node, range);
 			return;
 		}
 		if (!("tagName" in node) || node.tagName === "script" || node.tagName === "style") {
@@ -239,7 +248,7 @@ function reviewText(document: ReadonlyDeep<DefaultTreeAdapterTypes.Document>): s
 
 export function transformReviewRendition(
 	snapshot: ReadonlyDeep<ReadSnapshot>,
-	options: { readonly originalPin: string } | "review" = "review",
+	options: ReviewMode = "review",
 ): Promise<RenderedHtml> {
 	return transform(snapshot, {}, options);
 }
@@ -247,7 +256,7 @@ export function transformReviewRendition(
 async function transform(
 	snapshot: ReadonlyDeep<ReadSnapshot>,
 	overrides: Readonly<Partial<StaticHtmlLimits>>,
-	mode: "static" | "review" | { readonly originalPin: string },
+	mode: "static" | ReviewMode,
 ): Promise<RenderedHtml> {
 	const review = mode !== "static";
 	const limits = limitsFor(overrides);
@@ -269,7 +278,9 @@ async function transform(
 	parser.tokenizer.write(sourceText, true);
 	const input = parser.document;
 	checkTree(input, limits);
-	const output = parse(review ? SHELL.replace(STATIC_POLICY, "") : SHELL);
+	const quote = typeof mode === "object" && "originalQuote" in mode ? mode.originalQuote : undefined;
+	const shell = review ? SHELL.replace(STATIC_POLICY, "") : SHELL;
+	const output = parse(quote ? shell.replace("</style>", `${QUOTE_STYLE}</style>`) : shell);
 	const targets = review ? new RenditionTargets(snapshot.version.ref, input) : undefined;
 	const root = output.childNodes.find((node) => tree.isElementNode(node))!;
 	const head = root.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "head")!;
@@ -331,7 +342,7 @@ async function transform(
 		targets?.add(element.tagName, authoredElement, (nodeId) => {
 			reserve(`data-review-node${nodeId}`);
 			element.attrs.push({ name: "data-review-node", value: nodeId });
-			if (typeof mode === "object" && mode.originalPin === nodeId) {
+			if (typeof mode === "object" && "originalPin" in mode && mode.originalPin === nodeId) {
 				element.attrs.push({ name: "id", value: "original-pin" });
 				for (let parent = element.parentNode; parent !== null && "tagName" in parent; parent = parent.parentNode) {
 					if (parent.tagName === "details" && !parent.attrs.some(({ name }) => name === "open")) {
@@ -505,11 +516,7 @@ async function transform(
 			addText(add(notice, "p"), warning);
 		}
 	}
-	const document = serialize(output);
-	const bytes = Buffer.byteLength(document);
-	if (bytes > limits.outputBytes) {
-		throw new StaticHtmlError("limit", "Static HTML exceeds the output byte limit");
-	}
+	let document = serialize(output);
 	let contentForReview: ReviewContent = {};
 	if (targets !== undefined) {
 		// Account for the generated shell, wrappers and placeholders in the bounded output parse.
@@ -517,7 +524,16 @@ async function transform(
 		const rendition = new CheckedHtmlParser(renditionLimits, true);
 		rendition.tokenizer.write(document, true);
 		checkTree(rendition.document, renditionLimits);
-		contentForReview = { targets: targets.inventory(rendition.document), text: reviewText(rendition.document) };
+		const highlight = quote ? new OriginalQuoteHighlight(quote) : undefined;
+		const text = reviewText(rendition.document, highlight);
+		contentForReview = { targets: targets.inventory(rendition.document), text };
+		if (highlight) {
+			document = serialize(rendition.document, { treeAdapter: highlight.adapter(text) });
+		}
+	}
+	const bytes = Buffer.byteLength(document);
+	if (bytes > limits.outputBytes) {
+		throw new StaticHtmlError("limit", "Static HTML exceeds the output byte limit");
 	}
 	return {
 		document: {

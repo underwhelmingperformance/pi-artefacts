@@ -20,7 +20,7 @@ import { addElementPin, holdFrameGeometry, launchPi, smoke } from "./private-rev
 function earlierPinPage(comment: string) {
 	return {
 		kind: "earlier",
-		pins: [{ annotationId: "annotation_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", version: 1, comment }],
+		pins: [{ kind: "pin", annotationId: "annotation_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", version: 1, comment }],
 	};
 }
 
@@ -201,7 +201,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await pairPreview(page, terminal);
 			await page.locator("#comments > summary").click();
 			const pane = page.locator("#earlier-pins");
-			const earlier = pane.getByText("Earlier pins", { exact: true });
+			const earlier = pane.getByText("Earlier comments", { exact: true });
 			const [historical] = await Promise.all([
 				page.waitForResponse((reply) => isEarlierRead(reply.request())),
 				earlier.click(),
@@ -233,9 +233,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			});
 			try {
 				await earlier.click();
-				const pager = pane.getByRole("button", { name: "Newest earlier pins" });
+				const pager = pane.getByRole("button", { name: "Newest earlier comments" });
 				await expect(pane.getByRole("status")).toHaveText(
-					"Could not read checked history. Start again with Newest earlier pins.",
+					"Could not read checked history. Start again with Newest earlier comments.",
 				);
 				await expect(pager).toBeEnabled();
 				await pager.press("Enter");
@@ -249,7 +249,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 
-	test(`hides Earlier on a source-only version with earlier pins in ${tuiMode} Pi`, async ({ page }) => {
+	test(`hides Earlier on a source-only version with earlier comments in ${tuiMode} Pi`, async ({ page }) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-pins-source-only-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "earlier-pins");
 		await publishTargetlessPreview(page, terminal);
@@ -365,7 +365,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expectAdd(draft, 200);
 			await expect(items).toHaveText([draft, "Before opening Earlier."]);
 			release.resolve();
-			await expect(earlier.getByRole("status")).toHaveText("No pins in checked history.");
+			await expect(earlier.getByRole("status")).toHaveText("No comments in checked history.");
 			await expect(editor).toBeFocused();
 			expect(earlierRequests).toBe(1);
 			await closeReview(page);
@@ -447,11 +447,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await earlier.press("Enter");
 				await expect(historyStatus).toHaveText("");
 				await earlier.press("Enter");
-				await expect(historyStatus).toHaveText("Reading earlier pins…");
+				await expect(historyStatus).toHaveText("Reading earlier comments…");
 				await comments.press("Enter");
 				await expect(historyStatus).toHaveText("");
 				await openComments();
-				await expect(historyStatus).toHaveText("Reading earlier pins…");
+				await expect(historyStatus).toHaveText("Reading earlier comments…");
 			});
 			await test.step("admit selected Add once without replacing or aborting the held transport", async () => {
 				const draft = "Keep this selected comment.";
@@ -568,6 +568,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 							kind: "earlier",
 							pins: [
 								{
+									kind: "pin",
 									annotationId: "annotation_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 									version: 1,
 									comment: exchange === original ? retiredNote : note,
@@ -580,7 +581,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					await expect(pane).toHaveJSProperty("open", false);
 					await pane.locator("summary").click();
 					const held = await original.held.promise;
-					await expect(pane.getByRole("status")).toHaveText("Reading earlier pins…");
+					await expect(pane.getByRole("status")).toHaveText("Reading earlier comments…");
 					const toggle = await page.locator(`#${disclosure}`).evaluate(async (element) => {
 						if (!(element instanceof HTMLDetailsElement)) {
 							throw new TypeError("Expected a native disclosure");
@@ -710,7 +711,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await whole.click();
 			await comments.press("Enter");
 			await earlier.press("Enter");
-			await expect(pane.getByRole("status")).toHaveText("Pair with Pi to read earlier pins.");
+			await expect(pane.getByRole("status")).toHaveText("Pair with Pi to read earlier comments.");
 			expect(capabilities).toStrictEqual([]);
 			await pairPreview(page, terminal);
 			await sourceRead.promise;
@@ -720,7 +721,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(pane).toHaveJSProperty("open", false);
 			await expect(add).toBeEnabled();
 			await earlier.press("Enter");
-			await expect(pane.getByRole("status")).toHaveText("Reading earlier pins…");
+			await expect(pane.getByRole("status")).toHaveText("Reading earlier comments…");
 			expect(capabilities).toHaveLength(1);
 			expect(cancelled).toStrictEqual([]);
 			const sourceFinished = page.waitForEvent("requestfinished", isEarlierRead);
@@ -739,7 +740,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(add).toBeEnabled();
 			expect(capabilities).toStrictEqual([capabilities[0], capabilities[0]]);
 			await earlier.press("Enter");
-			await expect(pane.getByRole("status")).toHaveText("No pins in checked history.");
+			await expect(pane.getByRole("status")).toHaveText("No comments in checked history.");
 			expect(capabilities).toHaveLength(3);
 			expect(capabilities[2]).not.toBe(capabilities[0]);
 			await closeReview(page);
@@ -852,7 +853,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				});
 				await page.locator("#earlier-pins > summary").click();
 				await admitted.promise;
-				await expect(page.getByRole("button", { name: "Newest earlier pins" })).toBeDisabled();
+				await expect(page.getByRole("button", { name: "Newest earlier comments" })).toBeDisabled();
 				const row = page.locator("#submitted-annotations li");
 				await expect(row).toContainText(selectedNote);
 				const locate = row.getByRole("button", { name: "Locate Harbour walking routes" });
@@ -1012,7 +1013,12 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		interface EarlierReply {
 			readonly kind: "earlier";
-			readonly pins: readonly { readonly annotationId: string; readonly version: number; readonly comment: string }[];
+			readonly pins: readonly {
+				readonly kind: "pin";
+				readonly annotationId: string;
+				readonly version: number;
+				readonly comment: string;
+			}[];
 			readonly cursor?: string;
 		}
 		const newest: EarlierReply = { kind: "earlier", pins: [], cursor: "1".repeat(64) };
@@ -1022,6 +1028,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const full: EarlierReply = {
 			kind: "earlier",
 			pins: Array.from({ length: 10 }, (_, index) => ({
+				kind: "pin",
 				annotationId: `annotation_aaaaaaaa-aaaa-4aaa-8aaa-${String(10 - index).padStart(12, "0")}`,
 				version: 1,
 				comment: `Earlier access pin ${10 - index}.`,
@@ -1031,7 +1038,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const note = "Keep the original terminal pin.";
 		const last: EarlierReply = {
 			kind: "earlier",
-			pins: [{ annotationId: "annotation_aaaaaaaa-aaaa-4aaa-8aaa-000000000000", version: 1, comment: note }],
+			pins: [
+				{ kind: "pin", annotationId: "annotation_aaaaaaaa-aaaa-4aaa-8aaa-000000000000", version: 1, comment: note },
+			],
 		};
 		await publishLaterPreview(terminal, 2);
 		await openPreview(page, terminal);
@@ -1042,7 +1051,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const pager = pane.getByRole("button");
 		const status = pane.getByRole("status");
 		const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
-		const empty = "No pins in this part of checked history.";
+		const empty = "No comments in this part of checked history.";
 		const exchangePage = async (
 			activate: () => Promise<void>,
 			json: EarlierReply | { readonly kind: "error"; readonly reason: "unavailable" },
@@ -1076,7 +1085,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		expect(initial.cursor).toBeNull();
 		expect(initial.view).toMatch(/^[a-f0-9]{64}$/u);
 		await expect(status).toHaveText(empty);
-		await expect(pager).toHaveAccessibleName("More earlier pins");
+		await expect(pager).toHaveAccessibleName("More earlier comments");
 		const originalPager = await pager.elementHandle();
 		const cdp = await context.newCDPSession(page);
 		const foreground = await context.newPage();
@@ -1100,7 +1109,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			expect(third).toMatchObject({ cursor: nextEmpty.cursor, view: initial.view });
 			const populated = full.pins.map(({ comment }) => `Original version 1${comment}`);
 			await expect(pane.getByRole("listitem")).toHaveText(populated);
-			await expect(pager).toHaveAccessibleName("More earlier pins");
+			await expect(pager).toHaveAccessibleName("More earlier comments");
 			await expectSamePagerFocused();
 
 			const refused = await test.step("refuse the continuation without admitting it upstream", async () => {
@@ -1117,9 +1126,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 						pressPager(),
 					]);
 					expect(response.status()).toBe(409);
-					await expect(status).toHaveText("An earlier read is still finishing. Try again with More earlier pins.");
+					await expect(status).toHaveText("An earlier read is still finishing. Try again with More earlier comments.");
 					await expect(pane.getByRole("listitem")).toHaveText(populated);
-					await expect(pager).toHaveAccessibleName("More earlier pins");
+					await expect(pager).toHaveAccessibleName("More earlier comments");
 					await expectSamePagerFocused();
 					return response.request().postData();
 				} finally {
@@ -1133,7 +1142,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			expect(retried).toStrictEqual({ cursor: full.cursor, view: initial.view, postData: refused });
 			await expect(pane.getByRole("listitem")).toHaveText([`Original version 1${note}`]);
 			await expect(pane.getByRole("listitem").getByRole("button", { includeHidden: true })).toHaveCount(0);
-			await expect(pager).toHaveAccessibleName("Newest earlier pins");
+			await expect(pager).toHaveAccessibleName("Newest earlier comments");
 			await expectSamePagerFocused();
 
 			const body = page.locator("body");
@@ -1190,7 +1199,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 	});
 }
 
-test("collapsing earlier pins leaves the current comment and its marker usable", async ({ page }) => {
+test("collapsing earlier comments leaves the current comment and its marker usable", async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-mixed-"));
 	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -1205,7 +1214,7 @@ test("collapsing earlier pins leaves the current comment and its marker usable",
 	const selected = page.getByRole("list", { name: "Submitted annotations" });
 	const locate = selected.getByRole("button", { name: "Locate Ferry times" });
 	await expect(locate).toBeEnabled();
-	const disclosure = page.getByText("Earlier pins", { exact: true });
+	const disclosure = page.getByText("Earlier comments", { exact: true });
 	const arriving = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	await page.route("**/comments", async (route) => {
@@ -1253,7 +1262,7 @@ test("collapsing earlier pins leaves the current comment and its marker usable",
 	await terminal.quit();
 });
 
-test("keeps marker focus when earlier pins and an added comment arrive before the next measurement", async ({
+test("keeps marker focus when earlier comments and an added comment arrive before the next measurement", async ({
 	page,
 }) => {
 	await page.setViewportSize({ width: 1360, height: 900 });
@@ -1293,7 +1302,7 @@ test("keeps marker focus when earlier pins and an added comment arrive before th
 	const root = page.locator("html");
 	const marker = page.getByRole("button", { name: /^Show comment on New route/u });
 	try {
-		await page.getByText("Earlier pins", { exact: true }).press("Enter");
+		await page.getByText("Earlier comments", { exact: true }).press("Enter");
 		await earlier.promise;
 		await page.getByRole("button", { name: "Add comment" }).click();
 		await added.promise;
@@ -1328,7 +1337,7 @@ test("moving an earlier pin out of a group clears the highlight for both comment
 	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	await addElementPin(page, frame, "Ferry times", "Check the new sailings.");
 	await page.locator("#comments > summary").click();
-	await page.getByText("Earlier pins", { exact: true }).press("Enter");
+	await page.getByText("Earlier comments", { exact: true }).press("Enter");
 	await page.getByRole("button", { name: /Show 2 overlapping pin comments near Ferry times/u }).press("Enter");
 	const highlighted = page.locator("#comments [data-marker-group]");
 	await expect(highlighted).toHaveCount(2);
@@ -1344,7 +1353,7 @@ test("moving an earlier pin out of a group clears the highlight for both comment
 	await terminal.quit();
 });
 
-test("reopening earlier pins preserves the highlighted group of current comments", async ({ page }) => {
+test("reopening earlier comments preserves the highlighted group of current comments", async ({ page }) => {
 	await page.setViewportSize({ width: 1360, height: 900 });
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-group-"));
 	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
@@ -1358,7 +1367,7 @@ test("reopening earlier pins preserves the highlighted group of current comments
 	await addElementPin(page, frame, "New route", "Include a scale.");
 	const summary = page.locator("#comments > summary");
 	await summary.click();
-	await page.getByText("Earlier pins", { exact: true }).press("Enter");
+	await page.getByText("Earlier comments", { exact: true }).press("Enter");
 	const earlier = page.locator("#earlier-pins").getByRole("button", { name: "Locate Ferry times" });
 	await expect(earlier).toBeEnabled();
 	await summary.press("Enter");

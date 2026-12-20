@@ -34,6 +34,7 @@ const firstView = "1".repeat(64);
 const nextView = "2".repeat(64);
 const cursor = "3".repeat(64);
 const pin = {
+	kind: "pin" as const,
 	annotationId: "annotation_189cabd2-baf7-43c7-bc26-70b9a129b814",
 	version: 2,
 	comment: "<em>Plain text</em>",
@@ -43,8 +44,8 @@ const target = { nodeId: "5".repeat(64), position: { x: 0, y: 1 } };
 const offered = { ...pin, placement, candidates: [target.nodeId], position: target.position };
 const other = { ...pin, annotationId: "annotation_189cabd2-baf7-43c7-bc26-70b9a129b815" };
 const placed = { kind: "placed" as const, placement: "6".repeat(64), point: target };
-const restart = "Could not read checked history. Start again with Newest earlier pins.";
-const reading = "Reading earlier pins…";
+const restart = "Could not read checked history. Start again with Newest earlier comments.";
+const reading = "Reading earlier comments…";
 
 function transitions() {
 	let state = initialEarlierState;
@@ -144,7 +145,7 @@ describe(transitionEarlier, () => {
 			owner.started("page"),
 		]).toStrictEqual([
 			undefined,
-			{ pins: [], status: `${message} Start again with Newest earlier pins.`, more: false, disabled: false },
+			{ pins: [], status: `${message} Start again with Newest earlier comments.`, more: false, disabled: false },
 			{ capability, page: { kind: "newest", view: nextView } },
 		]);
 	});
@@ -162,7 +163,7 @@ describe(transitionEarlier, () => {
 			owner.send({ kind: "resume" }),
 		]).toStrictEqual([
 			{ kind: "resume" },
-			{ pins: [], status: "Pair with Pi to read earlier pins.", more: false, disabled: true },
+			{ pins: [], status: "Pair with Pi to read earlier comments.", more: false, disabled: true },
 			undefined,
 		]);
 		expect([
@@ -244,7 +245,7 @@ describe(transitionEarlier, () => {
 		owner.send({ kind: "settled", read: more, result: { kind: "conflict" } });
 		expect(owner.display()).toStrictEqual({
 			pins: [pin],
-			status: "An earlier read is still finishing. Try again with More earlier pins.",
+			status: "An earlier read is still finishing. Try again with More earlier comments.",
 			more: true,
 			disabled: false,
 		});
@@ -273,7 +274,7 @@ describe(transitionEarlier, () => {
 		const owner = transitions();
 		const newest = owner.open();
 		owner.send({ kind: "settled", read: newest, result: { kind: "page", pins: [], cursor } });
-		const part = "No pins in this part of checked history.";
+		const part = "No comments in this part of checked history.";
 		expect(owner.display()).toStrictEqual({ pins: [], status: part, more: true, disabled: false });
 		const more = owner.started("page");
 		owner.send({ kind: "settled", read: more, result: { kind: "page", pins: [] } });
@@ -285,7 +286,7 @@ describe(transitionEarlier, () => {
 		owner.send({ kind: "settled", read: next, result: { kind: "page", pins: [] } });
 		expect(owner.display()).toStrictEqual({
 			pins: [],
-			status: "No pins in checked history.",
+			status: "No comments in checked history.",
 			more: false,
 			disabled: false,
 		});
@@ -428,6 +429,57 @@ describe(decodeEarlierCapability, () => {
 });
 
 describe(decodeEarlierResult, () => {
+	const document = { ...other, kind: "document", placement };
+	const exact = "Old text";
+	const quote = { ...pin, kind: "quote", exact };
+	const range = { start: 4, end: 12, exact };
+
+	it.each([
+		{ kind: "missing" },
+		{ kind: "ambiguous", count: 2 },
+		{ kind: "unique", range },
+		{ kind: "confirmed", range: { ...range, exact: "New text" } },
+	])("keeps earlier document comments and a $kind passage on the same page", (match) => {
+		const pins = [document, { ...quote, placement: placed.placement, match }];
+		expect(decodeEarlierResult({ kind: "earlier", pins, cursor }, 4)).toStrictEqual({ kind: "page", pins, cursor });
+	});
+
+	it.each([
+		{ ...pin, kind: undefined },
+		{ ...pin, kind: "unknown" },
+		{ ...pin, exact },
+		{ ...document, point: target },
+		{ ...document, placement: "invalid" },
+		{ ...document, comment: "" },
+		{ ...document, comment: "\uD800" },
+		quote,
+		{ ...quote, exact: " ", match: { kind: "missing" } },
+		{ ...quote, exact: "\uD800", match: { kind: "missing" } },
+		{ ...quote, candidates: [target.nodeId], match: { kind: "missing" } },
+	])("rejects an invalid earlier comment %#", (row) => {
+		expect(decodeEarlierResult({ kind: "earlier", pins: [row] }, 4, () => true)).toStrictEqual({ kind: "restart" });
+	});
+
+	it.each([
+		{ kind: "unknown" },
+		{ kind: "missing", range },
+		{ kind: "ambiguous", count: 1 },
+		{ kind: "ambiguous", count: 2.5 },
+		{ kind: "ambiguous", count: 2, range },
+		{ kind: "unique", range: { ...range, exact: "New text" } },
+		{ kind: "confirmed", range: { ...range, end: 11 } },
+		{ kind: "confirmed", range: { ...range, extra: true } },
+	])("rejects an invalid passage match %#", (match) => {
+		const pins = [{ ...quote, match }];
+		expect(decodeEarlierResult({ kind: "earlier", pins }, 4)).toStrictEqual({ kind: "restart" });
+	});
+
+	it("rejects a placement shared by a pin and a document comment", () => {
+		expect(decodeEarlierResult({ kind: "earlier", pins: [offered, document] }, 4, () => true)).toStrictEqual({
+			kind: "restart",
+		});
+	});
+
 	it.each([{ ...pin, placement }, { ...pin, placement, point: target }, offered])(
 		"keeps the checked placement offer %#",
 		(row) => {

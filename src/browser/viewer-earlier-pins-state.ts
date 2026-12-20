@@ -1,6 +1,7 @@
 import type {
 	EarlierAuthorityLoss,
 	EarlierCapability,
+	EarlierComment,
 	EarlierPin,
 	EarlierResult,
 	PlacementResult,
@@ -12,7 +13,7 @@ interface Continuation {
 }
 
 interface Batch {
-	readonly pins: readonly EarlierPin[];
+	readonly pins: readonly EarlierComment[];
 	readonly continuation?: Continuation;
 }
 
@@ -74,9 +75,9 @@ interface Transition {
 
 type Disclosure = "comments" | "earlier";
 
-const emptyPins: readonly EarlierPin[] = [];
+const emptyPins: readonly EarlierComment[] = [];
 const blank: Resting = { kind: "open", status: "" };
-const reading = "Reading earlier pins…";
+const reading = "Reading earlier comments…";
 export const initialEarlierState: EarlierState = { kind: "idle", presentation: { kind: "closed", resting: blank } };
 
 function idle(presentation: IdlePresentation): EarlierState {
@@ -186,7 +187,7 @@ function disclose(state: EarlierState, context: EarlierContext): Transition {
 	}
 	const waiting: Waiting = {
 		kind: "waiting",
-		status: context.capability ? reading : "Pair with Pi to read earlier pins.",
+		status: context.capability ? reading : "Pair with Pi to read earlier comments.",
 	};
 	if (state.kind === "idle") {
 		if (state.presentation.kind === "closed") {
@@ -260,19 +261,19 @@ function settle(state: EarlierState, read: EarlierRead, result: EarlierResult, c
 		const continuation = result.cursor === undefined ? undefined : { view: read.page.view, cursor: result.cursor };
 		const emptyStatus =
 			continuation || read.page.kind === "continuation"
-				? "No pins in this part of checked history."
-				: "No pins in checked history.";
+				? "No comments in this part of checked history."
+				: "No comments in checked history.";
 		const status = result.pins.length > 0 ? "" : emptyStatus;
 		const batch = { pins: result.pins, ...(continuation ? { continuation } : {}) };
 		return { state: idle({ kind: "paged", status, batch }) };
 	}
 	if (result.kind === "conflict") {
 		// The slot refusal happens before the checked continuation can be consumed.
-		const label = read.page.kind === "continuation" ? "More earlier pins" : "Newest earlier pins";
+		const label = read.page.kind === "continuation" ? "More earlier comments" : "Newest earlier comments";
 		return { state: idle({ ...state.prior, status: `An earlier read is still finishing. Try again with ${label}.` }) };
 	}
 	return {
-		state: idle({ kind: "open", status: "Could not read checked history. Start again with Newest earlier pins." }),
+		state: idle({ kind: "open", status: "Could not read checked history. Start again with Newest earlier comments." }),
 	};
 }
 
@@ -294,10 +295,10 @@ function applyPlacement(
 	}
 	if (result.kind !== "placed") {
 		const message = result.kind === "stale" ? "This placement is out of date." : "Could not verify the pin placement.";
-		return { state: idle({ kind: "open", status: `${message} Start again with Newest earlier pins.` }) };
+		return { state: idle({ kind: "open", status: `${message} Start again with Newest earlier comments.` }) };
 	}
-	const { annotationId, version, comment } = pin;
-	const updated = { annotationId, version, comment, placement: result.placement, point: result.point };
+	const { kind, annotationId, version, comment } = pin;
+	const updated = { kind, annotationId, version, comment, placement: result.placement, point: result.point };
 	const pins = batch.pins.map((row) => (row === pin ? updated : row));
 	return { state: idle({ kind: "paged", status: "Pin placed on this version.", batch: { ...batch, pins } }) };
 }
@@ -336,7 +337,7 @@ export function transitionEarlier(
 			return input ? startRead(input.resting, input.capability, freshView) : { state };
 		}
 		default: {
-			throw new TypeError("Unexpected Earlier pins event.");
+			throw new TypeError("Unexpected Earlier comments event.");
 		}
 	}
 }

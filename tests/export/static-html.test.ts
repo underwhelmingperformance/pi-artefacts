@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { ReadSnapshot } from "../../src/api/types.ts";
-import { StaticHtmlError, transformStaticHtml } from "../../src/export/static-html.ts";
+import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../../src/export/static-html.ts";
 
 const png = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
@@ -409,5 +409,66 @@ describe("source-derived static HTML", () => {
 		const first = await transformStaticHtml(input);
 		await expect(transformStaticHtml(input)).resolves.toStrictEqual(first);
 		expect(input).toStrictEqual(before);
+	});
+});
+
+describe("original quotation preview", () => {
+	it("marks the saved occurrence across elements and opens its enclosing disclosures", async () => {
+		const input = snapshot(
+			'<mark id="original-pin" data-original-quote>café</mark><script>ignored()</script>' +
+				"<details><summary>🌍</summary><p>Before <em>ca</em>fé &amp; &lt;script&gt;<br>next</p>" +
+				"<details><summary>last word</summary></details></details><details>After</details>",
+		);
+		const review = await transformReviewRendition(input);
+		const { document, ...content } = await transformReviewRendition(input, {
+			originalQuote: { kind: "quote", start: "café\n🌍\nBefore ".length, exact: "café & <script>\nnext\nlast" },
+		});
+		const nodes = elements(document.html).toReversed();
+		expect({
+			content,
+			bytes: document.bytes,
+			body: nodes.filter((node) => node.tagName === "body").map((node) => text(node)),
+			scripts: nodes.filter((node) => node.tagName === "script"),
+			open: nodes
+				.filter((node) => node.tagName === "details")
+				.map((node) => node.attrs.some(({ name }) => name === "open")),
+			ids: nodes.filter((node) => node.attrs.some(({ name }) => name === "id")).map((node) => text(node)),
+			highlight: nodes
+				.filter((node) => node.attrs.some(({ name }) => name === "data-original-quote"))
+				.map((node) => text(node)),
+		}).toStrictEqual({
+			content: { text: review.text, targets: review.targets },
+			bytes: Buffer.byteLength(document.html),
+			body: ["café🌍Before café & <script>nextlast wordAfter"],
+			scripts: [],
+			open: [true, true, false],
+			ids: ["ca"],
+			highlight: ["ca", "fé & <script>", "next", "last"],
+		});
+	});
+
+	it("preserves leading preformatted newlines and whitespace between table cells", async () => {
+		const input = snapshot("<pre>\n\n\nStart</pre><table><tr><td>First</td>\n<td>Last</td></tr></table>");
+		const { document } = await transformReviewRendition(input, {
+			originalQuote: { kind: "quote", start: 1, exact: "Start\nFirst\nLast" },
+		});
+		const nodes = elements(document.html).toReversed();
+		expect(nodes.filter((node) => node.tagName === "body").map((node) => text(node))).toStrictEqual([
+			"\nStartFirst\nLast",
+		]);
+	});
+
+	it.each([
+		["a different offset", 1, "café"],
+		["a different quotation", 0, "café"],
+		["a partial final grapheme", 0, "cafe"],
+		["a partial initial grapheme", 4, "́"],
+		["an empty selection", 0, ""],
+	] as const)("rejects %s", async (_reason, start, exact) => {
+		await expect(
+			transformReviewRendition(snapshot("<p>caf<em>e</em>́</p>"), {
+				originalQuote: { kind: "quote", start, exact },
+			}),
+		).rejects.toMatchObject({ name: "StaticHtmlError", code: "snapshot" });
 	});
 });

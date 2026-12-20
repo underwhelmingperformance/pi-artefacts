@@ -1,13 +1,16 @@
+import { parseIdentifier } from "../api/identifiers.ts";
 import type { ElementPinPoint, NormalisedElementPosition } from "../domain/annotation-resolution.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
-import type { EarlierPinSummary } from "../protocol/viewer-comments.ts";
-import { pinPoint, pinPosition } from "./viewer-comment-reply.ts";
+import type { EarlierCommentSummary, EarlierPinSummary } from "../protocol/viewer-comments.ts";
+import { pinPoint, pinPosition, record } from "./viewer-comment-reply.ts";
+import { selectedText } from "./viewer-quote.ts";
 
 type AcceptPoint = (point: ElementPinPoint) => boolean;
 
 declare const checkedCapability: unique symbol;
 export type EarlierCapability = string & { readonly [checkedCapability]: true };
 
+export type EarlierComment = EarlierCommentSummary<string>;
 export type EarlierPin = EarlierPinSummary<string>;
 
 export type EarlierAuthorityLoss = "binding-changed" | "unavailable";
@@ -16,7 +19,7 @@ export type PlacementResult =
 	| { readonly kind: EarlierAuthorityLoss | "stale" | "unverified" };
 
 export type EarlierResult =
-	| { readonly kind: "page"; readonly pins: readonly EarlierPin[]; readonly cursor?: string }
+	| { readonly kind: "page"; readonly pins: readonly EarlierComment[]; readonly cursor?: string }
 	| { readonly kind: EarlierAuthorityLoss | "conflict" | "restart" };
 
 function isToken(value: unknown): value is string {
@@ -31,16 +34,12 @@ export function decodeEarlierCapability(value: unknown): EarlierCapability | und
 	return isEarlierCapability(value) ? value : undefined;
 }
 
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function checkedPoint(value: unknown, accept?: AcceptPoint): value is ElementPinPoint {
 	return pinPoint(value) && isToken(value.nodeId) && accept?.(value) === true;
 }
 
 export function decodePlacementResult(value: unknown, accept: AcceptPoint): PlacementResult {
-	if (!isRecord(value)) {
+	if (!record(value)) {
 		return { kind: "unverified" };
 	}
 	const { kind, reason, placement, point } = value;
@@ -71,41 +70,82 @@ function decodeCandidates(
 	return [...checked];
 }
 
-function decodePin(value: unknown, openingVersion: number, accept?: AcceptPoint): EarlierPin | undefined {
-	if (!isRecord(value)) {
+type QuoteMatch = Extract<EarlierComment, { readonly kind: "quote" }>["match"];
+
+function decodeMatch(value: unknown, exact: string): QuoteMatch | undefined {
+	if (!record(value)) {
 		return undefined;
 	}
-	const { annotationId, version, comment, point, placement, candidates, position } = value;
+	const { kind, count, range } = value;
+	const fields = Object.keys(value).length;
+	if (kind === "missing" && fields === 1) {
+		return { kind };
+	}
+	if (fields !== 2) {
+		return undefined;
+	}
+	if (kind === "ambiguous" && typeof count === "number" && Number.isSafeInteger(count) && count > 1) {
+		return { kind, count };
+	}
 	if (
-		typeof annotationId !== "string" ||
-		annotationId.length !== 47 ||
-		!/^annotation_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(annotationId) ||
+		(kind === "unique" || kind === "confirmed") &&
+		selectedText(range) &&
+		Object.keys(range).length === 3 &&
+		(kind === "confirmed" || range.exact === exact)
+	) {
+		return { kind, range };
+	}
+	return undefined;
+}
+
+function decodeRow(value: unknown, openingVersion: number, accept?: AcceptPoint): EarlierComment | undefined {
+	if (!record(value)) {
+		return undefined;
+	}
+	const { kind, annotationId, version, comment, placement, exact } = value;
+	const id = parseIdentifier("annotation", annotationId);
+	if (
+		!id.ok ||
 		typeof version !== "number" ||
 		!Number.isSafeInteger(version) ||
 		version < 1 ||
 		version >= openingVersion ||
 		typeof comment !== "string" ||
+		comment.length === 0 ||
 		comment.length > 16_384 ||
+		!comment.isWellFormed() ||
 		(placement !== undefined && !isToken(placement))
 	) {
 		return undefined;
 	}
-	const summary = { annotationId, version, comment };
+	const summary = { annotationId: id.value, version, comment, ...(placement === undefined ? {} : { placement }) };
+	const fields = Object.keys(value).length - (placement === undefined ? 0 : 1);
+	if (kind === "document" && fields === 4) {
+		return { ...summary, kind };
+	}
+	if (kind === "quote" && fields === 6 && typeof exact === "string" && exact.trim() !== "" && exact.isWellFormed()) {
+		const match = decodeMatch(value["match"], exact);
+		return match ? { ...summary, kind, exact, match } : undefined;
+	}
+	if (kind !== "pin" || "exact" in value || "match" in value) {
+		return undefined;
+	}
+	const { candidates, position, point } = value;
 	if (candidates !== undefined || position !== undefined) {
 		if (point !== undefined || placement === undefined || !pinPosition(position)) {
 			return undefined;
 		}
 		const checked = decodeCandidates(candidates, position, accept);
-		return checked ? { ...summary, placement, candidates: checked, position } : undefined;
+		return checked ? { ...summary, kind, placement, candidates: checked, position } : undefined;
 	}
 	if (point !== undefined && !checkedPoint(point, accept)) {
 		return undefined;
 	}
-	return { ...summary, ...(placement === undefined ? {} : { placement }), ...(point === undefined ? {} : { point }) };
+	return { ...summary, kind, ...(point === undefined ? {} : { point }) };
 }
 
 export function decodeEarlierResult(value: unknown, openingVersion: number, accept?: AcceptPoint): EarlierResult {
-	if (!isRecord(value)) {
+	if (!record(value)) {
 		return { kind: "restart" };
 	}
 	const { kind, reason, cursor } = value;
@@ -121,19 +161,19 @@ export function decodeEarlierResult(value: unknown, openingVersion: number, acce
 	) {
 		return { kind: "restart" };
 	}
-	const checked: EarlierPin[] = [];
+	const checked: EarlierComment[] = [];
 	const seen = new Set<string>();
 	const placements = new Set<string>();
-	for (const valuePin of pins) {
-		const pin = decodePin(valuePin, openingVersion, accept);
-		if (!pin || seen.has(pin.annotationId) || (pin.placement !== undefined && placements.has(pin.placement))) {
+	for (const item of pins) {
+		const row = decodeRow(item, openingVersion, accept);
+		if (!row || seen.has(row.annotationId) || (row.placement !== undefined && placements.has(row.placement))) {
 			return { kind: "restart" };
 		}
-		if (pin.placement !== undefined) {
-			placements.add(pin.placement);
+		if (row.placement !== undefined) {
+			placements.add(row.placement);
 		}
-		seen.add(pin.annotationId);
-		checked.push(pin);
+		seen.add(row.annotationId);
+		checked.push(row);
 	}
 	return { kind: "page", pins: checked, ...(cursor === undefined ? {} : { cursor }) };
 }
@@ -143,7 +183,7 @@ type OriginalResult =
 	| { readonly kind: "failed" | EarlierAuthorityLoss };
 
 export function decodeOriginalResult(value: unknown, version: number): OriginalResult {
-	if (isRecord(value)) {
+	if (record(value)) {
 		const { kind, ticket, reason } = value;
 		if (kind === "original" && value["version"] === version && isToken(ticket)) {
 			return { kind, version, ticket };

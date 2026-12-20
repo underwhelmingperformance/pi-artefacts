@@ -259,7 +259,8 @@ main:has(#pin-choice:not([hidden])) > :not(#review-layout),
 	@apply bg-surface text-accent;
 }
 #comment-target[data-quote],
-#submitted-annotations blockquote {
+#submitted-annotations blockquote,
+#earlier-pins blockquote {
 	@apply mx-0 my-2 max-h-[10rem] overflow-auto border-s-2 border-solid border-accent bg-subtle px-3 py-2 whitespace-pre-wrap;
 }
 #submitted-annotations button[data-locate-quote]:not([hidden]) {

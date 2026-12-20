@@ -1,5 +1,7 @@
 import type { AnnotationResolution, AnnotationSnapshot, Generation, VersionRef } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, requireWellFormedText } from "./input-errors.ts";
+import { graphemeBoundaries, quoteAt, REVIEW_CONTEXT_LIMIT } from "./review-text.ts";
+import type { QuoteRange } from "./review-text.ts";
 
 export interface NormalisedElementPosition {
 	readonly x: number;
@@ -20,7 +22,7 @@ export interface ElementPinPoint {
 	readonly position: NormalisedElementPosition;
 }
 
-export const PIN_CONTEXT_LIMIT = 160;
+export const PIN_CONTEXT_LIMIT = REVIEW_CONTEXT_LIMIT;
 export const PIN_ID_LIMIT = 128;
 
 export interface PinFingerprint {
@@ -179,7 +181,7 @@ export function resolveAnnotation(
 			status = resolveQuote(anchor, target, sameVersion);
 		} else if (anchor.kind === "pin" && sameVersion) {
 			const matches = target.elements.filter((element) => element.nodeId === anchor.nodeId);
-			status = matchStatus(matches.length, true);
+			status = pinStatus(matches.length);
 		}
 	}
 	return {
@@ -199,14 +201,14 @@ function validateAnchor(anchor: OriginalAnnotationAnchor): void {
 	}
 }
 
-function matchStatus(count: number, originalPosition: boolean): AnnotationResolution["status"] {
+function pinStatus(count: number): AnnotationResolution["status"] {
 	if (count === 0) {
 		return "missing";
 	}
 	if (count > 1) {
 		return "ambiguous";
 	}
-	return originalPosition ? "exact" : "relocated";
+	return "exact";
 }
 
 function resolveQuote(
@@ -214,38 +216,159 @@ function resolveQuote(
 	target: AnnotationDocument,
 	sameVersion: boolean,
 ): AnnotationResolution["status"] {
-	const { text } = target;
-	const candidates: number[] = [];
-	let start = text.indexOf(anchor.exact);
-	while (start !== -1) {
-		candidates.push(start);
-		start = text.indexOf(anchor.exact, start + 1);
-	}
-	// An offset identifies an occurrence only within the original immutable version, not after edits.
-	if (sameVersion && candidates.includes(anchor.start)) {
+	const { start, exact } = anchor;
+	if (sameVersion && quoteAt(target.text, { start, end: start + exact.length })?.exact === exact) {
 		return "exact";
 	}
-	if (candidates.length < 2) {
-		return matchStatus(candidates.length, false);
+	const match = matchQuote(anchor, target);
+	return match.kind === "unique" ? "relocated" : match.kind;
+}
+
+type QuoteTarget = Pick<AnnotationDocument, "text" | "elements">;
+
+class QuoteCandidates {
+	readonly count: number;
+	readonly #support: Readonly<Uint8Array>;
+	readonly #length: number;
+
+	constructor(support: Readonly<Uint8Array>, count: number, length: number) {
+		this.#support = support;
+		this.count = count;
+		this.#length = length;
 	}
-	const evidence: readonly (readonly number[])[] = [
-		candidates.filter((offset) => anchor.prefix !== undefined && text.endsWith(anchor.prefix, offset)),
-		candidates.filter(
-			(offset) => anchor.suffix !== undefined && text.startsWith(anchor.suffix, offset + anchor.exact.length),
-		),
-		candidates.filter(
-			(offset) =>
-				anchor.stableId !== undefined &&
-				target.elements.some(
-					(element) =>
-						element.stableId === anchor.stableId &&
-						element.start <= offset &&
-						element.end >= offset + anchor.exact.length,
-				),
-		),
-	];
-	// Lost evidence cannot distinguish duplicates; surviving evidence must agree.
-	const survivingEvidence = evidence.filter((matches) => matches.length > 0).map((matches) => new Set(matches));
-	const distinguished = candidates.filter((offset) => survivingEvidence.every((matches) => matches.has(offset)));
-	return distinguished.length === 1 ? "relocated" : "ambiguous";
+
+	at(index: number): QuoteRange | undefined {
+		if (!Number.isInteger(index) || index < 0 || index >= this.count) {
+			return undefined;
+		}
+		let current = 0;
+		for (let start = 0; start < this.#support.length; start++) {
+			if (this.#support[start] === 0) {
+				continue;
+			}
+			if (current === index) {
+				return { start, end: start + this.#length };
+			}
+			current++;
+		}
+		return undefined;
+	}
+
+	has({ start, end }: QuoteRange): boolean {
+		return end === start + this.#length && (this.#support[start] ?? 0) > 0;
+	}
+}
+
+export type QuoteMatch =
+	| { readonly kind: "missing" }
+	| { readonly kind: "unique"; readonly range: QuoteRange }
+	| { readonly kind: "ambiguous"; readonly candidates: QuoteCandidates };
+
+// Knuth-Morris-Pratt avoids rescanning the whole quotation for each overlapping occurrence.
+function* occurrences(text: string, pattern: string) {
+	if (pattern.length > text.length) {
+		return;
+	}
+	const fallback = new Uint32Array(pattern.length);
+	function advance(matched: number, unit: string): number {
+		while (matched > 0 && pattern.charAt(matched) !== unit) {
+			matched = fallback[matched - 1] ?? 0;
+		}
+		return pattern.charAt(matched) === unit ? matched + 1 : 0;
+	}
+	for (let index = 1; index < pattern.length; index++) {
+		fallback[index] = advance(fallback[index - 1] ?? 0, pattern.charAt(index));
+	}
+	let matched = 0;
+	for (let index = 0; index < text.length; index++) {
+		matched = advance(matched, text.charAt(index));
+		if (matched === pattern.length) {
+			yield index + 1 - matched;
+			matched = fallback[matched - 1] ?? 0;
+		}
+	}
+}
+
+function* elementOffsets(target: QuoteTarget, stableId: string, length: number) {
+	const elements = target.elements
+		.filter((element) => element.stableId === stableId)
+		.toSorted((first, second) => first.start - second.start);
+	// Nested elements with the same ID must contribute only once at each offset.
+	let offset = 0;
+	for (const { start, end } of elements) {
+		offset = Math.max(offset, start);
+		const last = Math.min(end, target.text.length) - length;
+		while (offset <= last) {
+			yield offset;
+			offset++;
+		}
+	}
+}
+
+export function matchQuote(anchor: OriginalQuoteAnchor, target: AnnotationDocument): QuoteMatch {
+	return new QuoteMatcher(target).match(anchor);
+}
+
+export class QuoteMatcher {
+	readonly #target: QuoteTarget;
+	#boundaries: Readonly<Uint8Array> | undefined;
+
+	constructor(target: QuoteTarget) {
+		this.#target = target;
+	}
+
+	match(anchor: OriginalQuoteAnchor): QuoteMatch {
+		validateAnchor(anchor);
+		const { text } = this.#target;
+		const { exact, prefix, suffix, stableId } = anchor;
+		const support = new Uint8Array(text.length);
+		let total = 0;
+		for (const start of occurrences(text, exact)) {
+			this.#boundaries ??= graphemeBoundaries(text);
+			if (this.#boundaries[start] === 1 && this.#boundaries[start + exact.length] === 1) {
+				support[start] = 1;
+				total++;
+			}
+		}
+		if (total === 0) {
+			return { kind: "missing" };
+		}
+		function range(start: number): QuoteRange {
+			return { start, end: start + exact.length };
+		}
+		if (total === 1) {
+			return { kind: "unique", range: range(support.indexOf(1)) };
+		}
+
+		let required = 1;
+		function recordEvidence(offsets: Iterable<number>, shift: number) {
+			let found = false;
+			for (const offset of offsets) {
+				const start = offset + shift;
+				const count = support[start];
+				if (count !== undefined && count > 0) {
+					support[start] = count + 1;
+					found = true;
+				}
+			}
+			if (found) {
+				required++;
+			}
+		}
+		if (prefix !== undefined) {
+			recordEvidence(occurrences(text, prefix), prefix.length);
+		}
+		if (suffix !== undefined) {
+			recordEvidence(occurrences(text, suffix), -exact.length);
+		}
+		if (stableId !== undefined) {
+			recordEvidence(elementOffsets(this.#target, stableId, exact.length), 0);
+		}
+		const consistent = support.indexOf(required);
+		if (consistent !== -1 && support.lastIndexOf(required) === consistent) {
+			return { kind: "unique", range: range(consistent) };
+		}
+
+		return { kind: "ambiguous", candidates: new QuoteCandidates(support, total, exact.length) };
+	}
 }

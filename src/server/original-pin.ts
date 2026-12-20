@@ -1,7 +1,8 @@
 import type { ReadonlyDeep } from "type-fest";
 
-import { transformReviewRendition } from "../export/static-html.ts";
-import type { EarlierDocumentPin, OriginalDocumentPin } from "../service/document-annotations.ts";
+import { StaticHtmlError, transformReviewRendition } from "../export/static-html.ts";
+import type { EarlierAnnotation, OriginalAnnotation } from "../service/document-annotations.ts";
+import { originalEntrySource } from "./inert-preview.ts";
 
 const highlight = `<style>#original-pin {
  outline: 2px solid CanvasText !important;
@@ -10,14 +11,28 @@ const highlight = `<style>#original-pin {
  scroll-margin: 2rem;
 }</style>`;
 
-export async function originalPinRendition(
-	pin: EarlierDocumentPin,
-	{ snapshot, point }: ReadonlyDeep<OriginalDocumentPin>,
+export async function originalRendition(
+	pin: EarlierAnnotation,
+	original: ReadonlyDeep<OriginalAnnotation>,
 ): Promise<string | undefined> {
+	const { snapshot } = original;
 	const { ref } = snapshot.version;
 	if (ref.artefactId !== pin.resolvedAgainst.artefactId || ref.version !== pin.version) {
 		return undefined;
 	}
+	if (!("point" in original)) {
+		const options = "quote" in original ? { originalQuote: original.quote } : "review";
+		try {
+			const { document } = await transformReviewRendition(snapshot, options);
+			return document.html;
+		} catch (error) {
+			if (!(error instanceof StaticHtmlError) || !("document" in original)) {
+				throw error;
+			}
+			return originalEntrySource(snapshot, ref);
+		}
+	}
+	const { point } = original;
 	const { document, targets } = await transformReviewRendition(snapshot, { originalPin: point.nodeId });
 	if (targets?.has(point.nodeId) !== true) {
 		return undefined;

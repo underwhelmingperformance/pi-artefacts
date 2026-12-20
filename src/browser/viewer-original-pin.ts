@@ -1,6 +1,6 @@
 import { decodeCommentReply } from "./viewer-comment-reply.ts";
 import { decodeOriginalResult } from "./viewer-earlier-pins-input.ts";
-import type { EarlierPin, EarlierCapability, EarlierAuthorityLoss } from "./viewer-earlier-pins-input.ts";
+import type { EarlierComment, EarlierCapability, EarlierAuthorityLoss } from "./viewer-earlier-pins-input.ts";
 
 export type RequestOriginal = (
 	fields:
@@ -15,7 +15,7 @@ interface OriginalView {
 	readonly dialog: HTMLDialogElement;
 }
 
-const recovery = "Could not open the original preview. Return to the current version and refresh Earlier pins.";
+const recovery = "Could not open the original preview. Return to the current version and refresh Earlier comments.";
 
 function preventRepeatedActivation(event: Readonly<Pick<KeyboardEvent, "key" | "repeat" | "preventDefault">>) {
 	if (event.key === "Enter" && event.repeat) {
@@ -42,8 +42,8 @@ export class OriginalPinViewer {
 		this.#loseAuthority = loseAuthority;
 	}
 
-	control(pin: EarlierPin, admitted: () => EarlierCapability | undefined): HTMLButtonElement | undefined {
-		const { placement } = pin;
+	control(row: EarlierComment, admitted: () => EarlierCapability | undefined): HTMLButtonElement | undefined {
+		const { placement } = row;
 		if (placement === undefined) {
 			return undefined;
 		}
@@ -56,7 +56,7 @@ export class OriginalPinViewer {
 		button.addEventListener("click", (event) => {
 			const capability = admitted();
 			if (event.isTrusted && capability && this.#view === undefined) {
-				void this.#show(pin, placement, capability);
+				void this.#show(row, placement, capability);
 			}
 		});
 		return button;
@@ -79,7 +79,7 @@ export class OriginalPinViewer {
 		view.dialog.remove();
 	}
 
-	async #show(pin: EarlierPin, placement: string, capability: EarlierCapability) {
+	async #show(row: EarlierComment, placement: string, capability: EarlierCapability) {
 		const dialog = document.createElement("dialog");
 		const controller = new AbortController();
 		const view = { dialog, controller, capability };
@@ -87,14 +87,14 @@ export class OriginalPinViewer {
 		dialog.id = "original-version";
 		const heading = document.createElement("h2");
 		heading.id = "original-heading";
-		heading.textContent = `Original version ${pin.version}`;
+		heading.textContent = `Original version ${row.version}`;
 		dialog.setAttribute("aria-labelledby", heading.id);
 		const back = document.createElement("button");
 		back.type = "button";
 		back.textContent = `Return to version ${this.#currentVersion}`;
 		const text = document.createElement("p");
 		text.dir = "auto";
-		text.textContent = pin.comment;
+		text.textContent = row.comment;
 		const status = document.createElement("p");
 		status.setAttribute("role", "status");
 		status.textContent = "Opening original preview…";
@@ -113,7 +113,7 @@ export class OriginalPinViewer {
 		if (this.#view !== view) {
 			return;
 		}
-		const result = decodeOriginalResult(raw, pin.version);
+		const result = decodeOriginalResult(raw, row.version);
 		if (result.kind === "failed") {
 			status.textContent = recovery;
 			return;
@@ -126,7 +126,7 @@ export class OriginalPinViewer {
 		const preview = document.createElement("iframe");
 		preview.setAttribute("sandbox", "");
 		preview.referrerPolicy = "no-referrer";
-		preview.title = `Version ${pin.version} preview`;
+		preview.title = `Version ${row.version} preview`;
 		const checkDelivery = async () => {
 			const reply = await this.#request({ action: "check", capability, original: result.ticket }, controller.signal);
 			if (this.#view !== view) {

@@ -686,6 +686,15 @@ describe("staged checks", () => {
 			},
 		})),
 		{
+			change: "highlighting earlier quotations",
+			diff: "A\0src/export/original-quote-highlight.ts\0",
+			expected: {
+				tests: ["tests/export/static-html.test.ts", "tests/server/viewer-comments.test.ts"],
+				browser: ["tests/browser/private-review-lifecycle.spec.ts"],
+				packed: false,
+			},
+		},
+		{
 			change: "the original pin viewer and route",
 			diff: "A\0src/browser/viewer-original-pin.ts\0A\0src/server/original-pin.ts\0",
 			expected: {

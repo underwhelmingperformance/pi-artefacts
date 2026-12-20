@@ -41,6 +41,8 @@ import type {
 } from "../domain/review-journal.ts";
 import { replyReceipt } from "../domain/review-reply.ts";
 import type { ReviewReply } from "../domain/review-reply.ts";
+import { quoteRange } from "../domain/review-text.ts";
+import type { QuoteRange } from "../domain/review-text.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import { errorCause } from "./errors.ts";
@@ -104,18 +106,20 @@ export interface ReviewCommitEntry {
 	readonly value: ReviewCommit;
 }
 
-export interface SavedPinPlacement {
+export interface SavedPlacement {
 	readonly revision: number;
-	readonly match: Extract<PinPlacement["match"], { kind: "confirmed" }>;
+	readonly match:
+		| Extract<PinPlacement["match"], { kind: "confirmed" }>
+		| { readonly kind: "quote"; readonly source: "candidate" | "manual"; readonly range: QuoteRange };
 }
 
-export interface PinPlacementChange {
+export interface PlacementChange {
 	readonly sourceScope: string;
 	readonly targetScope: string;
 	readonly commitId: string;
 	readonly target: VersionRef;
 	readonly expectedRevision: number;
-	readonly match: SavedPinPlacement["match"];
+	readonly match: SavedPlacement["match"];
 }
 
 export const reviewSchema = `
@@ -200,17 +204,23 @@ export const reviewSchema = `
 	CREATE TRIGGER IF NOT EXISTS retain_reply BEFORE DELETE ON review_reply BEGIN
 		SELECT RAISE(ABORT, 'Cannot delete a reply');
 	END;
-	CREATE TABLE IF NOT EXISTS review_pin_placement (
+	CREATE TABLE IF NOT EXISTS review_placement (
 		target_scope TEXT NOT NULL,
 		source_commit TEXT NOT NULL REFERENCES review_commit(id),
 		revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
 		source TEXT NOT NULL CHECK (source IN ('candidate', 'manual')),
-		node_id TEXT NOT NULL CHECK (octet_length(node_id) = 64),
-		x REAL NOT NULL CHECK (x BETWEEN 0 AND 1),
-		y REAL NOT NULL CHECK (y BETWEEN 0 AND 1),
+		node_id TEXT CHECK (octet_length(node_id) = 64),
+		x REAL CHECK (x BETWEEN 0 AND 1),
+		y REAL CHECK (y BETWEEN 0 AND 1),
+		quote_start INTEGER CHECK (quote_start >= 0),
+		quote_end INTEGER CHECK (quote_end BETWEEN quote_start + 1 AND 9007199254740991),
+		CHECK (
+			(node_id IS NOT NULL AND x IS NOT NULL AND y IS NOT NULL AND quote_start IS NULL AND quote_end IS NULL)
+			OR (node_id IS NULL AND x IS NULL AND y IS NULL AND quote_start IS NOT NULL AND quote_end IS NOT NULL)
+		),
 		PRIMARY KEY (target_scope, source_commit)
 	) STRICT;
-	CREATE INDEX IF NOT EXISTS review_pin_source ON review_pin_placement(source_commit);
+	CREATE INDEX IF NOT EXISTS review_placement_source ON review_placement(source_commit);
 	CREATE TRIGGER IF NOT EXISTS preserve_review_commit BEFORE DELETE ON review_commit BEGIN
 		SELECT RAISE(ABORT, 'Cannot delete a review commit');
 	END;
@@ -404,19 +414,28 @@ function journalPosition(scopeId: string, row: Row): ReviewJournalPosition {
 	}
 }
 
-function placement(revision: unknown, match: unknown): SavedPinPlacement {
-	const fields = fixedDataFields(match, [["kind", "source", "point"]]);
+function placement(revision: unknown, match: unknown): SavedPlacement {
+	const fields = fixedDataFields(match, [
+		["kind", "source", "point"],
+		["kind", "source", "range"],
+	]);
+	const kind = fields.get("kind");
 	const source = fields.get("source");
 	if (
 		typeof revision !== "number" ||
 		!Number.isSafeInteger(revision) ||
 		revision < 1 ||
-		fields.get("kind") !== "confirmed" ||
 		(source !== "manual" && source !== "candidate")
 	) {
-		throw new InputValidationError("Invalid confirmed pin placement");
+		throw new InputValidationError("Invalid confirmed placement");
 	}
-	return { revision, match: { kind: "confirmed", source, point: elementPinPoint(fields.get("point")) } };
+	if (kind === "confirmed") {
+		return { revision, match: { kind, source, point: elementPinPoint(fields.get("point")) } };
+	}
+	if (kind === "quote") {
+		return { revision, match: { kind, source, range: quoteRange(fields.get("range")) } };
+	}
+	throw new InputValidationError("Expected a confirmed pin or quote placement.");
 }
 
 export class SqliteReviews {
@@ -786,16 +805,19 @@ export class SqliteReviews {
 		this.#database.prepare("UPDATE review_feedback SET released = 1 WHERE batch_id = ?").run(batchId);
 	}
 
-	pinPlacements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPinPlacement> {
+	placements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPlacement> {
 		const rows = this.#database
-			.prepare(`SELECT source_commit, revision, source, node_id, x, y FROM review_pin_placement
+			.prepare(`SELECT source_commit, revision, source, node_id, x, y, quote_start, quote_end FROM review_placement
 				WHERE target_scope = ? AND source_commit IN (SELECT value FROM json_each(?))`)
 			.all(reviewHash(targetScope), JSON.stringify(commitIds.map((id) => reviewHash(id))));
-		const result = new Map<string, SavedPinPlacement>();
+		const result = new Map<string, SavedPlacement>();
 		for (const row of rows) {
 			try {
-				const point = { nodeId: row["node_id"], position: { x: row["x"], y: row["y"] } };
-				const match = { kind: "confirmed", source: row["source"], point };
+				const { source, node_id: nodeId } = row;
+				const match =
+					nodeId === null
+						? { kind: "quote", source, range: { start: row["quote_start"], end: row["quote_end"] } }
+						: { kind: "confirmed", source, point: { nodeId, position: { x: row["x"], y: row["y"] } } };
 				result.set(reviewHash(row["source_commit"]), placement(row["revision"], match));
 			} catch (error) {
 				throw new StorageRecordError(targetScope, errorCause(error));
@@ -804,10 +826,10 @@ export class SqliteReviews {
 		return result;
 	}
 
-	savePinPlacement(input: PinPlacementChange): SavedPinPlacement {
+	savePlacement(input: PlacementChange): SavedPlacement {
 		const { expectedRevision, targetScope } = input;
 		if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
-			throw new InputValidationError("Invalid pin placement revision");
+			throw new InputValidationError("Invalid placement revision");
 		}
 		const commitId = reviewHash(input.commitId);
 		const sourceScope = reviewHash(input.sourceScope);
@@ -820,28 +842,31 @@ export class SqliteReviews {
 		if (!value) {
 			throw new ReviewConflictError("revision");
 		}
-		if (
-			value.submitted.anchor.kind !== "pin" ||
-			value.ref.artefactId !== target.artefactId ||
-			value.ref.version >= target.version
-		) {
-			throw new InputValidationError("A pin placement requires a later version of the same artefact.");
+		if (value.ref.artefactId !== target.artefactId || value.ref.version >= target.version) {
+			throw new InputValidationError("A placement requires a later version of the same artefact.");
 		}
 		const next = placement(expectedRevision + 1, input.match);
-		const current = this.pinPlacements(targetScope, [commitId]).get(commitId);
+		if (value.submitted.anchor.kind !== (next.match.kind === "quote" ? "quote" : "pin")) {
+			throw new InputValidationError("The placement must match the original annotation type.");
+		}
+		const current = this.placements(targetScope, [commitId]).get(commitId);
 		if (isDeepStrictEqual(current, next)) {
 			return next;
 		}
 		if ((current?.revision ?? 0) !== expectedRevision) {
 			throw new ReviewConflictError("revision");
 		}
-		const { source, point } = next.match;
+		const { match } = next;
+		const coordinates: Record<string, number | string> =
+			match.kind === "quote" ? { ...match.range } : { nodeId: match.point.nodeId, ...match.point.position };
 		this.#database
-			.prepare(`INSERT INTO review_pin_placement(target_scope, source_commit, revision, source, node_id, x, y)
-				VALUES (?, ?, ?, ?, ?, ?, ?)
+			.prepare(`INSERT INTO review_placement(
+					target_scope, source_commit, revision, source, node_id, x, y, quote_start, quote_end
+				) VALUES (:targetScope, :commitId, :revision, :source, :nodeId, :x, :y, :start, :end)
 				ON CONFLICT(target_scope, source_commit) DO UPDATE SET revision = excluded.revision,
-					source = excluded.source, node_id = excluded.node_id, x = excluded.x, y = excluded.y`)
-			.run(targetScope, commitId, next.revision, source, point.nodeId, point.position.x, point.position.y);
+					source = excluded.source, node_id = excluded.node_id, x = excluded.x, y = excluded.y,
+					quote_start = excluded.quote_start, quote_end = excluded.quote_end`)
+			.run({ targetScope, commitId, revision: next.revision, source: match.source, ...coordinates });
 		return next;
 	}
 
@@ -892,7 +917,7 @@ export class SqliteReviews {
 			.prepare("INSERT INTO review_commit(id, record) VALUES (?, ?)")
 			.run(revisionId(current, receipt), JSON.stringify(receipt));
 		if (content === undefined) {
-			this.#database.prepare("DELETE FROM review_pin_placement WHERE source_commit = ?").run(id);
+			this.#database.prepare("DELETE FROM review_placement WHERE source_commit = ?").run(id);
 			this.#database.prepare("DELETE FROM review_annotation WHERE commit_id = ?").run(id);
 			return operation;
 		}

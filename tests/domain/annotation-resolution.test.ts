@@ -2,11 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { AnnotationResolution, AnnotationSnapshot, VersionRef } from "../../src/api/types.ts";
-import { resolveAnnotation, submittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
+import {
+	matchQuote,
+	QuoteMatcher,
+	resolveAnnotation,
+	submittedAnnotationAnchor,
+} from "../../src/domain/annotation-resolution.ts";
 import type {
 	AnnotationDocument,
 	OriginalAnnotationAnchor,
 	PinEvidence,
+	QuoteMatch,
 } from "../../src/domain/annotation-resolution.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { confirmPinPlacement, placePin } from "../../src/domain/pin-placement.ts";
@@ -69,6 +75,108 @@ function expected(status: AnnotationResolution["status"], target: AnnotationDocu
 		status,
 	};
 }
+
+function ambiguousCandidates(match: QuoteMatch) {
+	if (match.kind !== "ambiguous") {
+		throw new Error(`Expected ambiguous candidates, got ${match.kind}`);
+	}
+	return match.candidates;
+}
+
+describe(matchQuote, () => {
+	it.each([
+		{ exact: "cafe", textNodes: ["cafe", "\u0301"] },
+		{ exact: "🚀", textNodes: ["🧑‍", "🚀"] },
+		{ exact: "🧑", textNodes: ["🧑", "‍🚀"] },
+	])("rejects a partial grapheme in $textNodes", ({ exact, textNodes }) => {
+		const target = document(textNodes, { ref: laterRef });
+		const anchor = { ...quote, exact };
+		expect(resolveAnnotation(annotation("quote"), anchor, target)).toStrictEqual(expected("missing", target));
+		expect(matchQuote(anchor, target)).toStrictEqual({ kind: "missing" });
+	});
+
+	it("returns the UTF-16 range of the only complete occurrence across nodes", () => {
+		const target = document(["🧑‍🚀\ncafe\u0301 ", "🚀", "\n", "cafe", "\u0301"], { ref: laterRef });
+		expect(matchQuote({ ...quote, exact: "🚀\ncafe\u0301" }, target)).toStrictEqual({
+			kind: "unique",
+			range: { start: 12, end: 20 },
+		});
+	});
+
+	it("returns overlapping candidates in document order regardless of the old offset", () => {
+		const target = document(["banana"], { ref: laterRef });
+		const candidates = ambiguousCandidates(matchQuote({ ...quote, exact: "ana", start: 3 }, target));
+		expect({
+			count: candidates.count,
+			ranges: [-1, 0, 0.5, 1, 2].map((index) => candidates.at(index)),
+		}).toStrictEqual({
+			count: 2,
+			ranges: [undefined, { start: 1, end: 4 }, undefined, { start: 3, end: 6 }, undefined],
+		});
+	});
+
+	it("distinguishes overlapping matches by their repeated prefix and suffix", () => {
+		const target = document(["aaaaaaaaa"], { ref: laterRef });
+		const anchor = { ...quote, exact: "aaa", prefix: "aaa", suffix: "aaa" };
+		expect(matchQuote(anchor, target)).toStrictEqual({ kind: "unique", range: { start: 3, end: 6 } });
+	});
+
+	it("uses the intersection of matching evidence even when the suffix has changed", () => {
+		const target = document(["one hello two hello one hello"], {
+			ref: laterRef,
+			elements: [
+				{ stableId: "chosen", start: 14, end: 19 },
+				{ stableId: "chosen", start: 0, end: 20 },
+				{ stableId: "chosen", start: 24, end: 28 },
+			],
+		});
+		const anchor = { ...quote, prefix: "one ", suffix: "!", stableId: "chosen" };
+		expect(matchQuote(anchor, target)).toStrictEqual({ kind: "unique", range: { start: 4, end: 9 } });
+	});
+
+	it("keeps both candidates when the prefix and suffix disagree", () => {
+		const target = document(["one hello! two hello?"], { ref: laterRef });
+		const candidates = ambiguousCandidates(matchQuote({ ...quote, prefix: "one ", suffix: "?" }, target));
+		expect({ count: candidates.count, first: candidates.at(0), second: candidates.at(1) }).toStrictEqual({
+			count: 2,
+			first: { start: 4, end: 9 },
+			second: { start: 15, end: 20 },
+		});
+	});
+
+	it("matches whole graphemes independently for each quotation on the page", () => {
+		const matcher = new QuoteMatcher(document(["🚀 🧑‍🚀 🚀"]));
+		const rocket = { ...quote, exact: "🚀" };
+		const candidates = ambiguousCandidates(matcher.match(rocket));
+		const located = matcher.match({ ...rocket, prefix: " " });
+		const astronaut = matcher.match({ ...quote, exact: "🧑‍🚀" });
+		expect({
+			located,
+			astronaut,
+			count: candidates.count,
+			first: candidates.has({ start: 0, end: 2 }),
+			partial: candidates.has({ start: 6, end: 8 }),
+			last: candidates.has({ start: 9, end: 11 }),
+			wrongEnd: candidates.has({ start: 9, end: 10 }),
+			outside: candidates.has({ start: 11, end: 13 }),
+		}).toStrictEqual({
+			located: { kind: "unique", range: { start: 9, end: 11 } },
+			astronaut: { kind: "unique", range: { start: 3, end: 8 } },
+			count: 2,
+			first: true,
+			partial: false,
+			last: true,
+			wrongEnd: false,
+			outside: false,
+		});
+	});
+
+	it("rejects an empty quotation", () => {
+		expect(() => matchQuote({ ...quote, exact: "" }, document(["hello"], { ref: laterRef }))).toThrow(
+			InputValidationError,
+		);
+	});
+});
 
 describe(resolveAnnotation, () => {
 	it.each([originalRef, laterRef])("reports no positional anchor for a whole-document comment against %j", (ref) => {

@@ -23,7 +23,7 @@ import {
 import type {
 	AnnotationBindingAuthority,
 	DocumentAnnotationPage,
-	EarlierDocumentPin,
+	EarlierAnnotation,
 } from "../../src/service/document-annotations.ts";
 import { ExactReviewDrafts } from "../../src/storage/exact-review-drafts.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -155,7 +155,7 @@ function readPage(
 
 function earlier(root: StoreRoot, service: DocumentAnnotations, cursor?: string) {
 	return root.run((scope) =>
-		service.earlierPins(cursor === undefined ? {} : { cursor }, bindingAuthority(root, scope), new Map()),
+		service.earlierAnnotations(cursor === undefined ? {} : { cursor }, bindingAuthority(root, scope), new Map()),
 	);
 }
 
@@ -753,7 +753,7 @@ describe(DocumentAnnotations, () => {
 				[chart.nodeId, { structure: oldAnchor.structure, authorId, context: revenue }],
 				[total.nodeId, { structure: oldAnchor.structure, context: { ...repeated, unique: true } }],
 			]);
-			const page = await root.run((scope) => reader.earlierPins({}, bindingAuthority(root, scope), targets));
+			const page = await root.run((scope) => reader.earlierAnnotations({}, bindingAuthority(root, scope), targets));
 			const [costsPin, totalPin, chartPin] = before.items;
 			assert.ok(costsPin);
 			assert.ok(totalPin);
@@ -793,8 +793,8 @@ describe(DocumentAnnotations, () => {
 				items: [pin],
 			} = await earlier(root, reader);
 			assert.ok(pin);
-			const open = (item: EarlierDocumentPin) =>
-				root.run((scope) => reader.originalPin(item, bindingAuthority(root, scope)));
+			const open = (item: EarlierAnnotation) =>
+				root.run((scope) => reader.originalAnnotation(item, bindingAuthority(root, scope)));
 			const original = {
 				snapshot: {
 					version,
@@ -805,6 +805,7 @@ describe(DocumentAnnotations, () => {
 			};
 			const first = await open(pin);
 			expect(first).toStrictEqual(original);
+			assert.ok("point" in first);
 			Object.assign(first.point.position, { x: 0 });
 			const point = { nodeId: "a".repeat(64), position: { x: 0.1, y: 0.2 } };
 			const targets = new Map([[point.nodeId, { structure: oldAnchor.structure }]]);
@@ -827,11 +828,11 @@ describe(DocumentAnnotations, () => {
 				items: [pin],
 			} = await earlier(root, reader);
 			assert.ok(pin);
-			const open = (item: EarlierDocumentPin) =>
-				root.run((scope) => reader.originalPin(item, bindingAuthority(root, scope)));
+			const open = (item: EarlierAnnotation) =>
+				root.run((scope) => reader.originalAnnotation(item, bindingAuthority(root, scope)));
 			const expired = new ReviewConflictError("binding");
 			const stale = root.run((scope) =>
-				reader.originalPin(
+				reader.originalAnnotation(
 					pin,
 					bindingAuthority(root, scope, () => Promise.reject(expired)),
 				),
@@ -866,7 +867,7 @@ describe(DocumentAnnotations, () => {
 			]);
 			const page = async (service: DocumentAnnotations) => {
 				await readPage(root, service, {});
-				return root.run((scope) => service.earlierPins({}, bindingAuthority(root, scope), targets));
+				return root.run((scope) => service.earlierAnnotations({}, bindingAuthority(root, scope), targets));
 			};
 			const {
 				items: [pin],
@@ -874,7 +875,7 @@ describe(DocumentAnnotations, () => {
 			assert.ok(pin);
 			const candidate = { kind: "candidate", nodeId: second };
 			const manual = { kind: "manual", point: { nodeId: first, position: { x: 0.15, y: 0.4 } } };
-			const save = (item: EarlierDocumentPin, choice: unknown) =>
+			const save = (item: EarlierAnnotation, choice: unknown) =>
 				root.run((scope) => reader.confirmEarlierPin(item, choice, bindingAuthority(root, scope), targets));
 			const matched = {
 				...pin,
@@ -919,7 +920,7 @@ describe(DocumentAnnotations, () => {
 			const nodeId = "a".repeat(64);
 			const targets = new Map([[nodeId, { structure: oldAnchor.structure }]]);
 			const manual = { kind: "manual", point: { nodeId, position: oldAnchor.position } };
-			const save = (item: EarlierDocumentPin, choice: unknown) =>
+			const save = (item: EarlierAnnotation, choice: unknown) =>
 				root.run((scope) => reader.confirmEarlierPin(item, choice, bindingAuthority(root, scope), targets));
 			await expect(save({ ...pin }, manual)).rejects.toStrictEqual(new ReviewConflictError("authority"));
 			await expect(save(pin, { kind: "candidate", nodeId })).rejects.toBeInstanceOf(InputValidationError);
@@ -928,7 +929,44 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it("continues earlier pin discovery across an empty version window and a partially read journal", async () => {
+	it("keeps original passages and whole-document comments in earlier versions", async () => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root, "😀 café\n🌍 !");
+			const origin = new DocumentAnnotations(root, annotationSelection(version.ref));
+			const first = await submit(root, origin, {
+				expectedRevision: 0,
+				operationId: newOperationId(),
+				userComment: "Whole page",
+			});
+			const second = await submit(root, origin, {
+				expectedRevision: 1,
+				operationId: newOperationId(),
+				userComment: "A passage",
+				quote,
+			});
+			const { version: revised } = await seedReferenceVersion(root, "Revised");
+			const reader = new DocumentAnnotations(root, annotationSelection(revised.ref));
+			await readPage(root, reader, {});
+			const scope = {
+				version: version.ref.version,
+				resolvedAgainst: revised.ref,
+				bindingGeneration: binding.generation,
+			};
+			await expect(earlier(root, reader)).resolves.toStrictEqual({
+				items: [
+					{
+						...scope,
+						annotationId: second.annotationId,
+						comment: "A passage",
+						match: { kind: "quote", anchor: quote },
+					},
+					{ ...scope, annotationId: first.annotationId, comment: "Whole page", match: { kind: "document" } },
+				],
+			});
+		});
+	});
+
+	it("continues earlier comment discovery across an empty version window and a partially read journal", async () => {
 		await withReferenceStore(async (root) => {
 			const { version: original } = await seedReferenceVersion(root);
 			const origin = new DocumentAnnotations(root, annotationSelection(original.ref));
@@ -960,8 +998,8 @@ describe(DocumentAnnotations, () => {
 			expect({ pages, exhausted: oldest.nextCursor === undefined }).toStrictEqual({
 				pages: [
 					[],
-					[],
-					Array.from({ length: 8 }, (_, index) => ({ comment: `Comment ${12 - index}`, version: 1 })),
+					Array.from({ length: 10 }, (_, index) => ({ comment: `Comment ${24 - index}`, version: 1 })),
+					Array.from({ length: 10 }, (_, index) => ({ comment: `Comment ${14 - index}`, version: 1 })),
 					[4, 3, 2, 1].map((number) => ({ comment: `Comment ${number}`, version: 1 })),
 				],
 				exhausted: true,
@@ -1130,7 +1168,7 @@ describe(DocumentAnnotations, () => {
 				const result = await root
 					.run((scope) => {
 						const authority = bindingAuthority(root, scope, () => refuseMode(++admissions));
-						return target.earlierPins({}, authority, new Map(), (page) => {
+						return target.earlierAnnotations({}, authority, new Map(), (page) => {
 							delivered.push(page);
 						});
 					})
@@ -1183,7 +1221,7 @@ describe(DocumentAnnotations, () => {
 					assert.ok(next !== undefined);
 					return next();
 				});
-				return reader.earlierPins({}, authority, new Map(), (page) => {
+				return reader.earlierAnnotations({}, authority, new Map(), (page) => {
 					delivered.push(page);
 				});
 			});

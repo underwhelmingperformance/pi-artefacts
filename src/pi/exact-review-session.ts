@@ -18,9 +18,9 @@ import { DocumentAnnotations } from "../service/document-annotations.ts";
 import type {
 	AnnotationBindingAuthority,
 	DocumentAnnotationPage,
-	EarlierDocumentPin,
-	EarlierDocumentPins,
-	OriginalDocumentPin,
+	EarlierAnnotation,
+	EarlierAnnotations,
+	OriginalAnnotation,
 } from "../service/document-annotations.ts";
 import { ExactReviewDrafts } from "../storage/exact-review-drafts.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
@@ -236,27 +236,28 @@ export class ExactReviewSession {
 		return page;
 	}
 
-	async earlierDocumentPins(
+	async earlierAnnotations(
 		input: { readonly cursor?: string },
 		access: DraftRequestAuthority,
 		pinTargets: PinTargets,
-		present: (page: EarlierDocumentPins) => undefined,
-	): Promise<EarlierDocumentPins> {
+		present: (page: EarlierAnnotations) => undefined,
+	): Promise<EarlierAnnotations> {
 		const annotations = this.#selectedAnnotations();
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		const page = await this.#root.run(
-			(scope) => annotations.earlierPins(input, this.#annotationAuthority(scope, signal, access), pinTargets, present),
+			(scope) =>
+				annotations.earlierAnnotations(input, this.#annotationAuthority(scope, signal, access), pinTargets, present),
 			signal,
 		);
 		this.requireDelivery(access);
 		return page;
 	}
 
-	async originalPin(pin: EarlierDocumentPin, access: DraftRequestAuthority): Promise<OriginalDocumentPin> {
+	async originalAnnotation(pin: EarlierAnnotation, access: DraftRequestAuthority): Promise<OriginalAnnotation> {
 		const annotations = this.#selectedAnnotations();
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		const original = await this.#root.run(
-			(scope) => annotations.originalPin(pin, this.#annotationAuthority(scope, signal, access)),
+			(scope) => annotations.originalAnnotation(pin, this.#annotationAuthority(scope, signal, access)),
 			signal,
 		);
 		this.requireDelivery(access);
@@ -264,11 +265,11 @@ export class ExactReviewSession {
 	}
 
 	async confirmEarlierPin(
-		pin: EarlierDocumentPin,
+		pin: EarlierAnnotation,
 		choice: unknown,
 		access: DraftRequestAuthority,
 		pinTargets: PinTargets,
-	): Promise<EarlierDocumentPin> {
+	): Promise<EarlierAnnotation> {
 		const annotations = this.#selectedAnnotations();
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		const result = await this.#root.run(

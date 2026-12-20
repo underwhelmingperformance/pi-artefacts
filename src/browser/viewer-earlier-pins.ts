@@ -1,6 +1,6 @@
 import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
 import { decodeEarlierCapability, decodeEarlierResult } from "./viewer-earlier-pins-input.ts";
-import type { EarlierAuthorityLoss, EarlierCapability, EarlierPin } from "./viewer-earlier-pins-input.ts";
+import type { EarlierAuthorityLoss, EarlierCapability, EarlierComment } from "./viewer-earlier-pins-input.ts";
 import {
 	earlierDisclosureClosed,
 	earlierPresentation,
@@ -14,6 +14,7 @@ import type { RequestOriginal } from "./viewer-original-pin.ts";
 import { ViewerPinChooser } from "./viewer-pin-chooser.ts";
 import type { PlacementControls } from "./viewer-pin-chooser.ts";
 import type { ViewerPinPages } from "./viewer-pin-pages.ts";
+import type { SelectedText } from "./viewer-quote.ts";
 
 interface EarlierFields {
 	readonly capability: EarlierCapability;
@@ -36,14 +37,49 @@ function freshView(): string {
 	).join("");
 }
 
-function earlierRow(document: Readonly<Pick<Document, "createElement">>, pin: EarlierPin): HTMLLIElement {
+type QuoteControl = (range: SelectedText) => HTMLButtonElement | undefined;
+
+function earlierRow(
+	document: Readonly<Pick<Document, "createElement">>,
+	row: EarlierComment,
+	quoteControl: QuoteControl,
+): HTMLLIElement {
 	const item = document.createElement("li");
 	const original = document.createElement("strong");
-	original.textContent = `Original version ${pin.version}`;
+	original.textContent = `Original version ${row.version}`;
+	item.append(original);
+	if (row.kind === "document") {
+		const target = document.createElement("p");
+		target.textContent = "Whole artefact";
+		item.append(target);
+	}
+	if (row.kind === "quote") {
+		const passage = document.createElement("blockquote");
+		passage.dir = "auto";
+		passage.textContent = row.exact;
+		item.append(passage);
+	}
 	const comment = document.createElement("p");
 	comment.dir = "auto";
-	comment.textContent = pin.comment;
-	item.append(original, comment);
+	comment.textContent = row.comment;
+	item.append(comment);
+	if (row.kind !== "quote") {
+		return item;
+	}
+	const { match } = row;
+	if (match.kind === "missing" || match.kind === "ambiguous") {
+		const status = document.createElement("p");
+		status.textContent =
+			match.kind === "missing"
+				? "This passage is missing from this version."
+				: `This passage appears ${match.count} times in this version.`;
+		item.append(status);
+		return item;
+	}
+	const locate = quoteControl(match.range);
+	if (locate) {
+		item.append(locate);
+	}
 	return item;
 }
 
@@ -83,6 +119,7 @@ function earlierElements(comments: unknown, panel: unknown): EarlierElements | u
 
 export function createViewerEarlierPins(
 	pages: ViewerPinPages | undefined,
+	quoteControl: QuoteControl,
 	commentsElement: unknown,
 	panelElement: unknown,
 	requests: { readonly earlier: RequestEarlier; readonly original: RequestOriginal },
@@ -97,7 +134,7 @@ export function createViewerEarlierPins(
 	}
 	const { comments, panel, disclosure, version, list, status, pager } = elements;
 	let state = initialEarlierState;
-	let renderedPins: readonly EarlierPin[] | undefined = undefined;
+	let renderedPins: readonly EarlierComment[] | undefined = undefined;
 	let visible = false;
 	let transport: { readonly read: EarlierRead; readonly controller: AbortController } | undefined = undefined;
 	const document = comments.ownerDocument;
@@ -128,16 +165,16 @@ export function createViewerEarlierPins(
 			renderedPins = display.pins;
 			({ visible } = input);
 			const placements: Placement[] = [];
-			const items = display.pins.map((pin) => {
-				const item = earlierRow(document, pin);
-				if (visible && pin.point && pages) {
-					placements.push(pages.control(item, pin.annotationId, pin.point));
+			const items = display.pins.map((row) => {
+				const item = earlierRow(document, row, quoteControl);
+				if (visible && row.kind === "pin" && row.point && pages) {
+					placements.push(pages.control(item, row.annotationId, row.point));
 				}
-				const show = original?.control(pin, admit);
+				const show = original?.control(row, admit);
 				if (show) {
 					item.append(show);
 				}
-				const choose = chooser?.control(pin, admit);
+				const choose = row.kind === "pin" ? chooser?.control(row, admit) : undefined;
 				if (choose) {
 					item.append(choose);
 				}
@@ -161,7 +198,7 @@ export function createViewerEarlierPins(
 		if (status.textContent !== display.status) {
 			status.textContent = display.status;
 		}
-		const label = display.more ? "More earlier pins" : "Newest earlier pins";
+		const label = display.more ? "More earlier comments" : "Newest earlier comments";
 		if (pager.textContent !== label) {
 			pager.textContent = label;
 		}

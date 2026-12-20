@@ -5,24 +5,38 @@ import type { QuoteRange } from "../domain/review-text.ts";
 
 export const commentPageSize = 10;
 
-export type EarlierPinSummary<Id extends string = AnnotationId> = {
+interface EarlierComment<Id extends string> {
 	readonly annotationId: Id;
 	readonly comment: string;
 	readonly version: number;
-} & (
-	| {
-			readonly point?: ElementPinPoint;
-			readonly candidates?: never;
-			readonly position?: never;
-			readonly placement?: string;
-	  }
-	| {
-			readonly candidates: readonly string[];
-			readonly position: NormalisedElementPosition;
-			readonly placement: string;
-			readonly point?: never;
-	  }
-);
+}
+
+type EarlierQuoteMatch =
+	| { readonly kind: "missing" }
+	| { readonly kind: "ambiguous"; readonly count: number }
+	| { readonly kind: "unique" | "confirmed"; readonly range: QuoteRange & { readonly exact: string } };
+
+export type EarlierCommentSummary<Id extends string = AnnotationId> =
+	| EarlierPinSummary<Id>
+	| (EarlierComment<Id> & { readonly placement?: string } & (
+				| { readonly kind: "document" }
+				| { readonly kind: "quote"; readonly exact: string; readonly match: EarlierQuoteMatch }
+			));
+
+export type EarlierPinSummary<Id extends string = AnnotationId> = EarlierComment<Id> & { readonly kind: "pin" } & (
+		| {
+				readonly point?: ElementPinPoint;
+				readonly candidates?: never;
+				readonly position?: never;
+				readonly placement?: string;
+		  }
+		| {
+				readonly candidates: readonly string[];
+				readonly position: NormalisedElementPosition;
+				readonly placement: string;
+				readonly point?: never;
+		  }
+	);
 
 interface ViewerMutation<Operation> {
 	readonly capability: string;
@@ -137,7 +151,7 @@ export type Reply =
 	| { readonly kind: "feedback"; readonly status: "sent" | "pending" | "released" }
 	| { readonly kind: "replies"; readonly comments: readonly string[]; readonly next?: ReplyId }
 	| { readonly kind: "original"; readonly ticket: string; readonly version: number }
-	| { readonly kind: "earlier"; readonly pins: readonly EarlierPinSummary[]; readonly cursor?: string }
+	| { readonly kind: "earlier"; readonly pins: readonly EarlierCommentSummary[]; readonly cursor?: string }
 	| { readonly kind: "placed"; readonly placement: string; readonly point: ElementPinPoint }
 	| { readonly kind: "prepared"; readonly ticket: string }
 	| { readonly kind: "pair"; readonly code: string; readonly ticket: string }

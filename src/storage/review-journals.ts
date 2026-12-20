@@ -15,13 +15,13 @@ import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
 import type {
 	ReplyPage,
-	PinPlacementChange,
+	PlacementChange,
 	ReviewChange,
 	ReviewCommitEntry,
 	ReviewJournalPosition,
 	ReviewRevision,
 	SavedDraftSubmission,
-	SavedPinPlacement,
+	SavedPlacement,
 } from "./sqlite-reviews.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -31,8 +31,8 @@ export type ReviewQueries = Pick<
 	| "reviewOperation"
 	| "reviewSubmissions"
 	| "appendReview"
-	| "pinPlacements"
-	| "savePinPlacement"
+	| "placements"
+	| "savePlacement"
 	| "feedback"
 	| "freezeFeedback"
 	| "deliverFeedback"
@@ -41,9 +41,9 @@ export type ReviewQueries = Pick<
 	| "replies"
 >;
 
-export type { SavedPinPlacement } from "./sqlite-reviews.ts";
+export type { SavedPlacement } from "./sqlite-reviews.ts";
 
-export interface SavePinPlacement extends Omit<PinPlacementChange, "sourceScope" | "targetScope"> {
+export interface SavePlacement extends Omit<PlacementChange, "sourceScope" | "targetScope"> {
 	readonly sourceOwner: ReviewOwner;
 }
 
@@ -282,20 +282,20 @@ export class ReviewJournals {
 		return page;
 	}
 
-	pinPlacements(
+	placements(
 		owner: ReviewOwner,
 		scope: LockScope,
 		commitIds: readonly string[],
-	): Promise<ReadonlyMap<string, SavedPinPlacement>> {
-		return this.#queries(scope).pinPlacements(this.#scopeId(owner), commitIds);
+	): Promise<ReadonlyMap<string, SavedPlacement>> {
+		return this.#queries(scope).placements(this.#scopeId(owner), commitIds);
 	}
 
-	savePinPlacement(
+	savePlacement(
 		owner: ReviewOwner,
 		scope: LockScope,
-		input: SavePinPlacement,
+		input: SavePlacement,
 		validate: () => void,
-	): Promise<SavedPinPlacement> {
+	): Promise<SavedPlacement> {
 		const { sourceOwner, ...change } = input;
 		if (
 			owner.sessionId !== sourceOwner.sessionId ||
@@ -306,7 +306,7 @@ export class ReviewJournals {
 		}
 		const sourceScope = this.#scopeId(sourceOwner);
 		const targetScope = this.#scopeId(owner);
-		return this.#queries(scope).savePinPlacement({ ...change, sourceScope, targetScope }, validate);
+		return this.#queries(scope).savePlacement({ ...change, sourceScope, targetScope }, validate);
 	}
 
 	async inspectDocumentHistoryHead(owner: ReviewOwner, admission: LockScope): Promise<DocumentHistoryHeadSnapshot> {

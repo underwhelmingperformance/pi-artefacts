@@ -6,6 +6,7 @@ import type { ReadonlyDeep } from "type-fest";
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { ReadSnapshot } from "../../src/api/types.ts";
 import type { DraftRequestAuthority } from "../../src/domain/exact-review-draft.ts";
+import { quoteAt } from "../../src/domain/review-text.ts";
 import { transformReviewRendition } from "../../src/export/static-html.ts";
 import type { ExactReviewSession } from "../../src/pi/exact-review-session.ts";
 import { earlierNotes, originalComment } from "./earlier-pin-notes.ts";
@@ -15,8 +16,8 @@ export async function submitEarlierPins(
 	review: Pick<ExactReviewSession, "submitDocument">,
 	authority: DraftRequestAuthority,
 ): Promise<void> {
-	const { targets } = await transformReviewRendition(snapshot);
-	assert.ok(targets);
+	const { targets, text } = await transformReviewRendition(snapshot);
+	assert.ok(targets && text !== undefined);
 	await review.submitDocument(
 		{ operationId: newOperationId(), expectedRevision: 0, userComment: originalComment },
 		authority,
@@ -39,5 +40,18 @@ export async function submitEarlierPins(
 			);
 		},
 		{ concurrency: 1 },
+	);
+	const passage = "Saturday sailings only.";
+	const start = text.indexOf(passage);
+	const quote = quoteAt(text, { start, end: start + passage.length });
+	assert.ok(quote);
+	await review.submitDocument(
+		{
+			operationId: newOperationId(),
+			expectedRevision: earlierNotes.length + 1,
+			userComment: "Check the weekend timetable.",
+			quote,
+		},
+		authority,
 	);
 }

@@ -4,9 +4,9 @@ import { escapeSource } from "./source-highlighting.ts";
 
 function viewerEarlierPinsMarkup(version: number): string {
 	return `<details id="earlier-pins" data-version="${version}" aria-labelledby="earlier-pins-summary" hidden>
-<summary id="earlier-pins-summary">Earlier pins</summary>
+<summary id="earlier-pins-summary">Earlier comments</summary>
 <p id="earlier-pins-status" role="status"></p><ol></ol>
-<button type="button" id="earlier-pins-pager" aria-disabled="true">Newest earlier pins</button>
+<button type="button" id="earlier-pins-pager" aria-disabled="true">Newest earlier comments</button>
 </details>`;
 }
 

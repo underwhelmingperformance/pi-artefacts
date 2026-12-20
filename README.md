@@ -893,10 +893,14 @@ replies** to continue or **Newest replies** to refresh. Press Escape to return t
 `answer` action of the `artefact` tool on the branch that received the comment. If you want both a reply and a revision,
 ask Pi to reply first. Publishing or checking out another version prevents further replies to that batch.
 
-In the limited preview, expand **Earlier pins** inside **Comments** to read submitted element-pin comments from the
-binding's checked history. Choose **View original** to open a read-only preview of the version where you placed the pin.
-The preview highlights the original element and opens any enclosing disclosures. Choose **Return to version** to resume
-the current preview with your draft and reading position intact.
+In the limited preview, expand **Earlier comments** inside **Comments** to read comments on earlier versions of this
+artefact. Choose **View original** to open a read-only preview. The preview highlights the original element or quoted
+passage and opens any enclosing disclosures. For a whole-artefact comment, the viewer shows the source of `index.html`
+if it cannot render the original. If the file contains binary data or invalid UTF-8, the viewer explains why it cannot
+show the source. Choose **Return to version** to resume the current preview with your draft and reading position intact.
+
+For a quoted passage, **Locate text** highlights the matching passage in the current version. If the text is missing or
+several passages match, the original quotation remains available.
 
 When a single element matches the original evidence, the preview shows a marker and **Locate** takes you to that
 element. If several elements match or the evidence conflicts, choose **Review matches**. The viewer dims the rest of the
@@ -906,13 +910,13 @@ page and numbers the candidates. Click a candidate or use the left and right arr
 Choose **Place pin** if the original element has gone, **Move pin** to adjust a marker, or **Pick another element** if
 the suggestions are wrong. Pick the element and confirm. The new position applies only to the displayed version. The
 original pin and any unfinished comment stay unchanged. If the viewer cannot verify a save, choose **Newest earlier
-pins** to check the saved position before trying again.
+comments** to check the saved position before trying again.
 
-Collapsing **Earlier pins** removes only the earlier markers. **More earlier pins** continues to the next part, even if
-this part is empty. At the end, the same button becomes **Newest earlier pins**. The selected version's composer remains
-independent. **Earlier pins** is not available in exact source. If the rendition is unavailable, **Comment** still opens
-the whole-artefact composer in exact source. An open by version reference alone is read-only because it does not select
-a binding.
+Collapsing **Earlier comments** removes only the earlier markers. **More earlier comments** continues to the next part,
+even if this part is empty. At the end, the same button becomes **Newest earlier comments**. The selected version's
+composer remains independent. **Earlier comments** is not available in exact source. If the rendition is unavailable,
+**Comment** still opens the whole-artefact composer in exact source. An open by version reference alone is read-only
+because it does not select a binding.
 
 On first use, enter the browser's pairing code in Pi and continue in the same tab. The viewer saves your draft,
 including the selected text or element, as you type. Wait for **Draft saved privately** before reloading. Reopen the

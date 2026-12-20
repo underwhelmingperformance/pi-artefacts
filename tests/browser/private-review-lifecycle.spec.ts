@@ -37,11 +37,34 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const pane = page.locator("#earlier-pins");
 		const [historical] = await Promise.all([
 			page.waitForResponse((reply) => isEarlierRead(reply.request())),
-			pane.getByText("Earlier pins", { exact: true }).click(),
+			pane.getByText("Earlier comments", { exact: true }).click(),
 		]);
 		expect(historical.status()).toBe(200);
-		await expect(pane.getByRole("listitem")).toHaveCount(earlierNotes.length);
-		await expect(pane.getByText(originalComment, { exact: true })).toHaveCount(0);
+		await expect(pane.getByRole("listitem")).toHaveCount(earlierNotes.length + 2);
+		const quoted = pane.getByRole("listitem").filter({ hasText: "Check the weekend timetable." });
+		await expect(quoted.locator("blockquote")).toHaveText("Saturday sailings only.");
+		await quoted.getByRole("button", { name: "Locate text" }).click();
+		const rendition = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+		await expect
+			.poll(() =>
+				rendition
+					.locator("body")
+					.evaluate(() =>
+						[...(CSS.highlights.get("review-quote") ?? [])].map((range) =>
+							range instanceof Range ? range.toString() : undefined,
+						),
+					),
+			)
+			.toStrictEqual(["Saturday sailings only."]);
+		const originalButton = quoted.getByRole("button", { name: "View original" });
+		await originalButton.click();
+		const originalPreview = page.getByTitle("Version 1 preview").contentFrame();
+		await expect(originalPreview.locator("mark#original-pin")).toHaveText("Saturday sailings only.");
+		await page.getByRole("button", { name: "Return to version 2" }).click();
+		await expect(originalButton).toBeFocused();
+		const whole = pane.getByRole("listitem").filter({ hasText: originalComment });
+		await expect(whole.getByText("Whole artefact", { exact: true })).toBeVisible();
+		await expect(whole.getByRole("button", { includeHidden: true })).toHaveText(["View original"]);
 		await pMap(
 			earlierNotes,
 			async ([label, comment]) => {
@@ -66,7 +89,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(marker).toBeInViewport();
 		await marker.press("Enter");
 		await expect(locate).toBeFocused();
-		await pane.getByText("Earlier pins", { exact: true }).press("Enter");
+		await pane.getByText("Earlier comments", { exact: true }).press("Enter");
 		await expect(page.locator("#pin-markers button")).toHaveCount(0);
 		await expect(page.getByText("Version 2", { exact: true })).toBeVisible();
 		await expect(page.getByRole("region", { name: "Limited source-derived preview" })).toBeVisible();
@@ -685,7 +708,7 @@ test("reviews competing matches and manually places a missing pin without editin
 	await expect(original).toBeFocused();
 	expect(await frame.locator("body").evaluate(() => scrollY)).toBe(position);
 	await expect(editor).toHaveValue(draft);
-	await pane.getByRole("button", { name: "Newest earlier pins" }).click();
+	await pane.getByRole("button", { name: "Newest earlier comments" }).click();
 	await expect(pane.locator("#earlier-pins-status")).toHaveText("");
 	await expect(missing.getByRole("button", { name: "Locate New route" })).toBeEnabled();
 	await expect(row.getByRole("button", { name: "Locate Field review" })).toBeEnabled();
@@ -727,7 +750,9 @@ for (const change of ["review ends", "binding changes", "request fails"] as cons
 		await original.click();
 		const dialog = page.getByRole("dialog", { name: "Original version 1" });
 		if (change === "request fails") {
-			await expect(dialog.getByRole("status")).toContainText("Return to the current version and refresh Earlier pins.");
+			await expect(dialog.getByRole("status")).toContainText(
+				"Return to the current version and refresh Earlier comments.",
+			);
 			await expect(dialog.locator("iframe")).toHaveCount(0);
 			await dialog.getByRole("button", { name: "Return to version 2" }).click();
 			await expect(original).toBeFocused();
@@ -863,7 +888,7 @@ test("confirms a manual placement only while the selected point on a tall elemen
 	await terminal.quit();
 });
 
-test("reloads earlier pins after the preview disconnects during confirmation", async ({ page }) => {
+test("reloads earlier comments after the preview disconnects during confirmation", async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-place-reload-"));
 	await using terminal = launchPi("regular", scratch.path, "submitted-pins");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -896,7 +921,7 @@ test("reloads earlier pins after the preview disconnects during confirmation", a
 	} finally {
 		release.resolve();
 	}
-	await pane.getByRole("button", { name: "Newest earlier pins" }).click();
+	await pane.getByRole("button", { name: "Newest earlier comments" }).click();
 	await expect(row.getByRole("button", { name: "Locate Field review" })).toBeEnabled();
 	await closeReview(page);
 	await terminal.quit();

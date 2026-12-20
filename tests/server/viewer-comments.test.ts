@@ -9,12 +9,15 @@ import { describe, expect, it, vi } from "vitest";
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { VersionRef } from "../../src/api/types.ts";
 import { reviewAnnotationId, ReviewConflictError, reviewDigest } from "../../src/domain/review-journal.ts";
+import { STATIC_HTML_LIMITS } from "../../src/export/static-html-types.ts";
 import { transformReviewRendition } from "../../src/export/static-html.ts";
 import type { ReviewContent } from "../../src/export/static-html.ts";
 import { ExactReviewSession } from "../../src/pi/exact-review-session.ts";
 import { commentPageSize } from "../../src/protocol/viewer-comments.ts";
+import { InertPreviewError } from "../../src/server/inert-preview.ts";
 import type { LocalApprovalResponse } from "../../src/server/local-approval-view.ts";
 import { listenNodeLocalApproval } from "../../src/server/node-local-approval.ts";
+import { originalRendition } from "../../src/server/original-pin.ts";
 import { PrivateReviewFormError } from "../../src/server/private-review-form.ts";
 import type { ConfirmViewerReviewPairing } from "../../src/server/private-review-pairing.ts";
 import { ViewerComments } from "../../src/server/viewer-comments.ts";
@@ -29,9 +32,10 @@ import type { ReviewJournalOptions } from "../../src/storage/review-journals.ts"
 import type { ReplyPage } from "../../src/storage/sqlite-reviews.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
 import { allocation, binding } from "../domain/storage-model-fixtures.ts";
-import { elements } from "../render/fixtures.ts";
+import { elements, htmlElement } from "../render/fixtures.ts";
 import { seedReferenceVersion, withReferenceStore } from "../storage/retained-reference-fixtures.ts";
 import { reviewQueries } from "../storage/review-queries.ts";
+import { publishedPreviewFixture } from "./published-preview-fixture.ts";
 
 const origin = new URL("http://127.0.0.1:4321");
 const capability = "a".repeat(64);
@@ -174,7 +178,7 @@ function fixture(
 	admit?: (signal: Readonly<AbortSignal>) => Promise<void>,
 	extraTokens: readonly string[] = [],
 	content?: ReviewContent,
-	annotations?: Session | NonNullable<Session["earlierDocumentPins"]>,
+	annotations?: Session | NonNullable<Session["earlierAnnotations"]>,
 	viewerOrigin = origin,
 ) {
 	const revoked = new AbortController();
@@ -247,7 +251,7 @@ function fixture(
 					documentAnnotations: read,
 					feedback,
 					replies,
-					...(annotations === undefined ? {} : { earlierDocumentPins: annotations }),
+					...(annotations === undefined ? {} : { earlierAnnotations: annotations }),
 					replayDocument: replay,
 					reviseDocument: vi.fn<Session["reviseDocument"]>(),
 					replayDocumentRevision: vi.fn<Session["replayDocumentRevision"]>(),
@@ -282,7 +286,7 @@ function fixture(
 			run,
 		},
 		content,
-		session.earlierDocumentPins !== undefined,
+		session.earlierAnnotations !== undefined,
 	);
 	const confirmCode = async (value = code) => (await pairing.promise)(value);
 	return {
@@ -428,7 +432,7 @@ async function seedNativeEarlierPin(root: StoreRoot, ref: VersionRef, comment: s
 		},
 	);
 	assert.ok(annotationId !== undefined);
-	return { annotationId, comment, version: ref.version };
+	return { kind: "pin", annotationId, comment, version: ref.version };
 }
 
 interface LoopbackReviewRequest {
@@ -3719,17 +3723,15 @@ describe("viewer comments", () => {
 			match: { kind: "unique", point: { nodeId: "a".repeat(64), position: { x: 0, y: 1 } } },
 		} as const;
 		const pages = [{ items: [], nextCursor: "private cursor" }, { items: [placement] }].values();
-		const earlier = vi.fn<NonNullable<Session["earlierDocumentPins"]>>(
-			async (_input, authority, inventory, present) => {
-				assert.deepStrictEqual(inventory, targets);
-				await Promise.resolve();
-				authority.requireCurrent();
-				const page = pages.next().value;
-				assert.ok(page !== undefined);
-				present(page);
-				return page;
-			},
-		);
+		const earlier = vi.fn<NonNullable<Session["earlierAnnotations"]>>(async (_input, authority, inventory, present) => {
+			assert.deepStrictEqual(inventory, targets);
+			await Promise.resolve();
+			authority.requireCurrent();
+			const page = pages.next().value;
+			assert.ok(page !== undefined);
+			present(page);
+			return page;
+		});
 		const review = fixture(undefined, undefined, [], { targets }, earlier);
 		try {
 			await review.start();
@@ -3747,7 +3749,7 @@ describe("viewer comments", () => {
 			}).toStrictEqual({
 				otherView: { kind: "error", reason: "invalid" },
 				otherRecipient: unavailable,
-				continuation: { kind: "earlier", pins: [{ ...pin, point: placement.match.point }] },
+				continuation: { kind: "earlier", pins: [{ ...pin, kind: "pin", point: placement.match.point }] },
 				inputs: [{}, { cursor: "private cursor" }],
 			});
 		} finally {
@@ -3808,6 +3810,46 @@ describe("viewer comments", () => {
 		} finally {
 			await review.viewer.close();
 		}
+	});
+
+	it("explains when the original whole artefact cannot be displayed as text", async () => {
+		const snapshot = publishedPreviewFixture(new Uint8Array([255]));
+		const comment = {
+			annotationId: reviewAnnotationId(capability, operation),
+			version: 1,
+			comment: "Review this publication",
+			resolvedAgainst: { ...snapshot.version.ref, version: 2 },
+			match: { kind: "document" },
+		} as const;
+		const html = await originalRendition(comment, { snapshot, document: true });
+		assert.ok(html !== undefined);
+		expect(elements(html, ["p", "script"])).toStrictEqual([
+			htmlElement("p", { role: "status" }, "Binary or invalid UTF-8 file; source is unavailable."),
+		]);
+	});
+
+	it.each([
+		{ reason: "oversized HTML", suffix: "x".repeat(STATIC_HTML_LIMITS.sourceBytes) },
+		{ reason: "a missing local image", suffix: '<img src="absent.png">' },
+	])("shows exact source for a whole-artefact comment when $reason prevents a preview", async ({ suffix }) => {
+		const source = `\n</code></pre><script>check("A&B")</script>\r\n${suffix}`;
+		const snapshot = publishedPreviewFixture(source, [{ path: "theme.css", mediaType: "text/css", data: "body{}" }]);
+		const pin = {
+			annotationId: reviewAnnotationId(capability, operation),
+			version: 1,
+			comment: "Check the whole artefact",
+			resolvedAgainst: { ...snapshot.version.ref, version: 2 },
+			match: { kind: "document" },
+		} as const;
+		const original = { snapshot, document: true } as const;
+		const html = await originalRendition(pin, original);
+		assert.ok(html !== undefined);
+		expect(elements(html, ["pre", "script", "img"])).toStrictEqual([htmlElement("pre", {}, source)]);
+
+		const [, asset] = snapshot.files;
+		assert.ok(asset !== undefined);
+		asset.data.fill(0);
+		await expect(originalRendition(pin, original)).rejects.toBeInstanceOf(InertPreviewError);
 	});
 
 	it("serves the marked original once to the paired viewer and revokes outstanding tickets", async () => {

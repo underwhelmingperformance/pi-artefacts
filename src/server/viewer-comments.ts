@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { AnnotationId, BatchId, Generation, OperationId, ReplyId, VersionRef } from "../api/types.ts";
+import { QuoteMatcher } from "../domain/annotation-resolution.ts";
 import type { OriginalAnnotationAnchor } from "../domain/annotation-resolution.ts";
 import type {
 	DraftRequestAuthority,
@@ -17,7 +18,7 @@ import { quoteAt } from "../domain/review-text.ts";
 import type { ReviewContent } from "../export/static-html.ts";
 import { commentPageSize } from "../protocol/viewer-comments.ts";
 import type {
-	EarlierPinSummary,
+	EarlierCommentSummary,
 	Reply,
 	ViewerCommentRow,
 	ViewerDraftInput,
@@ -30,9 +31,9 @@ import type { FeedbackRequest, FeedbackResult } from "../service/annotation-feed
 import { DocumentAnnotationCursorError } from "../service/document-annotations.ts";
 import type {
 	DocumentAnnotationPage,
-	EarlierDocumentPin,
-	EarlierDocumentPins,
-	OriginalDocumentPin,
+	EarlierAnnotation,
+	EarlierAnnotations,
+	OriginalAnnotation,
 	ReviseDocumentAnnotationInput,
 	SubmitDocumentAnnotationInput,
 } from "../service/document-annotations.ts";
@@ -41,7 +42,7 @@ import { previewResponse, renditionPolicy } from "./inert-preview.ts";
 import type { PreviewResponse } from "./inert-preview.ts";
 import { headersMatch } from "./local-approval.ts";
 import type { LocalApprovalExchange, LocalApprovalHost } from "./local-approval.ts";
-import { originalPinRendition } from "./original-pin.ts";
+import { originalRendition } from "./original-pin.ts";
 import { maxPendingReviewTabs, PrivateReviewPairing } from "./private-review-pairing.ts";
 import type { ConfirmViewerReviewPairing, ViewerReviewPairingResult } from "./private-review-pairing.ts";
 import { formLength, reviewConflict, revisionConflict } from "./review-form-input.ts";
@@ -72,19 +73,22 @@ interface ViewerAnnotationSession {
 		present: (state: Extract<ExactReviewDraftState, { status: "saved" }> | undefined) => undefined,
 	) => Promise<void>;
 	readonly mutate: (request: ExactReviewDraftMutation, authority: DraftRequestAuthority) => Promise<ReviewReceipt>;
-	readonly originalPin?: (pin: EarlierDocumentPin, authority: DraftRequestAuthority) => Promise<OriginalDocumentPin>;
+	readonly originalAnnotation?: (
+		pin: EarlierAnnotation,
+		authority: DraftRequestAuthority,
+	) => Promise<OriginalAnnotation>;
 	readonly confirmEarlierPin?: (
-		pin: EarlierDocumentPin,
+		pin: EarlierAnnotation,
 		choice: PinChoice,
 		authority: DraftRequestAuthority,
 		pinTargets: PinTargets,
-	) => Promise<EarlierDocumentPin>;
-	readonly earlierDocumentPins?: (
+	) => Promise<EarlierAnnotation>;
+	readonly earlierAnnotations?: (
 		input: { readonly cursor?: string },
 		authority: DraftRequestAuthority,
 		pinTargets: PinTargets,
-		present: (page: EarlierDocumentPins) => undefined,
-	) => Promise<EarlierDocumentPins>;
+		present: (page: EarlierAnnotations) => undefined,
+	) => Promise<EarlierAnnotations>;
 	readonly requireDelivery: (authority?: DraftRequestAuthority) => void;
 	readonly withAnnotationPairingBinding: (effect: () => undefined, authority: DraftRequestAuthority) => Promise<void>;
 	readonly documentAnnotations: (
@@ -382,7 +386,7 @@ class PairedViewerComments {
 	readonly #closeAcknowledgements: ViewerCloseAcknowledgements;
 	readonly #content: ReviewContent;
 	readonly #earlierAvailable: boolean;
-	readonly #placements = new Map<string, EarlierDocumentPin>();
+	readonly #placements = new Map<string, EarlierAnnotation>();
 	#original: OriginalPreview | undefined;
 	#earlierContinuation: { readonly view: string; readonly token: string; readonly cursor: string } | undefined;
 	#admission: ViewerCommentAdmission | undefined;
@@ -1124,15 +1128,15 @@ class PairedViewerComments {
 		authority: DraftRequestAuthority,
 	): Promise<void> {
 		const pin = this.#placements.get(placement);
-		if (!pin || !session.originalPin) {
+		if (!pin || !session.originalAnnotation) {
 			await exchange.respond(stale, authority.signal);
 			return;
 		}
 		let html: string | undefined = undefined;
 		try {
-			const original = await session.originalPin(pin, authority);
+			const original = await session.originalAnnotation(pin, authority);
 			authority.requireCurrent();
-			html = await originalPinRendition(pin, original);
+			html = await originalRendition(pin, original);
 		} catch (error) {
 			if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
 				throw error;
@@ -1150,15 +1154,42 @@ class PairedViewerComments {
 		});
 	}
 
-	#offerPlacement(pin: EarlierDocumentPin): string {
+	#offerPlacement(pin: EarlierAnnotation): string {
 		const ticket = this.#host.capability();
 		this.#placements.set(ticket, pin);
 		return ticket;
 	}
 
-	#earlierSummary(pin: EarlierDocumentPin, offer: boolean): EarlierPinSummary {
+	#earlierSummary(pin: EarlierAnnotation, offer: boolean, quotes: QuoteMatcher): EarlierCommentSummary {
 		const { annotationId, comment, version, match } = pin;
-		const summary = { annotationId, comment, version };
+		const row = { annotationId, comment, version };
+		if (match.kind === "document" || match.kind === "quote") {
+			const original = offer ? { placement: this.#offerPlacement(pin) } : {};
+			if (match.kind === "document") {
+				return { ...row, ...original, kind: "document" };
+			}
+			const { anchor, confirmed } = match;
+			const quote = { ...row, ...original, kind: "quote", exact: anchor.exact } as const;
+			if (confirmed) {
+				const passage = quoteAt(this.#content.text ?? "", confirmed);
+				return passage
+					? { ...quote, match: { kind: "confirmed", range: { ...confirmed, exact: passage.exact } } }
+					: { ...quote, match: { kind: "missing" } };
+			}
+			const located = quotes.match(anchor);
+			switch (located.kind) {
+				case "missing": {
+					return { ...quote, match: located };
+				}
+				case "ambiguous": {
+					return { ...quote, match: { kind: "ambiguous", count: located.candidates.count } };
+				}
+				case "unique": {
+					return { ...quote, match: { kind: "unique", range: { ...located.range, exact: anchor.exact } } };
+				}
+			}
+		}
+		const summary = { ...row, kind: "pin" } as const;
 		const current = match.kind === "unique" || match.kind === "confirmed" ? { point: match.point } : {};
 		if (!offer) {
 			return { ...summary, ...current };
@@ -1206,7 +1237,7 @@ class PairedViewerComments {
 		{ view, cursor }: Extract<Input, { readonly action: "earlier" }>,
 		authority: DraftRequestAuthority,
 	): Promise<void> {
-		if (!this.#earlierAvailable || session.earlierDocumentPins === undefined) {
+		if (!this.#earlierAvailable || session.earlierAnnotations === undefined) {
 			await exchange.respond(unavailable, authority.signal);
 			return;
 		}
@@ -1217,7 +1248,7 @@ class PairedViewerComments {
 		}
 		let delivery: Promise<boolean> | undefined = undefined;
 		try {
-			await session.earlierDocumentPins(
+			await session.earlierAnnotations(
 				cursor === undefined || continuation === undefined ? {} : { cursor: continuation.cursor },
 				authority,
 				this.#content.targets ?? new Map(),
@@ -1228,7 +1259,10 @@ class PairedViewerComments {
 						nextCursor === undefined || token === undefined ? undefined : { view, cursor: nextCursor, token };
 					this.#placements.clear();
 					const canPlace = session.confirmEarlierPin !== undefined && (this.#content.targets?.size ?? 0) > 0;
-					const pins = items.map((pin) => this.#earlierSummary(pin, canPlace || session.originalPin !== undefined));
+					const quotes = new QuoteMatcher({ text: this.#content.text ?? "", elements: [] });
+					const pins = items.map((pin) =>
+						this.#earlierSummary(pin, canPlace || session.originalAnnotation !== undefined, quotes),
+					);
 					delivery = exchange.respond(
 						jsonReply(200, { kind: "earlier", pins, ...(token === undefined ? {} : { cursor: token }) }),
 						authority.signal,

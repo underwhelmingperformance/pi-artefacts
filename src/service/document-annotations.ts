@@ -39,6 +39,7 @@ import type {
 	SubmitReviewInput,
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { QuoteRange } from "../domain/review-text.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { PublishedReads } from "../storage/published-reads.ts";
@@ -190,46 +191,53 @@ interface AnnotationPageContinuations {
 	readonly next: ReviewJournalContinuation | undefined;
 }
 
-export interface EarlierDocumentPin extends PinPlacement {
+type EarlierMatch =
+	| PinPlacement["match"]
+	| { readonly kind: "document" }
+	| { readonly kind: "quote"; readonly anchor: OriginalQuoteAnchor; readonly confirmed?: QuoteRange };
+
+export interface EarlierAnnotation extends Omit<PinPlacement, "match"> {
+	readonly match: EarlierMatch;
 	readonly comment: string;
 	readonly version: number;
 }
 
-export type EarlierDocumentPins = Page<EarlierDocumentPin>;
+export type EarlierAnnotations = Page<EarlierAnnotation>;
 
-export interface OriginalDocumentPin {
-	readonly snapshot: ReadSnapshot;
-	readonly point: ElementPinPoint;
-}
+type OriginalTarget =
+	| { readonly point: ElementPinPoint }
+	| { readonly quote: OriginalQuoteAnchor }
+	| { readonly document: true };
+export type OriginalAnnotation = { readonly snapshot: ReadSnapshot } & OriginalTarget;
 
 interface EarlierHistoryPosition {
 	readonly throughVersion: number;
 	readonly at?: ReviewJournalContinuation;
 }
 
-interface EarlierPinSource {
+interface EarlierSource {
 	readonly commitId: string;
-	readonly pin: EarlierDocumentPin;
-	readonly point: ElementPinPoint;
+	readonly annotation: EarlierAnnotation;
+	readonly original: OriginalTarget;
 }
 
-interface IssuedPin extends EarlierPinSource {
+interface IssuedAnnotation extends EarlierSource {
 	readonly revision: number;
 }
 
-interface EarlierPinBatch {
-	readonly pins: readonly EarlierPinSource[];
+interface EarlierBatch {
+	readonly comments: readonly EarlierSource[];
 	readonly position?: EarlierHistoryPosition;
 }
 
-interface EarlierPinContinuation {
+interface EarlierContinuation {
 	readonly token: string;
 	readonly head: ReviewHead;
 	readonly position: EarlierHistoryPosition;
 }
 
 const earlierVersionLimit = 8;
-const earlierPinLimit = 10;
+const earlierCommentLimit = 10;
 
 type DocumentAnnotation = AnnotationSnapshot & {
 	readonly feedback?: { readonly batchId: BatchId; readonly status: "pending" | "sent" };
@@ -271,12 +279,12 @@ export class DocumentAnnotations {
 		| "withFeedback"
 		| "inspectDocumentHistory"
 		| "inspectDocumentHistoryHead"
-		| "pinPlacements"
-		| "savePinPlacement"
+		| "placements"
+		| "savePlacement"
 	>;
 	readonly #retained: Pick<RetainedReferences, "run">;
-	readonly #issuedPins = new WeakMap<EarlierDocumentPin, IssuedPin>();
-	#earlierContinuation: EarlierPinContinuation | undefined;
+	readonly #issuedAnnotations = new WeakMap<EarlierAnnotation, IssuedAnnotation>();
+	#earlierContinuation: EarlierContinuation | undefined;
 	#continuations: AnnotationPageContinuations | undefined;
 
 	constructor(
@@ -375,12 +383,12 @@ export class DocumentAnnotations {
 		return result;
 	}
 
-	async earlierPins(
+	async earlierAnnotations(
 		value: unknown,
 		authority: AnnotationBindingAuthority,
 		pinTargets: PinTargets,
-		present?: (page: EarlierDocumentPins) => undefined,
-	): Promise<EarlierDocumentPins> {
+		present?: (page: EarlierAnnotations) => undefined,
+	): Promise<EarlierAnnotations> {
 		const fields = fixedDataFields(value, [[], ["cursor"]]);
 		const cursor = fields.get("cursor");
 		const { scope, requireCurrent, useBinding } = authority;
@@ -392,7 +400,7 @@ export class DocumentAnnotations {
 		const { ref } = this.#selection.key;
 		const position = continuation?.position ?? { throughVersion: ref.version - 1 };
 		const target = { ref, bindingGeneration: this.#selection.generation, pinTargets };
-		const batch = await this.#earlierPinBatch(position, authority, target);
+		const batch = await this.#earlierBatch(position, authority, target);
 		const snapshot = await this.#journals.inspectDocumentHistoryHead(this.#owner, scope);
 		if (continuation !== undefined && !sameHead(continuation.head, snapshot.head)) {
 			throw new ReviewConflictError("revision");
@@ -411,7 +419,7 @@ export class DocumentAnnotations {
 						head: snapshot.head,
 						position: batch.position,
 					};
-		const result: { value?: EarlierDocumentPins } = {};
+		const result: { value?: EarlierAnnotations } = {};
 		await useBinding((bindingScope) =>
 			snapshot.run(bindingScope, (head, journalScope) => {
 				requireCurrent();
@@ -421,7 +429,7 @@ export class DocumentAnnotations {
 				return this.#retained.run(journalScope, async (_fence, fenceScope) => {
 					await checkedPublishedReference(this.#root, ref, fenceScope);
 					requireCurrent();
-					const items = await this.#placedPins(batch.pins, fenceScope, pinTargets);
+					const items = await this.#placedComments(batch.comments, fenceScope, pinTargets);
 					requireCurrent();
 					result.value = { items, ...(next === undefined ? {} : { nextCursor: next.token }) };
 					this.#earlierContinuation = next;
@@ -436,48 +444,57 @@ export class DocumentAnnotations {
 		return result.value;
 	}
 
-	async #placedPins(sources: readonly EarlierPinSource[], scope: LockScope, targets: PinTargets) {
+	async #placedComments(sources: readonly EarlierSource[], scope: LockScope, targets: PinTargets) {
 		if (sources.length === 0) {
 			return [];
 		}
-		const saved = await this.#journals.pinPlacements(
+		const saved = await this.#journals.placements(
 			this.#owner,
 			scope,
 			sources.map(({ commitId }) => commitId),
 		);
 		return sources.map((source) => {
 			const choice = saved.get(source.commitId);
-			let { match } = source.pin;
-			if (choice !== undefined) {
+			let { match } = source.annotation;
+			if (choice?.match.kind === "quote") {
+				if (match.kind !== "quote") {
+					throw new ReviewConflictError("revision");
+				}
+				match = { ...match, confirmed: choice.match.range };
+			}
+			if (choice?.match.kind === "confirmed") {
+				if (match.kind === "document" || match.kind === "quote") {
+					throw new ReviewConflictError("revision");
+				}
 				match = targets.has(choice.match.point.nodeId) ? choice.match : { kind: "missing" };
 			}
-			return this.#issuePin(source, match, choice?.revision ?? 0);
+			return this.#issueAnnotation(source, match, choice?.revision ?? 0);
 		});
 	}
 
-	#issuePin(source: EarlierPinSource, match: PinPlacement["match"], revision: number): EarlierDocumentPin {
-		const pin = { ...source.pin, match };
+	#issueAnnotation(source: EarlierSource, match: EarlierMatch, revision: number): EarlierAnnotation {
+		const pin = { ...source.annotation, match };
 		const item = structuredClone(pin);
-		this.#issuedPins.set(item, { ...source, pin, revision });
+		this.#issuedAnnotations.set(item, { ...source, annotation: pin, revision });
 		return item;
 	}
 
-	#issuedPin(pin: EarlierDocumentPin): IssuedPin {
-		const issued = this.#issuedPins.get(pin);
-		if (issued === undefined || !isDeepStrictEqual(issued.pin, pin)) {
+	#issuedAnnotation(pin: EarlierAnnotation): IssuedAnnotation {
+		const issued = this.#issuedAnnotations.get(pin);
+		if (issued === undefined || !isDeepStrictEqual(issued.annotation, pin)) {
 			throw new ReviewConflictError("authority");
 		}
 		return issued;
 	}
 
-	async originalPin(pin: EarlierDocumentPin, authority: AnnotationBindingAuthority): Promise<OriginalDocumentPin> {
+	async originalAnnotation(pin: EarlierAnnotation, authority: AnnotationBindingAuthority): Promise<OriginalAnnotation> {
 		authority.requireCurrent();
-		const issued = this.#issuedPin(pin);
-		const ref = { artefactId: this.#selection.key.ref.artefactId, version: issued.pin.version };
+		const issued = this.#issuedAnnotation(pin);
+		const ref = { artefactId: this.#selection.key.ref.artefactId, version: issued.annotation.version };
 		await this.#checkSelection(authority);
 		const snapshot = await new PublishedReads(this.#root).read({ ref }, authority.scope);
 		await this.#checkSelection(authority);
-		return { snapshot, point: structuredClone(issued.point) };
+		return { snapshot, ...structuredClone(issued.original) };
 	}
 
 	async #checkSelection({ useBinding, requireCurrent }: AnnotationBindingAuthority): Promise<void> {
@@ -496,25 +513,29 @@ export class DocumentAnnotations {
 	}
 
 	async confirmEarlierPin(
-		pin: EarlierDocumentPin,
+		pin: EarlierAnnotation,
 		value: unknown,
 		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
 		pinTargets: PinTargets,
-	): Promise<EarlierDocumentPin> {
+	): Promise<EarlierAnnotation> {
 		requireCurrent();
-		const issued = this.#issuedPin(pin);
+		const issued = this.#issuedAnnotation(pin);
 		const { ref } = this.#selection.key;
 		const target = { ref, bindingGeneration: this.#selection.generation, pinTargets };
-		const { match } = confirmPinPlacement(issued.pin, target, pinChoice(value));
+		const previous = issued.annotation.match;
+		if (previous.kind === "quote" || previous.kind === "document") {
+			throw new InputValidationError("Choose an element pin to move.");
+		}
+		const { match } = confirmPinPlacement({ ...issued.annotation, match: previous }, target, pinChoice(value));
 		const change = {
 			commitId: issued.commitId,
-			sourceOwner: this.#ownerFor({ artefactId: ref.artefactId, version: issued.pin.version }),
+			sourceOwner: this.#ownerFor({ artefactId: ref.artefactId, version: issued.annotation.version }),
 			target: ref,
 			expectedRevision: issued.revision,
 			match,
 		};
 		const snapshot = await this.#journals.inspectDocumentHistoryHead(this.#owner, scope);
-		const result: { value?: EarlierDocumentPin } = {};
+		const result: { value?: EarlierAnnotation } = {};
 		await useBinding((bindingScope) =>
 			snapshot.run(bindingScope, (head, journalScope) =>
 				this.#retained.run(journalScope, async (fence, fenceScope) => {
@@ -522,8 +543,11 @@ export class DocumentAnnotations {
 					await checkedPublishedReference(this.#root, ref, fenceScope);
 					await this.#retainReview(fence, head, requireCurrent);
 					requireCurrent();
-					const saved = await this.#journals.savePinPlacement(this.#owner, fenceScope, change, requireCurrent);
-					result.value = this.#issuePin(issued, saved.match, saved.revision);
+					const saved = await this.#journals.savePlacement(this.#owner, fenceScope, change, requireCurrent);
+					if (saved.match.kind !== "confirmed") {
+						throw new ReviewConflictError("revision");
+					}
+					result.value = this.#issueAnnotation(issued, saved.match, saved.revision);
 				}),
 			),
 		);
@@ -534,11 +558,11 @@ export class DocumentAnnotations {
 		return result.value;
 	}
 
-	async #earlierPinBatch(
+	async #earlierBatch(
 		position: EarlierHistoryPosition,
 		{ scope, requireCurrent, useBinding }: AnnotationBindingAuthority,
 		target: PinDocument,
-	): Promise<EarlierPinBatch> {
+	): Promise<EarlierBatch> {
 		const history: { refs?: readonly VersionRef[] } = {};
 		await useBinding((bindingScope) =>
 			this.#retained.run(bindingScope, async (_fence, fenceScope) => {
@@ -558,53 +582,72 @@ export class DocumentAnnotations {
 		if (position.at !== undefined && refs[0]?.version !== position.throughVersion) {
 			throw new DocumentAnnotationCursorError();
 		}
-		return this.#scanEarlierPins(refs, position.at, [], earlierVersionLimit, { scope, requireCurrent }, target);
+		return this.#scanEarlierComments(refs, position.at, [], earlierVersionLimit, { scope, requireCurrent }, target);
 	}
 
-	async #scanEarlierPins(
+	async #scanEarlierComments(
 		refs: readonly VersionRef[],
 		at: ReviewJournalContinuation | undefined,
-		pins: readonly EarlierPinSource[],
+		comments: readonly EarlierSource[],
 		remaining: number,
 		authority: AnnotationAuthority,
 		target: PinDocument,
-	): Promise<EarlierPinBatch> {
+	): Promise<EarlierBatch> {
 		const { scope, requireCurrent } = authority;
 		const [ref, ...older] = refs;
 		if (ref === undefined) {
-			return { pins };
+			return { comments };
 		}
-		if (remaining === 0 || pins.length === earlierPinLimit) {
-			return { pins, position: { throughVersion: ref.version } };
+		if (remaining === 0 || comments.length === earlierCommentLimit) {
+			return { comments, position: { throughVersion: ref.version } };
 		}
 		requireCurrent();
 		const { records, next } = await this.#journals.inspectDocumentHistory(
 			this.#ownerFor(ref),
 			ref,
 			scope,
-			earlierPinLimit - pins.length,
+			earlierCommentLimit - comments.length,
 			at,
 		);
 		const found = [
-			...pins,
-			...records.flatMap(({ id: commitId, value: { submitted } }) => {
-				if (submitted.anchor.kind !== "pin") {
-					return [];
+			...comments,
+			...records.map(({ id: commitId, value: { submitted } }): EarlierSource => {
+				const { anchor, annotation } = submitted;
+				const summary = {
+					annotationId: annotation.id,
+					resolvedAgainst: target.ref,
+					bindingGeneration: this.#selection.generation,
+					comment: annotation.userComment,
+					version: ref.version,
+				};
+				switch (anchor.kind) {
+					case "document": {
+						return { commitId, original: { document: true }, annotation: { ...summary, match: anchor } };
+					}
+					case "quote": {
+						return {
+							commitId,
+							original: { quote: anchor },
+							annotation: { ...summary, match: { kind: "quote", anchor } },
+						};
+					}
+					case "pin": {
+						return {
+							commitId,
+							original: { point: { nodeId: anchor.nodeId, position: anchor.position } },
+							annotation: { ...summary, match: placePin(annotation, anchor, target).match },
+						};
+					}
+					default: {
+						return anchor satisfies never;
+					}
 				}
-				const placement = placePin(submitted.annotation, submitted.anchor, target);
-				return [
-					{
-						commitId,
-						point: { nodeId: submitted.anchor.nodeId, position: submitted.anchor.position },
-						pin: { ...placement, comment: submitted.annotation.userComment, version: ref.version },
-					},
-				];
 			}),
 		];
 		if (next !== undefined) {
-			return { pins: found, position: { throughVersion: ref.version, at: next } };
+			return { comments: found, position: { throughVersion: ref.version, at: next } };
 		}
-		return this.#scanEarlierPins(older, undefined, found, remaining - 1, authority, target);
+		return this.#scanEarlierComments(older, undefined, found, remaining - 1, authority, target);
 	}
 
 	#findContinuation(cursor: string | undefined): ReviewJournalContinuation | undefined {

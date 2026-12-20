@@ -215,6 +215,24 @@ type InertRendition =
 	| { readonly kind: "available"; readonly html: string; readonly content: ReviewContent }
 	| { readonly kind: "unavailable"; readonly reason: string };
 
+function checkedPublication(snapshot: CheckedPublishedSnapshot, ref: VersionRef) {
+	const version = checkedVersion(snapshot, ref);
+	if (snapshot.truncated || snapshot.files.length !== version.files.length) {
+		throw new InertPreviewError("An exact, complete published version snapshot is required.");
+	}
+	const files = new Map(snapshot.files.map((file) => [file.info.path, file]));
+	if (files.size !== version.files.length) {
+		throw new InertPreviewError("Duplicate published snapshot members.");
+	}
+	// Validate and detach every member before the asynchronous transform; refusal must not mask corruption.
+	const checkedFiles = version.files.map((info) => ({ info, data: checkedFile(info, files.get(info.path)) }));
+	const entry = checkedFiles.find(({ info }) => info.path === "index.html");
+	if (entry?.info.mediaType !== "text/html") {
+		throw new InertPreviewError("Published index.html metadata is required.");
+	}
+	return { version, checkedFiles, entry };
+}
+
 async function readPublication(
 	ref: VersionRef,
 	reader: CheckedPublishedReader,
@@ -228,20 +246,7 @@ async function readPublication(
 		ref: { ...ref },
 		limitBytes: DEFAULT_FILE_INPUT_LIMITS.versionBytes,
 	});
-	const version = checkedVersion(snapshot, ref);
-	const index = version.files.find((info) => info.path === "index.html");
-	if (index?.mediaType !== "text/html") {
-		throw new InertPreviewError("Published index.html metadata is required.");
-	}
-	if (snapshot.truncated || snapshot.files.length !== version.files.length) {
-		throw new InertPreviewError("An exact, complete published version snapshot is required.");
-	}
-	const files = new Map(snapshot.files.map((file) => [file.info.path, file]));
-	if (files.size !== version.files.length) {
-		throw new InertPreviewError("Duplicate published snapshot members.");
-	}
-	// Validate and detach every member before the asynchronous transform; refusal must not mask corruption.
-	const checkedFiles = version.files.map((info) => ({ info, data: checkedFile(info, files.get(info.path)) }));
+	const { version, checkedFiles } = checkedPublication(snapshot, ref);
 	const highlighter = createSourceHighlighter();
 	const sources = checkedFiles
 		.toSorted((left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"))
@@ -282,6 +287,22 @@ function sourceMarkup(source: FileSource): string {
 		: `<p role="status">${escapeSource(source.reason)}</p>`;
 }
 
+function entrySource(entry: FileInfo, source: FileSource, ref: VersionRef, asPage: boolean): string {
+	const fragment = sourceMarkup(source);
+	if (!asPage) {
+		return fragment;
+	}
+	const label = `Exact source — version ${ref.version}`;
+	const file = escapeSource(entry.path);
+	return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${label}: ${file}</title><style>${sourceViewStylesheet}</style><body><main><h1>${label}</h1><h2>${file}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${fragment}</div></main></body></html>`;
+}
+
+export function originalEntrySource(snapshot: CheckedPublishedSnapshot, ref: VersionRef): string {
+	const { entry } = checkedPublication(snapshot, ref);
+	const source = checkedSource(entry.data, entry.info, createSourceHighlighter());
+	return entrySource(entry.info, source, ref, true);
+}
+
 function previousEntryResponse(snapshot: CheckedPublishedSnapshot, ref: VersionRef, asPage: boolean): PreviewResponse {
 	const version = checkedVersion(snapshot, ref);
 	const entry = version.files.find((info) => info.path === "index.html");
@@ -292,17 +313,8 @@ function previousEntryResponse(snapshot: CheckedPublishedSnapshot, ref: VersionR
 	if (source.kind !== "text") {
 		throw new InertPreviewError("The published entry source is unavailable as text.");
 	}
-	const fragment = sourceMarkup(source);
-	if (!asPage) {
-		return previewResponse(200, fragment);
-	}
-	const label = `Exact source — version ${ref.version}`;
-	const file = escapeSource(entry.path);
-	return previewResponse(
-		200,
-		`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${label}: ${file}</title><style>${sourceViewStylesheet}</style><body><main><h1>${label}</h1><h2>${file}</h2><div id="source" role="region" aria-label="Published source" tabindex="0">${fragment}</div></main></body></html>`,
-		`${deniedPolicy} style-src 'sha256-${sourceStyleHash}';`,
-	);
+	const html = entrySource(entry, source, ref, asPage);
+	return previewResponse(200, html, asPage ? `${deniedPolicy} style-src 'sha256-${sourceStyleHash}';` : deniedPolicy);
 }
 
 export function checkedLoopbackHost(listener: PreviewListener): string {

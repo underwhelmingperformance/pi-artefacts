@@ -581,14 +581,32 @@ function reviewComments() {
 		void drafts.retry();
 	});
 
-	function syncLocate(locate: Readonly<Pick<HTMLButtonElement, "toggleAttribute">>) {
+	function syncLocate(locate: Readonly<Pick<HTMLButtonElement, "toggleAttribute">>, kind: "pin" | "quote" = "pin") {
 		if (picker) {
+			const ready = kind === "quote" ? picker.canSubmit() : picker.available();
 			locate.toggleAttribute("hidden", !picker.visible());
 			locate.toggleAttribute(
 				"disabled",
-				actions.current?.action === "close" || authority.kind === "uncertain" || !picker.available(),
+				actions.current?.action === "close" || authority.kind === "uncertain" || !ready,
 			);
 		}
+	}
+
+	function quoteControl(range: SelectedText): HTMLButtonElement | undefined {
+		if (!picker) {
+			return undefined;
+		}
+		const locate = document.createElement("button");
+		locate.type = "button";
+		locate.dataset["locateQuote"] = "";
+		locate.textContent = "Locate text";
+		syncLocate(locate, "quote");
+		locate.addEventListener("click", (event) => {
+			if (event.isTrusted && !locate.disabled && locate.isConnected) {
+				picker.revealQuote(range);
+			}
+		});
+		return locate;
 	}
 
 	const pinPages = picker
@@ -602,6 +620,7 @@ function reviewComments() {
 		: undefined;
 	const earlierPins = createViewerEarlierPins(
 		pinPages,
+		quoteControl,
 		details,
 		document.querySelector("#rendition-panel"),
 		{
@@ -760,8 +779,7 @@ function reviewComments() {
 				);
 			}
 			for (const locate of details.querySelectorAll<HTMLButtonElement>("button[data-locate-quote]")) {
-				locate.hidden = !picker.visible();
-				locate.disabled = pinsSuspended || !picker.canSubmit();
+				syncLocate(locate, "quote");
 			}
 			for (const locate of details.querySelectorAll<HTMLButtonElement>("button[data-locate]")) {
 				syncLocate(locate);
@@ -917,16 +935,8 @@ function reviewComments() {
 				passage.dir = "auto";
 				passage.textContent = row.exact;
 				item.prepend(passage);
-				if (picker) {
-					const locate = document.createElement("button");
-					locate.type = "button";
-					locate.dataset["locateQuote"] = "";
-					locate.textContent = "Locate text";
-					locate.addEventListener("click", (event) => {
-						if (event.isTrusted && !locate.disabled && locate.isConnected) {
-							picker.revealQuote(row);
-						}
-					});
+				const locate = quoteControl(row);
+				if (locate) {
 					item.append(locate);
 				}
 			}
