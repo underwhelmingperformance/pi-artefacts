@@ -121,6 +121,7 @@ const placementTests = [
 	"tests/storage/sqlite-reviews.test.ts",
 ];
 const inventory = [
+	"tests/render/publication.test.ts",
 	...serviceTests,
 	"tests/server/viewer-comments.test.ts",
 	"tests/storage/retained-references.test.ts",
@@ -137,6 +138,20 @@ const inventory = [
 
 describe("staged checks", () => {
 	it.each([
+		{
+			change: "rendering limits and HTML construction",
+			diff: "M\0src/render/bounds.ts\0M\0src/render/html.ts\0",
+			expected: {
+				tests: ["src/render/bounds.ts", "src/render/html.ts"],
+				browser: ["tests/browser/render-document.spec.ts"],
+				packed: true,
+			},
+		},
+		{
+			change: "publication rendering",
+			diff: "M\0src/render/publication.ts\0",
+			expected: { tests: ["tests/render/publication.test.ts"], browser: [], packed: false },
+		},
 		{
 			change: "prose",
 			diff: "M\0README.md\0A\0docs/architecture.md\0",

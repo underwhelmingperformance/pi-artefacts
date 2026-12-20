@@ -32,6 +32,8 @@ const nativeAuthoringSpecs = ["tests/browser/gallery.spec.ts", ...appDataSpecs, 
 
 const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/extension.ts", ["tests/browser/standalone-removal.spec.ts", reviewCommand]],
+	["src/render/html.ts", ["tests/browser/render-document.spec.ts"]],
+	["src/render/bounds.ts", ["tests/browser/render-document.spec.ts"]],
 	["src/service/library-service.ts", ["tests/browser/gallery.spec.ts"]],
 	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions]],
 	["src/service/document-annotations.ts", reviewSessions],
@@ -213,6 +215,7 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/original-pin.ts", ["tests/server/viewer-comments.test.ts", "tests/export/static-html"]],
 	["src/export/original-quote-highlight.ts", ["tests/export/static-html", "tests/server/viewer-comments.test.ts"]],
 	["src/server/rendition-review-bridge.ts", ["tests/server/inert-preview", "tests/server/rendition-messages"]],
+	["src/render/publication.ts", ["tests/render/publication"]],
 	["src/server/inert-preview.ts", previewTests],
 	["src/server/node-inert-preview.ts", previewTests],
 	[
@@ -430,7 +433,12 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		}
 		if (/^src\/(?:server|render)\/.*\.ts$/u.test(path)) {
 			tests.add(path);
-			if (path === "src/server/darwin-owned-chromium.ts" || path === "src/server/chromium-group-observation.ts") {
+			if (
+				path === "src/server/darwin-owned-chromium.ts" ||
+				path === "src/server/chromium-group-observation.ts" ||
+				path === "src/render/bounds.ts" ||
+				path === "src/render/html.ts"
+			) {
 				packed = true;
 			}
 			if (specs === undefined) {
