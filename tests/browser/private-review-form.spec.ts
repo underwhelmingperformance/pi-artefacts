@@ -117,6 +117,9 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
 	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
 	await expect(dialog).toContainText("Comment 20");
+	await expect(dialog).toContainText(
+		"Pi can see them when you next message it on this branch. Send does not start a reply.",
+	);
 	await expect(dialog.getByText("Whole artefact", { exact: true })).toBeVisible();
 	await expect(dialog).not.toContainText("Comment 19");
 	await page.keyboard.press("Escape");

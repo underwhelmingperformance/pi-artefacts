@@ -98,7 +98,7 @@ export function createFeedbackControls(host: FeedbackHost) {
 	function show(rows: readonly ViewerCommentRow[]) {
 		heading.textContent = "Send comments to Pi?";
 		status.textContent =
-			"The paired Pi conversation will receive these comments and their targets. You cannot edit or delete sent comments. Your draft stays private.";
+			"Send adds these comments and their targets to the paired Pi conversation. Pi can see them when you next message it on this branch. Send does not start a reply. You cannot edit or delete sent comments. Your draft stays private.";
 		list.replaceChildren(...rows.map((row) => previewItem(row)));
 		list.hidden = false;
 		list.scrollTop = 0;
