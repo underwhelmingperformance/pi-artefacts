@@ -188,7 +188,11 @@ export interface AppDataGrantPresentation {
 	readonly confirm: AppDataGrantApprovalPresenter;
 }
 
-export type PageDataConfirmation = (selection: AppDataSelection, signal: Readonly<AbortSignal>) => Promise<boolean>;
+export type PageDataConfirmation = (
+	selection: AppDataSelection,
+	signal: Readonly<AbortSignal>,
+	title: string,
+) => Promise<boolean>;
 
 interface AgentAppDataGrant {
 	readonly origin: PiRegistryBranch;
@@ -358,11 +362,11 @@ export class PiAppData {
 	#withEnabledAppDataHead(checked: AppDataCommandSelection): Promise<void>;
 	#withEnabledAppDataHead<Value>(
 		checked: AppDataCommandSelection,
-		use: (scope: LockScope) => Value | Promise<Value>,
+		use: (scope: LockScope, title: string) => Value | Promise<Value>,
 	): Promise<Value>;
 	#withEnabledAppDataHead<Value>(
 		checked: AppDataCommandSelection,
-		use?: (scope: LockScope) => Value | Promise<Value>,
+		use?: (scope: LockScope, title: string) => Value | Promise<Value>,
 	): Promise<Value | undefined> {
 		const { root, namespace, binding, selection, admission, requireUnadvanced } = checked;
 		return root.run(
@@ -382,7 +386,7 @@ export class PiAppData {
 							throw new AppDataAuthorityError();
 						}
 						requireUnadvanced(advances);
-						return use?.(fenceScope);
+						return use?.(fenceScope, version.title);
 					},
 					admission.requireOrigin,
 				),
@@ -487,7 +491,7 @@ export class PiAppData {
 		input: unknown,
 		isCurrentUi: () => boolean,
 		cancellation: Readonly<AbortSignal>,
-		confirm: (checked: AppDataCommandSelection) => Promise<boolean>,
+		confirm: (checked: AppDataCommandSelection, title: string) => Promise<boolean>,
 	): Promise<AppDataCommandSelection | undefined> {
 		const origin = this.#host.admitCommand(ctx, isCurrentUi);
 		const admission: PiCommandOrigin = {
@@ -506,9 +510,9 @@ export class PiAppData {
 		this.#commands.add(drained.promise);
 		try {
 			const checked = await this.#selectAppData(admission, selection);
-			await this.#withEnabledAppDataHead(checked);
+			const title = await this.#withEnabledAppDataHead(checked, (_scope, value) => value);
 			checked.requireSelection();
-			if (!(await confirm(checked))) {
+			if (!(await confirm(checked, title))) {
 				return undefined;
 			}
 			checked.requireSelection();
@@ -527,8 +531,8 @@ export class PiAppData {
 		confirm: PageDataConfirmation,
 		lifetime: Readonly<AbortSignal>,
 	): Promise<PageDataGrant> {
-		const checked = await this.#requestGrant(ctx, input, isCurrentUi, lifetime, ({ selection, admission }) =>
-			confirm(selection, admission.signal),
+		const checked = await this.#requestGrant(ctx, input, isCurrentUi, lifetime, ({ selection, admission }, title) =>
+			confirm(selection, admission.signal, title),
 		);
 		if (!checked) {
 			throw new AppDataAuthorityError();

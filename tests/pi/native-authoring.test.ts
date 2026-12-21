@@ -1589,9 +1589,11 @@ describe("native Pi authoring", () => {
 			viewerCommentTiming: { monotonicNow: () => 0, scheduleExpiry: () => () => {} },
 		});
 		const { session } = host.runtime;
-		const confirm = vi.fn<ExtensionUIContext["confirm"]>(() => Promise.resolve(true)).mockResolvedValueOnce(false);
-		const replacement = vi.fn<ExtensionUIContext["confirm"]>(() => Promise.resolve(true));
-		await session.bindExtensions({ mode: "tui", uiContext: { ...ui(), confirm } });
+		const select = vi
+			.fn<ExtensionUIContext["select"]>(() => Promise.resolve("Allow for this run"))
+			.mockResolvedValueOnce("Don’t allow");
+		const replacement = vi.fn<ExtensionUIContext["select"]>(() => Promise.resolve("Allow for this run"));
+		await session.bindExtensions({ mode: "tui", uiContext: { ...ui(), select } });
 		const { binding, client, version } = await publishForInspection(host, true);
 		const { url } = await client.open({ target: { kind: "binding", bindingId: binding.id }, viewer: "static" });
 		const viewer = await fetchLoopback(url);
@@ -1619,17 +1621,19 @@ describe("native Pi authoring", () => {
 		expect(approved).toStrictEqual({ status: 200, body: { ok: true, value: { token } } });
 		const get = { action: "get", token, input: { key: "notes" } };
 		await expect(post(get)).resolves.toStrictEqual({ status: 200, body: { ok: true, value: {} } });
-		session.extensionRunner.setUIContext({ ...ui(), confirm: replacement }, "tui");
+		session.extensionRunner.setUIContext({ ...ui(), select: replacement }, "tui");
 		const stale = await post(get);
 		const refused = await post(grant);
-		const original = confirm.mock.calls.map(([title, message, options]) => ({
+		const original = select.mock.calls.map(([title, choices, options]) => ({
 			title,
-			message,
+			choices,
+			kind: options?.blockedKind,
 			cancellable: options?.signal instanceof AbortSignal,
 		}));
 		const prompt = {
-			title: "Allow local data access for this run?",
-			message: `Artefact ${version.ref.artefactId}\nVersion ${version.ref.version}\nThe page can read and change local data during this run. Changes persist. This does not grant the agent access.`,
+			title: `${version.title} · v${version.ref.version}\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
+			choices: ["Don’t allow", "Allow for this run"],
+			kind: "permission",
 			cancellable: true,
 		};
 		expect({ stale, refused, original, replacement: replacement.mock.calls }).toStrictEqual({

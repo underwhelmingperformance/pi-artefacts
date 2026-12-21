@@ -14,6 +14,7 @@ import type { RunViewerComments } from "../server/viewer-comments.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
 import { errorCause } from "../storage/errors.ts";
+import { previewTitle } from "./artefact-title.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { currentReviewRecipient, withBrowserReviewDialog } from "./native-review-draft-command.ts";
 import { nativeReviewCommands } from "./private-review-commands.ts";
@@ -123,12 +124,15 @@ export function nativeViewerStart(
 					context,
 					selection,
 					isCurrentUi,
-					({ ref: page }, cancellation) =>
-						ui.confirm(
-							"Allow local data access for this run?",
-							`Artefact ${page.artefactId}\nVersion ${page.version}\nThe page can read and change local data during this run. Changes persist. This does not grant the agent access.`,
-							{ signal: cancellation },
-						),
+					async ({ ref: page }, cancellation, title) => {
+						const allow = "Allow for this run";
+						const choice = await ui.select(
+							`${previewTitle(title)} · v${page.version}\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
+							["Don’t allow", allow],
+							{ signal: cancellation, blockedKind: "permission" },
+						);
+						return choice === allow;
+					},
 					signal,
 				);
 			},
