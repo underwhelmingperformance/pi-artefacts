@@ -60,8 +60,10 @@ export interface CheckedPublishedReader {
 	readonly readLibraries?: ReadLibraries;
 }
 
+type PrepareExport = () => { readonly download: () => string };
+
 export type InteractivePreview = Pick<StaticViewer, "url" | "close"> &
-	Pick<RenderResult, "diagnostics" | "omittedDiagnostics"> & { readonly exportHtml?: () => string };
+	Pick<RenderResult, "diagnostics" | "omittedDiagnostics"> & { readonly exportHtml?: PrepareExport };
 
 export interface PreviewReader extends CheckedPublishedReader {
 	readonly openFollowing?: OpenFollowing;
@@ -432,20 +434,41 @@ async function preparePreview(
 	return { publication, sources, rendition, download };
 }
 
-function htmlAttachment(ref: VersionRef, html: string, kind: "static" | "interactive"): PreviewResponse {
+function exportFile(title: string, version: number) {
+	const words = title
+		.normalize("NFC")
+		.replaceAll(/[^\p{L}\p{M}\p{N}_-]+/gu, " ")
+		.trim();
+	const maxStemBytes = 255 - Buffer.byteLength(`-v${version}-interactive.html`);
+	let stem = "";
+	for (const character of words) {
+		if (Buffer.byteLength(stem + character) > maxStemBytes) {
+			break;
+		}
+		stem += character;
+	}
+	return `${stem.trimEnd() || "Artefact"}-v${version}`;
+}
+
+function htmlAttachment(file: string, html: string): PreviewResponse {
+	const filename = `${file}.html`;
+	const disposition = /^[a-zA-Z0-9 _.-]+$/u.test(filename)
+		? `attachment; filename="${filename}"`
+		: `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`;
 	const response = previewResponse(200, html);
 	return {
 		...response,
 		headers: {
 			...response.headers,
-			"Content-Disposition": `attachment; filename="${ref.artefactId}-v${ref.version}${kind === "interactive" ? "-interactive" : ""}.html"`,
+			"Content-Disposition": disposition,
 		},
 	};
 }
 
-function interactiveAttachment(ref: VersionRef, exportHtml: () => string): PreviewResponse {
+function interactiveAttachment(file: string, prepare: PrepareExport, action: "check" | "download"): PreviewResponse {
 	try {
-		return htmlAttachment(ref, exportHtml(), "interactive");
+		const prepared = prepare();
+		return action === "check" ? previewResponse(200, "") : htmlAttachment(`${file}-interactive`, prepared.download());
 	} catch (error) {
 		if (error instanceof RenderError) {
 			return previewResponse(422, `Interactive HTML is unavailable. ${error.message}`);
@@ -462,13 +485,13 @@ function renditionHelp(introduction: string, rendition: InertRendition): string 
 }
 
 function exportControl(
-	ref: VersionRef,
+	version: number,
+	file: string,
 	path: string,
 	download: InertRendition,
 	renderPath: string | undefined,
 	interactivePath: string | undefined,
 ): string {
-	const { version } = ref;
 	const sectionCount = download.kind === "available" ? download.sectionCount : 0;
 	const sections =
 		sectionCount === 0
@@ -477,7 +500,7 @@ function exportControl(
 	const formats =
 		renderPath === undefined
 			? ""
-			: `<div id="render-export" hidden data-endpoint="${renderPath}" data-file="${ref.artefactId}-v${version}" data-sections="${sectionCount}" data-version="${version}">
+			: `<div id="render-export" hidden data-endpoint="${renderPath}" data-file="${file}" data-sections="${sectionCount}" data-version="${version}">
 <p id="render-export-help">Download the static document for version ${version} as an image or a PDF. Pi uses local Chromium to render the file.</p>
 ${sections}
 <button type="button" id="export-png" aria-describedby="render-export-help">Download PNG</button>
@@ -492,8 +515,9 @@ ${sections}
 	const interactive =
 		interactivePath === undefined
 			? ""
-			: `<p id="interactive-export-help">Interactive HTML has weaker isolation. The file cannot enforce the viewer’s network restrictions. Choose Run in the saved file only if you trust its scripts. Comments and app data are excluded.</p>
-<p><a href="${interactivePath}" target="_blank" rel="noopener noreferrer" aria-describedby="interactive-export-help">Download interactive HTML (version ${version})</a></p>`;
+			: `<p role="status" id="interactive-status" data-check="${interactivePath}/check">Enable JavaScript to check interactive HTML.</p>
+<div id="interactive-download" hidden><p id="interactive-export-help">Interactive HTML has weaker isolation. The file cannot enforce the viewer’s network restrictions. Choose Run in the saved file only if you trust its scripts. Comments and app data are excluded.</p>
+<p><a href="${interactivePath}" target="_blank" rel="noopener noreferrer" aria-describedby="interactive-export-help">Download interactive HTML (version ${version})</a></p></div>`;
 	return `<details><summary>Export</summary>${content}${interactive}</details>`;
 }
 
@@ -602,7 +626,7 @@ async function interactiveFrame(
 	capability: string,
 	publication: ReadonlyDeep<ReadSnapshot>,
 	own: (listener: OwnedListener) => void,
-): Promise<{ readonly url?: string; readonly notice: string; readonly exportHtml?: () => string }> {
+): Promise<{ readonly url?: string; readonly notice: string; readonly exportHtml?: PrepareExport }> {
 	const { startInteractivePreview: start, readLibraries } = reader;
 	if (start === undefined || readLibraries === undefined) {
 		return { notice: "" };
@@ -659,6 +683,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		throw new InertPreviewError("Invalid preview capability.");
 	}
 	const shellPath = `/p/${capability}/viewer`;
+	const downloadStem = exportFile(title, ref.version);
 	const exportPath = `/p/${capability}/export/static.html`;
 	const interactivePath = `/p/${capability}/export/interactive.html`;
 	const isDownload = (target: string) => target === exportPath || target === interactivePath;
@@ -816,10 +841,11 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			if (renderPath !== undefined) {
 				dependencies.renderedExport?.(renderPath, shell.origin, download.html, download.sectionCount);
 			}
-			documents.set(exportPath, () => htmlAttachment(ref, download.html, "static"));
+			documents.set(exportPath, () => htmlAttachment(downloadStem, download.html));
 		}
 		if (exportHtml !== undefined) {
-			documents.set(interactivePath, () => interactiveAttachment(ref, exportHtml));
+			documents.set(`${interactivePath}/check`, () => interactiveAttachment(downloadStem, exportHtml, "check"));
+			documents.set(interactivePath, () => interactiveAttachment(downloadStem, exportHtml, "download"));
 		}
 		const pickerData = navigation === undefined ? "" : ` data-navigation="${navigation}" data-version="${ref.version}"`;
 		const pickerMarkup =
@@ -873,7 +899,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 <details><summary>Scripts off</summary>
 <p>${renditionHelp("The preview uses index.html. Choose Exact source to inspect the files.", rendition)}</p>
 </details>
-${exportControl(ref, exportPath, download, renderPath, exportHtml === undefined ? undefined : interactivePath)}
+${exportControl(ref.version, downloadStem, exportPath, download, renderPath, exportHtml === undefined ? undefined : interactivePath)}
 </header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
 		const exportEnabled = exportHtml !== undefined || renderPath !== undefined;

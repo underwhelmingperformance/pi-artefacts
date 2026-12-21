@@ -19,7 +19,7 @@ test("Export downloads only the opening publication from a reviewable viewer", a
 	const entry = publishedPreviewFixture('<h1>First edition</h1><script>document.title = "Runtime";</script>', [
 		{ path: "notes.txt", mediaType: "text/plain", data: "Companion source" },
 	]);
-	const snapshot = { ...entry, version: { ...entry.version, appData: true } };
+	const snapshot = { ...entry, version: { ...entry.version, title: "../Éclipse: 午後 / 太阳", appData: true } };
 	const viewer = await startNodeReviewableInertPreview(
 		snapshot.version.ref,
 		{ readPublished: () => Promise.resolve(snapshot) },
@@ -54,7 +54,7 @@ test("Export downloads only the opening publication from a reviewable viewer", a
 			filename: download.suggestedFilename(),
 			html: await readFile(await download.path(), "utf8"),
 		}).toStrictEqual({
-			filename: `${snapshot.version.ref.artefactId}-v1.html`,
+			filename: "Éclipse 午後 太阳-v1.html",
 			html: expected.html,
 		});
 		await expect(source).toHaveText("Companion source");
@@ -864,7 +864,7 @@ for (const format of ["png", "pdf"] as const) {
 				bytes: await readFile(await download.path()),
 				renders,
 			}).toStrictEqual({
-				file: `${snapshot.version.ref.artefactId}-v1.${format}`,
+				file: `Published source-v1.${format}`,
 				bytes,
 				renders: [{ format, html: expected.html }],
 			});

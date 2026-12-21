@@ -90,7 +90,7 @@ export function heading() { return label; }`,
 			const pending = shell.waitForEvent("download");
 			await link.press("Enter");
 			const download = await pending;
-			expect(download.suggestedFilename()).toBe(`${ref.artefactId}-v1-interactive.html`);
+			expect(download.suggestedFilename()).toBe("Published source-v1-interactive.html");
 			await download.saveAs(path);
 		} finally {
 			await viewer.close();
@@ -143,3 +143,50 @@ export function heading() { return label; }`,
 		}
 	},
 );
+
+for (const { markup, reason } of [
+	{ markup: '<script src="../libraries/pi-data.js"></script>', reason: "This page needs Pi for local documents." },
+	{
+		markup: '<script src="missing.js"></script>',
+		reason: "Interactive HTML requires local assets from the published version.",
+	},
+]) {
+	test(`Export explains why scripts cannot be bundled: ${markup}`, async ({ page }) => {
+		const snapshot = publishedPreviewFixture(`<h1>Report</h1>${markup}`);
+		const viewer = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve({ ...snapshot, version: { ...snapshot.version, appData: true } }),
+			readLibraries: () => Promise.reject(new Error("Unexpected library read")),
+			startInteractivePreview,
+		});
+		try {
+			await page.goto(viewer.url);
+			await page.getByText("Export", { exact: true }).click();
+			await expect(page.getByText(reason, { exact: false })).toBeVisible();
+			await expect(page.getByRole("link", { name: /Download interactive HTML/u })).toHaveCount(0);
+			await expect(page.getByRole("link", { name: /Download static HTML/u })).toBeVisible();
+		} finally {
+			await viewer.close();
+		}
+	});
+}
+
+test("With JavaScript disabled, Export explains the requirement and offers static HTML", async ({ browser }) => {
+	const snapshot = publishedPreviewFixture("<h1>Report</h1>");
+	const viewer = await startNodeInertPreview(snapshot.version.ref, {
+		readPublished: () => Promise.resolve(snapshot),
+		readLibraries: () => Promise.reject(new Error("Unexpected library read")),
+		startInteractivePreview,
+	});
+	await using context = await browser.newContext({ javaScriptEnabled: false });
+	try {
+		const page = await context.newPage();
+		await page.goto(viewer.url);
+		await page.getByText("Export", { exact: true }).click();
+		await expect(
+			page.getByRole("status").filter({ hasText: "Enable JavaScript to check interactive HTML." }),
+		).toBeVisible();
+		await expect(page.getByRole("link", { name: /Download static HTML/u })).toBeVisible();
+	} finally {
+		await viewer.close();
+	}
+});

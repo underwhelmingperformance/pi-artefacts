@@ -205,6 +205,9 @@ function embedAssets(publication: ReadonlyDeep<RenderedPublication>, base: strin
 				throw new RenderError("missing-resource", "Interactive HTML requires local assets from the published version.");
 			}
 			const path = publicationPath(url, base);
+			if (path === "libraries/pi-data.js" && target.kind === "script") {
+				throw new RenderError("missing-resource", "This page needs Pi for local documents.");
+			}
 			const { startOffset, endOffset } = location;
 			if (edits.has(startOffset)) {
 				continue;
@@ -245,10 +248,18 @@ function embedAssets(publication: ReadonlyDeep<RenderedPublication>, base: strin
 	return parts.join("");
 }
 
-export function transformInteractiveHtml(publication: ReadonlyDeep<RenderedPublication>, base: string): string {
-	const payload = Buffer.from(embedAssets(publication, base)).toString("base64");
-	const notices = publication.libraryNotices
-		? `<details><summary>Library notices</summary><pre style="white-space:pre-wrap">${escapeSource(new TextDecoder().decode(publication.libraryNotices))}</pre></details>`
+export function transformInteractiveHtml(publication: ReadonlyDeep<RenderedPublication>, base: string) {
+	const embedded = embedAssets(publication, base);
+	return { download: () => interactiveDocument(embedded, publication.libraryNotices) };
+}
+
+function interactiveDocument(
+	embedded: string,
+	libraryNotices: ReadonlyDeep<RenderedPublication>["libraryNotices"],
+): string {
+	const payload = Buffer.from(embedded).toString("base64");
+	const notices = libraryNotices
+		? `<details><summary>Library notices</summary><pre style="white-space:pre-wrap">${escapeSource(new TextDecoder().decode(libraryNotices))}</pre></details>`
 		: "";
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

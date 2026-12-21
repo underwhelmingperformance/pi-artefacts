@@ -113,7 +113,7 @@ describe(startInertPreview, () => {
 					...response,
 					headers: {
 						...response.headers,
-						"Content-Disposition": `attachment; filename="${snapshot.version.ref.artefactId}-v1.html"`,
+						"Content-Disposition": 'attachment; filename="Published source-v1.html"',
 					},
 				},
 			});

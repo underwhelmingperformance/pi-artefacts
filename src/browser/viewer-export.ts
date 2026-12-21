@@ -42,7 +42,50 @@ async function sectionState(frame: SectionFrame, version: string, count: number,
 	}
 }
 
+function checkInteractiveExport() {
+	const status = document.querySelector("#interactive-status");
+	const panel = status?.closest("details");
+	if (!(status instanceof HTMLElement) || !panel) {
+		return;
+	}
+	const download = element("#interactive-download", HTMLElement);
+	const onToggle = () => {
+		void check();
+	};
+	const check = async () => {
+		if (!panel.open) {
+			return;
+		}
+		panel.removeEventListener("toggle", onToggle);
+		status.textContent = "Checking interactive HTML…";
+		try {
+			const response = await fetch(data(status, "check"), {
+				credentials: "omit",
+				cache: "no-store",
+				redirect: "error",
+				mode: "same-origin",
+			});
+			if (response.status === 422) {
+				status.textContent = await response.text();
+				return;
+			}
+			if (response.status === 200) {
+				status.remove();
+				download.hidden = false;
+				return;
+			}
+			throw new TypeError("Unexpected interactive export response");
+		} catch {
+			status.textContent = "Could not check interactive HTML. Reopen Export to try again.";
+			panel.addEventListener("toggle", onToggle);
+		}
+	};
+	panel.addEventListener("toggle", onToggle);
+	void check();
+}
+
 function mountExport() {
+	checkInteractiveExport();
 	const view = document.querySelector("#render-export");
 	if (!(view instanceof HTMLElement)) {
 		return;
