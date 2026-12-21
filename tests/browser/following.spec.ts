@@ -12,6 +12,8 @@ import { publishedPreviewFixture } from "../server/published-preview-fixture.ts"
 import { closeReview, openPreview, pairPreview, publishLaterPreview } from "./private-review-fixture.ts";
 import { launchPi } from "./private-review-form-fixture.ts";
 
+const exitFollow = "Exit Follow and return to version 1";
+
 function revision(version: number, content: string) {
 	const snapshot = publishedPreviewFixture(`<h1>Edition ${version}</h1>${content}`);
 	return { ...snapshot, version: { ...snapshot.version, ref: { ...snapshot.version.ref, version } } };
@@ -92,7 +94,7 @@ test("review and Follow keep the static chart and report unsupported content", a
 		await checkChart(dialog.frameLocator("iframe:visible"));
 		await dialog.getByText("Preview omissions").click();
 		await expect(dialog.getByText(warning, { exact: false })).toBeVisible();
-		await dialog.getByRole("button", { name: "Return to version 1" }).click();
+		await dialog.getByRole("button", { name: exitFollow }).click();
 		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		await expect(page.getByRole("region", { name: "Published source" })).toHaveText(source);
 	} finally {
@@ -114,6 +116,14 @@ test("offer the next selection without interrupting the current page", async ({ 
 	await page.getByRole("button", { name: "Keep reading version 1" }).click();
 	await expect(choice).toBeHidden();
 	await page.waitForResponse("**/follow/selection");
+	await expect(choice).toBeHidden();
+	await page.setViewportSize({ width: 320, height: 568 });
+	await follow.click();
+	const dialog = page.getByRole("dialog", { name: "Follow updates" });
+	await expect(dialog.getByRole("button", { name: "Open version 2" })).toBeVisible();
+	await expect(dialog.getByRole("button", { name: exitFollow })).toBeInViewport({ ratio: 1 });
+	await Promise.all([page.waitForResponse("**/follow/selection"), page.keyboard.press("Escape")]);
+	await expect(follow).toBeFocused();
 	await expect(choice).toBeHidden();
 	await publishLaterPreview(terminal, 3);
 	const opened = page.waitForEvent("popup");
@@ -190,7 +200,7 @@ test("open the followed version with its own export and comments without replaci
 	await pairPreview(latest, terminal);
 	await closeReview(latest);
 	await latest.close();
-	await dialog.getByRole("button", { name: "Keep reading version 1" }).click();
+	await dialog.getByRole("button", { name: exitFollow }).click();
 	await expect(page.getByText("Version 1", { exact: true })).toBeVisible();
 	const again = page.getByRole("button", { name: "Open version 2" });
 	await expect(again).toBeVisible();
@@ -253,7 +263,7 @@ test("Follow preserves a reformatted passage and the last working preview", asyn
 		viewer.select(opening);
 		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
 		await expect(passage).toBeInViewport();
-		await dialog.getByRole("button", { name: "Return to version 1" }).click();
+		await dialog.getByRole("button", { name: exitFollow }).click();
 		await expect(follow).toBeFocused();
 		await expect(page.locator("#source")).toContainText("Edition 1");
 	} finally {
@@ -298,7 +308,7 @@ test("Escape closes Follow from a disclosure inside the preview", async ({ page 
 		const disclosure = dialog.frameLocator("iframe:visible").getByText("Expand section");
 		const enterPreview = async () => {
 			await expect(dialog.getByRole("status")).toContainText("Following version 1");
-			await expect(dialog.getByRole("button", { name: "Return to version 1" })).toBeFocused();
+			await expect(dialog.getByRole("button", { name: exitFollow })).toBeFocused();
 			await page.keyboard.press("Tab");
 			await expect(disclosure).toBeFocused();
 			await page.keyboard.press("Enter");
@@ -339,7 +349,7 @@ test("Escape closes Follow without cancelling the element picker", async ({ page
 	await expect(pick).toHaveAttribute("aria-pressed", "true");
 	const follow = page.getByRole("button", { name: "Follow", exact: true });
 	await follow.click();
-	await page.getByRole("button", { name: "Return to version 1" }).press("Escape");
+	await page.getByRole("button", { name: exitFollow }).press("Escape");
 	await expect(follow).toBeFocused();
 	await expect(pick).toHaveAttribute("aria-pressed", "true");
 	await pick.click();

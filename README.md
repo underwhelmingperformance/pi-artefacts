@@ -69,8 +69,8 @@ confirm. Then ask Pi to reply or make a change.
 ## Follow revisions
 
 When Pi publishes a change, choose **Open version 2** to see the revision in a new tab or **Keep reading version 1** to
-stay on the original. Choose **Follow** to watch new previews appear as Pi works. Your comments stay with the version
-you were reading.
+dismiss the offer. Choose **Follow** to watch new previews appear as Pi works. **Exit Follow** returns you to the
+original version and your comments.
 
 [![The revised explanation appears beside a new illustration of the corona.][revisions-preview]][revisions]
 

@@ -217,8 +217,10 @@ const newer = await openedRevision;
 await newer.frameLocator("#rendition-viewport iframe").getByText(explanation).waitFor();
 await revisions.show("Read version 2 while the original stays open.", 48, newer);
 await newer.close();
-await revisions.click(button("Keep reading version 1"), "Return to version 1 at any time.");
+await revisions.click(button("Exit Follow and return to version 1"), "Exit Follow to return to the original.");
 await preview.getByRole("heading", { name: "A solar eclipse" }).waitFor();
+await revisions.click(button("Keep reading version 1"), "Dismiss the offer to open version 2 in this tab.");
+await expect(button("Open version 2")).toBeHidden();
 await revisions.show("Your original comments stay with version 1.");
 await revisions.finish();
 

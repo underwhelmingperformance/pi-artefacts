@@ -102,7 +102,8 @@ selection**. When Pi opens a version by its exact reference, you can also inspec
 ### Watch revisions
 
 When Pi selects another version on this branch, the viewer offers to open it in a new tab. The original tab keeps your
-position, unsent comments and any running app. Choose **Keep reading** to dismiss the offer.
+position, unsent comments and any running app. Choose **Keep reading** to dismiss the offer for that version until you
+reload the page. You can still open the version from **Follow**.
 
 Choose **Follow** to watch Pi publish revisions or switch versions on the same branch. While visible, the preview checks
 for changes every two seconds. It tries to keep the same passage in view, or preserves your relative position if the
@@ -110,8 +111,8 @@ passage is ambiguous. The last working version stays visible if an update fails.
 read-only.
 
 For example, if you opened version 1 and Pi publishes version 2, choose **Open version 2** to use the new version in its
-own tab. You can run the new version, export it or comment on it there. Choose **Keep reading version 1** or press
-Escape to return to the original tab with its comments and drafts.
+own tab. You can run the new version, export it or comment on it there. In **Follow**, choose **Exit Follow and return
+to version 1** or press Escape to return to your original comments and drafts.
 
 ### Run the page
 

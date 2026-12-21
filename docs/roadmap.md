@@ -209,8 +209,8 @@ The final walkthrough identified two further improvements to try with readers.
 
 - At 1024 × 620, the comment editor can leave only 46 pixels for reading after **Add comment**. Try collapsing the
   editor after a successful save. Keep **Review and send** visible and let the reader choose which notes to share.
-- Leaving **Follow** can show the same update offer again. Try **Exit Follow** for the action that returns to the
-  original version. Reserve **Keep reading** for dismissing the offer in that tab.
+- **Exit Follow** returns to the original version. **Keep reading** dismisses the offer for that revision, even if the
+  reader opens and closes **Follow** again.
 
 ### Delivery and verification
 

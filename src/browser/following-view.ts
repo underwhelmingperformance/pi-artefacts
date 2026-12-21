@@ -139,7 +139,7 @@ function versionChoice(open: FollowButton) {
 		readonly keep: HTMLButtonElement;
 	}
 	let displayed: Offer | undefined = void 0;
-	let dismissed: string | undefined = void 0;
+	const dismissed = new Set<string>();
 	function hide() {
 		if (group.contains(document.activeElement)) {
 			open.focus({ preventScroll: true });
@@ -165,12 +165,9 @@ function versionChoice(open: FollowButton) {
 		}
 	}
 	return (version?: string, container?: Readonly<Pick<HTMLDialogElement, "append">>) => {
-		if (container || dismissed !== version) {
-			dismissed = undefined;
-		}
 		if (
 			version === undefined ||
-			(!container && (version === original || version === dismissed)) ||
+			(!container && (version === original || dismissed.has(version))) ||
 			open.dataset["canOpen"] === undefined
 		) {
 			hide();
@@ -199,7 +196,7 @@ function versionChoice(open: FollowButton) {
 		});
 		keep.addEventListener("click", () => {
 			failure.textContent = "";
-			dismissed = version;
+			dismissed.add(version);
 			hide();
 		});
 		label.textContent = container ? "" : `Reading version ${original}. Pi selected version ${version}.`;
@@ -307,10 +304,10 @@ function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>, res
 		}
 	}
 	announce("Loading preview…");
+	const original = data(open, "version");
 	const close = document.createElement("button");
 	close.type = "button";
-	close.textContent = `Return to version ${data(open, "version")}`;
-	const original = data(open, "version");
+	close.append("Exit Follow and", document.createElement("br"), `return to version ${original}`);
 	const lifetime = new AbortController();
 	const view: { current?: Display } = {};
 	function stop() {
@@ -366,7 +363,6 @@ function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>, res
 			omissions.textContent = warning;
 			details.hidden = warning === null;
 			offer(version, dialog);
-			close.textContent = version === original ? `Return to version ${original}` : `Keep reading version ${original}`;
 			announce(`Following version ${version} · Scripts off`);
 		} catch {
 			if (!lifetime.signal.aborted && !document.hidden) {
