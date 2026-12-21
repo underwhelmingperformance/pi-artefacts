@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 
 import type { OperationId, Page } from "../api/types.ts";
-import type { CaptureCleanupPlan, CaptureCleanupCandidate } from "../domain/capture-cleanup.ts";
+import type { CaptureCleanupPlan, CaptureCleanupCandidate, CaptureCleanupReceipt } from "../domain/capture-cleanup.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { removeCapture } from "../service/library-removal.ts";
-import { CaptureCleanup } from "../storage/capture-cleanup.ts";
+import { CaptureCleanup, CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import type { CaptureCleanupOutcome } from "../storage/capture-cleanup.ts";
 import type { PublicationOperationLimits } from "../storage/publication-namespace.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
@@ -18,6 +18,7 @@ interface CleanupOrigin {
 
 export interface AdmittedCaptureCleanup extends CleanupOrigin {
 	readonly candidates: (limit: number, after?: string) => Promise<Page<CaptureCleanupCandidate>>;
+	readonly status: (operationId: OperationId) => Promise<CaptureCleanupReceipt["deletion"] | undefined>;
 	readonly run: (
 		operationId: OperationId,
 		confirm: (plan: CaptureCleanupPlan) => Promise<string | false>,
@@ -63,7 +64,7 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 		return page;
 	};
 
-	const run: AdmittedCaptureCleanup["run"] = async (operationId, confirm) => {
+	const resolveTarget = async (operationId: OperationId) => {
 		requireOrigin();
 		const root = await host.root;
 		requireOrigin();
@@ -73,6 +74,21 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 			...scope,
 			operationId,
 		};
+		return { root, target };
+	};
+
+	const status: AdmittedCaptureCleanup["status"] = async (operationId) => {
+		const { root, target } = await resolveTarget(operationId);
+		const receipt = await root.run((lock) => root.publications(lock).cleanupForTarget(target), signal);
+		requireOrigin();
+		if (receipt && receipt.root !== root.path) {
+			throw new CaptureCleanupConflictError("target");
+		}
+		return receipt?.deletion;
+	};
+
+	const run: AdmittedCaptureCleanup["run"] = async (operationId, confirm) => {
+		const { root, target } = await resolveTarget(operationId);
 		const cleanup = new CaptureCleanup(root, { operationLimits: host.limits });
 		const operation = publication
 			? { ...target, operationId: publication.newOperationId() }
@@ -80,5 +96,5 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 		return removeCapture(cleanup, { operation, target }, { signal, requireAuthority: requireOrigin, confirm });
 	};
 
-	return { signal, requireOrigin, candidates, run };
+	return { signal, requireOrigin, candidates, status, run };
 }

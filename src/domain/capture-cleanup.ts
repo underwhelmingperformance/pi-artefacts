@@ -87,6 +87,7 @@ export function retiredCapture(
 }
 
 interface CaptureSummary {
+	readonly captureNumber: number;
 	readonly artefactId: ArtefactId;
 	readonly title: string;
 	readonly bytes: number;

@@ -202,6 +202,7 @@ const schema = `
 		operation_key TEXT PRIMARY KEY,
 		receipt TEXT NOT NULL CHECK (json_valid(receipt)),
 		checksum TEXT NOT NULL,
+		capture_number INTEGER CHECK (capture_number BETWEEN 1 AND 9007199254740991),
 		store_id TEXT AS (json_extract(receipt, '$.operation.storageId')) NOT NULL REFERENCES store(id),
 		session_id TEXT AS (json_extract(receipt, '$.operation.sessionId')) NOT NULL,
 		consumer_id TEXT AS (json_extract(receipt, '$.operation.consumerId')) NOT NULL,
@@ -256,6 +257,8 @@ const schema = `
 		PRIMARY KEY (operation_key, path)
 	) STRICT;
 	CREATE VIEW IF NOT EXISTS publication AS SELECT * FROM operation WHERE kind = 'publish';
+	CREATE UNIQUE INDEX IF NOT EXISTS capture_by_number ON operation(session_id, consumer_id, capture_number)
+		WHERE capture_number IS NOT NULL;
 	CREATE UNIQUE INDEX IF NOT EXISTS cleanup_by_target ON operation(session_id, consumer_id, cleanup_target)
 		WHERE kind = 'capture-cleanup';
 	CREATE UNIQUE INDEX IF NOT EXISTS reserved_version ON operation(artefact, version);
@@ -334,6 +337,7 @@ const schema = `
 	     IS NOT
 	     (NEW.operation_key, NEW.kind, NEW.session_id, NEW.consumer_id, NEW.artefact, NEW.version,
 	      NEW.binding, NEW.generation, NEW.successor, NEW.source_draft, NEW.new_draft, NEW.cleanup_target)
+	     OR OLD.capture_number IS NOT NEW.capture_number
 	     OR (OLD.status <> 'pending' AND OLD.state <> NEW.state)
 	BEGIN
 		SELECT RAISE(ABORT, 'Cannot change a reservation identity or reverse a terminal outcome');
@@ -946,16 +950,27 @@ export class SqlitePublications {
 	cleanupCandidates(scope: PublicationScope, limit: number, after?: string): Page<CaptureCleanupCandidate> {
 		const { sessionId, consumerId } = parsePublicationScope(scope);
 		requireReceiptPage(limit, after);
+		const previous =
+			after === undefined
+				? 0
+				: this.#database
+						.prepare(
+							"SELECT capture_number FROM operation WHERE operation_key = ? AND session_id = ? AND consumer_id = ?",
+						)
+						.get(after, sessionId, consumerId)?.["capture_number"];
+		if (typeof previous !== "number") {
+			throw new InputValidationError("Invalid capture cleanup cursor");
+		}
 		// A conflict can precede collection. Only a publisher that finished collection retained its dependencies.
 		const rows = this.#database
 			.prepare(`
-				SELECT copy.operation_key, copy.receipt, copy.checksum,
+				SELECT copy.operation_key, copy.receipt, copy.checksum, copy.capture_number,
 					cleanup.operation_key AS cleanup_key, cleanup.receipt AS cleanup_receipt, cleanup.checksum AS cleanup_checksum
 				FROM operation AS copy
 				LEFT JOIN operation AS cleanup ON cleanup.kind = 'capture-cleanup'
 					AND cleanup.session_id = copy.session_id AND cleanup.consumer_id = copy.consumer_id
 					AND cleanup.cleanup_target = json_extract(copy.receipt, '$.operation.operationId')
-				WHERE copy.session_id = ? AND copy.consumer_id = ? AND copy.operation_key > ?
+				WHERE copy.session_id = ? AND copy.consumer_id = ? AND copy.capture_number > ?
 					AND copy.kind <> 'capture-cleanup'
 					AND ((copy.kind = 'attach' AND copy.status = 'committed'
 							AND json_extract(copy.receipt, '$.request.source.kind') = 'draft')
@@ -963,9 +978,9 @@ export class SqlitePublications {
 							OR (copy.state = 'failed' AND json_extract(copy.receipt, '$.failure.code') = 'conflict'
 								AND (? || copy.operation_key) IN (${retainedReferenceIds})))))
 					AND json_extract(cleanup.receipt, '$.deletion') IS NOT 'complete'
-				ORDER BY copy.operation_key LIMIT ?
+				ORDER BY copy.capture_number LIMIT ?
 			`)
-			.iterate(sessionId, consumerId, after ?? "", PUBLICATION_RECORD_PREFIX, limit + 1);
+			.iterate(sessionId, consumerId, previous, PUBLICATION_RECORD_PREFIX, limit + 1);
 		const items: CaptureCleanupCandidate[] = [];
 		let last: OperationKey | undefined = undefined;
 		for (const row of rows) {
@@ -1001,7 +1016,11 @@ export class SqlitePublications {
 				}
 			}
 			last = copy.operation;
-			const summary = { bytes: retired.inventory.totalBytes, pending };
+			const captureNumber = row["capture_number"];
+			if (typeof captureNumber !== "number" || !Number.isSafeInteger(captureNumber) || captureNumber < 1) {
+				return invalid("Invalid capture number");
+			}
+			const summary = { captureNumber, bytes: retired.inventory.totalBytes, pending };
 			if (isCopyAttachment(copy)) {
 				items.push({
 					...summary,
@@ -1377,6 +1396,19 @@ export class SqlitePublications {
 			this.#requireSource(record.kind === "publish" ? record.binding : record.expectedBinding);
 		}
 		const text = JSON.stringify(record);
+		if (record.kind === "publish" || (isCopyAttachment(record) && "source" in record.request)) {
+			const { sessionId, consumerId } = record.operation;
+			this.#database
+				.prepare(`
+					INSERT INTO operation(operation_key, receipt, checksum, capture_number)
+					VALUES (?, ?, ?, (
+						SELECT coalesce(max(capture_number), 0) + 1 FROM operation
+						WHERE session_id = ? AND consumer_id = ? AND capture_number IS NOT NULL
+					))
+				`)
+				.run(key, text, checksum(text), sessionId, consumerId);
+			return;
+		}
 		this.#database
 			.prepare("INSERT INTO operation(operation_key, receipt, checksum) VALUES (?, ?, ?)")
 			.run(key, text, checksum(text));

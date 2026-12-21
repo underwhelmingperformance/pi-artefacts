@@ -145,11 +145,11 @@ async function removeCopy(session: CleanupSession, source: "draft" | "publicatio
 		screen.input(input);
 		return expectFrame(shown);
 	};
-	const review = await choose("\r", "> Keep capture");
+	const review = await choose("\r", "> Keep files");
 	const evidence = publication ? "Staging files for" : "Temporary copy of";
-	const title = titles.find((candidate) => review.includes(`${evidence} ${candidate}`));
+	const title = titles.find((candidate) => review.includes(`${evidence} ${candidate} · `));
 	assert.ok(title !== undefined, `Expected ${evidence} followed by one of ${titles.join(", ")}`);
-	await choose("\u001B[B", "> Delete capture");
+	await choose("\u001B[B", "> Remove files");
 	await choose("\r", "> Confirm deletion");
 	const removed = waitFor(
 		publication ? `Removed staging files for ${title}` : `Removed the temporary copy of ${title}`,
@@ -160,8 +160,8 @@ async function removeCopy(session: CleanupSession, source: "draft" | "publicatio
 	return title;
 }
 
-async function cleanup(session: CleanupSession, entry: string, artefactId: string) {
-	const title = `Harbour report · ${artefactId.slice(-8)}`;
+async function cleanup(session: CleanupSession, entry: string) {
+	const title = "Harbour report";
 	await removeCopy(session, "draft", [title]);
 	const drafts = waitFor("No temporary draft copies to remove in this session.");
 	await Promise.all([session.prompt("/artefacts cleanup"), drafts]);
@@ -241,7 +241,7 @@ try {
 			continue;
 		}
 		assert.ok("cleanup" in message && phase === "reopen");
-		await cleanup(runtime.session, draft.entry, binding.artefactId);
+		await cleanup(runtime.session, draft.entry);
 		process.send?.({ kind: "cleaned", value: true });
 	}
 } finally {

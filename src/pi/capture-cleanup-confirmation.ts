@@ -6,7 +6,6 @@ import { isKeyRelease, isKeyRepeat, Key, matchesKey } from "@earendil-works/pi-t
 import type { KeyId } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
-const TITLE = "Delete retired draft COPY capture?";
 const CONFIRM = "tui.select.confirm";
 const CANCEL = "tui.select.cancel";
 const MOVE_UP = "tui.select.up";
@@ -247,7 +246,7 @@ export async function confirmCaptureCleanup(
 	ui: ReadonlyDeep<Pick<ExtensionUIContext, "custom" | "notify">>,
 	evidence: string,
 	signal: Readonly<AbortSignal>,
-	title = TITLE,
+	title: string,
 ): Promise<boolean> {
 	const listener: { cancel?: () => void } = {};
 	try {
@@ -263,7 +262,7 @@ export async function confirmCaptureCleanup(
 				if (signal.aborted || keepLabel === undefined) {
 					done(false);
 					if (!signal.aborted) {
-						ui.notify("Capture kept: no usable Keep key in fullscreen Pi.", "warning");
+						ui.notify("Files kept: no usable Keep key in fullscreen Pi.", "warning");
 					}
 					return { render: () => [], invalidate: () => {} };
 				}
@@ -309,7 +308,7 @@ export async function confirmCaptureCleanup(
 						if (width < Math.max(title.length, help.length) || rows < 5) {
 							pageFrame = "pending";
 							return truncateToVisualLines(
-								`Resize terminal to review, or ${keepLabel} to keep capture.`,
+								`Resize terminal to review, or ${keepLabel} to keep files.`,
 								rows,
 								width,
 								0,
@@ -317,17 +316,17 @@ export async function confirmCaptureCleanup(
 							).visualLines;
 						}
 						if (movement === undefined || confirmation === undefined || deleteKey === undefined) {
-							return ["Capture review blocked", "> Keep capture", help];
+							return ["File review blocked", "> Keep files", help];
 						}
 						if (graphicsBlocked) {
 							return [
-								"Capture review blocked",
+								"File review blocked",
 								...truncateToVisualLines(
 									"Inline images block safe review. Retry without inline images.",
 									rows - 3,
 									width,
 								).visualLines,
-								"> Keep capture",
+								"> Keep files",
 								`${confirmation.label} select · ${keepHelp}`,
 							];
 						}
@@ -335,12 +334,12 @@ export async function confirmCaptureCleanup(
 						const pageSize = rows - 4;
 						const pages = Math.ceil(visualLines.length / pageSize);
 						const more = page + 1 < pages;
-						const deleteLabel = choice === "confirm" ? "Confirm deletion" : "Delete capture";
+						const deleteLabel = choice === "confirm" ? "Confirm deletion" : "Remove files";
 						const deleteChoice = `${choice === "keep" ? "  " : "> "}${deleteLabel}`;
 						const lines = [
 							title,
 							...visualLines.slice(page * pageSize, (page + 1) * pageSize),
-							`${choice === "keep" ? "> " : "  "}Keep capture`,
+							`${choice === "keep" ? "> " : "  "}Keep files`,
 							more ? `  More evidence (${page + 1}/${pages})` : deleteChoice,
 							choice === "confirm" ? `${confirmation.label} then ${deleteKey} delete · ${keepHelp}` : help,
 						];

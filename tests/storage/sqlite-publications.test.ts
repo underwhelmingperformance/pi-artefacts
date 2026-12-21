@@ -1822,6 +1822,15 @@ describe("capture cleanup in SQLite", () => {
 	const gate = { revision: 1, signal: undefined, validate: () => true };
 	const capture = parseCaptureInventory([{ path: "index.html", bytes: 10, sha256: "a".repeat(64) }]);
 
+	const copyItem = ({ operation, result }: CopyAttachmentRecord, captureNumber: number) => ({
+		captureNumber,
+		copyOperationId: operation.operationId,
+		artefactId: result.binding.artefactId,
+		title: result.initialArtefact.title,
+		bytes: capture.totalBytes,
+		pending: false,
+	});
+
 	function pendingCleanup(copy: CopyAttachmentRecord, operationId = newOperationId(), bytes = 10) {
 		const retired = retiredDraftCopy(copy);
 		assert.ok(retired);
@@ -1925,6 +1934,7 @@ describe("capture cleanup in SQLite", () => {
 		const { version } = complete.result;
 		const expected = {
 			publicationOperationId: complete.operation.operationId,
+			captureNumber: 4,
 			artefactId: version.ref.artefactId,
 			title: version.title,
 			version: version.ref.version,
@@ -1943,24 +1953,31 @@ describe("capture cleanup in SQLite", () => {
 		store.commitCreate(store.reserveCreate(draftCreation()), gate);
 		const reserve = () => store.captureCopy({ ...store.reserveCopy(copyProposal("draft")), capture });
 		reserve();
-		const copies = [store.commitCopy(reserve(), gate), store.commitCopy(reserve(), gate)].toSorted((left, right) =>
-			operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)),
-		);
-		const [first] = copies;
-		assert.ok(first);
-		const expected = copies.map(({ operation, result }) => ({
-			copyOperationId: operation.operationId,
-			artefactId: result.binding.artefactId,
-			title: result.initialArtefact.title,
-			bytes: capture.totalBytes,
-			pending: false,
-		}));
+		const first = store.commitCopy(reserve(), gate);
+		const second = store.commitCopy(reserve(), gate);
 		const page = store.cleanupCandidates(operationScope, 1);
-		expect(page).toStrictEqual({ items: expected.slice(0, 1), nextCursor: operationKeyDigest(first.operation) });
-		expect(store.cleanupCandidates(operationScope, 1, page.nextCursor)).toStrictEqual({ items: expected.slice(1) });
-		expect(store.cleanupCandidates({ ...operationScope, consumerId: "other" }, 1)).toStrictEqual({ items: [] });
-		expect(store.cleanupCandidates({ ...operationScope, sessionId: "other" }, 1)).toStrictEqual({ items: [] });
+		expect(page).toStrictEqual({ items: [copyItem(first, 2)], nextCursor: operationKeyDigest(first.operation) });
+		expect(store.cleanupCandidates(operationScope, 1, page.nextCursor)).toStrictEqual({ items: [copyItem(second, 3)] });
+		expect({
+			otherConsumer: store.cleanupCandidates({ ...operationScope, consumerId: "other" }, 1),
+			otherSession: store.cleanupCandidates({ ...operationScope, sessionId: "other" }, 1),
+		}).toStrictEqual({ otherConsumer: { items: [] }, otherSession: { items: [] } });
 		expect(() => store.cleanupCandidates(operationScope, 1, "invalid")).toThrow(InputValidationError);
+		const remove = (copy: CopyAttachmentRecord) => {
+			const pending = pendingCleanup(copy);
+			store.installCaptureCleanup(pending, () => {});
+			store.completeCaptureCleanup(pending, () => {});
+		};
+		remove(first);
+		database.exec("VACUUM");
+		const reopened = new SqlitePublications(database, identity);
+		const remaining = reopened.cleanupCandidates(operationScope, 2);
+		remove(second);
+		const next = store.commitCopy(reserve(), gate);
+		expect({ remaining, later: reopened.cleanupCandidates(operationScope, 2) }).toStrictEqual({
+			remaining: { items: [copyItem(second, 3)] },
+			later: { items: [copyItem(next, 4)] },
+		});
 	});
 
 	it("requires a committed COPY and preserves the approved evidence through completion", () => {

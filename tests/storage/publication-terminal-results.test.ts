@@ -18,7 +18,6 @@ import type {
 	PublicationOperation,
 	PublicationRecord,
 } from "../../src/domain/publication.ts";
-import { operationKeyDigest } from "../../src/domain/storage-model.ts";
 import { CaptureCleanup, CaptureCleanupConflictError } from "../../src/storage/capture-cleanup.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
@@ -46,8 +45,9 @@ async function cleanConflictingCapture(
 ) {
 	const cleanup = new CaptureCleanup(root);
 	const items = reservations
-		.toSorted((left, right) => operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)))
+		.toSorted((left, right) => left.result.version.ref.version - right.result.version.ref.version)
 		.map(({ operation, result: { version } }) => ({
+			captureNumber: version.ref.version,
 			publicationOperationId: operation.operationId,
 			artefactId: version.ref.artefactId,
 			version: version.ref.version,

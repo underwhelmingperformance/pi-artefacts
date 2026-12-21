@@ -667,14 +667,20 @@ export function registerArtefactConfigurationCommand(
 				);
 				return;
 			}
-			if (text === "cleanup publications") {
-				await captureCleanupCommand({ source: "publication" }, ctx, (source) => admitCaptureCleanup(ctx, source));
-				return;
-			}
-			const captureCleanup = "cleanup capture";
-			if (text === "cleanup" || text === captureCleanup || text.startsWith(`${captureCleanup} `)) {
-				const selection = text === "cleanup" ? undefined : text.slice(captureCleanup.length).trim();
-				await captureCleanupCommand(selection, ctx, () => admitCaptureCleanup(ctx));
+			if (action === "cleanup") {
+				const source = text.slice(action.length).trim();
+				if (source !== "" && source !== "publications") {
+					const message =
+						"Use /artefacts cleanup for temporary draft copies or /artefacts cleanup publications for staging files.";
+					if (ctx.mode !== "tui" || !ctx.hasUI) {
+						throw new ArtefactConfigurationCommandError(message);
+					}
+					ctx.ui.notify(message, "error");
+					return;
+				}
+				await captureCleanupCommand(source === "publications" ? "publication" : "draft", ctx, (kind) =>
+					admitCaptureCleanup(ctx, kind),
+				);
 				return;
 			}
 			const list = text === "list" || text.startsWith("list ");

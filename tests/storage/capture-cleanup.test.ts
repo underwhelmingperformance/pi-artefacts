@@ -532,6 +532,7 @@ describe("retired publication capture cleanup", () => {
 			await expect(cleanup.candidates({ sessionId, consumerId }, 1)).resolves.toStrictEqual({
 				items: [
 					{
+						captureNumber: 1,
 						publicationOperationId: operationId,
 						...first.version.ref,
 						title: first.version.title,
@@ -573,6 +574,7 @@ describe("retired COPY capture cleanup", () => {
 			const list = () => cleanup.candidates({ sessionId, consumerId }, 1);
 			const plan = await cleanup.plan(candidate);
 			const item = {
+				captureNumber: 1,
 				copyOperationId: operationId,
 				artefactId: copy.result.binding.artefactId,
 				title: copy.result.initialArtefact.title,

@@ -24,7 +24,6 @@ const argumentsByAction = {
 	"gallery global": "Browse all workspaces",
 	"config storageRoot": "Set the storage directory for the next reload",
 	"cleanup publications": "Review publication staging files for removal",
-	"cleanup capture": "Review a specific temporary draft copy",
 };
 
 export function completeArtefacts(prefix: string): AutocompleteItem[] {
@@ -38,6 +37,7 @@ export function completeArtefacts(prefix: string): AutocompleteItem[] {
 const artefactHelp = [
 	"Use /artefacts to reopen recent work or search this workspace.",
 	...Object.entries(actions).map(([action, description]) => `/artefacts ${action} · ${description}`),
+	`/artefacts cleanup publications · ${argumentsByAction["cleanup publications"]}`,
 	"Search this workspace with /artefacts open solar corona or /artefacts list solar corona.",
 	"Choose a scope with /artefacts gallery or /artefacts usage followed by session, workspace or global.",
 	"Browsing leaves the conversation selection unchanged. Ask Pi to select a version, attach a reference or make an editable copy.",

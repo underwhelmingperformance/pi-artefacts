@@ -13,8 +13,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, v
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { CaptureCleanupPlan } from "../../src/domain/capture-cleanup.ts";
-import { publicationFields } from "../../src/domain/publication.ts";
-import { operationKeyDigest, parseOperationKey } from "../../src/domain/storage-model.ts";
+import { operationKeyDigest } from "../../src/domain/storage-model.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
 import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { captureCleanupCommand } from "../../src/pi/capture-cleanup-command.ts";
@@ -47,6 +46,7 @@ type PiDialogHost = readonly [
 	Parameters<PiDialogFactory>[1],
 	Parameters<PiDialogFactory>[2],
 ];
+const selectFirst: ExtensionUIContext["select"] = (_title, options) => Promise.resolve(options[0]);
 const dialogHost: { value?: PiDialogHost; close?: () => Promise<void> } = {};
 
 async function fixture(store?: { readonly name?: string; readonly locks?: KernelLockProvider }) {
@@ -93,12 +93,11 @@ async function fixture(store?: { readonly name?: string; readonly locks?: Kernel
 		const copy = await root.run((lock) => root.publications(lock).read(operation));
 		assert.ok(copy && isCopyAttachment(copy));
 		const paths = root.operationPaths(operation);
-		const command = (extra?: { readonly sessionId: string }) =>
-			`/artefacts cleanup capture ${JSON.stringify({ copyOperationId: operation.operationId, ...extra })}`;
-		return { copied, copy, paths, command };
+		return { copied, copy, paths };
 	};
 	const tui = (confirm: ExtensionUIContext["confirm"]): ExtensionUIContext => ({
 		...ui,
+		select: selectFirst,
 		confirm,
 		custom: async (factory) => {
 			const outcome = Promise.withResolvers<Parameters<Parameters<typeof factory>[3]>[0]>();
@@ -109,7 +108,7 @@ async function fixture(store?: { readonly name?: string; readonly locks?: Kernel
 			try {
 				const [title, ...lines] = component.render(native.terminal.columns).map((line) => line.trimEnd());
 				assert.ok(title !== undefined && typeof component.handleInput === "function");
-				const keep = lines.indexOf("> Keep capture");
+				const keep = lines.indexOf("> Keep files");
 				assert.ok(keep !== -1);
 				native.renderNow();
 				if (await confirm(title, lines.slice(0, keep).join("\n"))) {
@@ -153,6 +152,26 @@ async function fixture(store?: { readonly name?: string; readonly locks?: Kernel
 	return { root, host, session, notices, seed, tui, confirmFirstCopy };
 }
 
+function draftReview(bytes: number, path: string) {
+	return [
+		`Item 1 · Temporary copy of Title · ${bytes} bytes`,
+		`Store: ${path}`,
+		"Pi will remove only this temporary copy.",
+		"The working draft and published versions will be kept.",
+	].join("\n");
+}
+
+function removedCopy(bytes: number) {
+	return {
+		message: `Item 1 · Removed the temporary copy of Title (${bytes} bytes). The working draft is unchanged.`,
+		type: "info",
+	};
+}
+
+function pendingCopy(bytes: number) {
+	return `Removal pending · Item 1 · Temporary copy of Title · ${bytes} bytes\nRun /artefacts cleanup in this session and choose Resume removal.`;
+}
+
 function noEffect() {}
 
 async function sortedEntries(path: string) {
@@ -167,18 +186,9 @@ async function captureState(capture: string) {
 	};
 }
 
-async function cleanupReceipt(root: StoreRoot, receipt: unknown) {
-	const fields = publicationFields(receipt, [
-		"operation",
-		"target",
-		"root",
-		"bytes",
-		"captureDigest",
-		"digest",
-		"deletion",
-	]);
-	const stored = await root.run((scope) => root.publications(scope).read(parseOperationKey(fields.get("operation"))));
-	assert.ok(stored?.kind === "capture-cleanup");
+async function cleanupReceipt(root: StoreRoot, expectedTarget: OperationKey) {
+	const stored = await root.run((scope) => root.publications(scope).cleanupForTarget(expectedTarget));
+	assert.ok(stored);
 	const { operation, target, root: store, bytes, captureDigest, digest, deletion } = stored;
 	return { operation, target, root: store, bytes, captureDigest, digest, deletion };
 }
@@ -295,7 +305,7 @@ async function interruptDeletion(root: StoreRoot, target: OperationKey) {
 
 async function missingBirthTimeFixture() {
 	const { root, session, seed, notices, tui } = await fixture();
-	const { copy, paths, command } = await seed();
+	const { copy, paths } = await seed();
 	const target = copy.operation;
 	const cleanup = new CaptureCleanup(root, {
 		treeIo: { ...nodeCaptureCleanupTreeIo, birthTime: () => Promise.resolve(0n) },
@@ -308,21 +318,22 @@ async function missingBirthTimeFixture() {
 		const run = vi.fn<() => Promise<CaptureCleanupOutcome | undefined>>(() =>
 			cleanup.apply(plan, () => assert.fail("No confirmation expected")),
 		);
-		await captureCleanupCommand(
-			JSON.stringify({ copyOperationId: target.operationId }),
-			session.extensionRunner.createCommandContext(),
-			() => ({
-				signal: new AbortController().signal,
-				requireOrigin: noEffect,
-				candidates: () => assert.fail("Unexpected listing"),
-				run,
-			}),
-		);
+		await captureCleanupCommand("draft", session.extensionRunner.createCommandContext(), () => ({
+			signal: new AbortController().signal,
+			requireOrigin: noEffect,
+			status: async () => {
+				const receipt = await root.run((scope) => root.publications(scope).cleanupForTarget(target));
+				return receipt?.deletion;
+			},
+			candidates: () =>
+				new CaptureCleanup(root).candidates({ sessionId: target.sessionId, consumerId: target.consumerId }, 5),
+			run,
+		}));
 		const [invocation] = run.mock.results;
 		assert.ok(invocation?.type === "return");
 		return Promise.allSettled([invocation.value]);
 	};
-	return { root, target, invoke, notices, paths, command };
+	return { root, target, invoke, notices, paths };
 }
 
 function pauseCleanupTarget(acquisition: number, failRelease: boolean, failRecovery?: () => never) {
@@ -484,7 +495,7 @@ async function reviewCaptureWithAutoHeightImage(
 	}) => Promise<void>,
 ) {
 	const { root, host, session, seed } = await fixture();
-	const { paths, command } = await seed();
+	const { paths } = await seed();
 	const snapshot = async () => ({
 		capture: await captureState(paths.capture),
 		entries: operationKeys(root),
@@ -500,6 +511,7 @@ async function reviewCaptureWithAutoHeightImage(
 			mode: "tui",
 			uiContext: {
 				...released,
+				select: selectFirst,
 				custom: (factory, options) =>
 					released.custom((tui, theme, keys, done) => {
 						renderer.resolve(tui);
@@ -510,8 +522,8 @@ async function reviewCaptureWithAutoHeightImage(
 					}, options),
 			},
 		});
-		const first = screen.frame((text) => text.includes("> Keep capture"));
-		const invocation = session.prompt(command());
+		const first = screen.frame((text) => text.includes("> Keep files"));
+		const invocation = session.prompt("/artefacts cleanup");
 		try {
 			await reviewFrame(first, invocation);
 			const tui = await renderer.promise;
@@ -564,7 +576,7 @@ describe("native capture cleanup command", () => {
 	});
 
 	it("offers only retired copies from this session and keeps the working draft", async () => {
-		const { session, seed, notices, confirmFirstCopy } = await fixture();
+		const { root, session, seed, notices, confirmFirstCopy } = await fixture();
 		const { copy, paths, copied } = await seed();
 		await seed("foreign session");
 		assert.ok(copy.capture);
@@ -572,18 +584,11 @@ describe("native capture cleanup command", () => {
 		const { menus, confirmations } = await confirmFirstCopy();
 		await session.prompt("/artefacts cleanup");
 		await session.prompt("/artefacts cleanup");
-		expect(menus).toStrictEqual([
-			[`1. Review · Title · ${copy.capture.totalBytes} bytes · ${copied.binding.artefactId.slice(-8)}`],
-		]);
-		expect(confirmations.map((message) => message.split("\n"))).toStrictEqual([
-			expect.arrayContaining([
-				`Temporary copy of Title · ${copied.binding.artefactId.slice(-8)}`,
-				`COPY: ${copy.operation.operationId}`,
-			]),
-		]);
+		expect(menus).toStrictEqual([[`1. Review · Title · ${copy.capture.totalBytes} bytes`]]);
+		expect(confirmations).toStrictEqual([draftReview(copy.capture.totalBytes, root.path)]);
 		expect(notices).toStrictEqual([
 			{
-				message: `Removed the temporary copy of Title · ${copied.binding.artefactId.slice(-8)} (${copy.capture.totalBytes} bytes). The working draft is unchanged.`,
+				message: `Item 1 · Removed the temporary copy of Title (${copy.capture.totalBytes} bytes). The working draft is unchanged.`,
 				type: "info",
 			},
 			{ message: "No temporary draft copies to remove in this session.", type: "info" },
@@ -636,7 +641,7 @@ describe("native capture cleanup command", () => {
 		);
 		await session.prompt("/artefacts cleanup publications");
 		await session.prompt("/artefacts cleanup publications");
-		const suffix = binding.artefactId.slice(-8);
+
 		expect({
 			menus,
 			notices,
@@ -644,21 +649,22 @@ describe("native capture cleanup command", () => {
 			inherited: await captureState(paths.capture),
 			replay: await client.publish(request, { operationId }),
 		}).toStrictEqual({
-			menus: [[`1. Review · Chart · published v1 · 5 bytes · ${suffix}`]],
+			menus: [[`1. Review · Chart · published v1 · 5 bytes`]],
 			notices: [
-				{ message: `Removed staging files for Chart · ${suffix} · published v1 (5 bytes).`, type: "info" },
+				{ message: `Item 1 · Removed staging files for Chart · published v1 (5 bytes).`, type: "info" },
 				{ message: "No publication staging files to remove in this session.", type: "info" },
 			],
 			staging: ["sealed.json"],
 			inherited,
 			replay: published,
 		});
-		expect(confirmations.map((message) => message.split("\n"))).toStrictEqual([
-			expect.arrayContaining([
-				`Staging files for Chart · ${suffix} · published v1`,
+		expect(confirmations).toStrictEqual([
+			[
+				"Item 1 · Staging files for Chart · published v1 · 5 bytes",
+				`Store: ${root.path}`,
+				"Pi will remove only the staging files.",
 				"Published versions, shared libraries and working drafts will be kept.",
-				`Publication: ${operationId}`,
-			]),
+			].join("\n"),
 		]);
 	});
 
@@ -675,6 +681,7 @@ describe("native capture cleanup command", () => {
 		};
 		const item = {
 			...allocation.ref,
+			captureNumber: 1,
 			publicationOperationId: plan.target.operationId,
 			status: "failed" as const,
 			title: "Graph",
@@ -694,38 +701,42 @@ describe("native capture cleanup command", () => {
 			.mockResolvedValueOnce({ receipt: { ...plan, deletion: "complete" } });
 		const admission = (source?: "publication"): AdmittedCaptureCleanup => {
 			assert.equal(source, "publication");
-			return { signal: new AbortController().signal, requireOrigin: noEffect, candidates, run };
+			return {
+				signal: new AbortController().signal,
+				requireOrigin: noEffect,
+				status: () => assert.fail("Unexpected status check"),
+				candidates,
+				run,
+			};
 		};
 		const ctx = session.extensionRunner.createCommandContext();
-		await captureCleanupCommand({ source: "publication" }, ctx, admission);
-		await captureCleanupCommand({ source: "publication" }, ctx, admission);
-		const label = "Graph · failed attempt at v1 · 7 bytes · 11111111";
-		const receipt = JSON.stringify({ ...plan, deletion: "pending" }, undefined, 2);
+		await captureCleanupCommand("publication", ctx, admission);
+		await captureCleanupCommand("publication", ctx, admission);
+		const label = "Graph · failed attempt at v1 · 7 bytes";
+
 		expect({ menus, confirmations, approvals, notices, operations: run.mock.calls.map(([id]) => id) }).toStrictEqual({
 			operations: [plan.target.operationId, plan.target.operationId],
 			menus: [[`1. Review · ${label}`], [`1. Resume removal · ${label}`]],
 			confirmations: [
 				[
-					"Staging files for Graph · 11111111 · failed attempt at v1",
+					`Item 1 · Staging files for ${label}`,
+					"Store: /store",
+					"Pi will remove only the staging files.",
 					"Published versions, shared libraries and working drafts will be kept.",
-					`Store: "/store" (${plan.target.storageId})`,
-					`Publication: ${plan.target.operationId}`,
-					"Payload bytes: 7",
-					`Plan digest: ${plan.digest}`,
 				].join("\n"),
 			],
 			approvals: [plan.digest],
 			notices: [
 				{
-					message: `Capture deletion is pending. Retry /artefacts cleanup publications when Pi is idle.\n${receipt}`,
+					message: `Removal pending · Item 1 · Staging files for ${label}\nRun /artefacts cleanup publications in this session and choose Resume removal.`,
 					type: "warning",
 				},
-				{ message: "Removed staging files for Graph · 11111111 · failed attempt at v1 (7 bytes).", type: "info" },
+				{ message: "Item 1 · Removed staging files for Graph · failed attempt at v1 (7 bytes).", type: "info" },
 			],
 		});
 	});
 
-	const draftCopy = { args: undefined, operation: { copyOperationId: newOperationId() } };
+	const draftCopy = { args: "draft" as const, operation: { copyOperationId: newOperationId() } };
 
 	it.each([
 		{ ...draftCopy, pending: true, title: "A".repeat(35), width: 80 },
@@ -735,7 +746,7 @@ describe("native capture cleanup command", () => {
 			pending: true,
 			title: "界".repeat(35),
 			width: 40,
-			args: { source: "publication" as const },
+			args: "publication" as const,
 			operation: {
 				publicationOperationId: newOperationId(),
 				status: "failed" as const,
@@ -755,10 +766,12 @@ describe("native capture cleanup command", () => {
 		await captureCleanupCommand(args, ctx, () => ({
 			signal: new AbortController().signal,
 			requireOrigin: noEffect,
+			status: () => assert.fail("Unexpected status check"),
 			candidates: (limit) =>
 				Promise.resolve({
 					nextCursor: "more",
-					items: Array.from({ length: limit }, () => ({
+					items: Array.from({ length: limit }, (_, index) => ({
+						captureNumber: index + 1,
 						artefactId: copied.binding.artefactId,
 						...operation,
 						title,
@@ -797,9 +810,8 @@ describe("native capture cleanup command", () => {
 	});
 
 	it.each([
-		{ command: "/artefacts cleanup", args: undefined },
-		{ command: "/artefacts cleanup publications", args: { source: "publication" as const } },
-		{ command: "/artefacts cleanup capture", args: "{}" },
+		{ command: "/artefacts cleanup", args: "draft" as const },
+		{ command: "/artefacts cleanup publications", args: "publication" as const },
 	])("reports the command that needs an idle TUI for $command", async ({ command, args }) => {
 		const { session, notices, tui } = await fixture();
 		const ctx = session.extensionRunner.createCommandContext();
@@ -819,7 +831,7 @@ describe("native capture cleanup command", () => {
 		expect(notices).toStrictEqual([{ message: `Pi is busy. Retry ${command} when Pi is idle.`, type: "error" }]);
 	});
 
-	it("requires an explicit operation after cleanup capture", async () => {
+	it("directs invalid cleanup arguments to the picker", async () => {
 		const { session, seed, notices, tui } = await fixture();
 		await seed();
 		const select = vi.fn<ExtensionUIContext["select"]>();
@@ -829,14 +841,20 @@ describe("native capture cleanup command", () => {
 		});
 		await session.prompt("/artefacts cleanup capture");
 		expect({ notices, menus: select.mock.calls }).toStrictEqual({
-			notices: [{ message: "Use /artefacts cleanup capture <JSON object with copyOperationId>.", type: "error" }],
+			notices: [
+				{
+					message:
+						"Use /artefacts cleanup for temporary draft copies or /artefacts cleanup publications for staging files.",
+					type: "error",
+				},
+			],
 			menus: [],
 		});
 	});
 
 	it("resumes a confirmed removal from the list after an interruption", async () => {
 		const { root, session, seed, notices, tui } = await fixture();
-		const { copy, copied, paths } = await seed();
+		const { copy, paths } = await seed();
 		const plan = await interruptDeletion(root, copy.operation);
 		const menus: string[][] = [];
 		await session.bindExtensions({
@@ -851,11 +869,11 @@ describe("native capture cleanup command", () => {
 		});
 		await session.prompt("/artefacts cleanup");
 		expect({ menus, notices, files: await sortedEntries(paths.capture) }).toStrictEqual({
-			menus: [[`1. Resume removal · Title · ${plan.bytes} bytes · ${copied.binding.artefactId.slice(-8)}`]],
+			menus: [[`1. Resume removal · Title · ${plan.bytes} bytes`]],
 			notices: [
 				{
 					type: "info",
-					message: `Removed the temporary copy of Title · ${copied.binding.artefactId.slice(-8)} (${plan.bytes} bytes). The working draft is unchanged.`,
+					message: `Item 1 · Removed the temporary copy of Title (${plan.bytes} bytes). The working draft is unchanged.`,
 				},
 			],
 			files: ["sealed.json"],
@@ -878,6 +896,7 @@ describe("native capture cleanup command", () => {
 			},
 		});
 		const item = {
+			captureNumber: 1,
 			copyOperationId: copy.operation.operationId,
 			artefactId: copied.binding.artefactId,
 			bytes: 34,
@@ -887,19 +906,20 @@ describe("native capture cleanup command", () => {
 		const candidates = vi
 			.fn<AdmittedCaptureCleanup["candidates"]>()
 			.mockResolvedValueOnce({ items: [item], nextCursor: "second" })
-			.mockResolvedValueOnce({ items: [{ ...item, pending: true }] })
+			.mockResolvedValueOnce({ items: [{ ...item, captureNumber: 2, pending: true }] })
 			.mockResolvedValueOnce({ items: [item], nextCursor: "second" });
-		await captureCleanupCommand(undefined, session.extensionRunner.createCommandContext(), () => ({
+		await captureCleanupCommand("draft", session.extensionRunner.createCommandContext(), () => ({
 			signal: new AbortController().signal,
 			requireOrigin: noEffect,
+			status: () => assert.fail("Unexpected status check"),
 			candidates,
 			run: () => assert.fail("Unexpected deletion"),
 		}));
-		const label = `Private copy · 34 bytes · ${copied.binding.artefactId.slice(-8)}`;
+		const label = "Private copy · 34 bytes";
 		expect({ menus, notices, requested: candidates.mock.calls }).toStrictEqual({
 			menus: [
 				[`1. Review · ${label}`, "Next page"],
-				[`1. Resume removal · ${label}`, "Previous page"],
+				[`2. Resume removal · ${label}`, "Previous page"],
 				[`1. Review · ${label}`, "Next page"],
 			],
 			notices: [],
@@ -911,9 +931,135 @@ describe("native capture cleanup command", () => {
 		});
 	});
 
-	it("confirms exact plan evidence without locks and reports the exact receipt for the originating COPY", async () => {
+	it("keeps both ends of a long Unicode title in the confirmation and removal notice", async () => {
+		const { host, root, session, seed, notices, confirmFirstCopy } = await fixture();
+		const { copy } = await seed();
+		assert.ok(copy.capture);
+		const bytes = copy.capture.totalBytes;
+		const { confirmations } = await confirmFirstCopy();
+		const ctx = session.extensionRunner.createCommandContext();
+		const admission = host.active().admitCaptureCleanup(ctx);
+		const start = `Report ${"界".repeat(12)}e\u0301`;
+		const end = `e\u0301${"地".repeat(12)} Final!`;
+		const title = `Report\u202E${"界".repeat(12)}e\u0301${"x".repeat(65_400)}${end}`;
+		await captureCleanupCommand("draft", ctx, () => ({
+			...admission,
+			candidates: async (...args) => {
+				const {
+					items: [item],
+				} = await admission.candidates(...args);
+				assert.ok(item);
+				return { items: [{ ...item, title }] };
+			},
+		}));
+		const shown = `${start}…${end}`;
+		expect({ confirmations, notices }).toStrictEqual({
+			confirmations: [draftReview(bytes, root.path).replace("Title", shown)],
+			notices: [
+				{
+					message: `Item 1 · Removed the temporary copy of ${shown} (${bytes} bytes). The working draft is unchanged.`,
+					type: "info",
+				},
+			],
+		});
+	});
+
+	it("distinguishes copies with the same title and rounded size across pages and on resume", async () => {
+		const { session, notices, tui } = await fixture();
+		const menus: string[][] = [];
+		const confirmations: string[] = [];
+
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...tui((_title, message) => {
+					confirmations.push(message);
+					return Promise.resolve(true);
+				}),
+				select: (_title, options) => {
+					menus.push([...options]);
+					return Promise.resolve(options[1]);
+				},
+			},
+		});
+		const plan = {
+			operation: { ...allocation.operation, operationId: newOperationId() },
+			target: allocation.operation,
+			root: "/store",
+			bytes: 1025,
+			captureDigest: "a".repeat(64),
+			digest: "b".repeat(64),
+		};
+		const selected = {
+			captureNumber: 3,
+			copyOperationId: plan.target.operationId,
+			artefactId: allocation.ref.artefactId,
+			title: "Chart",
+			bytes: plan.bytes,
+			pending: false,
+		};
+		const other = { ...selected, captureNumber: 2, copyOperationId: newOperationId(), bytes: 1024 };
+		const first = {
+			items: [{ ...selected, captureNumber: 1, copyOperationId: newOperationId() }],
+			nextCursor: "second",
+		};
+		const candidates = vi
+			.fn<AdmittedCaptureCleanup["candidates"]>()
+			.mockResolvedValueOnce(first)
+			.mockResolvedValueOnce({ items: [other, selected] })
+			.mockResolvedValueOnce(first)
+			.mockResolvedValueOnce({ items: [other, { ...selected, pending: true }] });
+		const run = vi
+			.fn<AdmittedCaptureCleanup["run"]>()
+			.mockImplementationOnce(async (_id, confirm) => {
+				assert.equal(await confirm(plan), plan.digest);
+				return { receipt: { ...plan, deletion: "pending" } };
+			})
+			.mockResolvedValueOnce({ receipt: { ...plan, deletion: "complete" } });
+		const admit = (): AdmittedCaptureCleanup => ({
+			signal: new AbortController().signal,
+			requireOrigin: noEffect,
+			candidates,
+			run,
+			status: () => assert.fail("Unexpected status check"),
+		});
+		const ctx = session.extensionRunner.createCommandContext();
+		await captureCleanupCommand("draft", ctx, admit);
+		await captureCleanupCommand("draft", ctx, admit);
+		const firstPage = ["1. Review · Chart · 1,025 bytes", "Next page"];
+		const label = "Item 3 · Temporary copy of Chart · 1,025 bytes";
+		expect({ menus, confirmations, notices, operations: run.mock.calls.map(([id]) => id) }).toStrictEqual({
+			menus: [
+				firstPage,
+				["2. Review · Chart · 1,024 bytes", "3. Review · Chart · 1,025 bytes", "Previous page"],
+				firstPage,
+				["2. Review · Chart · 1,024 bytes", "3. Resume removal · Chart · 1,025 bytes", "Previous page"],
+			],
+			confirmations: [
+				[
+					label,
+					"Store: /store",
+					"Pi will remove only this temporary copy.",
+					"The working draft and published versions will be kept.",
+				].join("\n"),
+			],
+			notices: [
+				{
+					message: `Removal pending · ${label}\nRun /artefacts cleanup in this session and choose Resume removal.`,
+					type: "warning",
+				},
+				{
+					message: "Item 3 · Removed the temporary copy of Chart (1,025 bytes). The working draft is unchanged.",
+					type: "info",
+				},
+			],
+			operations: [plan.target.operationId, plan.target.operationId],
+		});
+	});
+
+	it("confirms without locks and stores the receipt for the originating COPY", async () => {
 		const { root, session, seed, notices, tui } = await fixture();
-		const { paths, copy, copied, command } = await seed();
+		const { paths, copy, copied } = await seed();
 		const before = await captureState(paths.capture);
 		const journal = createEvidence(root, copy.operation);
 		assert.ok(journal);
@@ -933,17 +1079,14 @@ describe("native capture cleanup command", () => {
 				return true;
 			}),
 		});
-		await session.prompt(command());
-		expect(notices).toHaveLength(1);
-		const [notice] = notices;
-		assert.ok(notice?.type === "info");
-		const receipt: unknown = JSON.parse(notice.message);
-		const stored = await cleanupReceipt(root, receipt);
-		const { operation, target, digest, deletion } = stored;
+		await session.prompt("/artefacts cleanup");
+		const stored = await cleanupReceipt(root, copy.operation);
+		const { operation, target, deletion } = stored;
+		expect(notices).toStrictEqual([removedCopy(stored.bytes)]);
 		expect(operation.operationId).toMatch(
 			/^operation_[\da-f]{8}-[\da-f]{4}-8[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/u,
 		);
-		expect(receipt).toStrictEqual(stored);
+
 		expect({
 			cleanupScope: { ...operation, operationId: copy.operation.operationId },
 			target,
@@ -959,13 +1102,8 @@ describe("native capture cleanup command", () => {
 			deletion: "complete",
 			confirmations: [
 				{
-					title: "Delete retired draft COPY capture?",
-					message: [
-						`Store: ${JSON.stringify(root.path)} (${root.identity.storageId})`,
-						`COPY: ${copy.operation.operationId}`,
-						`Payload bytes: ${copy.capture?.totalBytes}`,
-						`Plan digest: ${digest}`,
-					].join("\n"),
+					title: "Remove this temporary copy?",
+					message: draftReview(stored.bytes, root.path),
 				},
 			],
 			capture: { ...before, entries: ["sealed.json"] },
@@ -977,7 +1115,7 @@ describe("native capture cleanup command", () => {
 
 	it("reviews wrapped evidence in released Pi before a deliberate Delete, with Keep as the default", async () => {
 		const { root, host, session, seed } = await fixture({ name: "store  with spaces" });
-		const { copy, paths, command } = await seed();
+		const { copy, paths } = await seed();
 		const before = await captureState(paths.capture);
 		const entries = operationKeys(root);
 		const screen = captureTerminal(38, 6);
@@ -998,6 +1136,7 @@ describe("native capture cleanup command", () => {
 				mode: "tui",
 				uiContext: {
 					...released,
+					select: selectFirst,
 					confirm: (...args) => {
 						const result = released.confirm(...args);
 						sendEarlyKeys();
@@ -1009,7 +1148,7 @@ describe("native capture cleanup command", () => {
 							onHandle: (handle) => {
 								expect(options?.blocked).toStrictEqual({
 									kind: "permission",
-									message: "Delete retired draft COPY capture?",
+									message: "Remove this temporary copy?",
 								});
 								options?.onHandle?.(handle);
 								sendEarlyKeys();
@@ -1019,12 +1158,12 @@ describe("native capture cleanup command", () => {
 			});
 			const start = () => {
 				const first = screen.frame((frame) => frame.includes("More evidence (1/"));
-				const invocation = session.prompt(command());
+				const invocation = session.prompt("/artefacts cleanup");
 				return { invocation, first };
 			};
 			const keep = start();
 			try {
-				await expect(reviewFrame(keep.first, keep.invocation)).resolves.toContain("> Keep capture");
+				await expect(reviewFrame(keep.first, keep.invocation)).resolves.toContain("> Keep files");
 			} finally {
 				screen.input("\r");
 				await keep.invocation;
@@ -1053,16 +1192,16 @@ describe("native capture cleanup command", () => {
 					// eslint-disable-next-line no-await-in-loop
 					frames.push(await advancePage(`More evidence (${page}/${pageCount})`));
 				}
-				frames.push(await advancePage("  Delete capture"));
+				frames.push(await advancePage("  Remove files"));
 				const displayed = frames
 					.flatMap((frame) => frame.split("\n"))
 					.map((line) => line.trim())
-					.filter((line) => !/^(?:[> ]*Keep capture|More evidence|Delete (?:capture|retired)|↑)/u.test(line))
+					.filter((line) => !/^(?:[> ]*Keep files|More evidence|Remove files|Remove this temporary copy|↑)/u.test(line))
 					.join("")
 					.replaceAll(/\s/gu, "");
 				expect(displayed).toContain(String.raw`\u0020\u0020with\u0020spaces`);
-				expect(displayed).toContain("Plandigest:");
-				const selected = screen.frame((frame) => frame.includes("> Delete capture"));
+				expect(displayed).toContain("Theworkingdraftandpublishedversionswillbekept.");
+				const selected = screen.frame((frame) => frame.includes("> Remove files"));
 				screen.input("\u001B[B");
 				screen.input("\r");
 				await reviewFrame(selected, remove.invocation);
@@ -1108,7 +1247,7 @@ describe("native capture cleanup command", () => {
 		},
 	] as const)("requires the painted legacy key sequence in $tuiMode Pi for $choice", async (test) => {
 		const { root, host, session, seed } = await fixture();
-		const { paths, command } = await seed();
+		const { paths } = await seed();
 		const snapshot = async () => ({
 			capture: await captureState(paths.capture),
 			entries: operationKeys(root),
@@ -1130,6 +1269,7 @@ describe("native capture cleanup command", () => {
 				mode: "tui",
 				uiContext: {
 					...released,
+					select: selectFirst,
 					custom: (factory, options) =>
 						released.custom((tui, theme, keys, done) => {
 							const previous = keys.getUserBindings();
@@ -1148,12 +1288,12 @@ describe("native capture cleanup command", () => {
 						}, options),
 				},
 			});
-			const first = screen.frame((frame) => frame.includes("> Keep capture"));
-			const invocation = session.prompt(command());
+			const first = screen.frame((frame) => frame.includes("> Keep files"));
+			const invocation = session.prompt("/artefacts cleanup");
 			try {
 				await reviewFrame(first, invocation);
 				const tui = await renderer.promise;
-				const selected = screen.frame((frame) => frame.includes("> Delete capture"));
+				const selected = screen.frame((frame) => frame.includes("> Remove files"));
 				screen.input("\u001B[B");
 				screen.input("\r");
 				tui.renderNow(true);
@@ -1216,7 +1356,7 @@ describe("native capture cleanup command", () => {
 
 	it("dismisses a painted cleanup confirmation when released Pi rebinds its TUI", async () => {
 		const { root, host, session, seed } = await fixture();
-		const { paths, command } = await seed();
+		const { paths } = await seed();
 		const before = await captureState(paths.capture);
 		const entries = operationKeys(root);
 		const screen = captureTerminal(1000, 12);
@@ -1235,6 +1375,7 @@ describe("native capture cleanup command", () => {
 				mode: "tui",
 				uiContext: {
 					...released,
+					select: selectFirst,
 					notify,
 					custom: (factory, options) =>
 						released.custom((tui, theme, keys, done) => {
@@ -1247,8 +1388,8 @@ describe("native capture cleanup command", () => {
 				},
 			});
 			const client = host.active().connect("companion");
-			const first = screen.frame((frame) => frame.includes("> Keep capture"));
-			const invocation = session.prompt(command());
+			const first = screen.frame((frame) => frame.includes("> Keep files"));
+			const invocation = session.prompt("/artefacts cleanup");
 			try {
 				await reviewFrame(first, invocation);
 				const { tui } = renderer;
@@ -1277,7 +1418,7 @@ describe("native capture cleanup command", () => {
 		{ action: "keeps on a repeated Kitty Escape", input: "\u001B[27;1:2u", choice: "keep" },
 	] as const)("ignores an already-held Kitty Enter for painted Delete and $action in released Pi", async (test) => {
 		const { root, host, session, seed } = await fixture();
-		const { copy, paths, command } = await seed();
+		const { copy, paths } = await seed();
 		const before = await captureState(paths.capture);
 		const entries = operationKeys(root);
 		const wasActive = isKittyProtocolActive();
@@ -1296,6 +1437,7 @@ describe("native capture cleanup command", () => {
 				mode: "tui",
 				uiContext: {
 					...released,
+					select: selectFirst,
 					custom: (factory, options) =>
 						released.custom(
 							(tui, theme, keys, done) =>
@@ -1307,13 +1449,13 @@ describe("native capture cleanup command", () => {
 						),
 				},
 			});
-			const first = screen.frame((frame) => frame.includes("> Keep capture"));
-			const invocation = session.prompt(command());
+			const first = screen.frame((frame) => frame.includes("> Keep files"));
+			const invocation = session.prompt("/artefacts cleanup");
 			try {
 				const review = await reviewFrame(first, invocation);
-				expect(review).toContain(`COPY: ${copy.operation.operationId}`);
-				expect(review).toContain("Plan digest:");
-				const selected = screen.frame((frame) => frame.includes("> Delete capture"));
+				expect(review).toContain(`Temporary copy of Title · ${copy.capture?.totalBytes} bytes`);
+				expect(review).toContain("The working draft and published versions will be kept.");
+				const selected = screen.frame((frame) => frame.includes("> Remove files"));
 				screen.input("\u001B[B");
 				screen.input("\u001B[13;1:1u");
 				await reviewFrame(selected, invocation);
@@ -1420,7 +1562,7 @@ describe("native capture cleanup command", () => {
 			description: "Ctrl+I intercepts the only configured Keep key, legacy Tab",
 			tuiMode: "fullscreen",
 			overrides: { "tui.altScreen.search": ["escape", "ctrl+i"], "tui.select.cancel": "tab", "tui.select.confirm": [] },
-			notices: [["Capture kept: no usable Keep key in fullscreen Pi.", "warning"]],
+			notices: [["Files kept: no usable Keep key in fullscreen Pi.", "warning"]],
 		},
 		{
 			description: "Ctrl+I intercepts legacy Tab but another Keep key works",
@@ -1471,25 +1613,25 @@ describe("native capture cleanup command", () => {
 			description: "Escape is intercepted and no cancel is configured",
 			tuiMode: "fullscreen",
 			overrides: { "tui.altScreen.search": "escape", "tui.select.cancel": [] },
-			notices: [["Capture kept: no usable Keep key in fullscreen Pi.", "warning"]],
+			notices: [["Files kept: no usable Keep key in fullscreen Pi.", "warning"]],
 		},
 		{
 			description: "the legacy Escape byte is intercepted and no cancel is configured",
 			tuiMode: "fullscreen",
 			overrides: { "tui.altScreen.search": "ctrl+[", "tui.select.cancel": [] },
-			notices: [["Capture kept: no usable Keep key in fullscreen Pi.", "warning"]],
+			notices: [["Files kept: no usable Keep key in fullscreen Pi.", "warning"]],
 		},
 		{
 			description: "Escape is intercepted and only an overlong cancel key is configured",
 			tuiMode: "fullscreen",
 			overrides: { "tui.altScreen.search": "escape", "tui.select.cancel": "ctrl+shift+alt+super+backspace" },
-			notices: [["Capture kept: no usable Keep key in fullscreen Pi.", "warning"]],
+			notices: [["Files kept: no usable Keep key in fullscreen Pi.", "warning"]],
 		},
 		{
 			description: "the remaining configured Keep chord has no proven legacy input",
 			tuiMode: "fullscreen",
 			overrides: { "tui.altScreen.search": "escape", "tui.select.cancel": "super+x" },
-			notices: [["Capture kept: no usable Keep key in fullscreen Pi.", "warning"]],
+			notices: [["Files kept: no usable Keep key in fullscreen Pi.", "warning"]],
 		},
 		{
 			description: "regular mode does not intercept Escape",
@@ -1501,7 +1643,7 @@ describe("native capture cleanup command", () => {
 		"accounts for released Pi search when $description",
 		async ({ tuiMode, overrides, search, keep, notices = [] }) => {
 			const { root, host, session, seed } = await fixture();
-			const { paths, command } = await seed();
+			const { paths } = await seed();
 			const before = await captureState(paths.capture);
 			const entries = operationKeys(root);
 			const screen = captureTerminal(1000, 12);
@@ -1521,6 +1663,7 @@ describe("native capture cleanup command", () => {
 					mode: "tui",
 					uiContext: {
 						...released,
+						select: selectFirst,
 						notify,
 						custom: (factory, options) =>
 							released.custom(
@@ -1543,7 +1686,7 @@ describe("native capture cleanup command", () => {
 							),
 					},
 				});
-				const invocation = session.prompt(command());
+				const invocation = session.prompt("/artefacts cleanup");
 				try {
 					const tui = await Promise.race([dialog.promise, invocation.then(() => "kept" as const)]);
 					const controls = await useSearchReviewControls(screen, tui, keep?.input, search, responses);
@@ -1582,7 +1725,7 @@ describe("native capture cleanup command", () => {
 			readonly kitty?: boolean;
 			readonly debugCalls?: number;
 			readonly preflight?: readonly string[];
-			readonly movements?: readonly (readonly [input: string, choice: "Keep" | "Delete"])[];
+			readonly movements?: readonly (readonly [input: string, choice: "Keep" | "Remove"])[];
 			readonly responses: readonly boolean[];
 			readonly help: string;
 		}
@@ -1686,7 +1829,7 @@ describe("native capture cleanup command", () => {
 		{
 			binding: "an unadvertised Enter encoding before the usable Select key",
 			overrides: { "tui.altScreen.search": "ctrl+m", "tui.select.confirm": ["enter", "y"] },
-			movements: [["\u001BOB", "Delete"]],
+			movements: [["\u001BOB", "Remove"]],
 			preflight: ["\u001B[13u"],
 			input: "y",
 			responses: [true],
@@ -1704,7 +1847,7 @@ describe("native capture cleanup command", () => {
 		{
 			binding: "a working Select key alongside modified Escape",
 			overrides: { "tui.select.confirm": ["shift+escape", "y"] },
-			movements: [["\u001BOB", "Delete"]],
+			movements: [["\u001BOB", "Remove"]],
 			preflight: ["\u001B[27;2u", "\r"],
 			input: "y",
 			responses: [true],
@@ -1724,7 +1867,7 @@ describe("native capture cleanup command", () => {
 		).map(([key, encoding, input]) => ({
 			binding: `${key}-only Select (${encoding})`,
 			overrides: { "tui.select.confirm": key },
-			movements: [["\u001BOB", "Delete"]] as const,
+			movements: [["\u001BOB", "Remove"]] as const,
 			preflight: ["\r"],
 			input,
 			responses: [true],
@@ -1740,7 +1883,7 @@ describe("native capture cleanup command", () => {
 		).map(([encoding, input, kitty]) => ({
 			binding: `alt+shift+enter-only Select (${encoding})`,
 			overrides: { "tui.select.confirm": "alt+shift+enter" } satisfies KeybindingsConfig,
-			movements: [["\u001BOB", "Delete"]] as const,
+			movements: [["\u001BOB", "Remove"]] as const,
 			preflight: ["\r"],
 			input,
 			kitty,
@@ -1751,7 +1894,7 @@ describe("native capture cleanup command", () => {
 		{
 			binding: "f2-only Select (Kitty)",
 			overrides: { "tui.select.confirm": "f2" },
-			movements: [["\u001BOB", "Delete"]],
+			movements: [["\u001BOB", "Remove"]],
 			preflight: ["\r", "\u001B[1;1:2Q"],
 			kitty: true,
 			explicitPress: true,
@@ -1763,7 +1906,7 @@ describe("native capture cleanup command", () => {
 		{
 			binding: "unmarked Kitty Enter with an alternate key, not a press marker",
 			overrides: {},
-			movements: [["\u001BOB", "Delete"]],
+			movements: [["\u001BOB", "Remove"]],
 			preflight: [],
 			kitty: true,
 			input: "\u001B[13:1u",
@@ -1774,7 +1917,7 @@ describe("native capture cleanup command", () => {
 		{
 			binding: "a modified Select that shares the first delete key's base and search uses the second",
 			overrides: { "tui.select.confirm": "shift+d", "tui.altScreen.search": "y" },
-			movements: [["\u001BOB", "Delete"]],
+			movements: [["\u001BOB", "Remove"]],
 			input: "\u001B[100;2u",
 			deleteKey: "x",
 			responses: [true],
@@ -1793,9 +1936,9 @@ describe("native capture cleanup command", () => {
 			binding: "a disjoint confirmation key after SS3 navigation",
 			overrides: { "tui.select.up": "w", "tui.select.down": "s", "tui.select.confirm": "y" },
 			movements: [
-				["\u001BOB", "Delete"],
+				["\u001BOB", "Remove"],
 				["\u001BOA", "Keep"],
-				["\u001BOB", "Delete"],
+				["\u001BOB", "Remove"],
 			],
 			input: "\u001B[121u",
 			responses: [true],
@@ -1812,9 +1955,9 @@ describe("native capture cleanup command", () => {
 			},
 			movements: [
 				["\u001BOB", "Keep"],
-				["s", "Delete"],
+				["s", "Remove"],
 				["\u001BOB", "Keep"],
-				["s", "Delete"],
+				["s", "Remove"],
 			],
 			input: "y",
 			responses: [true],
@@ -1830,9 +1973,9 @@ describe("native capture cleanup command", () => {
 			binding: `CSI and SS3 ${arrow} after Down is remapped to move up`,
 			overrides: { "tui.select.up": "down", "tui.select.down": arrow } satisfies KeybindingsConfig,
 			movements: [
-				[`\u001B[${suffix}`, "Delete"],
+				[`\u001B[${suffix}`, "Remove"],
 				["\u001BOB", "Keep"],
-				[`\u001BO${suffix}`, "Delete"],
+				[`\u001BO${suffix}`, "Remove"],
 			] as const,
 			preflight: [],
 			input: "\r",
@@ -1853,7 +1996,7 @@ describe("native capture cleanup command", () => {
 		{
 			binding: "Up is intercepted but the default forward key works",
 			overrides: { "tui.altScreen.search": "up" },
-			movements: [["\u001BOB", "Delete"]],
+			movements: [["\u001BOB", "Remove"]],
 			preflight: [],
 			input: "\r",
 			responses: [true],
@@ -1863,7 +2006,7 @@ describe("native capture cleanup command", () => {
 		{
 			binding: "a modified Return distinct from another Enter modifier",
 			overrides: { "tui.select.cancel": "ctrl+enter", "tui.select.confirm": "shift+return" },
-			movements: [["\u001BOB", "Delete"]],
+			movements: [["\u001BOB", "Remove"]],
 			input: "\u001B[13;2u",
 			responses: [true],
 			help: "↑/↓ move · shift+return select · Esc keep",
@@ -1873,9 +2016,9 @@ describe("native capture cleanup command", () => {
 			binding: "Up configured to move down instead of up",
 			overrides: { "tui.select.up": "w", "tui.select.down": "up", "tui.select.confirm": "y" },
 			movements: [
-				["\u001BOA", "Delete"],
+				["\u001BOA", "Remove"],
 				["w", "Keep"],
-				["\u001BOB", "Delete"],
+				["\u001BOB", "Remove"],
 			],
 			input: "y",
 			responses: [true],
@@ -1891,11 +2034,11 @@ describe("native capture cleanup command", () => {
 			},
 			movements: [
 				["\u001BOB", "Keep"],
-				["s", "Delete"],
-				["\r", "Delete"],
-				["\u001BOB", "Delete"],
+				["s", "Remove"],
+				["\r", "Remove"],
+				["\u001BOB", "Remove"],
 				["\u001BOA", "Keep"],
-				["s", "Delete"],
+				["s", "Remove"],
 			],
 			input: "y",
 			responses: [true],
@@ -1913,7 +2056,7 @@ describe("native capture cleanup command", () => {
 			],
 		} = test;
 		const { root, host, session, seed } = await fixture();
-		const { paths, command } = await seed();
+		const { paths } = await seed();
 		const before = await captureState(paths.capture);
 		const entries = operationKeys(root);
 		const screen = captureTerminal(1000, 12, test.kitty);
@@ -1936,6 +2079,7 @@ describe("native capture cleanup command", () => {
 				mode: "tui",
 				uiContext: {
 					...released,
+					select: selectFirst,
 					custom: (factory, options) =>
 						released.custom((tui, theme, keys, done) => {
 							const previous = keys.getUserBindings();
@@ -1959,8 +2103,8 @@ describe("native capture cleanup command", () => {
 						}, options),
 				},
 			});
-			const first = screen.frame((frame) => frame.includes("> Keep capture"));
-			const invocation = session.prompt(command());
+			const first = screen.frame((frame) => frame.includes("> Keep files"));
+			const invocation = session.prompt("/artefacts cleanup");
 			try {
 				const review = await reviewFrame(first, invocation);
 				const tui = await renderer.promise;
@@ -1971,7 +2115,7 @@ describe("native capture cleanup command", () => {
 					const frame = await reviewFrame(next, invocation);
 					return frame
 						.split("\n")
-						.find((line) => /> (?:Keep|Delete) capture/u.test(line))
+						.find((line) => /> (?:Keep|Remove) files/u.test(line))
 						?.trim();
 				};
 				const paintedChoices = await movements.reduce<Promise<readonly (string | undefined)[]>>(
@@ -1990,14 +2134,14 @@ describe("native capture cleanup command", () => {
 						.split("\n")
 						.find((line) => line.includes("Esc keep"))
 						?.trim(),
-					deleteOffered: review.includes("  Delete capture"),
+					deleteOffered: review.includes("  Remove files"),
 					paintedChoices,
 					beforeConfirmation,
 					responses: [...responses],
 				}).toStrictEqual({
 					help: test.help,
 					deleteOffered: test.choice === "delete",
-					paintedChoices: movements.map(([, choice]) => `> ${choice} capture`),
+					paintedChoices: movements.map(([, choice]) => `> ${choice} files`),
 					beforeConfirmation: [],
 					responses: test.responses,
 				});
@@ -2029,7 +2173,7 @@ describe("native capture cleanup command", () => {
 
 	it("waits for unobscured evidence and Delete selection after released Pi's clipboard flashes", async () => {
 		const { root, host, session, seed } = await fixture();
-		const { paths, command } = await seed();
+		const { paths } = await seed();
 		const before = await captureState(paths.capture);
 		const entries = operationKeys(root);
 		const screen = captureTerminal(38, 5);
@@ -2049,6 +2193,7 @@ describe("native capture cleanup command", () => {
 				mode: "tui",
 				uiContext: {
 					...released,
+					select: selectFirst,
 					custom: (factory, options) =>
 						released.custom((tui, theme, keys, done) => {
 							const fullscreen: PiDialogHost[0] & Partial<Awaited<typeof renderer.promise>> = tui;
@@ -2059,7 +2204,7 @@ describe("native capture cleanup command", () => {
 				},
 			});
 			const first = screen.frame((text) => text.includes("More evidence (1/"));
-			const invocation = session.prompt(command());
+			const invocation = session.prompt("/artefacts cleanup");
 			try {
 				const firstPage = await reviewFrame(first, invocation);
 				const tui = await renderer.promise;
@@ -2069,8 +2214,8 @@ describe("native capture cleanup command", () => {
 					return next;
 				};
 				const pageCount = Number(/More evidence \(1\/(?<count>\d+)\)/u.exec(firstPage)?.groups?.["count"]);
-				const digestPage = pageCount - 1;
-				for (let page = 2; page < digestPage; page += 1) {
+				const consequencePage = pageCount - 1;
+				for (let page = 2; page < consequencePage; page += 1) {
 					screen.input("\u001B[B");
 					// eslint-disable-next-line no-await-in-loop
 					const current = await repaint();
@@ -2082,32 +2227,39 @@ describe("native capture cleanup command", () => {
 				tui.flash("Copied!", flashDuration);
 				tui.flash("Copied!", flashDuration);
 				screen.input("\u001B[B");
-				const pageLabel = `More evidence (${digestPage}/${pageCount})`;
+				const pageLabel = `More evidence (${consequencePage}/${pageCount})`;
 				const covered = await repaint();
-				const digestPrefix = /^[\da-f]{29}(?= Copied!)/mu.exec(covered)?.[0];
-				assert.ok(digestPrefix !== undefined);
-				assert.ok(covered.includes(pageLabel));
 				screen.input("\u001B[B");
-				await expect(repaint()).resolves.toContain(pageLabel);
-
+				const blocked = await repaint();
 				vi.advanceTimersByTime(flashDuration);
 				const clear = await repaint();
-				const digest = /^[\da-f]{38}$/mu.exec(clear)?.[0];
-				expect(digest?.slice(0, 29)).toBe(digestPrefix);
+				expect(
+					[covered, blocked, clear].map((frame) => ({
+						line: frame
+							.split("\n")
+							.find((line) => line.startsWith("The working"))
+							?.trimEnd(),
+						page: frame.includes(pageLabel),
+					})),
+				).toStrictEqual([
+					{ line: "The working draft and publish Copied!", page: true },
+					{ line: "The working draft and publish Copied!", page: true },
+					{ line: "The working draft and published", page: true },
+				]);
 				screen.input("\u001B[B");
-				assert.match(await repaint(), /  Delete capture/u);
+				assert.match(await repaint(), /  Remove files/u);
 
 				for (const message of ["Copied!", "Copied!", "Copied!", "Copy failed: clipboard unavailable"]) {
 					tui.flash(message, flashDuration);
 				}
 				screen.input("\u001B[B");
 				const coveredSelection = await repaint();
-				assert.match(coveredSelection, /^  Keep capture/mu);
+				assert.match(coveredSelection, /^  Keep files/mu);
 				assert.ok(coveredSelection.includes("Copy failed: clipboard unavailable"));
-				assert.ok(!coveredSelection.includes("> Delete capture"));
+				assert.ok(!coveredSelection.includes("> Remove files"));
 				screen.input("\r");
 				vi.advanceTimersByTime(flashDuration);
-				await expect(repaint()).resolves.toContain("> Delete capture");
+				await expect(repaint()).resolves.toContain("> Remove files");
 				expect({
 					capture: await captureState(paths.capture),
 					entries: operationKeys(root),
@@ -2143,10 +2295,10 @@ describe("native capture cleanup command", () => {
 			const blocked = await repaint();
 			const refusal = stripVTControlCharacters(blocked.replace(graphic, ""));
 			expect({
-				blocked: refusal.includes("Capture review blocked"),
+				blocked: refusal.includes("File review blocked"),
 				reason: refusal.includes("Inline images block safe review."),
 				retry: refusal.includes("without inline images."),
-				keep: refusal.includes("> Keep capture"),
+				keep: refusal.includes("> Keep files"),
 				more: refusal.includes("More evidence"),
 				responses,
 			}).toStrictEqual({ blocked: true, reason: true, retry: true, keep: true, more: false, responses: [] });
@@ -2162,23 +2314,23 @@ describe("native capture cleanup command", () => {
 			const screen = captureTerminal(1000, 12);
 			const { before, after } = await reviewCaptureWithAutoHeightImage(tuiMode, screen, async (review) => {
 				const { released, graphic, repaint, responses, invocation } = review;
-				const selected = screen.frame((text) => text.includes("> Delete capture"));
+				const selected = screen.frame((text) => text.includes("> Remove files"));
 				screen.input("\u001B[B");
 				await reviewFrame(selected, invocation);
 				released.setFooter(() => ({ render: () => [graphic], invalidate: noEffect }));
 				const painted = await repaint();
 				const aboveGraphic = stripVTControlCharacters(painted.slice(0, painted.indexOf(graphic)));
-				expect(aboveGraphic).toContain("> Delete capture");
+				expect(aboveGraphic).toContain("> Remove files");
 				expect(aboveGraphic).toContain("Esc keep");
 				screen.input("\r");
 				const blocked = await repaint();
 				const refusal = stripVTControlCharacters(blocked.replace(graphic, ""));
 				screen.input("\u001B[B");
 				expect({
-					blocked: refusal.includes("Capture review blocked"),
+					blocked: refusal.includes("File review blocked"),
 					explanation: refusal.includes("Inline images block safe review. Retry without inline images."),
-					keep: refusal.includes("> Keep capture"),
-					delete: refusal.includes("Delete capture"),
+					keep: refusal.includes("> Keep files"),
+					delete: refusal.includes("Remove files"),
 					responses,
 				}).toStrictEqual({ blocked: true, explanation: true, keep: true, delete: false, responses: [] });
 				screen.input("\u001B");
@@ -2198,13 +2350,13 @@ describe("native capture cleanup command", () => {
 			name: "sto\u0085\u202E\u2028\u00A0\uFE0F\u{E0100}re",
 			display: "sto\\u0085\\u202e\\u2028\\u00a0\\ufe0f\\udb40\\udd00re",
 		},
-	])("displays the exact store safely in confirmation and receipt: $display", async ({ name, display }) => {
+	])("displays the exact store safely in confirmation: $display", async ({ name, display }) => {
 		const { root, session, seed, notices, tui } = await fixture({ name });
-		const { copy, paths, command } = await seed();
+		const { copy, paths } = await seed();
 		const original = await captureState(paths.capture);
 		const entries = operationKeys(root);
 		const messages: string[] = [];
-		const renderedRoot = `${JSON.stringify(dirname(root.path)).slice(0, -1)}/${display}"`;
+		const renderedRoot = `${dirname(root.path)}/${display}`;
 		let approve = false;
 		await session.bindExtensions({
 			mode: "tui",
@@ -2214,45 +2366,34 @@ describe("native capture cleanup command", () => {
 			}),
 		});
 
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		expect({
 			notices,
 			capture: await captureState(paths.capture),
 			operations: operationKeys(root),
 		}).toStrictEqual({ notices: [], capture: original, operations: entries });
 		approve = true;
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 
-		expect(notices).toHaveLength(1);
-		const [notice] = notices;
-		assert.ok(notice?.type === "info");
-		const receipt: unknown = JSON.parse(notice.message);
-		const stored = await cleanupReceipt(root, receipt);
-		const expectedPrompt = [
-			`Store: ${renderedRoot} (${root.identity.storageId})`,
-			`COPY: ${copy.operation.operationId}`,
-			`Payload bytes: ${stored.bytes}`,
-			`Plan digest: ${stored.digest}`,
-		].join("\n");
+		const stored = await cleanupReceipt(root, copy.operation);
+		const expectedPrompt = draftReview(stored.bytes, renderedRoot);
 		expect({
 			messages,
-			renderedReceiptRoot: notice.message.split("\n").find((line) => line.startsWith('  "root": ')),
-			root: stored.root,
-			receipt,
+			notices,
+			receipt: stored,
 			capture: await captureState(paths.capture),
 		}).toStrictEqual({
 			messages: [expectedPrompt, expectedPrompt],
-			renderedReceiptRoot: `  "root": ${renderedRoot},`,
-			root: join(dirname(root.path), name),
-			receipt: { ...stored, target: copy.operation, deletion: "complete" },
+			notices: [removedCopy(stored.bytes)],
+			receipt: { ...stored, root: join(dirname(root.path), name), target: copy.operation, deletion: "complete" },
 			capture: { ...original, entries: ["sealed.json"] },
 		});
 	});
 
 	it.each([
-		{ path: "/stores/caf\u00E9", spelling: String.raw`"/stores/caf\u00e9"` },
-		{ path: "/stores/cafe\u0301", spelling: String.raw`"/stores/cafe\u0301"` },
-	])("shows the exact JSON code units in $spelling without opening that path", async ({ path, spelling }) => {
+		{ path: "/stores/caf\u00E9", spelling: String.raw`/stores/caf\u00e9` },
+		{ path: "/stores/cafe\u0301", spelling: String.raw`/stores/cafe\u0301` },
+	])("shows the exact path code units in $spelling without opening that path", async ({ path, spelling }) => {
 		const { root, session, seed, notices, tui } = await fixture();
 		const { copy } = await seed();
 		const target = copy.operation;
@@ -2269,33 +2410,22 @@ describe("native capture cleanup command", () => {
 				return Promise.resolve(true);
 			}),
 		});
-		await captureCleanupCommand(
-			JSON.stringify({ copyOperationId: target.operationId }),
-			session.extensionRunner.createCommandContext(),
-			() => ({
-				signal: new AbortController().signal,
-				requireOrigin: noEffect,
-				candidates: () => assert.fail("Unexpected listing"),
-				run: async (_id, confirm) => {
-					await expect(confirm(plan)).resolves.toBe(plan.digest);
-					return { receipt };
-				},
-			}),
-		);
-		expect(messages).toStrictEqual([
-			[
-				`Store: ${spelling} (${target.storageId})`,
-				`COPY: ${target.operationId}`,
-				`Payload bytes: ${plan.bytes}`,
-				`Plan digest: ${plan.digest}`,
-			].join("\n"),
-		]);
-		expect(notices).toStrictEqual([
-			{ message: JSON.stringify(receipt, undefined, 2).replace(JSON.stringify(path), () => spelling), type: "info" },
-		]);
+		await captureCleanupCommand("draft", session.extensionRunner.createCommandContext(), () => ({
+			signal: new AbortController().signal,
+			requireOrigin: noEffect,
+			status: () => assert.fail("Unexpected status check"),
+			candidates: () =>
+				new CaptureCleanup(root).candidates({ sessionId: target.sessionId, consumerId: target.consumerId }, 5),
+			run: async (_id, confirm) => {
+				await expect(confirm(plan)).resolves.toBe(plan.digest);
+				return { receipt };
+			},
+		}));
+		expect(messages).toStrictEqual([draftReview(plan.bytes, spelling)]);
+		expect(notices).toStrictEqual([removedCopy(plan.bytes)]);
 	});
 
-	it("rejects Keep capture when the branch leaf changes during confirmation", async () => {
+	it("rejects Keep files when the branch leaf changes during confirmation", async () => {
 		const { root, host, session, seed, tui } = await fixture();
 		const { copy, paths } = await seed();
 		const before = await captureState(paths.capture);
@@ -2317,7 +2447,7 @@ describe("native capture cleanup command", () => {
 
 	it("requires fresh consent after the cleanup transaction rolls back", async () => {
 		const { root, session, seed, notices, tui } = await fixture();
-		const { copy, paths, command } = await seed();
+		const { copy, paths } = await seed();
 		const before = await captureState(paths.capture);
 		const entries = operationKeys(root);
 		const confirmations: { readonly title: string; readonly message: string }[] = [];
@@ -2332,11 +2462,11 @@ describe("native capture cleanup command", () => {
 		const restore = observeCleanupCommit(root, "installCaptureCleanup", () => {
 			throw new Error("Interrupted cleanup transaction");
 		});
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		restore();
 		const [confirmation] = confirmations;
 		assert.ok(confirmation);
-		const failure = { message: "Retired draft COPY capture cleanup could not be completed.", type: "error" };
+		const failure = { message: "Temporary draft copy removal could not be completed.", type: "error" };
 		const snapshot = async () => ({
 			entries: operationKeys(root),
 			capture: await captureState(paths.capture),
@@ -2347,14 +2477,13 @@ describe("native capture cleanup command", () => {
 		await expect(snapshot()).resolves.toStrictEqual(unchanged);
 
 		approve = false;
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		await expect(snapshot()).resolves.toStrictEqual(unchanged);
 
 		approve = true;
-		await session.prompt(command());
-		const [, completed] = notices;
-		assert.ok(completed);
-		const receipt = await cleanupReceipt(root, JSON.parse(completed.message));
+		await session.prompt("/artefacts cleanup");
+		const receipt = await cleanupReceipt(root, copy.operation);
+		expect(receipt.deletion).toBe("complete");
 		expect({
 			confirmations,
 			notices,
@@ -2362,21 +2491,134 @@ describe("native capture cleanup command", () => {
 			capture: await captureState(paths.capture),
 		}).toStrictEqual({
 			confirmations: [confirmation, confirmation, confirmation],
-			notices: [
-				failure,
-				{
-					message: JSON.stringify({ ...receipt, target: copy.operation, deletion: "complete" }, undefined, 2),
-					type: "info",
-				},
-			],
+			notices: [failure, removedCopy(receipt.bytes)],
 			entries: [...entries, operationKeyDigest(receipt.operation)].toSorted(),
 			capture: { ...before, entries: ["sealed.json"] },
 		});
 	});
 
-	it("reports the exact pending receipt and a working retry command after the tombstone", async () => {
+	it.each([
+		{ phase: "installCaptureCleanup", state: "pending", files: ["files", "sealed.json"] },
+		{ phase: "completeCaptureCleanup", state: "complete", files: ["sealed.json"] },
+	] as const)(
+		"checks the receipt without retrying when Pi loses the reply to $phase",
+		async ({ phase, state, files }) => {
+			const { root, session, seed, notices, confirmFirstCopy } = await fixture();
+			const { copy, paths } = await seed();
+			const { confirmations } = await confirmFirstCopy();
+			const publications = root.publications.bind(root);
+			const spy = vi.spyOn(root, "publications").mockImplementation((scope) => {
+				const queries = publications(scope);
+				const commit = queries[phase].bind(queries);
+				queries[phase] = async (pending, requireAuthority) => {
+					await commit(pending, requireAuthority);
+					throw new Error("Lost reply after commit");
+				};
+				return queries;
+			});
+			onTestFinished(() => {
+				spy.mockRestore();
+			});
+			await session.prompt("/artefacts cleanup");
+			const receipt = await cleanupReceipt(root, copy.operation);
+			const messages = {
+				pending: pendingCopy(receipt.bytes),
+				complete: `${removedCopy(receipt.bytes).message} Pi confirmed the removal after an error.`,
+			};
+			expect({
+				confirmations,
+				notices,
+				state: receipt.deletion,
+				files: await sortedEntries(paths.capture),
+			}).toStrictEqual({
+				confirmations: [draftReview(receipt.bytes, root.path)],
+				notices: [{ message: messages[state], type: "warning" }],
+				state,
+				files,
+			});
+		},
+	);
+
+	it("warns when Pi cannot verify the receipt and leaves the pending removal untouched", async () => {
+		const { root, host, session, seed, notices, tui } = await fixture();
+		const { copy, paths } = await seed();
+		const plan = await interruptDeletion(root, copy.operation);
+		const before = await captureState(paths.capture);
+		await session.bindExtensions({ mode: "tui", uiContext: tui(() => assert.fail("Unexpected approval")) });
+		const ctx = session.extensionRunner.createCommandContext();
+		const admission = host.active().admitCaptureCleanup(ctx);
+		await captureCleanupCommand("draft", ctx, () => ({
+			...admission,
+			run: () => Promise.reject(new Error("Interrupted during recovery")),
+			status: () => Promise.reject(new Error("Receipt unavailable")),
+		}));
+		expect({
+			notices,
+			files: await captureState(paths.capture),
+			receipt: await cleanupReceipt(root, copy.operation),
+		}).toStrictEqual({
+			notices: [
+				{
+					message: `Removal status unknown · Item 1 · Temporary copy of Title · ${plan.bytes} bytes\nReopen /artefacts cleanup in this session and look for item 1. If it is absent, do not retry.`,
+					type: "warning",
+				},
+			],
+			files: before,
+			receipt: { ...plan, deletion: "pending" },
+		});
+	});
+
+	it("keeps the other copy distinct after an unknown result and a new cleanup command", async () => {
+		const { host, session, seed, notices, tui, confirmFirstCopy } = await fixture();
+		const first = await seed();
+		const second = await seed();
+		assert.ok(first.copy.capture);
+		const bytes = first.copy.capture.totalBytes;
+		const entries = await captureState(second.paths.capture);
+		const { menus } = await confirmFirstCopy();
+		const ctx = session.extensionRunner.createCommandContext();
+		const admission = host.active().admitCaptureCleanup(ctx);
+		await captureCleanupCommand("draft", ctx, () => ({
+			...admission,
+			run: async (id, confirm) => {
+				await admission.run(id, confirm);
+				throw new Error("Lost reply after removal");
+			},
+			status: () => Promise.reject(new Error("Receipt unavailable")),
+		}));
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...tui(() => assert.fail("Unexpected approval")),
+				select: (_title, options) => {
+					menus.push([...options]);
+					return Promise.resolve(options.find((row) => row.startsWith("1. ")));
+				},
+			},
+		});
+		await session.prompt("/artefacts cleanup");
+		const label = `Review · Title · ${bytes} bytes`;
+		expect({
+			menus,
+			notices,
+			remaining: await captureState(second.paths.capture),
+			first: await sortedEntries(first.paths.capture),
+		}).toStrictEqual({
+			menus: [[`1. ${label}`, `2. ${label}`], [`2. ${label}`]],
+			notices: [
+				{
+					message: `Removal status unknown · Item 1 · Temporary copy of Title · ${bytes} bytes\nReopen /artefacts cleanup in this session and look for item 1. If it is absent, do not retry.`,
+					type: "warning",
+				},
+			],
+			remaining: entries,
+			first: ["sealed.json"],
+		});
+	});
+
+	it("reports pending removal and resumes the stored receipt without another confirmation", async () => {
 		const { root, session, seed, notices, tui } = await fixture();
-		const { copy, paths, command } = await seed();
+		const { copy, paths } = await seed();
 		const before = await captureState(paths.capture);
 		const restore = observeCleanupCommit(root, "completeCaptureCleanup", () => {
 			throw new Error("Interrupted cleanup completion");
@@ -2389,24 +2631,20 @@ describe("native capture cleanup command", () => {
 				return Promise.resolve(true);
 			}),
 		});
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		restore();
 		await expect(captureState(paths.capture)).resolves.toStrictEqual({ ...before, entries: ["sealed.json"] });
-		assert.equal(notices.length, 1);
-		const [notice] = notices;
-		assert.equal(notice?.type, "warning");
-		const [instruction, ...json] = notice.message.split("\n");
-		expect(instruction).toBe(`Capture deletion is pending. Retry ${command()} when Pi is idle.`);
-		const receipt: unknown = JSON.parse(json.join("\n"));
-		const stored = await cleanupReceipt(root, receipt);
-		expect({ receipt, stored }).toStrictEqual({
-			receipt: stored,
+		const stored = await cleanupReceipt(root, copy.operation);
+		const notice = { message: pendingCopy(stored.bytes), type: "warning" };
+		expect({ notices, stored }).toStrictEqual({
+			notices: [notice],
 			stored: { ...stored, deletion: "pending", target: copy.operation },
 		});
-		await session.prompt(command());
-		expect({ confirmations, notices }).toStrictEqual({
+		await session.prompt("/artefacts cleanup");
+		expect({ confirmations, notices, receipt: await cleanupReceipt(root, copy.operation) }).toStrictEqual({
 			confirmations: 1,
-			notices: [notice, { message: JSON.stringify({ ...stored, deletion: "complete" }, undefined, 2), type: "info" }],
+			notices: [notice, removedCopy(stored.bytes)],
+			receipt: { ...stored, deletion: "complete" },
 		});
 	});
 
@@ -2434,8 +2672,8 @@ describe("native capture cleanup command", () => {
 		});
 	});
 
-	it("includes the pending receipt when capture birth times are unavailable during recovery", async () => {
-		const { root, target, invoke, notices, paths, command } = await missingBirthTimeFixture();
+	it("reports pending removal when capture birth times are unavailable during recovery", async () => {
+		const { root, target, invoke, notices, paths } = await missingBirthTimeFixture();
 		const plan = await interruptDeletion(root, target);
 		const before = await captureState(paths.capture);
 		const entries = operationKeys(root);
@@ -2446,7 +2684,7 @@ describe("native capture cleanup command", () => {
 			notices,
 			capture: await captureState(paths.capture),
 			entries: operationKeys(root),
-			receipt: await cleanupReceipt(root, pending),
+			receipt: await cleanupReceipt(root, pending.target),
 		}).toStrictEqual({
 			outcome: [
 				{
@@ -2457,9 +2695,8 @@ describe("native capture cleanup command", () => {
 			notices: [
 				{
 					message: [
-						`Capture deletion is pending. Retry ${command()} when Pi is idle.`,
+						pendingCopy(plan.bytes),
 						"Capture cleanup requires filesystem birth times for the checked store entries.",
-						JSON.stringify(pending, undefined, 2),
 					].join("\n"),
 					type: "warning",
 				},
@@ -2472,7 +2709,7 @@ describe("native capture cleanup command", () => {
 
 	it("recovers the exact cleanup after physical deletion is interrupted before any receipt is shown", async () => {
 		const { root, session, seed, notices, tui } = await fixture();
-		const { copied, copy, paths, command } = await seed();
+		const { copied, copy, paths } = await seed();
 		const branch = session.sessionManager.getBranch();
 		const before = await captureState(paths.capture);
 		const initialEntries = operationKeys(root);
@@ -2488,10 +2725,10 @@ describe("native capture cleanup command", () => {
 				return Promise.resolve(false);
 			}),
 		});
-		await session.prompt(command());
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
+		await session.prompt("/artefacts cleanup");
 		const receipt = { ...plan, deletion: "complete" };
-		const notice = { message: JSON.stringify(receipt, undefined, 2), type: "info" };
+		await expect(cleanupReceipt(root, copy.operation)).resolves.toStrictEqual(receipt);
 		expect({
 			confirmations,
 			notices,
@@ -2500,7 +2737,10 @@ describe("native capture cleanup command", () => {
 			branch: session.sessionManager.getBranch(),
 		}).toStrictEqual({
 			confirmations: 0,
-			notices: [notice, notice],
+			notices: [
+				removedCopy(plan.bytes),
+				{ message: "No temporary draft copies to remove in this session.", type: "info" },
+			],
 			capture: { ...before, entries: ["sealed.json"] },
 			entries: [...initialEntries, operationKeyDigest(plan.operation)].toSorted(),
 			branch,
@@ -2519,7 +2759,7 @@ describe("native capture cleanup command", () => {
 		async ({ acquisition, scenario, deletion, attempts }) => {
 			const planning = pauseCleanupTarget(acquisition, scenario === "lock release failure");
 			const { root, session, seed, notices, tui } = await fixture({ locks: planning.locks });
-			const { copy, paths, command } = await seed();
+			const { copy, paths } = await seed();
 			const unrelated = await seed();
 			const unrelatedReceipt = { ...(await interruptDeletion(root, unrelated.copy.operation)), deletion: "pending" };
 			const unrelatedCapture = await captureState(unrelated.paths.capture);
@@ -2527,14 +2767,18 @@ describe("native capture cleanup command", () => {
 			const entries = operationKeys(root);
 			const before = await captureState(paths.capture);
 			let confirmations = 0;
-			const origin = tui(() => {
-				confirmations += 1;
-				return Promise.resolve(false);
-			});
+			const origin = {
+				...tui(() => {
+					confirmations += 1;
+					return Promise.resolve(false);
+				}),
+				select: (_title: string, options: readonly string[]) =>
+					Promise.resolve(options.find((row) => row.includes("Review"))),
+			};
 			await session.bindExtensions({ mode: "tui", uiContext: origin });
 			const cleaner = await StoreRoot.open(root.path);
 			planning.select(paths.lock);
-			const invocation = session.prompt(command());
+			const invocation = session.prompt("/artefacts cleanup");
 			async function concurrentTombstone() {
 				try {
 					await Promise.race([
@@ -2564,11 +2808,9 @@ describe("native capture cleanup command", () => {
 				pending: [".gc", "sealed.json"],
 			}[deletion];
 			const expectedNotices = {
-				"active origin": [{ message: JSON.stringify(receipt, undefined, 2), type: "info" }],
+				"active origin": [removedCopy(plan.bytes)],
 				"revoked origin": [],
-				"lock release failure": [
-					{ message: "Retired draft COPY capture cleanup could not be completed.", type: "error" },
-				],
+				"lock release failure": [{ message: pendingCopy(plan.bytes), type: "warning" }],
 			};
 			expect({
 				attempts: planning.attempts(),
@@ -2576,11 +2818,11 @@ describe("native capture cleanup command", () => {
 				notices,
 				capture: await captureState(paths.capture),
 				entries: operationKeys(root),
-				receipt: await cleanupReceipt(root, receipt),
+				receipt: await cleanupReceipt(root, receipt.target),
 				unrelated: {
 					capture: await captureState(unrelated.paths.capture),
 					payload: await sortedEntries(join(unrelated.paths.capture, ".gc")),
-					receipt: await cleanupReceipt(root, unrelatedReceipt),
+					receipt: await cleanupReceipt(root, unrelatedReceipt.target),
 				},
 			}).toStrictEqual({
 				attempts,
@@ -2643,7 +2885,7 @@ describe("native capture cleanup command", () => {
 					errors,
 					capture: await captureState(paths.capture),
 					entries: operationKeys(root),
-					receipt: await cleanupReceipt(root, { ...plan, deletion: "pending" }),
+					receipt: await cleanupReceipt(root, plan.target),
 				}).toStrictEqual({
 					attempts: acquisition + 1,
 					errors: [new CaptureCleanupConflictError(conflictReason), recoveryFailure],
@@ -2664,7 +2906,7 @@ describe("native capture cleanup command", () => {
 	] as const)("stops payload deletion after UI revocation on $phase", async ({ payloadSlot, prompts, prepare }) => {
 		const barrier = pendingCleanupBarrier();
 		const { root, host, session, seed, notices, tui } = await fixture({ locks: barrier.locks });
-		const { copy, copied, paths, command } = await seed();
+		const { copy, copied, paths } = await seed();
 		const initialEntries = operationKeys(root);
 		const branch = session.sessionManager.getBranch();
 		let plan: CaptureCleanupPlan | undefined = await prepare?.(root, copy.operation);
@@ -2692,7 +2934,7 @@ describe("native capture cleanup command", () => {
 			session.extensionRunner.setUIContext(replacement, "tui");
 		});
 		const outcomes: (CaptureCleanupOutcome | undefined)[] = [];
-		await captureCleanupCommand(JSON.stringify({ copyOperationId: copy.operation.operationId }), ctx, () => ({
+		await captureCleanupCommand("draft", ctx, () => ({
 			...admission,
 			run: async (id, confirm) => {
 				const outcome = await admission.run(id, (proposal) => {
@@ -2714,7 +2956,7 @@ describe("native capture cleanup command", () => {
 			notices,
 			capture: await captureState(paths.capture),
 			entries: operationKeys(root),
-			receipt: await cleanupReceipt(root, pending),
+			receipt: await cleanupReceipt(root, pending.target),
 		}).toStrictEqual({
 			observed: [createEvidence(root, plan.operation)],
 			aborted: false,
@@ -2727,16 +2969,16 @@ describe("native capture cleanup command", () => {
 		});
 		await expect(payload()).resolves.toStrictEqual(beforePayload);
 
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		const complete = { ...pending, deletion: "complete" };
 		expect({
 			notices,
 			capture: await captureState(paths.capture),
 			entries: operationKeys(root),
-			receipt: await cleanupReceipt(root, complete),
+			receipt: await cleanupReceipt(root, complete.target),
 			branch: session.sessionManager.getBranch(),
 		}).toStrictEqual({
-			notices: [{ message: JSON.stringify(complete, undefined, 2), type: "info" }],
+			notices: [removedCopy(complete.bytes)],
 			capture: { ...before, entries: ["sealed.json"] },
 			entries: [...initialEntries, key].toSorted(),
 			receipt: complete,
@@ -2746,7 +2988,7 @@ describe("native capture cleanup command", () => {
 
 	it.each(["foreign session", "tool consumer"] as const)("cannot resume a pending cleanup for a %s", async (scope) => {
 		const { root, session, seed, notices, tui } = await fixture();
-		const { copy, paths, command } = await seed(scope);
+		const { copy, paths } = await seed(scope);
 		const plan = await interruptDeletion(root, copy.operation);
 		const entries = operationKeys(root);
 		const before = await captureState(paths.capture);
@@ -2758,16 +3000,16 @@ describe("native capture cleanup command", () => {
 				return Promise.resolve(true);
 			}),
 		});
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		expect({
 			confirmations,
 			notices,
 			capture: await captureState(paths.capture),
 			entries: operationKeys(root),
-			receipt: await cleanupReceipt(root, { ...plan, deletion: "pending" }),
+			receipt: await cleanupReceipt(root, plan.target),
 		}).toStrictEqual({
 			confirmations: 0,
-			notices: [{ message: "No eligible retired draft COPY capture in this store and session.", type: "error" }],
+			notices: [{ message: "No temporary draft copies to remove in this session.", type: "info" }],
 			capture: before,
 			entries,
 			receipt: { ...plan, deletion: "pending" },
@@ -2778,31 +3020,38 @@ describe("native capture cleanup command", () => {
 		{ title: "decline", confirmations: 1 },
 		{ title: "foreign session", scope: "foreign session", confirmations: 0 },
 		{ title: "tool consumer", scope: "tool consumer", confirmations: 0 },
-		{ title: "scope override", extra: { sessionId: "foreign-session" }, confirmations: 0 },
-	] as const)("does not retire the capture on $title", async ({ scope, extra, confirmations: expected }) => {
-		const { root, session, seed, tui } = await fixture();
-		const { paths, command } = await seed(scope);
-		const entries = operationKeys(root);
-		const before = await captureState(paths.capture);
-		let confirmations = 0;
-		await session.bindExtensions({
-			mode: "tui",
-			uiContext: tui(() => {
-				confirmations += 1;
-				return Promise.resolve(false);
-			}),
-		});
-		await session.prompt(command(extra));
-		expect({
-			confirmations,
-			operations: operationKeys(root),
-			capture: await captureState(paths.capture),
-		}).toStrictEqual({ confirmations: expected, operations: entries, capture: before });
-	});
+		{
+			title: "scope override",
+			command: '/artefacts cleanup capture {"sessionId":"foreign-session"}',
+			confirmations: 0,
+		},
+	] as const)(
+		"does not retire the capture on $title",
+		async ({ scope, command = "/artefacts cleanup", confirmations: expected }) => {
+			const { root, session, seed, tui } = await fixture();
+			const { paths } = await seed(scope);
+			const entries = operationKeys(root);
+			const before = await captureState(paths.capture);
+			let confirmations = 0;
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: tui(() => {
+					confirmations += 1;
+					return Promise.resolve(false);
+				}),
+			});
+			await session.prompt(command);
+			expect({
+				confirmations,
+				operations: operationKeys(root),
+				capture: await captureState(paths.capture),
+			}).toStrictEqual({ confirmations: expected, operations: entries, capture: before });
+		},
+	);
 
 	it.each(["json", "rpc", "print"] as const)("rejects cleanup in %s mode", async (mode) => {
 		const { root, session, seed } = await fixture();
-		const { paths, command } = await seed();
+		const { paths } = await seed();
 		const operations = operationKeys(root);
 		const capture = await captureState(paths.capture);
 		const errors: unknown[] = [];
@@ -2813,7 +3062,7 @@ describe("native capture cleanup command", () => {
 				errors.push(error);
 			},
 		});
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		expect({
 			operations: operationKeys(root),
 			capture: await captureState(paths.capture),
@@ -2827,7 +3076,7 @@ describe("native capture cleanup command", () => {
 				{
 					extensionPath: "command:artefacts",
 					event: "command",
-					error: "/artefacts cleanup capture requires the native TUI.",
+					error: "/artefacts cleanup requires the native TUI.",
 				},
 			],
 		});
@@ -2850,11 +3099,11 @@ describe("native capture cleanup command", () => {
 				return Promise.resolve(true);
 			}),
 		});
-		await session.prompt(`/artefacts cleanup capture ${JSON.stringify({ copyOperationId })}`);
+		await session.prompt("/artefacts cleanup");
 		expect({ prompts, entries: operationKeys(root), notices }).toStrictEqual({
 			prompts: 0,
 			entries,
-			notices: [{ message: "No eligible retired draft COPY capture in this store and session.", type: "error" }],
+			notices: [{ message: "No temporary draft copies to remove in this session.", type: "info" }],
 		});
 	});
 
@@ -2862,7 +3111,7 @@ describe("native capture cleanup command", () => {
 		const value = await fixture();
 		const { root, session, seed, notices, tui } = value;
 		const revoked: { drained?: Promise<void> } = {};
-		const { paths, command } = await seed();
+		const { paths } = await seed();
 		const entries = operationKeys(root);
 		const before = await captureState(paths.capture);
 		const origin = tui(() => Promise.resolve(true));
@@ -2872,7 +3121,7 @@ describe("native capture cleanup command", () => {
 			});
 		});
 		await session.bindExtensions({ mode: "tui", uiContext: origin });
-		await session.prompt(command());
+		await session.prompt("/artefacts cleanup");
 		expect({
 			notices,
 			entries: operationKeys(root),
