@@ -27,7 +27,11 @@ export class RemovalApprovalError extends Error {
 
 function checkedDisplay(value: unknown): RemovalApprovalDisplay {
 	return validateInput(() => {
-		const fields = fixedDataFields(value, [["selection", "operationId", "title"]]);
+		const fields = fixedDataFields(value, [["selection", "operationId", "title", "publishedAt", "documentCount"]]);
+		const documentCount = fields.get("documentCount");
+		if (typeof documentCount !== "number" || !Number.isSafeInteger(documentCount) || documentCount < 0) {
+			throw new InputValidationError("Invalid application data document count");
+		}
 		const operationId = fields.get("operationId");
 		const parsed = parseIdentifier(
 			"operation",
@@ -37,7 +41,9 @@ function checkedDisplay(value: unknown): RemovalApprovalDisplay {
 			throw new InputValidationError("Invalid application data removal operation identifier");
 		}
 		return {
+			documentCount,
 			title: requireWellFormedText(fields.get("title")),
+			publishedAt: requireWellFormedText(fields.get("publishedAt")),
 			selection: appDataInspectionSelection(fields.get("selection")),
 			operationId: parsed.value,
 		};

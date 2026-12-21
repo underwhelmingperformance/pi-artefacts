@@ -829,6 +829,43 @@ export class PiAuthoringRuntime {
 		}
 	}
 
+	async admitAgentRevocation(ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>) {
+		const { ui } = ctx;
+		const origin = branchOf(ctx);
+		const signal = AbortSignal.any([this.#lifetime.signal, this.#clients.signal, this.#uiCommands.signal]);
+		const requireOrigin = () => {
+			if (
+				signal.aborted ||
+				ctx.mode !== "tui" ||
+				!ctx.hasUI ||
+				ctx.ui !== ui ||
+				this.sessionTransitioning ||
+				!branchExtends(origin, branchOf(ctx)) ||
+				!branchExtends(origin, branchOf(this.#ctx))
+			) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+		};
+		requireOrigin();
+		const access = await this.#appData.agentAccess(ctx, origin);
+		requireOrigin();
+		if (!access) {
+			return void 0;
+		}
+		return {
+			verified: access.verified,
+			title: access.title,
+			publishedAt: access.publishedAt,
+			version: access.version,
+			signal,
+			requireOrigin,
+			revoke: () => {
+				requireOrigin();
+				access.revoke();
+			},
+		};
+	}
+
 	admitViewerCommand(ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>) {
 		const { ui, signal: caller } = ctx;
 		const host = this.#ctx.signal;
@@ -879,10 +916,12 @@ export class PiAuthoringRuntime {
 		return {
 			signal,
 			requireOrigin,
-			published: async (offset: number, limit: number) => {
+			published: async (offset: number, limit: number, filter?: "original") => {
 				requireOrigin();
 				snapshot ??= listPublished();
-				const published = await snapshot;
+				const items = await snapshot;
+				const published =
+					filter === "original" ? items.filter(({ reference }) => typeof reference !== "number") : items;
 				const root = await this.#root;
 				return root.run(async (scope) => {
 					requireOrigin();

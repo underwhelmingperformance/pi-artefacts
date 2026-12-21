@@ -887,15 +887,22 @@ describe("native Pi authoring", () => {
 		await session.prompt(`/artefacts config storageRoot ${file}`);
 		await session.reload();
 		const notices = await observeTui(session, ui);
-		await session.prompt("/artefacts");
+		const commands = [
+			"/artefacts",
+			"/artefacts data",
+			"/artefacts data-backup",
+			"/artefacts data-remove",
+			"/artefacts data-grant",
+		];
+		await pMap(commands, (command) => session.prompt(command), { concurrency: 1 });
 		await session.prompt("/artefacts config");
 		expect({ notices, text: await readFile(file, "utf8") }).toStrictEqual({
 			notices: [
-				{
+				...commands.map(() => ({
 					type: "error",
 					message:
 						"Artefact storage is unavailable. Check /artefacts config, correct the storage directory and run /reload. Use /artefacts help for commands.",
-				},
+				})),
 				{
 					type: "info",
 					message: `Artefact storage (agent)\n${file}\nNo store is open. Set a directory with /artefacts config storageRoot <absolute path> and run /reload.`,
@@ -942,6 +949,35 @@ describe("native Pi authoring", () => {
 			notices: [],
 		});
 		unsubscribe();
+	});
+
+	it("keeps five long data choices on one row each across terminal widths", async () => {
+		let width = 80;
+		const { host, ui } = await fixture({
+			columns: () => width,
+			create: { publication: { now: () => new Date("2026-12-10T14:15:16.234Z") } },
+		});
+		const { session } = host.runtime;
+		const title = `始${"界".repeat(1000)}${"e\u0301".repeat(1000)}末`;
+		await pMap(Array.from({ length: 5 }), () => publishForInspection(host, true, title), { concurrency: 1 });
+		const pages: string[][] = [];
+		const notices = await observeTui(session, ui, (_heading, rows) => {
+			pages.push(rows);
+			return Promise.resolve(void 0);
+		});
+		await session.prompt("/artefacts data-grant");
+		width = 50;
+		await session.prompt("/artefacts data-grant");
+		expect({ pages, notices, errors: host.errors }).toStrictEqual({
+			pages: [
+				[5, 4, 3, 2, 1].map(
+					(ordinal) => `${ordinal}. 始${"界".repeat(8)}…${"e\u0301".repeat(17)}末 · v1 · 2026-12-10 14:15:16.234 UTC`,
+				),
+				[5, 4, 3, 2, 1].map((ordinal) => `${ordinal}. 始${"界".repeat(5)}…${"e\u0301".repeat(10)}末 · v1 · 2026-12-10`),
+			],
+			notices: [],
+			errors: [],
+		});
 	});
 
 	it("distinguishes identical publications by creation order when the timestamps coincide", async () => {
@@ -1594,7 +1630,11 @@ describe("native Pi authoring", () => {
 			.mockResolvedValueOnce("Don’t allow");
 		const replacement = vi.fn<ExtensionUIContext["select"]>(() => Promise.resolve("Allow for this run"));
 		await session.bindExtensions({ mode: "tui", uiContext: { ...ui(), select } });
-		const { binding, client, version } = await publishForInspection(host, true);
+		const { binding, client, version } = await publishForInspection(
+			host,
+			true,
+			"Household accounts and expenditure 2026: personal",
+		);
 		const { url } = await client.open({ target: { kind: "binding", bindingId: binding.id }, viewer: "static" });
 		const viewer = await fetchLoopback(url);
 		const page = await viewer.text();
@@ -1631,7 +1671,7 @@ describe("native Pi authoring", () => {
 			cancellable: options?.signal instanceof AbortSignal,
 		}));
 		const prompt = {
-			title: `${version.title} · v${version.ref.version}\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
+			title: `${version.title} · v${version.ref.version} · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
 			choices: ["Don’t allow", "Allow for this run"],
 			kind: "permission",
 			cancellable: true,

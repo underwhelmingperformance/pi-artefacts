@@ -166,7 +166,12 @@ const test = base.extend<{ removal: StandaloneRemoval; nativeTerminal: boolean }
 async function prepareRemoval(root: StoreRoot, host: Readonly<Pick<StandaloneRemoval["host"], "active">>) {
 	const client = host.active().connect("artefact-tool");
 	const { binding: draft } = await client.create(
-		{ format: "html", title: "Local tracker", description: "Private application data", feedback: "pi" },
+		{
+			format: "html",
+			title: "Household accounts and expenditure 2026: personal",
+			description: "Private application data",
+			feedback: "pi",
+		},
 		{ operationId: newOperationId() },
 	);
 	const { binding, version } = await client.publish(
@@ -203,8 +208,7 @@ for (const [button, outcome] of [
 	test(`standalone Pi ${outcome}`, async ({ page, removal }) => {
 		const { host, run } = removal;
 		const { session } = host.runtime;
-		const { binding, version, store, seed, readState, operationId, command, incarnation, revision } =
-			await prepareRemoval(removal.root, host);
+		const { binding, version, store, seed, readState, command } = await prepareRemoval(removal.root, host);
 		const initialState = readState();
 		const entries = structuredClone(session.sessionManager.getEntries());
 		const pending = run(command);
@@ -216,7 +220,12 @@ for (const [button, outcome] of [
 		]);
 		expect(review?.status()).toBe(200);
 		await expect(page.getByRole("heading", { name: "Remove application data", level: 1 })).toBeVisible();
-		await expect(page.locator("dd")).toHaveText([version.title, String(version.ref.version)]);
+		await expect(page.locator("dd")).toHaveText([
+			version.title,
+			String(version.ref.version),
+			`${version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+			"1",
+		]);
 		await expect(page.locator("main")).not.toContainText("private-value");
 		expect(readState()).toBe(initialState);
 
@@ -232,13 +241,16 @@ for (const [button, outcome] of [
 		await expect(page.getByRole("heading", { name: "Response received", level: 1 })).toBeVisible();
 		await pending;
 
-		const metadata = `Operation: ${operationId}\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: ${revision}`;
+		const metadata = "Documents removed: 1. All publications and backups remain.";
 		const expectedNotifications: StandaloneRemoval["notifications"] =
 			button === "Cancel"
 				? []
 				: [
-						{ message: `Application data removed.\n${metadata}`, type: "info" },
-						{ message: `Application data removal already committed for this operation.\n${metadata}`, type: "info" },
+						{ message: `${version.title} · v1\nApplication data removed.\n${metadata}`, type: "info" },
+						{
+							message: `${version.title} · v1\nApplication data removal already committed for this operation.\n${metadata}`,
+							type: "info",
+						},
 					];
 		if (button === "Cancel") {
 			expect(readState()).toBe(initialState);

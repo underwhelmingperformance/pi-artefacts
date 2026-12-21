@@ -14,7 +14,7 @@ import type { RunViewerComments } from "../server/viewer-comments.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
 import { errorCause } from "../storage/errors.ts";
-import { previewTitle } from "./artefact-title.ts";
+import { confirmationLabel } from "./artefact-title.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { currentReviewRecipient, withBrowserReviewDialog } from "./native-review-draft-command.ts";
 import { nativeReviewCommands } from "./private-review-commands.ts";
@@ -89,6 +89,7 @@ export function nativeViewerStart(
 	currentContext: () => ReadonlyDeep<ExtensionContext> | undefined,
 	currentRuntime: () => PiAuthoringRuntime | undefined,
 	timing: Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry"> | undefined,
+	columns: () => number = () => 80,
 ): StaticPreviewDependencies["start"] {
 	return (ref, publication, previous, selection) => {
 		const reader = { ...publication, startInteractivePreview, renderExport: nodeRenderExport(tmpdir()) };
@@ -124,10 +125,10 @@ export function nativeViewerStart(
 					context,
 					selection,
 					isCurrentUi,
-					async ({ ref: page }, cancellation, title) => {
+					async ({ ref: page }, cancellation, display) => {
 						const allow = "Allow for this run";
 						const choice = await ui.select(
-							`${previewTitle(title)} · v${page.version}\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
+							`${confirmationLabel(display, page.version, ui, columns())}\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
 							["Don’t allow", allow],
 							{ signal: cancellation, blockedKind: "permission" },
 						);

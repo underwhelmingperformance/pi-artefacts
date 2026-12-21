@@ -317,7 +317,7 @@ function controlledPresentation() {
 	releases.push(() => {
 		decision.resolve("cancelled");
 	});
-	const received: (Readonly<Error> | "missing" | "expired" | "removed" | "replayed")[] = [];
+	const received: (Readonly<Error> | "missing" | "expired" | "not-removed" | "removed" | "replayed")[] = [];
 	const receipts: AppDataRemovalReceipt[] = [];
 	let current = true;
 	const presentation: AppDataRemovalPresentation = {
@@ -443,7 +443,13 @@ describe("authoring runtime removeAppData", () => {
 				Object.isFrozen(entry),
 			),
 		}).toStrictEqual({
-			display: { selection: value.selection, title: "Local tracker", operationId: value.operationId },
+			display: {
+				selection: value.selection,
+				title: "Local tracker",
+				documentCount: 1,
+				publishedAt: `${value.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+				operationId: value.operationId,
+			},
 			frozen: [true, true, true, true],
 		});
 		form.requireCurrent();
@@ -1342,7 +1348,11 @@ describe("authoring runtime removeAppData", () => {
 	it("does not disclose a committed removal when the final authority scan fails", async () => {
 		const fence = pauseOperationsRelease();
 		const scan = unavailableRemovalAuthorityScan();
-		const value = await fixture({ register: scan.register, store: { locks: fence.locks } });
+		const value = await fixture({
+			register: scan.register,
+			store: { locks: fence.locks },
+			composition: { appDataRemoval: { newOperationId } },
+		});
 		await value.seed();
 		const presenter = controlledPresentation();
 		const done = value.remove(presenter.presentation);
@@ -1356,6 +1366,9 @@ describe("authoring runtime removeAppData", () => {
 		await done;
 		expect(removalNotices(presenter.received)).toStrictEqual([neutralRetryNotice]);
 		expect(value.host.diagnostics).toStrictEqual([new StorageIoError(value.root.paths.artefacts, scan.failure)]);
+		const check = controlledPresentation();
+		await value.remove(withoutForm(check.presentation));
+		expect(check.received).toStrictEqual(["replayed"]);
 		const retry = controlledPresentation();
 		await value.remove(withoutForm(retry.presentation), { ...value.selection, operationId: form.display.operationId });
 		expect(retry.received).toStrictEqual(["replayed"]);

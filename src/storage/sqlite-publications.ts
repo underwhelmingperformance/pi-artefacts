@@ -527,6 +527,10 @@ export class SqlitePublications {
 		return this.#transaction("read", () => this.#appData.receipt(change));
 	}
 
+	appDataLastRemoval(id: ArtefactId, authority: string) {
+		return this.#transaction("read", () => this.#appData.lastRemoval(id, authority));
+	}
+
 	appDataPreview(id: ArtefactId, operation: AppDataRemovalOperation, receiptOnly: boolean, approvedDigest?: string) {
 		return this.#transaction("read", () => this.#appData.preview(id, operation, receiptOnly, approvedDigest));
 	}

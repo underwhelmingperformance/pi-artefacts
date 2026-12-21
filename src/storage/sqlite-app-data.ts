@@ -22,6 +22,7 @@ import type {
 	AppDataDocument,
 	AppDataList,
 	AppDataMutation,
+	AppDataRemovalCommit,
 	AppDataRemovalOperation,
 } from "../domain/app-data.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
@@ -61,8 +62,11 @@ export const appDataSchema = `
 	) STRICT;
 	CREATE INDEX app_data_owner ON app_data_document(artefact, incarnation);
 	CREATE TABLE app_data_removal (
+		id INTEGER PRIMARY KEY,
+		removed_at INTEGER NOT NULL CHECK(removed_at BETWEEN 0 AND 8640000000000000),
 		artefact TEXT NOT NULL,
 		record TEXT NOT NULL CHECK(json_valid(record) AND octet_length(record) <= 1024),
+		authority TEXT AS (json_extract(record,'$.authority')) NOT NULL,
 		incarnation TEXT AS (json_extract(record,'$.incarnation')) NOT NULL,
 		revision INTEGER AS (json_extract(record,'$.revision')) NOT NULL,
 		operation TEXT AS (json_extract(record,'$.operationId')) NOT NULL,
@@ -70,6 +74,7 @@ export const appDataSchema = `
 		UNIQUE(artefact, incarnation),
 		FOREIGN KEY(artefact, incarnation, revision) REFERENCES app_data_commit(artefact, incarnation, revision)
 	) STRICT;
+	CREATE INDEX app_data_last_removal ON app_data_removal(artefact,authority,id);
 	CREATE TRIGGER supersede_app_data_commit BEFORE INSERT ON app_data_commit BEGIN
 		UPDATE app_data_commit SET superseded_by=NEW.revision
 		WHERE artefact=NEW.artefact AND incarnation=NEW.incarnation AND key=NEW.key
@@ -111,6 +116,7 @@ export interface AppDataRemoval {
 	readonly artefactId: ArtefactId;
 	readonly operation: AppDataRemovalOperation;
 	readonly approvedDigest: string;
+	readonly removedAt: number;
 }
 
 type Row = Readonly<Record<string, unknown>>;
@@ -344,19 +350,51 @@ export class SqliteAppData {
 		return receipt;
 	}
 
+	#verifyRemoval(
+		id: ArtefactId,
+		commit: AppDataRemovalCommit,
+		operation: AppDataRemovalOperation,
+		approvedDigest?: string,
+	) {
+		const receipt = replayAppDataRemoval(commit, operation, approvedDigest);
+		const remaining = this.#database
+			.prepare("SELECT 1 FROM app_data_document WHERE artefact=? AND incarnation=? LIMIT 1")
+			.get(id, receipt.incarnation);
+		if (remaining || this.#history(id, receipt.incarnation).history.incarnation !== undefined) {
+			invalid(id);
+		}
+		return receipt;
+	}
+
+	lastRemoval(id: ArtefactId, authority: string) {
+		const row = this.#database
+			.prepare(
+				"SELECT record,removed_at FROM app_data_removal WHERE artefact=? AND authority=? ORDER BY id DESC LIMIT 1",
+			)
+			.get(id, authority);
+		if (!row) {
+			return void 0;
+		}
+		const removedAt = row["removed_at"];
+		if (
+			typeof removedAt !== "number" ||
+			!Number.isSafeInteger(removedAt) ||
+			!Number.isFinite(new Date(removedAt).getTime())
+		) {
+			invalid(id);
+		}
+		const commit = decode(id, row, parseAppDataRemovalCommit);
+		const receipt = this.#verifyRemoval(id, commit, { authority, operationId: commit.operationId });
+		return { removedAt, receipt };
+	}
+
 	preview(id: ArtefactId, operation: AppDataRemovalOperation, receiptOnly: boolean, approvedDigest?: string) {
 		const { operationId } = operation;
 		const row = this.#database
 			.prepare("SELECT record FROM app_data_removal WHERE artefact=? AND operation=?")
 			.get(id, operationId);
 		if (row) {
-			const receipt = replayAppDataRemoval(decode(id, row, parseAppDataRemovalCommit), operation, approvedDigest);
-			const remaining = this.#database
-				.prepare("SELECT 1 FROM app_data_document WHERE artefact=? AND incarnation=? LIMIT 1")
-				.get(id, receipt.incarnation);
-			if (remaining || this.#history(id, receipt.incarnation).history.incarnation !== undefined) {
-				invalid(id);
-			}
+			const receipt = this.#verifyRemoval(id, decode(id, row, parseAppDataRemovalCommit), operation, approvedDigest);
 			return { status: "replayed" as const, receipt };
 		}
 		if (receiptOnly) {
@@ -382,7 +420,7 @@ export class SqliteAppData {
 		};
 	}
 
-	remove({ artefactId: id, operation, approvedDigest }: AppDataRemoval) {
+	remove({ artefactId: id, operation, approvedDigest, removedAt }: AppDataRemoval) {
 		const preview = this.preview(id, operation, false, approvedDigest);
 		if (preview.status === "replayed") {
 			return preview;
@@ -396,8 +434,8 @@ export class SqliteAppData {
 			stateDigest: approvedDigest,
 		});
 		this.#database
-			.prepare("INSERT INTO app_data_removal(artefact,record) VALUES (?,?)")
-			.run(id, JSON.stringify(removal));
+			.prepare("INSERT INTO app_data_removal(artefact,record,removed_at) VALUES (?,?,?)")
+			.run(id, JSON.stringify(removal), removedAt);
 		this.#database
 			.prepare("DELETE FROM app_data_document WHERE artefact=? AND incarnation=?")
 			.run(id, removal.incarnation);

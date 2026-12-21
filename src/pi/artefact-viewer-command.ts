@@ -1,11 +1,13 @@
 import type { ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { BindingSnapshot, VersionRef } from "../api/types.ts";
+import type { AppDataSelection } from "../domain/app-data-selection.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { ViewerCloseError } from "../service/static-previews.ts";
 import type { OpenViewer } from "../service/static-previews.ts";
-import { previewTitle } from "./artefact-title.ts";
+import { boundedTitle, previewTitle, publicationDisplay } from "./artefact-title.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 
 type ViewerAdmission = Readonly<ReturnType<PiAuthoringRuntime["admitViewerCommand"]>>;
@@ -101,6 +103,90 @@ const pickerActions = new Map<string, PickerCommand>([
 	["Help", "help"],
 ]);
 
+type PublishedEntry = Awaited<ReturnType<ViewerAdmission["published"]>>["entries"][number];
+
+function publishedLabel(entry: Readonly<PublishedEntry>, columns?: number): string {
+	const { title, version, createdAt, reference, ordinal } = entry;
+	const prefix = `${ordinal + 1}. `;
+	const suffix =
+		reference === undefined ? "" : ` · ${reference === "original" ? "Original" : `Reference ${reference}`}`;
+	if (columns === undefined) {
+		const published = createdAt.slice(0, 19).replace("T", " ");
+		return `${prefix}${previewTitle(title)} · v${version} · ${published} UTC${suffix}`;
+	}
+	const display = publicationDisplay(entry);
+	const status = ` · v${version}`;
+	const available = columns - 4 - visibleWidth(prefix + status + suffix);
+	const titleSpace = Math.min(20, Math.floor(available / 2));
+	const time =
+		[` · ${display.publishedAt}`, ` · ${createdAt.slice(0, 10)}`, ""].find(
+			(value) => visibleWidth(value) <= available - titleSpace,
+		) ?? "";
+	return prefix + boundedTitle(display.title, available - visibleWidth(time)) + status + time + suffix;
+}
+
+function publishedOptions(
+	entries: readonly Readonly<PublishedEntry>[],
+	more: boolean,
+	offset: number,
+	columns?: number,
+) {
+	const labels = entries.map((entry) => publishedLabel(entry, columns));
+	const choices = [...labels];
+	if (more) {
+		choices.push("Next page");
+	}
+	if (offset > 0) {
+		choices.push("Previous page");
+	}
+	return { labels, choices };
+}
+
+const dataHeadings = {
+	data: "Choose an artefact to inspect its local documents",
+	"data-backup": "Choose an artefact to back up its local documents",
+	"data-remove": "Choose an artefact to review removal of all its local documents",
+	"data-grant": "Choose an artefact to review agent read access",
+};
+
+type DataAction = keyof typeof dataHeadings;
+
+export async function chooseAppData(
+	action: DataAction,
+	ui: ViewerUi,
+	admission: ViewerAdmission,
+	columns: () => number,
+	offset = 0,
+): Promise<AppDataSelection | undefined> {
+	const { signal, requireOrigin } = admission;
+	const { entries, more } = await admission.published(offset, publishedPageSize, "original");
+	requireOrigin();
+	if (entries.length === 0) {
+		ui.notify(
+			"No original publications on this branch. Open the conversation where you published the artefact.",
+			"info",
+		);
+		return undefined;
+	}
+	const { labels, choices } = publishedOptions(entries, more, offset, columns());
+	const selected = await ui.select(dataHeadings[action], choices, { signal });
+	requireOrigin();
+	if (selected === undefined) {
+		return undefined;
+	}
+	if (selected === "Next page" && more) {
+		return chooseAppData(action, ui, admission, columns, offset + publishedPageSize);
+	}
+	if (selected === "Previous page" && offset > 0) {
+		return chooseAppData(action, ui, admission, columns, offset - publishedPageSize);
+	}
+	const binding = entries[labels.indexOf(selected)]?.binding;
+	if (!binding?.selectedVersion) {
+		return undefined;
+	}
+	return { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: binding.selectedVersion };
+}
+
 async function chooseArtefact(
 	ui: ViewerUi,
 	admission: ViewerAdmission,
@@ -111,19 +197,7 @@ async function chooseArtefact(
 	const { signal, requireOrigin } = admission;
 	const { entries, more } = await admission.published(offset, publishedPageSize);
 	requireOrigin();
-	const labels = entries.map(({ title, version, createdAt, reference, ordinal }) => {
-		const published = createdAt.slice(0, 19).replace("T", " ");
-		const suffix = reference === "original" ? "Original" : `Reference ${reference}`;
-		const details = `v${version} · ${published} UTC${reference === undefined ? "" : ` · ${suffix}`}`;
-		return `${ordinal + 1}. ${previewTitle(title)} · ${details}`;
-	});
-	const choices = [...labels];
-	if (more) {
-		choices.push("Next page");
-	}
-	if (offset > 0) {
-		choices.push("Previous page");
-	}
+	const { labels, choices } = publishedOptions(entries, more, offset);
 	choices.push("Search workspace");
 	if (picker) {
 		choices.push(...pickerActions.keys());

@@ -31,7 +31,7 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 const grantHeading = "Grant application data access";
 const warning =
 	"Values read by the agent can enter the model context and be retained in the Pi transcript. Grant access only if you are willing to share those values.";
-const authoredTitle = "Synthetic authored title";
+const authoredTitle = "Household accounts and expenditure 2026: professional";
 const authoredDescription = "Synthetic authored description";
 const authoredBody = "Synthetic authored body";
 const key = "synthetic-key";
@@ -433,7 +433,8 @@ for (const [decision, expectedOutcome] of [
 					notify: (message, type) => {
 						notices.push(
 							type === "info" &&
-								message === "Agent read access to application data granted for this version and binding.",
+								message ===
+									`${authoredTitle} · v1 · ${publishedAt}\nThe agent can read local documents. Revoke access with /artefacts data-grant.`,
 						);
 					},
 				},
@@ -458,6 +459,7 @@ for (const [decision, expectedOutcome] of [
 				},
 				{ operationId: newOperationId() },
 			);
+			const publishedAt = `${version.createdAt.slice(0, -1).replace("T", " ")} UTC`;
 			const selection = appDataInspectionSelection({
 				bindingId: binding.id,
 				expectedBindingGeneration: binding.generation,
@@ -513,7 +515,14 @@ for (const [decision, expectedOutcome] of [
 			const early = commandEndedBeforeReview(command);
 			expect(await Promise.race([browser.opened, early]), "trusted loopback review and response policy").toBe(true);
 			expect(
-				await browser.checkForm(["Artefact", authoredTitle, "Version", String(selection.ref.version)]),
+				await browser.checkForm([
+					"Artefact",
+					authoredTitle,
+					"Version",
+					String(selection.ref.version),
+					"Published",
+					publishedAt,
+				]),
 			).toStrictEqual({ heading: true, warning: true, selection: true, controls: true });
 			expect(readState() === initialState, "review must not modify application data").toBe(true);
 			if (decision === "expire") {

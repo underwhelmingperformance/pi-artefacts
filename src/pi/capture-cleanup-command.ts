@@ -1,7 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 
 import type { ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { OperationId } from "../api/types.ts";
@@ -10,7 +10,7 @@ import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import { CaptureCleanupBirthTimeUnavailableError } from "../storage/capture-cleanup-birth-time.ts";
 import { CaptureCleanupConflictError } from "../storage/capture-cleanup.ts";
 import { errorCause } from "../storage/errors.ts";
-import { previewTitle, terminalTitle } from "./artefact-title.ts";
+import { boundedTitle, displayTitle, previewTitle } from "./artefact-title.ts";
 import { confirmCaptureCleanup } from "./capture-cleanup-confirmation.ts";
 import type { AdmittedCaptureCleanup } from "./capture-cleanup.ts";
 
@@ -81,15 +81,7 @@ function versionLabel(item: CaptureCleanupCandidate): string {
 }
 
 function cleanupTitle(title: string): string {
-	const text = terminalTitle(title);
-	const width = visibleWidth(text);
-	const columnsPerEnd = 32;
-	if (width <= 2 * columnsPerEnd + 1) {
-		return text;
-	}
-	const start = sliceByColumn(text, 0, columnsPerEnd, true);
-	const end = sliceByColumn(text, width - columnsPerEnd, columnsPerEnd, true);
-	return `${start}…${end}`;
+	return boundedTitle(displayTitle(title), 65);
 }
 
 function copySize(bytes: number): string {

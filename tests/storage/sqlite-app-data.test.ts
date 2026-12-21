@@ -56,7 +56,7 @@ function prepareRemoval(store: SqlitePublications, first = create("A", true)) {
 	const operation = { operationId: newOperationId(), authority: "a".repeat(64) };
 	const preview = store.appDataPreview(artefactId, operation, false);
 	assert.equal(preview.status, "unconfirmed");
-	const change = { artefactId, operation, approvedDigest: preview.digest };
+	const change = { artefactId, operation, approvedDigest: preview.digest, removedAt: 2 };
 	return { change, receipt: preview.receipt };
 }
 
@@ -136,6 +136,24 @@ describe("application documents in SQLite", () => {
 		const last = first.at(-1);
 		assert.ok(last);
 		expect(store.appDataCandidates(last)).toStrictEqual(ids.slice(128));
+	});
+
+	it("finds only the last checked removal for the requested authority in commit order", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, decodeStorageIdentity(identity));
+		const { change } = recreate(store);
+		const { authority } = change.operation;
+		const operation = { authority, operationId: newOperationId() };
+		const preview = store.appDataPreview(artefactId, operation, false);
+		assert.equal(preview.status, "unconfirmed");
+		store.removeAppData({ artefactId, operation, approvedDigest: preview.digest, removedAt: 1 }, approve);
+		expect({
+			latest: store.appDataLastRemoval(artefactId, authority),
+			other: store.appDataLastRemoval(artefactId, "b".repeat(64)),
+		}).toStrictEqual({ latest: { removedAt: 1, receipt: preview.receipt }, other: undefined });
+		database.exec("DROP TRIGGER preserve_app_data_removal");
+		database.exec("UPDATE app_data_removal SET record=json_set(record,'$.documentCount',0)");
+		expect(() => store.appDataLastRemoval(artefactId, authority)).toThrow(StorageRecordError);
 	});
 
 	it("checks the removal count against only the retired incarnation on replay", () => {
@@ -266,7 +284,7 @@ describe("application documents in SQLite", () => {
 		const operation = { operationId: newOperationId(), authority: "b".repeat(64) };
 		const preview = store.appDataPreview(artefactId, operation, false);
 		assert.equal(preview.status, "unconfirmed");
-		const change = { artefactId, operation, approvedDigest: preview.digest };
+		const change = { artefactId, operation, approvedDigest: preview.digest, removedAt: 2 };
 		database
 			.prepare("INSERT INTO app_data_document (artefact,incarnation,record) VALUES (?,?,?)")
 			.run(artefactId, incarnation, JSON.stringify({ key: "A", revision: 2, value: "retired" }));
@@ -369,7 +387,7 @@ describe("application documents in SQLite", () => {
 		const operation = { operationId: newOperationId(), authority: "a".repeat(64) };
 		const preview = store.appDataPreview(artefactId, operation, false);
 		assert.equal(preview.status, "unconfirmed");
-		const removal = { artefactId, operation, approvedDigest: preview.digest };
+		const removal = { artefactId, operation, approvedDigest: preview.digest, removedAt: 2 };
 		const receipt = { operationId: operation.operationId, incarnation, revision: 1501, documentCount: 1 };
 		expect(store.removeAppData(removal, approve)).toStrictEqual({ status: "removed", receipt });
 		expect(store.removeAppData(removal, approve)).toStrictEqual({ status: "replayed", receipt });
@@ -388,9 +406,9 @@ describe("application documents in SQLite", () => {
 		const operation = { operationId: newOperationId(), authority: "a".repeat(64) };
 		const preview = store.appDataPreview(artefactId, operation, false);
 		assert.equal(preview.status, "unconfirmed");
-		expect(() => store.removeAppData({ artefactId, operation, approvedDigest: preview.digest }, deny)).toThrow(
-			AppDataConflictError,
-		);
+		expect(() =>
+			store.removeAppData({ artefactId, operation, approvedDigest: preview.digest, removedAt: 2 }, deny),
+		).toThrow(AppDataConflictError);
 		expect(store.appDataPreview(artefactId, operation, false)).toStrictEqual(preview);
 	});
 
@@ -445,7 +463,7 @@ describe("application documents in SQLite", () => {
 				const operation = { operationId: newOperationId(), authority: "a".repeat(64) };
 				const preview = store.appDataPreview(artefactId, operation, false);
 				assert.equal(preview.status, "unconfirmed");
-				store.removeAppData({ artefactId, operation, approvedDigest: preview.digest }, approve);
+				store.removeAppData({ artefactId, operation, approvedDigest: preview.digest, removedAt: 2 }, approve);
 			}
 			function removeAfterUpdate() {
 				store.removeAppData(prepareRemoval(store, initial).change, approve);
@@ -564,7 +582,7 @@ describe("application documents in SQLite", () => {
 		const operation = { operationId: newOperationId(), authority: "a".repeat(64) };
 		const preview = store.appDataPreview(artefactId, operation, false);
 		assert.equal(preview.status, "unconfirmed");
-		const change = { artefactId, operation, approvedDigest: preview.digest };
+		const change = { artefactId, operation, approvedDigest: preview.digest, removedAt: 2 };
 		store.removeAppData(change, approve);
 		const usage = store.appDataUsage(artefactId);
 		expect(() => {

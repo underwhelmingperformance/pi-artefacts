@@ -1,6 +1,10 @@
 /// <reference lib="esnext.string" />
 
+import { dirname } from "node:path";
+import { pathToFileURL } from "node:url";
+
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { hyperlink } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
 import { ArtefactConfigurationError, MAX_STORAGE_ROOT_BYTES } from "../config/artefact-settings.ts";
@@ -11,6 +15,7 @@ import type {
 	ResolvedArtefactSettings,
 } from "../config/artefact-settings.ts";
 import { appDataInspectionSelection, appDataOperationRequest } from "../domain/app-data-selection.ts";
+import type { AppDataSelection } from "../domain/app-data-selection.ts";
 import { AppDataConflictError } from "../domain/app-data.ts";
 import { InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import type { AppDataGrantApprovalPresenter } from "../server/app-data-grant-approval.ts";
@@ -23,7 +28,8 @@ import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-comm
 import { commandHelp, completeArtefacts } from "./artefact-command-help.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
 import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
-import { viewerCommand } from "./artefact-viewer-command.ts";
+import { boundedTitle, confirmationLabel, displayTitle, publicationLabel } from "./artefact-title.ts";
+import { chooseAppData, viewerCommand } from "./artefact-viewer-command.ts";
 import { AppDataRemovalAuthorityUnavailableError, AppDataRemovalCancelledError } from "./authoring-runtime.ts";
 import type {
 	AppDataBackupPresentation,
@@ -175,7 +181,20 @@ function settingsText({
 	return lines.join("\n");
 }
 
-function parseAppDataCommandInput<Value>(args: string, parse: (input: unknown) => Value): Value {
+function dataLabel(title: string, selection: AppDataSelection, columns?: number) {
+	const text = displayTitle(title);
+	return `${columns === undefined ? text : boundedTitle(text, columns - 4)} · v${selection.ref.version}`;
+}
+
+export interface BackupFileUi {
+	readonly hyperlinks: () => boolean;
+	readonly copyPath: (path: string) => Promise<void>;
+}
+
+function parseAppDataCommandInput<Value>(args: string | AppDataSelection, parse: (input: unknown) => Value): Value {
+	if (typeof args !== "string") {
+		return parse(args);
+	}
 	if (Buffer.byteLength(requireWellFormedText(args), "utf8") > 512) {
 		throw new InputValidationError("Application data command input exceeds its limit.");
 	}
@@ -183,7 +202,7 @@ function parseAppDataCommandInput<Value>(args: string, parse: (input: unknown) =
 }
 
 async function appDataCommand(
-	args: string,
+	args: string | AppDataSelection,
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
 	inspect: (input: unknown, present: AppDataInspectionPresentation) => Promise<void>,
 ): Promise<void> {
@@ -206,30 +225,20 @@ async function appDataCommand(
 	try {
 		selection = validateInput(() => parseAppDataCommandInput(args, appDataInspectionSelection));
 	} catch {
-		ui.notify(
-			"Use /artefacts data <JSON object with bindingId, expectedBindingGeneration and ref {artefactId, version}>.",
-			"error",
-		);
+		ui.notify("Use /artefacts data to choose an artefact on this branch.", "error");
 		return;
 	}
 	try {
 		await inspect(selection, {
 			failure: presentFailure,
-			success: (value) => {
+			success: (value, title) => {
 				if (!isCurrentUi()) {
 					return;
 				}
-				ui.notify(
-					value.status === "missing"
-						? "Application data: missing"
-						: [
-								"Application data: present",
-								`Documents: ${value.documentCount}`,
-								`Incarnation: ${value.incarnation}`,
-								`Revision: ${value.revision}`,
-							].join("\n"),
-					"info",
-				);
+				const count = value.status === "missing" ? 0 : value.documentCount;
+				const documents =
+					count === 0 ? "No local documents yet." : `${count} local ${count === 1 ? "document" : "documents"}.`;
+				ui.notify(`${dataLabel(title, selection)}\n${documents}`, "info");
 			},
 		});
 	} catch (error) {
@@ -240,9 +249,11 @@ async function appDataCommand(
 }
 
 async function appDataBackupCommand(
-	args: string,
+	args: string | AppDataSelection,
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
 	backup: (input: unknown, present: AppDataBackupPresentation) => Promise<void>,
+	files: BackupFileUi,
+	columns: () => number,
 ): Promise<void> {
 	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		throw new ArtefactConfigurationCommandError("/artefacts data-backup requires the native TUI.");
@@ -253,10 +264,7 @@ async function appDataBackupCommand(
 	try {
 		request = validateInput(() => parseAppDataCommandInput(args, appDataOperationRequest));
 	} catch {
-		ui.notify(
-			"Use /artefacts data-backup <JSON object with bindingId, expectedBindingGeneration, ref {artefactId, version}, and optional operationId>.",
-			"error",
-		);
+		ui.notify("Use /artefacts data-backup to choose an artefact on this branch.", "error");
 		return;
 	}
 	try {
@@ -280,24 +288,57 @@ async function appDataBackupCommand(
 					}
 					ui.notify(message, "error");
 				},
-				success: (receipt) => {
+				success: async (receipt, title, { signal, requireOrigin }) => {
 					if (!isCurrentUi()) {
 						return;
 					}
-					ui.notify(
-						receipt === undefined
-							? "Application data: missing; no backup created"
-							: [
-									`Application data backup: ${receipt.path}`,
-									`Operation: ${receipt.operationId}`,
-									`Documents: ${receipt.documentCount}`,
-									`Incarnation: ${receipt.incarnation}`,
-									`Revision: ${receipt.revision}`,
-									`Bytes: ${receipt.bytes}`,
-									`SHA-256: ${receipt.sha256}`,
-								].join("\n"),
-						"info",
-					);
+					const label = dataLabel(title, selection);
+					if (!receipt) {
+						ui.notify(`${label}\nNo local data yet. No backup created.`, "info");
+						return;
+					}
+					const { documentCount, path } = receipt;
+					const open = "Open backup";
+					const link = files.hyperlinks() ? hyperlink(open, pathToFileURL(path).href) : open;
+					const directory = terminalPath(dirname(path));
+					const summaryAt = (location: string) =>
+						[
+							label,
+							`Backed up ${documentCount} ${documentCount === 1 ? "document" : "documents"}.`,
+							location,
+							"Keep this file private. Open a copy in a text editor to read the documents. There is no restore command.",
+						].join("\n");
+					const summary = summaryAt(link === open ? directory : `${link} in ${directory}`);
+					ui.notify(summary, "info");
+					if (link !== open) {
+						return;
+					}
+					const copy = "Copy backup path";
+					const show = "Show backup path";
+					const prompt = dataLabel(title, selection, columns());
+					const options = { signal, blockedKind: "permission" } as const;
+					const selected = await ui.select(`${prompt}\nFind the backup file`, ["Done", copy, show], options);
+					requireOrigin();
+					if (selected === show) {
+						ui.notify(summaryAt(terminalPath(path)), "info");
+						return;
+					}
+					if (selected !== copy) {
+						return;
+					}
+					try {
+						await files.copyPath(path);
+					} catch {
+						requireOrigin();
+						const reveal = await ui.select("Backup saved, but Pi could not copy its path.", ["Done", show], options);
+						requireOrigin();
+						if (reveal === show) {
+							ui.notify(summaryAt(terminalPath(path)), "info");
+						}
+						return;
+					}
+					requireOrigin();
+					ui.notify(`${summary}\nBackup path copied.`, "info");
 				},
 			},
 		);
@@ -309,14 +350,17 @@ async function appDataBackupCommand(
 }
 
 function appDataRemovalFailure(error: unknown): string {
-	if (error instanceof AppDataAuthorityError || error instanceof AppDataRemovalAuthorityUnavailableError) {
+	if (error instanceof AppDataAuthorityError) {
 		return error.message;
 	}
 	if (error instanceof AppDataRemovalBusyError) {
 		return "Application data is busy. Retry removal when it is idle.";
 	}
 	if (error instanceof AppDataRemovalUncertainError) {
-		return `Application data removal could not be verified. Retry the exact selection with operation ID ${error.operationId}.`;
+		return "Pi could not verify removal. Choose the same artefact in /artefacts data-remove to check the result before starting another review.";
+	}
+	if (error instanceof AppDataRemovalAuthorityUnavailableError) {
+		return "Pi could not verify removal. Choose the same artefact in /artefacts data-remove to check for a recorded removal.";
 	}
 	if (error instanceof AppDataConflictError) {
 		return error.kind === "operation"
@@ -327,10 +371,11 @@ function appDataRemovalFailure(error: unknown): string {
 }
 
 async function appDataRemovalCommand(
-	args: string,
+	args: string | AppDataSelection,
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
 	remove: (input: unknown, present: AppDataRemovalPresentation) => Promise<void>,
 	present: AppDataRemovalPresentation["confirm"] | undefined,
+	columns: () => number,
 ): Promise<void> {
 	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		throw new ArtefactConfigurationCommandError("/artefacts data-remove requires the native TUI.");
@@ -355,10 +400,7 @@ async function appDataRemovalCommand(
 	try {
 		request = validateInput(() => parseAppDataCommandInput(args, appDataOperationRequest));
 	} catch {
-		ui.notify(
-			"Use /artefacts data-remove <JSON object with bindingId, expectedBindingGeneration, ref {artefactId, version}, and optional operationId>.",
-			"error",
-		);
+		ui.notify("Use /artefacts data-remove to choose an artefact on this branch.", "error");
 		return;
 	}
 	const presentFailure = (error: unknown) => {
@@ -367,6 +409,26 @@ async function appDataRemovalCommand(
 		}
 	};
 	const { selection, operationId } = request;
+	const reviewPrevious: NonNullable<AppDataRemovalPresentation["reviewPrevious"]> = async ({
+		title,
+		removedAt,
+		documentCount,
+		canReview,
+		signal: active,
+	}) => {
+		const when = new Date(removedAt).toISOString().slice(0, 19).replace("T", " ");
+		const review = "Review current documents for removal";
+		const selected = await ui.select(
+			[
+				dataLabel(title, selection, columns()),
+				`Last removal for this selection in this session · ${when} UTC`,
+				`Documents removed: ${documentCount}. All publications and backups remain.`,
+			].join("\n"),
+			canReview ? ["Done", review] : ["Done"],
+			{ signal: active, blockedKind: "permission" },
+		);
+		return selected === review;
+	};
 	const cancellation = new AbortController();
 	const dismissal = new AbortController();
 	const dialogSignal = signal === undefined ? dismissal.signal : AbortSignal.any([signal, dismissal.signal]);
@@ -377,6 +439,7 @@ async function appDataRemovalCommand(
 			{
 				isCurrentUi,
 				cancellation: cancellation.signal,
+				...(typeof args === "string" ? {} : { reviewPrevious }),
 				confirm: (approval) => {
 					if (present === undefined) {
 						throw new ArtefactConfigurationCommandError(
@@ -386,10 +449,14 @@ async function appDataRemovalCommand(
 					// The terminal control outlives the browser form and its listener.
 					terminal = (async () => {
 						try {
-							await ui.select("Review application data removal in your browser", ["Cancel removal"], {
-								signal: dialogSignal,
-								blockedKind: "permission",
-							});
+							await ui.select(
+								`${confirmationLabel(approval.display, selection.ref.version, ui, columns())}\nReview application data removal in your browser`,
+								["Cancel removal"],
+								{
+									signal: dialogSignal,
+									blockedKind: "permission",
+								},
+							);
 						} catch (error) {
 							if (dialogSignal.aborted && error === dialogSignal.reason) {
 								return void 0;
@@ -412,28 +479,26 @@ async function appDataRemovalCommand(
 					return terminal;
 				},
 				failure: presentFailure,
-				success: (outcome) => {
+				success: (outcome, title) => {
 					if (!isCurrentUi()) {
 						return;
 					}
-					const status = typeof outcome === "string" ? outcome : outcome.status;
-					const receipt = typeof outcome === "string" ? undefined : outcome.receipt;
-					const message = {
-						expired: "Application data removal review expired; nothing removed.",
-						missing: "Application data: missing; nothing removed",
-						removed: "Application data removed.",
-						replayed: "Application data removal already committed for this operation.",
-					}[status];
+					const label = dataLabel(title, selection);
+					if (typeof outcome === "string") {
+						const message = {
+							missing: "No local data to remove.",
+							expired: "Review expired. No data removed.",
+							"not-removed": "The earlier request did not remove any data. Start a new review to remove it.",
+						}[outcome];
+						ui.notify(`${label}\n${message}`, "info");
+						return;
+					}
+					const message =
+						outcome.status === "removed"
+							? "Application data removed."
+							: "Application data removal already committed for this operation.";
 					ui.notify(
-						receipt === undefined
-							? message
-							: [
-									message,
-									`Operation: ${receipt.operationId}`,
-									`Documents: ${receipt.documentCount}`,
-									`Incarnation: ${receipt.incarnation}`,
-									`Revision: ${receipt.revision}`,
-								].join("\n"),
+						`${label}\n${message}\nDocuments removed: ${outcome.receipt.documentCount}. All publications and backups remain.`,
 						"info",
 					);
 				},
@@ -445,10 +510,11 @@ async function appDataRemovalCommand(
 }
 
 async function appDataGrantCommand(
-	args: string,
+	args: string | AppDataSelection,
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
 	grant: (input: unknown, present: AppDataGrantPresentation) => Promise<boolean>,
 	confirm: AppDataGrantApprovalPresenter | undefined,
+	columns: () => number,
 ): Promise<void> {
 	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		throw new ArtefactConfigurationCommandError("/artefacts data-grant requires the native TUI.");
@@ -472,10 +538,7 @@ async function appDataGrantCommand(
 	try {
 		selection = validateInput(() => parseAppDataCommandInput(args, appDataInspectionSelection));
 	} catch {
-		ui.notify(
-			"Use /artefacts data-grant <JSON object with bindingId, expectedBindingGeneration and ref {artefactId, version}>.",
-			"error",
-		);
+		ui.notify("Use /artefacts data-grant to choose an artefact on this branch.", "error");
 		return;
 	}
 	if (confirm === undefined) {
@@ -485,16 +548,19 @@ async function appDataGrantCommand(
 	const cancellation = new AbortController();
 	const cancelled = new DOMException("Application data grant cancelled", "AbortError");
 	try {
+		let label = "";
 		const granted = await grant(selection, {
 			isCurrentUi,
 			cancellation: cancellation.signal,
 			confirm: async (approval) => {
 				approval.requireCurrent();
+				label = publicationLabel(approval.display, selection.ref.version);
+				const prompt = confirmationLabel(approval.display, selection.ref.version, ui, columns());
 				const dismissal = new AbortController();
 				const dialogSignal = AbortSignal.any([approval.signal, dismissal.signal]);
 				const terminal = (async () => {
 					try {
-						await ui.select("Review application data access in your browser", ["Cancel grant"], {
+						await ui.select(`${prompt}\nReview application data access in your browser`, ["Cancel grant"], {
 							signal: dialogSignal,
 							blockedKind: "permission",
 						});
@@ -530,7 +596,7 @@ async function appDataGrantCommand(
 			},
 		});
 		if (granted && isCurrentUi()) {
-			ui.notify("Agent read access to application data granted for this version and binding.", "info");
+			ui.notify(`${label}\nThe agent can read local documents. Revoke access with /artefacts data-grant.`, "info");
 		}
 	} catch (error) {
 		if (!isCurrentUi() || error === cancelled || error instanceof AuthoringAdmissionError) {
@@ -576,6 +642,9 @@ export function registerArtefactConfigurationCommand(
 	presentAppDataGrant: AppDataGrantApprovalPresenter | undefined,
 	admitCaptureCleanup: (ctx: ReadonlyDeep<ExtensionCommandContext>, source?: "publication") => AdmittedCaptureCleanup,
 	admitViewerCommand: PiAuthoringRuntime["admitViewerCommand"],
+	admitAgentRevocation: PiAuthoringRuntime["admitAgentRevocation"],
+	backupUi: BackupFileUi,
+	columns: () => number,
 ): void {
 	let browsing = false;
 	const command = {
@@ -606,8 +675,12 @@ export function registerArtefactConfigurationCommand(
 				);
 				return;
 			}
-			if (text === "" && activeStorageRoot() === undefined) {
-				if (ctx.signal?.aborted !== true && !sessionTransitioning()) {
+			const [action] = text.split(" ", 1);
+			const dataAction =
+				action === "data" || action === "data-backup" || action === "data-remove" || action === "data-grant";
+			const dataPicker = dataAction && action === text && ctx.mode === "tui" && ctx.hasUI;
+			if ((text === "" || dataPicker) && activeStorageRoot() === undefined) {
+				if (ctx.signal?.aborted !== true && !sessionTransitioning() && (!dataPicker || ctx.isIdle())) {
 					ctx.ui.notify(
 						"Artefact storage is unavailable. Check /artefacts config, correct the storage directory and run /reload. Use /artefacts help for commands.",
 						"error",
@@ -615,7 +688,6 @@ export function registerArtefactConfigurationCommand(
 				}
 				return;
 			}
-			const [action] = text.split(" ", 1);
 			if ((action === "open" || action === "list") && ctx.mode === "tui" && ctx.hasUI) {
 				const query = text.slice(action.length).trim();
 				if (query !== "" && !query.startsWith("{")) {
@@ -637,35 +709,93 @@ export function registerArtefactConfigurationCommand(
 				await galleryCommand(text.slice(7).trim(), ctx, () => resolveCommandClient(ctx, "artefact-gallery-command"));
 				return;
 			}
-			if (text === "data" || text.startsWith("data ")) {
-				await appDataCommand(text.slice(4).trim(), ctx, (input, present) => inspectAppData(ctx, input, present));
-				return;
-			}
-			if (text === "data-backup" || text.startsWith("data-backup ")) {
-				await appDataBackupCommand(text.slice("data-backup".length).trim(), ctx, (input, present) =>
-					backupAppData(ctx, input, present),
-				);
-				return;
-			}
-			const dataRemove = "data-remove";
-			if (text === dataRemove || text.startsWith(`${dataRemove} `)) {
-				await appDataRemovalCommand(
-					text.slice(dataRemove.length).trim(),
-					ctx,
-					(input, present) => removeAppData(ctx, input, present),
-					presentAppDataRemoval,
-				);
-				return;
-			}
-			const dataGrant = "data-grant";
-			if (text === dataGrant || text.startsWith(`${dataGrant} `)) {
-				await appDataGrantCommand(
-					text.slice(dataGrant.length).trim(),
-					ctx,
-					(input, present) => grantAppData(ctx, input, present),
-					presentAppDataGrant,
-				);
-				return;
+			if (dataAction) {
+				let input: string | AppDataSelection = text.slice(action.length).trim();
+				if (input === "" && ctx.mode === "tui" && ctx.hasUI) {
+					if (ctx.signal?.aborted === true) {
+						return;
+					}
+					const { ui } = ctx;
+					try {
+						const access = action === "data-grant" ? await admitAgentRevocation(ctx) : undefined;
+						if (access) {
+							const choose = "Review another artefact";
+							const revoke = "Revoke agent access";
+							const idle = ctx.isIdle();
+							const status = access.verified ? "Agent read permission" : "Unverified agent read permission";
+							const choice = await ui.select(
+								`${status} · ${confirmationLabel(access, access.version, ui, columns())}`,
+								idle ? [revoke, choose] : [revoke],
+								{ signal: access.signal, blockedKind: "permission" },
+							);
+							access.requireOrigin();
+							if (choice === revoke) {
+								access.revoke();
+								ui.notify("Agent read access revoked. Previously shared values may remain in the transcript.", "info");
+								return;
+							}
+							if (!idle || choice !== choose) {
+								return;
+							}
+						}
+						if (!ctx.isIdle()) {
+							ui.notify(`Pi is busy. Retry /artefacts ${action} when Pi is idle.`, "error");
+							return;
+						}
+						const admission = admitViewerCommand(ctx);
+						try {
+							const selection = await chooseAppData(action, ui, admission, columns);
+							admission.requireOrigin();
+							if (!selection) {
+								return;
+							}
+							input = selection;
+						} catch (error) {
+							admission.requireOrigin();
+							if (!(error instanceof AuthoringAdmissionError)) {
+								ui.notify("Pi could not list artefacts on this branch.", "error");
+							}
+							return;
+						}
+					} catch (error) {
+						if (error instanceof AuthoringAdmissionError) {
+							return;
+						}
+						throw error;
+					}
+				}
+				switch (action) {
+					case "data": {
+						return appDataCommand(input, ctx, (selection, present) => inspectAppData(ctx, selection, present));
+					}
+					case "data-backup": {
+						return appDataBackupCommand(
+							input,
+							ctx,
+							(selection, present) => backupAppData(ctx, selection, present),
+							backupUi,
+							columns,
+						);
+					}
+					case "data-remove": {
+						return appDataRemovalCommand(
+							input,
+							ctx,
+							(selection, present) => removeAppData(ctx, selection, present),
+							presentAppDataRemoval,
+							columns,
+						);
+					}
+					case "data-grant": {
+						return appDataGrantCommand(
+							input,
+							ctx,
+							(selection, present) => grantAppData(ctx, selection, present),
+							presentAppDataGrant,
+							columns,
+						);
+					}
+				}
 			}
 			if (action === "cleanup") {
 				const source = text.slice(action.length).trim();

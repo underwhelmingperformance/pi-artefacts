@@ -20,6 +20,7 @@ import type { StoreRoot } from "./store-root.ts";
 
 type AppDataQueries = Pick<
 	ReturnType<StoreRoot["publications"]>,
+	| "appDataLastRemoval"
 	| "appDataPreview"
 	| "removeAppData"
 	| "mutateAppData"
@@ -31,6 +32,7 @@ type AppDataQueries = Pick<
 
 export interface AppDataStoreOptions {
 	readonly directoryIo?: ManagedDirectoryIo;
+	readonly now?: () => number;
 	readonly newIncarnation?: () => string;
 	readonly withMutationFence?: (use: (operations: LockScope) => Promise<AppDataReceipt>) => Promise<AppDataReceipt>;
 	readonly queries?: (database: AppDataQueries) => Partial<AppDataQueries>;
@@ -92,6 +94,7 @@ export class AppDataStore {
 		}
 		return {
 			appDataRead: database.appDataRead.bind(database),
+			appDataLastRemoval: database.appDataLastRemoval.bind(database),
 			appDataPreview: database.appDataPreview.bind(database),
 			appDataInspection: database.appDataInspection.bind(database),
 			appDataBackupHeader: database.appDataBackupHeader.bind(database),
@@ -103,16 +106,20 @@ export class AppDataStore {
 	}
 
 	inspect(artefactId: ArtefactId, recheck: () => void, signal?: Readonly<AbortSignal>) {
-		return this.#summary("appDataInspection", artefactId, recheck, signal);
+		return this.#summary(artefactId, (db) => db.appDataInspection(artefactId), recheck, signal);
 	}
 
 	backupHeader(artefactId: ArtefactId, recheck: () => void, signal?: Readonly<AbortSignal>) {
-		return this.#summary("appDataBackupHeader", artefactId, recheck, signal);
+		return this.#summary(artefactId, (db) => db.appDataBackupHeader(artefactId), recheck, signal);
 	}
 
-	#summary(
-		method: "appDataInspection" | "appDataBackupHeader",
+	lastRemoval(artefactId: ArtefactId, authority: string, recheck: () => void, signal?: Readonly<AbortSignal>) {
+		return this.#summary(artefactId, (db) => db.appDataLastRemoval(artefactId, authority), recheck, signal);
+	}
+
+	#summary<Value>(
 		artefactId: ArtefactId,
+		query: (db: AppDataQueries) => Promise<Value>,
 		recheck: () => void,
 		signal?: Readonly<AbortSignal>,
 	) {
@@ -120,7 +127,7 @@ export class AppDataStore {
 			artefactId,
 			async (scope) => {
 				recheck();
-				const result = await this.#queries(scope)[method](artefactId);
+				const result = await query(this.#queries(scope));
 				scope.signal?.throwIfAborted();
 				recheck();
 				return result;
@@ -180,7 +187,7 @@ export class AppDataStore {
 	): Promise<void> {
 		return this.#locked(artefactId, operationsFence, observer, async (scope) => {
 			recheck();
-			const change = { artefactId, operation, approvedDigest };
+			const change = { artefactId, operation, approvedDigest, removedAt: (this.#options.now ?? Date.now)() };
 			const result = await this.#commit<AppDataRemovalResult>(
 				scope,
 				(db, approve) => db.removeAppData(change, approve),

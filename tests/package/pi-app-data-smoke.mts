@@ -56,13 +56,13 @@ export async function exercisePackedAppData(
 	const transcript = await readFile(sessionFile, "utf8");
 	const command = `/artefacts data ${JSON.stringify(selection)}`;
 	await session.prompt(command);
-	assert.deepEqual(notices, ["info: Application data: missing"]);
+	assert.deepEqual(notices, [`info: Packed artefact · v${selection.ref.version}\nNo local documents yet.`]);
 	const fixture = await dataFixture();
 	const id = fixture.parseIdentifier("artefact", selection.ref.artefactId);
 	assert.ok(id.ok);
 	const root = await fixture.StoreRoot.open(storageRoot);
 	try {
-		const { incarnation } = await new fixture.AppDataStore(root).mutate(
+		await new fixture.AppDataStore(root).mutate(
 			id.value,
 			"packed-fixture",
 			fixture.parseAppDataMutation("create", {
@@ -73,8 +73,8 @@ export async function exercisePackedAppData(
 		);
 		await session.prompt(command);
 		assert.deepEqual(notices, [
-			"info: Application data: missing",
-			`info: Application data: present\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: 1`,
+			`info: Packed artefact · v${selection.ref.version}\nNo local documents yet.`,
+			`info: Packed artefact · v${selection.ref.version}\n1 local document.`,
 		]);
 	} finally {
 		await root.close();

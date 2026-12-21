@@ -90,6 +90,156 @@ function mismatchedBackupStageRead(field: "dev" | "ino") {
 describe("native Pi authoring", () => {
 	afterEach(closeNativePiFixtures);
 
+	it("copies only the chosen backup path when the terminal has no links", async () => {
+		const copyPath = vi.fn<(path: string) => Promise<void>>(() => Promise.resolve());
+		const { host, roots, ui, messages } = await fixture({ backupUi: { hyperlinks: () => false, copyPath } });
+		const { session } = host.runtime;
+		const choices: { rows: string[]; kind: string | undefined }[] = [];
+		const responses = ["Done", "Copy backup path", "Show backup path"];
+		const notices = await observeTui(session, ui, (_title, rows, options) => {
+			choices.push({ rows, kind: options?.blockedKind });
+			return Promise.resolve(responses.shift());
+		});
+		const { binding } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		await seedInspectionData(root, binding);
+		const first = newOperationId();
+		const second = newOperationId();
+		const directory = join(root.paths.appData, "backups");
+		const before = structuredClone(session.sessionManager.getBranch());
+		await session.prompt(backupCommand(binding, first));
+		await session.prompt(backupCommand(binding, second));
+		const backup = {
+			message: `Local tracker · v1\nBacked up 1 document.\n${directory}\nKeep this file private. Open a copy in a text editor to read the documents. There is no restore command.`,
+			type: "info",
+		};
+		expect({
+			choices,
+			notices,
+			copied: copyPath.mock.calls,
+			branch: session.sessionManager.getBranch(),
+			messages,
+			errors: host.errors,
+		}).toStrictEqual({
+			choices: [
+				{ rows: ["Done", "Copy backup path", "Show backup path"], kind: "permission" },
+				{ rows: ["Done", "Copy backup path", "Show backup path"], kind: "permission" },
+			],
+			notices: [backup, backup, { message: `${backup.message}\nBackup path copied.`, type: "info" }],
+			copied: [[join(directory, appDataBackupName(root.identity.storageId, second))]],
+			branch: before,
+			messages: [],
+			errors: [],
+		});
+	});
+
+	it.each([
+		{ choice: "Done", visible: (_path: string) => [] },
+		{
+			choice: "Show backup path",
+			visible: (path: string) => [
+				{
+					message: `Local tracker · v1\nBacked up 1 document.\n${path}\nKeep this file private. Open a copy in a text editor to read the documents. There is no restore command.`,
+					type: "info",
+				},
+			],
+		},
+	])("reveals a path after clipboard failure only on request ($choice)", async ({ choice, visible }) => {
+		const copyPath = vi.fn<(path: string) => Promise<void>>(() => Promise.reject(new Error("Clipboard unavailable")));
+		const { host, roots, ui, messages } = await fixture({ backupUi: { hyperlinks: () => false, copyPath } });
+		const { session } = host.runtime;
+		const decisions: string[][] = [];
+		const answers = ["Copy backup path", choice];
+		const notices = await observeTui(session, ui, (_title, rows) => {
+			decisions.push(rows);
+			return Promise.resolve(answers.shift());
+		});
+		const { binding } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		await seedInspectionData(root, binding);
+		const id = newOperationId();
+		await session.prompt(backupCommand(binding, id));
+		const path = join(root.paths.appData, "backups", appDataBackupName(root.identity.storageId, id));
+		expect({
+			decisions,
+			visible: notices.filter(({ message }) => message.includes(path)),
+			copied: copyPath.mock.calls,
+			messages,
+			errors: host.errors,
+		}).toStrictEqual({
+			decisions: [
+				["Done", "Copy backup path", "Show backup path"],
+				["Done", "Show backup path"],
+			],
+			visible: visible(path),
+			copied: [[path]],
+			messages: [],
+			errors: [],
+		});
+	});
+
+	it("offers to copy the path when Pi cannot link a long file URL", async () => {
+		const copyPath = vi.fn<(path: string) => Promise<void>>(() => Promise.resolve());
+		const { host, roots, ui } = await fixture({ backupUi: { hyperlinks: () => true, copyPath } });
+		const { session } = host.runtime;
+		const notices = await observeTui(session, ui, () => Promise.resolve("Copy backup path"));
+		const { binding } = await publishForInspection(host);
+		await seedInspectionData(lastRoot(roots), binding);
+		const runtime = host.active();
+		const backup = runtime.backupAppData.bind(runtime);
+		const directory = join("/", ...Array.from({ length: 40 }, () => "a".repeat(220)), "backups");
+		const path = join(directory, "file.json");
+		const spy = vi.spyOn(runtime, "backupAppData").mockImplementationOnce((ctx, input, present) =>
+			backup(ctx, input, {
+				...present,
+				success: (receipt, title, admission) => {
+					assert.ok(receipt);
+					return present.success({ ...receipt, path }, title, admission);
+				},
+			}),
+		);
+		try {
+			await session.prompt(backupCommand(binding));
+		} finally {
+			spy.mockRestore();
+		}
+		expect({
+			copied: copyPath.mock.calls,
+			notices: notices.map(({ message, type }) => ({
+				type,
+				link: message.includes("Open backup"),
+				folder: message.includes(directory),
+			})),
+		}).toStrictEqual({
+			copied: [[path]],
+			notices: [
+				{ type: "info", link: false, folder: true },
+				{ type: "info", link: false, folder: true },
+			],
+		});
+	});
+
+	it("ignores a copy decision after a branch change", async () => {
+		const copyPath = vi.fn<(path: string) => Promise<void>>(() => Promise.resolve());
+		const { host, roots, ui } = await fixture({ backupUi: { hyperlinks: () => false, copyPath } });
+		const { session } = host.runtime;
+		const anchor = session.sessionManager.appendCustomEntry("Before backup", {});
+		const decisions: string[][] = [];
+		await observeTui(session, ui, (_title, rows) => {
+			decisions.push(rows);
+			session.sessionManager.branch(anchor);
+			return Promise.resolve("Copy backup path");
+		});
+		const { binding } = await publishForInspection(host);
+		await seedInspectionData(lastRoot(roots), binding);
+		await session.prompt(backupCommand(binding));
+		expect({ decisions, copied: copyPath.mock.calls, errors: host.errors }).toStrictEqual({
+			decisions: [["Done", "Copy backup path", "Show backup path"]],
+			copied: [],
+			errors: [],
+		});
+	});
+
 	it("backs up checked application data without mutating the source or publishing it to Pi history", async () => {
 		const value = await fixture();
 		const { host, roots } = value;
@@ -149,14 +299,14 @@ describe("native Pi authoring", () => {
 				{ key: "private-key", revision: 1, value: "private-value" },
 			],
 		});
-		const digest = createHash("sha256").update(text).digest("hex");
+
 		const notice = {
-			message: `Application data backup: ${path}\nOperation: ${operationId}\nDocuments: 2\nIncarnation: ${incarnation}\nRevision: 2\nBytes: ${Buffer.byteLength(text)}\nSHA-256: ${digest}`,
+			message: `Local tracker · v1\nBacked up 2 documents.\n${directory}\nKeep this file private. Open a copy in a text editor to read the documents. There is no restore command.`,
 			type: "info",
 		};
 		const denied = { message: "Application data is not authorised for the exact version and binding", type: "error" };
 		expect(notifications).toStrictEqual([
-			{ message: "Application data: missing; no backup created", type: "info" },
+			{ message: "Local tracker · v1\nNo local data yet. No backup created.", type: "info" },
 			denied,
 			denied,
 			denied,
@@ -191,12 +341,12 @@ describe("native Pi authoring", () => {
 		});
 		const { host, roots } = value;
 		const { session } = host.runtime;
-		const notifications = await observeTui(session, value.ui);
+		const notifications = await observeTui(session, value.ui, (_heading, choices) => Promise.resolve(choices[0]));
 		const { binding, client } = await publishForInspection(host);
 		const root = lastRoot(roots);
 		const { incarnation, revision, key } = await seedInspectionData(root, binding);
 		const directory = join(root.paths.appData, "backups");
-		const running = session.prompt(backupCommand(binding));
+		const running = session.prompt("/artefacts data-backup");
 		try {
 			await Promise.race([stage.staged, running.then(() => assert.fail("Backup did not stage"))]);
 			const locks = new KernelLocks();
@@ -361,7 +511,7 @@ describe("native Pi authoring", () => {
 				throw new Error("Result of an installed stage was lost");
 			},
 			type: "info",
-			prefix: "Application data backup:",
+			prefix: "Local tracker · v1",
 			readExpected: (_text: string, installed: string) => installed,
 		},
 	])("checks exclusive native backup installation after $outcome", async ({ install, type, prefix, readExpected }) => {
@@ -435,11 +585,13 @@ describe("native Pi authoring", () => {
 		);
 		const operationId = newOperationId();
 		await session.prompt(backupCommand(other, operationId));
-		expect(notifications).toStrictEqual([{ message: "Application data: missing; no backup created", type: "info" }]);
+		expect(notifications).toStrictEqual([
+			{ message: "Local tracker · v1\nNo local data yet. No backup created.", type: "info" },
+		]);
 		await session.prompt(backupCommand(binding, operationId));
 		const [, notice] = notifications;
 		assert.ok(notice?.type === "info");
-		expect(notice.message).toContain("Documents: 0\n");
+		expect(notice.message).toContain("Backed up 0 documents.");
 		const directory = join(root.paths.appData, "backups");
 		await Promise.all(
 			Array.from({ length: 31 }, async () => {
@@ -453,8 +605,8 @@ describe("native Pi authoring", () => {
 		await session.prompt(backupCommand(binding, operationId));
 		const after = await readdir(directory);
 		const nextBackup = join(directory, appDataBackupName(root.identity.storageId, nextOperation));
-		const nextBytes = await readFile(nextBackup);
-		const digest = createHash("sha256").update(nextBytes).digest("hex");
+		await access(nextBackup);
+
 		expect({ entries: after.toSorted(), notices: notifications.slice(2), messages: value.messages }).toStrictEqual({
 			entries: [...entries, appDataBackupName(root.identity.storageId, nextOperation)].toSorted(),
 			notices: [
@@ -463,7 +615,7 @@ describe("native Pi authoring", () => {
 					type: "error",
 				},
 				{
-					message: `Application data backup: ${nextBackup}\nOperation: ${nextOperation}\nDocuments: 0\nIncarnation: ${incarnation}\nRevision: 2\nBytes: ${nextBytes.byteLength}\nSHA-256: ${digest}`,
+					message: `Local tracker · v1\nBacked up 0 documents.\n${directory}\nKeep this file private. Open a copy in a text editor to read the documents. There is no restore command.`,
 					type: "info",
 				},
 				notice,

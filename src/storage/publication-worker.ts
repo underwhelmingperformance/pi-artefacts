@@ -78,6 +78,7 @@ const dispatch: Dispatch = {
 	appDataInspection: (store, query) => store.appDataInspection(...query.args),
 	appDataRead: (store, query) => store.appDataRead(...query.args),
 	appDataReceipt: (store, query) => store.appDataReceipt(...query.args),
+	appDataLastRemoval: (store, query) => store.appDataLastRemoval(...query.args),
 	appDataPreview: (store, query) => store.appDataPreview(...query.args),
 	appDataCandidates: (store, query) => store.appDataCandidates(...query.args),
 	appDataUsage: (store, query) => store.appDataUsage(...query.args),

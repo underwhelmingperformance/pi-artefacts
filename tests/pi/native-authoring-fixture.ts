@@ -32,7 +32,13 @@ export async function fixture(
 	> &
 		Pick<
 			NativePiAuthoringOptions,
-			"composition" | "presentAppDataGrant" | "presentAppDataRemoval" | "storeOptions" | "viewerCommentTiming"
+			| "composition"
+			| "backupUi"
+			| "columns"
+			| "presentAppDataGrant"
+			| "presentAppDataRemoval"
+			| "storeOptions"
+			| "viewerCommentTiming"
 		> & {
 			readonly agentDirectory?: (directory: string) => string;
 			readonly standalone?: boolean;
@@ -42,6 +48,8 @@ export async function fixture(
 	const {
 		agentDirectory = (directory: string) => directory,
 		standalone = false,
+		columns = () => 80,
+		backupUi = { hyperlinks: () => false, copyPath: () => assert.fail("Unexpected clipboard request") },
 		beforeCompact,
 		composition: { appDataBackup, appDataInspection, appDataRemoval, nativeReview, staticPreview, ...composition } = {},
 		presentAppDataRemoval,
@@ -73,6 +81,8 @@ export async function fixture(
 			const { workspaceId, ...lifecycleOptions } = lifecycle;
 			assert.equal(typeof workspaceId, "string");
 			return registerNativePiAuthoring(pi, {
+				columns,
+				backupUi,
 				...lifecycleOptions,
 				composition: {
 					...lifecycleOptions.composition,
@@ -225,10 +235,14 @@ export async function invokeTool(
 	}
 }
 
-export async function publishForInspection(host: Readonly<Pick<Fixture, "active">>, appData?: boolean) {
+export async function publishForInspection(
+	host: Readonly<Pick<Fixture, "active">>,
+	appData?: boolean,
+	title = "Local tracker",
+) {
 	const client = host.active().connect("artefact-tool");
 	const { binding: draft } = await client.create(
-		{ format: "html", title: "Local tracker", description: "Native application data inspection", feedback: "pi" },
+		{ format: "html", title, description: "Native application data inspection", feedback: "pi" },
 		{ operationId: newOperationId() },
 	);
 	const publication = await client.publish(

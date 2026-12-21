@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { stdout } from "node:process";
 
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getCapabilities } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
 import { newOperationId } from "../api/identifiers.ts";
@@ -23,6 +24,7 @@ import { errorCause, LockTimeoutError } from "../storage/errors.ts";
 import { StoreRoot } from "../storage/store-root.ts";
 import type { StoreRootOptions } from "../storage/store-root.ts";
 import { registerArtefactConfigurationCommand } from "./artefact-configuration-command.ts";
+import type { BackupFileUi } from "./artefact-configuration-command.ts";
 import { registerArtefactDataTool } from "./artefact-data-tool.ts";
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
@@ -54,6 +56,7 @@ export interface NativePiAuthoringOptions extends Omit<
 		readonly appDataRemoval?: Partial<NonNullable<PiAuthoringComposition["appDataRemoval"]>>;
 		readonly staticPreview?: Partial<StaticPreviewDependencies>;
 	};
+	readonly backupUi?: BackupFileUi;
 	readonly presentAppDataRemoval?: AppDataRemovalPresentation["confirm"];
 	readonly presentAppDataGrant?: AppDataGrantApprovalPresenter;
 	readonly viewerCommentTiming?: Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry">;
@@ -92,6 +95,7 @@ export function registerNativePiAuthoring(
 		context = ctx;
 	});
 	const { appDataBackup, appDataRemoval } = options.composition ?? {};
+	const columns = options.columns ?? (() => stdout.columns ?? 80);
 	registerArtefactConfigurationCommand(
 		pi,
 		settings,
@@ -125,7 +129,7 @@ export function registerNativePiAuthoring(
 				...(viewer === undefined ? {} : { openVersion: (ref) => openViewer(ui, viewer, ref) }),
 				admitGalleryLaunch: client.admitGalleryLaunch,
 				browse: client.browse,
-				columns: options.columns ?? (() => stdout.columns ?? 80),
+				columns,
 				publishedContentUsage: client.publishedContentUsage,
 				dispose: client.dispose,
 				isOriginActive: () => {
@@ -188,6 +192,15 @@ export function registerNativePiAuthoring(
 			}
 			return runtime.admitViewerCommand(ctx);
 		},
+		(ctx) => {
+			const runtime = lifecycle.current();
+			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return runtime.admitAgentRevocation(ctx);
+		},
+		options.backupUi ?? { hyperlinks: () => getCapabilities().hyperlinks, copyPath: copyToClipboard },
+		columns,
 	);
 	const staticPreview = options.composition?.staticPreview;
 	const presentPrivateReviewForm = privateReviewPresenter(pi);
@@ -219,6 +232,7 @@ export function registerNativePiAuthoring(
 						() => context,
 						() => lifecycle.current(),
 						nativeReview === undefined ? undefined : options.viewerCommentTiming,
+						columns,
 					),
 				startGallery: staticPreview?.startGallery ?? startNodeGallery,
 				viewerId: staticPreview?.viewerId ?? randomUUID,

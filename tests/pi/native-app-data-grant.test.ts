@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot } from "../../src/api/types.ts";
@@ -14,6 +14,7 @@ import type { AppDataGrantApprovalPresenter } from "../../src/server/app-data-gr
 import { AppDataAuthorityError } from "../../src/service/app-data-service.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { nodeManagedDirectoryIo } from "../../src/storage/managed-descendants.ts";
 import { seedInspectionData } from "./native-app-data-fixture.ts";
 import {
 	closeNativePiFixtures,
@@ -222,6 +223,243 @@ const normalGrantDismissal = () => waitForGrantDismissal;
 describe("native Pi agent application data grant", () => {
 	afterEach(closeNativePiFixtures);
 
+	it.each(["data release", "final authority release"] as const)(
+		"revokes the grant in Pi while an agent read drains %s",
+		async (stage) => {
+			const fence = pauseGrantRead(stage);
+			const { host, roots, ui, readAgentData } = await grantFixture({
+				storeOptions: { locks: fence.locks },
+				presentAppDataGrant: approveGrant,
+			});
+			const { session } = host.runtime;
+			const revoke = vi.fn<ExtensionUIContext["select"]>((_heading, rows) => Promise.resolve(rows[0]));
+			const select = vi
+				.fn<ExtensionUIContext["select"]>()
+				.mockImplementationOnce(waitForGrantDismissal)
+				.mockImplementationOnce(revoke);
+			const notices = await observeTui(session, ui, select);
+			const { binding } = await publishForInspection(host, true);
+			await seedInspectionData(lastRoot(roots), binding);
+			await session.prompt(grantCommand(binding));
+			const running = fence.invoke(() => readAgentData("revoking", binding));
+			try {
+				await Promise.race([fence.paused, running.then(() => assert.fail("Read did not reach the selected fence"))]);
+				await session.prompt("/artefacts data-grant");
+				await session.prompt("/artefacts data-grant");
+			} finally {
+				fence.resume(void 0);
+				await running;
+			}
+			expect({
+				options: revoke.mock.calls.map(([, rows]) => rows),
+				notices: notices.slice(1),
+				read: await running,
+				persisted: dataToolTranscript(session.sessionManager.getEntries(), "revoking"),
+				next: await readAgentData("after-revoking", binding),
+				errors: host.errors,
+			}).toStrictEqual({
+				options: [["Revoke agent access"]],
+				notices: [
+					{
+						message: "Agent read access revoked. Previously shared values may remain in the transcript.",
+						type: "info",
+					},
+					{ message: "Pi is busy. Retry /artefacts data-grant when Pi is idle.", type: "error" },
+				],
+				read: dataDenied,
+				persisted: [[{ type: "text", text: JSON.stringify(dataDenied[0]?.structuredContent, undefined, 2) }]],
+				next: dataDenied,
+				errors: [],
+			});
+		},
+	);
+
+	it("does not show agent access to a superseded version before the next read", async () => {
+		const { host, ui } = await grantFixture({ presentAppDataGrant: approveGrant });
+		const { session } = host.runtime;
+		const picker = vi.fn<ExtensionUIContext["select"]>(() => Promise.resolve(void 0));
+		const select = vi
+			.fn<ExtensionUIContext["select"]>()
+			.mockImplementationOnce(waitForGrantDismissal)
+			.mockImplementationOnce(picker);
+		await observeTui(session, ui, select);
+		const { binding, client, version } = await publishForInspection(host, true);
+		await session.prompt(grantCommand(binding));
+		await client.publish(
+			{
+				bindingId: binding.id,
+				expectedBindingGeneration: binding.generation,
+				base_version: version.ref.version,
+				versionDescription: "Second",
+				appData: true,
+				source: {
+					kind: "files",
+					files: [{ path: "index.html", content: { kind: "utf8", text: "<h1>Updated</h1>" } }],
+				},
+			},
+			{ operationId: newOperationId() },
+		);
+		await session.prompt("/artefacts data-grant");
+		expect({
+			picker: picker.mock.calls.map(([heading, rows]) => ({ heading, rows })),
+			errors: host.errors,
+		}).toStrictEqual({
+			picker: [
+				{
+					heading: "Choose an artefact to review agent read access",
+					rows: [expect.stringContaining("Local tracker · v2")],
+				},
+			],
+			errors: [],
+		});
+	});
+
+	it("allows revocation when Pi cannot verify the selected publication", async () => {
+		const directoryIo = {
+			...nodeManagedDirectoryIo,
+			lstat: vi.fn<typeof nodeManagedDirectoryIo.lstat>(nodeManagedDirectoryIo.lstat),
+		};
+		const { host, ui, readAgentData } = await grantFixture({
+			presentAppDataGrant: approveGrant,
+			composition: { appDataInspection: { directoryIo } },
+		});
+		const { session } = host.runtime;
+		const picker = vi.fn<ExtensionUIContext["select"]>((_heading, rows) => Promise.resolve(rows[0]));
+		await observeTui(
+			session,
+			ui,
+			vi
+				.fn<ExtensionUIContext["select"]>()
+				.mockImplementationOnce(waitForGrantDismissal)
+				.mockImplementationOnce(picker),
+		);
+		const { binding, version } = await publishForInspection(host, true);
+		await session.prompt(grantCommand(binding));
+		directoryIo.lstat.mockRejectedValueOnce(new Error("Publication unavailable"));
+		await session.prompt("/artefacts data-grant");
+		expect({
+			headings: picker.mock.calls.map(([heading]) => heading),
+			next: await readAgentData("revoked", binding),
+			errors: host.errors,
+		}).toStrictEqual({
+			headings: [
+				`Unverified agent read permission · Local tracker · v1 · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+			],
+			next: dataDenied,
+			errors: [],
+		});
+	});
+
+	it("keeps the grant controls visible while showing the full title separately", async () => {
+		const confirm = vi.fn<AppDataGrantApprovalPresenter>(approveGrant);
+		const { host, ui } = await grantFixture({ presentAppDataGrant: confirm, columns: () => 80 });
+		const { session } = host.runtime;
+		const select = vi
+			.fn<ExtensionUIContext["select"]>()
+			.mockImplementationOnce(waitForGrantDismissal)
+			.mockResolvedValueOnce(void 0);
+		const notices = await observeTui(session, ui, select);
+		const title = `Start ${"a".repeat(2000)} end`;
+		const { binding, version } = await publishForInspection(host, true, title);
+		const publishedAt = `${version.createdAt.slice(0, -1).replace("T", " ")} UTC`;
+		await session.prompt(grantCommand(binding));
+		await session.prompt("/artefacts data-grant");
+		const label = `${title} · v1 · ${publishedAt}`;
+		const compact = `Start ${"a".repeat(31)}…${"a".repeat(34)} end · v1 · ${publishedAt}`;
+		expect({
+			forms: confirm.mock.calls.map(([request]) => request.display),
+			prompts: select.mock.calls.map(([heading, rows]) => ({ heading, rows })),
+			notices,
+			errors: host.errors,
+		}).toStrictEqual({
+			forms: [{ title, publishedAt, selection: grantSelection(binding) }],
+			prompts: [
+				{ heading: `${compact}\nReview application data access in your browser`, rows: ["Cancel grant"] },
+				{ heading: `Agent read permission · ${compact}`, rows: ["Revoke agent access", "Review another artefact"] },
+			],
+			notices: [
+				{ message: label, type: "info" },
+				{
+					message: `${label}\nThe agent can read local documents. Revoke access with /artefacts data-grant.`,
+					type: "info",
+				},
+				{ message: label, type: "info" },
+			],
+			errors: [],
+		});
+	});
+
+	it("shows and revokes the agent grant without closing a running page", async () => {
+		const { host, ui, requestPageData, readAgentData } = await grantFixture({ presentAppDataGrant: approveGrant });
+		const { session } = host.runtime;
+		const picker = vi.fn<ExtensionUIContext["select"]>((_heading, rows) => Promise.resolve(rows[0]));
+		const select = vi
+			.fn<ExtensionUIContext["select"]>()
+			.mockImplementationOnce(picker)
+			.mockImplementationOnce(waitForGrantDismissal)
+			.mockImplementationOnce(picker);
+		const notices = await observeTui(session, ui, select);
+		const personal = await publishForInspection(host, true, "Household accounts and expenditure 2026: personal");
+		const { binding, version } = await publishForInspection(
+			host,
+			true,
+			"Household accounts and expenditure 2026: professional",
+		);
+		const publishedAt = `${version.createdAt.slice(0, -1).replace("T", " ")} UTC`;
+		const page = await requestPageData(binding, true);
+		try {
+			const key = "private-key";
+			const receipt = await page.create({ key, value: "private-value", operationId: newOperationId() });
+			await session.prompt("/artefacts data-grant");
+			const granted = await readAgentData("granted", binding);
+			const listing = vi
+				.spyOn(host.service(), "bindings")
+				.mockRejectedValue(new Error("Unrelated publication unavailable"));
+			try {
+				await session.prompt("/artefacts data-grant");
+			} finally {
+				listing.mockRestore();
+			}
+			expect({
+				headings: picker.mock.calls.map(([heading]) => heading),
+				options: picker.mock.calls[0]?.[1],
+				notices,
+				granted,
+				revoked: await readAgentData("revoked", binding),
+				page: await page.get({ key }),
+				errors: host.errors,
+			}).toStrictEqual({
+				headings: [
+					"Choose an artefact to review agent read access",
+					`Agent read permission · ${version.title} · v1 · ${publishedAt}`,
+				],
+				options: [
+					`2. Household accounts… 2026: professional · v1 · ${publishedAt}`,
+					`1. Household accounts…ture 2026: personal · v1 · ${personal.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+				],
+				notices: [
+					{
+						message: `${version.title} · v1 · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC\nThe agent can read local documents. Revoke access with /artefacts data-grant.`,
+						type: "info",
+					},
+					{
+						message: "Agent read access revoked. Previously shared values may remain in the transcript.",
+						type: "info",
+					},
+				],
+				granted: dataReadResult(receipt),
+				revoked: dataDenied,
+				page: {
+					incarnation: receipt.incarnation,
+					document: { key, revision: receipt.revision, value: "private-value" },
+				},
+				errors: [],
+			});
+		} finally {
+			await page.close();
+		}
+	});
+
 	it("requires the enabled originating binding and keeps the grant in memory across ordinary Pi turns only", async () => {
 		const reviews: Parameters<AppDataGrantApprovalPresenter>[0]["display"][] = [];
 		const { host, roots, ui, readAgentData } = await grantFixture({
@@ -287,12 +525,22 @@ describe("native Pi agent application data grant", () => {
 			afterRegrant: dataReadResult(receipt),
 		});
 		expect({ reviews, notices }).toStrictEqual({
-			reviews: Array.from({ length: 3 }, () => ({ selection, title: version.title })),
+			reviews: Array.from({ length: 3 }, () => ({
+				selection,
+				title: version.title,
+				publishedAt: `${version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+			})),
 			notices: [
 				{ message: "Application data is not authorised for the exact version and binding", type: "error" },
 				{ message: "Application data is not authorised for the exact version and binding", type: "error" },
-				{ message: "Agent read access to application data granted for this version and binding.", type: "info" },
-				{ message: "Agent read access to application data granted for this version and binding.", type: "info" },
+				{
+					message: `${version.title} · v1 · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC\nThe agent can read local documents. Revoke access with /artefacts data-grant.`,
+					type: "info",
+				},
+				{
+					message: `${version.title} · v1 · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC\nThe agent can read local documents. Revoke access with /artefacts data-grant.`,
+					type: "info",
+				},
 			],
 		});
 	});
@@ -301,7 +549,7 @@ describe("native Pi agent application data grant", () => {
 		const first = await grantFixture({ persistent: true, presentAppDataGrant: approveGrant });
 		const { session } = first.host.runtime;
 		await observeTui(session, first.ui, waitForGrantDismissal);
-		const { binding } = await publishForInspection(first.host, true);
+		const { binding, version } = await publishForInspection(first.host, true);
 		const page = await first.requestPageData(binding, true);
 		const key = "private-key";
 		const receipt = await page.create({ key, value: "private-value", operationId: newOperationId() });
@@ -327,7 +575,10 @@ describe("native Pi agent application data grant", () => {
 		const afterRestart = await reopened.readAgentData("after-restart", binding);
 		await resumed.prompt(grantCommand(binding));
 		expect(notices).toStrictEqual([
-			{ message: "Agent read access to application data granted for this version and binding.", type: "info" },
+			{
+				message: `${version.title} · v1 · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC\nThe agent can read local documents. Revoke access with /artefacts data-grant.`,
+				type: "info",
+			},
 		]);
 		const afterApproval = await reopened.readAgentData("after-approval", binding);
 		await expect(reopened.requestPageData(binding, false)).rejects.toThrow(AppDataAuthorityError);

@@ -254,6 +254,37 @@ function pauseInspectionProjection() {
 describe("native Pi authoring", () => {
 	afterEach(closeNativePiFixtures);
 
+	it("offers only originals and separates an empty store from a failed inspection", async () => {
+		const { host, ui, roots } = await fixture();
+		const { session } = host.runtime;
+		const choices: string[][] = [];
+		const notices = await observeTui(session, ui, (_heading, rows) => {
+			choices.push(rows);
+			return Promise.resolve(rows[0]);
+		});
+		const { client, binding, version } = await publishForInspection(host);
+		await client.attach({ mode: "reference", ref: version.ref, feedback: "pi" }, { operationId: newOperationId() });
+		const root = lastRoot(roots);
+		const before = structuredClone(session.sessionManager.getBranch());
+		await session.prompt("/artefacts data");
+		await seedInspectionData(root, binding);
+		await session.prompt("/artefacts data");
+		appDataEvidence(root, binding.artefactId).damage();
+		await session.prompt("/artefacts data");
+		const time = version.createdAt.slice(0, -1).replace("T", " ");
+		const rows = [`1. Local tracker · v1 · ${time} UTC · Original`];
+		expect({ choices, notices, branch: session.sessionManager.getBranch(), errors: host.errors }).toStrictEqual({
+			choices: [rows, rows, rows],
+			notices: [
+				{ message: "Local tracker · v1\nNo local documents yet.", type: "info" },
+				{ message: "Local tracker · v1\n1 local document.", type: "info" },
+				{ message: "Application data could not be inspected.", type: "error" },
+			],
+			branch: before,
+			errors: [],
+		});
+	});
+
 	it("shows only app data metadata for the explicit checked binding in native UI", async () => {
 		const value = await fixture();
 		const { host, roots } = value;
@@ -264,7 +295,7 @@ describe("native Pi authoring", () => {
 		const dataFile = appDataEvidence(root, binding.artefactId);
 		await session.prompt(inspectionCommand(binding));
 		expect(dataFile.read()).toBe("");
-		const { incarnation } = await seedInspectionData(root, binding);
+		await seedInspectionData(root, binding);
 		const { binding: reference } = await client.attach(
 			{ mode: "reference", ref: version.ref, feedback: "pi" },
 			{ operationId: newOperationId() },
@@ -280,9 +311,9 @@ describe("native Pi authoring", () => {
 		await session.prompt(inspectionCommand(reference));
 		const denied = { message: "Application data is not authorised for the exact version and binding", type: "error" };
 		expect(notifications).toStrictEqual([
-			{ message: "Application data: missing", type: "info" },
+			{ message: "Local tracker · v1\nNo local documents yet.", type: "info" },
 			{
-				message: `Application data: present\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: 1`,
+				message: "Local tracker · v1\n1 local document.",
 				type: "info",
 			},
 			denied,
@@ -319,7 +350,7 @@ describe("native Pi authoring", () => {
 			expect({ bindingsCalls: bindings.mock.calls.length, notifications }).toStrictEqual({
 				bindingsCalls: 0,
 				notifications: [
-					{ message: "Application data: missing", type: "info" },
+					{ message: "Local tracker · v1\nNo local documents yet.", type: "info" },
 					{ message: "Application data is not authorised for the exact version and binding", type: "error" },
 				],
 			});
@@ -352,7 +383,7 @@ describe("native Pi authoring", () => {
 			await chmod(installed, 0o644);
 			try {
 				await session.prompt(inspectionCommand(binding));
-				expect(notifications).toStrictEqual([{ message: "Application data: missing", type: "info" }]);
+				expect(notifications).toStrictEqual([{ message: "Local tracker · v1\nNo local documents yet.", type: "info" }]);
 			} finally {
 				await chmod(installed, 0o600);
 				value.unsubscribe();
@@ -435,7 +466,7 @@ describe("native Pi authoring", () => {
 		const value = await fixture();
 		const { host, roots } = value;
 		const { client, binding, version } = await publishForInspection(host);
-		const { incarnation } = await seedInspectionData(lastRoot(roots), binding);
+		await seedInspectionData(lastRoot(roots), binding);
 		host.controls.appendFailure = new Error("Leave the committed checkout unrecorded");
 		const checkout = await client.checkout(
 			{ bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
@@ -466,7 +497,7 @@ describe("native Pi authoring", () => {
 			denied,
 			denied,
 			{
-				message: `Application data: present\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: 1`,
+				message: "Local tracker · v1\n1 local document.",
 				type: "info",
 			},
 		]);
@@ -484,7 +515,7 @@ describe("native Pi authoring", () => {
 			const notifications = await observeTui(session, value.ui);
 			const { binding, version } = await publishForInspection(host);
 			const root = lastRoot(roots);
-			const { incarnation } = await seedInspectionData(root, binding);
+			await seedInspectionData(root, binding);
 			const other = await fixture({ storageRoot: root.path });
 			const client = other.host.active().connect("artefact-tool");
 			const { binding: attached } = await client.attach(
@@ -538,7 +569,7 @@ describe("native Pi authoring", () => {
 				appDataRead: "paused",
 				notifications: [
 					{
-						message: `Application data: present\nDocuments: 1\nIncarnation: ${incarnation}\nRevision: 1`,
+						message: "Local tracker · v1\n1 local document.",
 						type: "info",
 					},
 				],
@@ -913,8 +944,7 @@ describe("native Pi authoring", () => {
 		expect({ notifications, branch: session.sessionManager.getBranch(), appends: host.appendCalls }).toStrictEqual({
 			notifications: [
 				{
-					message:
-						"Use /artefacts data <JSON object with bindingId, expectedBindingGeneration and ref {artefactId, version}>.",
+					message: "Use /artefacts data to choose an artefact on this branch.",
 					type: "error",
 				},
 			],

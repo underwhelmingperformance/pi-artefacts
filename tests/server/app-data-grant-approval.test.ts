@@ -59,7 +59,7 @@ describe(presentAppDataGrantApproval, () => {
 		const pending = fixture();
 		const result = presentAppDataGrantApproval(
 			{
-				display: { selection, title: "Local <script>" },
+				display: { selection, title: "Local <script>", publishedAt: "2026-01-12 11:15:22.345 UTC" },
 				signal: pending.owner.signal,
 				requireCurrent: () => {},
 				diagnose: () => {},
@@ -114,7 +114,7 @@ describe(presentAppDataGrantApproval, () => {
 		const diagnose = vi.fn<(error: Readonly<Error>) => void>();
 		const result = presentAppDataGrantApproval(
 			{
-				display: { selection, title: "Local <script>" },
+				display: { selection, title: "Local <script>", publishedAt: "2026-01-12 11:15:22.345 UTC" },
 				signal: pending.owner.signal,
 				requireCurrent: () => {},
 				diagnose,
@@ -140,6 +140,7 @@ describe(presentAppDataGrantApproval, () => {
 			const [reply] = form.respond.mock.calls;
 			const expectedText = [
 				"Local &lt;script&gt;",
+				"Published</dt><dd>2026-01-12 11:15:22.345 UTC",
 				"/artefacts data-grant",
 				`<dd>${selection.ref.version}</dd>`,
 				"model context",

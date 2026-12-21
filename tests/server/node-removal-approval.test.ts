@@ -21,6 +21,8 @@ function id<Kind extends keyof IdentifierTypes>(kind: Kind): IdentifierTypes[Kin
 
 const display = {
 	title: "Local <script>",
+	documentCount: 3,
+	publishedAt: "2026-01-12 11:15:22.345 UTC",
 	selection: {
 		bindingId: id("binding"),
 		expectedBindingGeneration: id("generation"),
@@ -227,7 +229,14 @@ function requireFixtureSelection(current: boolean, failure: Readonly<Error>) {
 
 function expectReviewForm(review: Readonly<Pick<URL, "href" | "hostname" | "origin" | "pathname">>, form: Observation) {
 	const decision = decisionUrl(review, form);
-	const visibleDetails = ["Local &lt;script&gt;", "Version</dt><dd>7", "all local documents", "all backups"];
+	const visibleDetails = [
+		"Local &lt;script&gt;",
+		"Published</dt><dd>2026-01-12 11:15:22.345 UTC",
+		"Version</dt><dd>7",
+		"Documents to remove</dt><dd>3",
+		"all local documents",
+		"all backups",
+	];
 	const tags = descendants(parse(form.body));
 	expect({
 		status: form.status,

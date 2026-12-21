@@ -270,6 +270,10 @@ class PublicationQueries {
 		return this.#send<"appDataReceipt">(() => ({ query: { method: "appDataReceipt", args } }));
 	}
 
+	appDataLastRemoval(...args: Queries["appDataLastRemoval"]["args"]): Promise<Result<"appDataLastRemoval">> {
+		return this.#send<"appDataLastRemoval">(() => ({ query: { method: "appDataLastRemoval", args } }));
+	}
+
 	appDataPreview(...args: Queries["appDataPreview"]["args"]): Promise<Result<"appDataPreview">> {
 		return this.#send<"appDataPreview">(() => ({ query: { method: "appDataPreview", args } }));
 	}

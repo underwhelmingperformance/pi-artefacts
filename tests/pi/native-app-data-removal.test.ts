@@ -19,6 +19,7 @@ import { PiRegistryAttemptError } from "../../src/pi/registry-append.ts";
 import { presentRemovalApproval } from "../../src/server/removal-approval.ts";
 import { AppDataAuthorityError } from "../../src/service/app-data-service.ts";
 import { AppDataStore } from "../../src/storage/app-data-store.ts";
+import type { AppDataStoreOptions } from "../../src/storage/app-data-store.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
@@ -44,12 +45,52 @@ function removalCommand(binding: BindingSnapshot, operationId?: string) {
 }
 
 function removalReceiptNotice(message: string, receipt: AppDataRemovalReceipt) {
-	const { operationId, documentCount, incarnation, revision } = receipt;
+	const { documentCount } = receipt;
 	return {
-		message: `${message}\nOperation: ${operationId}\nDocuments: ${documentCount}\nIncarnation: ${incarnation}\nRevision: ${revision}`,
+		message: `Local tracker · v1\n${message}\nDocuments removed: ${documentCount}. All publications and backups remain.`,
 		type: "info",
 	};
 }
+
+function loseRemovalResult(commit: boolean) {
+	const checks: { operationId: OperationId; receiptOnly: boolean }[] = [];
+	let failProof = false;
+	const store: AppDataStoreOptions = {
+		queries: (database) => ({
+			removeAppData: async (change, approve) => {
+				if (commit) {
+					await database.removeAppData(change, approve);
+				} else {
+					approve();
+				}
+				failProof = true;
+				throw new Error("Lost the response to the removal request");
+			},
+			appDataPreview: (...args) => {
+				const [, { operationId }, receiptOnly] = args;
+				checks.push({ operationId, receiptOnly });
+				if (failProof) {
+					failProof = false;
+					return Promise.reject(new Error("Could not verify the receipt"));
+				}
+				return database.appDataPreview(...args);
+			},
+		}),
+	};
+	return { checks, store };
+}
+
+const chooseRemoval: ExtensionUIContext["select"] = (_heading, rows, options) => {
+	if (!rows.includes("Cancel removal")) {
+		return Promise.resolve(rows[0]);
+	}
+	assert.ok(options?.signal);
+	const dismissed = Promise.withResolvers<undefined>();
+	addAbortListener(options.signal, () => {
+		dismissed.resolve(void 0);
+	});
+	return dismissed.promise;
+};
 
 function controlStandaloneRemovalFence(pause?: "before commit" | "after commit") {
 	const native = new KernelLocks();
@@ -236,6 +277,140 @@ const standaloneRemovalReviewOutcomes = [
 describe("native Pi authoring", () => {
 	afterEach(closeNativePiFixtures);
 
+	it.each([
+		{
+			commit: true,
+			after: seedInspectionData,
+			message:
+				"Application data removal already committed for this operation.\nDocuments removed: 1. All publications and backups remain.",
+		},
+		{
+			commit: false,
+			after: () => Promise.resolve(),
+			message: "The earlier request did not remove any data. Start a new review to remove it.",
+		},
+	])("checks an uncertain removal without repeating it (committed: $commit)", async ({ commit, after, message }) => {
+		const { checks, store } = loseRemovalResult(commit);
+		const reviews: OperationId[] = [];
+		const { host, roots, ui } = await fixture({
+			composition: { appDataRemoval: { newOperationId, store } },
+			presentAppDataRemoval: async (request) => {
+				await request.admitForm(() => {
+					reviews.push(request.display.operationId);
+				}, request.signal);
+				return "approved";
+			},
+		});
+		const { session } = host.runtime;
+		const notices = await observeTui(session, ui, chooseRemoval);
+		const { binding } = await publishForInspection(host);
+		const root = lastRoot(roots);
+		await seedInspectionData(root, binding);
+		await session.prompt("/artefacts data-remove");
+		const [operationId] = reviews;
+		assert.ok(operationId);
+		await after(root, binding);
+		const evidence = appDataEvidence(root, binding.artefactId);
+		const before = evidence.read();
+		await session.prompt("/artefacts data-remove");
+		expect({ notices, reviews, checks, state: evidence.read(), errors: host.errors }).toStrictEqual({
+			notices: [
+				{
+					message:
+						"Pi could not verify removal. Choose the same artefact in /artefacts data-remove to check the result before starting another review.",
+					type: "error",
+				},
+				{ message: `Local tracker · v1\n${message}`, type: "info" },
+			],
+			reviews: [operationId],
+			checks: [false, true, true].map((receiptOnly) => ({ operationId, receiptOnly })),
+			state: before,
+			errors: [],
+		});
+	});
+
+	it("checks the last committed removal before reviewing recreated documents in a reopened session", async () => {
+		const { store } = loseRemovalResult(true);
+		const removedAt = Date.parse("2026-01-15T13:00:30Z");
+		const first = await fixture({
+			persistent: true,
+			composition: { appDataRemoval: { newOperationId, store: { ...store, now: () => removedAt } } },
+			presentAppDataRemoval: async (request) => {
+				await request.admitForm(() => {}, request.signal);
+				return "approved";
+			},
+		});
+		const { session } = first.host.runtime;
+		await observeTui(session, first.ui, chooseRemoval);
+		const { binding } = await publishForInspection(first.host);
+		const root = lastRoot(first.roots);
+		await seedInspectionData(root, binding);
+		session.sessionManager.appendMessage({ role: "user", content: "Persist the removal session", timestamp: 0 });
+		const path = session.sessionManager.getSessionFile();
+		assert.ok(path !== undefined);
+		await session.prompt("/artefacts data-remove");
+		await first.host.runtime.dispose();
+
+		const review = vi.fn<AppDataRemovalPresentation["confirm"]>(() => Promise.resolve("cancelled"));
+		const nextId = vi.fn<typeof newOperationId>(newOperationId);
+		const second = await fixture({
+			storageRoot: root.path,
+			initialManager: (cwd, sessionDir) => SessionManager.open(path, sessionDir, cwd),
+			composition: { appDataRemoval: { newOperationId: nextId } },
+			presentAppDataRemoval: review,
+		});
+		const resumed = second.host.runtime.session;
+		const prompts: { heading: string; rows: string[]; kind: string | undefined }[] = [];
+		const choices = ["Done", "Review current documents for removal"];
+		const history: ExtensionUIContext["select"] = (heading, rows, options) => {
+			prompts.push({ heading, rows, kind: options?.blockedKind });
+			return Promise.resolve(choices.shift());
+		};
+		const select = vi
+			.fn<ExtensionUIContext["select"]>(chooseRemoval)
+			.mockImplementationOnce(chooseRemoval)
+			.mockImplementationOnce(history)
+			.mockImplementationOnce(chooseRemoval)
+			.mockImplementationOnce(history);
+		const notices = await observeTui(resumed, second.ui, select);
+		const reopened = lastRoot(second.roots);
+		await seedInspectionData(reopened, binding);
+		const evidence = appDataEvidence(reopened, binding.artefactId);
+		const before = evidence.read();
+		const result = () => ({
+			prompts,
+			reviews: review.mock.calls.length,
+			generated: nextId.mock.calls.length,
+			state: evidence.read(),
+			notices,
+			errors: second.host.errors,
+		});
+		const previous = {
+			heading:
+				"Local tracker · v1\nLast removal for this selection in this session · 2026-01-15 13:00:30 UTC\nDocuments removed: 1. All publications and backups remain.",
+			rows: ["Done", "Review current documents for removal"],
+			kind: "permission",
+		};
+		await resumed.prompt("/artefacts data-remove");
+		expect(result()).toStrictEqual({
+			prompts: [previous],
+			reviews: 0,
+			generated: 0,
+			state: before,
+			notices: [],
+			errors: [],
+		});
+		await resumed.prompt("/artefacts data-remove");
+		expect(result()).toStrictEqual({
+			prompts: [previous, previous],
+			reviews: 1,
+			generated: 1,
+			state: before,
+			notices: [],
+			errors: [],
+		});
+	});
+
 	it("opens a data removal review only when consent is needed", async () => {
 		const operationId = newOperationId();
 		const reviews: Parameters<AppDataRemovalPresentation["confirm"]>[0]["display"][] = [];
@@ -252,19 +427,22 @@ describe("native Pi authoring", () => {
 		});
 		const { host, roots } = value;
 		const { session } = host.runtime;
-		const notifications = await observeTui(session, value.ui, (_title, choices, options) => {
-			dialogChoices.push({ choices, kind: options?.blockedKind });
-			const closed = Promise.withResolvers<string>();
-			assert.ok(options?.signal);
-			options.signal.addEventListener(
-				"abort",
-				() => {
-					closed.resolve("dialog dismissed");
-				},
-				{ once: true },
-			);
-			return closed.promise;
-		});
+		const select = vi
+			.fn<ExtensionUIContext["select"]>((_title, choices, options) => {
+				dialogChoices.push({ choices, kind: options?.blockedKind });
+				const closed = Promise.withResolvers<string>();
+				assert.ok(options?.signal);
+				options.signal.addEventListener(
+					"abort",
+					() => {
+						closed.resolve("dialog dismissed");
+					},
+					{ once: true },
+				);
+				return closed.promise;
+			})
+			.mockImplementationOnce((_heading, rows) => Promise.resolve(rows[0]));
+		const notifications = await observeTui(session, value.ui, select);
 		const { binding, draft, version } = await publishForInspection(host);
 		const root = lastRoot(roots);
 		const evidence = appDataEvidence(root, binding.artefactId);
@@ -280,7 +458,7 @@ describe("native Pi authoring", () => {
 		await session.prompt(removalCommand({ ...binding, generation: draft.generation }, operationId));
 		expect(evidence.read()).toBe(before.state);
 		expect({ reviews, dialogChoices }).toStrictEqual({ reviews: [], dialogChoices: [] });
-		await session.prompt(removalCommand(binding));
+		await session.prompt("/artefacts data-remove");
 		const next = await seedInspectionData(root, binding);
 		const secondId = newOperationId();
 		const recreated = evidence.read();
@@ -308,13 +486,14 @@ describe("native Pi authoring", () => {
 			reviews: [operationId, secondId].map((id) => ({
 				operationId: id,
 				title: version.title,
+				documentCount: 1,
+				publishedAt: `${version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
 				selection: { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
 			})),
 			notifications: [
-				{ message: "Application data: missing; nothing removed", type: "info" },
+				{ message: "Local tracker · v1\nNo local data to remove.", type: "info" },
 				{
-					message:
-						"Use /artefacts data-remove <JSON object with bindingId, expectedBindingGeneration, ref {artefactId, version}, and optional operationId>.",
+					message: "Use /artefacts data-remove to choose an artefact on this branch.",
 					type: "error",
 				},
 				{ message: "Application data is not authorised for the exact version and binding", type: "error" },
@@ -493,7 +672,7 @@ describe("native Pi authoring", () => {
 				errors: host.errors,
 				state: evidence.read(),
 			}).toStrictEqual({
-				notices: [{ message: "Application data removal review expired; nothing removed.", type: "info" }],
+				notices: [{ message: "Local tracker · v1\nReview expired. No data removed.", type: "info" }],
 				replacement: [],
 				diagnostics: [failure, opener],
 				errors: [],
@@ -628,7 +807,7 @@ describe("native Pi authoring", () => {
 		{
 			outcome: "expired",
 			finish: () => "expired" as const,
-			expectedNotices: [{ message: "Application data removal review expired; nothing removed.", type: "info" }],
+			expectedNotices: [{ message: "Local tracker · v1\nReview expired. No data removed.", type: "info" }],
 		},
 		{
 			outcome: "failed",
