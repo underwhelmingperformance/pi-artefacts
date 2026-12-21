@@ -387,6 +387,38 @@ describe("node inert preview", () => {
 		}
 	});
 
+	it("accepts only one binary flag per published section for a custom view", async () => {
+		const snapshot = publishedPreviewFixture("<details></details><details open></details><script></script>");
+		const renders: (readonly boolean[] | undefined)[] = [];
+		const preview = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			renderExport: (_format, _html, _signal, sections) => {
+				renders.push(sections);
+				return Promise.resolve(new Uint8Array());
+			},
+		});
+		try {
+			const endpoint = new URL("export/render", preview.url);
+			const send = async (body: string) => {
+				const response = await fetch(endpoint, {
+					method: "POST",
+					headers: { Origin: endpoint.origin, "X-Artefact-Export": "png" },
+					body: new TextEncoder().encode(body),
+				});
+				return response.status;
+			};
+			const denied = [await send("0"), await send("010"), await send("0x"), await send("0\n")];
+			const accepted = await send("10");
+			expect({ denied, accepted, renders }).toStrictEqual({
+				denied: [404, 404, 404, 404],
+				accepted: 200,
+				renders: [[true, false]],
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("accepts a single same-origin export and waits for cancellation when the viewer closes", async () => {
 		const snapshot = publishedPreviewFixture("<p>Published</p>");
 		const entered = Promise.withResolvers<void>();

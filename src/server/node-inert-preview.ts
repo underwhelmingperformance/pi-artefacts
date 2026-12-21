@@ -204,8 +204,8 @@ function viewerListener(render: RenderExport | undefined, open?: OpenFollowing) 
 			? { listen }
 			: {
 					listen,
-					renderedExport: (path: string, origin: string, html: string) => {
-						state.export = { path, handle: viewerExport(origin, html, render) };
+					renderedExport: (path: string, origin: string, html: string, sectionCount: number) => {
+						state.export = { path, handle: viewerExport(origin, html, sectionCount, render) };
 					},
 				};
 	if (open === undefined) {

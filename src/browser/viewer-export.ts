@@ -1,12 +1,67 @@
 import { data, element, preventRepeatedActivation } from "./viewer-dom.ts";
 
-export function mountExport() {
+interface SectionFrame {
+	readonly addEventListener: HTMLIFrameElement["addEventListener"];
+	readonly dataset: Readonly<DOMStringMap>;
+	readonly contentWindow: Readonly<Pick<Window, "postMessage">> | null;
+}
+
+async function sectionState(frame: SectionFrame, version: string, count: number, request: Readonly<AbortSignal>) {
+	const signal = AbortSignal.any([request, AbortSignal.timeout(30_000)]);
+	const channel = new MessageChannel();
+	const result = Promise.withResolvers<unknown>();
+	const abort = () => {
+		result.reject(new DOMException("Preview interrupted", "AbortError"));
+	};
+	signal.addEventListener("abort", abort, { once: true });
+	try {
+		channel.port1.addEventListener(
+			"message",
+			(event) => {
+				result.resolve(event.data);
+			},
+			{ once: true },
+		);
+		channel.port1.start();
+		const requestState = () => {
+			frame.contentWindow?.postMessage(`export-sections:${version}`, "*", [channel.port2]);
+		};
+		if (Object.hasOwn(frame.dataset, "loaded")) {
+			requestState();
+		} else {
+			frame.addEventListener("load", requestState, { once: true, signal });
+		}
+		const flags = await result.promise;
+		if (typeof flags !== "string" || flags.length !== count || /[^01]/u.test(flags)) {
+			throw new TypeError("Invalid preview sections");
+		}
+		return flags;
+	} finally {
+		channel.port1.close();
+		signal.removeEventListener("abort", abort);
+	}
+}
+
+function mountExport() {
 	const view = document.querySelector("#render-export");
 	if (!(view instanceof HTMLElement)) {
 		return;
 	}
 	const endpoint = data(view, "endpoint");
 	const file = data(view, "file");
+	const count = Number(data(view, "sections"));
+	const version = data(view, "version");
+	const expand = document.querySelector<HTMLInputElement>("#expand-sections");
+	const sections = (signal: Readonly<AbortSignal>) => {
+		if (expand?.checked === true) {
+			return "1".repeat(count);
+		}
+		const frame = document.querySelector<HTMLIFrameElement>("#rendition-viewport iframe[src]");
+		if (count === 0 || !frame) {
+			return "";
+		}
+		return sectionState(frame, version, count, signal);
+	};
 	const status = element("#export-status", HTMLElement);
 	const cancel = element("#cancel-export", HTMLButtonElement);
 	const controls = {
@@ -29,6 +84,7 @@ export function mountExport() {
 		try {
 			const response = await fetch(endpoint, {
 				method: "POST",
+				body: new TextEncoder().encode(await sections(signal)),
 				headers: { "X-Artefact-Export": format },
 				signal,
 				credentials: "omit",
@@ -84,3 +140,5 @@ export function mountExport() {
 	window.addEventListener("pagehide", () => state.active?.abort());
 	view.hidden = false;
 }
+
+mountExport();

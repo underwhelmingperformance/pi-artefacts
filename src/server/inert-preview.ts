@@ -12,6 +12,7 @@ import { followingView } from "#following-view-script";
 import { pageDataView } from "#page-data-view-script";
 import { reviewStylesheet as commentStylesheet } from "#review-stylesheet";
 import { reviewScript } from "#viewer-comments-script";
+import { exportView } from "#viewer-export-script";
 import { sourceViewScript } from "#viewer-script";
 
 import { parseVersionRef } from "../api/identifiers.ts";
@@ -23,6 +24,7 @@ import { createPngDecoder } from "../export/png.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import {
+	STATIC_POLICY,
 	StaticHtmlError,
 	staticHtmlOmissions,
 	transformReviewRendition,
@@ -123,7 +125,7 @@ type InertPreviewDependencies = PreviewReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
 	readonly registerOpen?: (path: string, origin: string) => void;
-	readonly renderedExport?: (path: string, origin: string, html: string) => void;
+	readonly renderedExport?: (path: string, origin: string, html: string, sectionCount: number) => void;
 	readonly pageData?: (path: string, origin: string) => void;
 } & (
 		| {
@@ -223,6 +225,7 @@ const sourceStyleHash = createHash("sha256").update(sourceViewStylesheet).digest
 const followingBridgeHash = createHash("sha256").update(followingBridge).digest("base64");
 const pageDataViewHash = createHash("sha256").update(pageDataView).digest("base64");
 const followingViewHash = createHash("sha256").update(followingView).digest("base64");
+const exportViewHash = createHash("sha256").update(exportView).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
 const limitedRenditionStyle = ":where(pre,table){overflow:auto}:where(table:not([hidden])){display:block}";
 const reviewStylesheet = `${sourceViewStylesheet}\n${commentStylesheet}\n${viewerElementPickerStylesheet}`;
@@ -307,6 +310,7 @@ type InertRendition =
 	| {
 			readonly kind: "available";
 			readonly html: string;
+			readonly sectionCount: number;
 			readonly content: ReviewContent;
 			readonly omissions: readonly string[];
 	  }
@@ -339,7 +343,13 @@ async function prepareRendition(
 			mode === "review"
 				? await transformReviewRendition(publication)
 				: { document: await transformStaticHtml(publication) };
-		return { kind: "available", html: document.html, content, omissions: staticHtmlOmissions(document) };
+		return {
+			kind: "available",
+			html: document.html,
+			sectionCount: document.sectionCount,
+			content,
+			omissions: staticHtmlOmissions(document),
+		};
 	} catch (error) {
 		if (!(error instanceof StaticHtmlError)) {
 			throw error;
@@ -459,11 +469,17 @@ function exportControl(
 	interactivePath: string | undefined,
 ): string {
 	const { version } = ref;
+	const sectionCount = download.kind === "available" ? download.sectionCount : 0;
+	const sections =
+		sectionCount === 0
+			? ""
+			: `<label><input type="checkbox" id="expand-sections" autocomplete="off"> Expand all sections in PNG and PDF</label>`;
 	const formats =
 		renderPath === undefined
 			? ""
-			: `<div id="render-export" hidden data-endpoint="${renderPath}" data-file="${ref.artefactId}-v${version}">
+			: `<div id="render-export" hidden data-endpoint="${renderPath}" data-file="${ref.artefactId}-v${version}" data-sections="${sectionCount}" data-version="${version}">
 <p id="render-export-help">Download the static document for version ${version} as an image or a PDF. Pi uses local Chromium to render the file.</p>
+${sections}
 <button type="button" id="export-png" aria-describedby="render-export-help">Download PNG</button>
 <button type="button" id="export-pdf" aria-describedby="render-export-help">Download PDF</button>
 <button type="button" id="cancel-export" hidden>Cancel export</button>
@@ -776,26 +792,29 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			notice,
 			exportHtml,
 		} = await interactiveFrame(dependencies, shell.origin, capability, publication, own);
+		const renderPath = dependencies.renderedExport === undefined ? undefined : `/p/${capability}/export/render`;
+		const exportSections = renderPath !== undefined && download.kind === "available" && download.sectionCount > 0;
 		if (rendition.kind === "available") {
 			const policy = renditionPolicy(shell.origin);
-			const response =
+			const html =
 				navigation === undefined
-					? previewResponse(
-							200,
-							rendition.html.replace("<style>", `<style>${limitedRenditionStyle}`),
-							`${policy} sandbox;`,
-						)
+					? rendition.html.replace("<style>", `<style>${limitedRenditionStyle}`)
+					: rendition.html;
+			const outline = navigation === undefined ? "" : `<style>${renditionReviewOutline}</style>`;
+			const navigationAttribute = navigation === undefined ? "" : ` data-navigation="${navigation}"`;
+			const response =
+				navigation === undefined && !exportSections
+					? previewResponse(200, html, `${policy} sandbox;`)
 					: previewResponse(
 							200,
-							`${rendition.html.slice(0, -"</body></html>".length)}<style>${renditionReviewOutline}</style><script data-navigation="${navigation}" data-version="${ref.version}">${renditionReviewBridge}</script></body></html>`,
+							`${html.replace(STATIC_POLICY, "").slice(0, -"</body></html>".length)}${outline}<script${navigationAttribute} data-version="${ref.version}">${renditionReviewBridge}</script></body></html>`,
 							`${policy} script-src 'sha256-${renditionReviewBridgeHash}'; sandbox allow-scripts;`,
 						);
 			documents.set(renditionPath, () => response);
 		}
-		const renderPath = dependencies.renderedExport === undefined ? undefined : `/p/${capability}/export/render`;
 		if (download.kind === "available") {
 			if (renderPath !== undefined) {
-				dependencies.renderedExport?.(renderPath, shell.origin, download.html);
+				dependencies.renderedExport?.(renderPath, shell.origin, download.html, download.sectionCount);
 			}
 			documents.set(exportPath, () => htmlAttachment(ref, download.html, "static"));
 		}
@@ -809,7 +828,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: `<template id="rendition-targets">${pickerInventory(targets)}</template><p id="element-picker-status" role="status" aria-label="Element picker"></p>`;
 		const renditionMarkup =
 			rendition.kind === "available"
-				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}"${pickerData} hidden><div id="rendition-viewport"></div>${pickerMarkup}</section>`
+				? `<section id="rendition-panel" aria-label="Limited source-derived preview" data-url="${renditionPath}"${pickerData}${exportSections ? " data-export-sections" : ""} hidden><div id="rendition-viewport"></div>${pickerMarkup}</section>`
 				: `<p role="status">Limited source-derived preview unavailable (${escapeSource(rendition.error.code)}); exact source remains available.</p>`;
 		const previousSourceControl =
 			previous === undefined
@@ -857,6 +876,9 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 ${exportControl(ref, exportPath, download, renderPath, exportHtml === undefined ? undefined : interactivePath)}
 </header>`;
 		const stylesheet = comments === undefined ? sourceViewStylesheet : reviewStylesheet;
+		const exportEnabled = exportHtml !== undefined || renderPath !== undefined;
+		const exportScript = exportEnabled ? `<script>${exportView}</script>` : "";
+		const exportPolicy = exportEnabled ? ` 'sha256-${exportViewHash}'` : "";
 		const dataScript = pageData === undefined ? "" : `<script>${pageDataView}</script>`;
 		const dataPolicy = pageData === undefined ? "" : ` 'sha256-${pageDataViewHash}'`;
 		const followScript = follow === undefined ? "" : `<script>${followingView}</script>`;
@@ -889,8 +911,8 @@ ${commentsMarkup}
 </section>
 ${renditionMarkup}
 </div>
-${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script>${followScript}${dataScript}</body></html>`,
-					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}${dataPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self';${images} frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script>${followScript}${dataScript}${exportScript}</body></html>`,
+					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}${dataPolicy}${exportPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self';${images} frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 				return { ...page, headers: { ...page.headers, "Cross-Origin-Opener-Policy": "same-origin" } };
 			});

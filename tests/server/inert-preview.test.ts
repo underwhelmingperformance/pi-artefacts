@@ -123,6 +123,37 @@ describe(startInertPreview, () => {
 		expect(sockets.request(0, url)).toStrictEqual(previewResponse(404, "Not found"));
 	});
 
+	it("permits the section bridge only in the sandboxed preview", async () => {
+		const snapshot = publishedPreviewFixture("<details>First</details><script>document.body.remove()</script>");
+		const expected = await transformStaticHtml(snapshot);
+		const sockets = listeners();
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			renderedExport: () => {},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		try {
+			const rendition = sockets.request(0, preview.url.replace("/viewer", "/rendition"));
+			const attachment = sockets.request(0, preview.url.replace("/viewer", "/export/static.html"));
+			const scripts = elements(rendition.body, ["script"]);
+			const [bridge] = scripts;
+			assert.ok(bridge);
+			const hash = createHash("sha256").update(bridge.text).digest("base64");
+			expect({
+				scripts: scripts.map((script) => script.attributes),
+				policy: rendition.headers["Content-Security-Policy"],
+				attachment: attachment.body,
+			}).toStrictEqual({
+				scripts: [{ "data-version": "1" }],
+				policy: `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:41000; script-src 'sha256-${hash}'; sandbox allow-scripts;`,
+				attachment: expected.html,
+			});
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("keeps review exports on the detached opening publication without reopening storage", async () => {
 		const snapshot = publishedPreviewFixture("<p>Opening source</p>");
 		const expected = await transformStaticHtml(snapshot);

@@ -35,6 +35,7 @@ export interface StaticHtmlDocument {
 	readonly format: "html";
 	readonly mode: "static";
 	readonly capture: "source-derived";
+	readonly sectionCount: number;
 	readonly html: string;
 	readonly bytes: number;
 	readonly source: {

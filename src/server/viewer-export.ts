@@ -5,18 +5,19 @@ import type { NodeApprovalExchange } from "./node-local-approval.ts";
 import { ExportSizeError } from "./render-export.ts";
 import type { RenderExport } from "./render-export.ts";
 
-export function viewerExport(origin: string, html: string, render: RenderExport) {
+export function viewerExport(origin: string, html: string, sectionCount: number, render: RenderExport) {
 	const headers = {
 		host: new URL(origin).host,
 		origin,
-		"content-length": "0",
+		"content-encoding": undefined,
 		"transfer-encoding": undefined,
 		expect: undefined,
 	};
 	let busy = false;
-	return async ({ method, rawHeaders, disconnected, respond }: NodeApprovalExchange) => {
+	return async ({ method, rawHeaders, readBody, disconnected, respond }: NodeApprovalExchange) => {
+		const length = headersMatch(rawHeaders, { "content-length": "0" }) ? 0 : sectionCount;
 		const format = (["png", "pdf"] as const).find((value) =>
-			headersMatch(rawHeaders, { ...headers, "x-artefact-export": value }),
+			headersMatch(rawHeaders, { ...headers, "content-length": String(length), "x-artefact-export": value }),
 		);
 		if (method !== "POST" || format === undefined || disconnected.aborted) {
 			await respond(previewResponse(404, "Not found"));
@@ -28,7 +29,13 @@ export function viewerExport(origin: string, html: string, render: RenderExport)
 		}
 		busy = true;
 		try {
-			const bytes = await render(format, html, disconnected);
+			const flags = length === 0 ? "" : await readBody(length);
+			if (flags.length !== length || /[^01]/u.test(flags)) {
+				await respond(previewResponse(404, "Not found"));
+				return;
+			}
+			const sections = length === 0 ? undefined : Array.from(flags, (flag) => flag === "1");
+			const bytes = await render(format, html, disconnected, sections);
 			if (!disconnected.aborted) {
 				const response = previewResponse(200, "", undefined, format === "png" ? "image/png" : "application/pdf");
 				await respond({ ...response, body: bytes });

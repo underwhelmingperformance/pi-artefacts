@@ -1,5 +1,10 @@
 export interface RenderExport {
-	(format: "png" | "pdf", html: string, signal: Readonly<AbortSignal>): Promise<Uint8Array>;
+	(
+		format: "png" | "pdf",
+		html: string,
+		signal: Readonly<AbortSignal>,
+		sections?: readonly boolean[],
+	): Promise<Uint8Array>;
 	readonly close?: () => Promise<void>;
 }
 

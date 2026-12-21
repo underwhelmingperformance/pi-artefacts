@@ -1,6 +1,5 @@
 import { mountInteractiveView } from "./interactive-view.ts";
 import { data, element } from "./viewer-dom.ts";
-import { mountExport } from "./viewer-export.ts";
 
 interface TextAnchor {
 	readonly textOffset: number;
@@ -52,17 +51,16 @@ function isUnmodifiedPrimaryClick(event: Pick<MouseEvent, "button" | "altKey" | 
 	return event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
 }
 
-function mountFrame(mode: "review" | "static") {
+function mountFrame(mode: "bridge" | "static") {
 	const frame = document.createElement("iframe");
 	frame.title = "Limited source-derived preview";
-	frame.setAttribute("sandbox", mode === "review" ? "allow-scripts" : "");
+	frame.setAttribute("sandbox", mode === "bridge" ? "allow-scripts" : "");
 	frame.referrerPolicy = "no-referrer";
 	element("#rendition-viewport", HTMLElement).append(frame);
 	return frame;
 }
 
 export function showSource() {
-	mountExport();
 	const source = element("#source", HTMLElement);
 	const title = element("#selected-file", HTMLElement);
 	const notice = element("#selection-status", HTMLElement);
@@ -123,7 +121,7 @@ export function showSource() {
 	let modeChoice = 0;
 
 	// The review picker attaches to the frame even when the page opens in Exact source.
-	let frame = renditionPanel?.dataset["navigation"] === undefined ? undefined : mountFrame("review");
+	let frame = renditionPanel?.dataset["navigation"] === undefined ? undefined : mountFrame("bridge");
 
 	function showMode(next: Mode) {
 		if (!renditionPanel || next === mode) {
@@ -131,8 +129,17 @@ export function showSource() {
 		}
 		if (next === "rendition") {
 			remember();
-			frame ??= mountFrame("static");
+			frame ??= mountFrame(renditionPanel.dataset["exportSections"] === undefined ? "static" : "bridge");
 			if (!frame.hasAttribute("src")) {
+				frame.addEventListener(
+					"load",
+					(event) => {
+						if (event.currentTarget instanceof HTMLIFrameElement) {
+							event.currentTarget.dataset["loaded"] = "";
+						}
+					},
+					{ once: true },
+				);
 				frame.src = data(renditionPanel, "url");
 			}
 		}

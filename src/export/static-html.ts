@@ -111,7 +111,7 @@ const STATIC_STYLE = [
 const REVIEW_STYLE =
 	":root{color-scheme:light dark}body{font:medium/1.6 system-ui,sans-serif;overflow-wrap:anywhere;max-width:72em;margin:auto;padding:1.5em min(1.5em,3%)}img{max-width:100%}figure{margin-inline:0}table{display:block;border-collapse:collapse;overflow:auto;overflow-wrap:normal}th,td{border:1px solid;padding:.4rem min(.7rem,2vw)}pre{overflow:auto;padding:1rem min(1rem,2%);background:#8882}blockquote{border-inline-start:3px solid;padding-inline-start:1rem}aside{border:1px solid;padding:1rem;margin-block:1rem}";
 const QUOTE_STYLE = "mark[data-original-quote]{background-color:Highlight;color:HighlightText;scroll-margin:2rem}";
-const STATIC_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">`;
+export const STATIC_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">`;
 const SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${STATIC_POLICY}<title></title><style>${STATIC_STYLE}</style></head><body></body></html>`;
 
 type Element = DefaultTreeAdapterTypes.Element;
@@ -144,6 +144,15 @@ function localPath(sourceUrl: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+function inMeterFallback(element: ReadonlyDeep<Element>): boolean {
+	for (let parent = element.parentNode; parent !== null && "tagName" in parent; parent = parent.parentNode) {
+		if (parent.tagName === "meter") {
+			return true;
+		}
+	}
+	return false;
 }
 
 function isHtmlListInteger(value: string): boolean {
@@ -471,6 +480,7 @@ async function transform(
 		}
 		return attrs;
 	}
+	let sectionCount = 0;
 	const pending: { node: Node; parent: number }[] = [{ node: input, parent: content }];
 	while (pending.length > 0) {
 		const { node, parent } = pending.pop()!;
@@ -571,6 +581,9 @@ async function transform(
 				if (name === "ol" && node.attrs.some((entry) => entry.name === "reversed")) {
 					attrs.push({ name: "reversed", value: "" });
 				}
+				if (name === "details" && !inMeterFallback(node)) {
+					sectionCount++;
+				}
 				if (name === "details" && node.attrs.some((entry) => entry.name === "open")) {
 					attrs.push({ name: "open", value: "" });
 				}
@@ -670,6 +683,7 @@ async function transform(
 			format: "html",
 			mode: "static",
 			capture: "source-derived",
+			sectionCount,
 			html: document,
 			bytes,
 			source: identity,

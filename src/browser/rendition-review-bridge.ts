@@ -858,9 +858,29 @@ function listen(route: FrameRoute) {
 		}
 	});
 }
+
+function listenForSections(version: string) {
+	addEventListener("message", (event) => {
+		const [reply] = event.ports;
+		if (
+			event.source !== parent ||
+			event.origin !== location.origin ||
+			event.data !== `export-sections:${version}` ||
+			!reply
+		) {
+			return;
+		}
+		const sections = document.querySelectorAll<HTMLDetailsElement>("body > article details:not(meter details)");
+		reply.postMessage(Array.from(sections, (section) => (section.open ? "1" : "0")).join(""), []);
+	});
+}
+
 if (!Object.is(parent, globalThis) && document.currentScript) {
 	const { navigation, version } = document.currentScript.dataset;
-	if (navigation !== undefined && version !== undefined) {
-		listen({ navigation, version });
+	if (version !== undefined) {
+		listenForSections(version);
+		if (navigation !== undefined) {
+			listen({ navigation, version });
+		}
 	}
 }

@@ -66,6 +66,7 @@ export async function buildShellAssets(): Promise<void> {
 		buildShellScript({ entry: "rendition-review-bridge", exportName: "renditionReviewBridge" }),
 		buildShellScript({ entry: "viewer", exportName: "sourceViewScript" }),
 		buildShellScript({ entry: "viewer-comments", exportName: "reviewScript" }),
+		buildShellScript({ entry: "viewer-export", exportName: "exportView" }),
 	]);
 }
 

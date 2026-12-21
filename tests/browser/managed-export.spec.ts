@@ -1,11 +1,13 @@
-import { mkdtempDisposable, readdir } from "node:fs/promises";
+import { mkdtempDisposable, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 
+import { newOperationId } from "../../src/api/identifiers.ts";
 import { transformStaticHtml } from "../../src/export/static-html.ts";
+import { startNodeInertPreview, startNodeReviewableInertPreview } from "../../src/server/node-inert-preview.ts";
 import { nodeRenderExport } from "../../src/server/node-render-export.ts";
 import { ExportSizeError } from "../../src/server/render-export.ts";
 import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
@@ -143,6 +145,98 @@ for (const [state, attribute, visible, pages] of [
 			visible: await hasRedPixel(page, png),
 			pages: pdf.toString("latin1").match(/\/Type \/Page\b/gu),
 		}).toStrictEqual({ visible, pages });
+	});
+}
+
+test("A download waits for the preview to finish loading its sections", async ({ page }) => {
+	const snapshot = publishedPreviewFixture("<details open>One</details><details>Two</details>");
+	const renders: (readonly boolean[] | undefined)[] = [];
+	const viewer = await startNodeInertPreview(snapshot.version.ref, {
+		readPublished: () => Promise.resolve(snapshot),
+		renderExport: (_format, _html, _signal, sections) => {
+			renders.push(sections);
+			return Promise.resolve(new Uint8Array([1]));
+		},
+	});
+	const release = Promise.withResolvers<void>();
+	try {
+		await page.route("**/rendition", async (route) => {
+			await release.promise;
+			await route.continue();
+		});
+		await page.goto(`${viewer.url}#source`);
+		await page.getByRole("button", { name: "Limited source-derived preview" }).click();
+		await page.getByText("Export", { exact: true }).click();
+		const pending = page.waitForEvent("download");
+		await page.getByRole("button", { name: "Download PNG" }).click();
+		await expect(page.getByRole("button", { name: "Cancel export" })).toBeVisible();
+		release.resolve();
+		await pending;
+		expect(renders).toStrictEqual([[true, false]]);
+	} finally {
+		release.resolve();
+		await viewer.close();
+	}
+});
+
+for (const review of [true, false]) {
+	test(`PNG and PDF use the reader’s sections ${review ? "with" : "without"} review`, async ({ page }) => {
+		const snapshot = publishedPreviewFixture(`<meter><details>Fallback</details></meter>
+			<details open><summary>First</summary>
+			<div style="height:2200px;background:red">First panel</div></details>
+			<details><summary>Next</summary><div style="height:1200px">Next panel</div></details>
+			<script>document.body.replaceChildren()</script>`);
+		const reader = { readPublished: () => Promise.resolve(snapshot), renderExport: render };
+		const viewer = review
+			? await startNodeReviewableInertPreview(snapshot.version.ref, reader, {
+					monotonicNow: () => 0,
+					scheduleExpiry: () => () => {},
+					newOperationId,
+					run: () => Promise.reject(new Error("Unexpected private access")),
+				})
+			: await startNodeInertPreview(snapshot.version.ref, reader);
+		try {
+			const imagePage = await page.context().newPage();
+			await page.goto(viewer.url);
+			const preview = page.frameLocator("#rendition-viewport iframe");
+			const toggle = async (label: string) => {
+				const summary = preview.getByText(label, { exact: true });
+				await summary.hover();
+				await expect(preview.locator("summary:hover")).toHaveText(label);
+				await summary.click();
+			};
+			const firstPanel = preview.getByText("First panel");
+			const nextPanel = preview.getByText("Next panel");
+			await toggle("First");
+			await expect(firstPanel).toBeHidden();
+			await toggle("Next");
+			await expect(nextPanel).toBeVisible();
+			await page.getByText("Export", { exact: true }).click();
+			const download = async (format: "PNG" | "PDF") => {
+				const pending = page.waitForEvent("download");
+				await page.getByRole("button", { name: `Download ${format}` }).click();
+				const file = await pending;
+				return readFile(await file.path());
+			};
+			const inspect = async () => {
+				const png = await download("PNG");
+				const pdf = await download("PDF");
+				return {
+					first: await hasRedPixel(imagePage, png),
+					pages: pdf.toString("latin1").match(/\/Type \/Page\b/gu),
+				};
+			};
+			expect(await inspect()).toStrictEqual({ first: false, pages: ["/Type /Page", "/Type /Page"] });
+			await page.getByRole("checkbox", { name: "Expand all sections in PNG and PDF" }).check();
+			expect(await inspect()).toStrictEqual({
+				first: true,
+				pages: ["/Type /Page", "/Type /Page", "/Type /Page", "/Type /Page"],
+			});
+			await expect(firstPanel).toBeHidden();
+			await expect(nextPanel).toBeVisible();
+		} finally {
+			await viewer.close();
+		}
 	});
 }
 

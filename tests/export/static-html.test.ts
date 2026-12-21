@@ -116,6 +116,18 @@ describe("source-derived static HTML", () => {
 		});
 	});
 
+	it("excludes meter fallback from the sections in both renditions", async () => {
+		const input = snapshot("<meter><span><details>A</details></span></meter><details>B</details>");
+		const copy = await transformStaticHtml(input);
+		const review = await transformReviewRendition(input);
+		expect({
+			counts: [copy.sectionCount, review.document.sectionCount],
+			fallback: elements(copy.html)
+				.filter((node) => node.tagName === "meter")
+				.map((node) => text(node)),
+		}).toStrictEqual({ counts: [1, 1], fallback: ["A"] });
+	});
+
 	it("preserves native meters without event handlers or form links", async () => {
 		const input =
 			snapshot(`<meter id="q2" aria-label="Q2 volume" form="report" onclick="alert(1)" min="-2" max="10" value="7.5"
@@ -177,6 +189,7 @@ describe("source-derived static HTML", () => {
 			format: "html",
 			mode: "static",
 			capture: "source-derived",
+			sectionCount: 0,
 			html: undefined,
 			bytes: undefined,
 			source: { ref: input.version.ref, sha256: input.version.sha256, libraryBundleId: input.version.libraryBundleId },
