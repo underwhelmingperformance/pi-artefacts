@@ -3,15 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
 import { parseIdentifier } from "../api/identifiers.ts";
-import type {
-	AnnotationId,
-	BatchId,
-	Generation,
-	OperationId,
-	ReplyId,
-	ReplyReceipt,
-	VersionRef,
-} from "../api/types.ts";
+import type { AnnotationId, BatchId, OperationId, ReplyId, ReplyReceipt, VersionRef } from "../api/types.ts";
 import {
 	consumeExactReviewDraft,
 	decodeExactReviewDraft,
@@ -29,15 +21,23 @@ import type { FeedbackRecord, FeedbackSelection } from "../domain/feedback.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { referenceRef, referenceText, sameReference } from "../domain/retained-reference.ts";
 import {
+	checkReviewAppend,
+	checkReviewRevision,
+	editDigests,
+	prepareReviewRevision,
+	prepareReviewSubmission,
+	replayReviewRevision,
+	revisionPredecessor,
+} from "../domain/review-change.ts";
+import type { ReviewRevision, SavedDraftSubmission } from "../domain/review-change.ts";
+import {
 	decodeReviewCommit,
 	decodeReviewRevisionReceipt,
 	decodeReviewSubmissionReceipt,
 	decodeStoredReviewCommit,
 	REVIEW_RECORD_MAXIMUM_BYTES,
-	ReviewConflictError,
 	reviewDigest,
 	reviewHash,
-	reviewPlainComment,
 } from "../domain/review-journal.ts";
 import type {
 	ReviewCommit,
@@ -55,27 +55,6 @@ import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import { errorCause } from "./errors.ts";
 
 export const REVIEW_DRAFT_SCOPE_BATCH = 100;
-
-export interface SavedDraftSubmission {
-	readonly scope: string;
-	readonly revision: number;
-}
-
-export interface ReviewChange {
-	readonly scopeId: string;
-	readonly next: ReviewCommit;
-	readonly savedDraft?: SavedDraftSubmission;
-}
-
-export type ReviewRevision = {
-	readonly scopeId: string;
-	readonly ref: VersionRef;
-	readonly bindingGeneration: Generation;
-	readonly expectedRevision: number;
-	readonly operationId: OperationId;
-	readonly digest: string;
-	readonly annotationId: AnnotationId;
-} & ({ readonly action: "edit"; readonly userComment: string } | { readonly action: "delete" });
 
 export interface ReviewSubmissionRequest {
 	readonly before?: number;
@@ -282,14 +261,6 @@ function checkedRevision(original: Original, id: string, record: unknown): Revie
 	return receipt;
 }
 
-function editDigests(value: ReviewCommit, operationId: OperationId, userComment: string) {
-	const { anchor, submissionPoint } = value.submitted;
-	return {
-		targetDigest: reviewDigest([anchor, submissionPoint]),
-		commentDigest: reviewDigest([operationId, userComment]),
-	};
-}
-
 function annotationContent(value: ReviewCommit, receiptBytes: number, userComment: string): string {
 	const { anchor, submissionPoint } = value.submitted;
 	const content = JSON.stringify({ anchor, submissionPoint, userComment });
@@ -346,29 +317,6 @@ function entry(scopeId: string, row: Row): ReviewCommitEntry {
 		throw new StorageRecordError(scopeId, new InputValidationError("Missing annotation"));
 	}
 	return { id, value, ...(feedback && { feedback }) };
-}
-
-function checkRevision(input: ReviewRevision): void {
-	if (
-		!Number.isSafeInteger(input.expectedRevision) ||
-		input.expectedRevision < 0 ||
-		input.expectedRevision >= Number.MAX_SAFE_INTEGER ||
-		!parseIdentifier("annotation", input.annotationId).ok ||
-		!parseIdentifier("generation", input.bindingGeneration).ok ||
-		!parseIdentifier("operation", input.operationId).ok
-	) {
-		throw new InputValidationError("Invalid annotation revision");
-	}
-	reviewHash(input.scopeId);
-	reviewHash(input.digest);
-	referenceRef(input.ref);
-	if (input.action === "edit") {
-		reviewPlainComment(input.userComment);
-		return;
-	}
-	if (input.action !== "delete" || "userComment" in input) {
-		throw new InputValidationError("Invalid annotation deletion");
-	}
 }
 
 function journalPosition(scopeId: string, row: Row): ReviewJournalPosition {
@@ -754,73 +702,35 @@ export class SqliteReviews {
 	}
 
 	revise(input: ReviewRevision): ReviewOperation {
-		checkRevision(input);
-		const { scopeId, operationId, ref, expectedRevision, action, annotationId, digest, bindingGeneration } = input;
-		const operation = { operationId, revision: expectedRevision + 1, action, digest, annotationId };
+		checkReviewRevision(input);
+		const { scopeId, operationId, annotationId } = input;
 		const existing = this.#operation(scopeId, operationId);
 		if (existing) {
-			if (
-				!isDeepStrictEqual(existing.operation, operation) ||
-				existing.bindingGeneration !== bindingGeneration ||
-				!sameReference(existing.ref, ref) ||
-				(input.action === "edit" &&
-					(!("edit" in existing) || existing.edit.commentDigest !== reviewDigest([operationId, input.userComment])))
-			) {
-				throw new ReviewConflictError("operation");
-			}
-			return existing.operation;
+			return replayReviewRevision(input, existing);
 		}
-		const head = this.#position(scopeId);
-		if (!head || head.revision !== expectedRevision) {
-			throw new ReviewConflictError("revision");
-		}
-		const current = this.#current(scopeId, annotationId);
-		if (!current?.value || current.feedback) {
-			throw new ReviewConflictError("revision");
-		}
-		if (!sameReference(ref, current.receipt.ref)) {
-			throw new ReviewConflictError("authority");
-		}
-		const { value, id } = current;
-		const receipt = decodeReviewRevisionReceipt(
-			{
-				schemaVersion: 1,
-				scope: scopeId,
-				operation,
-				ref,
-				bindingGeneration,
-				previous: head.id,
-				...(input.action === "edit" ? { edit: editDigests(value, operationId, input.userComment) } : {}),
-			},
-			scopeId,
-		);
-		const content =
-			input.action === "edit" ? annotationContent(value, current.receiptBytes, input.userComment) : undefined;
+		const previous = revisionPredecessor(input, this.#position(scopeId));
+		const { target, receipt } = prepareReviewRevision(input, previous, this.#current(scopeId, annotationId));
+		const { id, value, receiptBytes } = target;
+		const content = input.action === "edit" ? annotationContent(value, receiptBytes, input.userComment) : undefined;
 		this.#database
 			.prepare("INSERT INTO review_commit(id, record) VALUES (?, ?)")
-			.run(revisionId(current, receipt), JSON.stringify(receipt));
+			.run(revisionId(target, receipt), JSON.stringify(receipt));
 		if (content === undefined) {
 			this.#database.prepare("DELETE FROM review_placement WHERE source_commit = ?").run(id);
 			this.#database.prepare("DELETE FROM review_annotation WHERE commit_id = ?").run(id);
-			return operation;
+			return receipt.operation;
 		}
 		this.#database.prepare("UPDATE review_annotation SET content = ? WHERE commit_id = ?").run(content, id);
-		return operation;
+		return receipt.operation;
 	}
 
 	append(scopeId: string, next: ReviewCommit, savedDraft?: SavedDraftSubmission): ReviewOperation {
 		const value = decodeReviewCommit(next, reviewHash(scopeId));
-		const latest = this.#latest(scopeId);
-		if (value.operation.revision !== (latest?.value.operation.revision ?? 0) + 1 || value.previous !== latest?.id) {
-			throw new ReviewConflictError("revision");
-		}
-		if (latest && !sameReference(value.ref, latest.value.ref)) {
-			throw new InputValidationError("Document journal version cannot change");
-		}
-		if (this.operation(scopeId, value.operation.operationId, value.ref)) {
-			throw new ReviewConflictError("operation");
-		}
-		const { submitted, ...receipt } = value;
+		checkReviewAppend(value, this.#latest(scopeId));
+		const { submitted, receipt } = prepareReviewSubmission(
+			value,
+			this.operation(scopeId, value.operation.operationId, value.ref),
+		);
 		const record = JSON.stringify(receipt);
 		const content = annotationContent(value, Buffer.byteLength(record), submitted.annotation.userComment);
 		const id = reviewDigest(value);

@@ -1,10 +1,11 @@
 import { basename, join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 
 import type { AnnotationId, BatchId, OperationId, VersionRef, ReplyId, ReplyReceipt } from "../api/types.ts";
 import type { FeedbackSelection, FeedbackRecord } from "../domain/feedback.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { sameReference } from "../domain/retained-reference.ts";
+import { reviewConfirmation } from "../domain/review-change.ts";
+import type { ReviewChange, ReviewRevision, SavedDraftSubmission } from "../domain/review-change.ts";
 import { reviewDigest, reviewScope, ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewCommit, ReviewHead, ReviewOperation, SubmittedReview } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
@@ -14,13 +15,7 @@ import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
-import type {
-	ReviewChange,
-	ReviewCommitEntry,
-	ReviewJournalPosition,
-	ReviewRevision,
-	SavedDraftSubmission,
-} from "./sqlite-reviews.ts";
+import type { ReviewCommitEntry, ReviewJournalPosition } from "./sqlite-reviews.ts";
 import type { StoreRoot } from "./store-root.ts";
 
 export type ReviewQueries = Pick<
@@ -134,11 +129,7 @@ export class ReviewJournals {
 		return Object.freeze(head);
 	}
 
-	async #append(
-		scope: LockScope,
-		change: ReviewChange | ReviewRevision,
-		validate: () => void,
-	): Promise<ReviewOperation> {
+	async #append(scope: LockScope, change: ReviewChange, validate: () => void): Promise<ReviewOperation> {
 		const queries = this.#queries(scope);
 		try {
 			return await queries.appendReview(change, validate);
@@ -146,25 +137,14 @@ export class ReviewJournals {
 			if (error instanceof ReviewConflictError) {
 				throw error;
 			}
-			const { scopeId } = change;
-			const ref = "next" in change ? change.next.ref : change.ref;
-			const expected =
-				"next" in change
-					? change.next.operation
-					: {
-							action: change.action,
-							operationId: change.operationId,
-							annotationId: change.annotationId,
-							digest: change.digest,
-							revision: change.expectedRevision + 1,
-						};
-			const [receipt] = await Promise.allSettled([queries.reviewOperation(scopeId, expected.operationId, ref)]);
+			const { ref, operationId, matches } = reviewConfirmation(change);
+			const [receipt] = await Promise.allSettled([queries.reviewOperation(change.scopeId, operationId, ref)]);
 			if (receipt.status === "rejected") {
 				throw new AggregateError([errorCause(error), errorCause(receipt.reason)], "Annotation commit recovery failed", {
 					cause: error,
 				});
 			}
-			if (!receipt.value || !isDeepStrictEqual(receipt.value, expected)) {
+			if (!receipt.value || !matches(receipt.value)) {
 				throw error;
 			}
 			return receipt.value;

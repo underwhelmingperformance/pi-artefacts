@@ -11,6 +11,13 @@ import {
 import type { DraftTarget } from "../../src/domain/exact-review-draft.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import {
+	checkReviewAppend,
+	reviewConfirmation,
+	prepareReviewRevision,
+	replayReviewRevision,
+	revisionPredecessor,
+} from "../../src/domain/review-change.ts";
+import {
 	decodeReviewCommit,
 	discardReviewInput,
 	reviewAnnotationId,
@@ -188,6 +195,80 @@ function submission(anchor: SubmittedAnnotationAnchor) {
 	const submitted = { ...commit.submitted, anchor, annotation };
 	return decodeReviewCommit({ ...commit, submitted }, scope);
 }
+
+describe("review journal changes", () => {
+	const original = submission({ kind: "document" });
+	const head = { id: reviewDigest(original), revision: 1 };
+	const update = {
+		action: "edit",
+		annotationId,
+		userComment: "Revised",
+		expectedRevision: 1,
+		scopeId: scope,
+		ref: draft.ref,
+		bindingGeneration: binding.generation,
+		operationId: draftIdentifier("operation", "operation_22222222-2222-4222-8222-222222222222"),
+		digest: reviewDigest("edit"),
+	} as const;
+	const edit = {
+		action: update.action,
+		operationId: update.operationId,
+		annotationId,
+		revision: 2,
+		digest: update.digest,
+	};
+	const receipt = {
+		schemaVersion: 1,
+		scope,
+		previous: head.id,
+		operation: edit,
+		ref: draft.ref,
+		bindingGeneration: binding.generation,
+		edit: {
+			targetDigest: reviewDigest([original.submitted.anchor, original.submitted.submissionPoint]),
+			commentDigest: reviewDigest([update.operationId, update.userComment]),
+		},
+	} as const;
+
+	it("binds an edit to the original target, the new text and the latest commit", () => {
+		const previous = revisionPredecessor(update, head);
+		const target = { value: original };
+		expect(prepareReviewRevision(update, previous, target)).toStrictEqual({ target, receipt });
+		expect(replayReviewRevision(update, receipt)).toStrictEqual(edit);
+	});
+
+	it.each([
+		{ userComment: "Changed" },
+		{ bindingGeneration: draftIdentifier("generation", "generation_22222222-2222-4222-8222-222222222222") },
+		{ ref: { ...draft.ref, version: 2 } },
+		{ expectedRevision: 2 },
+	])("rejects a different edit with the same operation ID %#", (change) => {
+		expect(() => replayReviewRevision({ ...update, ...change }, receipt)).toThrow(
+			expect.objectContaining({ name: "ReviewConflictError", kind: "operation" }),
+		);
+	});
+
+	it("checks the predecessor before the version of a submission", () => {
+		const latest = { id: head.id, value: original };
+		const next = { ...original, ref: { ...draft.ref, version: 2 } };
+		expect(() => {
+			checkReviewAppend(next, latest);
+		}).toThrow(expect.objectContaining({ name: "ReviewConflictError", kind: "revision" }));
+		expect(() => {
+			checkReviewAppend({ ...next, previous: head.id, operation: { ...next.operation, revision: 2 } }, latest);
+		}).toThrow(InputValidationError);
+	});
+
+	it("requires the exact operation to confirm a lost reply", () => {
+		const change = { scopeId: scope, next: original };
+		const confirmation = reviewConfirmation(update);
+		expect({
+			submission: reviewConfirmation(change).matches(original.operation),
+			revision: confirmation.matches(edit),
+			other: confirmation.matches({ ...edit, digest: reviewDigest("other") }),
+		}).toStrictEqual({ submission: true, revision: true, other: false });
+	});
+});
 
 describe("submitting a saved review draft", () => {
 	const point = { nodeId: reviewDigest("node"), position: { x: 0.25, y: 0.6 } };

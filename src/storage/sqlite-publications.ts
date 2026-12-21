@@ -85,6 +85,7 @@ import {
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import type { DurableReference } from "../domain/retained-reference.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
+import type { ReviewChange } from "../domain/review-change.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import type { PlacementChange } from "../domain/review-placement.ts";
 import { decodeReviewReply } from "../domain/review-reply.ts";
@@ -111,7 +112,7 @@ import type { AppDataChange, AppDataRemoval } from "./sqlite-app-data.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
 import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
-import type { ReviewChange, ReviewRevision, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
+import type { ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
 
 type CatalogueEntry = {
@@ -617,7 +618,7 @@ export class SqlitePublications {
 		});
 	}
 
-	appendReview(change: ReviewChange | ReviewRevision, requireAuthority: () => void) {
+	appendReview(change: ReviewChange, requireAuthority: () => void) {
 		return this.#transaction("publish", () => {
 			const operation =
 				"next" in change

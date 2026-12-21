@@ -689,6 +689,20 @@ describe("staged checks", () => {
 			},
 		},
 		{
+			change: "annotation journal decisions",
+			diff: "M\0src/domain/review-change.ts\0",
+			expected: {
+				tests: [
+					"tests/domain/review-journal.test.ts",
+					"tests/service/document-annotations.test.ts",
+					"tests/storage/exact-review-drafts.test.ts",
+					"tests/storage/sqlite-reviews.test.ts",
+				],
+				browser: [],
+				packed: false,
+			},
+		},
+		{
 			change: "annotation journals",
 			diff: "M\0src/storage/review-journals.ts\0",
 			expected: {

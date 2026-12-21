@@ -219,6 +219,11 @@ const authoringTests = [
 	"tests/service/binding-operation-read",
 ];
 const shellBuild = "scripts/build-shell-assets.ts";
+const journalTests = [
+	"tests/service/document-annotations",
+	"tests/storage/exact-review-drafts",
+	"tests/storage/sqlite-reviews",
+];
 const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	[shellBuild, previewTests],
 	["tests/pi/native-authoring-fixture.ts", nativeTests],
@@ -322,10 +327,8 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/export/interactive-modules.ts", [exportTest]],
 	["src/server/inert-preview.ts", previewTests],
 	["src/server/node-inert-preview.ts", previewTests],
-	[
-		"src/storage/review-journals.ts",
-		["tests/service/document-annotations", "tests/storage/exact-review-drafts", "tests/storage/sqlite-reviews"],
-	],
+	["src/domain/review-change.ts", ["tests/domain/review-journal", ...journalTests]],
+	["src/storage/review-journals.ts", journalTests],
 	[
 		"tests/storage/review-queries.ts",
 		["tests/pi/native-authoring", "tests/server/viewer-comments.test.ts", "tests/service/document-annotations"],
