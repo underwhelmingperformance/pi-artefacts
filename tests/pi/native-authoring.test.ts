@@ -727,6 +727,259 @@ describe("native Pi authoring", () => {
 		unsubscribe();
 	});
 
+	it("offers creation, workspace search, the library, settings and help on an empty branch", async () => {
+		const { host, ui, unsubscribe, messages } = await fixture();
+		const { session } = host.runtime;
+		const prompts: { title: string; options: string[] }[] = [];
+		const choices = ["Settings", "Help"];
+		const notices = await observeTui(session, ui, (title, options) => {
+			prompts.push({ title, options });
+			return Promise.resolve(choices.shift());
+		});
+		await session.prompt("/artefacts");
+		await session.prompt("/artefacts");
+		await session.prompt("/artefacts help");
+		await session.prompt("/artefacts opne");
+		const prompt = {
+			title:
+				"No published artefacts on this branch.\nAsk Pi to create one, for example “Make an artefact to explain a solar eclipse”.",
+			options: ["Search workspace", "Library in browser", "Close a viewer", "Settings", "Help"],
+		};
+		const [, help] = notices;
+		expect(help?.message).toMatch(
+			/\/artefacts open[\s\S]*\/artefacts list[\s\S]*\/clone[\s\S]*private[\s\S]*permissions/u,
+		);
+		expect({ prompts, notices, messages }).toStrictEqual({
+			prompts: [prompt, prompt],
+			notices: [
+				{
+					message: `Artefact storage (default)\n${join(host.directory, "agent/artefacts")}\nChange with /artefacts config storageRoot <absolute path>.`,
+					type: "info",
+				},
+				{ message: help?.message, type: "info" },
+				{ message: help?.message, type: "info" },
+				{ message: "Unknown action. Try /artefacts open, list, gallery, close, config or help.", type: "error" },
+			],
+			messages: [],
+		});
+		unsubscribe();
+	});
+
+	it("completes actions and their arguments through Pi", async () => {
+		const { host, unsubscribe } = await fixture();
+		const command = host.runtime.session.extensionRunner.getCommand("artefacts");
+		assert.ok(command?.getArgumentCompletions);
+		const complete = command.getArgumentCompletions;
+		expect({
+			description: command.description,
+			actions: await complete("op"),
+			scopes: await complete("gallery w"),
+			options: await complete("config s"),
+			unknown: await complete("open w"),
+		}).toStrictEqual({
+			description: "Find and open local artefacts",
+			actions: [{ value: "open", label: "open", description: "Open a publication on this branch" }],
+			scopes: [{ value: "gallery workspace", label: "gallery workspace", description: "Browse this workspace" }],
+			options: [
+				{
+					value: "config storageRoot",
+					label: "config storageRoot",
+					description: "Set the storage directory for the next reload",
+				},
+			],
+			unknown: [],
+		});
+		unsubscribe();
+	});
+
+	it.each(["json", "rpc"] as const)("explains how to browse without a picker in %s", async (mode) => {
+		const { host, unsubscribe, messages, events } = await fixture({ mode });
+		await host.runtime.session.prompt("/artefacts");
+		const message =
+			"The interactive picker requires the Pi terminal. Use /artefacts list, config or help in this mode.";
+		expect({ messages, events: events.map((event) => event.type) }).toStrictEqual({
+			messages: [
+				{
+					customType: "pi-artefacts:help",
+					content: message,
+					display: true,
+					details: { schemaVersion: 1, ok: true, action: "help", message },
+				},
+			],
+			events: ["message_start", "message_end"],
+		});
+		unsubscribe();
+	});
+
+	it.each(["json", "rpc"] as const)("shows usable help and a working workspace search in %s", async (mode) => {
+		const { host, unsubscribe, results } = await fixture({ mode });
+		const { session } = host.runtime;
+		await session.prompt("/artefacts help");
+		const example = '/artefacts list {"scope":"workspace","query":"solar corona"}';
+		const message = [
+			"The interactive picker and browser commands require the Pi terminal.",
+			"/artefacts list · List artefacts in this session",
+			`${example} · Search this workspace`,
+			"/artefacts usage · Show artefact storage usage",
+			"/artefacts config · Check the storage directory",
+			"/artefacts config storageRoot <absolute path> · Set the storage directory for the next reload",
+		].join("\n");
+		await session.prompt(example);
+		expect({ results, errors: host.errors }).toStrictEqual({
+			results: [
+				{ schemaVersion: 1, ok: true, action: "help", message },
+				{
+					schemaVersion: 1,
+					ok: true,
+					action: "list",
+					selection: { scope: "workspace", query: "solar corona" },
+					value: { items: [] },
+				},
+			],
+			errors: [],
+		});
+		unsubscribe();
+	});
+
+	it("explains how to recover when the configured store fails to open on reload", async () => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const file = join(host.directory, "regular-file");
+		await writeFile(file, "Keep this file");
+		await session.prompt(`/artefacts config storageRoot ${file}`);
+		await session.reload();
+		const notices = await observeTui(session, ui);
+		await session.prompt("/artefacts");
+		await session.prompt("/artefacts config");
+		expect({ notices, text: await readFile(file, "utf8") }).toStrictEqual({
+			notices: [
+				{
+					type: "error",
+					message:
+						"Artefact storage is unavailable. Check /artefacts config, correct the storage directory and run /reload. Use /artefacts help for commands.",
+				},
+				{
+					type: "info",
+					message: `Artefact storage (agent)\n${file}\nNo store is open. Set a directory with /artefacts config storageRoot <absolute path> and run /reload.`,
+				},
+			],
+			text: "Keep this file",
+		});
+		const next = join(host.directory, "repaired");
+		await session.prompt(`/artefacts config storageRoot ${next}`);
+		expect(notices.at(-1)).toStrictEqual({
+			type: "info",
+			message: `Artefact storage (agent)\n${next}\nRun /reload to open this directory.`,
+		});
+		await session.reload();
+		await expect(host.active().connect("repaired-store").bindings()).resolves.toStrictEqual([]);
+		unsubscribe();
+	});
+
+	it("keeps reference numbers in attachment order when a checkout changes recency", async () => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const { client, version } = await publishForInspection(host);
+		const attach = () =>
+			client.attach({ mode: "reference", ref: version.ref, feedback: "pi" }, { operationId: newOperationId() });
+		const first = await attach();
+		await attach();
+		const pages: string[][] = [];
+		const notices = await observeTui(session, ui, (_title, options) => {
+			pages.push(options);
+			return Promise.resolve(void 0);
+		});
+		await session.prompt("/artefacts open");
+		await client.checkout(
+			{ bindingId: first.binding.id, expectedBindingGeneration: first.binding.generation, ref: version.ref },
+			{ operationId: newOperationId() },
+		);
+		await session.prompt("/artefacts open");
+		const label = `Local tracker · v1 · ${version.createdAt.slice(0, 19).replace("T", " ")} UTC`;
+		expect({ pages, notices }).toStrictEqual({
+			pages: [
+				[`3. ${label} · Reference 2`, `2. ${label} · Reference 1`, `1. ${label} · Original`, "Search workspace"],
+				[`2. ${label} · Reference 1`, `3. ${label} · Reference 2`, `1. ${label} · Original`, "Search workspace"],
+			],
+			notices: [],
+		});
+		unsubscribe();
+	});
+
+	it("distinguishes identical publications by creation order when the timestamps coincide", async () => {
+		const { host, ui, unsubscribe } = await fixture({
+			create: { publication: { now: () => new Date("2026-12-10T14:15:16.000Z") } },
+		});
+		const { session } = host.runtime;
+		await pMap(Array.from({ length: 6 }), () => publishForInspection(host), { concurrency: 1 });
+		const actions = ["Next page"];
+		const pages: string[][] = [];
+		await observeTui(session, ui, (_title, options) => {
+			pages.push(options);
+			return Promise.resolve(actions.shift());
+		});
+		await session.prompt("/artefacts open");
+		const label = "Local tracker · v1 · 2026-12-10 14:15:16 UTC";
+		expect(pages).toStrictEqual([
+			[...[6, 5, 4, 3, 2].map((number) => `${number}. ${label}`), "Next page", "Search workspace"],
+			[`1. ${label}`, "Previous page", "Search workspace"],
+		]);
+		unsubscribe();
+	});
+
+	it("reopens the most recent selection from the picker without a conversation entry", async () => {
+		const launches: string[] = [];
+		const { host, ui, unsubscribe } = await fixture({
+			composition: {
+				staticPreview: {
+					prepareLaunch: () => (url) => {
+						launches.push(url);
+						return { completion: Promise.resolve() };
+					},
+				},
+			},
+		});
+		const { session } = host.runtime;
+		const first = await publishForInspection(host);
+		const second = await publishForInspection(host);
+		const latest = await publishGalleryDispatch(first.client, first.binding, "Update");
+		const before = structuredClone(session.sessionManager.getEntries());
+		const pages: string[][] = [];
+		const notices = await observeTui(session, ui, (_title, options) => {
+			pages.push(options);
+			return Promise.resolve(options[0]);
+		});
+		await session.prompt("/artefacts");
+		const [url] = launches;
+		assert.ok(url !== undefined);
+		const response = await fetchLoopback(url);
+		const source = await response.text();
+		expect({
+			pages,
+			notices,
+			entries: session.sessionManager.getEntries(),
+			launches,
+			correctVersion: source.includes(">Version 2</span>"),
+		}).toStrictEqual({
+			pages: [
+				[
+					`1. Local tracker · v2 · ${latest.version.createdAt.slice(0, 19).replace("T", " ")} UTC`,
+					`2. Local tracker · v1 · ${second.version.createdAt.slice(0, 19).replace("T", " ")} UTC`,
+					"Search workspace",
+					"Library in browser",
+					"Close a viewer",
+					"Settings",
+					"Help",
+				],
+			],
+			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+			entries: before,
+			launches: [url],
+			correctVersion: true,
+		});
+		unsubscribe();
+	});
+
 	it("keeps /artefacts open pages stable across publication and opens the chosen version for private comments", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		const launches: string[] = [];
@@ -755,7 +1008,7 @@ describe("native Pi authoring", () => {
 			() => client.attach({ mode: "reference", ref: version.ref, feedback: "pi" }, { operationId: newOperationId() }),
 			{ concurrency: 1 },
 		);
-		await client.publish(
+		const updated = await client.publish(
 			{
 				bindingId: binding.id,
 				expectedBindingGeneration: binding.generation,
@@ -796,14 +1049,17 @@ describe("native Pi authoring", () => {
 			return Promise.resolve(choose(options));
 		});
 		await session.prompt("/artefacts open");
+		const publishedAt = `${version.createdAt.slice(0, 19).replace("T", " ")} UTC`;
+
 		const first = [
-			`1. Updated tracker · v2 · ${binding.id.slice(-8)}`,
+			`1. Updated tracker · v2 · ${updated.version.createdAt.slice(0, 19).replace("T", " ")} UTC · Original`,
 			...references
 				.slice(0, 4)
-				.map(({ binding: ref }, index) => `${index + 2}. Local tracker · v1 · ${ref.id.slice(-8)}`),
+				.map((_, index) => `${6 - index}. Local tracker · v1 · ${publishedAt} · Reference ${5 - index}`),
 			"Next page",
+			"Search workspace",
 		];
-		const second = [`6. Local tracker · v1 · ${references[4]?.binding.id.slice(-8)}`, "Previous page"];
+		const second = [`2. Local tracker · v1 · ${publishedAt} · Reference 1`, "Previous page", "Search workspace"];
 		expect({ pages, notices, entries: session.sessionManager.getEntries() }).toStrictEqual({
 			pages: [first, second, first, second],
 			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
@@ -971,7 +1227,12 @@ describe("native Pi authoring", () => {
 			await advance.listing?.();
 			await session.prompt("/artefacts open");
 			expect({ pages, observed, notices }).toStrictEqual({
-				pages: [[`1. Local tracker · v${version} · ${binding.id.slice(-8)}`]],
+				pages: [
+					[
+						expect.stringMatching(new RegExp(`^1[.] Local tracker · v${version} · [0-9: -]+ UTC$`, "u")),
+						"Search workspace",
+					],
+				],
 				observed: events,
 				notices: expectedNotices,
 			});
@@ -1050,13 +1311,15 @@ describe("native Pi authoring", () => {
 	it("reports an empty branch and rejects /artefacts open arguments locally", async () => {
 		const { host, ui, unsubscribe } = await fixture();
 		const { session } = host.runtime;
-		const notices = await observeTui(session, ui);
+		const pages: string[][] = [];
+		const notices = await observeTui(session, ui, (_title, options) => {
+			pages.push(options);
+			return Promise.resolve(void 0);
+		});
 		await session.prompt("/artefacts open");
 		await session.prompt("/artefacts open {}");
-		expect(notices).toStrictEqual([
-			{ message: "No published artefacts on this branch.", type: "info" },
-			{ message: "Use /artefacts open to choose a published artefact.", type: "error" },
-		]);
+		expect(pages).toStrictEqual([["Search workspace"]]);
+		expect(notices).toStrictEqual([{ message: "Use /artefacts open to choose a published artefact.", type: "error" }]);
 		unsubscribe();
 	});
 
@@ -3707,7 +3970,7 @@ describe("native Pi authoring", () => {
 		await expect(access(join(current.paths.exports, "retained.html"))).rejects.toMatchObject({ code: "ENOENT" });
 		value.unsubscribe();
 		const after = observeConfiguration(host.runtime.session);
-		await host.runtime.session.prompt("/artefacts");
+		await host.runtime.session.prompt("/artefacts config");
 		after.unsubscribe();
 		await host.runtime.dispose();
 		expect({
@@ -3752,10 +4015,19 @@ describe("native Pi authoring", () => {
 			},
 		});
 		await value.host.runtime.session.prompt("/artefacts config");
-		const expected = configurationResult(value.host.directory, join(value.host.directory, "agent/artefacts"), {
-			schemaVersion: 1,
-		});
-		expect(notifications).toStrictEqual([{ message: JSON.stringify(expected, undefined, 2), type: "info" }]);
+		const root = join(value.host.directory, "agent/artefacts");
+		const next = join(value.host.directory, "local artefacts");
+		await value.host.runtime.session.prompt(`/artefacts config storageRoot ${next}`);
+		expect(notifications).toStrictEqual([
+			{
+				message: `Artefact storage (default)\n${root}\nChange with /artefacts config storageRoot <absolute path>.`,
+				type: "info",
+			},
+			{
+				message: `Artefact storage (agent)\n${next}\nCurrently using ${root}\nRun /reload to switch stores. Existing files stay in place.\nSave private comments first. Reloading revokes viewer URLs and data permissions.`,
+				type: "info",
+			},
+		]);
 		expect({ messages: value.results, opened: value.roots.length }).toStrictEqual({ messages: [], opened: 1 });
 		value.unsubscribe();
 	});
@@ -3770,6 +4042,25 @@ describe("native Pi authoring", () => {
 		expect(value.host.errors).toStrictEqual([]);
 		value.unsubscribe();
 	});
+
+	it.each(["/artefacts", "/artefacts help", "/artefacts opne"])(
+		"explains how to list artefacts in plain print mode for %s",
+		async (command) => {
+			const value = await fixture({ mode: "print" });
+			await value.host.runtime.session.prompt(command);
+			expect({ results: value.results, errors: value.host.errors }).toStrictEqual({
+				results: [],
+				errors: [
+					{
+						extensionPath: "command:artefacts",
+						event: "command",
+						error: "Use the artefact list tool in plain print mode. Open the Pi terminal for the interactive picker.",
+					},
+				],
+			});
+			value.unsubscribe();
+		},
+	);
 
 	it("rejects plain print mode before saving or sending configuration messages", async () => {
 		const value = await fixture({ mode: "print" });

@@ -25,6 +25,7 @@ import { registerArtefactConfigurationCommand } from "./artefact-configuration-c
 import { registerArtefactDataTool } from "./artefact-data-tool.ts";
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
+import { openViewer } from "./artefact-viewer-command.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
 import type { AppDataRemovalPresentation, PiAuthoringComposition } from "./authoring-runtime.ts";
 import { registerNativeReviewDraftCommand } from "./native-review-draft-command.ts";
@@ -103,6 +104,15 @@ export function registerNativePiAuthoring(
 			) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
+			const viewer =
+				consumer === "artefact-catalogue-command" &&
+				ctx.mode === "tui" &&
+				ctx.hasUI &&
+				ctx.isIdle() &&
+				options.composition?.staticPreview?.prepareLaunch !== undefined
+					? runtime.admitViewerCommand(ctx)
+					: undefined;
+			const { ui } = ctx;
 			const client = runtime.connect(consumer);
 			const sessionId = ctx.sessionManager.getSessionId();
 			const ancestry = ctx.sessionManager.getBranch().map((entry) => entry.id);
@@ -110,6 +120,7 @@ export function registerNativePiAuthoring(
 			return {
 				signal: signal === undefined ? client.signal : AbortSignal.any([client.signal, signal]),
 				list: client.list,
+				...(viewer === undefined ? {} : { openVersion: (ref) => openViewer(ui, viewer, ref) }),
 				admitGalleryLaunch: client.admitGalleryLaunch,
 				versions: client.versions,
 				publishedContentUsage: client.publishedContentUsage,

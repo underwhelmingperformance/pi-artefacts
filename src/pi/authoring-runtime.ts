@@ -22,6 +22,7 @@ import type {
 	ReadSnapshot,
 	Scope,
 	VersionInfo,
+	VersionRef,
 } from "../api/types.ts";
 import type { AppDataGet, AppDataPage } from "../domain/app-data.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
@@ -59,7 +60,7 @@ import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../s
 import type { CommittedPredecessor } from "../storage/publication-namespace.ts";
 import { Publications } from "../storage/publications.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
-import { PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
+import { isOriginatingBinding, PiActiveBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import type { PiBranchBindingProjection } from "./active-branch-binding-projection.ts";
 import { PiAppData } from "./app-data.ts";
 import type {
@@ -102,8 +103,11 @@ export interface AdmittedGalleryLaunch {
 }
 
 interface ViewerChoice {
-	readonly selection: BindingSnapshot;
 	readonly requireOrigin: () => void;
+}
+
+interface BindingViewerChoice extends ViewerChoice {
+	readonly selection: BindingSnapshot;
 }
 
 export interface AuthoringClient {
@@ -470,7 +474,7 @@ export class PiAuthoringRuntime {
 		return this.#connect(value);
 	}
 
-	#connect(value: unknown, choice?: ViewerChoice): AuthoringClient {
+	#connect(value: unknown, choice?: BindingViewerChoice | ViewerChoice): AuthoringClient {
 		if (!this.#selection.ready || this.#lifetime.signal.aborted || !this.#service) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
@@ -498,11 +502,14 @@ export class PiAuthoringRuntime {
 				{
 					signal,
 					admissionSignal: admitted.signal,
-					...(choice === undefined
+					...(choice === undefined || !("selection" in choice)
 						? {}
 						: { withTransfer: (opener, send) => this.#transferViewer(choice, connected, opener, send) }),
 					bindings: admitted.bindings,
-					requireAdmission: admitted.requireAdmission,
+					requireAdmission: () => {
+						admitted.requireAdmission();
+						choice?.requireOrigin();
+					},
 					follow: (opening, viewerSignal) => async (displayedVersion, setResponseGuard, requestSignal) => {
 						if (!admitted.isBranchActive()) {
 							throw new AuthoringAdmissionError("stale_runtime");
@@ -611,17 +618,13 @@ export class PiAuthoringRuntime {
 			if (dependencies === undefined) {
 				throw new InputValidationError("Static viewing is unavailable in this host");
 			}
-			if (choice === undefined) {
+			if (choice === undefined || !("selection" in choice)) {
 				return openPreview(input, admitted, dependencies, mode);
 			}
 			return openPreview(
 				input,
 				{
 					...admitted,
-					requireAdmission: () => {
-						admitted.requireAdmission();
-						choice.requireOrigin();
-					},
 					bindings: async (scope) => {
 						const bindings = await service.bindings({ ...admitted, signal: scope.signal ?? admitted.signal });
 						choice.requireOrigin();
@@ -721,7 +724,7 @@ export class PiAuthoringRuntime {
 	}
 
 	async #transferViewer(
-		choice: ViewerChoice,
+		choice: BindingViewerChoice,
 		origin: PiRegistryBranch,
 		signal: Readonly<AbortSignal>,
 		send: () => Promise<void>,
@@ -768,7 +771,37 @@ export class PiAuthoringRuntime {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			const bindings = await service.bindings(this.#context("artefact-viewer-command", signal));
-			return publishedSelections(bindings);
+			requireOrigin();
+			const order = new Map(branchOf(ctx).entries.map(({ id }, index) => [id, index]));
+			const projected = this.#selection.selected?.projection.bindings ?? [];
+			const recent = new Map(projected.map(({ entryId, binding }) => [binding.generation, order.get(entryId)]));
+			const references = new Set(
+				projected.filter((fact) => !isOriginatingBinding(fact)).map(({ binding }) => binding.id),
+			);
+			for (const { kind, binding } of this.#consumedBindings.values()) {
+				if (kind === "attach" && binding.selectedVersion !== undefined) {
+					references.add(binding.id);
+				}
+			}
+			const counts = new Map<BindingSnapshot["artefactId"], number>();
+			const numbers = new Map<BindingSnapshot["id"], number>();
+			for (const { id, artefactId } of bindings) {
+				if (!references.has(id)) {
+					continue;
+				}
+				const number = (counts.get(artefactId) ?? 0) + 1;
+				counts.set(artefactId, number);
+				numbers.set(id, number);
+			}
+			const position = (binding: BindingSnapshot) => recent.get(binding.generation) ?? order.size;
+			return publishedSelections(bindings)
+				.map(({ binding, ref }, ordinal) => {
+					const reference: number | "original" | undefined = counts.has(binding.artefactId)
+						? (numbers.get(binding.id) ?? "original")
+						: undefined;
+					return { binding, ref, reference, ordinal };
+				})
+				.toSorted((left, right) => position(right.binding) - position(left.binding));
 		};
 		let snapshot: ReturnType<typeof listPublished> | undefined = void 0;
 		return {
@@ -783,23 +816,37 @@ export class PiAuthoringRuntime {
 					requireOrigin();
 					const entries = await pMap(
 						published.slice(offset, offset + limit),
-						async ({ binding, ref }) => {
+						async ({ binding, ref, reference, ordinal }) => {
 							requireOrigin();
 							const version = await root.publications(scope).version(ref);
 							if (version === undefined) {
 								throw new AuthoringReadMissingError("selected-version");
 							}
-							return { binding, title: version.title, version: ref.version };
+							return {
+								binding,
+								title: version.title,
+								version: ref.version,
+								createdAt: version.createdAt,
+								reference,
+								ordinal,
+							};
 						},
 						{ concurrency: 1 },
 					);
 					return { entries, more: offset + limit < published.length };
 				}, signal);
 			},
-			open: (selection: BindingSnapshot): StaticViewerOpen | undefined => {
+			open: (selection: BindingSnapshot | VersionRef): StaticViewerOpen | undefined => {
 				requireOrigin();
 				if (this.#composition.staticPreview?.prepareLaunch === undefined) {
 					return void 0;
+				}
+				if ("version" in selection) {
+					const client = this.#connect("artefact-viewer-command", { requireOrigin });
+					return client.admitPreview(
+						{ target: { kind: "version", ref: selection }, viewer: "static", launch: true },
+						{ signal },
+					);
 				}
 				const client = this.#connect("artefact-viewer-command", { selection, requireOrigin });
 				return client.admitPreview(

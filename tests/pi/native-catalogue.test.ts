@@ -22,6 +22,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { authoringRuntimeFixture } from "./authoring-runtime-fixture.ts";
+import { fetchLoopback } from "./native-authoring-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 const fixtures: Fixture[] = [];
@@ -1265,6 +1266,162 @@ describe("native catalogue command in released Pi", () => {
 			errors: [],
 		});
 		value.unsubscribe();
+	});
+
+	it.each([
+		{ command: "/artefacts", version: 2, choices: ["Search workspace", "1. Eclipse", "Open v2 read-only"] },
+		{ command: "/artefacts open", version: 2, choices: ["Search workspace", "1. Eclipse", "Open v2 read-only"] },
+		{ command: "/artefacts list solar corona", version: 2, choices: ["1. Eclipse", "Open v2 read-only"] },
+		{
+			command: "/artefacts open solar corona",
+			version: 1,
+			choices: ["1. Eclipse", "Version history", "v1 ", "Open v1 read-only"],
+		},
+	])(
+		"opens workspace result v$version from $command without changing this conversation",
+		async ({ command, version, choices }) => {
+			const source = await fixture();
+			const created = await create(source.host, "Eclipse");
+			const author = source.host.active().connect("catalogue-fixture");
+			const first = await publishHistoryVersion(author, created.binding, 1);
+			await author.publish(
+				{
+					bindingId: first.binding.id,
+					expectedBindingGeneration: first.binding.generation,
+					base_version: 1,
+					title: "Eclipse",
+					versionDescription: "Add the corona",
+					source: {
+						kind: "files",
+						files: [{ path: "index.html", content: { kind: "utf8", text: "<p>The solar corona</p>" } }],
+					},
+				},
+				{ operationId: newOperationId() },
+			);
+			assert.ok(source.state.storageRoot !== undefined);
+			const launches: string[] = [];
+			const target = await fixture("json", {
+				storageRoot: source.state.storageRoot,
+				composition: {
+					staticPreview: {
+						prepareLaunch: () => (url) => {
+							launches.push(url);
+							return { completion: Promise.resolve() };
+						},
+					},
+				},
+			});
+			const own = await create(target.host, "Local");
+			const client = target.host.active().connect("catalogue-fixture");
+			await publishHistoryVersion(client, own.binding, 1);
+			const { session } = target.host.runtime;
+			const branch = session.sessionManager.getBranch();
+			const bindings = await client.bindings();
+			const operations = await client.operations();
+			const remaining = [...choices];
+			const notifications: string[] = [];
+			assert.ok(target.state.ui);
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: {
+					...target.state.ui,
+					input: () => Promise.resolve("solar corona"),
+					select: (_title, options) => {
+						const prefix = remaining.shift();
+						assert.ok(prefix !== undefined);
+						const choice = options.find((option) => option.startsWith(prefix));
+						assert.ok(choice !== undefined);
+						return Promise.resolve(choice);
+					},
+					notify: (message) => {
+						notifications.push(message);
+					},
+				},
+			});
+			await session.prompt(command);
+			const [url] = launches;
+			expect({
+				remaining,
+				result: notifications.at(-1),
+				errors: target.host.errors,
+			}).toStrictEqual({
+				remaining: [],
+
+				result: "Sent the artefact to your browser.",
+				errors: [],
+			});
+			assert.ok(url !== undefined);
+			const response = await fetchLoopback(url);
+			const html = await response.text();
+			expect({
+				launches,
+				status: response.status,
+				exact: html.includes(`>Version ${version}</span>`),
+				comments: html.includes(">Comments</summary>"),
+				branch: session.sessionManager.getBranch(),
+				bindings: await client.bindings(),
+				operations: await client.operations(),
+				messages: target.messages,
+			}).toStrictEqual({
+				launches: [url],
+				status: 200,
+				exact: true,
+				comments: false,
+				branch,
+				bindings,
+				operations,
+				messages: [],
+			});
+			source.unsubscribe();
+			target.unsubscribe();
+		},
+	);
+
+	it("revokes a pending catalogue launch if the branch moves during desktop lookup", async () => {
+		const launched: string[] = [];
+		const target = await fixture("json", {
+			composition: {
+				staticPreview: {
+					prepareLaunch: () => {
+						session.sessionManager.appendCustomEntry("advance");
+						return (url) => {
+							launched.push(url);
+							return { completion: Promise.resolve() };
+						};
+					},
+				},
+			},
+		});
+		const { session } = target.host.runtime;
+		const created = await create(target.host, "Search");
+		await publishHistoryVersion(target.host.active().connect("catalogue-fixture"), created.binding, 1);
+		const choices = ["1. Title 1", "Open v1 read-only"];
+		const notices: string[] = [];
+		assert.ok(target.state.ui);
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...target.state.ui,
+				select: (_title, options) => {
+					const prefix = choices.shift();
+					assert.ok(prefix !== undefined);
+					const action = options.find((option) => option.startsWith(prefix));
+					assert.ok(action !== undefined);
+					return Promise.resolve(action);
+				},
+				notify: (message) => {
+					notices.push(message);
+				},
+			},
+		});
+		await session.prompt("/artefacts list");
+		expect({ choices, launched, errors: target.host.errors, afterChange: notices.slice(1) }).toStrictEqual({
+			choices: [],
+			afterChange: [],
+			launched: [],
+			errors: [],
+		});
+		target.unsubscribe();
 	});
 
 	it("browses immutable version history across real pages without selecting a binding or recording anything", async () => {

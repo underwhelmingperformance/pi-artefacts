@@ -1,6 +1,7 @@
 import type { ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
 
+import type { BindingSnapshot, VersionRef } from "../api/types.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { ViewerCloseError } from "../service/static-previews.ts";
 import type { OpenViewer } from "../service/static-previews.ts";
@@ -8,14 +9,14 @@ import { previewTitle } from "./artefact-title.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 
 type ViewerAdmission = Readonly<ReturnType<PiAuthoringRuntime["admitViewerCommand"]>>;
-type ViewerUi = Readonly<Pick<ExtensionUIContext, "select" | "notify">>;
+type ViewerUi = Readonly<Pick<ExtensionUIContext, "select" | "notify" | "input">>;
 const pageSize = 10;
 
 class ViewerCommandError extends Error {
 	override readonly name = "ViewerCommandError";
 }
 
-function label({ target, openedAt }: OpenViewer, index: number): string {
+function viewerLabel({ target, openedAt }: OpenViewer, index: number): string {
 	const description =
 		typeof target === "string" ? `Gallery (${target})` : `${previewTitle(target.title)} · v${target.version}`;
 	const opened = openedAt.slice(0, 19).replace("T", " ");
@@ -37,7 +38,7 @@ async function chooseViewer(ui: ViewerUi, admission: ViewerAdmission, offset = 0
 		ui.notify("No viewers available to close.", "info");
 		return;
 	}
-	const labels = page.slice(0, pageSize).map((viewer, index) => label(viewer, offset + index));
+	const labels = page.slice(0, pageSize).map((viewer, index) => viewerLabel(viewer, offset + index));
 	const choices = [...labels];
 	if (page.length > pageSize) {
 		choices.push("Next page");
@@ -90,18 +91,32 @@ async function chooseViewer(ui: ViewerUi, admission: ViewerAdmission, offset = 0
 
 const publishedPageSize = 5;
 
-async function chooseArtefact(ui: ViewerUi, admission: ViewerAdmission, offset = 0): Promise<void> {
+type PickerCommand = "config" | "help" | "gallery workspace" | "close" | `list ${string}`;
+type ChooseCommand = (command: PickerCommand) => Promise<void>;
+
+const pickerActions = new Map<string, PickerCommand>([
+	["Library in browser", "gallery workspace"],
+	["Close a viewer", "close"],
+	["Settings", "config"],
+	["Help", "help"],
+]);
+
+async function chooseArtefact(
+	ui: ViewerUi,
+	admission: ViewerAdmission,
+	picker: boolean,
+	run: ChooseCommand,
+	offset = 0,
+): Promise<void> {
 	const { signal, requireOrigin } = admission;
 	const { entries, more } = await admission.published(offset, publishedPageSize);
 	requireOrigin();
-	if (entries.length === 0) {
-		ui.notify("No published artefacts on this branch.", "info");
-		return;
-	}
-	const labels = entries.map(
-		({ binding, title, version }, index) =>
-			`${offset + index + 1}. ${previewTitle(title)} · v${version} · ${binding.id.slice(-8)}`,
-	);
+	const labels = entries.map(({ title, version, createdAt, reference, ordinal }) => {
+		const published = createdAt.slice(0, 19).replace("T", " ");
+		const suffix = reference === "original" ? "Original" : `Reference ${reference}`;
+		const details = `v${version} · ${published} UTC${reference === undefined ? "" : ` · ${suffix}`}`;
+		return `${ordinal + 1}. ${previewTitle(title)} · ${details}`;
+	});
 	const choices = [...labels];
 	if (more) {
 		choices.push("Next page");
@@ -109,51 +124,89 @@ async function chooseArtefact(ui: ViewerUi, admission: ViewerAdmission, offset =
 	if (offset > 0) {
 		choices.push("Previous page");
 	}
-	const selected = await ui.select("Choose a published artefact to open", choices, { signal });
+	choices.push("Search workspace");
+	if (picker) {
+		choices.push(...pickerActions.keys());
+	}
+	const heading =
+		entries.length === 0
+			? "No published artefacts on this branch.\nAsk Pi to create one, for example “Make an artefact to explain a solar eclipse”."
+			: "Open a recent artefact on this branch";
+	const selected = await ui.select(heading, choices, { signal });
 	requireOrigin();
 	if (selected === undefined) {
 		return;
 	}
 	if (selected === "Next page" && more) {
-		return chooseArtefact(ui, admission, offset + publishedPageSize);
+		return chooseArtefact(ui, admission, picker, run, offset + publishedPageSize);
 	}
 	if (selected === "Previous page" && offset > 0) {
-		return chooseArtefact(ui, admission, offset - publishedPageSize);
+		return chooseArtefact(ui, admission, picker, run, offset - publishedPageSize);
+	}
+	if (selected === "Search workspace") {
+		const query = await ui.input("Search this workspace", "Title, description or page text", { signal });
+		requireOrigin();
+		if (query !== undefined) {
+			await run(`list ${JSON.stringify({ scope: "workspace", query })}`);
+		}
+		return;
+	}
+	const command = pickerActions.get(selected);
+	if (picker && command !== undefined) {
+		await run(command);
+		return;
 	}
 	const entry = entries[labels.indexOf(selected)];
 	if (entry === undefined) {
 		return;
 	}
-	const preview = admission.open(entry.binding);
-	if (preview === undefined) {
-		ui.notify("No browser opener is configured for artefacts.", "error");
-		return;
-	}
-	let accepted = false;
+	await openViewer(ui, admission, entry.binding);
+}
+
+export async function openViewer(
+	ui: ViewerUi,
+	admission: ViewerAdmission,
+	selection: BindingSnapshot | VersionRef,
+): Promise<void> {
+	const { requireOrigin } = admission;
 	try {
-		const receipt = await preview.receipt;
-		if (receipt.launch === "opened") {
-			preview.accept();
-			accepted = true;
+		const preview = admission.open(selection);
+		if (preview === undefined) {
+			ui.notify("No browser opener is configured for artefacts.", "error");
+			return;
 		}
-	} finally {
-		if (!accepted) {
-			await Promise.allSettled([preview.revoke()]);
+		let accepted = false;
+		try {
+			const receipt = await preview.receipt;
+			if (receipt.launch === "opened") {
+				preview.accept();
+				accepted = true;
+			}
+		} finally {
+			if (!accepted) {
+				await Promise.allSettled([preview.revoke()]);
+			}
 		}
-	}
-	requireOrigin();
-	if (accepted) {
-		ui.notify("Sent the artefact to your browser.", "info");
-		return;
+		requireOrigin();
+		if (accepted) {
+			ui.notify("Sent the artefact to your browser.", "info");
+			return;
+		}
+	} catch (error) {
+		if (error instanceof AuthoringAdmissionError || error instanceof AuthoringCallCancelledError) {
+			return;
+		}
+		requireOrigin();
 	}
 	ui.notify("Could not open the artefact in your browser.", "error");
 }
 
 export async function viewerCommand(
-	action: "open" | "close",
+	action: "open" | "close" | "picker",
 	args: string,
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
 	admit: () => ViewerAdmission,
+	run: ChooseCommand,
 ): Promise<void> {
 	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		throw new ViewerCommandError(`/artefacts ${action} requires the local Pi TUI.`);
@@ -172,7 +225,7 @@ export async function viewerCommand(
 		return;
 	}
 	if (!ctx.isIdle()) {
-		ui.notify(`Pi is busy. Retry /artefacts ${action} when Pi is idle.`, "error");
+		ui.notify(`Pi is busy. Retry /artefacts${action === "picker" ? "" : ` ${action}`} when Pi is idle.`, "error");
 		return;
 	}
 	try {
@@ -182,7 +235,7 @@ export async function viewerCommand(
 			return;
 		}
 		try {
-			await chooseArtefact(ui, admission);
+			await chooseArtefact(ui, admission, action === "picker", run);
 		} catch (error) {
 			admission.requireOrigin();
 			if (!(error instanceof AuthoringAdmissionError || error instanceof AuthoringCallCancelledError)) {

@@ -20,6 +20,7 @@ import { AppDataRemovalBusyError, AppDataRemovalUncertainError } from "../storag
 import { errorCause } from "../storage/errors.ts";
 import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
+import { commandHelp, completeArtefacts } from "./artefact-command-help.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
 import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
 import { viewerCommand } from "./artefact-viewer-command.ts";
@@ -72,7 +73,7 @@ function parseCommand(args: string): ConfigurationCommand {
 		throw new ArtefactConfigurationCommandError("Configuration command input exceeds its limit.");
 	}
 	const text = args.trim();
-	if (text === "" || text === "config") {
+	if (text === "config") {
 		return { action: "view" };
 	}
 	const prefix = "config storageRoot ";
@@ -133,6 +134,45 @@ async function configurationResult(
 	} catch (error) {
 		return failure(error);
 	}
+}
+
+function terminalPath(path: string): string {
+	return path.replaceAll(
+		/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+		(character) => `\\u{${character.codePointAt(0)?.toString(16)}}`,
+	);
+}
+
+function settingsText({
+	configuration: { effective, agent, activeStorageRoot, reloadRequired },
+	action,
+}: Extract<ConfigurationResult, { ok: true }>): string {
+	const lines = [`Artefact storage (${effective.source})`, terminalPath(effective.storageRoot)];
+	if (agent.storageRoot !== undefined && agent.storageRoot !== effective.storageRoot) {
+		lines.push(`Agent setting overridden by ${effective.source} settings: ${terminalPath(agent.storageRoot)}`);
+	}
+	if (activeStorageRoot === undefined) {
+		if (action === "save" && effective.source === "agent") {
+			lines.push("Run /reload to open this directory.");
+			return lines.join("\n");
+		}
+		lines.push(
+			effective.source === "agent" || effective.source === "default"
+				? "No store is open. Set a directory with /artefacts config storageRoot <absolute path> and run /reload."
+				: `No store is open. Check the ${effective.source} storage directory and run /reload.`,
+		);
+		return lines.join("\n");
+	}
+	if (reloadRequired) {
+		lines.push(
+			`Currently using ${terminalPath(activeStorageRoot)}`,
+			"Run /reload to switch stores. Existing files stay in place.",
+			"Save private comments first. Reloading revokes viewer URLs and data permissions.",
+		);
+	} else if (effective.source === "agent" || effective.source === "default") {
+		lines.push("Change with /artefacts config storageRoot <absolute path>.");
+	}
+	return lines.join("\n");
 }
 
 function parseAppDataCommandInput<Value>(args: string, parse: (input: unknown) => Value): Value {
@@ -538,17 +578,59 @@ export function registerArtefactConfigurationCommand(
 	admitViewerCommand: PiAuthoringRuntime["admitViewerCommand"],
 ): void {
 	let browsing = false;
-	pi.registerCommand("artefacts", {
-		description:
-			"Choose a published artefact to view or comment on with /artefacts open (TUI only). Close a preview or gallery with /artefacts close (TUI only). Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); review temporary draft copies for removal with /artefacts cleanup or review staging files with /artefacts cleanup publications (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
-		handler: async (args, ctx) => {
+	const command = {
+		description: "Find and open local artefacts",
+		getArgumentCompletions: completeArtefacts,
+		handler: async (args: string, ctx: ReadonlyDeep<ExtensionCommandContext>): Promise<void> => {
 			const text = args.trim();
-			if (text === "open" || text.startsWith("open ")) {
-				await viewerCommand("open", text.slice(4).trim(), ctx, () => admitViewerCommand(ctx));
+			const help = commandHelp(text, ctx.mode === "tui" && ctx.hasUI);
+			if (help !== undefined) {
+				const { message, ok } = help;
+				if (ctx.mode === "print" || (ctx.mode === "tui" && !ctx.hasUI)) {
+					throw new ArtefactConfigurationCommandError(
+						ctx.mode === "print"
+							? "Use the artefact list tool in plain print mode. Open the Pi terminal for the interactive picker."
+							: message,
+					);
+				}
+				if (ctx.mode === "tui") {
+					ctx.ui.notify(message, ok ? "info" : "error");
+					return;
+				}
+				const details = ok
+					? { schemaVersion: 1, ok: true, action: "help", message }
+					: { schemaVersion: 1, ok: false, error: { code: "invalid_input", message } };
+				pi.sendMessage(
+					{ customType: "pi-artefacts:help", content: message, display: true, details },
+					{ triggerTurn: false },
+				);
 				return;
 			}
-			if (text === "close" || text.startsWith("close ")) {
-				await viewerCommand("close", text.slice(5).trim(), ctx, () => admitViewerCommand(ctx));
+			if (text === "" && activeStorageRoot() === undefined) {
+				if (ctx.signal?.aborted !== true && !sessionTransitioning()) {
+					ctx.ui.notify(
+						"Artefact storage is unavailable. Check /artefacts config, correct the storage directory and run /reload. Use /artefacts help for commands.",
+						"error",
+					);
+				}
+				return;
+			}
+			const [action] = text.split(" ", 1);
+			if ((action === "open" || action === "list") && ctx.mode === "tui" && ctx.hasUI) {
+				const query = text.slice(action.length).trim();
+				if (query !== "" && !query.startsWith("{")) {
+					await command.handler(`list ${JSON.stringify({ scope: "workspace", query })}`, ctx);
+					return;
+				}
+			}
+			if (action === "" || action === "open" || action === "close") {
+				await viewerCommand(
+					action === "" ? "picker" : action,
+					text.slice(action.length).trim(),
+					ctx,
+					() => admitViewerCommand(ctx),
+					(next) => command.handler(next, ctx),
+				);
 				return;
 			}
 			if (text === "gallery" || text.startsWith("gallery ")) {
@@ -639,8 +721,8 @@ export function registerArtefactConfigurationCommand(
 				}
 				browsing = true;
 				try {
-					const command = usage ? publishedContentUsageCommand : catalogueCommand;
-					await command(
+					const browse = usage ? publishedContentUsageCommand : catalogueCommand;
+					await browse(
 						text.slice(usage ? 5 : 4).trim(),
 						() => resolveCommandClient(ctx, "artefact-catalogue-command"),
 						present,
@@ -652,15 +734,16 @@ export function registerArtefactConfigurationCommand(
 				return;
 			}
 			const result = await configurationResult(settings, ctx, args, activeStorageRoot());
-			const content = JSON.stringify(result, undefined, 2);
 			if (ctx.mode === "tui") {
-				ctx.ui.notify(content, result.ok ? "info" : "error");
+				ctx.ui.notify(result.ok ? settingsText(result) : result.error.message, result.ok ? "info" : "error");
 				return;
 			}
+			const content = JSON.stringify(result, undefined, 2);
 			pi.sendMessage(
 				{ customType: "pi-artefacts:configuration", content, display: true, details: result },
 				{ triggerTurn: false },
 			);
 		},
-	});
+	};
+	pi.registerCommand("artefacts", command);
 }

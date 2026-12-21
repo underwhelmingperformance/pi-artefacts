@@ -1,6 +1,6 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
-import type { ArtefactSummary, Page, Scope, VersionInfo } from "../api/types.ts";
+import type { ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
 import { InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
@@ -16,6 +16,7 @@ class CataloguePresentationError extends Error {
 
 export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "versions" | "dispose"> & {
 	readonly isOriginActive: () => boolean;
+	readonly openVersion?: (ref: VersionRef) => Promise<void>;
 };
 type CatalogueUi = Pick<ExtensionUIContext, "select" | "input" | "notify">;
 interface Selection {
@@ -175,6 +176,27 @@ async function readVersionsPage(
 	}
 }
 
+async function detailAction(
+	client: CatalogueClient,
+	ui: CatalogueUi,
+	title: string,
+	ref: VersionRef | undefined,
+	history: boolean,
+): Promise<DetailExit | "Version history"> {
+	const open = ref === undefined || client.openVersion === undefined ? undefined : `Open v${ref.version} read-only`;
+	const options = [...(open === undefined ? [] : [open]), "Back", ...(history ? ["Version history"] : []), "Close"];
+	checkOrigin(client);
+	const action = await ui.select(title, options, { signal: client.signal });
+	checkOrigin(client);
+	if (action === "Back" || (history && action === "Version history")) {
+		return action;
+	}
+	if (open !== undefined && action === open && ref !== undefined) {
+		await client.openVersion?.(ref);
+	}
+	return "Close";
+}
+
 async function showVersion(client: CatalogueClient, version: VersionInfo, ui: CatalogueUi): Promise<DetailExit> {
 	const fileCount = version.files.length;
 	const declaredBytes = version.files.reduce((bytes, file) => bytes + BigInt(file.bytes), 0n);
@@ -190,9 +212,7 @@ async function showVersion(client: CatalogueClient, version: VersionInfo, ui: Ca
 		].join("\n"),
 		"info",
 	);
-	checkOrigin(client);
-	const action = await ui.select("Version details · PgUp/PgDn to scroll", ["Back", "Close"], { signal: client.signal });
-	checkOrigin(client);
+	const action = await detailAction(client, ui, "Version details · PgUp/PgDn to scroll", version.ref, false);
 	return action === "Back" ? "Back" : "Close";
 }
 
@@ -251,12 +271,9 @@ async function browseArtefactDetail(
 	item: ArtefactSummary,
 	ui: CatalogueUi,
 ): Promise<DetailExit> {
-	const options = item.head === undefined ? ["Back", "Close"] : ["Back", "Version history", "Close"];
 	checkOrigin(client);
 	ui.notify(summaryText(item), "info");
-	checkOrigin(client);
-	const action = await ui.select("Details · PgUp/PgDn to scroll", options, { signal: client.signal });
-	checkOrigin(client);
+	const action = await detailAction(client, ui, "Details · PgUp/PgDn to scroll", item.head, item.head !== undefined);
 	if (action !== "Version history" || item.head === undefined) {
 		return action === "Back" ? "Back" : "Close";
 	}
@@ -293,7 +310,8 @@ async function browse(
 	);
 	const emptyState =
 		selection.query.trim() === "" ? "No artefacts in this origin scope." : "No matching catalogue text.";
-	const state = page.items.length === 0 ? emptyState : `Items 1–${page.items.length}: select for metadata`;
+	const instruction = client.openVersion === undefined ? "select for metadata" : "select to open or inspect";
+	const state = page.items.length === 0 ? emptyState : `Items 1–${page.items.length}: ${instruction}`;
 	const navigation = page.nextCursor === undefined ? [] : ["Next page"];
 	checkOrigin(client);
 	const action = await ui.select(
