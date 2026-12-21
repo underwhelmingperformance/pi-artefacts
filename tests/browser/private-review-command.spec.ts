@@ -148,12 +148,18 @@ test("Escape closes the Run dialog without cancelling the element picker", async
 	const pick = page.getByRole("button", { name: "Pick element", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+	await frame.evaluate((node) => {
+		node.style.height = "280px";
+		window.scrollTo(0, 0);
+	});
 	await pick.click();
-	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
-	const target = preview.getByText(originalContext, { exact: true });
+	const target = frame.contentFrame().getByText(originalContext, { exact: true });
 	await expect(target).toHaveJSProperty("tabIndex", 0);
 
 	const runButton = page.getByRole("button", { name: "Run", exact: true });
+	await expect(frame).toBeInViewport({ ratio: 1 });
+	await expect(runButton).toBeInViewport({ ratio: 1 });
 	await runButton.click();
 	const dialog = page.getByRole("dialog", { name: "Interactive preview" });
 	await expect(dialog.getByRole("button", { name: "Close" })).toBeFocused();
