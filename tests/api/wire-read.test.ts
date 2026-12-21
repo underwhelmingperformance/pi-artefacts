@@ -74,6 +74,13 @@ describe(encodeWireReadSnapshot, () => {
 		);
 	});
 
+	it("returns raw bytes as base64 when requested even for valid text", () => {
+		const snapshot = readSnapshot(new TextEncoder().encode("hello"));
+		expect(encodeWireReadSnapshot(snapshot, "base64")).toStrictEqual(
+			expectedWire(snapshot, { kind: "base64", data: "aGVsbG8=" }),
+		);
+	});
+
 	it("detaches transport metadata and content from the verified read", () => {
 		const snapshot = readSnapshot(new TextEncoder().encode("hello"));
 		const original = structuredClone(snapshot);

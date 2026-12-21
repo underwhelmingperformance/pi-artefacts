@@ -172,6 +172,11 @@ const versionNumber: Schema = { type: "integer", minimum: 1, maximum: Number.MAX
 const scroll: Schema = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const limitBytes: Schema = { type: "integer", minimum: 0, maximum: DEFAULT_FILE_INPUT_LIMITS.versionBytes };
 const paths = fileArray(filePath);
+export const defaultReadBytes = 64 * 1024;
+export const readInstructions =
+	`Use paths to select files, content "all" for complete content or "base64" for binary data. Return up to ${DEFAULT_FILE_INPUT_LIMITS.files} files and ${DEFAULT_FILE_INPUT_LIMITS.versionBytes / (1024 * 1024)} MiB per read.` as const;
+export const readGuidance = `Read returns the inventory in version.files and defaults to "text" with a ${defaultReadBytes / 1024} KiB budget for whole UTF-8 text and JSON files, starting with index.html. ${readInstructions} Set limitBytes to change the byte budget. Check omitted and truncated before treating a read as complete.`;
+const readContent = { ...literal("text", "all", "base64"), description: readGuidance };
 const version = object(
 	{
 		ref,
@@ -187,11 +192,26 @@ const version = object(
 	["appData"],
 );
 const publicationReceipt = object({ ...receiptFields, version });
-const readSnapshot = object({
-	version,
-	files: fileArray(object({ info: fileInfo, content: wireContent })),
-	truncated: literal(true, false),
+const readFiles = fileArray(object({ info: fileInfo, content: wireContent }));
+const readOmission = object({
+	path: filePath,
+	reason: literal("not-requested", "non-text", "file-limit", "byte-limit"),
 });
+const readSnapshot = union(
+	object({ version, files: readFiles, truncated: literal(false) }),
+	object({
+		version,
+		files: readFiles,
+		truncated: literal(true),
+		omitted: {
+			type: "array",
+			items: readOmission,
+			minItems: 1,
+			maxItems: version.properties.files.maxItems,
+		},
+		next: literal(readInstructions),
+	}),
+);
 const failure = object(
 	{
 		code: literal(
@@ -296,6 +316,7 @@ export const artefactToolParameters = {
 			target: openTarget,
 			viewer: literal("static"),
 			launch: literal(true, false),
+			content: readContent,
 			paths,
 			limitBytes,
 		},
@@ -323,6 +344,7 @@ export const artefactToolParameters = {
 			"target",
 			"viewer",
 			"launch",
+			"content",
 			"paths",
 			"limitBytes",
 			"scope",
@@ -379,7 +401,11 @@ export const artefactToolParameters = {
 		object({ action: literal("open"), target: openTarget, viewer: literal("static"), launch: literal(true, false) }, [
 			"launch",
 		]),
-		object({ action: literal("read"), target: contentTarget, paths, limitBytes }, ["paths", "limitBytes"]),
+		object({ action: literal("read"), target: contentTarget, content: readContent, paths, limitBytes }, [
+			"content",
+			"paths",
+			"limitBytes",
+		]),
 		object({ action: literal("operation", "reconcile"), operation_id: operationId }),
 	),
 };

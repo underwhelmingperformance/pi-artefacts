@@ -11,6 +11,7 @@ import { artefactToolRendering } from "../../src/pi/artefact-tool-rendering.ts";
 import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
+	readInstructions,
 	validateArtefactToolInput,
 	validateArtefactToolOutput,
 } from "../../src/pi/artefact-tool-schema.ts";
@@ -260,6 +261,11 @@ describe("artefact tool portable schemas", () => {
 		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: true },
 		{ action: "open", target: { kind: "version", ref: { artefactId, version: 1 } }, viewer: "static", launch: false },
 		{ action: "read", target: { kind: "binding", bindingId } },
+		...["all", "text", "base64"].map((content) => ({
+			action: "read",
+			target: { kind: "binding", bindingId },
+			content,
+		})),
 		{ action: "read", target: { kind: "binding", bindingId }, paths: ["\u2028"] },
 		{
 			action: "read",
@@ -319,6 +325,7 @@ describe("artefact tool portable schemas", () => {
 			source: { kind: "files", files: [] },
 		},
 		{ action: "read", target: { kind: "binding", bindingId }, paths: [""] },
+		{ action: "read", target: { kind: "binding", bindingId }, content: "binary" },
 		{ action: "read" },
 		{ action: "read", target: { kind: "binding", bindingId }, limitBytes: -1 },
 		{ action: "read", target: { kind: "binding", bindingId }, limitBytes: 16 * 1024 * 1024 + 1 },
@@ -399,7 +406,18 @@ describe("artefact tool portable schemas", () => {
 			action: "open",
 			value: { kind: "gallery", launch, instruction: galleryInstruction },
 		})),
-		{ schemaVersion: 1, ok: true, action: "read", value: { version, files: [], truncated: true } },
+		{
+			schemaVersion: 1,
+			ok: true,
+			action: "read",
+			value: {
+				version,
+				files: [],
+				truncated: true,
+				omitted: [{ path: "index.html", reason: "byte-limit" }],
+				next: readInstructions,
+			},
+		},
 		{ schemaVersion: 1, ok: true, action: "list", value: { items: [] } },
 		{ schemaVersion: 1, ok: true, action: "list", value: { items: [summary], nextCursor: "opaque" } },
 		{
@@ -473,6 +491,19 @@ describe("artefact tool portable schemas", () => {
 			{ url: opened.url, launch: opened.launch, execution: opened.execution },
 		].map((value) => ({ schemaVersion: 1, ok: true, action: "open", value })),
 		{ schemaVersion: 1, ok: true, action: "read", value: { ...read, truncated: "yes" } },
+		{ schemaVersion: 1, ok: true, action: "read", value: { version, files: [], truncated: true } },
+		{
+			schemaVersion: 1,
+			ok: true,
+			action: "read",
+			value: {
+				version,
+				files: [],
+				truncated: true,
+				omitted: [{ path: "index.html", reason: "invalid" }],
+				next: readInstructions,
+			},
+		},
 		{ schemaVersion: 1, ok: true, action: "read", value: { ...read, files: [{ info: version.files[0], data: [] }] } },
 		{
 			schemaVersion: 1,
@@ -768,6 +799,48 @@ describe("artefact tool display", () => {
 		expect(lines()).toStrictEqual([`${heading} · See [private link]`]);
 		component.setExpanded(true);
 		expect(lines()).toStrictEqual([heading, "Reply · See [private link]"]);
+	});
+
+	it("shows the paths and reasons for omitted content in the expanded inventory", () => {
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
+		const component = new ToolExecutionComponent(
+			"artefact",
+			"tool",
+			{ action: "read" },
+			{},
+			artefactToolRendering,
+			ui,
+			"/fixture",
+		);
+		const result = {
+			schemaVersion: 1,
+			ok: true,
+			action: "read",
+			value: {
+				version: { ...version, files: [{ ...version.files[0], bytes: 17 }] },
+				files: [],
+				truncated: true,
+				omitted: [{ path: "index.html", reason: "byte-limit" }],
+				next: readInstructions,
+			},
+		};
+		component.updateResult({
+			isError: false,
+			content: [{ type: "text", text: JSON.stringify(result) }],
+			details: { result },
+		});
+		component.setExpanded(true);
+		expect(
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean),
+		).toStrictEqual([
+			"Artefact  Published · v1 · Read 0 of 1 file",
+			"index.html · 17 bytes · Exceeds the byte limit",
+			"Ask Pi to read individual files or request complete content.",
+		]);
 	});
 
 	it("renders saved Unicode text with joiners and supplementary controls safely", () => {

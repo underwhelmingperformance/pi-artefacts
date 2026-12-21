@@ -82,6 +82,8 @@ const hosts: Host[] = [];
 const cleanups: (() => Promise<void>)[] = [];
 const explicitId = "operation_11800000-0000-8000-8000-000000000001";
 const checkRef = { artefactId: "artefact_11800000-0000-8000-8000-000000000001", version: 3 };
+const readInstructions =
+	'Use paths to select files, content "all" for complete content or "base64" for binary data. Return up to 200 files and 16 MiB per read.';
 const answerRequest = {
 	batchId: "batch_11800000-0000-8000-8000-000000000001",
 	annotationId: "annotation_11800000-0000-8000-8000-000000000001",
@@ -837,7 +839,7 @@ async function verifyWirePublication({ mode, explicit }: { readonly mode: string
 		calls: [expectedCall(mode, input)],
 	});
 	const readInput = { target: { kind: "binding", bindingId: binding.id } } satisfies ReadInput;
-	const readCall = parityCall(mode, { action: "read", ...readInput });
+	const readCall = parityCall(mode, { action: "read", content: "all", ...readInput });
 	const readObserved = await value.dispatch({ ...readCall, id: "read-parent/opaque|125" });
 	const snapshot = await client.read(readInput);
 	expect(snapshot.files.map(({ info, data }) => ({ path: info.path, data }))).toStrictEqual([
@@ -2171,7 +2173,13 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			},
 		});
 		expect(bounded.result.structuredContent).toStrictEqual(
-			success("read", { version: receipt.version, files: [], truncated: true }),
+			success("read", {
+				version: receipt.version,
+				files: [],
+				truncated: true,
+				omitted: [{ path: "index.html", reason: "byte-limit" }],
+				next: readInstructions,
+			}),
 		);
 	});
 
@@ -2381,7 +2389,13 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			{
 				action: "read",
 				arguments: { action: "read", target: { kind: "binding", bindingId: binding.id }, limitBytes: 0 },
-				value: { version: receipt.version, files: [], truncated: true },
+				value: {
+					version: receipt.version,
+					files: [],
+					truncated: true,
+					omitted: receipt.version.files.map(({ path }) => ({ path, reason: "byte-limit" })),
+					next: readInstructions,
+				},
 			},
 		];
 		const outputs = await cases.reduce(
@@ -2425,6 +2439,11 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 					.slice(1, 1 + DEFAULT_FILE_INPUT_LIMITS.files)
 					.map((info) => ({ info, content: { kind: "utf8", text: "a" } })),
 				truncated: true,
+				omitted: [
+					{ path: "index.html", reason: "byte-limit" },
+					{ path: "z-asset-200.txt", reason: "file-limit" },
+				],
+				next: readInstructions,
 			}),
 		});
 		expect(value.diagnostics).toStrictEqual([]);
@@ -2506,6 +2525,102 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 	});
 
 	it.each(["cancel", "io"])("drains native read pins while preserving %s provenance", verifyWireReadDrainage);
+
+	it("sends an inventory and the entry page without the large image, then reads the selected image as base64", async () => {
+		const value = await fixture();
+		const { binding } = await toolPublicationBinding(value);
+		const html = "<h1>Moon</h1><img src='cover.png' alt='Moon'>";
+		const image = Buffer.alloc(1024 * 1024, 255);
+		const { version } = await value.host
+			.active()
+			.connect("artefact-tool")
+			.publish(
+				{
+					bindingId: binding.id,
+					expectedBindingGeneration: binding.generation,
+					versionDescription: "Moon",
+					source: {
+						kind: "files",
+						files: [
+							{ path: "cover.png", content: { kind: "bytes", data: image } },
+							{ path: "index.html", content: { kind: "utf8", text: html } },
+						],
+					},
+				},
+				{ operationId: newOperationId() },
+			);
+		const target = { kind: "version", ref: { ...version.ref } };
+		const [cover, entry] = version.files;
+		const first = await value.dispatch({ id: "text", name: "artefact", arguments: { action: "read", target } });
+		const expected = success("read", {
+			version,
+			files: [{ info: entry, content: { kind: "utf8", text: html } }],
+			truncated: true,
+			omitted: [{ path: "cover.png", reason: "non-text" }],
+			next: readInstructions,
+		});
+		expect({ content: first.result.content, structured: first.result.structuredContent }).toStrictEqual({
+			content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+			structured: expected,
+		});
+		const selected = await value.dispatch({
+			id: "cover",
+			name: "artefact",
+			arguments: { action: "read", target, paths: ["cover.png"], content: "base64" },
+		});
+		expect(selected.result.structuredContent).toStrictEqual(
+			success("read", {
+				version,
+				files: [{ info: cover, content: { kind: "base64", data: image.toString("base64") } }],
+				truncated: true,
+				omitted: [{ path: "index.html", reason: "not-requested" }],
+				next: readInstructions,
+			}),
+		);
+	});
+
+	it("prioritises index.html within the default text budget and skips non-text media with valid UTF-8", async () => {
+		const value = await fixture();
+		const { binding } = await toolPublicationBinding(value);
+		const { version } = await value.host
+			.active()
+			.connect("artefact-tool")
+			.publish(
+				{
+					bindingId: binding.id,
+					expectedBindingGeneration: binding.generation,
+					versionDescription: "Text budget",
+					source: {
+						kind: "files",
+						files: [
+							{ path: "a.css", content: { kind: "utf8", text: "a".repeat(65_536) } },
+							{ path: "cover.png", content: { kind: "utf8", text: "image" } },
+							{ path: "index.html", content: { kind: "utf8", text: "Hello" } },
+							{ path: "z.js", content: { kind: "utf8", text: "0" } },
+						],
+					},
+				},
+				{ operationId: newOperationId() },
+			);
+		const target = { kind: "binding", bindingId: binding.id };
+		const first = await value.dispatch({ id: "prioritise", name: "artefact", arguments: { action: "read", target } });
+		const [entry, script] = version.files.slice(2);
+		expect(first.result.structuredContent).toStrictEqual(
+			success("read", {
+				version,
+				files: [
+					{ info: entry, content: { kind: "utf8", text: "Hello" } },
+					{ info: script, content: { kind: "utf8", text: "0" } },
+				],
+				truncated: true,
+				omitted: [
+					{ path: "a.css", reason: "byte-limit" },
+					{ path: "cover.png", reason: "non-text" },
+				],
+				next: readInstructions,
+			}),
+		);
+	});
 
 	it("rejects read bytes that disagree with the reported size", async () => {
 		const value = await fixture({

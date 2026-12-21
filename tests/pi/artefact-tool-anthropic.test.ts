@@ -4,6 +4,7 @@ import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-age
 import { describe, expect, it } from "vitest";
 
 import { dataFields } from "../../src/domain/input-errors.ts";
+import { readGuidance } from "../../src/pi/artefact-tool-schema.ts";
 import { registerArtefactTool } from "../../src/pi/artefact-tool.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
 
@@ -93,8 +94,10 @@ describe("artefact tool Anthropic request", () => {
 			{ client, env: {}, cacheRetention: "none" },
 		);
 		const result = await stream.result();
-		expect(result.stopReason).toBe("stop");
-		expect(requests).toHaveLength(1);
+		expect({ stopReason: result.stopReason, requests: requests.length }).toStrictEqual({
+			stopReason: "stop",
+			requests: 1,
+		});
 		const tools = dataFields(requests[0]).get("tools");
 		assert.ok(Array.isArray(tools));
 		const tool = dataFields(tools[0]);
@@ -119,6 +122,7 @@ describe("artefact tool Anthropic request", () => {
 				"base_version",
 				"batchId",
 				"bindingId",
+				"content",
 				"cursor",
 				"description",
 				"expectedBindingGeneration",
@@ -145,6 +149,7 @@ describe("artefact tool Anthropic request", () => {
 		expect({
 			action: properties.get("action"),
 			appData: properties.get("app_data"),
+			content: properties.get("content"),
 			artefactId: properties.get("artefactId"),
 			scope: properties.get("scope"),
 			scroll: properties.get("scroll"),
@@ -173,6 +178,10 @@ describe("artefact tool Anthropic request", () => {
 				],
 			},
 			appData: { enum: [true, false] },
+			content: {
+				enum: ["text", "all", "base64"],
+				description: readGuidance,
+			},
 			artefactId: {
 				type: "string",
 				maxLength: 64,
@@ -186,6 +195,9 @@ describe("artefact tool Anthropic request", () => {
 			viewer: { enum: ["static"] },
 			launch: { enum: [true, false] },
 		});
+		expect(dataFields(properties.get("content")).get("description")).toMatch(
+			/64 KiB.*index.html.*paths.*200 files.*16 MiB/u,
+		);
 		expect(properties.get("ref")).toStrictEqual({
 			type: "object",
 			properties: {

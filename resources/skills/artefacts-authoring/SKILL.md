@@ -50,6 +50,24 @@ new generation. Published versions are immutable. Check `value.registry.status` 
 pending registry recording is not proof of current branch recording. Do not publish it again as a new operation merely
 to obtain a recorded status.
 
+## Open a publication or start an edit
+
+Offer to open the result after publication. Call `open` with `viewer: "static"`, `launch: true` and
+`target: { "kind": "binding", "bindingId": ... }` to follow the selected version. For a particular publication use
+`target: { "kind": "version", "ref": ... }`. A launch result of `opened` confirms that Pi requested a browser launch.
+Only report a loaded page if you observed it. With `launch` omitted or false Pi does not request a browser launch. Keep
+local viewer links private. The user can also choose a publication with `/artefacts open` in Pi.
+
+Use `list` or `versions` to find a published `ref`. Choose the operation that matches the user's intent.
+
+- Use `attach` with `ref` and `mode: "reference"` to work on the original artefact and its publication history.
+- Use `attach` with `ref` and `mode: "copy"` for an independent editable draft with no published versions.
+- Use `checkout` with `bindingId`, `expectedBindingGeneration` and `ref` to select a version of the same artefact and
+  prepare a fresh draft from it.
+
+Continue with the returned binding, generation and draft directory. Check the registry status before relying on the
+selection in this conversation.
+
 ## Inspect and recover
 
 - `action: "bindings"` pages the current branch's bindings. Recover the current binding generation and draft from these
@@ -65,9 +83,14 @@ to obtain a recorded status.
 - `action: "versions"` with `artefactId` pages immutable published metadata. Use its exact `ref` when inspecting a
   historical revision. Drafts have no published version until publication succeeds.
 - `action: "read"` takes `target: { "kind": "version", "ref": ... }` for an exact version, or
-  `{ "kind": "binding", "bindingId": ... }` for that binding's selected published version, not its editable draft.
-  Optional `paths` and `limitBytes` bound content. Check `truncated`; read results contain file metadata plus UTF-8 or
-  base64 content, and a bounded read must not be treated as the complete source.
+  `{ "kind": "binding", "bindingId": ... }` for that binding's selected published version, not its editable draft. The
+  result always includes the inventory in `value.version.files`. By default, `content: "text"` returns whole UTF-8 text
+  and JSON files within 64 KiB. Pi considers `index.html` first and omits images and other binary assets. When
+  `value.truncated` is true, inspect `value.omitted` for the paths and reasons.
+- Set `paths` to select files, for example `["index.html", "style.css"]`. Set `content: "all"` for complete content
+  using UTF-8 or base64, or `content: "base64"` for exact bytes, for example with `paths: ["chart.png"]`. Both modes
+  default to 16 MiB. Set `limitBytes` to change the budget for any mode. Each request can return up to 200 files and 16
+  MiB of decoded content. Use the same published `ref` for follow-up reads.
 
 For paged actions, follow `value.nextCursor` with the same query until absent. If a cursor becomes invalid or stale,
 restart without it. Inspect the structured `error.code`, `retryable` and any `operationId` on failure. An error or

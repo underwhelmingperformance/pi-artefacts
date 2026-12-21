@@ -217,12 +217,23 @@ function success(output: Success, args: unknown, details: unknown, expanded: boo
 			return expanded ? `${recipient}\nReply · ${reply}` : `${recipient} · ${reply}`;
 		}
 		case "read": {
-			const heading = `Read ${display(value.version.title)} · v${value.version.ref.version}${value.truncated ? " · Partial content" : ""}`;
-			return expanded
-				? [heading, ...value.version.files.map(({ path, bytes }) => `${terminalDetail(path)} · ${bytes} bytes`)].join(
-						"\n",
-					)
-				: heading;
+			const title = `${display(value.version.title)} · v${value.version.ref.version}`;
+			const heading = `${title} · Read ${value.files.length} of ${quantity(value.version.files.length, "file")}`;
+			if (!expanded) {
+				return heading;
+			}
+			const reasons = {
+				"not-requested": "Not requested",
+				"non-text": "Binary or non-text file",
+				"byte-limit": "Exceeds the byte limit",
+				"file-limit": "Exceeds the file limit",
+			};
+			const omitted = new Map(value.truncated ? value.omitted.map(({ path, reason }) => [path, reasons[reason]]) : []);
+			const inventory = value.version.files.map(({ path, bytes }) =>
+				[terminalDetail(path), quantity(bytes, "byte"), omitted.get(path)].filter(Boolean).join(" · "),
+			);
+			const next = value.truncated ? ["Ask Pi to read individual files or request complete content."] : [];
+			return [heading, ...inventory, ...next].join("\n");
 		}
 		case "list":
 		case "bindings":
