@@ -37,7 +37,7 @@ import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutlin
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
 import { sourceViewStylesheet } from "./source-view.ts";
-import { viewerCommentsMarkup } from "./viewer-comments-view.ts";
+import { viewerCommentControls, viewerCommentsMarkup } from "./viewer-comments-view.ts";
 import { viewerElementPickerStylesheet } from "./viewer-element-picker.ts";
 
 export type CheckedPublishedSnapshot = Omit<ReadSnapshot, "files"> & {
@@ -815,14 +815,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			comments === undefined
 				? ""
 				: '<button type="button" id="retry-source" aria-describedby="selection-status" hidden>Retry source selection</button>';
-		const commentControl =
-			comments === undefined
-				? ""
-				: ` <button type="button" id="open-comment" aria-controls="comment-composer">${rendition.kind === "available" ? "Whole artefact" : "Comment"}</button>`;
-		const pickControl =
-			targets === undefined || targets.size === 0
-				? ""
-				: ' <button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>';
+		const commentControl = comments === undefined ? "" : viewerCommentControls(content);
 		const runControl =
 			interactiveUrl === undefined
 				? ""
@@ -844,7 +837,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: ` <button type="button" id="follow-artefact"${openVersion ? " data-can-open" : ""} data-url="${followPath}" data-frame="${renditionPath}" data-version="${ref.version}" hidden>Follow</button>`;
 		const images = sources.some(({ content: file }) => file.kind === "image") ? " img-src data:;" : "";
 		const frameSources = `${shell.origin}${renditionPath}${interactiveUrl === undefined ? "" : ` ${interactiveUrl}`}`;
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}${pickControl}</div>`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
 		const commentsMarkup =

@@ -201,6 +201,24 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	let revealingMarker = false;
 	let focusEpoch = 0;
 	let pickWindowEpoch = 0;
+	function revealComposer() {
+		if (document.activeElement !== text || !matchMedia("(max-width: 48rem)").matches) {
+			return;
+		}
+		const height = visualViewport?.height ?? document.documentElement.clientHeight;
+		if (composer.offsetHeight <= height) {
+			composer.scrollIntoView({ block: "nearest" });
+			return;
+		}
+		const { top } = (target.hidden === false ? target : text).getBoundingClientRect();
+		const { bottom } = add.getBoundingClientRect();
+		const offset = visualViewport?.offsetTop ?? 0;
+		if (bottom - top <= height && (top < offset || bottom > offset + height)) {
+			window.scrollBy(0, (top + bottom - height) / 2 - offset);
+		}
+	}
+	text.addEventListener("focus", revealComposer);
+	visualViewport?.addEventListener("resize", revealComposer);
 	document.addEventListener("focusin", () => {
 		focusEpoch++;
 	});

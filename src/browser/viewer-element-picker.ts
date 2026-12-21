@@ -200,6 +200,16 @@ export function createElementPicker(
 	};
 	const markers = document.createElement("div");
 	markers.id = "pin-markers";
+	const passage = document.querySelector<HTMLButtonElement>("#select-passage");
+	const help = document.createElement("p");
+	help.id = "passage-help";
+	help.hidden = true;
+	help.textContent = "Select text in the preview, then choose Comment on selection or Use passage.";
+	panel.prepend(help);
+	function hidePassageHelp() {
+		help.hidden = true;
+		frame.removeAttribute("aria-describedby");
+	}
 	const quoteButton = document.createElement("button");
 	quoteButton.id = "comment-selection";
 	quoteButton.type = "button";
@@ -222,6 +232,10 @@ export function createElementPicker(
 	function offer(quote?: SelectedText) {
 		offered = quote;
 		quoteButton.hidden = !quote;
+		if (passage) {
+			passage.textContent = quote ? "Use passage" : "Select passage";
+			passage.setAttribute("aria-controls", quote ? "comment-composer" : "rendition-panel");
+		}
 	}
 	quoteButton.addEventListener("keydown", (event) => {
 		if (
@@ -236,17 +250,31 @@ export function createElementPicker(
 			quoteMode.key(event.key);
 		}
 	});
-	quoteButton.addEventListener("click", (event) => {
-		if (event.isTrusted && !quoteButton.disabled && offered && visible() && !picking && !spotlight) {
-			const quote = offered;
-			offer();
-			if (quoteMode?.kind === "select") {
-				quoteMode.select(quote);
-				return;
-			}
-			selectText(quote);
+	function choosePassage(event: Readonly<Pick<MouseEvent, "isTrusted" | "currentTarget">>) {
+		if (!event.isTrusted || quoteButton.disabled || !visible() || picking || spotlight) {
+			return;
 		}
-	});
+		if (event.currentTarget === passage && !offered) {
+			help.hidden = false;
+			frame.setAttribute("aria-describedby", help.id);
+			help.scrollIntoView({ block: "start" });
+			frame.focus({ preventScroll: true });
+			return;
+		}
+		if (!offered) {
+			return;
+		}
+		const quote = offered;
+		offer();
+		hidePassageHelp();
+		if (quoteMode?.kind === "select") {
+			quoteMode.select(quote);
+			return;
+		}
+		selectText(quote);
+	}
+	passage?.addEventListener("click", choosePassage);
+	quoteButton.addEventListener("click", choosePassage);
 	frame.after(markers, quoteButton);
 	const viewportKey = () => `${frame.clientWidth}:${frame.clientHeight}`;
 	const pickHelp =
@@ -343,6 +371,7 @@ export function createElementPicker(
 	}
 
 	function stop(restoreFocus = false) {
+		hidePassageHelp();
 		pendingFocus?.finish(false);
 		if (picking === undefined) {
 			return;
@@ -1082,6 +1111,13 @@ export function createElementPicker(
 		button,
 		enableQuote(enabled) {
 			quoteEnabled = enabled;
+			if (passage) {
+				passage.hidden = !visible();
+				passage.disabled = !enabled || connection.kind === "unloaded";
+			}
+			if (!enabled) {
+				hidePassageHelp();
+			}
 			quoteButton.disabled = !enabled && quoteMode?.kind !== "select";
 		},
 		compareQuote(key) {

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import type { ReviewContent } from "../export/static-html.ts";
 import { escapeSource } from "./source-highlighting.ts";
 
 function viewerEarlierPinsMarkup(version: number): string {
@@ -8,6 +9,24 @@ function viewerEarlierPinsMarkup(version: number): string {
 <p id="earlier-pins-status" role="status"></p><ol></ol>
 <button type="button" id="earlier-pins-pager" aria-disabled="true">Newest earlier comments</button>
 </details>`;
+}
+
+export function viewerCommentControls({ targets, text }: ReviewContent): string {
+	if (!targets) {
+		return '<button type="button" id="open-comment" aria-controls="comment-composer">Comment</button>';
+	}
+	const passage =
+		text !== undefined && text.trim() !== ""
+			? '<button type="button" id="select-passage" aria-controls="rendition-panel" disabled>Select passage</button>'
+			: "";
+	const pick =
+		targets.size > 0
+			? '<button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>'
+			: "";
+	return `<div id="comment-targets" role="group" aria-labelledby="comment-targets-label">
+<span id="comment-targets-label">Comment</span>
+<button type="button" id="open-comment" aria-controls="comment-composer">Whole artefact</button>
+${passage}${pick}</div>`;
 }
 
 export function viewerCommentsMarkup(path: string, title: string, version: number, earlierAvailable = false): string {
@@ -22,7 +41,7 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 <section id="comment-composer" aria-labelledby="comment-heading" hidden>
 <h2 id="comment-heading">Whole artefact</h2>
 <p>${escapeSource(title)} · Version ${version}</p>
-<p id="comment-target" role="status" hidden><strong></strong> <bdi></bdi></p>
+<p id="comment-target" role="status" tabindex="0" hidden><strong></strong> <bdi></bdi></p>
 <form id="comment-form" method="post" autocomplete="off">
 <label id="comment-label" for="whole-artefact-comment">Whole-artefact comment</label>
 <textarea id="whole-artefact-comment" rows="4" maxlength="16384" required disabled spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" writingsuggestions="false"></textarea>

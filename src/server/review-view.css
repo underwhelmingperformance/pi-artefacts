@@ -21,12 +21,53 @@
 	@apply my-0 py-0.5;
 }
 
+#comment-targets {
+	@apply flex min-w-0 flex-wrap items-center gap-1 rounded-[0.625rem] bg-subtle p-1;
+}
+
+#comment-targets-label {
+	@apply px-2 text-[0.875rem] font-[600];
+}
+
+#select-passage {
+	@apply w-[8.25rem];
+}
+
+#passage-help {
+	@apply mt-0 mb-2 rounded-[0.5rem] bg-subtle px-3 py-2 text-[0.875rem];
+}
+
 #viewer-comments {
 	@apply col-start-2 row-start-1 min-w-0 max-w-[44rem];
 }
 
 #viewer-comments:has(section:not([hidden]), #comments[open], #comment-status:not(:empty), > button:not([hidden])) {
 	@apply col-span-full row-start-2;
+}
+
+@media (max-width: 38rem) {
+	#view-mode button,
+	#comments > summary {
+		@apply px-1 py-1.5 text-[0.8125rem];
+	}
+
+	#comment-targets {
+		@apply grid grow grid-cols-2;
+	}
+
+	#select-passage {
+		@apply w-auto;
+	}
+}
+
+@media (max-width: 22rem) {
+	#viewer-comments {
+		@apply col-span-full row-start-2;
+	}
+
+	#view-mode {
+		@apply col-span-full;
+	}
 }
 
 #viewer-comments section,
@@ -297,4 +338,34 @@ main:has(:is(#pin-choice, #quote-choice):not([hidden])) > :not(#review-layout),
 }
 #submitted-annotations button[data-locate-quote]:not([hidden]) {
 	@apply mt-1 block;
+}
+
+@media (max-width: 48rem) {
+	#comment-composer {
+		@apply bg-subtle;
+	}
+
+	#comment-heading {
+		@apply mb-0 text-[1rem];
+	}
+
+	#comment-heading + p {
+		@apply my-1 max-h-[3em] overflow-auto text-[0.875rem] text-muted;
+	}
+
+	#comment-composer #comment-target {
+		@apply box-border max-h-[18dvh] overflow-auto bg-surface px-2 py-1 whitespace-pre-wrap;
+	}
+
+	#comment-form textarea {
+		@apply my-1 h-[clamp(4rem,18dvh,8rem)];
+	}
+
+	#draft-status {
+		@apply my-1;
+	}
+
+	#add-comment:enabled {
+		@apply border-accent bg-accent text-surface;
+	}
 }

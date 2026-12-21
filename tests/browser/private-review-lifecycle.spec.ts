@@ -339,6 +339,98 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 	});
 }
 
+test("groups the available comment targets and guides passage selection before pairing", async ({ page }) => {
+	await page.setViewportSize({ width: 320, height: 568 });
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-comment-targets-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+
+	const targets = page.getByRole("group", { name: "Comment", exact: true });
+	const choices = targets.getByRole("button");
+	await expect(choices).toHaveText(["Whole artefact", "Select passage", "Pick element"]);
+	await expect(targets).toBeInViewport({ ratio: 1 });
+	await page.getByRole("button", { name: "Exact source" }).press("Enter");
+	await expect(choices).toHaveText(["Whole artefact"]);
+	await page.getByRole("button", { name: "Limited source-derived preview" }).press("Enter");
+	await targets.getByRole("button", { name: "Select passage" }).press("Enter");
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+	await expect(frame).toBeFocused();
+	await expect(frame).toHaveAccessibleDescription(/Select text.*Comment on selection/u);
+	await expect(page.locator("#pairing-code")).toBeEmpty();
+	await frame.contentFrame().getByText("Quarterly breakdown", { exact: true }).press("Enter");
+	await page.keyboard.press("ControlOrMeta+a");
+	await targets.getByRole("button", { name: "Use passage" }).press("Enter");
+	await pairPreview(page, terminal);
+	const editor = page.getByRole("textbox", { name: "Text comment" });
+	await expect(editor).toBeFocused();
+	await expect(editor).toHaveAccessibleDescription(/^Demo report.*End of report$/u);
+	await closeReview(page);
+	await terminal.quit();
+});
+
+for (const action of ["Comment on selection", "Use passage"]) {
+	test(`keeps a long passage, the editor and Add comment in view on a narrow screen after ${action}`, async ({
+		page,
+	}) => {
+		await page.setViewportSize({ width: 320, height: 480 });
+		await page.emulateMedia({ colorScheme: "dark" });
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-comment-panel-"));
+		await using terminal = launchPi("regular", scratch.path, "initial");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await openPreview(page, terminal);
+		if (action === "Use passage") {
+			await page.getByRole("button", { name: "Whole artefact" }).click();
+			await pairPreview(page, terminal);
+			await expect(page.getByRole("textbox", { name: "Whole-artefact comment" })).toBeEditable();
+		}
+		await page.getByRole("button", { name: "Select passage" }).click();
+		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+		await frame
+			.contentFrame()
+			.locator("p")
+			.filter({ hasText: "Long paragraph" })
+			.evaluate((paragraph) => {
+				document.getSelection()?.selectAllChildren(paragraph);
+			});
+		if (action === "Use passage") {
+			await page.evaluate(() => {
+				window.scrollTo(0, 0);
+			});
+		}
+		await page.getByRole("button", { name: action }).click();
+		if (action === "Comment on selection") {
+			await pairPreview(page, terminal);
+		}
+
+		const composer = page.getByRole("region", { name: "Selected text" });
+		const editor = composer.getByRole("textbox", { name: "Text comment" });
+		await expect(editor).toBeFocused();
+		const add = composer.getByRole("button", { name: "Add comment" });
+		const target = composer.getByRole("status").filter({ hasText: "Long paragraph" });
+		const checkPanel = async () => {
+			await expect(target).toBeInViewport({ ratio: 1 });
+			await expect(editor).toBeInViewport({ ratio: 1 });
+			await expect(add).toBeInViewport({ ratio: 1 });
+		};
+		await checkPanel();
+		await page.setViewportSize({ width: 320, height: 320 });
+		await editor.fill("Check this passage.");
+		await expect(composer.getByText("Draft saved privately.")).toBeVisible();
+		await checkPanel();
+		await editor.press("Shift+Tab");
+		await expect(target).toBeFocused();
+		await target.press("End");
+		await expect.poll(() => target.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+		await target.press("Tab");
+		await expect(editor).toBeFocused();
+		await add.press("Enter");
+		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+		await closeReview(page);
+		await terminal.quit();
+	});
+}
+
 test("keeps a recovered comment and its quotation out of an unpaired duplicate tab", async ({ page, context }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-duplicate-review-"));
 	await using terminal = launchPi("regular", scratch.path, "initial");
@@ -1261,7 +1353,9 @@ for (const draft of ["empty", "saved", "reloaded"]) {
 		if (draft === "reloaded") {
 			await page.reload();
 		}
-		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+		const rendition = page.getByTitle("Limited source-derived preview", { exact: true });
+		await rendition.scrollIntoViewIfNeeded();
+		const preview = rendition.contentFrame();
 		const exact = "cafe\u0301 🌍\nand\n🧑‍🚀";
 		await preview.locator("details").evaluate((details) => {
 			const first = details.querySelector("p")?.firstChild;
