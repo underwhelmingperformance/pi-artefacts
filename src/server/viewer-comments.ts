@@ -121,6 +121,7 @@ interface ViewerCommentScope {
 	readonly session: ViewerAnnotationSession;
 	readonly signal: Readonly<AbortSignal>;
 	readonly onPairing: (confirm: ConfirmViewerReviewPairing) => () => void;
+	readonly onOffer?: (code: string | undefined) => void;
 }
 
 export type RunViewerComments = (
@@ -713,6 +714,7 @@ class PairedViewerComments {
 					!this.#offerRequests.values().some((request) => request.ticket === pending) &&
 					this.#pairing.check(pending).status === "prepared",
 			);
+			this.#admission?.ready.value?.scope?.onOffer?.(this.#pairing.shortcutCode);
 			await exchange.respond(ticket === undefined ? unavailable : jsonReply(200, { kind: "prepared", ticket }));
 			return;
 		}
@@ -923,6 +925,7 @@ class PairedViewerComments {
 						this.stop(sent.error);
 					} else if (sent) {
 						this.#pairing.recordDelivery(ticket);
+						scope.onOffer?.(this.#pairing.shortcutCode);
 					}
 				}
 				return undefined;

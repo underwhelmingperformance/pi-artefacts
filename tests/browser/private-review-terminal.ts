@@ -193,6 +193,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 	const diagnostics: string[] = [];
 	let pairingDisplayed = false;
 	let watchPairingEntry = false;
+	let watchOffer: "idle" | "prompt" | "code" = "idle";
 	const fixture = await authoringRuntimeFixture({
 		workspaceDirectory: root,
 		initialManager: () => {
@@ -249,6 +250,18 @@ async function run(register: ReviewRegistration): Promise<void> {
 				if (data.includes("Paste or type the browser code, then press Enter.")) {
 					pairingDisplayed = false;
 				}
+				if (watchOffer === "prompt" && data.includes("Press F8")) {
+					watchOffer = "code";
+					reply("offered", true);
+				}
+				if (watchOffer === "code") {
+					const match = /Press Enter only if your tab shows (?<code>[a-f0-9]{8})/u.exec(stripVTControlCharacters(data));
+					const code = match?.groups?.["code"];
+					if (code !== undefined) {
+						watchOffer = "idle";
+						reply("compared", code);
+					}
+				}
 				if (watchPairingEntry && data.includes("Pairing code: 1 of 8 characters entered")) {
 					watchPairingEntry = false;
 					reply("pairing-entry", true);
@@ -298,6 +311,10 @@ async function run(register: ReviewRegistration): Promise<void> {
 			if (typeof message === "object" && message !== null && "endViewerReview" in message) {
 				terminal.input("\u0003");
 				reply("viewer-review-ended", true);
+			}
+			if (typeof message === "object" && message !== null && "watchOffer" in message) {
+				watchOffer = "prompt";
+				reply("watching", true);
 			}
 			if (typeof message === "object" && message !== null && "watchPairingEntry" in message) {
 				watchPairingEntry = true;

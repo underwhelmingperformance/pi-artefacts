@@ -44,12 +44,12 @@ function viewerReviewRunner(
 						withBrowserReviewDialog(
 							ui,
 							session.signal,
-							async (dialogSignal, onPairing) => {
+							async (dialogSignal, onPairing, onOffer) => {
 								// Join the short fence before offering pairing, without holding it across the dialog.
 								await checked;
 								dialogSignal.throwIfAborted();
 								session.requireDelivery();
-								await use({ session, signal: dialogSignal, onPairing });
+								await use({ session, signal: dialogSignal, onPairing, onOffer });
 							},
 							"renewable",
 							current,

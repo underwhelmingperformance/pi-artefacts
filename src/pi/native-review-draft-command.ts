@@ -4,7 +4,7 @@ import type {
 	ExtensionContext,
 	ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { decodePrintableKey, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { decodePrintableKey, isKeyRepeat, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { OperationId } from "../api/types.ts";
@@ -80,9 +80,14 @@ export function currentReviewRecipient(
 const activeDialogs = new WeakSet<object>();
 
 type DialogPairing = ConfirmReviewPairing | ConfirmViewerReviewPairing;
+type PairingShortcut =
+	| "waiting"
+	| "manual"
+	| { readonly code: string; readonly comparing: boolean; displayed: boolean };
 type OpenBrowserReview = (
 	signal: Readonly<AbortSignal>,
 	onPairing: (confirm: DialogPairing) => () => void,
+	onOffer: (code: string | undefined) => void,
 ) => Promise<void>;
 
 export async function withBrowserReviewDialog(
@@ -133,11 +138,22 @@ async function browserReviewDialog(
 			confirm = undefined;
 		};
 	};
-	const mounted = Promise.withResolvers<() => void>();
+	const mounted = Promise.withResolvers<{ done: () => void; onOffer: (code: string | undefined) => void }>();
 	// Pi's inline custom UI dismisses the active selector; viewer pairing must leave it in place.
 	const options = pairingMode === "renewable" ? { overlay: true } : undefined;
 	const dialog = ui.custom<void>((tui, _theme, _keys, done) => {
 		let code = "";
+		let shortcut: PairingShortcut = pairingMode === "renewable" ? "waiting" : "manual";
+		const onOffer = (candidate: string | undefined) => {
+			if (signal.aborted || shortcut === "manual" || (shortcut !== "waiting" && shortcut.code === candidate)) {
+				return;
+			}
+			shortcut =
+				shortcut === "waiting" && candidate !== undefined
+					? { code: candidate, comparing: false, displayed: false }
+					: "manual";
+			tui.requestRender();
+		};
 		const instructions = "Paste or type the browser code, then press Enter.";
 		let message = instructions;
 		let paired = false;
@@ -176,13 +192,24 @@ async function browserReviewDialog(
 				signal.addEventListener("abort", dismiss, { once: true });
 			}
 		}
-		mounted.resolve(done);
+		mounted.resolve({ done, onOffer });
 		return {
-			render: (width) =>
-				wrapTextWithAnsi(
-					`Private review in browser. Escape or Ctrl+C: Close\n${message}${paired ? "" : `\nPairing code: ${code.length} of ${reviewPairingCodeLength} characters entered`}`,
-					width,
-				),
+			render: (width) => {
+				const heading = "Private review in browser. Escape or Ctrl+C: Close";
+				const progress = paired
+					? ""
+					: `\nPairing code: ${code.length} of ${reviewPairingCodeLength} characters entered`;
+				if (typeof shortcut === "object") {
+					const prompt = (step: string) => wrapTextWithAnsi(`${heading}\n${step}\n${instructions}`, width);
+					const comparison = prompt(`Press Enter only if your tab shows ${shortcut.code}.`);
+					const lines = shortcut.comparing ? comparison : prompt("Press F8 to show the code for comparison.");
+					shortcut.displayed = Math.max(lines.length, comparison.length) <= tui.terminal.rows;
+					if (shortcut.displayed) {
+						return lines;
+					}
+				}
+				return wrapTextWithAnsi(`${heading}\n${message}${progress}`, width);
+			},
 			invalidate: () => {},
 			handleInput: (input) => {
 				if (matchesKey(input, "escape") || matchesKey(input, "ctrl+c")) {
@@ -197,9 +224,24 @@ async function browserReviewDialog(
 				) {
 					return;
 				}
+				if (matchesKey(input, "f8")) {
+					if (typeof shortcut === "object" && !shortcut.comparing && shortcut.displayed && !isKeyRepeat(input)) {
+						shortcut = { code: shortcut.code, comparing: true, displayed: false };
+						tui.requestRender();
+					}
+					return;
+				}
 				if (matchesKey(input, "enter")) {
+					if (
+						shortcut === "waiting" ||
+						(typeof shortcut === "object" && (!shortcut.comparing || !shortcut.displayed || isKeyRepeat(input)))
+					) {
+						return;
+					}
+					const submitted = typeof shortcut === "object" ? shortcut.code : code;
+					shortcut = "manual";
 					const confirmCode = confirm;
-					const result = code.length === reviewPairingCodeLength ? (confirmCode?.(code) ?? false) : false;
+					const result = submitted.length === reviewPairingCodeLength ? (confirmCode?.(submitted) ?? false) : false;
 					code = "";
 					if (typeof result === "boolean") {
 						showResult(result);
@@ -208,15 +250,18 @@ async function browserReviewDialog(
 						pending.confirmation = complete(result, confirmCode);
 					}
 				} else if (matchesKey(input, "backspace")) {
+					shortcut = "manual";
 					code = code.slice(0, -1);
 				} else {
 					const paste = pastedPairingCode(input);
 					const character = decodePrintableKey(input) ?? input;
 					if (paste !== undefined) {
+						shortcut = "manual";
 						paired = false;
 						code = paste;
 						message = code === "" ? "Paste the complete eight-character code from the browser." : instructions;
 					} else if (code.length < reviewPairingCodeLength && /^[a-fA-F0-9]$/u.test(character)) {
+						shortcut = "manual";
 						paired = false;
 						message = instructions;
 						code += character.toLowerCase();
@@ -227,16 +272,16 @@ async function browserReviewDialog(
 			dispose: cancel,
 		};
 	}, options);
-	const done = await Promise.race([mounted.promise, dialog]);
+	const prompt = await Promise.race([mounted.promise, dialog]);
 	try {
-		if (typeof done === "function" && !signal.aborted) {
-			await open(signal, onPairing);
+		if (prompt !== undefined && !signal.aborted) {
+			await open(signal, onPairing, prompt.onOffer);
 		}
 	} finally {
 		cancel();
 		await pending.confirmation;
 		if (pairingMode === "once") {
-			done?.();
+			prompt?.done();
 		}
 		await dialog;
 	}

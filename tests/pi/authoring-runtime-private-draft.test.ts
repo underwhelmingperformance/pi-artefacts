@@ -760,6 +760,97 @@ describe("whole-document annotations", () => {
 describe("exact-point private draft runtime", () => {
 	afterEach(closeHosts);
 
+	it("keeps manual entry when the comparison would not fit", async () => {
+		const fixture = await host();
+		const terminal = captureTerminal(42, 5);
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: terminal.terminal,
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			const { ui } = fixture.runtime.session.extensionRunner.createCommandContext();
+			const confirm = vi.fn<(code: string) => boolean>(() => true);
+			const shortcut = "\u001B[19~";
+			const prompt = terminal.frame((frame) => frame.includes("Private review in browser"));
+			await withBrowserReviewDialog(
+				ui,
+				new AbortController().signal,
+				async (_signal, onPairing, onOffer) => {
+					const remove = onPairing(confirm);
+					await prompt;
+					const offered = terminal.frame(() => true);
+					onOffer("defa0001");
+					await expect(offered).resolves.not.toContain("F8");
+					terminal.input(shortcut);
+					terminal.input("\r");
+					expect(confirm.mock.calls).toStrictEqual([]);
+					remove();
+				},
+				"renewable",
+			);
+		} finally {
+			mode.stop();
+		}
+	});
+
+	it.each([
+		{ interruption: "another offer", offers: [undefined, "defa0001"] },
+		{ interruption: "manual entry", offers: [] },
+	])("requires a visible comparison before Enter and cancels it on $interruption", async ({ offers }) => {
+		const fixture = await host();
+		const terminal = captureTerminal(100, 45);
+		const mode = new InteractiveMode(fixture.runtime, {
+			terminal: terminal.terminal,
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			const { ui } = fixture.runtime.session.extensionRunner.createCommandContext();
+			const confirm = vi.fn<(code: string) => boolean>(() => true);
+			const shortcut = "\u001B[19~";
+			const prompt = terminal.frame((frame) => frame.includes("Private review in browser"));
+			await withBrowserReviewDialog(
+				ui,
+				new AbortController().signal,
+				async (_signal, onPairing, onOffer) => {
+					const remove = onPairing(confirm);
+					await prompt;
+					const offered = terminal.frame((frame) => frame.includes("F8"));
+					onOffer("defa0001");
+					terminal.input(shortcut);
+					await expect(offered).resolves.not.toContain("defa0001");
+					terminal.input("\r");
+					const compared = terminal.frame((frame) => frame.includes("defa0001"));
+					terminal.input(shortcut);
+					terminal.input("\r");
+					await expect(compared).resolves.toContain("Enter");
+					terminal.input("\u001B[13;1:2u");
+					for (const candidate of offers) {
+						onOffer(candidate);
+						terminal.input(shortcut);
+						terminal.input("\r");
+					}
+					const manual = terminal.frame((frame) => frame.includes("1 of 8 characters entered"));
+					terminal.input("b");
+					terminal.input(shortcut);
+					await expect(manual).resolves.not.toContain("F8");
+					for (const character of "cde0002") {
+						terminal.input(character);
+					}
+					terminal.input(shortcut);
+					expect(confirm.mock.calls).toStrictEqual([]);
+					terminal.input("\r");
+					expect(confirm.mock.calls).toStrictEqual([["bcde0002"]]);
+					remove();
+				},
+				"renewable",
+			);
+		} finally {
+			mode.stop();
+		}
+	});
+
 	it.each(["once", "renewable"] as const)(
 		"accepts a complete paste in the %s pairing prompt only after Enter",
 		async (pairingMode) => {

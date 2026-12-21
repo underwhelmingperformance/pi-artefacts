@@ -14,7 +14,7 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 	const recovery = createHash("sha256").update(path).digest("hex");
 	return `<div id="viewer-comments" data-url="${escapeSource(path)}" data-recovery="${recovery}" hidden>
 <section id="review-pairing" aria-label="Pair review with Pi" hidden>
-<p id="pairing-help" hidden>Paste or type <code id="pairing-code"></code> in Pi’s pairing prompt and press Enter. Then continue here.</p>
+<p id="pairing-help" hidden>In Pi, press F8 to show the code. Press Enter only if it matches <code id="pairing-code"></code>. If F8 is unavailable, paste or type this code in Pi and press Enter. Then continue here.</p>
 <button type="button" id="copy-code" aria-describedby="pairing-help" hidden>Copy code</button>
 <span role="status" id="copy-status"></span>
 <button type="button" id="continue-review">Continue review</button>

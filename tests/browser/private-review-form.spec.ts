@@ -81,6 +81,10 @@ test("copies only the current pairing code and unlocks the confirmed tab", async
 	const pasted = await page.locator("html").getAttribute("data-copied");
 	assert.ok(pasted !== null);
 	await expect(page.locator("#pairing-code")).toHaveText(pasted);
+	terminal.send("\u001B[19~");
+	terminal.send({ watchPairingEntry: true });
+	terminal.send("a");
+	expect(await terminal.reply("pairing-entry")).toBe(true);
 	const paired = terminal.reply("paired");
 	terminal.command(pasted);
 	expect(await paired).toBe(true);
@@ -491,6 +495,57 @@ async function failNextContinue(
 }
 
 for (const tuiMode of ["regular", "fullscreen"] as const) {
+	test(`requires a fresh code comparison after the first review expires in ${tuiMode} Pi`, async ({
+		page,
+		context,
+	}) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-confirm-"));
+		await using terminal = launchPi(tuiMode, scratch.path, "comments");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await openPreview(page, terminal);
+		const request = async (tab: Readonly<Pick<Page, "locator" | "getByRole">>) => {
+			terminal.send({ watchOffer: true });
+			expect(await terminal.reply("watching")).toBe(true);
+			await tab.getByRole("button", { name: "Whole artefact" }).click();
+			await expect(tab.locator("#pairing-help")).toContainText("F8");
+			expect(await terminal.reply("offered")).toBe(true);
+		};
+		const compare = async (tab: Readonly<Pick<Page, "locator">>) => {
+			terminal.send("\u001B[19~");
+			const code = await terminal.reply("compared");
+			assert.ok(typeof code === "string");
+			await expect(tab.locator("#pairing-code")).toHaveText(code);
+		};
+		const other = await context.newPage();
+		await other.goto(page.url());
+		await request(other);
+		await compare(other);
+		terminal.send({ expireReview: true });
+		expect(await terminal.reply("expired")).toBe(true);
+		await request(page);
+		terminal.send("\r");
+		await compare(page);
+		const proceed = page.getByRole("button", { name: "Continue review" });
+		await proceed.click();
+		await expect(page.locator("#comment-status")).toHaveText("Confirm the pairing code in Pi, then continue.");
+		const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+		await expect(editor).toBeDisabled();
+		await expect(page.locator("#submitted-annotations")).toBeEmpty();
+		terminal.send("\r");
+		expect(await terminal.reply("paired")).toBe(true);
+		await proceed.click();
+		await expect(editor).toBeEditable();
+		await page.getByText("Comments", { exact: true }).click();
+		await expect(page.locator("#submitted-annotations")).toContainText("Comment 20");
+		await other.getByRole("button", { name: "Continue review" }).click();
+		await expect(other.locator("#comment-status")).toContainText("This pairing is no longer valid.");
+		await expect(other.locator("#submitted-annotations")).toBeEmpty();
+		await closeReview(page);
+		terminal.send({ check: true });
+		expect(await terminal.reply("checked")).toBe(true);
+		await terminal.quit();
+	});
+
 	test(`switches an unsent pin draft to Whole artefact after acknowledged Close in ${tuiMode} Pi`, async ({ page }) => {
 		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-close-whole-draft-"));
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
@@ -1411,6 +1466,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await second.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		await expect(second.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 		const offeredCode = await second.locator("#pairing-code").textContent();
+		terminal.send("\u001B[19~");
 		await page.getByRole("button", { name: "Close review" }).click();
 		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
 		await expect(page).toHaveURL(url);

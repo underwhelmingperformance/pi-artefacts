@@ -53,6 +53,12 @@ export class PrivateReviewPairing {
 		return this.#pending.values().some(({ delivered }) => delivered === true);
 	}
 
+	get shortcutCode(): string | undefined {
+		// A second ticket must never inherit the shortcut, even after the first tab closes.
+		const first = this.#pending.values().next().value;
+		return this.#serial === 1 && first?.delivered === true ? first.code : undefined;
+	}
+
 	recordDelivery(ticket: string): void {
 		const pending = this.#pending.get(ticket);
 		if (pending?.code !== undefined) {

@@ -37,7 +37,15 @@ await runReviewTerminal((pi, { handoff, agentDir, writeDiagnostic }) => {
 						monotonicNow: () => performance.now(),
 						scheduleExpiry: (expire, delayMs) => {
 							const timer = setTimeout(expire, delayMs);
+							const expireReview = (message: unknown) => {
+								if (typeof message === "object" && message !== null && "expireReview" in message) {
+									expire();
+									process.send?.({ kind: "expired", value: true });
+								}
+							};
+							process.on("message", expireReview);
 							return () => {
+								process.off("message", expireReview);
 								clearTimeout(timer);
 							};
 						},

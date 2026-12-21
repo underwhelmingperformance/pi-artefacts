@@ -186,6 +186,7 @@ function fixture(
 	const pairing = Promise.withResolvers<ConfirmViewerReviewPairing>();
 	const expiry = Promise.withResolvers<() => void>();
 	const removePairing = vi.fn<() => void>();
+	const onOffer = vi.fn<(candidate: string | undefined) => void>();
 	const pairingBinding = vi.fn<Session["withAnnotationPairingBinding"]>((effect, authority) => {
 		authority.requireCurrent();
 		effect();
@@ -265,6 +266,7 @@ function fixture(
 		await use({
 			session,
 			signal: AbortSignal.any([signal, revoked.signal]),
+			onOffer,
 			onPairing: (confirm) => {
 				pairing.resolve(confirm);
 				return removePairing;
@@ -299,6 +301,7 @@ function fixture(
 			return typeof result === "object" ? result.isCurrent() || undefined : result;
 		},
 		pairingBinding,
+		onOffer,
 		removePairing,
 		expire: async () => {
 			const expire = await expiry.promise;
@@ -971,6 +974,25 @@ describe("viewer feedback", () => {
 });
 
 describe("viewer comments", () => {
+	it("withdraws the shortcut when another tab prepares and keeps it off after the first tab closes", async () => {
+		const review = fixture();
+		try {
+			await review.start();
+			expect(review.onOffer.mock.calls).toStrictEqual([[code]]);
+			await review.post({ action: "prepare" });
+			expect(review.onOffer.mock.lastCall).toStrictEqual([undefined]);
+			await review.post({ action: "close", ticket });
+			await expect(review.post({ action: "start", ticket: replacementTicket })).resolves.toStrictEqual({
+				kind: "pair",
+				ticket: replacementTicket,
+				code: "eeee0002",
+			});
+			expect(review.onOffer.mock.calls).toStrictEqual([[code], [undefined], [undefined]]);
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
 	it("bounds outstanding Close acknowledgements without refusing a prepared tab's withdrawal", async () => {
 		const tokens = Array.from({ length: 6 }, (_, index) => (index + 16).toString(16).repeat(32));
 		const pendingTickets = [
