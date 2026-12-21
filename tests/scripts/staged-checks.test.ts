@@ -395,6 +395,27 @@ describe("staged checks", () => {
 			expected: { tests: [], browser: [commandSpec], packed: false },
 		},
 		...[
+			{ module: "private-review-pairing", browser: [...reviewSpecs, following, installed] },
+			{ module: "app-data-grant-approval", browser: ["tests/browser/app-data-grant.spec.ts"] },
+			...["removal-approval", "removal-approval-view"].map((module) => ({
+				module,
+				browser: ["tests/browser/removal-approval.spec.ts", "tests/browser/standalone-removal.spec.ts"],
+			})),
+		].map(({ module, browser }) => ({
+			change: module,
+			diff: `M\0src/server/${module}.ts\0`,
+			expected: { tests: [`src/server/${module}.ts`], browser, packed: false },
+		})),
+		{
+			change: "the terminal catalogue",
+			diff: "M\0src/pi/artefact-catalogue-command.ts\0",
+			expected: {
+				tests: ["tests/pi/native-catalogue.test.ts", "tests/pi/artefact-catalogue-command.test.ts"],
+				browser: [],
+				packed: false,
+			},
+		},
+		...[
 			{ module: "native-review-draft-command", browser: sessionSpecs },
 			{ module: "native-viewer-review", browser: [...reviewSpecs, interactivePreview, pageData] },
 			{ module: "artefact-viewer-command", browser: [commandSpec] },

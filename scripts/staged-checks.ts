@@ -42,6 +42,7 @@ const previewSpecs = [
 ];
 const viewerSpecs = [...previewSpecs, interactiveView];
 const appDataSpecs = ["tests/browser/app-data-grant.spec.ts", "tests/browser/standalone-removal.spec.ts"];
+const removalSpecs = ["tests/browser/removal-approval.spec.ts", "tests/browser/standalone-removal.spec.ts"];
 const nativeAuthoringSpecs = ["tests/browser/gallery.spec.ts", ...appDataSpecs, reviewCommand];
 
 const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
@@ -49,6 +50,10 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/service/library-service.ts", ["tests/browser/gallery.spec.ts"]],
 	["src/service/static-previews.ts", ["tests/browser/gallery.spec.ts", ...reviewSessions, ...interactiveSpecs]],
 	["src/service/document-annotations.ts", reviewSessions],
+	["src/server/private-review-pairing.ts", [...reviewSpecs, following, installed]],
+	["src/server/app-data-grant-approval.ts", ["tests/browser/app-data-grant.spec.ts"]],
+	["src/server/removal-approval.ts", removalSpecs],
+	["src/server/removal-approval-view.ts", removalSpecs],
 	["src/server/private-review-form.ts", [reviewCommand]],
 	["src/server/node-private-review-form.ts", [reviewCommand]],
 	["src/server/private-review-form-view.ts", reviewSpecs],
@@ -289,6 +294,7 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/storage/app-data-store.ts", appDataTests],
 	["src/service/app-data-service.ts", appDataTests],
 	["src/pi/app-data.ts", appDataTests],
+	["src/pi/artefact-catalogue-command.ts", ["tests/pi/native-catalogue", "tests/pi/artefact-catalogue-command"]],
 	["src/pi/artefact-title.ts", ["tests/pi/native-authoring", "tests/pi/capture-cleanup-command"]],
 	["src/domain/capture-cleanup.ts", cleanupTests],
 	["src/storage/capture-cleanup.ts", cleanupTests],
