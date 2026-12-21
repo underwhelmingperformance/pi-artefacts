@@ -2,6 +2,9 @@ import type { ArtefactId, Page, Scope, VersionsInput } from "../api/types.ts";
 import type { CatalogueMatch } from "../storage/artefact-catalogue.ts";
 import type { VersionHistory } from "../storage/version-pages.ts";
 
+export const GALLERY_PAGE_LIMIT = 20;
+export const GALLERY_HISTORY_LIMIT = 10;
+
 export type GalleryEntry = CatalogueMatch;
 
 export interface GalleryQuery {

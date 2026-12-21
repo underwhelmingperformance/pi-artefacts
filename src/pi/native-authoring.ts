@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { stdout } from "node:process";
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -57,6 +58,7 @@ export interface NativePiAuthoringOptions extends Omit<
 	readonly presentAppDataGrant?: AppDataGrantApprovalPresenter;
 	readonly viewerCommentTiming?: Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry">;
 	readonly workspaceId?: string;
+	readonly columns?: () => number;
 	readonly storageRoot?: string;
 	readonly getAgentDir?: () => string;
 	readonly settingsIo?: ArtefactSettingsIo;
@@ -122,7 +124,8 @@ export function registerNativePiAuthoring(
 				list: client.list,
 				...(viewer === undefined ? {} : { openVersion: (ref) => openViewer(ui, viewer, ref) }),
 				admitGalleryLaunch: client.admitGalleryLaunch,
-				versions: client.versions,
+				browse: client.browse,
+				columns: options.columns ?? (() => stdout.columns ?? 80),
 				publishedContentUsage: client.publishedContentUsage,
 				dispose: client.dispose,
 				isOriginActive: () => {

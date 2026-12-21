@@ -27,6 +27,7 @@ describe("library service", () => {
 						id: artefactId,
 						head: version.ref,
 						versionCount: 1,
+						publishedAt: version.createdAt,
 						passage: `…${"İ".repeat(30)}Needle${"🌞".repeat(30)}…`,
 					},
 					versions: { items: [version] },

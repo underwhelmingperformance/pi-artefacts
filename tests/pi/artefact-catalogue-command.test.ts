@@ -4,13 +4,15 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
-import type { ArtefactSummary, Page, VersionInfo } from "../../src/api/types.ts";
+import type { ArtefactSummary, VersionInfo } from "../../src/api/types.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { catalogueCommand as presentCatalogueCommand } from "../../src/pi/artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "../../src/pi/artefact-catalogue-command.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
+import type { GalleryEntry, GalleryQuery } from "../../src/service/gallery-reads.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
 import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
+import type { VersionHistory } from "../../src/storage/version-pages.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { nativeCatalogueViewport } from "../harness/pi-native-catalogue-viewport.ts";
 import { nativeSelector } from "../harness/pi-native-selector.ts";
@@ -34,7 +36,8 @@ async function catalogueCommand(
 
 function client(
 	list: CatalogueClient["list"] = () => Promise.resolve({ items: [] }),
-	versions: (input: unknown) => Promise<Page<VersionInfo>> = () => Promise.resolve({ items: [] }),
+	versions: (input: GalleryQuery) => Promise<VersionHistory> = () => Promise.resolve({ items: [] }),
+	columns = 80,
 ) {
 	const controller = new AbortController();
 	const state = { disposed: false, inputs: [] as unknown[] };
@@ -52,9 +55,14 @@ function client(
 				state.inputs.push(input);
 				return list(input);
 			},
-			versions: (input: unknown, options: unknown) => {
+			columns: () => columns,
+			browse: async (input: GalleryQuery, options?: unknown) => {
+				if (input.artefactId === undefined) {
+					state.inputs.push(input);
+					return { kind: "listing", catalogue: await list(input) } as const;
+				}
 				versionReads.push({ input, options });
-				return versions(input);
+				return { kind: "detail", artefact: publishedSummary(), versions: await versions(input) } as const;
 			},
 			dispose: () => {
 				state.disposed = true;
@@ -87,8 +95,8 @@ function dialogs(choices: readonly (string | undefined)[], queries: readonly (st
 	return { value, calls, signals, notifications };
 }
 
-const actions = ["Refresh / first page", "Search catalogue text", "Change origin scope", "Close"];
-const emptyTitle = "Artefacts — session origins\nAll artefacts\nNo artefacts in this origin scope.";
+const actions = ["Search", "Change scope", "Refresh", "Close"];
+const emptyTitle = "Artefacts · This session\nNo artefacts yet.";
 
 function summary(): ArtefactSummary {
 	const parsed = parseIdentifier("artefact", "artefact_00000000-0000-4000-8000-000000000001");
@@ -204,38 +212,86 @@ describe("artefact catalogue command", () => {
 		expect(source.state.disposed).toBe(true);
 	});
 
+	it("fits a long title, version and publication date into a 90-column selector and shows the passage", async () => {
+		const item: GalleryEntry = {
+			...publishedSummary(),
+			title: "The solar corona during a total solar eclipse",
+			workspaceId: "/projects/astronomy",
+			publishedAt: "2026-01-02T03:04:05.012Z",
+			passage: "The Solar Corona is visible during totality.",
+		};
+		const id = otherVersionInfo().ref.artefactId;
+		const source = client(
+			() =>
+				Promise.resolve({
+					items: [item, { ...item, id, head: { artefactId: id, version: 7 }, publishedAt: "2026-01-02T03:04:05.013Z" }],
+				}),
+			undefined,
+			90,
+		);
+		const first = "1. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.012 UTC";
+		const ui = dialogs([first, "Open v7 read-only"]);
+		const opened: unknown[] = [];
+		await catalogueCommand(
+			'{"query":"solar","scope":"global"}',
+			() => ({
+				...source.value,
+				openVersion: (ref) => {
+					opened.push(ref);
+					return Promise.resolve();
+				},
+			}),
+			ui.value,
+		);
+		expect({ labels: ui.calls[0]?.options, notifications: ui.notifications, opened }).toStrictEqual({
+			labels: [
+				first,
+				"2. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.013 UTC",
+				...actions,
+			],
+			notifications: [
+				{
+					type: "info",
+					message: `${item.title} · v7
+Description
+“${item.passage}”
+7 published versions · 2026-01-02 03:04:05.012 UTC
+Workspace · /projects/astronomy`,
+				},
+			],
+			opened: [item.head],
+		});
+	});
+
 	it("shows empty, searched and refreshed states and resets the cursor on scope/query changes", async () => {
 		const source = client();
-		const ui = dialogs(
-			["Search catalogue text", "Change origin scope", "workspace", "Refresh / first page", "Close"],
-			["multi word"],
-		);
+		const ui = dialogs(["Search", "Change scope", "This workspace", "Refresh", "Close"], ["multi word"]);
 		await expect(catalogueCommand("", () => source.value, ui.value)).resolves.toBeUndefined();
 		expect(source.state).toStrictEqual({
 			disposed: true,
 			inputs: [
-				{ scope: "session", query: "", limit: 20 },
-				{ scope: "session", query: "multi word", limit: 20 },
-				{ scope: "workspace", query: "multi word", limit: 20 },
-				{ scope: "workspace", query: "multi word", limit: 20 },
+				{ scope: "session", query: "" },
+				{ scope: "session", query: "multi word" },
+				{ scope: "workspace", query: "multi word" },
+				{ scope: "workspace", query: "multi word" },
 			],
 		});
 		expect(ui.calls).toStrictEqual([
 			{ title: emptyTitle, options: actions },
 			{
-				title: "Artefacts — session origins\nSearch: multi word\nNo matching catalogue text.",
+				title: "Artefacts · This session\nSearch · multi word\nNo matches. Try another search.",
 				options: actions,
 			},
 			{
-				title: "Origin provenance, not active bindings or access control",
-				options: ["session", "workspace", "global"],
+				title: "Where was the artefact created?",
+				options: ["This session", "This workspace", "All workspaces"],
 			},
 			{
-				title: "Artefacts — workspace origins\nSearch: multi word\nNo matching catalogue text.",
+				title: "Artefacts · This workspace\nSearch · multi word\nNo matches. Try another search.",
 				options: actions,
 			},
 			{
-				title: "Artefacts — workspace origins\nSearch: multi word\nNo matching catalogue text.",
+				title: "Artefacts · This workspace\nSearch · multi word\nNo matches. Try another search.",
 				options: actions,
 			},
 		]);
@@ -257,28 +313,28 @@ describe("artefact catalogue command", () => {
 			assert.ok(read);
 			return read();
 		});
-		const ui = dialogs(["Next page", "1. Example — unpublished", "Back", "Close"]);
+		const ui = dialogs(["Next page", "1. Example · unpublished", "Back", "Close"]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(source.state).toStrictEqual({
 			disposed: true,
 			inputs: [
-				{ scope: "session", query: "", limit: 20 },
-				{ scope: "session", query: "", cursor: "next", limit: 20 },
-				{ scope: "session", query: "", limit: 20 },
+				{ scope: "session", query: "" },
+				{ scope: "session", query: "", cursor: "next" },
+				{ scope: "session", query: "" },
 			],
 		});
 		expect(ui.notifications).toStrictEqual([
-			{ message: "Catalogue changed or cursor is invalid. Refreshing from the first page.", type: "warning" },
+			{ message: "The results changed. Showing the first page.", type: "warning" },
 			{
-				message: `Example\nDescription\nArtefact: ${item.id}\nFormat: html\nOrigin session: session\nOrigin workspace: workspace\nVersions: 0\nUnpublished; no catalogue head`,
+				message: `Example · Unpublished\nDescription`,
 				type: "info",
 			},
 		]);
 		expect(ui.calls.map(({ options }) => options)).toStrictEqual([
-			["1. Example — unpublished", "Next page", ...actions],
-			["1. Example — unpublished", "Next page", ...actions],
+			["1. Example · unpublished", "Next page", ...actions],
+			["1. Example · unpublished", "Next page", ...actions],
 			["Back", "Close"],
-			["1. Example — unpublished", "Next page", ...actions],
+			["1. Example · unpublished", "Next page", ...actions],
 		]);
 	});
 
@@ -288,20 +344,20 @@ describe("artefact catalogue command", () => {
 		{ action: undefined, reopened: [] },
 	])("holds a compact detail stage until $action, without rereading", async ({ action, reopened }) => {
 		const source = client(() => Promise.resolve({ items: [summary()] }));
-		const ui = dialogs(["1. Example — unpublished", action, "Close"]);
+		const ui = dialogs(["1. Example · unpublished", action, "Close"]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(ui.calls).toStrictEqual([
 			{
-				title: "Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
-				options: ["1. Example — unpublished", ...actions],
+				title: "Artefacts · This session",
+				options: ["1. Example · unpublished", ...actions],
 			},
 			{ title: "Details · PgUp/PgDn to scroll", options: ["Back", "Close"] },
 			...reopened.map(() => ({
-				title: "Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
-				options: ["1. Example — unpublished", ...actions],
+				title: "Artefacts · This session",
+				options: ["1. Example · unpublished", ...actions],
 			})),
 		]);
-		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "", limit: 20 }] });
+		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "" }] });
 		expect(ui.signals.every((signal) => signal === source.controller.signal)).toBe(true);
 	});
 
@@ -313,7 +369,8 @@ describe("artefact catalogue command", () => {
 					width,
 					base: item,
 					label: "unpublished",
-					status: "Unpublished; no catalogue head",
+					status: "Example · Unpublished",
+					count: "",
 					detail: ["Back", "Close"],
 				},
 				{
@@ -321,13 +378,14 @@ describe("artefact catalogue command", () => {
 					base: { ...item, head: { artefactId: item.id, version: 123 }, versionCount: 123 },
 					label: "v123",
 					detail: ["Back", "Version history", "Close"],
-					status: `Published catalogue head: v123 (not a binding selection)\nCatalogue head artefact: ${item.id}`,
+					status: "Example · v123",
+					count: "\n123 published versions",
 				},
 			];
 		}),
 	)(
 		"reads complete $label details with a compact dock in Pi's composed $width × 24 fullscreen layout",
-		async ({ width, base, label, status, detail }) => {
+		async ({ width, base, label, status, count, detail }) => {
 			vi.useFakeTimers();
 			const item = { ...base, description: `Description ${"readable 界 ".repeat(30)}` };
 			const source = client(() => Promise.resolve({ items: [item] }));
@@ -335,7 +393,7 @@ describe("artefact catalogue command", () => {
 			const selections: string[] = [];
 			const errors: unknown[] = [];
 			const handlers = [
-				() => Promise.resolve(`1. Example — ${label}`),
+				() => Promise.resolve(`1. Example · ${label}`),
 				async (title: string, options: readonly string[]) => {
 					const renderer = await nativeSelector(
 						title,
@@ -399,9 +457,7 @@ describe("artefact catalogue command", () => {
 					},
 				});
 				expect(errors).toStrictEqual([]);
-				expect(notifications).toStrictEqual([
-					`Example\n${item.description}\nArtefact: ${item.id}\nFormat: html\nOrigin session: session\nOrigin workspace: workspace\nVersions: ${item.versionCount}\n${status}`,
-				]);
+				expect(notifications).toStrictEqual([`${status}\n${item.description}${count}`]);
 			} finally {
 				vi.useRealTimers();
 			}
@@ -412,7 +468,7 @@ describe("artefact catalogue command", () => {
 		"keeps a $state catalogue and maximum query navigable in Pi's real selector at $width × 24",
 		async ({ width, state }) => {
 			const items = selectorItems(state);
-			const source = client(() => Promise.resolve({ items, nextCursor: "next" }));
+			const source = client(() => Promise.resolve({ items, nextCursor: "next" }), undefined, width);
 			const seen: string[] = [];
 			const selected: string[] = [];
 			const expectedSelections: string[] = [];
@@ -449,24 +505,24 @@ describe("artefact catalogue command", () => {
 			expect(seen.map((label) => labelNumber(label))).toStrictEqual(
 				Array.from({ length: items.length }, (_, index) => index + 1),
 			);
-			expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query, limit: 20 }] });
+			expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query }] });
 		},
 	);
 
 	it("lets Pi scroll the full catalogue page and reads again only for the next page", async () => {
 		const items = Array.from({ length: 20 }, (_, index) => ({ ...summary(), title: `Item ${index + 1}` }));
 		const source = client(() => Promise.resolve({ items, nextCursor: "next" }));
-		const ui = dialogs(["20. Item 20 — unpublished", "Back", "Next page", "Close"]);
+		const ui = dialogs(["20. Item 20 · unpublished", "Back", "Next page", "Close"]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(source.state).toStrictEqual({
 			disposed: true,
 			inputs: [
-				{ scope: "session", query: "", limit: 20 },
-				{ scope: "session", query: "", cursor: "next", limit: 20 },
+				{ scope: "session", query: "" },
+				{ scope: "session", query: "", cursor: "next" },
 			],
 		});
 		const options = [
-			...items.map(({ title }, index) => `${index + 1}. ${title} — unpublished`),
+			...items.map(({ title }, index) => `${index + 1}. ${title} · unpublished`),
 			"Next page",
 			...actions,
 		];
@@ -474,7 +530,7 @@ describe("artefact catalogue command", () => {
 		expect(ui.notifications).toStrictEqual([
 			{
 				type: "info",
-				message: `Item 20\nDescription\nArtefact: ${items[19]?.id}\nFormat: html\nOrigin session: session\nOrigin workspace: workspace\nVersions: 0\nUnpublished; no catalogue head`,
+				message: `Item 20 · Unpublished\nDescription`,
 			},
 		]);
 	});
@@ -485,10 +541,10 @@ describe("artefact catalogue command", () => {
 			const item = summary();
 			const source = client(() => Promise.resolve({ items: [item], nextCursor: "next" }));
 			const choices = {
-				metadata: "1. Example — unpublished",
+				metadata: "1. Example · unpublished",
 				page: "Next page",
-				search: "Search catalogue text",
-				scope: "Change origin scope",
+				search: "Search",
+				scope: "Change scope",
 			};
 			const notifications: unknown[] = [];
 			const titles: string[] = [];
@@ -507,7 +563,7 @@ describe("artefact catalogue command", () => {
 				},
 			});
 			expect({ state: source.state, notifications, dialogs: titles.length }).toStrictEqual({
-				state: { disposed: true, inputs: [{ scope: "session", query: "", limit: 20 }] },
+				state: { disposed: true, inputs: [{ scope: "session", query: "" }] },
 				notifications: [],
 				dialogs: 1,
 			});
@@ -516,14 +572,14 @@ describe("artefact catalogue command", () => {
 
 	it("restarts version history without a cursor after a stale continuation", async () => {
 		const item = publishedSummary();
-		const version = versionInfo();
+		const version = versionInfo(7);
 		const reads = [
 			() => Promise.resolve({ items: [version], nextCursor: "opaque first cursor" }),
 			() => {
 				throw new VersionCursorError();
 			},
 			() => Promise.resolve({ items: [version], nextCursor: "opaque fresh cursor" }),
-			() => Promise.resolve({ items: [versionInfo(2)] }),
+			() => Promise.resolve({ items: [versionInfo(2)], previousCursor: "newer" }),
 		];
 		const source = client(
 			() => Promise.resolve({ items: [item] }),
@@ -533,44 +589,48 @@ describe("artefact catalogue command", () => {
 				return read();
 			},
 		);
-		const ui = dialogs(["1. Example — v7", "Version history", "Next page", "Next page", "Close"]);
+		const ui = dialogs(["1. Example · v7", "Version history", "Older versions", "Older versions", "Close"]);
 		await catalogueCommand("", () => source.value, ui.value);
-		const page = { artefactId: item.id, limit: 4 };
+		const page = { scope: "session", query: "", artefactId: item.id };
 		expect(source.versionReads).toStrictEqual(
-			[page, { ...page, cursor: "opaque first cursor" }, page, { ...page, cursor: "opaque fresh cursor" }].map(
-				(input) => ({ input, options: { signal: source.controller.signal } }),
-			),
+			[
+				page,
+				{ ...page, versionCursor: "opaque first cursor" },
+				page,
+				{ ...page, versionCursor: "opaque fresh cursor" },
+			].map((input) => ({ input, options: { signal: source.controller.signal } })),
 		);
 		expect(ui.calls.slice(2).map(({ options }) => options)).toStrictEqual([
-			["v1 — Earlier title", "Next page", "Back", "Close"],
-			["v1 — Earlier title", "Next page", "Back", "Close"],
-			["v2 — Earlier title", "First page", "Back", "Close"],
+			["v7 · Earlier title · 2026-01-02 03:04:05 UTC", "Older versions", "Back", "Close"],
+			["v7 · Earlier title · 2026-01-02 03:04:05 UTC", "Older versions", "Back", "Close"],
+			["v2 · Earlier title · 2026-01-02 03:04:05 UTC", "Newer versions", "Back", "Close"],
 		]);
 		expect(ui.notifications.slice(1)).toStrictEqual([
-			{ message: "Version cursor is invalid or stale; restarting from the first page.", type: "warning" },
+			{ message: "The history changed. Showing the newest versions.", type: "warning" },
 		]);
-		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "", limit: 20 }] });
+		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "" }] });
 	});
 
 	it.each([
 		{ kind: "schema-invalid", items: [{ ...versionInfo(), createdAt: "not a timestamp" }] },
-		{ kind: "oversized", items: [1, 2, 3, 4, 5].map((number) => versionInfo(number)) },
+		{ kind: "oversized", items: Array.from({ length: 11 }, (_, index) => versionInfo(11 - index)) },
 		{ kind: "out-of-lineage", items: [otherVersionInfo()] },
 		{ kind: "duplicate", items: [versionInfo(), versionInfo()] },
+		{ kind: "out of order", items: [versionInfo(), versionInfo(2)] },
 	])("rejects $kind version page output before presentation", async ({ items }) => {
 		const item = publishedSummary();
 		const source = client(
 			() => Promise.resolve({ items: [item] }),
 			() => Promise.resolve({ items }),
 		);
-		const ui = dialogs(["1. Example — v7", "Version history", "Close"]);
+		const ui = dialogs(["1. Example · v7", "Version history", "Close"]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(ui.calls.map(({ options }) => options)).toStrictEqual([
-			["1. Example — v7", ...actions],
+			["1. Example · v7", ...actions],
 			["Back", "Version history", "Close"],
 		]);
 		expect(ui.notifications.slice(1)).toStrictEqual([
-			{ message: "Catalogue could not be read. No empty result has been substituted.", type: "error" },
+			{ message: "Pi could not read the library. Try again later.", type: "error" },
 		]);
 	});
 
@@ -579,17 +639,21 @@ describe("artefact catalogue command", () => {
 			() => Promise.resolve({ items: [publishedSummary()] }),
 			() => Promise.reject(new InputValidationError("Unsupported version pagination")),
 		);
-		const ui = dialogs(["1. Example — v7", "Version history"]);
+		const ui = dialogs(["1. Example · v7", "Version history"]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(ui.notifications.slice(1)).toStrictEqual([
-			{ message: "Catalogue could not be read. No empty result has been substituted.", type: "error" },
+			{ message: "Pi could not read the library. Try again later.", type: "error" },
 		]);
 	});
 
 	it.each([
-		{ choices: ["1. Example — v7", "Version history"], reads: 0, stage: "opening history" },
-		{ choices: ["1. Example — v7", "Version history", "Next page"], reads: 1, stage: "paging history" },
-		{ choices: ["1. Example — v7", "Version history", "v1 — Earlier title"], reads: 1, stage: "opening a version" },
+		{ choices: ["1. Example · v7", "Version history"], reads: 0, stage: "opening history" },
+		{ choices: ["1. Example · v7", "Version history", "Older versions"], reads: 1, stage: "paging history" },
+		{
+			choices: ["1. Example · v7", "Version history", "v1 · Earlier title · 2026-01-02 03:04:05 UTC"],
+			reads: 1,
+			stage: "opening a version",
+		},
 	])("does not act on replies to cancelled selections when $stage", async ({ choices, reads }) => {
 		const source = client(
 			() => Promise.resolve({ items: [publishedSummary()] }),
@@ -640,7 +704,7 @@ describe("artefact catalogue command", () => {
 				title: "界".repeat(100),
 				versionDescription: `${"Description 界 ".repeat(30)}\u001B[31m\n`,
 			};
-			const reads: Page<VersionInfo>[] = [
+			const reads: VersionHistory[] = [
 				{ items: [versionInfo()], nextCursor: "first cursor" },
 				{
 					items: [
@@ -648,8 +712,9 @@ describe("artefact catalogue command", () => {
 						{ ...version, ref: { ...version.ref, version: version.ref.version - 1 } },
 						{ ...version, ref: { ...version.ref, version: version.ref.version - 2 } },
 						{ ...version, ref: { ...version.ref, version: version.ref.version - 3 } },
-					].toReversed(),
+					],
 					nextCursor: "second cursor",
+					previousCursor: "previous cursor",
 				},
 			];
 			const source = client(
@@ -659,6 +724,7 @@ describe("artefact catalogue command", () => {
 					assert.ok(page);
 					return Promise.resolve(page);
 				},
+				40,
 			);
 			const notifications: string[] = [];
 			const errors: unknown[] = [];
@@ -684,7 +750,7 @@ describe("artefact catalogue command", () => {
 					}
 					const readableLines = new Set(seen.map((line) => line.replaceAll("│", "").replaceAll("┃", "").trimEnd()));
 					expect(screen.metadataLines.filter((line) => !readableLines.has(line))).toStrictEqual([]);
-					return selected[3];
+					return selected[0];
 				} finally {
 					screen.dispose();
 					renderer.dispose();
@@ -693,7 +759,7 @@ describe("artefact catalogue command", () => {
 			const handlers = [
 				(_title: string, options: readonly string[]) => Promise.resolve(options[0]),
 				() => Promise.resolve("Version history"),
-				() => Promise.resolve("Next page"),
+				() => Promise.resolve("Older versions"),
 				inspect,
 				async (title: string, options: readonly string[]) => {
 					await inspect(title, options);
@@ -717,7 +783,7 @@ describe("artefact catalogue command", () => {
 			expect(errors).toStrictEqual([]);
 			expect(handlers).toStrictEqual([]);
 			expect(notifications.slice(1)).toStrictEqual([
-				`Immutable ref: ${version.ref.artefactId} v${version.ref.version}\nTitle: ${version.title}\nVersion description: ${"Description 界 ".repeat(30)}\\u001b[31m\\u000a\nPublished at: ${version.createdAt}\nDeclared inventory: 1 file\nDeclared logical payload bytes: 11`,
+				`${version.title} · v${version.ref.version}\n${"Description 界 ".repeat(30)}\\u001b[31m\\u000a\n2026-01-02 03:04:05 UTC · 1 file · 11 bytes`,
 			]);
 		} finally {
 			vi.useRealTimers();
@@ -748,23 +814,20 @@ describe("artefact catalogue command", () => {
 		const ui = dialogs([choice]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect({ state: source.state, notifications: ui.notifications }).toStrictEqual({
-			state: { disposed: true, inputs: [{ scope: "session", query: "", limit: 20 }] },
+			state: { disposed: true, inputs: [{ scope: "session", query: "" }] },
 			notifications: [],
 		});
 	});
 
 	it("keeps cancellation and an invalid search on the current page without new reads", async () => {
 		const source = client();
-		const ui = dialogs(
-			["Search catalogue text", "Change origin scope", undefined, "Search catalogue text", "Close"],
-			[undefined, "x".repeat(1025)],
-		);
+		const ui = dialogs(["Search", "Change scope", undefined, "Search", "Close"], [undefined, "x".repeat(1025)]);
 		await catalogueCommand("", () => source.value, ui.value);
-		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "", limit: 20 }] });
+		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "" }] });
 		expect(ui.notifications).toStrictEqual([
 			{
 				type: "error",
-				message: "Use /artefacts list [JSON object with scope, query and cursor]; query is at most 1024 UTF-8 bytes.",
+				message: "Use up to 1024 UTF-8 bytes for your search.",
 			},
 		]);
 	});
@@ -797,12 +860,12 @@ describe("artefact catalogue command", () => {
 	it("escapes terminal controls in native metadata without changing the checked DTO", async () => {
 		const item = { ...summary(), title: "Hello\u001B[31m\n" };
 		const source = client(() => Promise.resolve({ items: [item] }));
-		const ui = dialogs([String.raw`1. Hello\u001b[3… — unpublished`, "Close"]);
+		const ui = dialogs([String.raw`1. Hello\u001b[31m\u000a · unpublished`, "Close"]);
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(ui.notifications).toStrictEqual([
 			{
 				type: "info",
-				message: `Hello\\u001b[31m\\u000a\nDescription\nArtefact: ${item.id}\nFormat: html\nOrigin session: session\nOrigin workspace: workspace\nVersions: 0\nUnpublished; no catalogue head`,
+				message: `Hello\\u001b[31m\\u000a · Unpublished\nDescription`,
 			},
 		]);
 	});

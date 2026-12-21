@@ -1,7 +1,7 @@
 import { galleryStylesheet as compiledGalleryStylesheet } from "#gallery-stylesheet";
 
-import type { ArtefactSummary, Scope, VersionInfo, VersionRef } from "../api/types.ts";
-import type { GalleryPage, GalleryQuery } from "../service/gallery-reads.ts";
+import type { Scope, VersionInfo, VersionRef } from "../api/types.ts";
+import type { GalleryEntry, GalleryPage, GalleryQuery } from "../service/gallery-reads.ts";
 import { escapeSource, sourceStylesheet } from "./source-highlighting.ts";
 
 export const galleryStylesheet = `${sourceStylesheet}\n${compiledGalleryStylesheet}`;
@@ -31,10 +31,14 @@ function galleryTitle(title: string): string {
 	return title.trim() === "" ? "Untitled artefact" : escapeSource(title);
 }
 
-function artefactDetails(entry: ArtefactSummary): string {
+function artefactDetails(entry: GalleryEntry): string {
 	const status = entry.head === undefined ? "Unpublished" : `Latest version ${entry.head.version}`;
+	const time =
+		entry.publishedAt === undefined
+			? ""
+			: `<time datetime="${escapeSource(entry.publishedAt)}">${escapeSource(entry.publishedAt.slice(0, 19).replace("T", " "))} UTC</time>`;
 	return `<p>${escapeSource(entry.description)}</p>
-<div class="gallery-info"><span>${status}</span>
+<div class="gallery-info"><span>${status}</span>${time}
 <details><summary>Artefact details</summary>
 <dl><dt>Published versions</dt><dd>${entry.versionCount}</dd>
 <dt>Workspace</dt><dd>${escapeSource(entry.workspaceId)}</dd>

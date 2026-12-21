@@ -9,6 +9,7 @@ import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { REVIEW_COMMENT_MAXIMUM_UNITS, reviewPlainComment } from "../domain/review-journal.ts";
 import { RENDER_LIMITS } from "../render/bounds.ts";
+import { GALLERY_HISTORY_LIMIT, GALLERY_PAGE_LIMIT } from "../service/gallery-reads.ts";
 import { RECOVERY_CURSOR_LIMIT, RECOVERY_PAGE_LIMIT } from "../service/recovery-page.ts";
 import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
 
@@ -412,6 +413,41 @@ const catalogueItems = object(
 	{ items: { type: "array", items: artefactSummary, maxItems: 100 }, nextCursor: catalogueText },
 	["nextCursor"],
 );
+const galleryEntry = object(
+	{ ...artefactSummary.properties, publishedAt: version.properties.createdAt, passage: label },
+	["head", "publishedAt", "passage"],
+);
+const galleryPage = union(
+	object({ kind: literal("missing") }),
+	object({
+		kind: literal("listing"),
+		catalogue: object(
+			{ items: { type: "array", items: galleryEntry, maxItems: GALLERY_PAGE_LIMIT }, nextCursor: catalogueText },
+			["nextCursor"],
+		),
+	}),
+	object({
+		kind: literal("detail"),
+		artefact: galleryEntry,
+		versions: object(
+			{
+				items: { type: "array", items: version, maxItems: GALLERY_HISTORY_LIMIT },
+				nextCursor: versionCursor,
+				previousCursor: versionCursor,
+			},
+			["nextCursor", "previousCursor"],
+		),
+	}),
+);
+
+export function validateGalleryPage(value: unknown): void {
+	validateInput(() => {
+		if (!matchesSchema(galleryPage, value, true)) {
+			throw new InputValidationError("Invalid gallery page");
+		}
+	});
+}
+
 const openLaunch = literal("not-requested", "opened", "failed");
 const exactVersionOpenReceipt = object({
 	viewerId: label,

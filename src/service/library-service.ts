@@ -30,7 +30,7 @@ import { mapDrained } from "../storage/sealed-tree-io.ts";
 import type { TreeReadIo } from "../storage/sealed-tree.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { VersionPage } from "../storage/version-pages.ts";
-import { readGalleryPage } from "./gallery-reads.ts";
+import { GALLERY_HISTORY_LIMIT, GALLERY_PAGE_LIMIT, readGalleryPage } from "./gallery-reads.ts";
 import type { GalleryPage, GalleryQuery } from "./gallery-reads.ts";
 
 export interface LibraryContext extends CatalogueOrigin {
@@ -95,16 +95,16 @@ export class LibraryService {
 				scope: fields.get("scope"),
 				query: fields.get("query"),
 				...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
-				limit: 20,
+				limit: GALLERY_PAGE_LIMIT,
 			},
-			"passages",
+			"interactive",
 		);
 		const versions =
 			fields.has("artefactId") || fields.has("versionCursor")
 				? VersionPage.input({
 						artefactId: fields.get("artefactId"),
 						...(fields.has("versionCursor") ? { cursor: fields.get("versionCursor") } : {}),
-						limit: 10,
+						limit: GALLERY_HISTORY_LIMIT,
 					})
 				: undefined;
 		// The operations fence serialises publication, so the selected history shares the catalogue snapshot.

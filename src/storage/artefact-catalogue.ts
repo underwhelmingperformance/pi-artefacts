@@ -43,6 +43,7 @@ export class CatalogueCursorError extends Error {
 
 export interface CatalogueMatch extends ArtefactSummary {
 	readonly passage?: string;
+	readonly publishedAt?: string;
 }
 
 /** Ephemeral metadata selection, not a second source of persisted catalogue facts. */
@@ -54,16 +55,16 @@ export class CataloguePage {
 	readonly #limit: number;
 	readonly #cursor: { readonly generation: string; readonly after: string } | undefined;
 	readonly #items: CatalogueMatch[] = [];
-	readonly #includePassages: boolean;
+	readonly #interactive: boolean;
 	#foundCursor = false;
 
 	constructor(
 		storageId: string,
 		origin: CatalogueOrigin,
 		value: unknown,
-		presentation: "metadata" | "passages" = "metadata",
+		presentation: "metadata" | "interactive" = "metadata",
 	) {
-		this.#includePassages = presentation === "passages";
+		this.#interactive = presentation === "interactive";
 		const input = validateInput(
 			(): {
 				readonly fields: ReadonlyMap<string, unknown>;
@@ -158,7 +159,7 @@ export class CataloguePage {
 		return this.#items.length > this.#limit;
 	}
 
-	add(summary: ArtefactSummary, bodyText = ""): void {
+	add(summary: ArtefactSummary, bodyText = "", publishedAt?: string): void {
 		if (!this.eligible(summary)) {
 			return;
 		}
@@ -174,8 +175,12 @@ export class CataloguePage {
 			return;
 		}
 		this.#items.push(
-			this.#includePassages && match >= 0
-				? { ...summary, passage: matchingPassage(bodyText, match, this.#query.length) }
+			this.#interactive && publishedAt !== undefined
+				? {
+						...summary,
+						publishedAt,
+						...(match < 0 ? {} : { passage: matchingPassage(bodyText, match, this.#query.length) }),
+					}
 				: summary,
 		);
 		this.#items.sort((first, second) => {
@@ -213,8 +218,8 @@ export async function readCatalogue(
 	await readCatalogueInventory(
 		root,
 		scope,
-		(summary) => {
-			page.add(summary);
+		(summary, head) => {
+			page.add(summary, "", head?.createdAt);
 			return !page.full;
 		},
 		page.anchor,
@@ -253,7 +258,7 @@ export async function searchCatalogue(
 				}
 				const text = await readText(head);
 				requireInventoryActive(root, scope);
-				page.add(summary, text);
+				page.add(summary, text, head.createdAt);
 			},
 			1,
 		);

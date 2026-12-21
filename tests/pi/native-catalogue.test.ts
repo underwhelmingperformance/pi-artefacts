@@ -10,7 +10,7 @@ import type { ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { ArtefactSummary, BindingReceipt, BindingSnapshot, Page } from "../../src/api/types.ts";
+import type { ArtefactSummary, BindingReceipt, BindingSnapshot } from "../../src/api/types.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { loadOfflineLibraries } from "../../src/offline-libraries/catalogue.ts";
 import type { AuthoringClient } from "../../src/pi/authoring-runtime.ts";
@@ -46,6 +46,7 @@ async function fixture(
 				...lifecycle,
 				...options,
 				workspaceId: options.workspaceId ?? "workspace",
+				columns: () => 90,
 				getAgentDir: () => paths.agentDir,
 				openStore: (path) => {
 					state.storageRoot = path;
@@ -121,10 +122,11 @@ function publishHistoryVersion(
 	);
 }
 
-function completedCatalogue(
-	outcome: "page" | "failure",
-	page: ReadonlyDeep<Page<ArtefactSummary>>,
-): Page<ArtefactSummary> {
+function historyLabel(number: number) {
+	return `v${number} · Title ${number} · 2026-01-02 03:04:05 UTC`;
+}
+
+function completedCatalogue<Value>(outcome: "page" | "failure", page: Value): Value {
 	if (outcome === "failure") {
 		throw new Error("Delayed read failed");
 	}
@@ -511,11 +513,11 @@ describe("native catalogue command in released Pi", () => {
 
 	it("uses native selection and metadata notifications in TUI without a transcript message", async () => {
 		const value = await fixture();
-		const created = await create(value.host, "Unpublished");
+		await create(value.host, "Unpublished");
 		assert.ok(value.state.ui);
 		const notifications: unknown[] = [];
 		const selections: unknown[] = [];
-		const choices = ["1. Unpublished — unpublished", "Back", "Close"];
+		const choices = ["1. Unpublished · unpublished", "Back", "Close"];
 		await value.host.runtime.session.bindExtensions({
 			mode: "tui",
 			uiContext: {
@@ -536,18 +538,12 @@ describe("native catalogue command in released Pi", () => {
 		expect(notifications).toStrictEqual([
 			{
 				type: "info",
-				message: `Unpublished\nDescription\nArtefact: ${created.binding.artefactId}\nFormat: html\nOrigin session: ${value.host.runtime.session.sessionManager.getSessionId()}\nOrigin workspace: workspace\nVersions: 0\nUnpublished; no catalogue head`,
+				message: `Unpublished · Unpublished\nDescription`,
 			},
 		]);
 		const dialog = {
-			title: "Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
-			options: [
-				"1. Unpublished — unpublished",
-				"Refresh / first page",
-				"Search catalogue text",
-				"Change origin scope",
-				"Close",
-			],
+			title: "Artefacts · This session",
+			options: ["1. Unpublished · unpublished", "Search", "Change scope", "Refresh", "Close"],
 		};
 		expect(selections).toStrictEqual([
 			dialog,
@@ -630,7 +626,7 @@ describe("native catalogue command in released Pi", () => {
 			const signals: ReadonlyDeep<AbortSignal>[] = [];
 			const titles: string[] = [];
 			const handlers = [
-				() => Promise.resolve("1. Example — unpublished"),
+				() => Promise.resolve("1. Example · unpublished"),
 				(_title: string, _options: readonly string[], opts: ReadonlyDeep<{ signal?: AbortSignal }> | undefined) => {
 					assert.ok(opts?.signal);
 					signals.push(opts.signal);
@@ -685,10 +681,7 @@ describe("native catalogue command in released Pi", () => {
 				branch: value.host.runtime.session.sessionManager.getBranch(),
 				errors: value.host.errors,
 			}).toStrictEqual({
-				titles: [
-					"Artefacts — session origins\nAll artefacts\nItems 1–1: select for metadata",
-					"Details · PgUp/PgDn to scroll",
-				],
+				titles: ["Artefacts · This session", "Details · PgUp/PgDn to scroll"],
 				notifications: 1,
 				aborted: [true],
 				results: [],
@@ -732,6 +725,13 @@ describe("native catalogue command in released Pi", () => {
 			class DelayedCatalogue extends AuthoringService {
 				override async list(...args: ReadonlyDeep<Parameters<AuthoringService["list"]>>) {
 					const page = await super.list(...args);
+					entered.resolve();
+					await release.promise;
+					return completedCatalogue(outcome, page);
+				}
+
+				override async readGallery(...args: ReadonlyDeep<Parameters<AuthoringService["readGallery"]>>) {
+					const page = await super.readGallery(...args);
 					entered.resolve();
 					await release.promise;
 					return completedCatalogue(outcome, page);
@@ -850,7 +850,7 @@ describe("native catalogue command in released Pi", () => {
 			leaf: anchor,
 		});
 		const destination = session.sessionManager.getBranch();
-		selected.resolve("1. Example — unpublished");
+		selected.resolve("1. Example · unpublished");
 		await command;
 		expect({
 			results: value.results,
@@ -1015,9 +1015,9 @@ describe("native catalogue command in released Pi", () => {
 			const selectPending: ExtensionUIContext["select"] = (_title, _options, opts) => waitForAbort(opts);
 			const handlers = {
 				page: [selectPending, closeCatalogueDialogue],
-				details: [() => Promise.resolve("1. Example — unpublished"), selectPending, closeCatalogueDialogue],
-				search: [() => Promise.resolve("Search catalogue text"), closeCatalogueDialogue],
-				scope: [() => Promise.resolve("Change origin scope"), selectPending, closeCatalogueDialogue],
+				details: [() => Promise.resolve("1. Example · unpublished"), selectPending, closeCatalogueDialogue],
+				search: [() => Promise.resolve("Search"), closeCatalogueDialogue],
+				scope: [() => Promise.resolve("Change scope"), selectPending, closeCatalogueDialogue],
 			}[stage];
 			assert.ok(value.state.ui);
 			await session.bindExtensions({
@@ -1343,10 +1343,11 @@ describe("native catalogue command in released Pi", () => {
 			expect({
 				remaining,
 				result: notifications.at(-1),
+				passage: notifications[0]?.includes("The solar corona"),
 				errors: target.host.errors,
 			}).toStrictEqual({
 				remaining: [],
-
+				passage: true,
 				result: "Sent the artefact to your browser.",
 				errors: [],
 			});
@@ -1430,10 +1431,10 @@ describe("native catalogue command in released Pi", () => {
 		const client = value.host.active().connect("history-fixture");
 		const created = await create(value.host, "Original lineage");
 		const first = await publishHistoryVersion(client, created.binding, 1);
-		const second = await publishHistoryVersion(client, first.binding, 2);
-		const third = await publishHistoryVersion(client, second.binding, 3);
-		const fourth = await publishHistoryVersion(client, third.binding, 4);
-		const latest = await publishHistoryVersion(client, fourth.binding, 5);
+		const latest = await Array.from({ length: 10 }, (_, index) => index + 2).reduce(async (previous, number) => {
+			const { binding } = await previous;
+			return publishHistoryVersion(client, binding, number);
+		}, Promise.resolve(first));
 		const reference = await client.attach(
 			{ mode: "reference", ref: first.version.ref, feedback: "consumer" },
 			{ operationId: newOperationId() },
@@ -1450,12 +1451,12 @@ describe("native catalogue command in released Pi", () => {
 			(options: readonly string[]) => options[0],
 			...[
 				"Version history",
-				"v1 — Title 1",
+				historyLabel(11),
 				"Back",
-				"Next page",
-				"v5 — Title 5",
+				"Older versions",
+				historyLabel(1),
 				"Back",
-				"First page",
+				"Newer versions",
 				"Back",
 				"Back",
 				"Close",
@@ -1484,8 +1485,13 @@ describe("native catalogue command in released Pi", () => {
 		});
 		await session.prompt("/artefacts list");
 		const detail = ["Back", "Version history", "Close"];
-		const history = ["v1 — Title 1", "v2 — Title 2", "v3 — Title 3", "v4 — Title 4", "Next page", "Back", "Close"];
-		const lastPage = ["v5 — Title 5", "First page", "Back", "Close"];
+		const history = [
+			...Array.from({ length: 10 }, (_, index) => historyLabel(11 - index)),
+			"Older versions",
+			"Back",
+			"Close",
+		];
+		const lastPage = [historyLabel(1), "Newer versions", "Back", "Close"];
 		expect(selections.slice(1, -1)).toStrictEqual([
 			detail,
 			history,
@@ -1498,14 +1504,13 @@ describe("native catalogue command in released Pi", () => {
 			detail,
 		]);
 		expect(selections.at(-1)).toStrictEqual(selections[0]);
-		const { artefactId } = first.version.ref;
 		const catalogueDetail = {
 			type: "info",
-			message: `Title 5\nDescription\nArtefact: ${artefactId}\nFormat: html\nOrigin session: ${session.sessionManager.getSessionId()}\nOrigin workspace: workspace\nVersions: 5\nPublished catalogue head: v5 (not a binding selection)\nCatalogue head artefact: ${artefactId}`,
+			message: "Title 11 · v11\nDescription\n11 published versions · 2026-01-02 03:04:05 UTC",
 		};
-		const versionDetails = [first.version, latest.version].map((version) => ({
+		const versionDetails = [latest.version, first.version].map((version) => ({
 			type: "info",
-			message: `Immutable ref: ${artefactId} v${version.ref.version}\nTitle: ${version.title}\nVersion description: ${version.versionDescription}\nPublished at: ${timestamp}\nDeclared inventory: 2 files\nDeclared logical payload bytes: 10`,
+			message: `${version.title} · v${version.ref.version}\n${version.versionDescription}\n2026-01-02 03:04:05 UTC · 2 files · ${version.files.reduce((sum, file) => sum + file.bytes, 0)} bytes`,
 		}));
 		expect(notifications).toStrictEqual([catalogueDetail, ...versionDetails, catalogueDetail]);
 		expect(reference.binding.selectedVersion).toStrictEqual(first.version.ref);
@@ -1531,15 +1536,19 @@ describe("native catalogue command in released Pi", () => {
 			release.resolve();
 			treeRelease.resolve();
 		});
+		const reads = [
+			() => Promise.resolve(),
+			(signal: Readonly<AbortSignal>) => {
+				entered.resolve(signal);
+				return release.promise;
+			},
+		];
 		class DelayedVersions extends AuthoringService {
-			override async versions(
-				context: ReadonlyDeep<Parameters<AuthoringService["versions"]>[0]>,
-				input: unknown,
-				options?: unknown,
-			) {
-				const page = await super.versions(context, input, options);
-				entered.resolve(context.signal);
-				await release.promise;
+			override async readGallery(...args: ReadonlyDeep<Parameters<AuthoringService["readGallery"]>>) {
+				const page = await super.readGallery(...args);
+				const wait = reads.shift();
+				assert.ok(wait);
+				await wait(args[0].signal);
 				return page;
 			}
 		}

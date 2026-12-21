@@ -133,7 +133,8 @@ describe("released Pi authoring artefact catalogue", () => {
 		const older = await publish(created, undefined, "Notes", "<p>Older page</p>");
 		const latest = await publish(older, 1, "Notes", "<p>İzmir &amp; the <b>Solar</b> Corona</p><p hidden>Private</p>");
 		const entry = { ...summary(created, "Notes"), head: latest.version.ref, versionCount: 2 };
-		const match = { ...entry, passage: "İzmir & the Solar Corona" };
+		const display = { ...entry, publishedAt: latest.version.createdAt };
+		const match = { ...display, passage: "İzmir & the Solar Corona" };
 		const search = { scope: "workspace", query: "solar  CORONA" } as const;
 		expect([
 			await client.browse(search),
@@ -143,7 +144,7 @@ describe("released Pi authoring artefact catalogue", () => {
 		]).toStrictEqual([
 			{ kind: "listing", catalogue: { items: [match] } },
 			{ kind: "detail", artefact: match, versions: { items: [latest.version, older.version] } },
-			{ kind: "listing", catalogue: { items: [entry] } },
+			{ kind: "listing", catalogue: { items: [display] } },
 			{ items: [entry] },
 		]);
 	});

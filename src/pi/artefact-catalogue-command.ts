@@ -1,29 +1,40 @@
+import { isAbsolute } from "node:path";
+import { stripVTControlCharacters } from "node:util";
+
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import type { ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
 import { InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
+import type { GalleryEntry, GalleryQuery, GalleryPage } from "../service/gallery-reads.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
-import { validateArtefactToolOutput } from "./artefact-tool-schema.ts";
+import type { VersionHistory } from "../storage/version-pages.ts";
+import { validateArtefactToolOutput, validateGalleryPage } from "./artefact-tool-schema.ts";
 import type { AuthoringClient } from "./authoring-runtime.ts";
 
 class CataloguePresentationError extends Error {
 	override readonly name = "CataloguePresentationError";
 }
 
-export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "versions" | "dispose"> & {
+export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "browse" | "dispose"> & {
 	readonly isOriginActive: () => boolean;
+	readonly columns: () => number;
 	readonly openVersion?: (ref: VersionRef) => Promise<void>;
 };
 type CatalogueUi = Pick<ExtensionUIContext, "select" | "input" | "notify">;
-interface Selection {
-	readonly scope: Scope;
-	readonly query: string;
-	readonly cursor?: string;
-}
+type Selection = Pick<GalleryQuery, "scope" | "query" | "cursor">;
+
+const selectorPadding = 4;
+const scopes: Readonly<Record<Scope, string>> = {
+	session: "This session",
+	workspace: "This workspace",
+	global: "All workspaces",
+};
+
 export type CatalogueResult =
 	| {
 			readonly schemaVersion: 1;
@@ -122,58 +133,93 @@ function terminalText(value: string): string {
 	}).join("");
 }
 
-// Non-ASCII code points may occupy two terminal cells; overestimating keeps native rows bounded without host APIs.
-function terminalPreview(value: string, cells: number): string {
-	let preview = "";
-	let width = 0;
-	for (const character of terminalText(value)) {
-		const size = (character.codePointAt(0) ?? 0) < 127 ? 1 : 2;
-		if (width + size > cells - 1) {
-			return `${preview}…`;
-		}
-		preview += character;
-		width += size;
+function clip(text: string, cells: number): string {
+	return stripVTControlCharacters(truncateToWidth(text, cells, "…"));
+}
+
+function titleText(title: string): string {
+	return title.trim() === "" ? "Untitled artefact" : terminalText(title);
+}
+
+function publishedTime(createdAt: string, precise = false): string {
+	const stamp = precise ? createdAt.replace(/(?:\.000)?Z$/u, "") : createdAt.slice(0, 19);
+	return `${stamp.replace("T", " ")} UTC`;
+}
+
+function rowLabel(
+	cells: number,
+	prefix: string,
+	title: string,
+	status: string,
+	publishedAt?: string,
+	precise = false,
+): string {
+	const available = cells - visibleWidth(prefix + status);
+	const stamp = publishedAt === undefined ? "" : ` · ${publishedTime(publishedAt, precise)}`;
+	const date = publishedAt === undefined ? "" : ` · ${publishedAt.slice(0, 10)}`;
+	const time = [stamp, date, ""].find((value) => visibleWidth(value) <= available / 2) ?? "";
+	return prefix + clip(titleText(title), available - visibleWidth(time)) + status + time;
+}
+
+function summaryText(item: GalleryEntry, scope: Scope): string {
+	const title = titleText(item.title);
+	const lines = [item.head ? `${title} · v${item.head.version}` : `${title} · Unpublished`];
+	if (item.description) {
+		lines.push(terminalText(item.description));
 	}
-	return preview;
+	if (item.passage !== undefined) {
+		lines.push(`“${terminalText(item.passage)}”`);
+	}
+	if (item.head) {
+		const count = item.versionCount;
+		const time = item.publishedAt === undefined ? "" : ` · ${publishedTime(item.publishedAt, true)}`;
+		lines.push(`${count} published ${count === 1 ? "version" : "versions"}${time}`);
+	}
+	if (scope === "global" && isAbsolute(item.workspaceId)) {
+		lines.push(`Workspace · ${terminalText(item.workspaceId)}`);
+	}
+	return lines.join("\n");
 }
 
-function summaryText(item: ArtefactSummary): string {
-	return `${terminalText(item.title)}\n${terminalText(item.description)}\nArtefact: ${item.id}\nFormat: ${item.format}\nOrigin session: ${terminalText(item.sessionId)}\nOrigin workspace: ${terminalText(item.workspaceId)}\nVersions: ${item.versionCount}\n${item.head ? `Published catalogue head: v${item.head.version} (not a binding selection)\nCatalogue head artefact: ${item.head.artefactId}` : "Unpublished; no catalogue head"}`;
-}
-
-const VERSION_PAGE_LIMIT = 4;
 type DetailExit = "Back" | "Close";
 
-async function readVersionsPage(
-	client: CatalogueClient,
-	artefactId: ArtefactSummary["id"],
-	cursor: string | undefined,
-): Promise<Page<VersionInfo>> {
+async function readInteractive(client: CatalogueClient, input: GalleryQuery): Promise<GalleryPage> {
 	checkOrigin(client);
 	try {
-		const page = await client.versions(
-			{ artefactId, limit: VERSION_PAGE_LIMIT, ...(cursor === undefined ? {} : { cursor }) },
-			{ signal: client.signal },
-		);
+		const page = await client.browse(input, { signal: client.signal });
 		checkOrigin(client);
-		validateArtefactToolOutput({ schemaVersion: 1, ok: true, action: "versions", value: page });
-		if (
-			page.items.length > VERSION_PAGE_LIMIT ||
-			page.items.some(
-				({ ref }, index) => ref.artefactId !== artefactId || ref.version <= (page.items[index - 1]?.ref.version ?? 0),
-			) ||
-			(page.nextCursor !== undefined &&
-				(page.nextCursor === "" || page.nextCursor === cursor || page.items.length === 0))
-		) {
-			throw new CataloguePresentationError("Version history returned inconsistent pagination");
-		}
+		validateGalleryPage(page);
 		return page;
 	} catch (error) {
 		if (error instanceof InputValidationError) {
-			throw new CataloguePresentationError("Version history could not be checked", { cause: error });
+			throw new CataloguePresentationError("The library returned an invalid page", { cause: error });
 		}
 		throw errorCause(error);
 	}
+}
+
+async function readVersionsPage(client: CatalogueClient, input: GalleryQuery): Promise<VersionHistory> {
+	const page = await readInteractive(client, input);
+	if (page.kind === "missing") {
+		throw new CatalogueCursorError();
+	}
+	if (page.kind !== "detail" || page.artefact.id !== input.artefactId) {
+		throw new CataloguePresentationError("The library returned a different artefact");
+	}
+	const { items, nextCursor, previousCursor } = page.versions;
+	if (
+		items.some(
+			({ ref }, index) =>
+				ref.artefactId !== input.artefactId || ref.version >= (items[index - 1]?.ref.version ?? Infinity),
+		) ||
+		[nextCursor, previousCursor].some(
+			(cursor) => cursor !== undefined && (cursor === "" || cursor === input.versionCursor || items.length === 0),
+		) ||
+		(nextCursor !== undefined && nextCursor === previousCursor)
+	) {
+		throw new CataloguePresentationError("The library returned inconsistent version history");
+	}
+	return page.versions;
 }
 
 async function detailAction(
@@ -203,12 +249,9 @@ async function showVersion(client: CatalogueClient, version: VersionInfo, ui: Ca
 	checkOrigin(client);
 	ui.notify(
 		[
-			`Immutable ref: ${version.ref.artefactId} v${version.ref.version}`,
-			`Title: ${terminalText(version.title)}`,
-			`Version description: ${terminalText(version.versionDescription)}`,
-			`Published at: ${version.createdAt}`,
-			`Declared inventory: ${fileCount} file${fileCount === 1 ? "" : "s"}`,
-			`Declared logical payload bytes: ${declaredBytes}`,
+			`${titleText(version.title)} · v${version.ref.version}`,
+			terminalText(version.versionDescription),
+			`${publishedTime(version.createdAt)} · ${fileCount} ${fileCount === 1 ? "file" : "files"} · ${declaredBytes} bytes`,
 		].join("\n"),
 		"info",
 	);
@@ -218,105 +261,135 @@ async function showVersion(client: CatalogueClient, version: VersionInfo, ui: Ca
 
 async function browseVersions(
 	client: CatalogueClient,
-	artefactId: ArtefactSummary["id"],
+	first: GalleryQuery,
 	ui: CatalogueUi,
-	cursor?: string,
-	currentPage?: Page<VersionInfo>,
+	versionCursor?: string,
+	currentPage?: VersionHistory,
 ): Promise<DetailExit> {
 	let page = currentPage;
 	if (page === undefined) {
 		try {
-			page = await readVersionsPage(client, artefactId, cursor);
+			page = await readVersionsPage(client, versionCursor === undefined ? first : { ...first, versionCursor });
 		} catch (error) {
 			checkOrigin(client);
-			if (!(error instanceof VersionCursorError) || cursor === undefined) {
+			if (!(error instanceof VersionCursorError) || versionCursor === undefined) {
 				throw error;
 			}
-			ui.notify("Version cursor is invalid or stale; restarting from the first page.", "warning");
-			return browseVersions(client, artefactId, ui);
+			ui.notify("The history changed. Showing the newest versions.", "warning");
+			return browseVersions(client, first, ui);
 		}
 	}
-	const labels = page.items.map((version) => terminalPreview(`v${version.ref.version} — ${version.title}`, 34));
+	checkOrigin(client);
+	const cells = client.columns() - selectorPadding;
+	const labels = page.items.map((version) =>
+		rowLabel(cells, `v${version.ref.version} · `, version.title, "", version.createdAt),
+	);
 	const options = [
 		...labels,
-		...(page.nextCursor === undefined ? [] : ["Next page"]),
-		...(cursor === undefined ? [] : ["First page"]),
+		...(page.nextCursor === undefined ? [] : ["Older versions"]),
+		...(page.previousCursor === undefined ? [] : ["Newer versions"]),
 		"Back",
 		"Close",
 	];
-	checkOrigin(client);
-	const action = await ui.select(
-		page.items.length === 0 ? "No published versions" : "Version history · select for metadata",
-		options,
-		{ signal: client.signal },
-	);
+	const action = await ui.select(page.items.length === 0 ? "No published versions" : "Version history", options, {
+		signal: client.signal,
+	});
 	checkOrigin(client);
 	const version = action === undefined ? undefined : page.items[labels.indexOf(action)];
 	if (version !== undefined) {
 		return (await showVersion(client, version, ui)) === "Back"
-			? browseVersions(client, artefactId, ui, cursor, page)
+			? browseVersions(client, first, ui, versionCursor, page)
 			: "Close";
 	}
-	if (action === "Next page" && page.nextCursor !== undefined) {
-		return browseVersions(client, artefactId, ui, page.nextCursor);
+	if (action === "Older versions" && page.nextCursor !== undefined) {
+		return browseVersions(client, first, ui, page.nextCursor);
 	}
-	if (action === "First page" && cursor !== undefined) {
-		return browseVersions(client, artefactId, ui);
+	if (action === "Newer versions" && page.previousCursor !== undefined) {
+		return browseVersions(client, first, ui, page.previousCursor);
 	}
 	return action === "Back" ? "Back" : "Close";
 }
 
 async function browseArtefactDetail(
 	client: CatalogueClient,
-	item: ArtefactSummary,
+	selection: Selection,
+	item: GalleryEntry,
 	ui: CatalogueUi,
 ): Promise<DetailExit> {
 	checkOrigin(client);
-	ui.notify(summaryText(item), "info");
+	ui.notify(summaryText(item, selection.scope), "info");
 	const action = await detailAction(client, ui, "Details · PgUp/PgDn to scroll", item.head, item.head !== undefined);
 	if (action !== "Version history" || item.head === undefined) {
 		return action === "Back" ? "Back" : "Close";
 	}
-	return (await browseVersions(client, item.id, ui)) === "Back" ? browseArtefactDetail(client, item, ui) : "Close";
+	return (await browseVersions(client, { ...selection, artefactId: item.id }, ui)) === "Back"
+		? browseArtefactDetail(client, selection, item, ui)
+		: "Close";
+}
+
+async function readResults(client: CatalogueClient, selection: Selection): Promise<Page<GalleryEntry>> {
+	const page = await readInteractive(client, selection);
+	if (
+		page.kind !== "listing" ||
+		page.catalogue.items.some((entry) => entry.head !== undefined && entry.head.artefactId !== entry.id)
+	) {
+		throw new CataloguePresentationError("The library returned inconsistent results");
+	}
+	return page.catalogue;
 }
 
 async function browse(
 	client: CatalogueClient,
 	initial: Selection,
 	ui: CatalogueUi,
-	currentPage?: Page<ArtefactSummary>,
+	currentPage?: Page<GalleryEntry>,
 ): Promise<void> {
 	let selection = initial;
 	let page = currentPage;
 	checkOrigin(client);
 	if (page === undefined) {
 		try {
-			page = await readPage(client, selection);
+			page = await readResults(client, selection);
 		} catch (error) {
 			checkOrigin(client);
 			if (!(error instanceof CatalogueCursorError)) {
 				throw error;
 			}
-			ui.notify("Catalogue changed or cursor is invalid. Refreshing from the first page.", "warning");
+			ui.notify("The results changed. Showing the first page.", "warning");
 			selection = { scope: selection.scope, query: selection.query };
-			page = await readPage(client, selection);
+			page = await readResults(client, selection);
 		}
 	}
+	const cells = client.columns() - selectorPadding;
 	const labels = page.items.map((item, index) =>
-		terminalPreview(
-			`${index + 1}. ${terminalPreview(item.title, 14)} — ${item.head ? `v${item.head.version}` : "unpublished"}`,
-			34,
+		rowLabel(
+			cells,
+			`${index + 1}. `,
+			item.title,
+			item.head ? ` · v${item.head.version}` : " · unpublished",
+			item.publishedAt,
+			page.items.some(
+				(other) =>
+					other.title === item.title &&
+					other.head?.version === item.head?.version &&
+					other.publishedAt !== item.publishedAt &&
+					other.publishedAt?.slice(0, 19) === item.publishedAt?.slice(0, 19),
+			),
 		),
 	);
-	const emptyState =
-		selection.query.trim() === "" ? "No artefacts in this origin scope." : "No matching catalogue text.";
-	const instruction = client.openVersion === undefined ? "select for metadata" : "select to open or inspect";
-	const state = page.items.length === 0 ? emptyState : `Items 1–${page.items.length}: ${instruction}`;
+	const title = [`Artefacts · ${scopes[selection.scope]}`];
+	const searching = selection.query.trim() !== "";
+	if (searching) {
+		title.push(clip(`Search · ${terminalText(selection.query)}`, cells));
+	}
+	if (page.items.length === 0) {
+		title.push(searching ? "No matches. Try another search." : "No artefacts yet.");
+	}
 	const navigation = page.nextCursor === undefined ? [] : ["Next page"];
 	checkOrigin(client);
 	const action = await ui.select(
-		`Artefacts — ${selection.scope} origins\n${selection.query.trim() === "" ? "All artefacts" : `Search: ${terminalPreview(selection.query, 24)}`}\n${state}`,
-		[...labels, ...navigation, "Refresh / first page", "Search catalogue text", "Change origin scope", "Close"],
+		title.join("\n"),
+		[...labels, ...navigation, "Search", "Change scope", "Refresh", "Close"],
 		{ signal: client.signal },
 	);
 	checkOrigin(client);
@@ -326,17 +399,17 @@ async function browse(
 	const index = labels.indexOf(action);
 	const item = page.items[index];
 	if (item) {
-		if ((await browseArtefactDetail(client, item, ui)) === "Back") {
+		if ((await browseArtefactDetail(client, selection, item, ui)) === "Back") {
 			return browse(client, selection, ui, page);
 		}
 		return;
 	}
 	if (action === "Next page" && page.nextCursor !== undefined) {
 		return browse(client, { ...selection, cursor: page.nextCursor }, ui);
-	} else if (action === "Refresh / first page") {
+	} else if (action === "Refresh") {
 		return browse(client, { scope: selection.scope, query: selection.query }, ui);
-	} else if (action === "Search catalogue text") {
-		const query = await ui.input("Title, description or static head body text (empty clears)", selection.query, {
+	} else if (action === "Search") {
+		const query = await ui.input("Search titles, descriptions and page text", selection.query, {
 			signal: client.signal,
 		});
 		checkOrigin(client);
@@ -345,22 +418,19 @@ async function browse(
 			try {
 				searched = parseSelection(JSON.stringify({ scope: selection.scope, query }));
 			} catch (error) {
-				const result = failure(error);
-				if (!result.ok) {
-					ui.notify(result.error.message, "error");
+				if (!(error instanceof InputValidationError)) {
+					throw errorCause(error);
 				}
+				ui.notify("Use up to 1024 UTF-8 bytes for your search.", "error");
 			}
 			if (searched !== undefined) {
 				return browse(client, searched, ui);
 			}
 		}
-	} else if (action === "Change origin scope") {
-		const scope = await ui.select(
-			"Origin provenance, not active bindings or access control",
-			["session", "workspace", "global"],
-			{ signal: client.signal },
-		);
+	} else if (action === "Change scope") {
+		const choice = await ui.select("Where was the artefact created?", Object.values(scopes), { signal: client.signal });
 		checkOrigin(client);
+		const scope = Object.entries(scopes).find(([, label]) => label === choice)?.[0];
 		if (scope === "session" || scope === "workspace" || scope === "global") {
 			return browse(client, { scope, query: selection.query }, ui);
 		}
@@ -372,7 +442,6 @@ async function readPage(client: CatalogueClient, selection: Selection): Promise<
 	checkOrigin(client);
 	const page = await client.list({ ...selection, limit: 20 }, { signal: client.signal });
 	checkOrigin(client);
-	// Reuse the checked list DTO at the native presentation boundary as well as at the tool boundary.
 	try {
 		validateArtefactToolOutput({ schemaVersion: 1, ok: true, action: "list", value: page });
 	} catch (error) {
@@ -420,7 +489,19 @@ export async function catalogueCommand(
 		}
 		const result = failure(error);
 		if (ui && !result.ok) {
-			ui.notify(result.error.message, "error");
+			const messages = {
+				invalid_input: "Use /artefacts list followed by search terms of up to 1024 UTF-8 bytes.",
+				stale_cursor: "The results changed. Search again.",
+				stale_runtime: "Pi is changing sessions. Reopen /artefacts list when Pi is ready.",
+				unavailable: "Pi could not read the library. Try again later.",
+				session_busy: "Close the current library view first.",
+			};
+			ui.notify(
+				error instanceof HeadTextLimitError
+					? "A page is too large to search. Clear the search or choose a narrower scope."
+					: messages[result.error.code],
+				"error",
+			);
 			return;
 		}
 		present(result);

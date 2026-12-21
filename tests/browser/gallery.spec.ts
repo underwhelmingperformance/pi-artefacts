@@ -107,6 +107,17 @@ for (const layout of [
 			const sessionId = session.sessionManager.getSessionId();
 			await expect(results.getByText(sessionId, { exact: true })).toBeHidden();
 			await expect(results.getByText("Latest version 2", { exact: true })).toBeVisible();
+			const publishedAt = revision.version.createdAt;
+			const time = results.getByText(`${publishedAt.slice(0, 19).replace("T", " ")} UTC`, { exact: true });
+			await expect(time).toBeVisible();
+			await expect(time).toHaveAttribute("datetime", publishedAt);
+			const details = results.getByText("Artefact details", { exact: true });
+			const lines = await details.evaluate((element) => {
+				const text = document.createRange();
+				text.selectNodeContents(element);
+				return text.getClientRects().length;
+			});
+			expect(lines).toBe(1);
 			await expect(results.getByText("Quokka field report updated", { exact: true })).toBeVisible();
 			const before = await client.bindings();
 			const openVersion = async (version: number, heading: string, markup: string) => {
