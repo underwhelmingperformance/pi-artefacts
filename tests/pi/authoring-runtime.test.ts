@@ -939,7 +939,7 @@ describe("live Pi CREATE authoring", () => {
 		});
 	});
 
-	it("scans the session once per binding pass and excludes newly recorded sibling operations", async () => {
+	it("skips the scan until a sibling appears and excludes its operations", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		const value = await fixture();
 		const manager = activeManager(value);
@@ -957,7 +957,7 @@ describe("live Pi CREATE authoring", () => {
 		};
 		await expect(read()).resolves.toStrictEqual({
 			bindings: orderedBindings([first.binding, second.binding, third.binding]),
-			scans: 1,
+			scans: 0,
 		});
 
 		const [reference] = value.appendCalls;

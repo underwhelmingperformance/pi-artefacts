@@ -1107,11 +1107,11 @@ describe("native Pi authoring publication", () => {
 		},
 	);
 
-	it("reads the current binding without scanning the whole Pi session for earlier generations", async () => {
+	it("publishes and reads the current binding without a separate search for siblings in a linear session", async () => {
 		vi.useFakeTimers();
 		const { host, client, created } = await fixture();
-		const published = await client.publish(filesRequest(created.binding), { operationId: newOperationId() });
 		const entries = vi.spyOn(host.runtime.session.sessionManager, "getEntries");
+		const published = await client.publish(filesRequest(created.binding), { operationId: newOperationId() });
 
 		expect({ bindings: await client.bindings(), sessionReads: entries.mock.calls.length }).toStrictEqual({
 			bindings: [published.binding],

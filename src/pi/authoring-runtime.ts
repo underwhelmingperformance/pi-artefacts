@@ -3,6 +3,7 @@ import { clearTimeout, setTimeout } from "node:timers";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import pMap from "p-map";
 import type { ReadonlyDeep } from "type-fest";
 
@@ -1388,8 +1389,17 @@ export class PiAuthoringRuntime {
 	}
 
 	*#inactiveOperations(branch: PiRegistryBranch) {
+		const manager = this.#ctx.sessionManager;
+		if (
+			manager instanceof SessionManager &&
+			manager.getSessionId() === branch.sessionId &&
+			manager.getLeafEntry() === branch.entries.at(-1) &&
+			manager.getEntryCount() === branch.entries.length
+		) {
+			return;
+		}
 		const active = new Set(branch.entries.map((entry) => entry.id));
-		for (const entry of this.#ctx.sessionManager.getEntries()) {
+		for (const entry of manager.getEntries()) {
 			if (
 				entry.type !== "custom" ||
 				(entry.customType !== BINDING_MUTATION_REFERENCE_TYPE && entry.customType !== PUBLICATION_REFERENCE_TYPE) ||
