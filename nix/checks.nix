@@ -18,7 +18,7 @@ let
 			(cd tests/package/consumer && pnpm install --prod --frozen-lockfile --ignore-scripts --force)
 		'';
 		fetcherVersion = 5;
-		hash = "sha256-gC7JLtaBjpnt3HdJmuAY0hu7UPXbeZzDfxKpOZPl/Bc=";
+		hash = "sha256-PJTOJ8f6knn99cx3A4RX6jbmOgU7200eEh/O/ln+4oc=";
 	};
 in
 stdenvNoCC.mkDerivation {

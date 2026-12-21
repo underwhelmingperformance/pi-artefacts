@@ -44,7 +44,7 @@ const diff = await text(process.stdin);
 const checks = selectChecks(diff, inventory);
 await run("pnpm", "format:check");
 await run("pnpm", "lint:markdown");
-if (checks.tests.length > 0 || checks.browser.length > 0 || checks.packed) {
+if (checks.tests.length > 0 || checks.browser.length > 0 || checks.packed || checks.demos) {
 	await run("pnpm", "typecheck");
 	await run("pnpm", "lint");
 }
@@ -62,4 +62,7 @@ if (full.length > 0) {
 }
 if (checks.packed) {
 	await run("vitest", "run", "--config", "vitest.package.config.ts");
+}
+if (checks.demos) {
+	await run("pnpm", "demos", "--check");
 }

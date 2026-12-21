@@ -4,6 +4,7 @@ interface Checks {
 	readonly tests: Suite;
 	readonly browser: Suite;
 	readonly packed: boolean;
+	readonly demos?: true;
 }
 
 // Playwright forks the Pi terminals, so Vitest cannot trace imports from the specs to these modules.
@@ -444,7 +445,7 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/service/authoring-service.ts", [...authoringTests, "tests/storage/capture-cleanup"]],
 ]);
 
-const complete: Checks = { tests: "all", browser: "all", packed: true };
+const demonstration = /^scripts\/demos\/[^/]+\.(?:ts|html)$/u;
 
 interface BrowserRuns {
 	readonly smoke: readonly string[];
@@ -488,6 +489,10 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 
 	// With --no-renames Git reports both paths, even if only the old path affects a suite.
 	const fields = diff.split("\0");
+	const demos = fields.some((path, index) => index % 2 === 1 && demonstration.test(path))
+		? { demos: true as const }
+		: {};
+	const complete: Checks = { tests: "all", browser: "all", packed: true, ...demos };
 	for (let index = 0; index < fields.length - 1; index += 2) {
 		const status = fields[index];
 		const path = fields[index + 1];
@@ -498,6 +503,14 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			return complete;
 		}
 		if (/^(?:[^/]+\.md|docs\/.*\.md)$/u.test(path)) {
+			continue;
+		}
+		if (demonstration.test(path)) {
+			continue;
+		}
+		if (/^docs\/demos\/[^/]+\.(?:mp4|webp)$/u.test(path)) {
+			tests.add("tests/package.test.ts");
+			packed = true;
 			continue;
 		}
 		if (/^src\/render\/(?:document|html|bounds)\.ts$/u.test(path)) {
@@ -741,5 +754,10 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 		}
 		return complete;
 	}
-	return { tests: [...tests], browser: allBrowser ? "all" : [...browser], packed };
+	return {
+		tests: [...tests],
+		browser: allBrowser ? "all" : [...browser],
+		packed,
+		...demos,
+	};
 }

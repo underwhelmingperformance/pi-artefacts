@@ -189,7 +189,7 @@ describe("packed kernel locks", () => {
 			const inventory = await execute("tar", ["-tzf", archive], { cwd: directory, env: environment });
 			const entries = inventory.stdout.trim().split("\n");
 			const entryMatcher: unknown = expect.stringMatching(
-				/^package\/(?:src\/.+|resources\/skills\/artefacts-authoring\/SKILL\.md|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|CHANGELOG\.md|LICENSE)$/u,
+				/^package\/(?:src\/.+|docs\/(?:[a-z]+\.md|demos\/[a-z]+\.(?:mp4|webp))|resources\/skills\/artefacts-authoring\/SKILL\.md|dist\/(?:offline-libraries|node)\/.+|package\.json|README\.md|CHANGELOG\.md|LICENSE)$/u,
 			);
 			const packedManifest: unknown = JSON.parse(await readFile(join(packaged, "package.json"), "utf8"));
 			const manifestMatcher: unknown = expect.objectContaining({
@@ -203,11 +203,19 @@ describe("packed kernel locks", () => {
 			expect({
 				entries,
 				skillEntries: entries.filter((entry) => entry.startsWith("package/resources/")),
+				documents: entries.filter((entry) => entry.startsWith("package/docs/")).toSorted(),
 				changelogEntries: entries.filter((entry) => entry === "package/CHANGELOG.md"),
 				manifest: packedManifest,
 			}).toStrictEqual({
 				entries: entries.map(() => entryMatcher),
 				skillEntries: ["package/resources/skills/artefacts-authoring/SKILL.md"],
+				documents: [
+					...["architecture", "development", "guide", "reference", "roadmap"].map((file) => `package/docs/${file}.md`),
+					...["create", "review", "revisions", "gallery", "data", "export"].flatMap((file) => [
+						`package/docs/demos/${file}.mp4`,
+						`package/docs/demos/${file}.webp`,
+					]),
+				].toSorted(),
 				changelogEntries: ["package/CHANGELOG.md"],
 				manifest: manifestMatcher,
 			});

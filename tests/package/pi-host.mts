@@ -117,8 +117,8 @@ export async function scriptedHost(sdkUrl: string, directory: string, authoring?
 							baseUrl: "http://invalid.local",
 							models: [
 								{
-									id: "fixture",
-									name: "Fixture",
+									id: "scripted",
+									name: "Scripted",
 									reasoning: false,
 									input: ["text"],
 									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -179,7 +179,7 @@ export async function scriptedHost(sdkUrl: string, directory: string, authoring?
 					]
 				: [],
 		);
-		const model = services.modelRuntime.getModel("packed-fixture", "fixture");
+		const model = services.modelRuntime.getModel("packed-fixture", "scripted");
 		assert.ok(model !== undefined);
 		return {
 			...(await sdk.createAgentSessionFromServices({
@@ -197,6 +197,7 @@ export async function scriptedHost(sdkUrl: string, directory: string, authoring?
 		id: string,
 		args: ReadonlyDeep<JsonObject>,
 		name: "artefact" | "artefact_data" = "artefact",
+		reply = "Finished",
 	): AgentSession["agent"]["streamFunction"] => {
 		let called = false;
 		return (model) => {
@@ -210,7 +211,7 @@ export async function scriptedHost(sdkUrl: string, directory: string, authoring?
 					api: model.api,
 					provider: model.provider,
 					model: model.id,
-					content: called ? [{ type: "text", text: "Finished" }] : [{ type: "toolCall", id, name, arguments: args }],
+					content: called ? [{ type: "text", text: reply }] : [{ type: "toolCall", id, name, arguments: args }],
 					stopReason: reason,
 					timestamp: 1,
 					usage: {

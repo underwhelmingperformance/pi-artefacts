@@ -224,6 +224,26 @@ const inventory = [
 describe("staged checks", () => {
 	it.each([
 		{
+			change: "the recording script and a published demonstration",
+			diff: "M\0scripts/demos/record.ts\0A\0docs/demos/export.mp4\0",
+			expected: { tests: ["tests/package.test.ts"], browser: [], packed: true, demos: true },
+		},
+		{
+			change: "a new dependency and a demonstration",
+			diff: "M\0package.json\0M\0scripts/demos/session.ts\0",
+			expected: { tests: "all", browser: "all", packed: true, demos: true },
+		},
+		{
+			change: "a removed demonstration input",
+			diff: "D\0scripts/demos/eclipse.html\0",
+			expected: { tests: "all", browser: "all", packed: true, demos: true },
+		},
+		{
+			change: "a demonstration page",
+			diff: "M\0scripts/demos/eclipse.html\0",
+			expected: { tests: [], browser: [], packed: false, demos: true },
+		},
+		{
 			change: "prose",
 			diff: "M\0README.md\0A\0docs/architecture.md\0",
 			expected: { tests: [], browser: [], packed: false },

@@ -2,7 +2,7 @@
 
 Milestones 1 to 13 delivered the [architecture] and the first implementation. The December 2026 walkthrough exposed
 problems across those milestones. For example, a reader could follow a revision to version 2, leave **Follow** and
-accidentally export version 1. The next phase addresses the experience of using the extension from start to finish.
+accidentally export version 1. Milestones 14 to 20 cover the experience of using the extension from start to finish.
 
 [architecture]: architecture.md
 
@@ -13,8 +13,18 @@ diagram in their usual browser, move the Moon and understand totality. They can 
 conversation. The task is complete even if they never open the comments panel.
 
 Use two more examples to check the design. A reader should be able to consult a document and refer to an earlier
-edition. Someone using a notebook should be able to reopen saved work and keep typing when Pi publishes an update.
-Milestones 14 to 20 are planned. Use these tasks to check the results.
+edition. Someone using a notebook should be able to reopen saved work and keep typing when Pi publishes an update. The
+following table tracks the work against the acceptance criteria below.
+
+| Milestone                       | Progress                                                                                                                                                 |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 14. Open and use                | Viewers open in Preview. A new version opens separately. Follow preserves the reader’s position.                                                         |
+| 15. Find and reopen             | Pi and the gallery can search and open earlier versions. The optional session footer reports published selections on the active branch.                  |
+| 16. Private comments            | The viewer and keyboard commands support private comments and replies across revisions. A real Linux desktop launch verified access in the intended tab. |
+| 17. Permissions and maintenance | Pi offers pickers, separate grants for pages and the agent, backup and removal confirmation, storage totals and cleanup recovery.                        |
+| 18. Agent and terminal results  | Tool calls report the title, version and outcome. Selective reads return an inventory and useful text by default.                                        |
+| 19. Save a copy                 | Downloads use the displayed version and title. PNG and PDF respect open sections. The viewer checks interactive HTML before offering it.                 |
+| 20. Guide and demonstrations    | The README links to six scripted recordings. The user guide, reference and development instructions cover the details.                                   |
 
 ### 14. Open the right version and use it
 
@@ -43,6 +53,11 @@ isolated interactive view when the user chooses to open it in Pi. A tool call al
 the simplest flow that makes the diagram usable and explains any unavailable interaction. Require enforceable browser
 isolation before authored scripts run. Keep ordinary links safe to inspect, and keep access to local data a separate
 decision.
+
+**Decision.** Open the preview first. It gives the reader a useful document without starting authored code. A viewer URL
+can be reopened by someone other than the person who requested it. Each interactive run therefore starts with an
+explicit choice in the browser. A page drawn entirely by script needs a static alternative for readers who cannot run
+it.
 
 ### 15. Find and reopen work from Pi or the browser
 
@@ -109,6 +124,12 @@ actual opener in an isolated desktop session. An intercepted launch cannot estab
   question after publication on the receiving branch. Keep the original version visible. When moving a pin is ambiguous,
   dim the rest of the page and let the user compare candidates or choose a replacement by keyboard or pointer.
 
+**Decision.** Keep ordinary viewing independent of private access. A launch request gives Pi no way to distinguish two
+tabs that receive the same URL. A single-use credential would authorise whichever tab redeemed it first. Compare the
+tab’s code in Pi before sharing private state. In an isolated Linux desktop, Pi opened Chromium through `gio`. A second
+tab with the same URL could not read the saved draft. Reload required a new confirmation. Pasting the complete code left
+the editor disabled until the user pressed Enter.
+
 ### 17. Make permissions and maintenance understandable
 
 Use human choices to construct typed requests for every command. Keep internal identifiers, digests, ports and JSON out
@@ -155,6 +176,11 @@ essential content, identify the loss and offer a working alternative. Reserve wa
 including deletion, access to data and weaker network restrictions on interactive exports. Keep explicit activation for
 interactive HTML. Test both HTML formats offline on isolated Linux.
 
+**Decision.** Static downloads use the publication. The canvas prototype captured a running chart and its caption, but a
+capture of a running app can also include local data and unsaved edits. Keep this experiment in the tests. For pages
+that depend on scripts, explain what the static copy omits and offer interactive HTML when the page can run offline. Ask
+Pi for a static alternative if the page has no static text or image.
+
 ### 20. Publish the guide and reproducible demonstrations
 
 Keep the README to an introduction, installation, example prompts and basic use. Separate longer user guidance from the
@@ -166,6 +192,25 @@ extension and verify each outcome, including reopening the saved choice and the 
 recording again. Check that every preview, video and guide link works from the repository and the installed package.
 Keep recording instructions and dependencies reproducible. Use an isolated Linux desktop when a recording needs the real
 browser handoff.
+
+### Findings from the independent walkthrough
+
+- A chart lost its colours and SVG values when opened from Pi. Check the same publication through the current branch,
+  **Follow** and the gallery. Keep supported drawings and styles consistent across all three. In the comments workflow,
+  check that hidden words stay out of a selection and **View original** keeps its target visible.
+- After publication, the viewer offered the original page but no replies. Check the receiving session before sending and
+  read the question and replies under **Earlier comments** on the new version.
+- A running notebook could lose permission to save after publication. Check the next save, keep the editor open and show
+  how to recover the unsaved text.
+- The terminal exposed machine instructions in a feedback receipt and the gallery exposed digests. Review normal and
+  expanded output. Check workspace search, duplicate titles and browsing without a desktop opener.
+
+The final walkthrough identified two further improvements to try with readers.
+
+- At 1024 × 620, the comment editor can leave only 46 pixels for reading after **Add comment**. Try collapsing the
+  editor after a successful save. Keep **Review and send** visible and let the reader choose which notes to share.
+- Leaving **Follow** can show the same update offer again. Try **Exit Follow** for the action that returns to the
+  original version. Reserve **Keep reading** for dismissing the offer in that tab.
 
 ### Delivery and verification
 
@@ -180,7 +225,7 @@ desktop for tests. Reserve isolated Linux runs for explicit checks. Request fres
 a medium or higher severity issue introduced by the feature. Fold corrections into the introducing commits. If a problem
 recurs, split the change or revisit the design.
 
-[project checks]: ../AGENTS.md#verification
+[project checks]: development.md#check-changes
 
 ## Delivered milestones
 

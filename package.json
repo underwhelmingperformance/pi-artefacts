@@ -11,6 +11,9 @@
 		"resources/skills/artefacts-authoring",
 		"dist/offline-libraries",
 		"dist/node",
+		"docs/*.md",
+		"docs/demos/*.mp4",
+		"docs/demos/*.webp",
 		"LICENSE",
 		"README.md",
 		"CHANGELOG.md"
@@ -26,6 +29,7 @@
 		"./package.json": "./package.json"
 	},
 	"scripts": {
+		"demos": "node scripts/demos/record.ts",
 		"typecheck": "tsc -p tsconfig.json && tsc -p tests/browser/tsconfig.json",
 		"lint": "oxlint src scripts tests vitest.config.ts vitest.package.config.ts playwright.config.ts",
 		"format": "oxfmt .github docs src scripts tests resources package.json tsconfig.json tsconfig.build.json vitest.config.ts vitest.package.config.ts playwright.config.ts .oxlintrc.json .oxfmtrc.json .markdownlint.json .markdownlint-cli2.jsonc pnpm-workspace.yaml README.md AGENTS.md CHANGELOG.md",
@@ -59,6 +63,7 @@
 		"@highlightjs/cdn-assets": "11.11.2",
 		"@playwright/test": "1.65.0",
 		"@types/node": "24.19.2",
+		"@xterm/xterm": "6.0.0",
 		"chart.js": "4.6.1",
 		"d3": "7.9.2",
 		"esbuild": "0.28.1",

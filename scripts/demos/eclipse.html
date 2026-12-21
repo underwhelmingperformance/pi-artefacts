@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>A solar eclipse</title>
+		<style>
+			:root {
+				--night: #070b18;
+				--paper: #f4f7ff;
+				--mist: #bcc9df;
+				--sunlight: #ffcd76;
+				--ice: #9ad6ff;
+				color-scheme: dark;
+				background: var(--night);
+				color: var(--paper);
+				font:
+					1rem/1.45 system-ui,
+					sans-serif;
+			}
+
+			body {
+				display: grid;
+				align-items: center;
+				min-height: 100dvh;
+				margin: 0;
+			}
+
+			main {
+				min-width: 0;
+				padding: 1rem 0;
+			}
+
+			h1 {
+				margin: 0;
+				font:
+					normal clamp(2rem, 4vw, 3.2rem) Georgia,
+					serif;
+				letter-spacing: -0.04em;
+			}
+
+			p,
+			figcaption {
+				margin: 0.5rem 1rem;
+				color: var(--mist);
+			}
+
+			figure {
+				margin: 0;
+			}
+
+			#sky {
+				background: radial-gradient(ellipse at center, #2b3050, var(--night) 70%);
+				overflow: hidden;
+			}
+
+			img {
+				display: block;
+				max-width: 100%;
+				margin: 0 auto;
+			}
+
+			svg {
+				width: 100%;
+				height: clamp(14rem, 53vh, 26rem);
+				display: block;
+				font:
+					600 19px system-ui,
+					sans-serif;
+				letter-spacing: 0.12em;
+			}
+
+			#moon {
+				transform: translateX(-82px);
+			}
+
+			#corona {
+				opacity: 0;
+			}
+
+			[data-phase="Totality"] #moon {
+				transform: translateX(0);
+			}
+
+			[data-phase="Totality"] #corona {
+				opacity: 1;
+			}
+
+			[data-phase="Emergence"] #moon {
+				transform: translateX(82px);
+			}
+
+			@media (prefers-reduced-motion: no-preference) {
+				#moon,
+				#corona {
+					transition:
+						transform 700ms ease-in-out,
+						opacity 700ms ease;
+				}
+			}
+
+			nav {
+				display: flex;
+				flex-wrap: wrap;
+				justify-content: center;
+				gap: 0.45rem;
+				margin-top: 1rem;
+			}
+
+			button {
+				font: inherit;
+				font-weight: 550;
+				color: var(--paper);
+				border: 1px solid #47516b;
+				border-radius: 2rem;
+				background: transparent;
+				padding: 0.5rem clamp(0.6rem, 2vw, 1.6rem);
+				cursor: pointer;
+			}
+
+			nav + button {
+				margin-top: 0.65rem;
+				color: var(--ice);
+			}
+
+			button:hover {
+				border-color: var(--sunlight);
+			}
+
+			button[aria-pressed="true"] {
+				color: var(--night);
+				background: var(--sunlight);
+				border-color: var(--sunlight);
+			}
+		</style>
+	</head>
+	<body>
+		<main style="text-align: center">
+			<h1>A solar eclipse</h1>
+			<p>The Moon passes between Earth and the Sun, casting a shadow on Earth.</p>
+			<figure>
+				<div id="sky"><img src="eclipse.png" alt="The Moon covers part of the Sun, leaving a bright crescent." /></div>
+				<figcaption aria-live="polite">In the outer shadow, you see the Sun as a crescent.</figcaption>
+			</figure>
+			<nav aria-label="Eclipse phases"></nav>
+		</main>
+		<script>
+			const sky = document.querySelector("#sky");
+			sky.innerHTML = `
+				<svg viewBox="-400 -160 800 320" role="img" aria-label="The Moon crosses the face of the Sun">
+					<defs>
+						<radialGradient id="fire">
+							<stop stop-color="#fff5aa" />
+							<stop offset=".75" stop-color="#ffb43b" />
+							<stop offset=".97" stop-color="#f66624" />
+							<stop offset="1" stop-color="#ffe299" />
+						</radialGradient>
+						<radialGradient id="limb">
+							<stop offset=".96" stop-color="#050716" />
+							<stop offset="1" stop-color="#22253e" />
+						</radialGradient>
+						<filter id="bloom" x="-100%" y="-100%" width="300%" height="300%">
+							<feGaussianBlur stdDeviation="22" />
+						</filter>
+						<filter id="plasma">
+							<feTurbulence type="fractalNoise" baseFrequency=".06" numOctaves="4" seed="3" />
+							<feComposite in2="SourceGraphic" operator="in" />
+						</filter>
+					</defs>
+					<g id="stars" fill="white" />
+					<circle r="109" fill="#ff7e27" filter="url(#bloom)" />
+					<circle r="102" fill="url(#fire)" />
+					<circle r="101" filter="url(#plasma)" style="mix-blend-mode: overlay" />
+					<g id="corona" fill="none" stroke="var(--ice)">
+						<ellipse rx="151" ry="98" stroke-width="48" filter="url(#bloom)" />
+						<circle r="108" stroke-width="15" stroke="white" filter="url(#bloom)" />
+						<circle r="104" stroke-width="3" stroke="white" />
+					</g>
+					<circle id="moon" r="104" fill="url(#limb)" />
+					<g fill="var(--paper)">
+						<path d="M-247 -83 H-179 L0 -29" fill="none" stroke="currentColor" />
+						<circle cx="0" cy="-29" r="3" />
+						<text x="-259" y="-77" text-anchor="end">MOON</text>
+						<path id="ray" fill="none" stroke="currentColor" />
+						<circle id="point" r="3" />
+						<text id="label" x="259" y="89"></text>
+					</g>
+				</svg>`;
+			const stars = document.querySelector("#stars");
+			for (let i = 1; i <= 150; i++) {
+				const star = document.createElementNS(stars.namespaceURI, "circle");
+				star.setAttribute("cx", ((i * 337) % 1031) - 515);
+				star.setAttribute("cy", ((i * i * 71) % 311) - 155);
+				star.setAttribute("r", 0.4 + (i % 8) / 8);
+				star.setAttribute("opacity", 0.2 + (i % 5) / 8);
+				stars.append(star);
+			}
+
+			const phases = [
+				["Partial", 76, 47, "In the outer shadow, you see the Sun as a crescent."],
+				["Totality", 114, 47, "The Moon covers the Sun’s disc, revealing its outer atmosphere, the corona."],
+				["Emergence", -61, 63, "As the Moon moves on, sunlight reappears on the opposite side."],
+			];
+
+			const controls = document.querySelector("nav");
+			function show([phase, x, y, explanation]) {
+				sky.dataset.phase = phase;
+				document.querySelector("figcaption").textContent = explanation;
+				document.querySelector("#label").textContent = phase === "Totality" ? "CORONA" : "SUN";
+				document.querySelector("#point").setAttribute("cx", x);
+				document.querySelector("#point").setAttribute("cy", y);
+				document.querySelector("#ray").setAttribute("d", `M${x} ${y} L155 83 H247`);
+				for (const button of controls.children) {
+					button.setAttribute("aria-pressed", button.textContent === phase);
+				}
+			}
+			for (const phase of phases) {
+				const button = document.createElement("button");
+				button.textContent = phase[0];
+				button.addEventListener("click", () => show(phase));
+				controls.append(button);
+			}
+			show(phases[0]);
+
+			async function enableBookmarks() {
+				const key = "phase";
+				const saved = await piData.get({ key });
+				if (!saved.ok) return;
+				const { document: bookmark, incarnation } = saved.value;
+				const selected = phases.find(([label]) => label === bookmark?.value);
+				if (selected) show(selected);
+				const save = document.createElement("button");
+				save.textContent = selected ? "Saved · " + selected[0] : "Remember phase";
+				save.onclick = async () => {
+					save.disabled = true;
+					const change = { key, operationId: piData.newOperationId(), value: sky.dataset.phase };
+					const result = bookmark
+						? await piData.update({ ...change, incarnation, revision: bookmark.revision })
+						: await piData.create(incarnation ? { ...change, incarnation } : change);
+					save.textContent = result.ok ? "Saved · " + change.value : "Could not save";
+				};
+				controls.after(save);
+			}
+			if (window.piData) enableBookmarks();
+		</script>
+	</body>
+</html>
