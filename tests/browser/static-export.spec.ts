@@ -92,6 +92,15 @@ test("Static HTML opens offline after the viewer closes", { tag: "@offline" }, a
 		const url = pathToFileURL(path).href;
 		await saved.goto(url);
 		await expect(saved.getByRole("heading", { name: "Palette" })).toBeVisible();
+		const details = saved.getByText("Static copy · Version 1 · Scripts off · Export details", { exact: true });
+		await expect(details).toBeVisible();
+		const digest = saved.getByText(snapshot.version.sha256, { exact: false });
+		await expect(digest).toBeHidden();
+		await details.press("Enter");
+		await expect(digest).toBeVisible();
+		await expect(saved.getByText("Authored scripts and library-generated output are omitted.")).toBeVisible();
+		await details.press("Enter");
+		await expect(digest).toBeHidden();
 		await expect(saved.getByRole("img", { name: "Red swatch" })).toHaveJSProperty("naturalWidth", 1);
 		await expect(saved.locator("script")).toHaveCount(0);
 		expect(requests).toStrictEqual([url]);

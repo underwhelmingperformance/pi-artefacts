@@ -331,8 +331,9 @@ async function transform(
 		addPlaceholderText(add(parent, "p"), value);
 	}
 	addText(0, snapshot.version.title);
-	const notice = review ? undefined : add(1, "aside");
+	const notice = review ? undefined : add(1, "details");
 	if (notice !== undefined) {
+		addText(add(notice, "summary"), `Static copy · Version ${identity.ref.version} · Scripts off · Export details`);
 		addText(add(notice, "h2"), "Static artefact export");
 		addText(add(notice, "p"), `${identity.ref.artefactId} · version ${identity.ref.version}`);
 		addText(add(notice, "p"), `Version SHA-256: ${identity.sha256}; library bundle: ${identity.libraryBundleId}`);
