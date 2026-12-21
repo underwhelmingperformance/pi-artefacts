@@ -43,6 +43,17 @@ async function placePinAt(source: ReadonlyDeep<ReadSnapshot>, revised: ReadonlyD
 }
 
 describe(transformReviewRendition, () => {
+	it("offers a standalone drawing as one target and preserves its original pin", async () => {
+		const input = publishedPreviewFixture('<svg role="img" aria-label="Sales"><rect width="80" height="100"/></svg>');
+		const { targets } = await transformReviewRendition(input);
+		assert.ok(targets);
+		expect(Array.from(targets.values(), (target) => target.label)).toStrictEqual(["Sales"]);
+		const id = targets.keys().next().value;
+		assert.ok(id !== undefined);
+		const { targets: original } = await transformReviewRendition(input, { originalPin: id });
+		expect(original).toStrictEqual(targets);
+	});
+
 	it("projects the checked body across inline text, block boundaries and line breaks", async () => {
 		const source = publishedPreviewFixture(
 			"<title>Ignored</title><p>Pre ca<em>fe</em>́ 🌍</p><p>and<br>🧑‍🚀</p>" +

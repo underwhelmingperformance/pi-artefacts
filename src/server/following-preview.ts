@@ -2,7 +2,10 @@ import type { ReadFollowing } from "./following.ts";
 import { previewResponse } from "./inert-preview.ts";
 import type { CheckedPublishedSnapshot, LoopbackResponse, PreviewRequest, PreviewResponse } from "./inert-preview.ts";
 
-type Render = (snapshot: CheckedPublishedSnapshot) => Promise<PreviewResponse>;
+type Render = (snapshot: CheckedPublishedSnapshot) => Promise<{
+	readonly frame: PreviewResponse;
+	readonly omissions: readonly string[];
+}>;
 
 function missing() {
 	return previewResponse(404, "Not found");
@@ -98,13 +101,17 @@ export class FollowingPreview {
 				return () => (active() ? previewResponse(204, "") : missing());
 			}
 			const { version } = snapshot.version.ref;
-			const frame = await this.#render(snapshot);
+			const { frame, omissions } = await this.#render(snapshot);
 			return () => {
 				if (!active()) {
 					return missing();
 				}
 				this.#latest = { target: this.#frame + version, serve: () => (active() ? frame : this.#unavailable()) };
-				return previewResponse(200, String(version), undefined, "text/plain; charset=utf-8");
+				const response = previewResponse(200, String(version), undefined, "text/plain; charset=utf-8");
+				if (omissions.length === 0) {
+					return response;
+				}
+				return { ...response, headers: { ...response.headers, "X-Preview-Omissions": omissions.join(" ") } };
 			};
 		} catch {
 			return previewResponse(503, "The selected preview is unavailable.");

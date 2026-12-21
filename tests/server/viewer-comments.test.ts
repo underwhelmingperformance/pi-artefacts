@@ -3962,6 +3962,26 @@ describe("viewer comments", () => {
 		}
 	});
 
+	it.each(["<main></main>", "<div style='display:none'>Loading</div>", "<svg><path/></svg>"])(
+		"explains a script-dependent original document with %s",
+		async (content) => {
+			const snapshot = publishedPreviewFixture(`${content}<script>draw()</script>`);
+			const comment = {
+				annotationId: reviewAnnotationId(capability, operation),
+				version: 1,
+				comment: "Check the chart",
+				resolvedAgainst: { ...snapshot.version.ref, version: 2 },
+				match: { kind: "document" },
+			} as const;
+			const html = await originalRendition(comment, { snapshot, document: true });
+			assert.ok(html !== undefined);
+			const messages = elements(html, ["p"]).filter(({ attributes }) => attributes["role"] === "status");
+			expect(messages.map(({ text }) => text)).toStrictEqual([
+				"Scripts are off. If content is missing, ask Pi to add a static version.",
+			]);
+		},
+	);
+
 	it("explains when the original whole artefact cannot be displayed as text", async () => {
 		const snapshot = publishedPreviewFixture(new Uint8Array([255]));
 		const comment = {

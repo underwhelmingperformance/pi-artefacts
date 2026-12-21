@@ -36,16 +36,25 @@ export class OriginalQuoteHighlight {
 
 		const start = Math.max(0, this.#quote.start - range.start);
 		const end = Math.min(node.value.length, this.#end - range.start);
-		const mark = tree.createElement("mark", html.NS.HTML, [{ name: "data-original-quote", value: "" }]);
+		const svg = parentNode !== null && "namespaceURI" in parentNode && parentNode.namespaceURI === html.NS.SVG;
+		const mark = tree.createElement(svg ? "tspan" : "mark", svg ? html.NS.SVG : html.NS.HTML, [
+			{ name: "data-original-quote", value: "" },
+		]);
 		if (this.#segments.size === 0) {
 			mark.attrs.push({ name: "id", value: "original-pin" });
 		}
 		tree.insertText(mark, node.value.slice(start, end));
-		this.#segments.set(node, [
-			tree.createTextNode(node.value.slice(0, start)),
-			mark,
-			tree.createTextNode(node.value.slice(end)),
-		]);
+		const parts = [tree.createTextNode(node.value.slice(0, start)), mark, tree.createTextNode(node.value.slice(end))];
+		if (!svg && (start > 0 || end < node.value.length)) {
+			// A partial highlight must remain a single item in a grid or flex container.
+			const run = tree.createElement("pi-quote-run", html.NS.HTML, []);
+			for (const part of parts) {
+				tree.appendChild(run, part);
+			}
+			this.#segments.set(node, [run]);
+		} else {
+			this.#segments.set(node, parts);
+		}
 		for (let parent = parentNode; parent !== null && "tagName" in parent; parent = parent.parentNode) {
 			if (parent.tagName === "details" && !parent.attrs.some(({ name }) => name === "open")) {
 				this.#disclosures.add(parent);

@@ -39,6 +39,7 @@ const targetNames = new Map([
 	["pre", "Preformatted text"],
 	["section", "Section"],
 	["summary", "Disclosure"],
+	["svg", "Drawing"],
 	["table", "Table"],
 	["td", "Cell"],
 	["th", "Header cell"],
@@ -184,6 +185,9 @@ function alternativeText(node: Node): string | undefined {
 	if (node.tagName === "img") {
 		return node.attrs.find(({ name }) => name === "alt")?.value ?? "";
 	}
+	if (node.tagName === "svg") {
+		return node.attrs.find(({ name }) => name === "aria-label")?.value;
+	}
 	return node.attrs.find(({ name }) => name === REVIEW_PLACEHOLDER)?.value;
 }
 
@@ -212,7 +216,7 @@ function contextReader(root: Node) {
 			append(" ");
 		}
 		if (alternative !== undefined) {
-			if ("tagName" in node && node.tagName !== "img" && alternative !== "") {
+			if ("tagName" in node && node.tagName !== "img" && node.tagName !== "svg" && alternative !== "") {
 				omitted.add(alternative.replaceAll(/\s+/gu, " ").trim());
 			}
 			append(alternative);
@@ -477,7 +481,8 @@ export class RenditionTargets {
 				continue;
 			}
 			const { source, tagName } = this.#nodes.get(nodeId)!;
-			if (element.namespaceURI !== html.NS.HTML || element.tagName !== tagName) {
+			const namespace = tagName === "svg" ? html.NS.SVG : html.NS.HTML;
+			if (element.namespaceURI !== namespace || element.tagName !== tagName) {
 				marked.set(nodeId, undefined);
 				continue;
 			}

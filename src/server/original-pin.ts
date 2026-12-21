@@ -1,8 +1,8 @@
 import type { ReadonlyDeep } from "type-fest";
 
-import { StaticHtmlError, transformReviewRendition } from "../export/static-html.ts";
+import { omitsScripts, StaticHtmlError, transformReviewRendition } from "../export/static-html.ts";
 import type { EarlierAnnotation, OriginalAnnotation } from "../service/document-annotations.ts";
-import { originalEntrySource } from "./inert-preview.ts";
+import { originalEntrySource, previewHtml } from "./inert-preview.ts";
 
 const highlight = `<style>#original-pin {
  outline: 2px solid CanvasText !important;
@@ -24,7 +24,14 @@ export async function originalRendition(
 		const options = "quote" in original ? { originalQuote: original.quote } : "review";
 		try {
 			const { document } = await transformReviewRendition(snapshot, options);
-			return document.html;
+			const html = previewHtml(document.html);
+			if ("document" in original && omitsScripts(document)) {
+				return html.replace(
+					"<article>",
+					'<header><p role="status">Scripts are off. If content is missing, ask Pi to add a static version.</p></header><article>',
+				);
+			}
+			return html;
 		} catch (error) {
 			if (!(error instanceof StaticHtmlError) || !("document" in original)) {
 				throw error;
@@ -37,5 +44,5 @@ export async function originalRendition(
 	if (targets?.has(point.nodeId) !== true) {
 		return undefined;
 	}
-	return document.html.replace("</head>", `${highlight}</head>`);
+	return previewHtml(document.html).replace("</head>", `${highlight}</head>`);
 }

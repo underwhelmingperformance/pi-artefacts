@@ -52,6 +52,7 @@ const blocks = new Set([
 	"nav",
 	"ol",
 	"p",
+	"pi-placeholder",
 	"pre",
 	"section",
 	"summary",

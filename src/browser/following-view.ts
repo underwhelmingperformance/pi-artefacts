@@ -293,6 +293,14 @@ function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>, res
 	dialog.setAttribute("aria-label", "Follow updates");
 	const status = document.createElement("p");
 	status.setAttribute("role", "status");
+	const heading = document.createElement("div");
+	const details = document.createElement("details");
+	details.hidden = true;
+	const summary = document.createElement("summary");
+	summary.textContent = "Preview omissions";
+	const omissions = document.createElement("p");
+	details.append(summary, omissions);
+	heading.append(status, details);
 	function announce(message: string) {
 		if (status.textContent !== message) {
 			status.textContent = message;
@@ -339,7 +347,7 @@ function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>, res
 		event.preventDefault();
 		stop();
 	});
-	dialog.append(status, close);
+	dialog.append(heading, close);
 	document.body.append(dialog);
 	dialog.showModal();
 	watchSelection(lifetime.signal, async (signal) => {
@@ -354,6 +362,9 @@ function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>, res
 			const version = await selectedVersion(response);
 			signal.throwIfAborted();
 			view.current = await replacePreview(dialog, rendition, version, current, signal);
+			const warning = response.headers.get("X-Preview-Omissions");
+			omissions.textContent = warning;
+			details.hidden = warning === null;
 			offer(version, dialog);
 			close.textContent = version === original ? `Return to version ${original}` : `Keep reading version ${original}`;
 			announce(`Following version ${version} · Scripts off`);

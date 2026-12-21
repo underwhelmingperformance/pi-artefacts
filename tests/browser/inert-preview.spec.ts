@@ -145,6 +145,8 @@ test("keyboard file selection shows one exact inert source and one unavailable m
 		await page.keyboard.press("Tab");
 		await expect(page.getByRole("button", { name: "Limited source-derived preview" })).toBeFocused();
 		await page.keyboard.press("Tab");
+		await expect(page.getByText("Read-only", { exact: true })).toBeFocused();
+		await page.keyboard.press("Tab");
 		await expect(source).toBeFocused();
 	} finally {
 		await preview.close();

@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
+import type { FrameLocator } from "@playwright/test";
 
+import { newOperationId } from "../../src/api/identifiers.ts";
 import type { CheckedPublishedSnapshot } from "../../src/server/inert-preview.ts";
-import { startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
+import { startNodeInertPreview, startNodeReviewableInertPreview } from "../../src/server/node-inert-preview.ts";
 import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
 import { closeReview, openPreview, pairPreview, publishLaterPreview } from "./private-review-fixture.ts";
 import { launchPi } from "./private-review-form-fixture.ts";
@@ -42,6 +44,61 @@ async function startFollowing(opening: CheckedPublishedSnapshot) {
 		},
 	};
 }
+
+async function checkChart(frame: FrameLocator) {
+	await expect(frame.getByRole("heading", { name: "Sales" })).toHaveCSS("color", "rgb(255, 0, 0)");
+	await expect(frame.getByRole("img", { name: "Monthly sales" })).toBeVisible();
+	await expect(frame.getByText("October £852")).toHaveCSS("fill", "rgb(0, 0, 128)");
+	await expect(frame.locator("svg script, image, link")).toHaveCount(0);
+}
+
+test("review and Follow keep the static chart and report unsupported content", async ({ page }) => {
+	const source = `<link rel="stylesheet" href="chart.css"><style>h1 { color: red }</style>
+		<h1>Sales</h1><svg aria-label="Monthly sales" role="img" viewBox="0 0 300 50">
+		<text x="4" y="25" class="total">October £852</text>
+		<image href="https://example.invalid/logo.png"/><script>document.title = "changed"</script></svg>`;
+	const snapshot = publishedPreviewFixture(source, [
+		{ path: "chart.css", mediaType: "text/css", data: ".total { fill: navy }" },
+	]);
+	const viewer = await startNodeReviewableInertPreview(
+		snapshot.version.ref,
+		{
+			readPublished: () => Promise.resolve(snapshot),
+			readFollowing: {
+				selectedVersion: () => Promise.resolve(() => 1),
+				read: (displayed, guard) => {
+					guard(() => true);
+					return Promise.resolve(displayed === 1 ? undefined : snapshot);
+				},
+			},
+		},
+		{
+			monotonicNow: () => 0,
+			scheduleExpiry: () => () => {},
+			newOperationId,
+			run: () => Promise.reject(new Error("Unexpected private access")),
+		},
+	);
+	try {
+		await page.goto(viewer.url);
+		const warning = "Some parts of an SVG drawing could not be included.";
+		await checkChart(page.frameLocator("#rendition-viewport iframe"));
+		const limits = page.getByText(/Scripts off.*omissions/iu);
+		await limits.click();
+		await expect(page.locator("header")).toContainText(warning);
+		await limits.click();
+		await page.getByRole("button", { name: "Follow", exact: true }).click();
+		const dialog = page.getByRole("dialog");
+		await checkChart(dialog.frameLocator("iframe:visible"));
+		await dialog.getByText("Preview omissions").click();
+		await expect(dialog.getByText(warning, { exact: false })).toBeVisible();
+		await dialog.getByRole("button", { name: "Return to version 1" }).click();
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
+		await expect(page.getByRole("region", { name: "Published source" })).toHaveText(source);
+	} finally {
+		await viewer.close();
+	}
+});
 
 test("offer the next selection without interrupting the current page", async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-update-"));
@@ -290,30 +347,216 @@ test("Escape closes Follow without cancelling the element picker", async ({ page
 	await terminal.quit();
 });
 
-test("Follow keeps the visible columns when new tables and code share a prefix", async ({ page }) => {
-	const cells = "<td>identifier</td>".repeat(15);
-	const code = "some code  ".repeat(20);
-	const blocksFor = (label: string) =>
-		`<table><tr>${cells}<td>${label}</td>${cells}</tr></table><pre><code>${code}${label}${code}</code></pre>`;
-	const existing = blocksFor("old");
-	const viewer = await startFollowing(revision(1, existing));
+test("Follow keeps a passage in a scrollable main when text is inserted above it", async ({ page }) => {
+	const paragraphs = Array.from({ length: 60 }, (_, index) => `<p>Paragraph ${index}</p>`).join("");
+	const content = (prefix: string) =>
+		`<style>main { height: 100vh; overflow: auto } p { height: 40px; margin: 0 }</style><main>${prefix}${paragraphs}</main>`;
+	const viewer = await startFollowing(revision(1, content("")));
 	try {
 		await page.goto(viewer.url);
 		await page.getByRole("button", { name: "Follow", exact: true }).click();
 		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
 		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
-		const blocks = preview.locator("table, pre");
-		const offsets = () => blocks.evaluateAll((nodes) => nodes.map((node) => node.scrollLeft));
-		await blocks.evaluateAll((nodes) => {
-			for (const [index, node] of nodes.entries()) {
-				node.scrollLeft = 250 * (index + 1);
-			}
+		const main = preview.locator("main");
+		await main.evaluate((node) => {
+			node.scrollTop = 600;
 		});
-		expect(await offsets()).toStrictEqual([250, 500]);
-		viewer.select(revision(2, blocksFor("new") + existing));
+		const offset = () => main.evaluate((node) => [window.scrollY, node.scrollTop]);
+		expect(await offset()).toStrictEqual([0, 600]);
+		viewer.select(revision(2, content("")));
 		await expect(preview.getByRole("heading")).toHaveText("Edition 2");
-		expect(await offsets()).toStrictEqual([0, 0, 250, 500]);
+		expect(await offset()).toStrictEqual([0, 600]);
+		viewer.select(revision(3, `<details><summary>Expand</summary>${content("<p>Inserted paragraph</p>")}</details>`));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 3");
+		expect(await offset()).toStrictEqual([0, 640]);
+		await expect(preview.getByText("Paragraph 15", { exact: true })).toBeInViewport();
+		const extra = `<main style="height:80px">${"<p>Other</p>".repeat(10)}</main>`;
+		viewer.select(revision(4, extra + content("<p>New introduction</p><p>Extra paragraph</p>")));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 4");
+		expect(await main.evaluateAll((nodes) => nodes.map((node) => node.scrollTop))).toStrictEqual([0, 680]);
 	} finally {
 		await viewer.close();
 	}
 });
+
+test("Follow keeps a visible entry in a reverse list", async ({ page }) => {
+	const entries = Array.from({ length: 100 }, (_, index) => `<p>Entry ${index}</p>`).join("");
+	const content = (prefix: string) =>
+		`<style>main{height:200px;display:flex;flex-direction:column-reverse;overflow:auto}p{flex:0 0 40px;margin:0}</style><main>${prefix}${entries}</main>`;
+	const viewer = await startFollowing(revision(1, content("")));
+	try {
+		await page.goto(viewer.url);
+		await page.getByRole("button", { name: "Follow", exact: true }).click();
+		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
+		const main = preview.locator("main");
+		await main.evaluate((node) => {
+			node.scrollTop = -800;
+		});
+		const entry = preview.getByText("Entry 22", { exact: true });
+		await expect(entry).toBeInViewport();
+		const top = await entry.evaluate((node) => node.getBoundingClientRect().top);
+		viewer.select(revision(2, content("<p>New entry</p>")));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 2");
+		expect(await entry.evaluate((node) => node.getBoundingClientRect().top)).toBe(top);
+	} finally {
+		await viewer.close();
+	}
+});
+
+test("Follow keeps the passage when scrolling moves between the page and main", async ({ page }) => {
+	const paragraphs = Array.from({ length: 60 }, (_, index) => `<p>Paragraph ${index}</p>`).join("");
+	const content = (rule: string) =>
+		`<style>h1, p { height: 40px; margin: 0 } ${rule}</style><main>${paragraphs}</main>`;
+	const viewer = await startFollowing(revision(1, content("")));
+	try {
+		await page.goto(viewer.url);
+		await page.getByRole("button", { name: "Follow", exact: true }).click();
+		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		const passage = preview.getByText("Paragraph 20", { exact: true });
+		await passage.evaluate((node) => {
+			node.scrollIntoView();
+		});
+		const offsets = () => preview.locator("main").evaluate((node) => [window.scrollY, node.scrollTop]);
+		expect(await offsets()).toStrictEqual([840, 0]);
+		const panel = content("main { height: calc(100vh - 40px); overflow: auto }");
+		viewer.select(revision(2, panel));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 2");
+		expect(await offsets()).toStrictEqual([0, 800]);
+		await expect(passage).toBeInViewport();
+		const shift = await preview.locator("main").evaluate((node) => node.clientHeight - 1);
+		viewer.select(revision(3, `<div style="height:${shift}px">Introduction</div>${panel}`));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 3");
+		expect(await offsets()).toStrictEqual([shift, 800]);
+		await expect(passage).toBeInViewport();
+		viewer.select(revision(4, content("")));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 4");
+		expect(await offsets()).toStrictEqual([800, 0]);
+		await expect(passage).toBeInViewport();
+	} finally {
+		await viewer.close();
+	}
+});
+
+for (const [panel, scroller, initial, change] of [
+	["inner", "main", "", "section{height:300px;overflow:auto}"],
+	["outer", "section", "section{height:200px;overflow:auto}", "div{height:300px}"],
+] as const) {
+	test(`Follow reveals a passage when the ${panel} panel starts scrolling`, async ({ page }) => {
+		const entries = Array.from({ length: 100 }, (_, index) => `<p>Line ${index}</p>`).join("");
+		const content = (rule: string) =>
+			`<style>p{margin:0;height:40px}main{height:200px;overflow:auto}${initial}${rule}</style><main><div></div><section>${entries}</section></main>`;
+		const viewer = await startFollowing(revision(1, content("")));
+		try {
+			await page.goto(viewer.url);
+			await page.getByRole("button", { name: "Follow", exact: true }).click();
+			const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+			await expect(preview.getByRole("heading")).toHaveText("Edition 1");
+			await preview.locator(scroller).evaluate((node) => {
+				node.scrollTop = 800;
+			});
+			const entry = preview.getByText("Line 20", { exact: true });
+			await expect(entry).toBeInViewport();
+			const top = await entry.evaluate((node) => node.getBoundingClientRect().top);
+			viewer.select(revision(2, content(change)));
+			await expect(preview.getByRole("heading")).toHaveText("Edition 2");
+			await expect(entry).toBeInViewport();
+			expect(await entry.evaluate((node) => node.getBoundingClientRect().top)).toBe(top);
+		} finally {
+			await viewer.close();
+		}
+	});
+}
+
+test("Follow keeps the visible line when a partially visible panel gets shorter", async ({ page }) => {
+	const entries = Array.from({ length: 60 }, (_, index) => `<p>Line ${index}</p>`).join("");
+	const content = (height: number) =>
+		`<style>h1,p{height:40px;margin:0}main{height:${height}px;overflow:auto}</style><main>${entries}</main><div style="height:800px"></div>`;
+	const viewer = await startFollowing(revision(1, content(600)));
+	try {
+		await page.goto(viewer.url);
+		await page.getByRole("button", { name: "Follow", exact: true }).click();
+		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
+		await preview.locator("main").evaluate((node) => {
+			node.scrollTop = 400;
+			window.scrollTo(0, 440);
+		});
+		const entry = preview.getByText("Line 20", { exact: true });
+		await expect(entry).toBeInViewport();
+		viewer.select(revision(2, content(200)));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 2");
+		await expect(entry).toBeInViewport();
+	} finally {
+		await viewer.close();
+	}
+});
+
+test("Follow restores nested scroll positions when both areas show the same passage", async ({ page }) => {
+	const paragraphs = Array.from({ length: 60 }, (_, index) => `<p>Paragraph ${index}</p>`).join("");
+	const content = (prefix: string) => `<style>
+		main { height: 300px; overflow: auto }
+		section { height: 400px; overflow: auto }
+		div { height: 200px }
+		p { height: 40px; margin: 0 }
+	</style><main>${prefix}<div></div><section>${prefix}${paragraphs}</section><div></div></main>`;
+	const viewer = await startFollowing(revision(1, content("")));
+	try {
+		await page.goto(viewer.url);
+		await page.getByRole("button", { name: "Follow", exact: true }).click();
+		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
+		const areas = preview.locator("main, section");
+		const offsets = () => areas.evaluateAll((nodes) => nodes.map((node) => node.scrollTop));
+		await preview.locator("main").evaluate((node) => {
+			node.scrollTop = 250;
+		});
+		await preview.locator("section").evaluate((node) => {
+			node.scrollTop = 480;
+		});
+		expect(await offsets()).toStrictEqual([250, 480]);
+		viewer.select(revision(2, content("<p>Introduction</p>")));
+		await expect(preview.getByRole("heading")).toHaveText("Edition 2");
+		expect(await offsets()).toStrictEqual([290, 520]);
+	} finally {
+		await viewer.close();
+	}
+});
+
+for (const [kind, style, selector] of [
+	["plain", "", "table, pre"],
+	["styled", "<style>table{width:100%}</style>", "section, pre"],
+	["labelled", "<style>table{width:100%}</style>", "section, pre"],
+] as const) {
+	test(`Follow keeps the visible columns when new ${kind} tables and code share a prefix`, async ({ page }) => {
+		const cells = "<td>identifier</td>".repeat(15);
+		const code = "some code  ".repeat(20);
+		const blocksFor = (label: string) =>
+			`${style}<section>${kind === "labelled" ? `<h2>${label}</h2>` : ""}<table><tr>${cells}<td>${label}</td>${cells}</tr></table></section><pre><code>${code}${label}${code}</code></pre>`;
+		const existing = blocksFor("old");
+		const viewer = await startFollowing(revision(1, existing));
+		try {
+			await page.goto(viewer.url);
+			await page.getByRole("button", { name: "Follow", exact: true }).click();
+			const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+			await expect(preview.getByRole("heading", { level: 1 })).toHaveText("Edition 1");
+			const blocks = preview.locator(selector);
+			const offsets = () => blocks.evaluateAll((nodes) => nodes.map((node) => node.scrollLeft));
+			await blocks.evaluateAll((nodes) => {
+				for (const [index, node] of nodes.entries()) {
+					node.scrollLeft = 250 * (index + 1);
+				}
+			});
+			expect(await offsets()).toStrictEqual([250, 500]);
+			const revised =
+				kind === "labelled"
+					? existing.replace("</section>", "<table hidden><tr><td>Draft</td></tr></table></section>")
+					: existing;
+			viewer.select(revision(2, blocksFor("new") + revised));
+			await expect(preview.getByRole("heading", { level: 1 })).toHaveText("Edition 2");
+			expect(await offsets()).toStrictEqual([0, 0, 250, 500]);
+		} finally {
+			await viewer.close();
+		}
+	});
+}

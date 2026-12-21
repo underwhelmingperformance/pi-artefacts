@@ -628,10 +628,7 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add(path);
 			continue;
 		}
-		if (
-			/^src\/export\/(?:inline-style|png|rendition-targets|static-html(?:-types)?|static-presentation)\.ts$/u.test(path)
-		) {
-			tests.add("tests/export/inline-style.test.ts");
+		if (/^src\/export\/(?:png|rendition-targets|static-html(?:-types)?|static-presentation)\.ts$/u.test(path)) {
 			tests.add("tests/export/rendition-targets.test.ts");
 			tests.add("tests/export/static-html.test.ts");
 			tests.add("tests/server/inert-preview.test.ts");

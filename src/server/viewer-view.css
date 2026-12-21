@@ -7,29 +7,25 @@ main {
 }
 
 header {
-	@apply grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-x-3;
+	@apply flex flex-wrap items-center gap-x-3;
 }
 
-@media (max-width: 24rem) {
+@media (max-width: 36rem) {
 	header {
-		@apply grid-cols-[minmax(0,1fr)_auto_auto];
-	}
-
-	header h1 {
-		@apply col-span-full;
+		@apply gap-x-1.5;
 	}
 }
 
 header h1 {
-	@apply m-0 truncate text-[1.0625rem] font-[650];
+	@apply m-0 flex-[1_1_9rem] truncate text-[1.0625rem] font-[650];
 }
 
 header details {
-	@apply justify-self-end text-[0.8125rem] text-muted;
+	@apply text-[0.8125rem] text-muted;
 }
 
 header details[open] {
-	@apply col-span-full min-w-0 max-w-full justify-self-start;
+	@apply basis-full;
 }
 
 header summary {
@@ -53,7 +49,7 @@ header p {
 }
 
 .version {
-	@apply justify-self-start rounded-[0.375rem] bg-subtle px-2 py-1 text-[0.8125rem] font-[550] text-muted;
+	@apply rounded-[0.375rem] bg-subtle px-2 py-1 text-[0.8125rem] font-[550] text-muted;
 }
 
 nav ul {
@@ -82,6 +78,18 @@ a[aria-current] {
 
 #view-mode:not([hidden]) {
 	@apply flex flex-wrap items-center gap-1;
+}
+
+.viewer-access {
+	@apply ml-auto text-[0.8125rem] text-muted;
+}
+
+.viewer-access[open] {
+	@apply basis-full;
+}
+
+.viewer-access p {
+	@apply my-1;
 }
 
 button,
@@ -143,6 +151,10 @@ button:disabled {
 
 #following-preview .version-choice {
 	@apply col-span-full row-start-3 justify-end;
+}
+
+#following-preview details {
+	@apply max-h-[30dvh] overflow-auto ps-1 text-[0.875rem];
 }
 
 #following-preview iframe {

@@ -1,7 +1,7 @@
 import type { FrameBox, FrameEvent, FrameRoute, PickCommand } from "./rendition-messages.ts";
 import { adjacentCandidate, frameCommand } from "./rendition-messages.ts";
 import { Spotlight } from "./rendition-spotlight.ts";
-import { RenditionText } from "./rendition-text.ts";
+import { closedDisclosures, paintedHit, RenditionText, visibleText } from "./rendition-text.ts";
 import { checkedClip, checkedRectangle, contains, intersect, visiblePoint } from "./review-pin-geometry.ts";
 import type { Clip, Rectangle } from "./review-pin-geometry.ts";
 
@@ -154,25 +154,14 @@ function listen(route: FrameRoute) {
 			parent.postMessage({ ...message, ...route, channel: review.channel }, shellOrigin);
 		}
 	}
-	function* closedDisclosures(id: string) {
-		const node = targets.get(id);
-		if (!node) {
-			return;
-		}
-		for (let ancestor = node.parentElement; ancestor; ancestor = ancestor.parentElement) {
-			if (
-				ancestor instanceof HTMLDetailsElement &&
-				!ancestor.open &&
-				ancestor.querySelector(":scope > summary")?.contains(node) !== true
-			) {
-				yield ancestor;
-			}
-		}
-	}
 
 	function targetBox(id: string): DOMRect | undefined {
 		const node = targets.get(id);
-		if (!node || !node.checkVisibility({ visibilityProperty: true }) || closedDisclosures(id).next().done !== true) {
+		if (
+			!node ||
+			!node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ||
+			closedDisclosures(node).next().done !== true
+		) {
 			return undefined;
 		}
 		const box = node.getBoundingClientRect();
@@ -255,12 +244,51 @@ function listen(route: FrameRoute) {
 	}
 	const pointerOutline = createOutline("pointer");
 	const keyboardOutline = createOutline("keyboard");
-	function visibleTarget(id: string | undefined, outer: Clip | undefined): VisibleTarget | undefined {
+	function keyboardPoint(id: string, visible: Clip): Point | undefined {
+		const node = targets.get(id);
+		if (!node) {
+			return undefined;
+		}
+		const { left, top, right, bottom } = visible;
+		const centre = { x: (left + right) / 2, y: (top + bottom) / 2 };
+		const hit = paintedHit(centre.x, centre.y);
+		if (!hit) {
+			return undefined;
+		}
+		if (node.contains(hit)) {
+			return centre;
+		}
+		const cover = hit.getBoundingClientRect();
+		const gaps = [
+			{ left, top, right: cover.left, bottom },
+			{ left: cover.right, top, right, bottom },
+			{ left, top, right, bottom: cover.top },
+			{ left, top: cover.bottom, right, bottom },
+		];
+		for (const gap of gaps) {
+			const area = intersect(visible, gap);
+			if (!area) {
+				continue;
+			}
+			const point = { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
+			const candidate = paintedHit(point.x, point.y);
+			if (candidate && node.contains(candidate)) {
+				return point;
+			}
+		}
+		return undefined;
+	}
+
+	function visibleTarget(id: string | undefined, outer: Clip | undefined, point?: Point): VisibleTarget | undefined {
 		if (id === undefined) {
 			return undefined;
 		}
 		const rectangle = measure(id);
-		return rectangle ? clipTarget(id, rectangle, outer) : undefined;
+		const target = rectangle && clipTarget(id, rectangle, outer);
+		if (target && !point && !keyboardPoint(id, target.visible)) {
+			return undefined;
+		}
+		return target;
 	}
 
 	function pointerTarget(horizontal: number, vertical: number, clip: Clip | undefined): VisibleTarget | undefined {
@@ -276,7 +304,7 @@ function listen(route: FrameRoute) {
 		if (targetAt(hovered.item(hovered.length - 1)) !== id) {
 			return undefined;
 		}
-		const target = visibleTarget(id, clip);
+		const target = visibleTarget(id, clip, { x: horizontal, y: vertical });
 		return targetPoint(target, horizontal, vertical) ? target : undefined;
 	}
 
@@ -293,12 +321,14 @@ function listen(route: FrameRoute) {
 		const laidOut: string[] = [];
 		for (const [id, node] of targets) {
 			const box = targetBox(id);
+			const visible = box && intersect(box, clipFor({ kind: "element", id }));
+			const available = box !== undefined && (!visible || keyboardPoint(id, visible) !== undefined);
 			if (box) {
 				laidOut.push(id);
 			}
 			const original = pickTabStops.get(id) ?? { attribute: node.getAttribute("tabindex"), index: node.tabIndex };
-			const enable = box !== undefined && original.attribute === null && original.index < 0;
-			const disable = !box && original.index >= 0;
+			const enable = available && original.attribute === null && original.index < 0;
+			const disable = !available && original.index >= 0;
 			if (enable || disable) {
 				const index = enable ? 0 : -1;
 				pickTabStops.set(id, original);
@@ -362,7 +392,7 @@ function listen(route: FrameRoute) {
 		if (!picking || !document.hasFocus()) {
 			return;
 		}
-		const inner = visibleTarget(targetAt(target), frameClip());
+		const inner = visibleTarget(targetAt(target), frameClip(), point);
 		if (!inner || !selectionPoint(inner, point)) {
 			return;
 		}
@@ -370,7 +400,9 @@ function listen(route: FrameRoute) {
 			view: { pick, revision },
 		} = picking;
 		const nodeId = inner.id;
-		const position = selectionPoint(clipTarget(nodeId, inner, currentClip(picking)), point);
+		const clipped = clipTarget(nodeId, inner, currentClip(picking));
+		const selected = point ?? (clipped && keyboardPoint(nodeId, clipped.visible));
+		const position = selected && selectionPoint(clipped, selected);
 		if (!position) {
 			emit({ kind: "pick-geometry-unavailable", pick, nodeId, inputAt, revision });
 			return;
@@ -559,7 +591,7 @@ function listen(route: FrameRoute) {
 		for (let node: Node | null = walker.currentNode; node instanceof Text; node = walker.nextNode()) {
 			const start = node === range.startContainer ? range.startOffset : 0;
 			const end = node === range.endContainer ? range.endOffset : node.length;
-			if (start < end && node.parentElement?.checkVisibility({ visibilityProperty: true }) === true) {
+			if (start < end && visibleText(node)) {
 				fragment.setStart(node, start);
 				fragment.setEnd(node, end);
 				const clip = clipFor(target);
@@ -661,7 +693,7 @@ function listen(route: FrameRoute) {
 		if (!node) {
 			return;
 		}
-		for (const ancestor of closedDisclosures(id)) {
+		for (const ancestor of closedDisclosures(node)) {
 			ancestor.open = true;
 		}
 		if (!targetBox(id)) {
@@ -697,7 +729,7 @@ function listen(route: FrameRoute) {
 		const laidOut = updateTabStops();
 		if (laidOut.length === 0) {
 			stop();
-			const collapsed = [...targets.keys()].some((id) => closedDisclosures(id).next().done !== true);
+			const collapsed = [...targets.values()].some((node) => closedDisclosures(node).next().done !== true);
 			emit({ kind: "unavailable", pick: data.pick, reason: collapsed ? "collapsed" : "no-boxes" });
 			return;
 		}

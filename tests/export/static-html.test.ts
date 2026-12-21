@@ -621,7 +621,51 @@ describe("source-derived static HTML", () => {
 	});
 });
 
+describe("static content and original previews", () => {
+	it("keeps accessible references to the original pin and to a conflicting authored id", async () => {
+		const input = snapshot(
+			'<p id="price">Total</p><p id="original-pin">Estimate</p><svg role="img" aria-labelledby="price original-pin"></svg>',
+		);
+		const review = await transformReviewRendition(input);
+		const id = review.targets?.entries().find(([, target]) => target.label === "Total")?.[0];
+		expect(id).toBeDefined();
+		const result = await transformReviewRendition(input, { originalPin: id! });
+		const nodes = elements(result.document.html);
+		const labels = nodes
+			.find((node) => node.tagName === "svg")
+			?.attrs.find((attr) => attr.name === "aria-labelledby")?.value;
+		const ids = new Map(
+			nodes.flatMap((node) =>
+				node.attrs.filter((attr) => attr.name === "id").map((attr) => [attr.value, text(node)] as const),
+			),
+		);
+		expect(labels?.split(" ").map((label) => ids.get(label))).toStrictEqual(["Total", "Estimate"]);
+	});
+});
+
 describe("original quotation preview", () => {
+	it("highlights a quotation inside an SVG label without moving text out of the drawing", async () => {
+		const input = snapshot('<h1 id="original-pin">Sales</h1><svg><text>October £852</text></svg><p>Profit</p>');
+		const { document, text: review } = await transformReviewRendition(input, {
+			originalQuote: { kind: "quote", start: "Sales\nOctober ".length, exact: "£852" },
+		});
+		const nodes = elements(document.html);
+		expect({
+			review,
+			ids: nodes.flatMap((node) =>
+				node.attrs.filter((attr) => attr.name === "id").map((attr) => [attr.value, text(node)]),
+			),
+			drawing: nodes.filter((node) => node.tagName === "svg").map((node) => text(node)),
+		}).toStrictEqual({
+			review: "Sales\nOctober £852\nProfit",
+			ids: [
+				["-original-pin", "Sales"],
+				["original-pin", "£852"],
+			],
+			drawing: ["October £852"],
+		});
+	});
+
 	it("locates a saved quotation after the original canvas placeholder", async () => {
 		const input = snapshot('<canvas aria-label="Total"></canvas><p>Profit</p>');
 		const prefix = "Canvas visual omitted; authored fallback follows.\n";
@@ -655,7 +699,9 @@ describe("original quotation preview", () => {
 			open: nodes
 				.filter((node) => node.tagName === "details")
 				.map((node) => node.attrs.some(({ name }) => name === "open")),
-			ids: nodes.filter((node) => node.attrs.some(({ name }) => name === "id")).map((node) => text(node)),
+			ids: nodes.flatMap((node) =>
+				node.attrs.filter((attr) => attr.name === "id").map((attr) => [attr.value, text(node)]),
+			),
 			highlight: nodes
 				.filter((node) => node.attrs.some(({ name }) => name === "data-original-quote"))
 				.map((node) => text(node)),
@@ -665,7 +711,10 @@ describe("original quotation preview", () => {
 			body: ["café🌍Before café & <script>nextlast wordAfter"],
 			scripts: [],
 			open: [true, true, false],
-			ids: ["ca"],
+			ids: [
+				["-original-pin", "café"],
+				["original-pin", "ca"],
+			],
 			highlight: ["ca", "fé & <script>", "next", "last"],
 		});
 	});

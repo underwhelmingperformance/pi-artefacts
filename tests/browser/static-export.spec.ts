@@ -63,6 +63,135 @@ test("Export downloads only the opening publication from a reviewable viewer", a
 	}
 });
 
+test("the authored parent can choose which table to show", { tag: "@offline" }, async ({ page }) => {
+	const source = `<style>main > * {display:none}main > table.active {display:table} main > .active > tbody {color:navy}</style>
+		<main><table><tr><td>Previous</td></tr></table><table class="active"><tr><td>Current</td></tr></table></main>`;
+	const result = await transformStaticHtml(publishedPreviewFixture(source));
+	await page.setContent(result.html);
+	await expect(page.getByText("Previous")).toBeHidden();
+	await expect(page.getByText("Current")).toBeVisible();
+	await expect(page.getByText("Current")).toHaveCSS("color", "rgb(0, 0, 128)");
+});
+
+test("narrow previews scroll wide tables without shrinking columns or distorting images", async ({ page }) => {
+	await page.setViewportSize({ width: 320, height: 640 });
+	const png = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+		"base64",
+	);
+	const snapshot = publishedPreviewFixture(
+		`<style>table {width:100%}</style>
+		<div style="overflow:hidden"><div style="overflow-x:auto"><table><tr>${"<td>£12.50</td>".repeat(20)}</tr></table></div></div>
+		<table><tr><td>A</td><td>B</td></tr></table><pre>${"abc ".repeat(80)}</pre>
+		<img src="red.png" alt="Red swatch" width="720" height="720">
+		<img src="red.png" alt="Banner" width="50" height="20">
+		<img src="red.png" alt="Badge" height="40">`,
+		[{ path: "red.png", mediaType: "image/png", data: png }],
+	);
+	const viewer = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
+	try {
+		await page.goto(viewer.url);
+		const preview = page.frameLocator("#rendition-viewport iframe");
+		await expect(preview.getByRole("img", { name: "Red swatch" })).toBeVisible();
+		expect(
+			await preview.locator("body").evaluate((body) => {
+				const [wide, narrow] = body.querySelectorAll("table");
+				const image = body.querySelector("img")!;
+				const last = wide!.querySelector("td:last-child")!;
+				last.scrollIntoView({ inline: "end" });
+				const column = narrow!.querySelector("td:last-child")!;
+				return {
+					reachesEnd:
+						last.getBoundingClientRect().right <= document.documentElement.clientWidth && window.scrollX === 0,
+					fillsRow:
+						column.getBoundingClientRect().right > narrow!.getBoundingClientRect().left + narrow!.clientWidth / 2,
+					small: [...body.querySelectorAll("img")].slice(1).map((node) => [node.clientWidth, node.clientHeight]),
+					square: image.clientWidth === image.clientHeight,
+					fits: image.clientWidth <= document.documentElement.clientWidth,
+				};
+			}),
+		).toStrictEqual({
+			reachesEnd: true,
+			fillsRow: true,
+			small: [
+				[50, 20],
+				[40, 40],
+			],
+			square: true,
+			fits: true,
+		});
+		await expect(preview.locator("pre")).toHaveCSS("overflow", "auto");
+	} finally {
+		await viewer.close();
+	}
+});
+
+for (const [width, mount] of [
+	[320, ""],
+	[390, "<svg><title>Totals</title></svg>"],
+	[412, "<p hidden style='display:block'>Visible</p>"],
+	[450, "<p style='display:none'>Loading</p>"],
+] as const) {
+	test(`A page with scripts and ${mount || "an empty main"} explains Run and the static copy before download`, async ({
+		page,
+		browser,
+	}) => {
+		const snapshot = publishedPreviewFixture(
+			`<main id="app">${mount}</main><script>document.querySelector("main").textContent = "Total: 283";</script>`,
+		);
+		const viewer = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			readLibraries: unexpected,
+			startInteractivePreview,
+		});
+		try {
+			await page.setViewportSize({ width, height: 844 });
+			await page.goto(viewer.url);
+			await expect(page.getByText("Scripts off · Use Run for interaction")).toBeVisible();
+			const access = page.getByText("Read-only", { exact: true });
+			await expect(access).toBeVisible();
+			await access.click();
+			await expect(page.getByText(/For comments, use \/artefacts/u)).toBeVisible();
+			await access.click();
+			await expect(page.frameLocator("#rendition-viewport iframe").getByText(/Static copy/u)).toBeHidden();
+			expect(
+				await page.locator("header h1, header .version").evaluateAll((nodes) =>
+					nodes.map((node) => {
+						const range = document.createRange();
+						range.selectNodeContents(node.firstElementChild ?? node);
+						return { fits: node.scrollWidth <= node.clientWidth, lines: range.getClientRects().length };
+					}),
+				),
+			).toStrictEqual([
+				{ fits: true, lines: 1 },
+				{ fits: true, lines: 1 },
+			]);
+			await page.getByRole("button", { name: "Run", exact: true }).click();
+			await expect(
+				page.getByRole("dialog").frameLocator("iframe").frameLocator("iframe").getByText("Total: 283"),
+			).toBeVisible();
+			await page.getByRole("button", { name: "Close", exact: true }).click();
+			await page.getByText("Export", { exact: true }).click();
+			const link = page.getByRole("link", { name: /Download static HTML/u });
+			await expect(link).toHaveAccessibleDescription(/ask Pi to add a static version/u);
+			await expect(page.getByRole("link", { name: /Download interactive HTML/u })).toBeVisible();
+			const download = page.waitForEvent("download");
+			await link.click();
+			await using offline = await browser.newContext({ offline: true });
+			const saved = await offline.newPage();
+			const file = await download;
+			await saved.setContent(await readFile(await file.path(), "utf8"));
+			await expect(saved.locator("body > header summary")).toHaveText(
+				"Published source · Version 1 · Static copy · Scripts off · Export details",
+			);
+			await saved.locator("body > header summary").click();
+			await expect(saved.getByText("Authored scripts and library-generated output are omitted.")).toBeVisible();
+		} finally {
+			await viewer.close();
+		}
+	});
+}
+
 test("Static HTML opens offline after the viewer closes", { tag: "@offline" }, async ({ browser, page }, info) => {
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
@@ -95,7 +224,9 @@ test("Static HTML opens offline after the viewer closes", { tag: "@offline" }, a
 		const url = pathToFileURL(path).href;
 		await saved.goto(url);
 		await expect(saved.getByRole("heading", { name: "Palette" })).toBeVisible();
-		const details = saved.getByText("Published source · Version 1 · Static copy · Export details", { exact: true });
+		const details = saved.getByText("Published source · Version 1 · Static copy · Scripts off · Export details", {
+			exact: true,
+		});
 		await expect(details).toBeVisible();
 		const warning = saved.getByText("Authored scripts and library-generated output are omitted.");
 		await expect(warning).toBeHidden();
@@ -914,6 +1045,35 @@ test("Cancel stops the render and an unavailable browser leaves static HTML acce
 		await page.getByRole("button", { name: "Download PDF" }).click();
 		await expect(page.getByText("Install Chromium to export a PDF.", { exact: true })).toBeVisible();
 		await expect(page.getByRole("link", { name: "Download static HTML (version 1)" })).toBeVisible();
+	} finally {
+		await viewer.close();
+	}
+});
+
+test("grid tables keep their values under the correct city headings in Preview", async ({ page }) => {
+	const snapshot = publishedPreviewFixture(
+		`<style>main {display:grid;grid-template-columns:1fr 1fr}table{width:100%}</style>
+		<main><strong>London</strong><strong>Paris</strong>
+		<table hidden><tr><td>Draft</td></tr></table>
+		<table style="order:2"><tr><td>£680</td></tr></table>
+		<table style="order:1"><tr><td>£940</td></tr></table></main>`,
+	);
+	const viewer = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
+	try {
+		await page.goto(viewer.url);
+		const preview = page.frameLocator("#rendition-viewport iframe");
+		await expect(preview.getByText("£680")).toBeVisible();
+		expect(
+			await preview.locator("main").evaluate((main) => {
+				const [london, paris] = main.querySelectorAll("strong");
+				const [, second, first] = main.querySelectorAll("table");
+				return {
+					london: london!.offsetLeft === first!.offsetLeft,
+					paris: paris!.offsetLeft === second!.offsetLeft,
+					sameRow: first!.offsetTop === second!.offsetTop,
+				};
+			}),
+		).toStrictEqual({ london: true, paris: true, sameRow: true });
 	} finally {
 		await viewer.close();
 	}

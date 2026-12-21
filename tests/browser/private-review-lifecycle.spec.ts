@@ -995,6 +995,9 @@ test("remembers the chosen occurrence and replacement passage for earlier quotes
 	await expect.poll(() => quoteHighlight(matches.nth(1))).toStrictEqual({ dimmed: false, text: [] });
 
 	await missing.getByRole("button", { name: "Choose passage" }).click();
+	await replacement.evaluate((node) => {
+		node.style.display = "contents";
+	});
 	await replacement.selectText();
 	await page.getByRole("button", { name: "Use selection", exact: true }).click();
 	await expect(chooser.locator("blockquote")).toHaveText("Updated map");
@@ -1214,11 +1217,17 @@ test("confirms a manual placement only while the selected point on a tall elemen
 	const pane = page.locator("#earlier-pins");
 	await pane.locator("summary").click();
 	const row = pane.getByRole("listitem").filter({ hasText: "Explain why the former path is closed." });
-	await row.getByRole("button", { name: "Place pin" }).click();
 	const preview = page.getByTitle("Limited source-derived preview", { exact: true });
 	const frame = preview.contentFrame();
+	const transparent = frame.getByText("Field report", { exact: true });
+	await transparent.evaluate((node) => {
+		node.style.opacity = "0";
+	});
+	await row.getByRole("button", { name: "Place pin" }).click();
 	const block = frame.locator("pre");
 	await expect(block).toHaveJSProperty("tabIndex", 0);
+	await expect(transparent).toHaveJSProperty("tabIndex", -1);
+	await transparent.click();
 	await block.click({ position: { x: 70, y: 25 } });
 	const confirm = page.getByRole("button", { name: "Confirm placement" });
 	await expect(confirm).toBeEnabled();

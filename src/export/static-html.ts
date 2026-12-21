@@ -9,14 +9,13 @@ import type { ReadSnapshot } from "../api/types.ts";
 import type { OriginalQuoteAnchor } from "../domain/annotation-resolution.ts";
 import { normaliseFilePath } from "../domain/file-path.ts";
 import { ReviewText } from "../domain/review-text.ts";
-import { staticInlineStyle } from "./inline-style.ts";
 import { OriginalQuoteHighlight } from "./original-quote-highlight.ts";
 import { createPngDecoder } from "./png.ts";
 import { REVIEW_PLACEHOLDER, RenditionTargets } from "./rendition-targets.ts";
 import type { RenditionTarget } from "./rendition-targets.ts";
 import { STATIC_HTML_LIMITS, StaticHtmlError } from "./static-html-types.ts";
 import type { StaticHtmlDocument, StaticHtmlLimits } from "./static-html-types.ts";
-import { StaticPresentation, staticShape } from "./static-presentation.ts";
+import { originalId, StaticPresentation, staticShape } from "./static-presentation.ts";
 
 export { StaticHtmlError } from "./static-html-types.ts";
 
@@ -109,8 +108,9 @@ const STATIC_STYLE = [
 	":where(pi-html,pi-body,pi-placeholder):not(:where([hidden])){display:block}",
 ].join("");
 const REVIEW_STYLE =
-	":root{color-scheme:light dark}body{font:medium/1.6 system-ui,sans-serif;overflow-wrap:anywhere;max-width:72em;margin:auto;padding:1.5em min(1.5em,3%)}img{max-width:100%}figure{margin-inline:0}table{display:block;border-collapse:collapse;overflow:auto;overflow-wrap:normal}th,td{border:1px solid;padding:.4rem min(.7rem,2vw)}pre{overflow:auto;padding:1rem min(1rem,2%);background:#8882}blockquote{border-inline-start:3px solid;padding-inline-start:1rem}aside{border:1px solid;padding:1rem;margin-block:1rem}";
-const QUOTE_STYLE = "mark[data-original-quote]{background-color:Highlight;color:HighlightText;scroll-margin:2rem}";
+	":root{color-scheme:light dark}body{display:block;width:auto;font:medium/1.6 system-ui,sans-serif;overflow-wrap:anywhere;max-width:72em;margin:auto;padding:1.5em min(1.5em,3%)}img{max-width:100%}figure{margin-inline:0}table{border-collapse:collapse;overflow-wrap:normal}th,td{border:1px solid;padding:.4rem min(.7rem,2vw)}pre{padding:1rem min(1rem,2%);background:#8882}blockquote{border-inline-start:3px solid;padding-inline-start:1rem}aside{border:1px solid;padding:1rem;margin-block:1rem}";
+const QUOTE_STYLE =
+	"[data-original-quote]{background-color:Highlight!important;color:HighlightText!important;scroll-margin:2rem}tspan[data-original-quote]{fill:Highlight!important;text-decoration:underline!important}";
 export const STATIC_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">`;
 const SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${STATIC_POLICY}<title></title><style>${STATIC_STYLE}</style></head><body></body></html>`;
 
@@ -247,10 +247,14 @@ export async function transformStaticHtml(
 	return document;
 }
 
+export function omitsScripts(document: StaticHtmlDocument): boolean {
+	return document.warnings.includes(WARNINGS.script);
+}
+
 /** Describe losses in this document for a viewer that already identifies the preview as static. */
 export function staticHtmlOmissions(document: StaticHtmlDocument): readonly string[] {
 	return document.warnings.map((warning) =>
-		warning === WARNINGS.script ? "Visuals that depend on scripts may be missing." : warning,
+		warning === WARNINGS.script ? "If content is missing with scripts off, ask Pi to add a static version." : warning,
 	);
 }
 
@@ -329,7 +333,7 @@ async function transform(
 	const input = parser.document;
 	checkTree(input, limits);
 	const quote = typeof mode === "object" && "originalQuote" in mode ? mode.originalQuote : undefined;
-	const shell = review ? SHELL.replace(STATIC_POLICY, "").replace(STATIC_STYLE, REVIEW_STYLE) : SHELL;
+	const shell = review ? SHELL.replace(STATIC_POLICY, "") : SHELL;
 	const output = parse(quote ? shell.replace("</style>", `${QUOTE_STYLE}</style>`) : shell);
 	const targets = review ? new RenditionTargets(snapshot.version.ref, input) : undefined;
 	const root = output.childNodes.find((node) => tree.isElementNode(node))!;
@@ -337,7 +341,7 @@ async function transform(
 	const body = root.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "body")!;
 	const title = head.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "title")!;
 	const warnings = new Set<string>();
-	const styles = new StaticPresentation();
+	const styles = new StaticPresentation(typeof mode === "object");
 	const identity = {
 		ref: { ...snapshot.version.ref },
 		sha256: snapshot.version.sha256,
@@ -369,8 +373,7 @@ async function transform(
 			attrs.map((attr) => ({ ...attr })),
 		);
 		tree.appendChild(nodes[parent]!, element);
-		nodes.push(element);
-		return nodes.length - 1;
+		return nodes.push(element) - 1;
 	}
 	function addPlaceholderText(index: number, value: string, alternative = ""): void {
 		if (review) {
@@ -380,17 +383,23 @@ async function transform(
 		addText(index, value);
 	}
 	function placeholder(parent: number, value: string): void {
-		addPlaceholderText(add(parent, review ? "p" : "pi-placeholder"), value);
+		addPlaceholderText(add(parent, "pi-placeholder"), value);
 	}
 	const versionTitle = snapshot.version.title;
 	addText(0, versionTitle);
-	const notice = review ? undefined : add(1, "header");
+	const notice = review ? undefined : add(1, "header", [{ name: "data-static-copy", value: "" }]);
+	let pinnedId: string | undefined = undefined;
 	function markTarget(index: number, authoredElement: ReadonlyDeep<Element>): void {
 		const element = nodes[index]!;
 		targets?.add(element.tagName, authoredElement, (nodeId) => {
 			reserve(`data-review-node${nodeId}`);
 			element.attrs.push({ name: "data-review-node", value: nodeId });
 			if (typeof mode === "object" && "originalPin" in mode && mode.originalPin === nodeId) {
+				const id = element.attrs.find(({ name }) => name === "id");
+				if (id) {
+					pinnedId = id.value;
+					id.name = "data-original-id";
+				}
 				element.attrs.push({ name: "id", value: "original-pin" });
 				for (let parent = element.parentNode; parent !== null && "tagName" in parent; parent = parent.parentNode) {
 					if (parent.tagName === "details" && !parent.attrs.some(({ name }) => name === "open")) {
@@ -429,6 +438,7 @@ async function transform(
 		return url;
 	}
 	let remainingCss = limits.sourceBytes;
+	let styled = false;
 	const stylesheets = new Set(
 		snapshot.version.files.filter((file) => file.mediaType === "text/css").map((file) => file.path),
 	);
@@ -438,7 +448,7 @@ async function transform(
 		if (type && type !== "text/css") {
 			return;
 		}
-		if (review || attribute("media") !== undefined || attribute("disabled") !== undefined) {
+		if (attribute("media") !== undefined || attribute("disabled") !== undefined) {
 			warnings.add(WARNINGS.styles);
 			return;
 		}
@@ -465,11 +475,13 @@ async function transform(
 			warnings.add(WARNINGS.styles);
 		}
 		if (sheet.value) {
+			styled = true;
 			addText(add(2, "style"), sheet.value);
 		}
 	}
 	function presentation(node: ReadonlyDeep<Element>) {
 		const { attrs, reduced, pageStyle } = styles.attributes(node);
+		styled ||= node.namespaceURI === html.NS.SVG || pageStyle !== "" || attrs.some(({ name }) => name === "style");
 		if (pageStyle) {
 			reserve(pageStyle);
 			const element = node.tagName === "html" ? root : body;
@@ -494,28 +506,31 @@ async function transform(
 			if (node.attrs.some((attribute) => /^on[a-z]+$/iu.test(attribute.name))) {
 				warnings.add(WARNINGS.script);
 			}
+			if (name === "script") {
+				warnings.add(WARNINGS.script);
+				continue;
+			}
 			const attr = (key: string): string => node.attrs.find((entry) => entry.name === key)?.value ?? "";
-			if (!review && (node.namespaceURI === html.NS.SVG || nodes[parent]!.namespaceURI === html.NS.SVG)) {
+			if (node.namespaceURI === html.NS.SVG || nodes[parent]!.namespaceURI === html.NS.SVG) {
 				if (!staticShape(node)) {
 					warnings.add(WARNINGS.svg);
 					continue;
 				}
 				target = add(parent, name, presentation(node), html.NS.SVG);
+				if (name === "svg" && nodes[parent]!.namespaceURI === html.NS.HTML) {
+					markTarget(target, node);
+				}
 				for (const child of node.childNodes.toReversed()) {
 					pending.push({ node: child, parent: target });
 				}
 				continue;
 			}
 			if (node.namespaceURI !== html.NS.HTML) {
-				warnings.add(node.namespaceURI === html.NS.SVG ? WARNINGS.svg : WARNINGS.math);
-				placeholder(parent, node.namespaceURI === html.NS.SVG ? "SVG visual omitted." : WARNINGS.math);
+				warnings.add(WARNINGS.math);
+				placeholder(parent, WARNINGS.math);
 				continue;
 			}
 			if (["title", "base", "meta"].includes(name)) {
-				continue;
-			}
-			if (name === "script") {
-				warnings.add(WARNINGS.script);
 				continue;
 			}
 			if (name === "style" || name === "link") {
@@ -533,7 +548,7 @@ async function transform(
 				continue;
 			}
 			if (name === "img") {
-				const slot = add(parent, review ? "span" : "pi-placeholder");
+				const slot = add(parent, "pi-placeholder");
 				const alt = attr("alt");
 				jobs.push({ slot, sourceUrl: attr("src"), alt, node });
 				continue;
@@ -542,19 +557,10 @@ async function transform(
 				warnings.add(WARNINGS.script);
 				placeholder(parent, "Library-generated visual omitted; authored text follows.");
 			}
-			if (!review && (name === "html" || name === "body")) {
+			if (name === "html" || name === "body") {
 				target = add(parent, `pi-${name}`, presentation(node));
 			} else if (SEMANTIC.has(name)) {
-				const attrs = review ? [] : presentation(node);
-				if (review) {
-					const style = staticInlineStyle(attr("style"));
-					if (style.reduced) {
-						warnings.add(WARNINGS.inline);
-					}
-					if (style.value) {
-						attrs.push({ name: "style", value: style.value });
-					}
-				}
+				const attrs = presentation(node);
 				for (const key of name === "td" || name === "th" ? ["colspan", "rowspan"] : []) {
 					if (/^[1-9]\d{0,2}$/u.test(attr(key))) {
 						attrs.push({ name: key, value: attr(key) });
@@ -562,7 +568,7 @@ async function transform(
 				}
 				if (name === "meter") {
 					for (const { name: key, value } of node.attrs) {
-						if (["min", "max", "low", "high", "optimum", "value"].includes(key) || (review && key === "aria-label")) {
+						if (["min", "max", "low", "high", "optimum", "value"].includes(key)) {
 							attrs.push({ name: key, value });
 						}
 					}
@@ -602,7 +608,7 @@ async function transform(
 				}
 			} else if (name === "a") {
 				warnings.add(WARNINGS.links);
-				target = review ? add(parent, "span") : add(parent, "a", presentation(node));
+				target = add(parent, "a", presentation(node));
 			} else if (name === "form") {
 				warnings.add(WARNINGS.controls);
 			} else if (!["html", "head", "body"].includes(name)) {
@@ -629,10 +635,6 @@ async function transform(
 				{ name: "src", value: url },
 				{ name: "alt", value: alt },
 			];
-			if (review) {
-				markTarget(add(slot, "img", attrs), node);
-				return;
-			}
 			const image = nodes[slot]!;
 			image.nodeName = "img";
 			image.tagName = "img";
@@ -640,20 +642,40 @@ async function transform(
 				reserve(attr.name + attr.value);
 				image.attrs.push(attr);
 			}
+			markTarget(slot, node);
 		},
 		{ concurrency: 1 },
 	);
-	if (notice !== undefined) {
-		const defaults = styles.rootDefaults();
-		if (defaults) {
-			addText(add(2, "style"), defaults);
+	if (typeof mode === "object") {
+		const targetId = pinnedId;
+		for (const node of nodes) {
+			for (const attr of node.attrs) {
+				if (attr.name === "aria-labelledby" || attr.name === "aria-describedby") {
+					attr.value = attr.value.replaceAll(/\S+/gu, (id) =>
+						originalId(id) === targetId ? "original-pin" : originalId(id),
+					);
+				}
+			}
 		}
+	}
+	if (!styled) {
+		body.attrs.push({ name: "data-plain", value: "" });
+		if (review) {
+			addText(add(2, "style"), REVIEW_STYLE);
+		}
+	}
+	const defaults = styles.rootDefaults();
+	if (defaults) {
+		addText(add(2, "style"), defaults);
+	}
+	if (notice !== undefined) {
 		const details = warnings.size === 0 ? undefined : add(notice, "details");
 		const label = details === undefined ? notice : add(details, "summary");
 		addText(add(label, "span", [{ name: "title", value: versionTitle }]), versionTitle);
 		addText(label, ` · Version ${identity.ref.version} · Static copy`);
 		if (details !== undefined) {
-			addText(label, " · Export details");
+			const scripts = warnings.has(WARNINGS.script) ? " · Scripts off" : "";
+			addText(label, `${scripts} · Export details`);
 			for (const warning of warnings) {
 				addText(add(details, "p"), warning);
 			}

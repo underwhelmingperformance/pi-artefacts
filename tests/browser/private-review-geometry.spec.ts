@@ -2026,6 +2026,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		expect(geometry.y).toBeLessThan(-4);
 		expect(geometry.y + geometry.height).toBeGreaterThan(geometry.bottom + 4);
 		const indication = preview.locator("[data-review-interior]");
+		await expect.soft(indication).toBeVisible();
 		await expect.soft(indication).toBeInViewport();
 		await expect.soft(indication).toHaveCSS("border-top-style", "solid");
 		await page.keyboard.press("Enter");
@@ -2554,6 +2555,39 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await terminal.quit();
 	});
 }
+
+test("a centred caption leaves the visible bars available to pick", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-bars-"));
+	await using terminal = launchPi("regular", scratch.path, "labelled-bars");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	await pick.click();
+	await pairPreview(page, terminal);
+	await pick.click();
+	await expect(pick).toHaveAttribute("aria-pressed", "true");
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await preview.locator("svg").click({ position: { x: 40, y: 40 } });
+	await expect(page.getByRole("region", { name: "Element pin" })).toBeVisible();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("the keyboard picker skips a covered price", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-prices-"));
+	await using terminal = launchPi("regular", scratch.path, "covered-price");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	await pick.click();
+	await pairPreview(page, terminal);
+	await pick.click();
+	await expect(page.getByRole("status", { name: "Element picker" })).toContainText("Keyboard: Current price £29");
+	await page.keyboard.press("Enter");
+	await expect(page.getByRole("region", { name: "Element pin" })).toContainText("Current price £29");
+	await closeReview(page);
+	await terminal.quit();
+});
 
 test("the review opens with the artefact in view on mobile and desktop", smoke, async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-layout-"));

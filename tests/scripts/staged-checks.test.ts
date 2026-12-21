@@ -50,7 +50,6 @@ const configurationSpecs = [
 ];
 const renditionChecks = {
 	tests: [
-		"tests/export/inline-style.test.ts",
 		"tests/export/rendition-targets.test.ts",
 		"tests/export/static-html.test.ts",
 		"tests/server/inert-preview.test.ts",
@@ -488,7 +487,6 @@ describe("staged checks", () => {
 		},
 		...(
 			[
-				["inline-style", renditionChecks],
 				["png", renditionChecks],
 				["rendition-targets", renditionChecks],
 				["static-html", staticChecks],

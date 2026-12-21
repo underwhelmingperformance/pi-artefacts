@@ -24,6 +24,7 @@ import { createPngDecoder } from "../export/png.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
 import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import {
+	omitsScripts,
 	STATIC_POLICY,
 	StaticHtmlError,
 	staticHtmlOmissions,
@@ -229,10 +230,15 @@ const pageDataViewHash = createHash("sha256").update(pageDataView).digest("base6
 const followingViewHash = createHash("sha256").update(followingView).digest("base64");
 const exportViewHash = createHash("sha256").update(exportView).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
-const limitedRenditionStyle = ":where(pre,table){overflow:auto}:where(table:not([hidden])){display:block}";
+const limitedRenditionStyle =
+	"html{--π-notice:0px!important}body>header[data-static-copy]{display:none}:where(pre,table){overflow:auto}:where(img){max-width:100%}:where(img[width][height]){height:auto;aspect-ratio:attr(width type(<number>)) / attr(height type(<number>))}:where(body[data-plain] table:not([hidden])){display:block}:where(body:not([data-plain]) :has(>table)){min-width:0;overflow-x:auto}";
 const reviewStylesheet = `${sourceViewStylesheet}\n${commentStylesheet}\n${viewerElementPickerStylesheet}`;
 const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
 const reviewScriptHash = createHash("sha256").update(reviewScript).digest("base64");
+
+export function previewHtml(html: string) {
+	return html.replace("<style>", `<style>${limitedRenditionStyle}`);
+}
 
 function pickerInventory(targets: ReadonlyMap<string, RenditionTarget>): string {
 	const entries = Array.from(targets, ([id, { label }], index) => [id, { label, ordinal: index + 1 }]);
@@ -313,6 +319,7 @@ type InertRendition =
 			readonly kind: "available";
 			readonly html: string;
 			readonly sectionCount: number;
+			readonly scriptsOmitted: boolean;
 			readonly content: ReviewContent;
 			readonly omissions: readonly string[];
 	  }
@@ -349,6 +356,7 @@ async function prepareRendition(
 			kind: "available",
 			html: document.html,
 			sectionCount: document.sectionCount,
+			scriptsOmitted: omitsScripts(document),
 			content,
 			omissions: staticHtmlOmissions(document),
 		};
@@ -762,11 +770,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 							version: snapshot.version.ref.version,
 						});
 						const { document } = await transformReviewRendition({ version, files: checkedFiles, truncated: false });
-						return previewResponse(
+						const frame = previewResponse(
 							200,
-							`${document.html.slice(0, -"</body></html>".length)}<script data-following="${version.ref.version}">${followingBridge}</script></body></html>`,
+							`${previewHtml(document.html).slice(0, -"</body></html>".length)}<script data-following="${version.ref.version}">${followingBridge}</script></body></html>`,
 							`${renditionPolicy(origin)} script-src 'sha256-${followingBridgeHash}'; sandbox allow-scripts;`,
 						);
+						return { frame, omissions: staticHtmlOmissions(document) };
 					},
 					() =>
 						previewResponse(
@@ -821,10 +830,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		const exportSections = renderPath !== undefined && download.kind === "available" && download.sectionCount > 0;
 		if (rendition.kind === "available") {
 			const policy = renditionPolicy(shell.origin);
-			const html =
-				navigation === undefined
-					? rendition.html.replace("<style>", `<style>${limitedRenditionStyle}`)
-					: rendition.html;
+			const html = previewHtml(rendition.html);
 			const outline = navigation === undefined ? "" : `<style>${renditionReviewOutline}</style>`;
 			const navigationAttribute = navigation === undefined ? "" : ` data-navigation="${navigation}"`;
 			const response =
@@ -865,7 +871,10 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			comments === undefined
 				? ""
 				: '<button type="button" id="retry-source" aria-describedby="selection-status" hidden>Retry source selection</button>';
-		const commentControl = comments === undefined ? "" : viewerCommentControls(content);
+		const commentControl =
+			comments === undefined
+				? '<details class="viewer-access"><summary>Read-only</summary><p>For comments, use /artefacts on the original Pi branch and choose this title.</p></details>'
+				: viewerCommentControls(content);
 		const runControl =
 			interactiveUrl === undefined
 				? ""
@@ -893,10 +902,17 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 		const commentsMarkup =
 			comments === undefined ? "" : viewerCommentsMarkup(commentsPath, title, ref.version, earlierAvailable);
 		const heading = escapeSource(title.trim() || "Untitled artefact");
+		let previewHint = "";
+		if (rendition.kind === "available" && rendition.omissions.length > 0) {
+			previewHint = " · Omissions";
+			if (rendition.scriptsOmitted && interactiveUrl !== undefined) {
+				previewHint = " · Use Run for interaction";
+			}
+		}
 		const header = `<header>
 <h1><bdi>${heading}</bdi></h1>
 <span class="version">Version ${ref.version}</span>
-<details><summary>Scripts off</summary>
+<details><summary>Scripts off${previewHint}</summary>
 <p>${renditionHelp("The preview uses index.html. Choose Exact source to inspect the files.", rendition)}</p>
 </details>
 ${exportControl(ref.version, downloadStem, exportPath, download, renderPath, exportHtml === undefined ? undefined : interactivePath)}

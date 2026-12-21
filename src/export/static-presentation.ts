@@ -335,15 +335,34 @@ function declarations(source: string, page: boolean, variables: Set<string>) {
 	};
 }
 
-function scope(selector: string): string | undefined {
+// The preview scrolls to #original-pin. Escape every authored id in the same
+// sequence so a second id cannot collide with the escaped value.
+export function originalId(id: string): string {
+	return /^-*original-pin$/u.test(id) ? `-${id}` : id;
+}
+
+function originalPaint(value: string) {
+	return value.replaceAll(/url\(#(?<id>-*original-pin)\)/gu, (_, id: string) => `url(#${originalId(id)})`);
+}
+
+function scope(selector: string, original: boolean): string | undefined {
 	const trimmed = selector.trim().replaceAll(/\/\*\*\/(?=[.#])/gu, "");
 	if (!/^(?::root|[\w.#*-])[\w\s.#*>-]*$/iu.test(trimmed)) {
 		return undefined;
 	}
-	return trimmed
+	const scoped = trimmed
 		.replaceAll(/(?<boundary>^|[\s>])html(?=[\s.#>]|$)/giu, "$<boundary>pi-html")
 		.replaceAll(/(?<boundary>^|[\s>])body(?=[\s.#>]|$)/giu, "$<boundary>pi-body")
 		.replace(/^:root(?=[\s.#>]|$)/iu, ":is(pi-html,:root)");
+	if (!original) {
+		return scoped;
+	}
+	// The fragment replaces the target's id. Keep ID specificity when matching its authored value.
+	const authored = scoped.replaceAll(
+		/#(?<id>[\w-]+)/gu,
+		(_, id: string) => `:is(#${originalId(id)},[data-original-id="${originalId(id)}"])`,
+	);
+	return `${authored}:not(:where([data-original-quote],pi-quote-run))`;
 }
 
 const mediaQuery =
@@ -352,6 +371,7 @@ const mediaQuery =
 function rules(
 	source: string,
 	nested: boolean,
+	original: boolean,
 	variables: Set<string>,
 ): { readonly value: string; readonly reduced: boolean } {
 	let reduced = false;
@@ -378,14 +398,14 @@ function rules(
 		const selectors = rule.slice(0, opening).trim();
 		const body = rule.slice(opening + 1);
 		if (!nested && mediaQuery.test(selectors)) {
-			const inner = rules(body, true, variables);
+			const inner = rules(body, true, original, variables);
 			reduced ||= inner.reduced;
 			if (inner.value) {
 				retained.push(`${selectors}{${inner.value}}`);
 			}
 			continue;
 		}
-		const scoped = selectors.split(",").map((selector) => scope(selector));
+		const scoped = selectors.split(",").map((selector) => scope(selector, original));
 		if (body.includes("{") || !scoped.every((selector) => selector !== undefined)) {
 			reduced = true;
 			continue;
@@ -417,6 +437,11 @@ function rules(
 
 export class StaticPresentation {
 	readonly #variables = new Set<string>();
+	readonly #original: boolean;
+
+	constructor(original: boolean) {
+		this.#original = original;
+	}
 
 	// The native body paints the canvas. Its variables must not leak into the copy of html
 	// that lays out the authored content. Authored declarations override this layer.
@@ -429,7 +454,8 @@ export class StaticPresentation {
 	}
 
 	stylesheet(source: string) {
-		return rules(cssTokens(source), false, this.#variables);
+		const css = cssTokens(source);
+		return rules(this.#original ? originalPaint(css) : css, false, this.#original, this.#variables);
 	}
 
 	attributes(node: Element) {
@@ -476,6 +502,16 @@ export class StaticPresentation {
 				continue;
 			}
 			reduced = true;
+		}
+		if (this.#original) {
+			for (const attr of attrs) {
+				if (attr.name === "id") {
+					attr.value = originalId(attr.value);
+				}
+				if (["style", "fill", "stroke", "clip-path"].includes(attr.name)) {
+					attr.value = originalPaint(attr.value);
+				}
+			}
 		}
 		return { attrs, pageStyle, reduced };
 	}

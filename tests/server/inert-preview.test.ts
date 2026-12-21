@@ -64,7 +64,8 @@ describe(startInertPreview, () => {
 		{
 			source: '<a href="#intro">Read</a><meter><script>draw()</script></meter>',
 			preview: " Links are retained as text without navigation.",
-			download: " Links are retained as text without navigation. Visuals that depend on scripts may be missing.",
+			download:
+				" Links are retained as text without navigation. If content is missing with scripts off, ask Pi to add a static version.",
 		},
 	])("explains only the actual preview and export omissions for $source", async ({ source, preview, download }) => {
 		const snapshot = publishedPreviewFixture(source);
@@ -361,7 +362,7 @@ describe(startInertPreview, () => {
 				interactiveStatus: sockets.request(0, interactiveUrl).status,
 			}).toStrictEqual({
 				starts: [{ origin: "http://127.0.0.1:41000", publication: expected, libraries: readLibraries }],
-				summaries: ["Scripts off", "Export"],
+				summaries: ["Scripts off · Use Run for interaction", "Export", "Read-only"],
 				run: [
 					htmlElement("button", { type: "button", id: "run-artefact", "data-url": interactiveUrl, hidden: "" }, "Run"),
 				],
@@ -868,7 +869,7 @@ describe(startInertPreview, () => {
 			},
 			body: expected.html.replace(
 				"<style>",
-				"<style>:where(pre,table){overflow:auto}:where(table:not([hidden])){display:block}",
+				"<style>html{--π-notice:0px!important}body>header[data-static-copy]{display:none}:where(pre,table){overflow:auto}:where(img){max-width:100%}:where(img[width][height]){height:auto;aspect-ratio:attr(width type(<number>)) / attr(height type(<number>))}:where(body[data-plain] table:not([hidden])){display:block}:where(body:not([data-plain]) :has(>table)){min-width:0;overflow-x:auto}",
 			),
 		});
 		expect(sockets.request(0, preview.url).body).toContain("Limited source-derived preview");
