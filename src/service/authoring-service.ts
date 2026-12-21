@@ -43,7 +43,7 @@ import type {
 	PublicationRecord,
 	PublicationOperation,
 } from "../domain/publication.ts";
-import { ownReferenceAttachment } from "../domain/reference-attachment.ts";
+import { ownReferenceAttachment, PUBLISHED_INHERITANCE_CONSUMER } from "../domain/reference-attachment.ts";
 import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -364,21 +364,39 @@ export class AuthoringService {
 		});
 	}
 
-	attach(context: AuthoringContext, value: unknown, options: unknown): Promise<BindingReceipt> {
-		return this.#attach(context, value, options, false);
+	attach(
+		context: AuthoringContext,
+		value: unknown,
+		options: unknown,
+		initialFiles?: OwnedFiles,
+	): Promise<BindingReceipt> {
+		return this.#attach(context, value, options, initialFiles ?? "published");
 	}
 
 	/** Native-only checked draft adoption; public attachment remains exact-version addressed. */
 	attachDraft(context: AuthoringContext, value: unknown, options: unknown): Promise<BindingReceipt> {
-		return this.#attach(context, value, options, true);
+		return this.#attach(context, value, options, "draft");
 	}
 
-	#attach(context: AuthoringContext, value: unknown, options: unknown, draft: boolean): Promise<BindingReceipt> {
+	#attach(
+		context: AuthoringContext,
+		value: unknown,
+		options: unknown,
+		source: "draft" | "published" | OwnedFiles,
+	): Promise<BindingReceipt> {
+		const draft = source === "draft";
 		const mutation = mutationOptions(options, context.signal);
 		const fields = validateInput(() =>
 			fixedDataFields(value, [draft ? ["mode", "source", "feedback"] : ["mode", "ref", "feedback"]]),
 		);
 		const copy = fields.get("mode") === "copy";
+		const initialFiles = typeof source === "string" ? undefined : source;
+		if (
+			initialFiles &&
+			(copy || context.origin.consumerId !== PUBLISHED_INHERITANCE_CONSUMER || fields.get("feedback") !== "pi")
+		) {
+			throw new InputValidationError("Only a Pi clone can include a working draft");
+		}
 		const ownCopy = draft ? ownDraftCopyAttachment : ownCopyAttachment;
 		const input = (copy ? ownCopy : ownReferenceAttachment)(
 			{ operationId: mutation.operationId, origin: context.origin, workspaceId: context.workspaceId, request: value },
@@ -422,7 +440,11 @@ export class AuthoringService {
 				workspaceId: input.workspaceId,
 				request: input.request,
 			};
-			const record = await (draft && attachments instanceof CopyAttachments
+			if (attachments instanceof ReferenceAttachments) {
+				const reference = await attachments.attachRecord(request, scope, initialFiles);
+				return this.#receipt(context, reference, recordingMode, mutation.signal);
+			}
+			const record = await (draft
 				? attachments.attachDraftRecord(request, scope)
 				: attachments.attachRecord(request, scope));
 			return this.#receipt(context, record, recordingMode, mutation.signal);

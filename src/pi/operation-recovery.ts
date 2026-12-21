@@ -21,9 +21,14 @@ import {
 } from "./binding-inheritance.ts";
 import { branchExtends } from "./branch-selection.ts";
 import type { PiBranchSelection } from "./branch-selection.ts";
+import type { ApprovedDraft, ChooseDraft, PrepareClone } from "./clone-draft.ts";
 import type { PiRegistryBranch } from "./registry-append.ts";
 
 type RecoveryScheduler = Pick<PendingReconciliationScheduler, "request" | "dispose" | "drain">;
+
+type PendingClone =
+	| { readonly kind: "offer"; readonly choose: ChooseDraft }
+	| { readonly kind: "approved"; readonly draft: ApprovedDraft };
 
 interface RecoveryHost {
 	readonly createScheduler: (options: PendingReconciliationSchedulerOptions) => RecoveryScheduler;
@@ -47,6 +52,8 @@ interface RecoveryHost {
 export class PiOperationRecovery {
 	readonly #host: RecoveryHost;
 	readonly #scheduler: RecoveryScheduler;
+	#cloneRevision: number | undefined;
+	readonly #pendingClones = new Map<OperationKey["operationId"], PendingClone>();
 	readonly #skippedDrafts = new Set<OperationKey["operationId"]>();
 
 	constructor(host: RecoveryHost) {
@@ -63,6 +70,7 @@ export class PiOperationRecovery {
 	}
 
 	dispose(): void {
+		this.#pendingClones.clear();
 		this.#scheduler.dispose();
 	}
 
@@ -70,14 +78,31 @@ export class PiOperationRecovery {
 		return this.#scheduler.drain();
 	}
 
-	async restore(branch: PiRegistryBranch, revision: number): Promise<void> {
+	async restore(branch: PiRegistryBranch, revision: number, clone?: PrepareClone): Promise<void> {
 		this.#skippedDrafts.clear();
+		this.#pendingClones.clear();
 		const selected = await this.#project(branch, revision);
+		if (clone) {
+			this.#cloneRevision = revision;
+		}
 		try {
 			if (selected !== undefined) {
+				const published = selected.projection.inheritedSources.filter(
+					(source) => source.binding.selectedVersion !== undefined,
+				);
+				const choose = published.length > 0 ? await clone?.() : undefined;
+				if (choose && revision === this.#host.selection.revision && !this.#host.lifetime.aborted) {
+					for (const source of published) {
+						const operation = inheritanceOperation(this.#host.root.identity.storageId, branch.sessionId, source);
+						this.#pendingClones.set(operation.operationId, { kind: "offer", choose });
+					}
+				}
 				await this.#inheritBindings(selected.branch, revision, "immediate");
 			}
 		} finally {
+			if (this.#cloneRevision === revision) {
+				this.#cloneRevision = undefined;
+			}
 			this.request();
 		}
 	}
@@ -113,6 +138,8 @@ export class PiOperationRecovery {
 				const signal = AbortSignal.any([this.#host.lifetime, this.#host.clientSignal()]);
 				const context = this.#host.context(inheritanceConsumer(source), signal, branch);
 				let { origin } = context;
+				let fresh = false;
+				const pending = this.#pendingClones.get(operation.operationId);
 				try {
 					// Earlier adoptions in this pass may have appended references to the branch.
 					await root.run((scope) => context.bindings(scope), context.signal);
@@ -123,10 +150,25 @@ export class PiOperationRecovery {
 						if (!Error.isError(error) || !(error instanceof PublicationOperationMissingError)) {
 							throw errorCause(error);
 						}
+						fresh = true;
 					}
 					if (!this.#host.available({ origin, operation })) {
 						return false;
 					}
+					if (!fresh) {
+						this.#pendingClones.delete(operation.operationId);
+					} else if (pending?.kind === "offer") {
+						const draft = await pending.choose(root, source, context.signal);
+						if (context.signal.aborted || revision !== this.#host.selection.revision) {
+							throw new AuthoringAdmissionError("stale_runtime");
+						}
+						if (draft) {
+							this.#pendingClones.set(operation.operationId, { kind: "approved", draft });
+						} else {
+							this.#pendingClones.delete(operation.operationId);
+						}
+					}
+					const decision = this.#pendingClones.get(operation.operationId);
 					// A scheduled pass records each committed identity once through automatic reconciliation.
 					// Its own pending inspection must not request another immediate pass and reset backoff.
 					const attachmentContext: AuthoringContext =
@@ -146,7 +188,9 @@ export class PiOperationRecovery {
 								attachmentContext,
 								{ mode: "reference", ref: source.binding.selectedVersion, feedback: "pi" },
 								{ operationId: operation.operationId },
+								decision?.kind === "approved" ? decision.draft.files : undefined,
 							));
+					this.#pendingClones.delete(operation.operationId);
 					return false;
 				} catch (error) {
 					const current =
@@ -166,6 +210,10 @@ export class PiOperationRecovery {
 					}
 					if (!current) {
 						throw errorCause(error);
+					}
+					const decision = this.#pendingClones.get(operation.operationId);
+					if (pending?.kind === "offer" && decision?.kind === "approved") {
+						decision.draft.warn();
 					}
 					void this.#host.diagnose(errorCause(error));
 					// The branch may have changed while the failed operation drained.
@@ -224,7 +272,9 @@ export class PiOperationRecovery {
 		) {
 			return true;
 		}
-		const inheritedPending = await this.#inheritBindings(selected.branch, revision, "deferred");
+		// A background pass must not choose the published files while the user is deciding.
+		const inheritedPending =
+			this.#cloneRevision !== revision && (await this.#inheritBindings(selected.branch, revision, "deferred"));
 		const pending = await this.#host.service.reconcilePending(
 			this.#host.context("pi-artefacts:reconciliation", this.#host.lifetime),
 		);

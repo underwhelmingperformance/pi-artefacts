@@ -180,6 +180,7 @@ export function registerNativePiAuthoring(
 		(presentPrivateReviewForm === undefined ? undefined : { pointIo: nodePiSavedPointIo });
 	const lifecycle = registerPiAuthoringLifecycle(pi, {
 		workspaceId: options.workspaceId ?? standaloneWorkspaceId,
+		...(options.readCloneParent === undefined ? {} : { readCloneParent: options.readCloneParent }),
 		...(options.createOptions === undefined ? {} : { createOptions: options.createOptions }),
 		composition: {
 			...options.composition,

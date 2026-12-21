@@ -12,11 +12,11 @@ features. Each milestone can include several independently testable commits.
 2. **Pi and verification** (complete). The extension uses Pi 1.10.0. Tests cover navigation, cancellation, permission
    prompts and tool discovery. The commit hook checks the staged files in a temporary checkout and selects local tests.
    The installed package has a separate test. The verification baseline below includes startup and publication timings.
-3. **Domain boundaries and host lifecycle** (copying later edits remains open). The public extension API has been
-   removed. Effect manages static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch
-   selection now distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input
-   schemas, describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi
-   records operations and recovers branch associations in separate modules. PiAppData owns application data grants and
+3. **Domain boundaries and host lifecycle** (implemented). The public extension API has been removed. Effect manages
+   static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch selection now
+   distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input schemas,
+   describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi records
+   operations and recovers branch associations in separate modules. PiAppData owns application data grants and
    approvals. PiPrivateReview checks which branch and recipient may use each review, cancels stale requests and waits
    for active commands to finish on shutdown. The runtime retries failed viewer shutdown after session replacement.
    Capture cleanup checks the original branch before applying an approval and recovers an existing receipt if another
@@ -83,8 +83,9 @@ every entry, the extension can skip a separate search for operations on other br
 still reads the transcript to detect duplicate entry IDs because Pi provides no revision that covers edits across the
 entire session tree.
 
-Forks at a published version start from the selected version and leave later edits in the original session. The
-architecture also calls for a way to copy unpublished changes.
+Historical forks start from the selected published version. When the Pi terminal clones the latest saved conversation,
+the user can also copy unpublished edits. SQLite keeps the approved files until the new draft is ready. A retry uses
+those files even if the original has changed. Unattended forks start from the selected version.
 
 An unpublished artefact has no snapshot at each conversation entry. A fork copies its current draft only while the
 artefact remains unpublished. If the original has since been published, Pi warns the user and skips that draft. Recovery

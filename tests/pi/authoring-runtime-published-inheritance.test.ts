@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -10,6 +10,7 @@ import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot, OperationReceipt } from "../../src/api/types.ts";
 import { BindingCheckoutConflictError } from "../../src/domain/binding-checkout.ts";
 import { decodeReferenceAttachmentRecord } from "../../src/domain/reference-attachment.ts";
+import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import { PUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
@@ -63,6 +64,118 @@ async function sourceFixture(options: Parameters<typeof authoringRuntimeFixture>
 	const path = manager.getSessionFile();
 	assert.ok(path !== undefined);
 	return { host, root, source, selected, attached, label, leaf, path, client };
+}
+
+async function liveClone(
+	choice: "copy" | "retry" | "lookup" | "published" | "escape" | "historical" | "clean" | "blank",
+) {
+	const beforeReserve = vi.fn<() => void>();
+	const failure = new Error("Interrupted attachment");
+	const retry = choice === "retry" || choice === "lookup";
+	const { createService } = withAttachmentHooks({ beforeReserve });
+	assert.ok(createService);
+	let failLookup = false;
+	const { host, selected, leaf } = await sourceFixture({
+		composition: {
+			createService: (root, options) => {
+				const service = createService(root, options);
+				if (failLookup) {
+					vi.spyOn(service, "operation").mockRejectedValueOnce(failure);
+					failLookup = false;
+				}
+				return service;
+			},
+		},
+		register: (pi, lifecycle) =>
+			registerPiAuthoringLifecycle(pi, {
+				...lifecycle,
+				readCloneParent: (file) => readFile(file, "utf8"),
+			}),
+	});
+	const { binding: original } = selected;
+	const { draft } = original;
+	assert.ok(draft);
+	if (choice === "clean") {
+		await writeFile(join(draft.directory, "index.html"), "<h1>Original immutable version</h1>");
+		await unlink(join(draft.directory, "private.bin"));
+	}
+	if (choice === "blank") {
+		await writeFile(join(draft.directory, "index.html"), "");
+		await unlink(join(draft.directory, "private.bin"));
+		await unlink(join(draft.directory, "assets/binary.bin"));
+	}
+	const prompts: { title: string; options: string[] }[] = [];
+	const warnings: string[] = [];
+	host.runtime.setRebindSession(async (session) => {
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...session.extensionRunner.getUIContext(),
+				notify: (message) => {
+					warnings.push(message);
+				},
+				select: async (title, options) => {
+					prompts.push({ title, options });
+					if (choice === "copy") {
+						const pass = observePass(host);
+						host.active().requestReconciliation();
+						await vi.advanceTimersByTimeAsync(0);
+						await pass;
+					}
+					await writeFile(join(draft.directory, "index.html"), "Later private edit");
+					return choice === "escape" ? undefined : options[choice === "published" ? 0 : 1];
+				},
+			},
+		});
+	});
+	const tip = host.runtime.session.sessionManager.getLeafId();
+	assert.ok(tip !== null);
+	if (choice === "retry") {
+		beforeReserve.mockImplementationOnce(() => {
+			throw failure;
+		});
+	}
+	failLookup = choice === "lookup";
+	await host.runtime.fork(choice === "historical" ? leaf : tip, { position: "at" });
+	if (retry) {
+		const pass = observePass(host);
+		await vi.advanceTimersByTimeAsync(0);
+		await pass;
+	}
+	const [binding] = await host.active().connect("companion").bindings();
+	assert.ok(binding?.draft);
+
+	const { directory } = binding.draft;
+	const files = await readdir(directory);
+	const result = {
+		prompts,
+		warnings,
+		selected: binding.selectedVersion,
+		base: binding.draft.sourceVersion,
+		independent: binding.draft.id !== draft.id && binding.id !== original.id,
+		entry: await readFile(join(directory, "index.html"), "utf8"),
+		files: files.toSorted(),
+		errors: host.errors,
+		diagnostics: host.diagnostics,
+	};
+	const expectedPrompt = {
+		title: `Clone Title · ${original.id.slice(-8)}`,
+		options: ["Start from version 1", "Copy the working draft with unpublished changes (3 files)"],
+	};
+	const expected = {
+		warnings:
+			choice === "retry"
+				? [
+						"Pi could not confirm the draft copy for Title. Check the clone before editing. If you reload now, the clone may use the published version.",
+					]
+				: [],
+		selected: original.selectedVersion,
+		base: original.selectedVersion,
+		independent: true,
+		errors: [],
+		diagnostics: retry ? [failure] : [],
+	};
+	return { result, expected, expectedPrompt, directory, draft, binding, host };
 }
 
 function startupCopy(mode: string, original: ReadonlyDeep<Fixture>, storageRoot: string, path: string, leaf: string) {
@@ -276,6 +389,66 @@ describe("live Pi published-binding inheritance", () => {
 		await Promise.all(fixtures.splice(0).map((host) => host.close()));
 		vi.restoreAllMocks();
 		vi.useRealTimers();
+	});
+
+	it.each(["copy", "retry", "lookup"] as const)(
+		"copies only the approved files and keeps subsequent edits independent on reload (%s)",
+		async (choice) => {
+			const { result, expected, expectedPrompt, directory, draft, binding, host } = await liveClone(choice);
+			expect(result).toStrictEqual({
+				...expected,
+				prompts: [expectedPrompt],
+				entry: "Original private dirty entry",
+				files: ["assets", "index.html", "private.bin"],
+			});
+			await expect(readFile(join(directory, "private.bin"))).resolves.toStrictEqual(Buffer.from([7, 8, 9]));
+			await writeFile(join(directory, "index.html"), "Destination edit");
+			await host.runtime.session.reload();
+			await expect(host.active().connect("companion").bindings()).resolves.toStrictEqual([binding]);
+			await expect(readFile(join(directory, "index.html"), "utf8")).resolves.toBe("Destination edit");
+			await expect(readFile(join(draft.directory, "index.html"), "utf8")).resolves.toBe("Later private edit");
+		},
+	);
+
+	it.each(["published", "escape"] as const)(
+		"starts from the published version without approval (%s)",
+		async (choice) => {
+			const { result, expected, expectedPrompt } = await liveClone(choice);
+			expect(result).toStrictEqual({
+				...expected,
+				prompts: [expectedPrompt],
+				entry: "<h1>Original immutable version</h1>",
+				files: ["assets", "index.html"],
+			});
+		},
+	);
+
+	it.each(["historical", "clean"] as const)(
+		"starts from the published version without a prompt (%s)",
+		async (choice) => {
+			const { result, expected } = await liveClone(choice);
+			expect(result).toStrictEqual({
+				...expected,
+				prompts: [],
+				entry: "<h1>Original immutable version</h1>",
+				files: ["assets", "index.html"],
+			});
+		},
+	);
+
+	it("identifies an empty working draft explicitly", async () => {
+		const { result, expected, expectedPrompt } = await liveClone("blank");
+		expect(result).toStrictEqual({
+			...expected,
+			prompts: [
+				{
+					title: expectedPrompt.title,
+					options: ["Start from version 1", "Copy the empty working draft (blank index.html)"],
+				},
+			],
+			entry: "",
+			files: ["index.html"],
+		});
 	});
 
 	it("adopts the exact historical checkout on a labelled released-runtime fork and preserves replay edits", async () => {

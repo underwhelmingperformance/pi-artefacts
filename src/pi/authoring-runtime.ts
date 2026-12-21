@@ -76,6 +76,8 @@ import { branchExtends, PiBranchSelection, registryCurrent } from "./branch-sele
 import type { PiCommandOrigin } from "./branch-selection.ts";
 import { admitCaptureCleanup } from "./capture-cleanup.ts";
 import type { AdmittedCaptureCleanup, PublicationCleanupSource } from "./capture-cleanup.ts";
+import { prepareClone } from "./clone-draft.ts";
+import type { PrepareClone } from "./clone-draft.ts";
 import { PiOperationRecording } from "./operation-recording.ts";
 import { PiOperationRecovery } from "./operation-recovery.ts";
 import { PiPrivateReview } from "./private-review-commands.ts";
@@ -330,7 +332,7 @@ export class PiAuthoringRuntime {
 		);
 	}
 
-	rebuild(replace = false): Promise<void> {
+	rebuild(replace = false, clone?: PrepareClone): Promise<void> {
 		this.pinReviewFile();
 		if (replace) {
 			this.#consumedBindings.clear();
@@ -341,10 +343,10 @@ export class PiAuthoringRuntime {
 		const commands = this.#uiCommands;
 		this.#uiCommands = new AbortController();
 		commands.abort();
-		return this.#rebuild(branch, revision);
+		return this.#rebuild(branch, revision, clone);
 	}
 
-	async #rebuild(branch: PiRegistryBranch, revision: number): Promise<void> {
+	async #rebuild(branch: PiRegistryBranch, revision: number, clone?: PrepareClone): Promise<void> {
 		if (this.#review !== undefined) {
 			await this.#review.drain();
 		}
@@ -382,7 +384,7 @@ export class PiAuthoringRuntime {
 			available: (record) => this.#available(record, branchOf(this.#ctx)),
 			diagnose: (error) => this.#diagnose(error),
 		});
-		await this.#recovery.restore(branch, revision);
+		await this.#recovery.restore(branch, revision, clone);
 	}
 
 	async check(consumer: string, input: CheckInput, caller?: Readonly<AbortSignal>): Promise<ToolCheckReport> {
@@ -1428,12 +1430,13 @@ export function registerPiAuthoringLifecycle(
 		readonly openStore: (ctx: PiRegistryContext) => Promise<StoreRoot>;
 		readonly workspaceId: string | ((ctx: Readonly<Pick<ExtensionContext, "cwd">>) => string);
 		readonly createOptions?: AuthoringOptions;
+		readonly readCloneParent?: (path: string) => Promise<string>;
 		readonly composition?: PiAuthoringComposition;
 		readonly onDiagnostic?: (error: Readonly<Error>) => void | Promise<void>;
 	},
 ): { readonly current: () => PiAuthoringRuntime | undefined } {
 	let current: PiAuthoringRuntime | undefined = undefined;
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		if (current) {
 			return current.rebuild();
 		}
@@ -1447,7 +1450,7 @@ export function registerPiAuthoringLifecycle(
 			options.onDiagnostic,
 			options.composition,
 		);
-		return current.rebuild();
+		return current.rebuild(false, prepareClone(event, ctx, options.readCloneParent, options.createOptions?.drafts));
 	});
 	pi.on("session_before_tree", ({ preparation }) => {
 		current?.prepareNavigation(preparation.oldLeafId, preparation.targetId);

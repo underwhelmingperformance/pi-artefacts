@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
+import { access, readFile, realpath, stat } from "node:fs/promises";
 import { env, execPath, platform, stderr } from "node:process";
 import { fileURLToPath } from "node:url";
 import { debuglog } from "node:util";
@@ -91,6 +91,7 @@ export function createStandaloneArtefacts(
 			}),
 		);
 		return registerNativePiAuthoring(pi, {
+			readCloneParent: (file) => readFile(file, "utf8"),
 			onDiagnostic: (error) => {
 				if (error instanceof DraftAlreadyPublishedError) {
 					warn(
