@@ -216,13 +216,7 @@ for (const [button, outcome] of [
 		]);
 		expect(review?.status()).toBe(200);
 		await expect(page.getByRole("heading", { name: "Remove application data", level: 1 })).toBeVisible();
-		await expect(page.locator("dd")).toHaveText([
-			binding.artefactId,
-			String(version.ref.version),
-			binding.id,
-			binding.generation,
-			operationId,
-		]);
+		await expect(page.locator("dd")).toHaveText([version.title, String(version.ref.version)]);
 		await expect(page.locator("main")).not.toContainText("private-value");
 		expect(readState()).toBe(initialState);
 

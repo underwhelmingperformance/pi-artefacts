@@ -443,7 +443,7 @@ describe("authoring runtime removeAppData", () => {
 				Object.isFrozen(entry),
 			),
 		}).toStrictEqual({
-			display: { selection: value.selection, operationId: value.operationId },
+			display: { selection: value.selection, title: "Local tracker", operationId: value.operationId },
 			frozen: [true, true, true, true],
 		});
 		form.requireCurrent();

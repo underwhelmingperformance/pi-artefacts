@@ -41,7 +41,7 @@ function fixture(handoff: () => Promise<void> = () => Promise.resolve()) {
 	});
 	const diagnose = vi.fn<(error: Readonly<Error>) => void>();
 	const request = {
-		display: { selection, operationId: operationId.value },
+		display: { selection, title: "Local tracker", operationId: operationId.value },
 		signal: owner.signal,
 		requireCurrent: () => {},
 		admitForm: (admit) => {

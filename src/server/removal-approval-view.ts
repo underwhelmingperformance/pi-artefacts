@@ -5,16 +5,16 @@ import { escapeSource } from "./source-highlighting.ts";
 
 export interface RemovalApprovalDisplay {
 	readonly selection: AppDataSelection;
+	readonly title: string;
 	readonly operationId: OperationId;
 }
 
 export const removalApprovalView: LocalApprovalView<RemovalApprovalDisplay> = {
 	title: "Remove application data",
 	action: "remove",
-	details: ({ selection, operationId }) => {
-		const { ref, bindingId, expectedBindingGeneration } = selection;
-		return `<p>This removes the entire live application database for the artefact below. Published HTML and assets are kept.</p>
-<dl><dt>Artefact ID</dt><dd><code>${escapeSource(ref.artefactId)}</code></dd><dt>Version</dt><dd>${ref.version}</dd><dt>Binding ID</dt><dd><code>${escapeSource(bindingId)}</code></dd><dt>Binding generation</dt><dd><code>${escapeSource(expectedBindingGeneration)}</code></dd><dt>Retry operation ID</dt><dd><code>${escapeSource(operationId)}</code></dd></dl>`;
-	},
+	details: ({ selection: { ref }, title }) =>
+		`<dl><dt>Artefact</dt><dd><bdi>${escapeSource(title)}</bdi></dd><dt>Version</dt><dd>${ref.version}</dd></dl>
+<p>This deletes all local documents for this artefact across all versions. The published pages, assets and all backups remain.</p>
+<p>Pi keeps removal receipts. This is not a secure erase. There is no restore command.</p>`,
 	cancellationMessage: "Removal cancelled. This request will not remove application data.",
 };

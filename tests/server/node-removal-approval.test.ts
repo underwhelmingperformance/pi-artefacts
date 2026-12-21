@@ -20,6 +20,7 @@ function id<Kind extends keyof IdentifierTypes>(kind: Kind): IdentifierTypes[Kin
 }
 
 const display = {
+	title: "Local <script>",
 	selection: {
 		bindingId: id("binding"),
 		expectedBindingGeneration: id("generation"),
@@ -226,20 +227,13 @@ function requireFixtureSelection(current: boolean, failure: Readonly<Error>) {
 
 function expectReviewForm(review: Readonly<Pick<URL, "href" | "hostname" | "origin" | "pathname">>, form: Observation) {
 	const decision = decisionUrl(review, form);
-	const visibleDetails = [
-		display.selection.ref.artefactId,
-		"Version</dt><dd>7",
-		display.selection.bindingId,
-		display.selection.expectedBindingGeneration,
-		display.operationId,
-		"entire live application database",
-		"Published HTML and assets are kept.",
-	];
+	const visibleDetails = ["Local &lt;script&gt;", "Version</dt><dd>7", "all local documents", "all backups"];
 	const tags = descendants(parse(form.body));
 	expect({
 		status: form.status,
 		host: review.hostname,
 		isolatedAction: decision.pathname !== review.pathname,
+		identity: form.body.includes(uuid),
 		details: visibleDetails.filter((detail) => form.body.includes(detail)),
 		activeTags: tags.filter((tag) => ["script", "iframe", "link", "img", "input", "button"].includes(tag)),
 		cancelFirst: form.body.indexOf(">Cancel</button>") < form.body.indexOf(">Remove application data</button>"),
@@ -247,6 +241,7 @@ function expectReviewForm(review: Readonly<Pick<URL, "href" | "hostname" | "orig
 		status: 200,
 		host: "127.0.0.1",
 		isolatedAction: true,
+		identity: false,
 		details: visibleDetails,
 		activeTags: ["button", "button"],
 		cancelFirst: true,

@@ -1,6 +1,6 @@
 import { parseIdentifier } from "../api/identifiers.ts";
 import { appDataInspectionSelection } from "../domain/app-data-selection.ts";
-import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { fixedDataFields, InputValidationError, requireWellFormedText, validateInput } from "../domain/input-errors.ts";
 import { presentLocalApproval } from "./local-approval.ts";
 import type { LocalApprovalDecision, LocalApprovalDependencies, LocalApprovalRequest } from "./local-approval.ts";
 import { removalApprovalView } from "./removal-approval-view.ts";
@@ -27,7 +27,7 @@ export class RemovalApprovalError extends Error {
 
 function checkedDisplay(value: unknown): RemovalApprovalDisplay {
 	return validateInput(() => {
-		const fields = fixedDataFields(value, [["selection", "operationId"]]);
+		const fields = fixedDataFields(value, [["selection", "operationId", "title"]]);
 		const operationId = fields.get("operationId");
 		const parsed = parseIdentifier(
 			"operation",
@@ -36,7 +36,11 @@ function checkedDisplay(value: unknown): RemovalApprovalDisplay {
 		if (!parsed.ok) {
 			throw new InputValidationError("Invalid application data removal operation identifier");
 		}
-		return { selection: appDataInspectionSelection(fields.get("selection")), operationId: parsed.value };
+		return {
+			title: requireWellFormedText(fields.get("title")),
+			selection: appDataInspectionSelection(fields.get("selection")),
+			operationId: parsed.value,
+		};
 	});
 }
 

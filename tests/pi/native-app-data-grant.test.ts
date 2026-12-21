@@ -287,7 +287,7 @@ describe("native Pi agent application data grant", () => {
 			afterRegrant: dataReadResult(receipt),
 		});
 		expect({ reviews, notices }).toStrictEqual({
-			reviews: [{ selection }, { selection }, { selection }],
+			reviews: Array.from({ length: 3 }, () => ({ selection, title: version.title })),
 			notices: [
 				{ message: "Application data is not authorised for the exact version and binding", type: "error" },
 				{ message: "Application data is not authorised for the exact version and binding", type: "error" },

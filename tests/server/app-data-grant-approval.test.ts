@@ -59,7 +59,7 @@ describe(presentAppDataGrantApproval, () => {
 		const pending = fixture();
 		const result = presentAppDataGrantApproval(
 			{
-				display: { selection },
+				display: { selection, title: "Local <script>" },
 				signal: pending.owner.signal,
 				requireCurrent: () => {},
 				diagnose: () => {},
@@ -114,7 +114,7 @@ describe(presentAppDataGrantApproval, () => {
 		const diagnose = vi.fn<(error: Readonly<Error>) => void>();
 		const result = presentAppDataGrantApproval(
 			{
-				display: { selection },
+				display: { selection, title: "Local <script>" },
 				signal: pending.owner.signal,
 				requireCurrent: () => {},
 				diagnose,
@@ -139,9 +139,8 @@ describe(presentAppDataGrantApproval, () => {
 			await issued;
 			const [reply] = form.respond.mock.calls;
 			const expectedText = [
-				selection.ref.artefactId,
-				selection.bindingId,
-				selection.expectedBindingGeneration,
+				"Local &lt;script&gt;",
+				"/artefacts data-grant",
 				`<dd>${selection.ref.version}</dd>`,
 				"model context",
 				"Pi transcript",
@@ -151,11 +150,13 @@ describe(presentAppDataGrantApproval, () => {
 				status: reply?.[0].status,
 				missing: expectedText.filter((text) => reply?.[0].body.includes(text) !== true),
 				script: reply?.[0].body.includes("<script"),
+				identity: reply?.[0].body.includes(uuid),
 				denyByDefault: reply?.[0].headers["Content-Security-Policy"]?.includes("default-src 'none'"),
 			}).toStrictEqual({
 				status: 200,
 				missing: [],
 				script: false,
+				identity: false,
 				denyByDefault: true,
 			});
 			pending.owner.abort();

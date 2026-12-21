@@ -28,7 +28,7 @@ for (const [button, outcome] of [
 			scheduleExpiry: () => () => {},
 		});
 		const result = present({
-			display: { selection, operationId: newOperationId() },
+			display: { selection, title: "Local tracker", operationId: newOperationId() },
 			signal: owner.signal,
 			requireCurrent: () => {},
 			diagnose: () => {},

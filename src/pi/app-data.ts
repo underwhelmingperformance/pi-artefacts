@@ -33,6 +33,7 @@ import {
 } from "../storage/retained-reference-metadata.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { isOriginatingBinding } from "./active-branch-binding-projection.ts";
+import { previewTitle } from "./artefact-title.ts";
 import type { PiCommandOrigin } from "./branch-selection.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
 
@@ -50,7 +51,7 @@ export interface AppDataBackupPresentation {
 export type AppDataRemovalDecision = "approved" | "cancelled" | "expired";
 
 export interface AppDataRemovalRequest {
-	readonly display: { readonly selection: AppDataSelection; readonly operationId: OperationId };
+	readonly display: { readonly title: string; readonly selection: AppDataSelection; readonly operationId: OperationId };
 	readonly signal: Readonly<AbortSignal>;
 	readonly requireCurrent: () => void;
 	readonly diagnose: (error: Readonly<Error>) => void;
@@ -325,7 +326,7 @@ export class PiAppData {
 			readonly signal?: Readonly<AbortSignal>;
 			readonly onReleaseFailure?: (error: Readonly<Error>) => void;
 		},
-	): Promise<void> {
+	): Promise<string> {
 		const { selection, root, namespace, binding, admission, requireUnadvanced } = checked;
 		// Another binding can advance the head without advancing this selection. Check both under the writer fence.
 		return root.run(
@@ -335,7 +336,7 @@ export class PiAppData {
 					scope,
 					async (advances, fenceScope) => {
 						requireUnadvanced(advances);
-						const { head } = await checkedSelectedPublishedReferenceEvidence(
+						const { head, version } = await checkedSelectedPublishedReferenceEvidence(
 							root,
 							selection.ref,
 							fenceScope,
@@ -345,12 +346,13 @@ export class PiAppData {
 							if (options.onHeadAdvanced !== undefined) {
 								requireUnadvanced(advances);
 								options.onHeadAdvanced();
-								return;
+								return version.title;
 							}
 							throw new AppDataAuthorityError();
 						}
 						requireUnadvanced(advances);
 						await use?.(fenceScope);
+						return version.title;
 					},
 					admission.requireOrigin,
 					options?.onReleaseFailure,
@@ -396,6 +398,7 @@ export class PiAppData {
 
 	async #confirmAppDataGrant(
 		checked: AppDataCommandSelection,
+		title: string,
 		confirm: AppDataGrantApprovalPresenter,
 	): Promise<boolean> {
 		const lifetime = new AbortController();
@@ -446,11 +449,12 @@ export class PiAppData {
 			return check;
 		};
 		requireCurrent();
+		const display = Object.freeze({ selection: checked.selection, title: previewTitle(title) });
 		const [review] = await Promise.allSettled([
 			Promise.try(() =>
 				confirm(
 					Object.freeze({
-						display: Object.freeze({ selection: checked.selection }),
+						display,
 						signal,
 						requireCurrent,
 						admitForm,
@@ -628,8 +632,12 @@ export class PiAppData {
 
 	async grantAgentAppData(ctx: PiRegistryContext, input: unknown, present: AppDataGrantPresentation): Promise<boolean> {
 		const previous = this.#grant;
-		const checked = await this.#requestGrant(ctx, input, present.isCurrentUi, present.cancellation, (candidate) =>
-			this.#confirmAppDataGrant(candidate, present.confirm),
+		const checked = await this.#requestGrant(
+			ctx,
+			input,
+			present.isCurrentUi,
+			present.cancellation,
+			(candidate, title) => this.#confirmAppDataGrant(candidate, title, present.confirm),
 		);
 		if (!checked) {
 			return false;
@@ -909,6 +917,7 @@ export class PiAppData {
 	async #confirmAppDataRemoval(
 		checked: AppDataCommandSelection,
 		operationId: OperationId,
+		title: string,
 		confirm: AppDataRemovalPresentation["confirm"],
 		workSignal: Readonly<AbortSignal>,
 		diagnose: (error: Readonly<Error>) => void,
@@ -961,7 +970,7 @@ export class PiAppData {
 		let confirmationFailure: unknown = undefined;
 		try {
 			requireCurrent();
-			const display = Object.freeze({ selection: checked.selection, operationId });
+			const display = Object.freeze({ selection: checked.selection, operationId, title: previewTitle(title) });
 			const decision = await confirm(Object.freeze({ display, signal, requireCurrent, admitForm, diagnose }));
 			if (decision !== "approved") {
 				return decision;
@@ -1109,10 +1118,11 @@ export class PiAppData {
 				throw new AppDataAuthorityError();
 			}
 			if (preview.status === "unconfirmed") {
-				await this.#withAppDataSelectedReference(selected, undefined, { requireHead: true });
+				const title = await this.#withAppDataSelectedReference(selected, undefined, { requireHead: true });
 				const decision = await this.#confirmAppDataRemoval(
 					selected,
 					operation.operationId,
+					title,
 					(form) => present.confirm(form),
 					workSignal,
 					(failure) => {

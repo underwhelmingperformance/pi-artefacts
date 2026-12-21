@@ -307,6 +307,7 @@ describe("native Pi authoring", () => {
 			dialogChoices: [operationId, secondId].map(() => ({ choices: ["Cancel removal"], kind: "permission" })),
 			reviews: [operationId, secondId].map((id) => ({
 				operationId: id,
+				title: version.title,
 				selection: { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref },
 			})),
 			notifications: [
@@ -1069,9 +1070,10 @@ describe("native Pi authoring", () => {
 				const form = await response.text();
 				expect({
 					status: response.status,
-					artefact: form.includes(binding.artefactId),
+					artefact: form.includes("Local tracker"),
+					identity: form.includes(binding.artefactId),
 					data: form.includes("private-value"),
-				}).toStrictEqual({ status: 200, artefact: true, data: false });
+				}).toStrictEqual({ status: 200, artefact: true, identity: false, data: false });
 				await decide({
 					cancel,
 					approve: () => approveStandaloneRemoval(target, form),

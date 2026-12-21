@@ -40,7 +40,6 @@ const keyPrefix = "synthetic-";
 const firstMatch = { key: "synthetic-first", value: "synthetic-first-page-value" };
 const caseMismatch = { key: "Synthetic-first", value: "synthetic-case-mismatch-value" };
 const privateText = [
-	authoredTitle,
 	authoredDescription,
 	authoredBody,
 	key,
@@ -138,7 +137,8 @@ async function browserTransport(
 				return {
 					heading: isDeepStrictEqual(shown.headings, [grantHeading]),
 					warning: isDeepStrictEqual(shown.paragraphs, [
-						"This allows Pi's agent to read live application data for this exact selection.",
+						"Pi’s agent can read all local documents for this artefact. It cannot change or delete them. Approval replaces any earlier agent permission. Page access is separate.",
+						"Access ends when you change branch, select another version, publish a new version or reload Pi. Use /artefacts data-grant to revoke access sooner.",
 						warning,
 					]),
 					selection: isDeepStrictEqual(shown.selection, rows),
@@ -513,16 +513,7 @@ for (const [decision, expectedOutcome] of [
 			const early = commandEndedBeforeReview(command);
 			expect(await Promise.race([browser.opened, early]), "trusted loopback review and response policy").toBe(true);
 			expect(
-				await browser.checkForm([
-					"Artefact ID",
-					selection.ref.artefactId,
-					"Version",
-					String(selection.ref.version),
-					"Binding ID",
-					selection.bindingId,
-					"Binding generation",
-					selection.expectedBindingGeneration,
-				]),
+				await browser.checkForm(["Artefact", authoredTitle, "Version", String(selection.ref.version)]),
 			).toStrictEqual({ heading: true, warning: true, selection: true, controls: true });
 			expect(readState() === initialState, "review must not modify application data").toBe(true);
 			if (decision === "expire") {
