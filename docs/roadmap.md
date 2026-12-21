@@ -1,11 +1,168 @@
 # Delivery plan
 
-The [architecture] describes the target design. Complete the redesign across existing behaviour before resuming product
-features. Each milestone can include several independently testable commits.
+Milestones 1 to 13 delivered the [architecture] and the first implementation. The December 2026 walkthrough exposed
+problems across those milestones. For example, a reader could follow a revision to version 2, leave **Follow** and
+accidentally export version 1. The next phase addresses the experience of using the extension from start to finish.
 
 [architecture]: architecture.md
 
-## Milestones
+## Open and use artefacts
+
+The first demonstration starts with “Generate me an artefact to explain a solar eclipse”. The reader should see the
+diagram in their usual browser, move the Moon and understand totality. They can ask Pi to add the corona in the
+conversation. The task is complete even if they never open the comments panel.
+
+Use two more examples to check the design. A reader should be able to consult a document and refer to an earlier
+edition. Someone using a notebook should be able to reopen saved work and keep typing when Pi publishes an update.
+Milestones 14 to 20 are planned. Use these tasks to check the results.
+
+### 14. Open the right version and use it
+
+Give launches from Pi, exact versions, library results and updates the same viewer. Put the title and version in the tab
+and above the content. Open on the rendered artefact whenever possible. Put files under **Source**, show supported
+images directly and explain what can be done with other assets. Keep the document visible when private feedback is
+unavailable.
+
+Model the displayed version separately from the latest available version and the conversation selection. Derive the
+available actions and their targets from the displayed version and current permissions. Check the target again when the
+user acts. Opening history must leave the conversation selection unchanged.
+
+- Offer **Open version 2** and **Keep reading version 1** when an update arrives. Allow readers to follow updates to a
+  document and return to an earlier version. Preserve reading position and keep the last usable view if an update fails.
+  Never replace a running app, unsaved input or a comment draft without a choice.
+- Verify that **Run**, **Export** and comments refer to the version on screen after an update, a failed update and a
+  return to history. Label older versions and give a direct route to the latest. If a comment cannot be sent from an
+  older version, explain why and preserve the draft.
+- Fix overflow with **Export** and **Scripts off** expanded, including widths from 385 to 560 pixels. At 320 pixels,
+  keep the title, content and primary action accessible. Check the whole viewer with a keyboard, zoom, light and dark
+  themes and forced colours. The agent's page check covers only the generated document.
+
+Prototype the first interaction with a plain document, the eclipse and a page drawn entirely by script. Start with a
+useful static view and a clear action to enable interaction when needed. Compare that with opening directly into an
+isolated interactive view when the user chooses to open it in Pi. A tool call alone cannot authorise execution. Choose
+the simplest flow that makes the diagram usable and explains any unavailable interaction. Require enforceable browser
+isolation before authored scripts run. Keep ordinary links safe to inspect, and keep access to local data a separate
+decision.
+
+### 15. Find and reopen work from Pi or the browser
+
+- Make `/artefacts` a picker with recent work, search, the library, settings and help. In an empty session show a
+  creation prompt. Shorten the command description, support `help` and argument completion, and suggest valid actions on
+  an unknown command. Explain when a mode lacks an interactive picker.
+- Let **Open**, **List** and the gallery open a search result directly. Show the matching passage when available, use
+  ordinary search terms, and show newest versions first with navigation in both directions. Use the available terminal
+  width. Distinguish repeated titles by version, workspace or time. Keep browsing, selecting a version for the
+  conversation, attaching a reference and making an editable copy distinct.
+- Identify open viewers by title, version and time in **Close**. Explain that closing the viewer revokes access for
+  every tab using its URL. Pages already loaded can remain visible. Default to **Keep open**. Verify with two tabs that
+  both lose access on reload.
+- Show the effective storage location and any required reload in settings. Explain the effect of cloning, switching
+  branches or reloading on open tabs, private drafts and permissions when relevant.
+
+In a 90-column terminal, create the explanation and ask Pi to add a paragraph about the corona to the static HTML. In
+another session in the same workspace, select a different artefact. Search the **Workspace** for “corona” and open the
+matching revision. Browse backwards and forwards, then verify that the second session still has its original selection.
+
+### 16. Make private feedback optional
+
+Investigate removing the code prompt for a tab opened directly by Pi. The desktop opener reports a launch request
+without identifying the resulting tab. An ordinary URL can also appear in the conversation. Prototype a single-use
+launch credential outside the model result, exchange it for access in the intended tab and remove it from the address
+bar. Keep ordinary links read-only. Opening an artefact must never share a draft or grant access to application data.
+
+Before retiring manual pairing, test copied links, duplicate tabs, competing opens, reload, failed launch, revocation,
+session changes and branch changes. Check that another tab or the agent cannot acquire private comments from an ordinary
+link. If the handoff cannot distinguish the intended recipient, keep explicit confirmation for private access only. If a
+code is needed, accept a complete paste and require confirmation. Enable the editor once access is ready. Verify the
+actual opener in an isolated desktop session. An intercepted launch cannot establish which tab received access.
+
+- Group page, passage and element targeting under **Comment**. On narrow screens give the editor its own panel with the
+  target and primary action visible. Keep a keyboard path in Pi for annotating without running the page. Use the same
+  picker and vocabulary for editing and discarding drafts.
+- Keep drafts private. Show the destination conversation, title, version and selected comments before **Send**. Explain
+  that sending adds context for the next turn. A separate **Ask Pi now** action is an option to test if people expect an
+  immediate answer. Only an explicit request may start a model turn.
+- Render the question, passage and reply in Pi. Show delivery status and how to check an uncertain send. Verify that
+  retrying never duplicates feedback or redirects it after a branch change. Resolve an unusable session path before
+  offering delivery and explain how to recover without losing text.
+- From version 2, find a comment on version 1, see its original target and read Pi's reply. Allow a reply to a shared
+  question after publication on the receiving branch. Keep the original version visible. When moving a pin is ambiguous,
+  dim the rest of the page and let the user compare candidates or choose a replacement by keyboard or pointer.
+
+### 17. Make permissions and maintenance understandable
+
+Use human choices to construct typed requests for every command. Keep internal identifiers, digests, ports and JSON out
+of the human interface, including expanded output and exported pages. Keep exact identities, checks and receipts in
+storage and structured automation results. No ordinary task should require copying an identifier or composing JSON.
+
+- Match the title and version in the browser and Pi. Explain who can read, edit or delete which documents, for how long
+  and how to end access. Default to declining. Show active permissions and allow revocation. Approve a page run and
+  agent access independently. Verify denial, revocation during use and reopening a saved notebook.
+- Let the user pick an artefact and distinguish an empty document list from a failed read. Show the backup location,
+  document count and how to use the files. Explain what deletion removes and which backups remain. Do not promise a
+  restore command.
+- Show readable storage totals and scope first. For cleanup, repeat the item type, title, size and consequence at
+  confirmation. Default to keeping the files. Offer **Resume removal** for an interrupted job and check the outcome
+  before retrying an uncertain deletion.
+
+### 18. Give the agent useful results and the user concise output
+
+- Show the draft title after creation. Offer to open the result after publication. Report the version, available access
+  and whether Pi requested a browser launch. Report a loaded page only with evidence. Keep private launch details out of
+  tool results.
+- Check that the terminal summaries for `attach` and `checkout` show the title and version. Say whether Pi attached a
+  reference, made an editable copy or changed the selected version.
+- Give listings a scope and a useful next action. Return a file inventory and relevant text by default on **Read**.
+  Describe omissions and how to request individual files, complete content or binary data. Verify that a two-file page
+  with a large image does not send the image to the model by default. Update tool schemas and authoring guidance
+  together, including opening, referencing, copying and selective reads.
+- Distinguish a saved operation from a pending conversation update in summaries and recovery. Render Unicode format
+  characters correctly in expanded output. Show the viewport and a remedy for failed page checks. Preview the target and
+  reply for **Answer**. Summarise document access and counts without exposing private values in collapsed output.
+  Preserve typed errors for automation and give people a safe next step.
+
+### 19. Save a useful copy
+
+Keep static HTML as the default. Open the exported file offline and check that a plain paragraph needs no warning and
+that the eclipse still explains totality. Preserve layout, styles, SVG and accessible text. Prototype a static
+representation for canvas and script-generated content. Compare the result with the displayed version before choosing
+how to capture it. Check collapsed and expanded sections in PNG and PDF. Preserve the chosen view unless the user asks
+for all sections.
+
+Determine which formats work before offering a download. For example, explain why an app that needs local documents
+cannot run independently and offer a usable static copy. Never silently include private data. If a format loses
+essential content, identify the loss and offer a working alternative. Reserve warnings for decisions with consequences,
+including deletion, access to data and weaker network restrictions on interactive exports. Keep explicit activation for
+interactive HTML. Test both HTML formats offline on isolated Linux.
+
+### 20. Publish the guide and reproducible demonstrations
+
+Keep the README to an introduction, installation, example prompts and basic use. Separate longer user guidance from the
+command reference, development instructions and architecture. Put the eclipse recording first. Add short clips beside
+the relevant sections for revisions, search and reopening, local data, export and optional feedback.
+
+Script fresh Pi sessions and browser interactions with repeatable inputs. Disclose scripted replies. Record the actual
+extension and verify each outcome, including reopening the saved choice and the offline file. Fix defects before
+recording again. Check that every preview, video and guide link works from the repository and the installed package.
+Keep recording instructions and dependencies reproducible. Use an isolated Linux desktop when a recording needs the real
+browser handoff.
+
+### Delivery and verification
+
+Start with the version mismatch in milestone 14. In parallel, assign independent subagents the command picker, the
+private launch experiment and export examples. The main session coordinates interfaces, reviews changes and integrates
+small signed commits from separate worktrees with a shared pnpm store. Integrate independent fixes as soon as they are
+ready. Finish the recordings after the demonstrated workflows stabilise.
+
+Use the staged hook for each commit and the [project checks] for each complete feature. Run the affected workflows with
+disposable homes, Pi sessions, stores and browser profiles. Never use real credentials, the user's Keychain or their
+desktop for tests. Reserve isolated Linux runs for explicit checks. Request fresh context-blind reviews until none finds
+a medium or higher severity issue introduced by the feature. Fold corrections into the introducing commits. If a problem
+recurs, split the change or revisit the design.
+
+[project checks]: ../AGENTS.md#verification
+
+## Delivered milestones
 
 1. **Development workflow** (complete). The contributor rules cover parallel worktrees, independent feature review and
    signed commits.
