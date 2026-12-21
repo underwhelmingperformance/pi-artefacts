@@ -695,7 +695,6 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	}
 	const openLabel = open.textContent;
 	const checkPreviousAdd = "A previous submission may have saved. Pair with Pi to check the same submission.";
-	const retryAdd = "A previous submission may have saved. Retry Add comment to check the same submission.";
 	const pickPaired = "Review paired. Choose Pick element in Preview to select a target.";
 
 	function loadDraft(capability: string) {
@@ -717,6 +716,11 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 
 	function withReloadWarning(message: string) {
 		return submission.reloadWarning ? `${message} This tab cannot recover the submission after a reload.` : message;
+	}
+
+	function retryAdd(message: string) {
+		const requirement = submission.attempt?.pin ? " Element comments require Preview." : "";
+		return withReloadWarning(`${message}${requirement} Retry Add comment to check the same submission.`);
 	}
 
 	function busy(disabled = false) {
@@ -1299,7 +1303,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 					notice.textContent = pickPaired;
 					return notice;
 				}
-				notice.textContent = submission.attempt ? withReloadWarning(retryAdd) : "";
+				notice.textContent = submission.attempt ? retryAdd("A previous submission may have saved.") : "";
 				return composer.hidden === false ? text : summary;
 			}
 			const outcome = pairingFlow.receiveContinue(result);
@@ -1427,9 +1431,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 					return text;
 				}
 				case "uncertain": {
-					notice.textContent = withReloadWarning(
-						"Could not verify that the comment was added. Retry Add comment to check the same submission.",
-					);
+					notice.textContent = retryAdd("Could not verify that the comment was added.");
 					return add;
 				}
 				default: {

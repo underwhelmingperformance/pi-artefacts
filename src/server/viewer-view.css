@@ -7,7 +7,7 @@ main {
 }
 
 header {
-	@apply grid grid-cols-[minmax(0,max-content)_auto_minmax(max-content,1fr)_auto] items-center gap-x-3;
+	@apply grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-x-3;
 }
 
 @media (max-width: 24rem) {
@@ -29,7 +29,7 @@ header details {
 }
 
 header details[open] {
-	@apply col-span-full justify-self-start;
+	@apply col-span-full min-w-0 max-w-full justify-self-start;
 }
 
 header summary {
@@ -60,7 +60,7 @@ nav ul {
 	@apply my-1 flex max-h-[20vh] list-none flex-wrap gap-x-4 gap-y-1 overflow-auto p-1 text-[0.875rem];
 }
 
-main:has(#show-rendition[aria-pressed="true"]) nav:has(li:only-child) {
+main:has(#show-rendition[aria-pressed="true"]) nav {
 	@apply hidden;
 }
 
@@ -82,16 +82,6 @@ a[aria-current] {
 
 #view-mode:not([hidden]) {
 	@apply flex flex-wrap items-center gap-1;
-}
-
-#open-comment {
-	margin-inline-start: 0.625rem;
-}
-
-@media (max-width: 38rem) {
-	#open-comment {
-		margin-inline-start: 0;
-	}
 }
 
 button,
@@ -190,6 +180,10 @@ button:disabled {
 	overflow-anchor: none;
 }
 
+#source img {
+	@apply block max-w-full;
+}
+
 #source pre {
 	@apply m-0;
 	line-height: inherit;
@@ -209,9 +203,7 @@ button:disabled {
 	@apply my-1 text-[0.9375rem];
 }
 
-#selection-status:empty,
-#earlier-pins-status:empty,
-#comment-status:empty {
+#selection-status:empty {
 	@apply m-0;
 }
 

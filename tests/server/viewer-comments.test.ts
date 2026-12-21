@@ -3912,7 +3912,7 @@ describe("viewer comments", () => {
 		const html = await originalRendition(comment, { snapshot, document: true });
 		assert.ok(html !== undefined);
 		expect(elements(html, ["p", "script"])).toStrictEqual([
-			htmlElement("p", { role: "status" }, "Binary or invalid UTF-8 file; source is unavailable."),
+			htmlElement("p", { role: "status" }, "Binary or invalid UTF-8 file. Ask Pi for a UTF-8 text copy."),
 		]);
 	});
 

@@ -11,7 +11,7 @@ import { normaliseFilePath } from "../domain/file-path.ts";
 import { ReviewText } from "../domain/review-text.ts";
 import { staticInlineStyle } from "./inline-style.ts";
 import { OriginalQuoteHighlight } from "./original-quote-highlight.ts";
-import { staticPng } from "./png.ts";
+import { createPngDecoder } from "./png.ts";
 import { REVIEW_PLACEHOLDER, RenditionTargets } from "./rendition-targets.ts";
 import type { RenditionTarget } from "./rendition-targets.ts";
 import { STATIC_HTML_LIMITS, StaticHtmlError } from "./static-html-types.ts";
@@ -204,6 +204,13 @@ export async function transformStaticHtml(
 	return document;
 }
 
+/** Describe losses in this document for a viewer that already identifies the preview as static. */
+export function staticHtmlOmissions(document: StaticHtmlDocument): readonly string[] {
+	return document.warnings
+		.filter((warning) => warning !== WARNINGS.source)
+		.map((warning) => (warning === WARNINGS.script ? "Visuals that depend on scripts may be missing." : warning));
+}
+
 export interface ReviewContent {
 	readonly targets?: ReadonlyMap<string, RenditionTarget>;
 	readonly text?: string;
@@ -355,7 +362,7 @@ async function transform(
 	}
 	const content = add(1, "article");
 	const images = new Map<string, string | undefined>();
-	let remainingImagePixels = limits.imagePixels;
+	const decodePng = createPngDecoder(limits.imagePixels);
 	const jobs: { readonly slot: number; readonly sourceUrl: string; readonly alt: string; readonly node: Element }[] =
 		[];
 	async function localImage(sourceUrl: string): Promise<string | undefined> {
@@ -379,12 +386,9 @@ async function transform(
 		if (data.byteLength > limits.assetBytes) {
 			throw new StaticHtmlError("limit", "Local image exceeds the asset byte limit");
 		}
-		const png = path.toLowerCase().endsWith(".png") ? await staticPng(data, remainingImagePixels) : undefined;
-		if (png !== undefined) {
-			remainingImagePixels -= png.pixels;
-			if (png.metadataOmitted) {
-				warnings.add(WARNINGS.imageMetadata);
-			}
+		const png = path.toLowerCase().endsWith(".png") ? await decodePng(data) : undefined;
+		if (png?.metadataOmitted === true) {
+			warnings.add(WARNINGS.imageMetadata);
 		}
 		const url = png === undefined ? undefined : `data:image/png;base64,${Buffer.from(png.data).toString("base64")}`;
 		images.set(path, url);

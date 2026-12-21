@@ -1002,14 +1002,22 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(page.locator("#comment-status")).toContainText("Retry Add comment");
 			await page.getByRole("button", { name: "Exact source", exact: true }).click();
 			await expect(add).toBeDisabled();
+			const retry = "Element comments require Preview. Retry Add comment to check the same submission.";
+			await expect(page.locator("#comment-status")).toContainText(retry);
 			await expect(composer).toContainText("Long paragraph");
 			await expect(composer).not.toContainText(pickAgain);
 			await expect(text).toHaveValue("A note near the end of the long paragraph");
 			await page.reload();
+			await expect(page.getByRole("region", { name: "Exact source", exact: true })).toBeVisible();
+			await expect(pick).toBeHidden();
 			await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 			await pairPreview(page, terminal);
+			await expect(page.locator("#comment-status")).toContainText(retry);
 			await expect(composer).toContainText("Long paragraph");
 			await expect(text).toHaveValue("A note near the end of the long paragraph");
+			await expect(add).toBeDisabled();
+			await page.getByRole("button", { name: "Limited source-derived preview", exact: true }).click();
+			await expect(add).toBeEnabled();
 			const replay = page.waitForRequest((request) => isCommentAction(request, "add"));
 			await add.click();
 			const replayRequest = await replay;
@@ -1284,6 +1292,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await add.click();
 		const firstSubmission = await submission;
 		await expect(page.locator("#comment-status")).toContainText("Retry Add comment to check the same submission.");
+		await source.click();
 		const notes = page.getByRole("link", { name: "notes.txt", exact: true });
 		await page.route("**/source?*", (route) => route.abort(), { times: 1 });
 		await notes.click();
@@ -1291,7 +1300,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			"Could not read notes.txt. Source and preview unchanged.",
 		);
 		await expect(editor).toHaveValue(commentText);
-		await expect(frame).toBeVisible();
+		await expect(page.getByRole("heading", { name: "index.html", exact: true })).toBeVisible();
+		await expect(frame).toBeHidden();
 		await notes.click();
 		await expect(page.getByRole("heading", { name: "notes.txt", exact: true })).toBeVisible();
 		await page.route("**/source", (route) => route.abort(), { times: 1 });
@@ -1299,10 +1309,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(page).toHaveURL(url);
 		await expect(page.locator("#selection-status")).toHaveText("Could not read index.html. Still showing notes.txt.");
 		await expect(notes).toHaveAttribute("aria-current", "page");
-		await page.getByRole("button", { name: "Retry source selection" }).click();
+		const preview = toolbar.getByRole("button", { name: "Limited source-derived preview" });
+		await preview.click();
+		await page.getByRole("button", { name: "Retry source selection" }).press("Enter");
 		await expect(page.getByRole("heading", { name: "index.html", exact: true })).toBeVisible();
+		await expect(page.getByRole("link", { name: "index.html", exact: true })).toBeFocused();
 		await expect(editor).toHaveValue(commentText);
-		await toolbar.getByRole("button", { name: "Limited source-derived preview" }).click();
+		await preview.click();
 		const restoreAfterReload = async () => {
 			await page.reload();
 			await comment.click();

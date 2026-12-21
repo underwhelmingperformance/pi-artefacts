@@ -95,7 +95,9 @@ test("owned installed Chromium loads the exact inert preview and removes its fre
 	// Direct ordinary-browser access has exactly the same inert public behaviour; proof does not grant execution.
 	await page.goto(preview.url);
 	await expect(page.locator("#source code")).toHaveText("<h1>Published source fixture</h1>");
-	await expect(page.locator("iframe")).toHaveCount(0);
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+	await expect(frame).toHaveAttribute("sandbox", "");
+	await expect(frame.contentFrame().getByRole("heading", { name: "Published source fixture" })).toBeVisible();
 	await preview.close();
 	expect(await readdir(resources.root)).toStrictEqual([]);
 });

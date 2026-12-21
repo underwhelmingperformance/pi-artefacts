@@ -31,7 +31,7 @@ interface PreviousEntry {
 }
 
 type Selection =
-	| { readonly action: "push" | "traverse"; readonly link: FileLink }
+	| { readonly action: "push" | "traverse" | "retry"; readonly link: FileLink }
 	| { readonly action: "inspect"; readonly link: FileLink | PreviousEntry };
 
 interface NavigationState {
@@ -52,6 +52,15 @@ function isUnmodifiedPrimaryClick(event: Pick<MouseEvent, "button" | "altKey" | 
 	return event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
 }
 
+function mountFrame(mode: "review" | "static") {
+	const frame = document.createElement("iframe");
+	frame.title = "Limited source-derived preview";
+	frame.setAttribute("sandbox", mode === "review" ? "allow-scripts" : "");
+	frame.referrerPolicy = "no-referrer";
+	element("#rendition-viewport", HTMLElement).append(frame);
+	return frame;
+}
+
 export function showSource() {
 	mountExport();
 	const source = element("#source", HTMLElement);
@@ -64,7 +73,7 @@ export function showSource() {
 		return;
 	}
 	const files: FileLink[] = links.map((link) => ({
-		href: link.href,
+		href: link.href.split("#", 1)[0] ?? "",
 		file: link.textContent,
 		sourceUrl: sourcePath + new URL(link.href).search,
 		focus: () => {
@@ -113,19 +122,18 @@ export function showSource() {
 	let mode: Mode = "source";
 	let modeChoice = 0;
 
+	// The review picker attaches to the frame even when the page opens in Exact source.
+	let frame = renditionPanel?.dataset["navigation"] === undefined ? undefined : mountFrame("review");
+
 	function showMode(next: Mode) {
 		if (!renditionPanel || next === mode) {
 			return;
 		}
 		if (next === "rendition") {
 			remember();
-			if (!renditionPanel.querySelector("iframe")) {
-				const frame = document.createElement("iframe");
-				frame.title = "Limited source-derived preview";
-				frame.setAttribute("sandbox", renditionPanel.dataset["navigation"] === undefined ? "" : "allow-scripts");
-				frame.referrerPolicy = "no-referrer";
+			frame ??= mountFrame("static");
+			if (!frame.hasAttribute("src")) {
 				frame.src = data(renditionPanel, "url");
-				element("#rendition-viewport", HTMLElement).append(frame);
 			}
 		}
 		sourcePanel.hidden = next !== "source";
@@ -141,18 +149,31 @@ export function showSource() {
 
 	mountInteractiveView();
 	modeControls.hidden = false;
-	sourceButton.addEventListener("click", () => {
+	sourceButton.addEventListener("click", (event) => {
 		chooseMode("source");
+		if (event.detail === 0 && current === canonical) {
+			canonical?.focus();
+		}
 	});
 	renditionButton.addEventListener("click", () => {
 		chooseMode("rendition");
 	});
-	if (Object.hasOwn(modeControls.dataset, "previewFirst")) {
-		showMode("rendition");
+	showMode(historyMode(opening));
+
+	function historyMode(link: FileLink | undefined): Mode {
+		if (location.hash === "#source" || history.state === "source") {
+			return "source";
+		}
+		return link === files[0] || history.state === "rendition" ? "rendition" : "source";
 	}
 
 	function chooseMode(next: Mode) {
 		modeChoice++;
+		if (location.hash === "#source" && next === "rendition") {
+			history.replaceState(next, "", location.pathname + location.search);
+		} else {
+			history.replaceState(next, "");
+		}
 		showMode(next);
 	}
 
@@ -256,12 +277,13 @@ export function showSource() {
 		if (linkAtLocation() === link) {
 			return;
 		}
-		history.pushState(undefined, "", link.href);
+		history.pushState(mode, "", link.href);
 	}
 
 	function finishSelection() {
 		route.pending = undefined;
 		source.removeAttribute("aria-busy");
+		retrySource?.removeAttribute("aria-disabled");
 		if (previous) {
 			previous.disabled = !matchesCanonicalLocation();
 		}
@@ -274,6 +296,10 @@ export function showSource() {
 		}
 		notice.textContent = "";
 		finishSelection();
+	}
+
+	function sourcePage(link: FileLink) {
+		return link === files[0] ? `${link.href}#source` : link.href;
 	}
 
 	function recordRecovery(link: FileLink, traversal: boolean) {
@@ -292,16 +318,21 @@ export function showSource() {
 		}
 		const item = document.createElement("li");
 		const action = document.createElement("a");
-		action.href = link.href;
+		action.href = sourcePage(link);
 		action.textContent = `Open ${link.file} as a page`;
 		action.addEventListener("click", (event) => {
-			if (!route.pending || event.defaultPrevented || !isUnmodifiedPrimaryClick(event)) {
+			if (event.defaultPrevented || !isUnmodifiedPrimaryClick(event)) {
 				return;
 			}
 			if (action.target && action.target.toLowerCase() !== "_self") {
 				return;
 			}
 			cancelSelection();
+			if (linkAtLocation() === link && link === files[0]) {
+				event.preventDefault();
+				history.replaceState(history.state, "", action.href);
+				location.reload();
+			}
 		});
 		item.append(action);
 		recoveries.set(link, { item, provenance: traversal ? "traversal-only" : "explicit" });
@@ -336,15 +367,17 @@ export function showSource() {
 			return;
 		}
 		const traversal = !push && !inspect;
-		const deferredMode = !inspect && retrySource !== null;
+		const requested = action === "traverse" ? historyMode(link) : "source";
+		const deferredMode = !inspect && retrySource !== null && requested === "source";
 		const choice = modeChoice;
-		if (!inspect && !deferredMode) {
-			showMode("source");
+		if (!inspect && (!deferredMode || link === current)) {
+			showMode(requested);
 		}
-		cancelSelection();
+		if (action !== "retry" || link === current) {
+			cancelSelection();
+		}
 		if (link === current) {
 			if (!inspect) {
-				showMode("source");
 				abandonTraversal();
 			}
 			if (push) {
@@ -366,6 +399,9 @@ export function showSource() {
 		const version = earlier ? link.version : openingVersion;
 		const controller = new AbortController();
 		route.pending = controller;
+		if (action === "retry") {
+			retrySource?.setAttribute("aria-disabled", "true");
+		}
 		source.setAttribute("aria-busy", "true");
 		const label = inspect ? `version ${version} source` : file;
 		let failureNotice = `Could not read ${earlier ? label : file}. Source and preview unchanged.`;
@@ -390,15 +426,20 @@ export function showSource() {
 			// Only the finite checked-source endpoint supplies escaped source in this fixed grammar.
 			const fragment = new DOMParser().parseFromString(html, "text/html");
 			const root = fragment.body.firstElementChild;
+			const imageLabel = root instanceof HTMLImageElement ? data(root, "label") : undefined;
 			const tokens = ["tag", "comment", "string", "keyword", "number", "punctuation"];
 			const valid =
 				root &&
 				fragment.body.childNodes.length === 1 &&
 				fragment.head.childNodes.length === 0 &&
-				((root.tagName === "P" &&
-					root.attributes.length === 1 &&
-					root.getAttribute("role") === "status" &&
-					root.children.length === 0) ||
+				((root instanceof HTMLImageElement &&
+					root.attributes.length === 3 &&
+					root.alt === file &&
+					/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/u.test(root.src)) ||
+					(root.tagName === "P" &&
+						root.attributes.length === 1 &&
+						root.getAttribute("role") === "status" &&
+						root.children.length === 0) ||
 					(root.tagName === "PRE" &&
 						root.attributes.length === 0 &&
 						root.childNodes.length === 1 &&
@@ -432,17 +473,23 @@ export function showSource() {
 				link.setCurrent(true);
 			}
 			title.textContent = file;
-			document.title = `Inert artefact preview: ${file}`;
-			versionLabel.textContent = `Exact source — version ${version}`;
+			versionLabel.textContent = imageLabel ?? `Exact source — version ${version}`;
 			if (previous) {
 				previous.textContent = earlier ? `Return to version ${openingVersion} source` : readPreviousLabel;
 			}
 			if (deferredMode && choice === modeChoice && mode !== "source") {
-				showMode("source");
+				chooseMode("source");
 			} else if (mode === "source") {
 				restore(link.sourceUrl);
 			}
-			notice.textContent = inspect ? `Loaded ${label}. Preview unchanged.` : `Showing ${label}.`;
+			if (action === "retry" && retrySource) {
+				if (document.activeElement === retrySource && mode === "source") {
+					link.focus();
+				}
+				retrySource.hidden = true;
+			}
+			const selected = root.tagName === "P" || mode !== "source" ? "" : `Showing ${label}.`;
+			notice.textContent = inspect ? `Loaded ${label}. Preview unchanged.` : selected;
 		} catch {
 			if (controller !== route.pending) {
 				return;
@@ -461,7 +508,7 @@ export function showSource() {
 				// Full navigation would discard the current comment or its retry state.
 			} else if (!inspect && !retrySource) {
 				if (push) {
-					location.assign(link.href);
+					location.assign(sourcePage(link));
 				} else {
 					location.reload();
 				}
@@ -490,11 +537,10 @@ export function showSource() {
 	}
 	retrySource?.addEventListener("click", () => {
 		const link = linkAtLocation();
-		if (!link) {
+		if (!link || route.pending) {
 			return;
 		}
-		link.focus();
-		void select({ action: "traverse", link });
+		void select({ action: "retry", link });
 	});
 	addEventListener("popstate", () => {
 		const link = linkAtLocation();

@@ -37,7 +37,7 @@ for (const layout of [
 		const requests: string[] = [];
 		context.on("request", (request) => requests.push(request.url()));
 		try {
-			await page.goto(preview.url);
+			await page.goto(`${preview.url}#source`);
 			const contentUrl = sourceFragmentUrl(preview.url);
 			const source = page.getByRole("region", { name: "Published source" });
 			await expect(source.locator("code > .syntax-tag").first()).toBeVisible();

@@ -5,6 +5,55 @@ import { publishedPreviewFixture, sourceFragmentUrl } from "../server/published-
 
 const longSource = Array.from({ length: 300 }, (_, line) => `${line}: ${"reading ".repeat(100)}`).join("\n");
 
+test("a companion file opens in source and keeps its explicit mode on reload", async ({ page }) => {
+	const snapshot = publishedPreviewFixture("Entry", [{ path: "notes.txt", mediaType: "text/plain", data: "Notes" }]);
+	const viewer = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
+	try {
+		await page.goto(`${viewer.url}?file=1`);
+		const source = page.getByRole("region", { name: "Published source" });
+		await expect(source).toHaveText("Notes");
+		await page.getByRole("button", { name: "Limited source-derived preview" }).click();
+		await page.reload();
+		await expect(page.getByTitle("Limited source-derived preview").contentFrame().locator("article")).toHaveText(
+			"Entry",
+		);
+		await expect(source).toBeHidden();
+		await page.getByRole("button", { name: "Exact source" }).click();
+		await expect(source).toHaveText("Notes");
+	} finally {
+		await viewer.close();
+	}
+});
+
+test("Back and Forward restore the explicit mode of each file", async ({ page }) => {
+	const snapshot = publishedPreviewFixture("Entry", [{ path: "notes.txt", mediaType: "text/plain", data: "Notes" }]);
+	const viewer = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
+	try {
+		await page.goto(viewer.url);
+		const source = page.getByRole("button", { name: "Exact source" });
+		const preview = page.getByRole("button", { name: "Limited source-derived preview" });
+		const frame = page.getByTitle("Limited source-derived preview");
+		await source.click();
+		await page.getByRole("link", { name: "notes.txt" }).click();
+		await expect(page).toHaveURL(`${viewer.url}?file=1`);
+		await preview.click();
+		await page.goBack();
+		await expect(page.getByRole("region", { name: "Published source" })).toHaveText("Entry");
+		await preview.click();
+		await page.goForward();
+		await expect(page.locator("#selected-file")).toHaveText("notes.txt");
+		await expect(frame).toBeVisible();
+		await expect(page.locator("#selection-status")).toBeEmpty();
+		await source.click();
+		await expect(page.getByRole("region", { name: "Published source" })).toHaveText("Notes");
+		await page.goBack();
+		await expect(page.locator("#selected-file")).toHaveText("index.html");
+		await expect(frame).toBeVisible();
+	} finally {
+		await viewer.close();
+	}
+});
+
 test("one source reader remembers independent positions, canonical history and keyboard focus", async ({ page }) => {
 	const snapshot = publishedPreviewFixture(longSource, [
 		{ path: "notes.txt", mediaType: "text/plain", data: longSource },
@@ -12,6 +61,7 @@ test("one source reader remembers independent positions, canonical history and k
 	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const region = page.getByRole("region", { name: "Published source" });
 		await expect(region).toHaveCount(1);
 		const originalDocument = await page.evaluateHandle(() => document);
@@ -87,6 +137,7 @@ for (const destination of ["index.html", "third.txt"] as const) {
 		});
 		try {
 			await page.goto(preview.url);
+			await page.getByRole("button", { name: "Exact source", exact: true }).click();
 			const historyLength = await page.evaluate(() => history.length);
 			await page.getByRole("link", { name: "notes.txt", exact: true }).click();
 			await arrived.promise;
@@ -113,6 +164,7 @@ test("same-file activation during pending Back keeps the displayed file and URL 
 	const release = Promise.withResolvers<void>();
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		await page.getByRole("link", { name: "notes.txt", exact: true }).click();
 		await expect(page).toHaveURL(`${preview.url}?file=1`);
 		await page.route(sourceFragmentUrl(preview.url), async (route) => {
@@ -137,6 +189,7 @@ test("modified links open the canonical page without switching the original view
 	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const opened = context.waitForEvent("page");
 		await page.getByRole("link", { name: "notes.txt", exact: true }).click({ modifiers: ["ControlOrMeta"] });
 		const other = await opened;
@@ -155,6 +208,7 @@ test("a failed fragment request falls back to the same canonical ordinary page",
 	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const originalDocument = await page.evaluateHandle(() => document);
 		await page.route(`${sourceFragmentUrl(preview.url)}?file=1`, (route) => route.abort());
 		await page.getByRole("link", { name: "notes.txt", exact: true }).click();
@@ -222,6 +276,7 @@ test("file-relative row anchors survive viewport changes with clamped edges and 
 	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const region = page.getByRole("region", { name: "Published source" });
 		await region.evaluate((element) => {
 			element.scrollTo(430, 1207);
@@ -251,6 +306,7 @@ test("file-relative row anchors survive viewport changes with clamped edges and 
 		).toStrictEqual({ atBottom: true, atRight: true });
 		const other = await context.newPage();
 		await other.goto(preview.url);
+		await other.getByRole("button", { name: "Exact source", exact: true }).click();
 		expect(
 			await other
 				.getByRole("region", { name: "Published source" })

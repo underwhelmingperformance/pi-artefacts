@@ -14,11 +14,23 @@ async function decodePng(compressed: Readonly<Uint8Array>, maximum: number): Pro
 	}
 }
 
-/** Only non-interlaced 8-bit RGB/RGBA PNGs; ancillary chunks never reach the output. */
-export async function staticPng(
+/**
+ * Decode non-interlaced 8-bit RGB/RGBA PNGs without ancillary chunks.
+ * Each image consumes its pixel budget when inflation starts, even if a scanline is invalid.
+ */
+export function createPngDecoder(limit: number) {
+	let remaining = limit;
+	return (data: Readonly<Uint8Array>) =>
+		staticPng(data, remaining, (pixels) => {
+			remaining -= pixels;
+		});
+}
+
+async function staticPng(
 	data: Readonly<Uint8Array>,
 	pixels: number,
-): Promise<{ readonly data: Uint8Array; readonly pixels: number; readonly metadataOmitted: boolean } | undefined> {
+	charge: (pixels: number) => void,
+): Promise<{ readonly data: Uint8Array; readonly metadataOmitted: boolean } | undefined> {
 	const bytes = Buffer.from(data);
 	if (!bytes.subarray(0, 8).equals(SIGNATURE)) {
 		throw new StaticHtmlError("asset", "Invalid local PNG signature");
@@ -117,6 +129,7 @@ export async function staticPng(
 		return undefined;
 	}
 	const rowBytes = width * channels + 1;
+	charge(width * height);
 	const decoded = await decodePng(Buffer.concat(compressed), rowBytes * height);
 	if (decoded.length !== rowBytes * height) {
 		throw new StaticHtmlError("asset", "Invalid local PNG scanline length");
@@ -126,5 +139,5 @@ export async function staticPng(
 			throw new StaticHtmlError("asset", "Invalid local PNG scanline filter");
 		}
 	}
-	return { data: Buffer.concat(retained), pixels: width * height, metadataOmitted };
+	return { data: Buffer.concat(retained), metadataOmitted };
 }

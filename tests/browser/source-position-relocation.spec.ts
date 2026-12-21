@@ -13,6 +13,7 @@ test("keyboard file selection restores the same exact source context when earlie
 	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		await page.evaluate(async () => {
 			const stylesheet = new CSSStyleSheet();
 			await stylesheet.replace("@media (max-width: 480px) { #source pre { white-space: pre-wrap } }");
@@ -64,6 +65,7 @@ test("a large viewport uses proportional source position when the remembered con
 	const preview = await startNodeInertPreview(snapshot.version.ref, { readPublished: () => Promise.resolve(snapshot) });
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const source = page.getByRole("region", { name: "Published source" });
 		const fraction = await source.evaluate((element) => {
 			element.scrollTo(0, 1100);

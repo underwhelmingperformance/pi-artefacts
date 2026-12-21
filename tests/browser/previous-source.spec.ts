@@ -35,6 +35,7 @@ test("earlier exact entry source leaves the opening source position and inert fr
 	);
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const previous = page.getByRole("button", { name: "Read version 1 entry source" });
 		const region = page.getByRole("region", { name: "Published source" });
 		const status = page.locator("#selection-status");
@@ -183,6 +184,7 @@ test("file navigation cancels an earlier-source load and allows a manual retry a
 	});
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const notes = page.getByRole("link", { name: "notes.txt", exact: true });
 		const compare = page.getByRole("button", { name: "Read version 1 entry source" });
 		const source = page.getByRole("region", { name: "Published source" });
@@ -355,6 +357,7 @@ test("same-tab recovery cancels an earlier-source read before loading the full p
 	});
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		await page.route(sourceFragmentUrl(notesUrl), (route) => route.fulfill({ status: 503 }));
 		await page.route(notesUrl, async (route) => {
 			documentRequested.resolve();
@@ -478,19 +481,19 @@ test("a failed Return keeps both file recoveries and a retry clears only the ope
 		});
 
 		await entry.click();
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 		await compare.click();
 		await expect(status).toHaveText("Could not read version 1 source. Source and preview unchanged.");
 		await expect(code).toHaveJSProperty("textContent", openingNotes);
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 
 		await compare.click();
 		await expect(code).toHaveText("Earlier entry");
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 		await returnToOpening.click();
 		await expect(status).toHaveText("Could not read notes.txt. Source and preview unchanged.");
 		await expect(recovery).toHaveAttribute("href", notesUrl);
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 		await expect(returnToOpening).toBeEnabled();
 		await expect(source).not.toHaveAttribute("aria-busy");
 		await expect(code).toHaveText("Earlier entry");
@@ -507,7 +510,7 @@ test("a failed Return keeps both file recoveries and a retry clears only the ope
 		await expect(notes).toHaveAttribute("aria-current", "page");
 		await expect(page).toHaveURL(notesUrl);
 		await expect(recovery).toHaveCount(0);
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 		expect(await page.evaluate(() => history.length)).toBe(historyLength);
 		expect(documentRequests).toStrictEqual([notesUrl]);
 	} finally {
@@ -706,6 +709,7 @@ test("returning to displayed source clears the latest failed traversal even when
 	});
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const summary = page.getByRole("link", { name: "summary.txt", exact: true });
 		const compare = page.getByRole("button", { name: "Read version 1 entry source" });
 		const code = page.getByRole("region", { name: "Published source" }).locator("code");
@@ -728,13 +732,13 @@ test("returning to displayed source clears the latest failed traversal even when
 		await page.goBack();
 		await expect(page).toHaveURL(preview.url);
 		await expect(status).toHaveText("Could not read index.html. Source and preview unchanged.");
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 
 		await page.goForward();
 		await expect(page).toHaveURL(notesUrl);
 		await expect(status).toHaveText("Could not read notes.txt. Source and preview unchanged.");
 		await expect(notesRecovery).toHaveAttribute("href", notesUrl);
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 		await expect(compare).toBeDisabled();
 
 		await page.goForward();
@@ -744,9 +748,9 @@ test("returning to displayed source clears the latest failed traversal even when
 		await expect(summary).toHaveAttribute("aria-current", "page");
 		await expect(code).toHaveText("Opening summary");
 		await expect(notesRecovery).toHaveCount(0);
-		await expect(entryRecovery).toHaveAttribute("href", preview.url);
+		await expect(entryRecovery).toHaveAttribute("href", `${preview.url}#source`);
 		expect(await page.evaluate(() => history.length)).toBe(historyLength);
-		expect(documentRequests).toStrictEqual([preview.url]);
+		expect(documentRequests).toStrictEqual([preview.url, preview.url.replace("/viewer", "/rendition")]);
 	} finally {
 		await preview.close();
 	}
@@ -770,6 +774,7 @@ test("returning during a different pending traversal keeps the earlier failed fi
 	const releaseEntryTraversal = Promise.withResolvers<void>();
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const summary = page.getByRole("link", { name: "summary.txt", exact: true });
 		const compare = page.getByRole("button", { name: "Read version 1 entry source" });
 		const source = page.getByRole("region", { name: "Published source" });
@@ -944,6 +949,7 @@ for (const [traversal, priorRecovery] of [
 		const back = traversal === "Back";
 		const displayedUrl = back ? notesUrl : preview.url;
 		const requestedUrl = back ? preview.url : notesUrl;
+		const recoveryUrl = back ? `${preview.url}#source` : notesUrl;
 		const displayedFile = back ? "notes.txt" : "index.html";
 		const requestedFile = back ? "index.html" : "notes.txt";
 		const displayedSource = back ? "Opening notes" : "Opening entry";
@@ -961,6 +967,7 @@ for (const [traversal, priorRecovery] of [
 		});
 		try {
 			await page.goto(preview.url);
+			await page.getByRole("button", { name: "Exact source", exact: true }).click();
 			const source = page.getByRole("region", { name: "Published source" });
 			const compare = page.getByRole("button", { name: "Read version 1 entry source" });
 			const status = page.locator("#selection-status");
@@ -983,7 +990,7 @@ for (const [traversal, priorRecovery] of [
 			if (priorRecovery) {
 				await requested.click();
 				await expect(status).toHaveText(failure);
-				await expect(recovery).toHaveAttribute("href", requestedUrl);
+				await expect(recovery).toHaveAttribute("href", recoveryUrl);
 				await expect(compare).toBeEnabled();
 				await expect(page).toHaveURL(displayedUrl);
 			}
@@ -993,7 +1000,7 @@ for (const [traversal, priorRecovery] of [
 			await traverse();
 			await failedRead;
 			await expect(page).toHaveURL(requestedUrl);
-			await expect(recovery).toHaveAttribute("href", requestedUrl);
+			await expect(recovery).toHaveAttribute("href", recoveryUrl);
 			await expect(summaryRecovery).toHaveAttribute("href", summaryUrl);
 			await expect(source).not.toHaveAttribute("aria-busy");
 			await expect(compare).toBeDisabled();
@@ -1012,22 +1019,22 @@ for (const [traversal, priorRecovery] of [
 			await expect(compare).toBeEnabled();
 			await expect(recovery).toHaveCount(priorRecovery ? 1 : 0);
 			if (priorRecovery) {
-				await expect(recovery).toHaveAttribute("href", requestedUrl);
+				await expect(recovery).toHaveAttribute("href", recoveryUrl);
 			}
 			await expect(summaryRecovery).toHaveAttribute("href", summaryUrl);
 			expect(fragmentRequests).toStrictEqual(fragmentsBeforeAbandonment);
-			expect(documentRequests).toStrictEqual([preview.url]);
+			expect(documentRequests).toStrictEqual([preview.url, preview.url.replace("/viewer", "/rendition")]);
 
 			await traverse();
 			await expect(status).toHaveText(failure);
-			await expect(recovery).toHaveAttribute("href", requestedUrl);
+			await expect(recovery).toHaveAttribute("href", recoveryUrl);
 			await recovery.click();
-			await expect(page).toHaveURL(requestedUrl);
+			await expect(page).toHaveURL(recoveryUrl);
 			await expect(source.locator("code")).toHaveText(requestedSource);
 			await expect(requested).toHaveAttribute("aria-current", "page");
 			await expect(compare).toBeEnabled();
 			await expect(recovery).toHaveCount(0);
-			expect(documentRequests).toStrictEqual([preview.url, requestedUrl]);
+			expect(documentRequests).toStrictEqual([preview.url, preview.url.replace("/viewer", "/rendition"), requestedUrl]);
 			expect(reads).toStrictEqual([]);
 		} finally {
 			await preview.close();
@@ -1120,6 +1127,7 @@ test("Back keeps the canonical file selection while its source load is pending",
 	const release = Promise.withResolvers<void>();
 	try {
 		await page.goto(preview.url);
+		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const notes = page.getByRole("link", { name: "notes.txt", exact: true });
 		const entry = page.getByRole("link", { name: "index.html", exact: true });
 		const source = page.getByRole("region", { name: "Published source" });

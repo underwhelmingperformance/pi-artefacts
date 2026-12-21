@@ -45,6 +45,15 @@ ${Array.from({ length: 120 }, (_, line) => `<p>Reading row ${line}</p>`).join("\
 			context.on("request", (request) => requests.push(request.url()));
 			try {
 				await page.goto(preview.url);
+				await expect(page).toHaveTitle("Published source · Version 1");
+				await expect(page.getByRole("navigation", { name: "Published files" })).toBeHidden();
+				await expect(
+					page
+						.getByTitle("Limited source-derived preview")
+						.contentFrame()
+						.getByRole("heading", { name: "Ordinary report" }),
+				).toBeVisible();
+				await page.getByRole("button", { name: "Exact source", exact: true }).click();
 				const source = page.getByRole("region", { name: "Published source" });
 				await expect(source.locator("code")).toHaveJSProperty("textContent", entry);
 				await source.evaluate((element) => {
@@ -71,7 +80,7 @@ ${Array.from({ length: 120 }, (_, line) => `<p>Reading row ${line}</p>`).join("\
 				await frame.getByRole("heading", { name: "Ordinary report" }).click();
 				await frame.getByText("Read more", { exact: true }).click();
 				await expect(page).toHaveURL(preview.url);
-				await expect(page).toHaveTitle("Inert artefact preview: index.html");
+				await expect(page).toHaveTitle("Published source · Version 1");
 				expect(context.pages()).toHaveLength(1);
 				const renditionUrl = preview.url.replace(/\/viewer$/u, "/rendition");
 				expect(requests).toStrictEqual([preview.url, renditionUrl]);
@@ -124,6 +133,7 @@ ${Array.from({ length: 120 }, (_, line) => `<p>Reading row ${line}</p>`).join("\
 				await expect(frameElement).toBeVisible();
 				expect(await content.evaluate(() => scrollY)).toBe(renditionTop);
 				expect(requests.filter((url) => url === renditionUrl)).toStrictEqual([renditionUrl]);
+				await page.getByRole("button", { name: "Exact source", exact: true }).click();
 				await page.getByRole("link", { name: "notes.txt", exact: true }).click();
 				await expect(source.locator("code")).toHaveText("Exact companion");
 				await expect(frameElement).toBeHidden();
@@ -237,6 +247,8 @@ test("the active view stays distinct with forced colours during keyboard navigat
 		await page.goto(preview.url);
 		const source = page.getByRole("button", { name: "Exact source" });
 		const rendition = page.getByRole("button", { name: "Limited source-derived preview" });
+		await expect(rendition).toHaveCSS("text-decoration-line", "underline");
+		await source.press("Enter");
 		await expect(source).toHaveCSS("text-decoration-line", "underline");
 		await expect(rendition).toHaveCSS("text-decoration-line", "none");
 		await source.focus();

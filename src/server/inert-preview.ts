@@ -4,6 +4,7 @@ import { Buffer, isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
+import pMap from "p-map";
 import type { ReadonlyDeep } from "type-fest";
 
 import { followingBridge } from "#following-bridge-script";
@@ -18,8 +19,15 @@ import type { ExecutionState, FileInfo, ReadSnapshot, VersionInfo, VersionRef } 
 import { DEFAULT_FILE_INPUT_LIMITS, inspectByteView } from "../domain/owned-files.ts";
 import type { OwnedFiles } from "../domain/owned-files.ts";
 import { decodeVersionInfo } from "../domain/storage-model.ts";
+import { createPngDecoder } from "../export/png.ts";
 import type { RenditionTarget } from "../export/rendition-targets.ts";
-import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../export/static-html.ts";
+import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
+import {
+	StaticHtmlError,
+	staticHtmlOmissions,
+	transformReviewRendition,
+	transformStaticHtml,
+} from "../export/static-html.ts";
 import type { ReviewContent } from "../export/static-html.ts";
 import { RenderError } from "../render/types.ts";
 import type { RenderResult } from "../render/types.ts";
@@ -225,6 +233,7 @@ function pickerInventory(targets: ReadonlyMap<string, RenditionTarget>): string 
 }
 
 type FileSource =
+	| { readonly kind: "image"; readonly src: string; readonly path: string; readonly label: string }
 	| { readonly kind: "text"; readonly html: string }
 	| { readonly kind: "unavailable"; readonly reason: string };
 
@@ -280,19 +289,25 @@ function checkedFile(info: FileInfo, file: CheckedPublishedSnapshot["files"][num
 
 function checkedSource(bytes: Readonly<Buffer>, info: FileInfo, highlighter: SourceHighlighter): FileSource {
 	if (!sourceMediaTypes.has(info.mediaType)) {
+		const next = info.mediaType.startsWith("image/") ? "a PNG preview" : "a text description";
 		return {
 			kind: "unavailable",
-			reason: `Unsupported file type (${info.mediaType}); source is unavailable.`,
+			reason: `${info.mediaType} file · ${info.bytes} bytes. No preview is available for this file type. Ask Pi for ${next}.`,
 		};
 	}
 	if (!isUtf8(bytes) || bytes.some((byte) => byte === 127 || (byte < 32 && ![9, 10, 12, 13].includes(byte)))) {
-		return { kind: "unavailable", reason: "Binary or invalid UTF-8 file; source is unavailable." };
+		return { kind: "unavailable", reason: "Binary or invalid UTF-8 file. Ask Pi for a UTF-8 text copy." };
 	}
 	return { kind: "text", html: highlighter.render(bytes.toString("utf8"), info.mediaType).html };
 }
 
 type InertRendition =
-	| { readonly kind: "available"; readonly html: string; readonly content: ReviewContent }
+	| {
+			readonly kind: "available";
+			readonly html: string;
+			readonly content: ReviewContent;
+			readonly omissions: readonly string[];
+	  }
 	| { readonly kind: "unavailable"; readonly error: Readonly<StaticHtmlError> };
 
 function checkedPublication(snapshot: CheckedPublishedSnapshot, ref: VersionRef) {
@@ -322,7 +337,7 @@ async function prepareRendition(
 			mode === "review"
 				? await transformReviewRendition(publication)
 				: { document: await transformStaticHtml(publication) };
-		return { kind: "available", html: document.html, content };
+		return { kind: "available", html: document.html, content, omissions: staticHtmlOmissions(document) };
 	} catch (error) {
 		if (!(error instanceof StaticHtmlError)) {
 			throw error;
@@ -347,9 +362,58 @@ async function preparePreview(
 	});
 	const { version, checkedFiles } = checkedPublication(snapshot, ref);
 	const highlighter = createSourceHighlighter();
-	const sources = checkedFiles
-		.toSorted((left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"))
-		.map(({ info, data }) => ({ info, content: checkedSource(data, info, highlighter) }));
+	const decodePng = createPngDecoder(STATIC_HTML_LIMITS.imagePixels);
+	const sources = await pMap(
+		checkedFiles.toSorted(
+			(left, right) => Number(right.info.path === "index.html") - Number(left.info.path === "index.html"),
+		),
+		async ({ info, data }): Promise<PublishedSource> => {
+			if (info.mediaType !== "image/png") {
+				return { info, content: checkedSource(data, info, highlighter) };
+			}
+			if (data.byteLength > STATIC_HTML_LIMITS.assetBytes) {
+				const limit = STATIC_HTML_LIMITS.assetBytes / (1024 * 1024);
+				return {
+					info,
+					content: {
+						kind: "unavailable",
+						reason: `This PNG exceeds the ${limit} MiB display limit. Ask Pi for a smaller image.`,
+					},
+				};
+			}
+			try {
+				const png = await decodePng(data);
+				if (png !== undefined) {
+					const src = `data:image/png;base64,${Buffer.from(png.data).toString("base64")}`;
+					const warning = png.metadataOmitted ? ". Metadata was removed. Colours and orientation may differ." : "";
+					const label = `Image preview · Version ${ref.version}${warning}`;
+					return { info, content: { kind: "image", path: info.path, src, label } };
+				}
+			} catch (error) {
+				if (!(error instanceof StaticHtmlError)) {
+					throw error;
+				}
+				if (error.code === "limit") {
+					const limit = STATIC_HTML_LIMITS.imagePixels.toLocaleString("en-GB");
+					return {
+						info,
+						content: {
+							kind: "unavailable",
+							reason: `The PNGs exceed the shared limit of ${limit} pixels. Ask Pi for smaller images.`,
+						},
+					};
+				}
+			}
+			return {
+				info,
+				content: {
+					kind: "unavailable",
+					reason: `PNG image · ${info.bytes} bytes. This image could not be displayed. Ask Pi for a non-interlaced 8-bit RGB or RGBA PNG.`,
+				},
+			};
+		},
+		{ concurrency: 1 },
+	);
 	const publication = { version, files: checkedFiles, truncated: false };
 	const download = await prepareRendition(publication, "static");
 	const rendition = review ? await prepareRendition(publication, "review") : download;
@@ -378,6 +442,13 @@ function interactiveAttachment(ref: VersionRef, exportHtml: () => string): Previ
 	}
 }
 
+function renditionHelp(introduction: string, rendition: InertRendition): string {
+	if (rendition.kind === "unavailable") {
+		return introduction;
+	}
+	return escapeSource([introduction, ...rendition.omissions].join(" "));
+}
+
 function exportControl(
 	ref: VersionRef,
 	path: string,
@@ -398,7 +469,7 @@ function exportControl(
 	const content =
 		download.kind === "unavailable"
 			? `<p>Static HTML is unavailable for version ${version}.</p><p>${escapeSource(download.error.message)}.</p>`
-			: `<p id="static-export-help">The file uses the published index.html. It omits scripts, comments and app data. Generated visuals may be missing and the layout may differ.</p>
+			: `<p id="static-export-help">${renditionHelp("This copy of index.html excludes scripts, comments and app data.", download)}</p>
 <p><a href="${path}" target="_blank" rel="noopener noreferrer" aria-describedby="static-export-help">Download static HTML (version ${version})</a></p>${formats}`;
 	const interactive =
 		interactivePath === undefined
@@ -414,6 +485,9 @@ function selectionPath(path: string, index: number): string {
 }
 
 function sourceMarkup(source: FileSource): string {
+	if (source.kind === "image") {
+		return `<img alt="${escapeSource(source.path)}" src="${source.src}" data-label="${escapeSource(source.label)}">`;
+	}
 	return source.kind === "text"
 		? `<pre><code>${source.html}</code></pre>`
 		: `<p role="status">${escapeSource(source.reason)}</p>`;
@@ -744,7 +818,6 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			comments === undefined
 				? ""
 				: ` <button type="button" id="open-comment" aria-controls="comment-composer">${rendition.kind === "available" ? "Whole artefact" : "Comment"}</button>`;
-		const previewFirst = comments !== undefined && rendition.kind === "available";
 		const pickControl =
 			targets === undefined || targets.size === 0
 				? ""
@@ -768,8 +841,9 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			follow === undefined
 				? ""
 				: ` <button type="button" id="follow-artefact"${openVersion ? " data-can-open" : ""} data-url="${followPath}" data-frame="${renditionPath}" data-version="${ref.version}" hidden>Follow</button>`;
+		const images = sources.some(({ content: file }) => file.kind === "image") ? " img-src data:;" : "";
 		const frameSources = `${shell.origin}${renditionPath}${interactiveUrl === undefined ? "" : ` ${interactiveUrl}`}`;
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}${pickControl}</div>`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
 		const commentsMarkup =
@@ -779,7 +853,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 <h1><bdi>${heading}</bdi></h1>
 <span class="version">Version ${ref.version}</span>
 <details><summary>Scripts off</summary>
-<p>The preview uses index.html. It omits authored scripts, form controls and navigation. Images and layout may differ from the original. Choose Exact source to inspect the published files.</p>
+<p>${renditionHelp("The preview uses index.html. Choose Exact source to inspect the files.", rendition)}</p>
 </details>
 ${exportControl(ref, exportPath, download, renderPath, exportHtml === undefined ? undefined : interactivePath)}
 </header>`;
@@ -797,27 +871,27 @@ ${exportControl(ref, exportPath, download, renderPath, exportHtml === undefined 
 				const fileNavigation = sources
 					.map(
 						(file, candidate) =>
-							`<li><a href="${selectionPath("viewer", candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
+							`<li><a href="${candidate === 0 ? "viewer#source" : selectionPath("", candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a>`,
 					)
 					.join("");
 				const page = previewResponse(
 					200,
-					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main>
+					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${heading} · Version ${ref.version}</title><style>${stylesheet}</style><body><main>
 ${header}
 <div class="viewer-files">${notice}
-<nav aria-label="Published files" data-source-path="${sourcePath}"><ul>${fileNavigation}</ul></nav></div>
+<nav aria-label="Published files" data-source-path="source"><ul>${fileNavigation}</ul></nav></div>
 <div id="review-layout">
 ${modeControls}
 ${commentsMarkup}
 <section id="source-panel" aria-label="Exact source">
 <h2 id="selected-file">${escapeSource(selected.info.path)}</h2>
-<p id="source-version" data-version="${ref.version}">Exact source — version ${ref.version}</p>
+<p id="source-version" data-version="${ref.version}">${selected.content.kind === "image" ? escapeSource(selected.content.label) : `Exact source — version ${ref.version}`}</p>
 <div id="source" role="region" aria-label="Published source" tabindex="0">${sourceMarkup(selected.content)}</div>
 </section>
 ${renditionMarkup}
 </div>
 ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script>${followScript}${dataScript}</body></html>`,
-					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}${dataPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
+					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}${dataPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self';${images} frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
 				return { ...page, headers: { ...page.headers, "Cross-Origin-Opener-Policy": "same-origin" } };
 			});

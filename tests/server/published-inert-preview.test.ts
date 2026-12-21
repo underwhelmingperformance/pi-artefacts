@@ -98,7 +98,7 @@ describe("inert preview through concrete published reads", () => {
 				expect(note.body).toContain("Published note 0: A &lt; B &amp; C&#13;\n");
 				const imageIndex = orderedFiles.findIndex((file) => file.path === "image.png");
 				const unavailable = sockets.request(0, sourceFragmentUrl(`${preview.url}?file=${imageIndex}`));
-				expect(unavailable.body).toContain("Unsupported file type (image/png); source is unavailable.");
+				expect(unavailable.body).toContain("PNG image · 24 bytes. This image could not be displayed.");
 				expect(unavailable.body).not.toContain("Unsupported member bytes");
 				expect(opened.toSorted()).toStrictEqual(expectedReads);
 			} finally {

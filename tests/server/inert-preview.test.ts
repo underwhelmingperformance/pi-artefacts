@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
+import { STATIC_HTML_LIMITS } from "../../src/export/static-html-types.ts";
 import { transformStaticHtml } from "../../src/export/static-html.ts";
 import { InertPreviewError, previewResponse, startInertPreview } from "../../src/server/inert-preview.ts";
 import type {
@@ -58,6 +59,37 @@ function listeners(onClose?: () => void) {
 }
 
 describe(startInertPreview, () => {
+	it.each([
+		{ source: "<p>Plain copy</p>", preview: "", download: "" },
+		{
+			source: '<a href="#intro">Read</a><meter><script>draw()</script></meter>',
+			preview: " Links are retained as text without navigation.",
+			download: " Links are retained as text without navigation. Visuals that depend on scripts may be missing.",
+		},
+	])("explains only the actual preview and export omissions for $source", async ({ source, preview, download }) => {
+		const snapshot = publishedPreviewFixture(source);
+		const sockets = listeners();
+		const viewer = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+			comments() {},
+		});
+		try {
+			const { body } = sockets.request(0, viewer.url);
+			const paragraphs = elements(body, ["p"]);
+			expect({
+				preview: paragraphs.find(({ text }) => text.startsWith("The preview uses"))?.text,
+				download: paragraphs.find(({ attributes }) => attributes["id"] === "static-export-help")?.text,
+			}).toStrictEqual({
+				preview: `The preview uses index.html. Choose Exact source to inspect the files.${preview}`,
+				download: `This copy of index.html excludes scripts, comments and app data.${download}`,
+			});
+		} finally {
+			await viewer.close();
+		}
+	});
+
 	it("downloads the existing read-only rendition as a versioned attachment", async () => {
 		const snapshot = publishedPreviewFixture("<p>Opening source</p>");
 		const expected = await transformStaticHtml(snapshot);
@@ -561,7 +593,7 @@ describe(startInertPreview, () => {
 				buttons: ["Exact source", "Preview", "Read version 1 entry source"],
 				links: [
 					{ href: `/p/${capability}/export/static.html`, hidden: false, text: "Download static HTML (version 4)" },
-					{ href: "viewer", hidden: false, text: "index.html" },
+					{ href: "viewer#source", hidden: false, text: "index.html" },
 					{ href: earlierPagePath, hidden: false, text: "Open version 1 entry source" },
 				],
 				sourceLabel: true,
@@ -936,11 +968,61 @@ describe(startInertPreview, () => {
 		await preview.close();
 	});
 
+	it("charges a PNG with incomplete scanlines against the shared display limit", async () => {
+		const pixel = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+			"base64",
+		);
+		const header2048 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAACAAAAAgACAYAAACyp9Mw", "base64");
+		const incomplete = Buffer.concat([header2048, pixel.subarray(header2048.length)]);
+		const snapshot = publishedPreviewFixture("Entry", [
+			{ path: "incomplete.png", mediaType: "image/png", data: incomplete },
+			{ path: "pixel.png", mediaType: "image/png", data: pixel },
+		]);
+		const sockets = listeners();
+		const viewer = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		try {
+			const fragments = [1, 2].map((index) => {
+				const { body } = sockets.request(0, viewer.url, { target: `/p/${capability}/source?file=${index}` });
+				return elements(body, ["p", "img"]);
+			});
+			expect(fragments).toStrictEqual([
+				[
+					htmlElement(
+						"p",
+						{ role: "status" },
+						`PNG image · ${incomplete.length} bytes. This image could not be displayed. Ask Pi for a non-interlaced 8-bit RGB or RGBA PNG.`,
+					),
+				],
+				[
+					htmlElement(
+						"p",
+						{ role: "status" },
+						"The PNGs exceed the shared limit of 4,194,304 pixels. Ask Pi for smaller images.",
+					),
+				],
+			]);
+		} finally {
+			await viewer.close();
+		}
+	});
+
 	it("selects exact immutable files through finite routes from one bounded detached snapshot", async () => {
 		const snapshot = publishedPreviewFixture("<h1>Entry</h1>", [
 			{ path: "styles/theme.css", mediaType: "text/css", data: "body > p { color: red; }\r\n" },
 			{ path: "images/logo.png", mediaType: "image/png", data: Buffer.from([137, 80, 78, 71]) },
 			{ path: "data.txt", mediaType: "text/plain", data: Buffer.from([0xff]) },
+			{ path: "large.png", mediaType: "image/png", data: Buffer.alloc(STATIC_HTML_LIMITS.assetBytes + 1) },
+			{
+				path: "wide.png",
+				mediaType: "image/png",
+				data: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAEAAAABAACAYAAADyoyQX", "base64"),
+			},
+			{ path: "photo.jpg", mediaType: "image/jpeg", data: Buffer.alloc(8) },
 		]);
 		const sockets = listeners();
 		const calls: unknown[] = [];
@@ -966,15 +1048,18 @@ describe(startInertPreview, () => {
 			"body > p { color: red; }\r\n",
 		]);
 		for (const [index, message] of [
-			[2, "Unsupported file type"],
-			[3, "Binary or invalid UTF-8 file"],
+			[2, "PNG image · 4 bytes. This image could not be displayed. Ask Pi for a non-interlaced 8-bit RGB or RGBA PNG."],
+			[3, "Binary or invalid UTF-8 file. Ask Pi for a UTF-8 text copy."],
+			[4, "This PNG exceeds the 2 MiB display limit. Ask Pi for a smaller image."],
+			[5, "The PNGs exceed the shared limit of 4,194,304 pixels. Ask Pi for smaller images."],
+			[6, "image/jpeg file · 8 bytes. No preview is available for this file type. Ask Pi for a PNG preview."],
 		] as const) {
 			const shell = sockets.request(0, preview.url, { target: `/p/${capability}/viewer?file=${index}` });
 			expect(shell.body).toContain(message);
 		}
 		for (const target of [
 			`/p/${capability}/viewer?file=01`,
-			`/p/${capability}/viewer?file=4`,
+			`/p/${capability}/viewer?file=7`,
 			`/p/${capability}/viewer?file=1&active=true`,
 		]) {
 			expect(sockets.request(0, preview.url, { target }).status).toBe(404);
