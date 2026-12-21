@@ -65,6 +65,7 @@ export interface ActiveUseReceipt {
 }
 
 interface ActiveUseAdmission {
+	readonly title: string;
 	readonly receipt: ActiveUseReceipt;
 	readonly previousRef: VersionRef | undefined;
 }
@@ -133,7 +134,12 @@ export class ActiveUses {
 	use<Value>(
 		admission: LockScope,
 		ref: unknown,
-		use: (record: ActiveUseRecord, scope: LockScope, previousRef: VersionRef | undefined) => Promise<Value>,
+		use: (
+			record: ActiveUseRecord,
+			scope: LockScope,
+			previousRef: VersionRef | undefined,
+			title: string,
+		) => Promise<Value>,
 		options: LockOptions & { readonly includePreviousRef?: boolean } = {},
 	): Promise<Value> {
 		return this.#root.track(admission, async () => {
@@ -142,13 +148,13 @@ export class ActiveUses {
 			const phaseOptions = referenceOptions(admission, lockOptions);
 			const [result] = await Promise.allSettled([
 				Promise.try(async () => {
-					const { receipt, previousRef } = await runReferenceFence(
+					const { receipt, previousRef, title } = await runReferenceFence(
 						this.#root,
 						(scope) => scope.track(() => this.#acquire(pin, scope)),
 						phaseOptions,
 					);
 					return runIoScope(
-						(scope) => use(receipt.record, scope, includePreviousRef ? previousRef : undefined),
+						(scope) => use(receipt.record, scope, includePreviousRef ? previousRef : undefined, title),
 						phaseOptions.signal,
 					);
 				}),
@@ -236,7 +242,7 @@ export class ActiveUses {
 		}
 		own.record = record;
 		const receipt = await this.#root.publications(scope).pin(authorise(record));
-		return { receipt, previousRef };
+		return { receipt, previousRef, title: version.title };
 	}
 
 	async #release(pin: ActiveUsePin, scope: LockScope): Promise<{ readonly revision: number }> {

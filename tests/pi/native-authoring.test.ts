@@ -528,7 +528,7 @@ function viewerPicker(onConfirm: () => string) {
 
 function viewerConfirmation(label: string) {
 	return {
-		title: `Close this viewer?\n${label}\nAll tabs using this URL will lose access. Save or copy any unfinished comments first.`,
+		title: `Close this viewer?\n${label}\nAll tabs using this URL will lose access. Loaded pages may stay visible.\nSave or copy unfinished comments first.`,
 		options: ["Keep open", "Close viewer"],
 	};
 }
@@ -1530,7 +1530,9 @@ describe("native Pi authoring", () => {
 	});
 
 	it("closes only the selected viewer and releases its pin without showing private URLs", async () => {
-		const { host, roots, ui, unsubscribe } = await fixture();
+		const { host, roots, ui, unsubscribe } = await fixture({
+			composition: { staticPreview: { now: () => new Date("2026-12-10T14:15:16Z") } },
+		});
 		const { session } = host.runtime;
 		const { prompts, select } = viewerPicker(() => "Close viewer");
 		const notices = await observeTui(session, ui, select);
@@ -1545,8 +1547,8 @@ describe("native Pi authoring", () => {
 			target: { kind: "binding", bindingId: published.binding.id },
 		});
 		const gallery = await client.open({ viewer: "static", target: { kind: "gallery", scope: "session" } });
-		const previewLabel = `1. Port ${new URL(preview.url).port} · Version 1`;
-		const galleryLabel = `Port ${new URL(gallery.url).port} · Gallery (session)`;
+		const previewLabel = "1. Open viewers · v1 · opened 2026-12-10 14:15:16 UTC";
+		const galleryLabel = "Gallery (session) · opened 2026-12-10 14:15:16 UTC";
 		const entries = session.sessionManager.getEntries();
 		await session.prompt("/artefacts close");
 		const root = lastRoot(roots);
@@ -1730,7 +1732,9 @@ describe("native Pi authoring", () => {
 	});
 
 	it("keeps a gallery open if the Pi branch changes during confirmation", async () => {
-		const { host, ui, unsubscribe } = await fixture();
+		const { host, ui, unsubscribe } = await fixture({
+			composition: { staticPreview: { now: () => new Date("2026-12-10T14:15:16Z") } },
+		});
 		const { session } = host.runtime;
 		const { prompts, select } = viewerPicker(() => {
 			session.sessionManager.appendMessage({ role: "user", content: "Advance the branch", timestamp: 2 });
@@ -1742,7 +1746,7 @@ describe("native Pi authoring", () => {
 		await session.prompt("/artefacts close");
 		const response = await fetchLoopback(url);
 		await response.text();
-		const label = `1. Port ${new URL(url).port} · Gallery (global)`;
+		const label = "1. Gallery (global) · opened 2026-12-10 14:15:16 UTC";
 		expect({ prompts, notices, status: response.status }).toStrictEqual({
 			prompts: [{ title: "Choose a viewer to close", options: [label] }, viewerConfirmation(label)],
 			notices: [],
@@ -1752,7 +1756,9 @@ describe("native Pi authoring", () => {
 	});
 
 	it("paginates open viewers and keeps the selected gallery on cancellation", async () => {
-		const { host, ui, unsubscribe } = await fixture();
+		const { host, ui, unsubscribe } = await fixture({
+			composition: { staticPreview: { now: () => new Date("2026-12-10T14:15:16Z") } },
+		});
 		const { session } = host.runtime;
 		const pages: string[][] = [];
 		const selections = [
@@ -1775,7 +1781,7 @@ describe("native Pi authoring", () => {
 			{ concurrency: 1 },
 		);
 		await session.prompt("/artefacts close");
-		const labels = galleries.map(({ url }, index) => `${index + 1}. Port ${new URL(url).port} · Gallery (session)`);
+		const labels = galleries.map((_, index) => `${index + 1}. Gallery (session) · opened 2026-12-10 14:15:16 UTC`);
 		const first = [...labels.slice(0, 10), "Next page"];
 		const second = [...labels.slice(10), "Previous page"];
 		const last = galleries.at(-1);

@@ -15,9 +15,11 @@ class ViewerCommandError extends Error {
 	override readonly name = "ViewerCommandError";
 }
 
-function label({ port, target }: OpenViewer, index: number): string {
-	const description = typeof target === "string" ? `Gallery (${target})` : `Version ${target.version}`;
-	return `${index + 1}. ${port === "" ? "" : `Port ${port} · `}${description}`;
+function label({ target, openedAt }: OpenViewer, index: number): string {
+	const description =
+		typeof target === "string" ? `Gallery (${target})` : `${previewTitle(target.title)} · v${target.version}`;
+	const opened = openedAt.slice(0, 19).replace("T", " ");
+	return `${index + 1}. ${description} · opened ${opened} UTC`;
 }
 
 async function chooseViewer(ui: ViewerUi, admission: ViewerAdmission, offset = 0): Promise<void> {
@@ -59,7 +61,7 @@ async function chooseViewer(ui: ViewerUi, admission: ViewerAdmission, offset = 0
 		return;
 	}
 	const decision = await ui.select(
-		`Close this viewer?\n${selected}\nAll tabs using this URL will lose access. Save or copy any unfinished comments first.`,
+		`Close this viewer?\n${selected}\nAll tabs using this URL will lose access. Loaded pages may stay visible.\nSave or copy unfinished comments first.`,
 		["Keep open", "Close viewer"],
 		{ signal, blockedKind: "permission" },
 	);

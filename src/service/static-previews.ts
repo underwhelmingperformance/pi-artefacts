@@ -73,6 +73,7 @@ export interface StaticPreviewDependencies {
 	) => Promise<InertPreview>;
 	readonly startGallery?: (scope: Scope, read: GalleryRead, isRequestActive?: () => boolean) => Promise<StaticViewer>;
 	readonly viewerId: () => string;
+	readonly now?: () => Date;
 	readonly reader?: (root: StoreRoot, scope: LockScope) => CheckedPublishedReader;
 	/** Transfer the URL synchronously in the returned function. Pi waits for completion outside the binding lock. */
 	readonly prepareLaunch?: PrepareLaunch;
@@ -220,8 +221,8 @@ function expectedStartupError(error: unknown): StartupError {
 }
 
 export interface OpenViewer {
-	readonly port: string;
-	readonly target: Scope | VersionRef;
+	readonly openedAt: string;
+	readonly target: Scope | (VersionRef & { readonly title: string });
 }
 
 export class ViewerCloseError extends Error {
@@ -333,9 +334,15 @@ class ViewerDrain {
 
 export class StaticPreviews {
 	readonly #tasks = new Set<ViewerDrain>();
+	readonly #now: () => Date;
 	readonly #diagnose: (error: Readonly<Error>) => void;
 	readonly #scheduleLaunchTimeout: StaticPreviewLaunchScheduler;
-	constructor(diagnose: (error: Readonly<Error>) => void, scheduleLaunchTimeout: StaticPreviewLaunchScheduler) {
+	constructor(
+		diagnose: (error: Readonly<Error>) => void,
+		scheduleLaunchTimeout: StaticPreviewLaunchScheduler,
+		now: () => Date,
+	) {
+		this.#now = now;
 		this.#diagnose = diagnose;
 		this.#scheduleLaunchTimeout = scheduleLaunchTimeout;
 	}
@@ -408,7 +415,7 @@ export class StaticPreviews {
 				context.requireAdmission();
 				const usePreview = async (
 					start: () => Promise<StaticViewer>,
-					viewerTarget: Scope | VersionRef,
+					viewerTarget: OpenViewer["target"],
 					selection?: { readonly refresh: () => Promise<void>; readonly binding: BindingSnapshot },
 				): Promise<void> => {
 					requireStartupAdmission();
@@ -469,7 +476,10 @@ export class StaticPreviews {
 							unlaunched = receipt;
 						} else {
 							// Handoffs stay pending until the consumer accepts the result under its original authority.
-							phase = { requireCurrent, viewer: { port: URL.parse(url)?.port ?? "", target: viewerTarget } };
+							phase = {
+								requireCurrent,
+								viewer: { target: viewerTarget, openedAt: this.#now().toISOString() },
+							};
 							if (mode === "open") {
 								completeStartup(phase.viewer);
 							}
@@ -586,7 +596,7 @@ export class StaticPreviews {
 				await new ActiveUses(store).use(
 					admission,
 					ref,
-					(pin, scope, previousRef) => {
+					(pin, scope, previousRef, title) => {
 						const start = () => {
 							const reader: CheckedPublishedReader = dependencies.reader?.(store, scope) ?? {
 								readPublished: (read) => new PublishedReads(store).read(read, scope),
@@ -611,10 +621,11 @@ export class StaticPreviews {
 								ref,
 							});
 						};
+						const viewer = { ...ref, title };
 						if (selected === undefined) {
-							return usePreview(start, ref);
+							return usePreview(start, viewer);
 						}
-						return usePreview(start, ref, {
+						return usePreview(start, viewer, {
 							binding: selected,
 							refresh: async () => {
 								const currentBindings = await context.bindings(scope);

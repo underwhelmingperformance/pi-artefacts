@@ -297,6 +297,7 @@ export class PiAuthoringRuntime {
 						clearTimeout(timer);
 					};
 				}),
+			composition.staticPreview?.now ?? (() => new Date()),
 		);
 	}
 
