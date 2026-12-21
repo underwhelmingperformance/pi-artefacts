@@ -335,6 +335,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await page.keyboard.press("Tab");
 			await expect(close).toBeFocused();
 			await page.keyboard.press("Enter");
+			await expect(page.getByRole("heading", { name: "Private draft form closed" })).toBeVisible();
 			await closed.wait();
 
 			closed = await run(page, terminal, `/artefacts-review ${args}`);
