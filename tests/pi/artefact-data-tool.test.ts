@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 import {
+	createEventBus,
 	DefaultResourceLoader,
 	ExtensionRunner,
 	ModelRegistry,
@@ -95,6 +96,7 @@ async function fixture(
 		let readProjection: PiAuthoringProjector["project"] | undefined = undefined;
 		const runtime = new PiAuthoringRuntime(
 			{
+				events: createEventBus(),
 				sendMessage: () => {},
 				appendEntry: (type, data) => {
 					sessionManager.appendCustomEntry(type, data);

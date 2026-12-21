@@ -62,6 +62,7 @@ import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { LockScope } from "../storage/kernel-lock.ts";
 import { LibraryBundleEvidenceError, LibraryBundles } from "../storage/library-bundles.ts";
 import { ManagedDirectory } from "../storage/managed-descendants.ts";
+import { PublicationConnection } from "../storage/publication-connection.ts";
 import {
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
 	isCopyAttachment,
@@ -129,6 +130,7 @@ export interface AuthoringContext {
 	readonly publication: PublicationGate;
 	readonly consume: (change: BindingChange) => void;
 	readonly bindingMerge?: () => Pick<AuthoringContext, "eligible" | "consume">;
+	readonly bindingsResolved?: (bindings: readonly BindingSnapshot[]) => void;
 	readonly recordedOperations: () => readonly OperationKey[];
 	readonly bindings: (scope: LockScope) => Promise<readonly BindingSnapshot[]>;
 	readonly admitRecording: (operation: OperationKey, signal?: Readonly<AbortSignal>) => void;
@@ -429,7 +431,11 @@ export class AuthoringService {
 							throw error;
 						}
 					},
-					consume: () => {},
+					consume: (origin: CreateOrigin, { binding }: { readonly binding: BindingSnapshot }) => {
+						if (binding.selectedVersion !== undefined) {
+							context.consume({ kind: "attach", operation: input.operation, origin, binding });
+						}
+					},
 				},
 				this.#options,
 				copy ? this.#copyNamespace : this.#referenceNamespace,
@@ -783,9 +789,25 @@ export class AuthoringService {
 		}, context.signal);
 	}
 
+	async initialBindingChanges(
+		scope: LockScope,
+		sessionId: string,
+		recorded: readonly OperationKey[],
+	): Promise<readonly BindingChange[]> {
+		if (recorded.length === 0 && !(await PublicationConnection.exists(this.#root.managedDirectory("database")))) {
+			return [];
+		}
+
+		return this.#unrecordedBindingChanges(scope, sessionId, recorded);
+	}
+
+	#unrecordedBindingChanges(scope: LockScope, sessionId: string, recorded: readonly OperationKey[]) {
+		return this.#locked(scope, () => this.#namespace.bindingChanges(scope, sessionId, recorded));
+	}
+
 	async #mergeBindings(context: AuthoringContext, scope: LockScope, projected: readonly BindingSnapshot[]) {
 		const recorded = projected.length === 0 ? [] : context.recordedOperations();
-		const changes = await this.#locked(scope, () => this.#namespace.bindingChanges(scope, context.sessionId, recorded));
+		const changes = await this.#unrecordedBindingChanges(scope, context.sessionId, recorded);
 		const merge = async (selected: readonly BindingSnapshot[]): Promise<readonly BindingSnapshot[]> => {
 			// Refresh compatible new references without discarding this invocation's selected ancestry.
 			if (!context.validate(context.origin)) {
@@ -814,7 +836,9 @@ export class AuthoringService {
 					break;
 				}
 			}
-			return structuredClone([...bindings.values()]);
+			const resolved = [...bindings.values()];
+			context.bindingsResolved?.(resolved);
+			return structuredClone(resolved);
 		};
 		return { bindings: await merge(projected), changes };
 	}

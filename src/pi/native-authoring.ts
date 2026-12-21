@@ -70,7 +70,9 @@ export interface NativePiAuthoringOptions extends Omit<
 
 /** Compose the Pi tools, commands and authoring lifecycle for a native host. */
 export function registerNativePiAuthoring(
-	pi: Readonly<Pick<ExtensionAPI, "on" | "appendEntry" | "registerCommand" | "registerTool" | "sendMessage">>,
+	pi: Readonly<
+		Pick<ExtensionAPI, "on" | "appendEntry" | "events" | "registerCommand" | "registerTool" | "sendMessage">
+	>,
 	options: NativePiAuthoringOptions = {},
 ): ReturnType<typeof registerPiAuthoringLifecycle> {
 	const settings = new ArtefactSettings({

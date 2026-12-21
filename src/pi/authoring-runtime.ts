@@ -89,6 +89,7 @@ import {
 } from "./registry-reference.ts";
 import { boundedReviewBranch, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import type { PiSavedPointIo } from "./saved-point-io.ts";
+import { PiSessionStatus, publishedSelections } from "./session-status.ts";
 import { PiTreeNavigation } from "./tree-navigation.ts";
 
 export type GalleryLaunchResult = "opened" | "failed" | "unavailable";
@@ -150,6 +151,7 @@ export type PiAuthoringService = Pick<
 	| "operation"
 	| "reconcile"
 	| "reconcilePending"
+	| "initialBindingChanges"
 >;
 
 export type PiAuthoringProjector = PiCommandOrigin["projector"];
@@ -173,7 +175,7 @@ export interface PiAuthoringComposition extends PiAppDataOptions {
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
 }
 
-type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "on" | "sendMessage">>;
+type AuthoringPi = Readonly<Pick<ExtensionAPI, "appendEntry" | "events" | "on" | "sendMessage">>;
 
 type BindingAvailability = (record: Pick<BindingChange, "origin" | "operation">, checked?: PiRegistryBranch) => boolean;
 
@@ -197,6 +199,15 @@ function callOptionsSignal(value: unknown = {}): Readonly<AbortSignal> | undefin
 function branchOf(ctx: PiRegistryContext): PiRegistryBranch {
 	const manager = ctx.sessionManager;
 	return { sessionId: manager.getSessionId(), leafId: manager.getLeafId(), entries: manager.getBranch() };
+}
+
+function recordedOperations(branch: PiRegistryBranch): readonly OperationKey[] {
+	return branch.entries.flatMap((entry) =>
+		entry.type === "custom" &&
+		(entry.customType === BINDING_MUTATION_REFERENCE_TYPE || entry.customType === PUBLICATION_REFERENCE_TYPE)
+			? [readRegistryReference(entry.customType, entry.data).operation]
+			: [],
+	);
 }
 
 function originActive(origin: CreateOrigin, branch: PiRegistryBranch): boolean {
@@ -223,6 +234,7 @@ export class PiAuthoringRuntime {
 	#uiCommands = new AbortController();
 	readonly #appData: PiAppData;
 	readonly #selection = new PiBranchSelection();
+	readonly #status: PiSessionStatus;
 	#service: PiAuthoringService | undefined;
 	#projector: PiAuthoringProjector | undefined;
 	#recovery: PiOperationRecovery | undefined;
@@ -242,6 +254,11 @@ export class PiAuthoringRuntime {
 		composition: PiAuthoringComposition = {},
 	) {
 		this.#ctx = ctx;
+		this.#status = new PiSessionStatus(
+			pi.events,
+			() => ctx.sessionManager.getSessionId(),
+			() => this.#navigation.changed(ctx.sessionManager),
+		);
 		this.#root = root;
 		this.#workspaceId = workspaceId;
 		this.#createOptions = createOptions;
@@ -341,6 +358,7 @@ export class PiAuthoringRuntime {
 		}
 		const branch = branchOf(this.#ctx);
 		const revision = this.#selection.begin(replace, branch);
+		this.#status.update([]);
 		const commands = this.#uiCommands;
 		this.#uiCommands = new AbortController();
 		commands.abort();
@@ -750,9 +768,7 @@ export class PiAuthoringRuntime {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
 			const bindings = await service.bindings(this.#context("artefact-viewer-command", signal));
-			return bindings.flatMap((binding) =>
-				binding.selectedVersion === undefined ? [] : [{ binding, ref: binding.selectedVersion }],
-			);
+			return publishedSelections(bindings);
 		};
 		let snapshot: ReturnType<typeof listPublished> | undefined = void 0;
 		return {
@@ -1062,6 +1078,7 @@ export class PiAuthoringRuntime {
 	close(): Promise<void> {
 		this.#appData.revoke();
 		this.#lifetime.abort();
+		this.#status.dispose();
 		this.#clients.abort();
 		this.#recovery?.dispose();
 		this.#closing ??= this.#drain();
@@ -1223,6 +1240,9 @@ export class PiAuthoringRuntime {
 					if (expected !== undefined && this.#review?.revokeBinding(expected) === true) {
 						lookup = undefined;
 					}
+					if (binding.selectedVersion !== undefined) {
+						this.#status.update(this.#mergedBindings(available));
+					}
 				},
 			};
 		};
@@ -1278,14 +1298,11 @@ export class PiAuthoringRuntime {
 			},
 			bindings,
 			bindingMerge,
+			bindingsResolved: (resolved) => {
+				this.#status.update(resolved);
+			},
 			consume,
-			recordedOperations: () =>
-				checkedBranch.entries.flatMap((entry) =>
-					entry.type === "custom" &&
-					(entry.customType === BINDING_MUTATION_REFERENCE_TYPE || entry.customType === PUBLICATION_REFERENCE_TYPE)
-						? [readRegistryReference(entry.customType, entry.data).operation]
-						: [],
-				),
+			recordedOperations: () => recordedOperations(checkedBranch),
 			...recording,
 			eligible: (record) => this.#available(record, branchOf(this.#ctx), checkedBranch),
 			requestReconciliation: () => {
@@ -1309,10 +1326,13 @@ export class PiAuthoringRuntime {
 	}
 
 	#bindings(branch: PiRegistryBranch): readonly BindingSnapshot[] {
+		return structuredClone(this.#mergedBindings(this.#availability(branch)));
+	}
+
+	#mergedBindings(available: BindingAvailability): readonly BindingSnapshot[] {
 		const bindings = new Map(
 			this.#selection.selected?.projection.bindings.map((fact) => [fact.binding.id, fact.binding]),
 		);
-		const available = this.#availability(branch);
 		for (let pass = 0; pass < this.#consumedBindings.size; pass += 1) {
 			let advanced = false;
 			for (const fact of this.#consumedBindings.values()) {
@@ -1326,7 +1346,7 @@ export class PiAuthoringRuntime {
 				break;
 			}
 		}
-		return structuredClone([...bindings.values()]);
+		return [...bindings.values()];
 	}
 
 	async #project(
@@ -1335,10 +1355,24 @@ export class PiAuthoringRuntime {
 		scope: LockScope,
 	): Promise<{ readonly branch: PiRegistryBranch; readonly projection: PiBranchBindingProjection } | undefined> {
 		const projector = this.#projector;
-		if (!projector) {
+		const service = this.#service;
+		if (!projector || !service) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
 		const projection = await projector.project(branch, scope);
+		if (this.#lifetime.signal.aborted || revision !== this.#selection.revision) {
+			return undefined;
+		}
+		let changes: readonly BindingChange[] | undefined = void 0;
+		if (!this.#selection.ready) {
+			try {
+				changes = await service.initialBindingChanges(scope, branch.sessionId, recordedOperations(branch));
+			} catch (error) {
+				if (!this.#lifetime.signal.aborted && revision === this.#selection.revision) {
+					void this.#diagnose(errorCause(error));
+				}
+			}
+		}
 		if (this.#lifetime.signal.aborted || revision !== this.#selection.revision) {
 			return undefined;
 		}
@@ -1347,7 +1381,19 @@ export class PiAuthoringRuntime {
 		if (result === "retry") {
 			return this.#project(current, revision, scope);
 		}
-		return result === "ready" ? { branch: current, projection } : undefined;
+		if (result !== "ready") {
+			return undefined;
+		}
+		if (changes !== undefined) {
+			const available = this.#availability(current);
+			for (const change of changes) {
+				if (available(change)) {
+					this.#consumedBindings.set(change.binding.generation, change);
+				}
+			}
+			this.#status.update(this.#mergedBindings(available));
+		}
+		return { branch: current, projection };
 	}
 
 	#eligible(origin: CreateOrigin, branch: PiRegistryBranch, checked = this.#selection.selected?.branch): boolean {

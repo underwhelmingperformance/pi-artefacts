@@ -212,6 +212,7 @@ const protectionTests = ["tests/storage/active-use", "tests/storage/retained-ref
 const toolTests = ["tests/pi/artefact-tool", ...nativeTests];
 const authoringTests = [
 	"tests/pi/authoring-runtime",
+	"tests/pi/session-status",
 	"tests/pi/artefact-tool",
 	...nativeTests,
 	"tests/pi/native-catalogue",
@@ -411,6 +412,7 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 		],
 	],
 	["src/pi/authoring-runtime.ts", authoringTests],
+	["src/pi/session-status.ts", ["tests/pi/session-status", "tests/pi/native-authoring.test.ts"]],
 	[
 		"tests/pi/authoring-runtime-recovery-cancellation-fixture.ts",
 		["tests/pi/authoring-runtime-recovery-cancellation.test.ts", "tests/pi/authoring-runtime-recovery-pages.test.ts"],

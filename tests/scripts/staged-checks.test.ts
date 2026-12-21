@@ -88,6 +88,7 @@ const authoringTests = [
 	"tests/pi/authoring-runtime-page-data.test.ts",
 	"tests/pi/authoring-runtime-private-draft.test.ts",
 	...recoveryTests,
+	"tests/pi/session-status.test.ts",
 	"tests/pi/artefact-tool.test.ts",
 	...nativeTests,
 	"tests/pi/native-catalogue.test.ts",
@@ -522,6 +523,15 @@ describe("staged checks", () => {
 			change: "the shared recovery cancellation fixture",
 			diff: "M\0tests/pi/authoring-runtime-recovery-cancellation-fixture.ts\0",
 			expected: { tests: recoveryTests, browser: [], packed: false },
+		},
+		{
+			change: "the session footer status",
+			diff: "M\0src/pi/session-status.ts\0",
+			expected: {
+				tests: ["tests/pi/session-status.test.ts", "tests/pi/native-authoring.test.ts"],
+				browser: [],
+				packed: false,
+			},
 		},
 		{
 			change: "the Pi runtime",
