@@ -271,6 +271,8 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		isPin: (pin): pin is ElementPinPoint => picker?.validPoint(pin) === true,
 	});
 
+	let pendingRestore = submission.attempt;
+
 	const revision = createCommentRevision({
 		pinLabel: (point) => picker?.label(point) ?? "Open Preview to locate this pin",
 		send: (change, receive) => {
@@ -769,7 +771,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	function syncControls() {
 		const pendingAdd = submission.attempt;
 		const recovery = submission.state.kind;
-		syncComposerTarget(pendingAdd);
+		syncComposerTarget(pendingRestore ? undefined : pendingAdd);
 		syncDraft();
 		const draftState = drafts.editor?.state;
 		const draftPending =
@@ -1062,7 +1064,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 			return notice;
 		}
 		if (submission.attempt) {
-			composer.hidden = false;
+			composer.hidden = pendingRestore !== undefined;
 		}
 		notice.textContent = withReloadWarning(
 			`${message}${submission.attempt ? " A previous submission may have saved on this version." : ""}`,
@@ -1278,6 +1280,13 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		void act({ action: "pair", ...fields }, (result) => {
 			if (result?.kind === "page" && pairingFlow.admit()) {
 				showPage(result);
+				if (pendingRestore) {
+					if (pendingRestore.quote) {
+						selection = { kind: "quote", quote: pendingRestore.quote };
+					}
+					text.value = pendingRestore.comment;
+					pendingRestore = undefined;
+				}
 				if (!submission.attempt) {
 					loadDraft(result.capability);
 				}
@@ -1544,11 +1553,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		syncControls();
 		open.focus();
 	});
-	if (submission.attempt) {
-		if (submission.attempt.quote) {
-			selection = { kind: "quote", quote: submission.attempt.quote };
-		}
-		text.value = submission.attempt.comment;
+	if (pendingRestore) {
 		notice.textContent = checkPreviousAdd;
 	}
 	syncControls();

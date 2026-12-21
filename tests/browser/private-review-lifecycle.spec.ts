@@ -315,16 +315,71 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		);
 		await comments.click();
 		await expect(status).toContainText("The binding changed.");
+		await expect(composer).toBeHidden();
+		await expect(page.locator("#whole-artefact-comment")).toHaveValue("");
+		await expect(comment).toBeDisabled();
+		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
+
+		await page.reload();
+		await comment.click();
+		await expect(editor).toBeDisabled();
+		await expect(editor).toHaveValue("");
+		await pairPreview(page, terminal);
 		await expect(editor).toBeVisible();
 		await expect(editor).toHaveValue(interruptedText);
 		await expect(editor).toBeEnabled();
 		await expect(editor).not.toBeEditable();
-		await expect(add).toBeDisabled();
-		await expect(comment).toBeDisabled();
-		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
+		await expect(add).toBeEnabled();
+		await add.click();
+		await expect(status).toHaveText("Comment added locally");
+		await comments.click();
+		await expect(page.getByRole("listitem").filter({ hasText: interruptedText })).toHaveCount(1);
+		await closeReview(page);
 		await terminal.quit();
 	});
 }
+
+test("keeps a recovered comment and its quotation out of an unpaired duplicate tab", async ({ page, context }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-duplicate-review-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
+	await expect(page.getByRole("button", { name: "Pick element", exact: true })).toBeEnabled();
+	await preview.getByRole("heading", { name: "Demo report" }).evaluate((heading) => {
+		document.getSelection()?.selectAllChildren(heading);
+	});
+	await page.getByRole("button", { name: "Comment on selection" }).click();
+	const note = "My unconfirmed private comment";
+	await page.getByRole("textbox", { name: "Text comment" }).fill(note);
+	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
+	await routeNextComment(page, "add", (route) => route.abort());
+	await page.getByRole("button", { name: "Add comment" }).click();
+	await expect(page.locator("#comment-status")).toContainText("Retry Add comment");
+
+	const opened = context.waitForEvent("page");
+	await page.evaluate(() => {
+		window.open(location.href, "_blank");
+	});
+	const duplicate = await opened;
+	await expect(duplicate.locator("#comment-status")).toContainText("A previous submission may have saved.");
+	await duplicate.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await expect(duplicate.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+	const editor = duplicate.locator("#whole-artefact-comment");
+	await expect(editor).toBeDisabled();
+	await expect(editor).toHaveValue("");
+	await expect(duplicate.locator("#comment-target")).toBeHidden();
+	await expect(duplicate.locator("#comment-target bdi")).toBeEmpty();
+	await pairPreview(duplicate, terminal);
+	await expect(editor).toHaveValue(note);
+	await expect(editor).toHaveAccessibleDescription("Demo report");
+	await expect(editor).not.toBeEditable();
+	await duplicate.getByRole("button", { name: "Close review" }).click();
+	await expect(duplicate.locator("#comment-status")).toContainText("Review closed.");
+	await terminal.quit();
+});
 
 for (const action of ["Discard draft", "Retry draft"]) {
 	test(`stops picking on ${action} and keeps discarded text out of the saved draft`, async ({ page }) => {
