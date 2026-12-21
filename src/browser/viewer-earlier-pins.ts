@@ -66,6 +66,11 @@ function earlierRow(
 	comment.dir = "auto";
 	comment.textContent = row.comment;
 	item.append(comment);
+	if (row.delivery === "pending") {
+		const status = document.createElement("p");
+		status.textContent = "Delivery unconfirmed. Check the original Pi conversation before sending this text again.";
+		item.append(status);
+	}
 	if (row.kind !== "quote") {
 		return item;
 	}
@@ -188,7 +193,7 @@ export function createViewerEarlierPins(
 				if (visible && row.kind === "pin" && row.point && pages) {
 					placements.push(pages.control(item, row.annotationId, row.point));
 				}
-				if (row.sent && input.capability) {
+				if (row.delivery === "sent" && input.capability) {
 					item.append(replyControl(input.capability, row));
 				}
 				const show = original?.control(row, admit);

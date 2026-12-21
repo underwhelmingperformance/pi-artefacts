@@ -50,7 +50,13 @@ const pin = {
 };
 const placement = "4".repeat(64);
 const target = { nodeId: "5".repeat(64), position: { x: 0, y: 1 } };
-const offered = { ...pin, sent: true as const, placement, candidates: [target.nodeId], position: target.position };
+const offered = {
+	...pin,
+	delivery: "sent" as const,
+	placement,
+	candidates: [target.nodeId],
+	position: target.position,
+};
 const other = { ...pin, annotationId: annotationId("annotation_189cabd2-baf7-43c7-bc26-70b9a129b815") };
 const placed = { kind: "placed" as const, placement: "6".repeat(64), point: target };
 const restart = "Could not read checked history. Start again with Newest earlier comments.";
@@ -136,7 +142,7 @@ describe(transitionEarlier, () => {
 			undefined,
 			undefined,
 			{
-				pins: [{ ...pin, sent: true, point: target, placement: placed.placement }, other],
+				pins: [{ ...pin, delivery: "sent", point: target, placement: placed.placement }, other],
 				status: "Pin placed on this version.",
 				more: true,
 				disabled: false,
@@ -485,12 +491,15 @@ describe(decodeEarlierResult, () => {
 		{ kind: "unique", range },
 		{ kind: "confirmed", range: { ...range, exact: "New text" } },
 	])("keeps earlier document comments and a $kind passage on the same page", (match) => {
-		const pins = [document, { ...quote, placement: placed.placement, match, sent: true }];
+		const pins = [
+			{ ...document, delivery: "pending" },
+			{ ...quote, placement: placed.placement, match, delivery: "sent" },
+		];
 		expect(decodeEarlierResult({ kind: "earlier", pins, cursor }, 4)).toStrictEqual({ kind: "page", pins, cursor });
 	});
 
 	it.each([
-		{ ...pin, sent: "sent" },
+		{ ...pin, delivery: "unknown" },
 		{ ...pin, kind: undefined },
 		{ ...pin, kind: "unknown" },
 		{ ...pin, exact },

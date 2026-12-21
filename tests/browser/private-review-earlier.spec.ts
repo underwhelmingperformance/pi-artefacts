@@ -15,6 +15,7 @@ import {
 	openPreview,
 	pairPreview,
 	publishLaterPreview,
+	routeNextComment,
 } from "./private-review-fixture.ts";
 import { addElementPin, holdFrameGeometry, launchPi, smoke, submitComment } from "./private-review-form-fixture.ts";
 
@@ -59,6 +60,40 @@ test("reads a reply to a sent question from the next version", smoke, async ({ p
 	await latest.keyboard.press("Escape");
 	await expect(replies).toBeFocused();
 	await closeReview(latest);
+	await terminal.quit();
+});
+
+test("warns about unconfirmed delivery in earlier comments without offering to send or read replies", async ({
+	page,
+}) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-delivery-"));
+	await using terminal = launchPi("regular", scratch.path, "earlier-pins");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await publishLaterPreview(terminal, 2);
+	await openPreview(page, terminal);
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const comment = "Has the timetable changed?";
+	const pin = {
+		kind: "document",
+		annotationId: "annotation_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		placement: "a".repeat(64),
+		version: 1,
+		comment,
+	};
+	await routeNextComment(page, "earlier", (route) =>
+		route.fulfill({ json: { kind: "earlier", pins: [{ ...pin, delivery: "pending" }] } }),
+	);
+	const earlier = page.locator("#earlier-pins");
+	await earlier.getByText("Earlier comments", { exact: true }).click();
+	const item = earlier.getByRole("listitem").filter({ hasText: comment });
+	await expect(item).toContainText(
+		"Delivery unconfirmed. Check the original Pi conversation before sending this text again.",
+	);
+	await expect(item.getByRole("button", { includeHidden: true })).toHaveText(["View original"]);
+	await expect(item.getByRole("button", { name: "View original" })).toBeEnabled();
+	await expect(item.getByRole("checkbox")).toHaveCount(0);
+	await closeReview(page);
 	await terminal.quit();
 });
 

@@ -1206,7 +1206,7 @@ class PairedViewerComments {
 
 	#earlierSummary(pin: EarlierAnnotation, offer: boolean, quotes: QuoteMatcher): EarlierCommentSummary {
 		const { annotationId, comment, version, match } = pin;
-		const row = { annotationId, comment, version, ...(pin.sentBatchId ? { sent: true as const } : {}) };
+		const row = { annotationId, comment, version, ...(pin.feedback ? { delivery: pin.feedback.status } : {}) };
 		if (match.kind === "document" || match.kind === "quote") {
 			const original = (matches?: AmbiguousQuote) => (offer ? { placement: this.#offerPlacement(pin, matches) } : {});
 			if (match.kind === "document") {
@@ -1358,7 +1358,7 @@ class PairedViewerComments {
 						)
 						.then((delivered) => {
 							if (delivered && !authority.signal.aborted) {
-								this.#earlierThreads = items.filter((item) => item.sentBatchId !== undefined);
+								this.#earlierThreads = items.filter((item) => item.feedback?.status === "sent");
 							}
 							return delivered;
 						});
@@ -1561,9 +1561,9 @@ class PairedViewerComments {
 		}
 
 		if (input.action === "replies") {
-			const feedback = page.annotations.get(input.annotationId);
 			const earlier = this.#earlierThreads.find((item) => item.annotationId === input.annotationId);
-			const batchId = earlier?.sentBatchId ?? (feedback?.status === "sent" ? feedback.batchId : undefined);
+			const feedback = earlier?.feedback ?? page.annotations.get(input.annotationId);
+			const batchId = feedback?.status === "sent" ? feedback.batchId : undefined;
 			if (!batchId) {
 				await exchange.respond(stale, authority.signal);
 				return;

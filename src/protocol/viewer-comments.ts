@@ -7,7 +7,7 @@ export const commentPageSize = 10;
 
 interface EarlierComment {
 	readonly annotationId: AnnotationId;
-	readonly sent?: true;
+	readonly delivery?: "pending" | "sent";
 	readonly comment: string;
 	readonly version: number;
 }

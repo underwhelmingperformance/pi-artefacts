@@ -301,13 +301,13 @@ function applyPlacement(state: EarlierState, event: PlacementEvent, context: Ear
 		return { state: idle({ kind: "paged", status, batch: { ...batch, pins } }) };
 	}
 	if (event.kind === "placement" && result.kind === "placed") {
-		const { kind, annotationId, version, comment, sent } = event.pin;
+		const { kind, annotationId, version, comment, delivery } = event.pin;
 		const updated = {
 			kind,
 			annotationId,
 			version,
 			comment,
-			...(sent ? { sent } : {}),
+			...(delivery ? { delivery } : {}),
 			placement: result.placement,
 			point: result.point,
 		};

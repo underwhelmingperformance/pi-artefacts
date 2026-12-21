@@ -45,6 +45,16 @@ function observeMovedConversation(recheck: () => void) {
 	return (): Promise<FeedbackObservation> => Promise.resolve({ kind: "moved", recheck });
 }
 
+function observeMissingFeedback(): Promise<FeedbackObservation> {
+	return Promise.resolve({
+		kind: "absent",
+		recheck: requireCurrent,
+		send: (validate) => {
+			validate();
+		},
+	});
+}
+
 async function reviewLocks(root: StoreRoot) {
 	const locks = await readdir(root.paths.locks);
 	return locks.filter((entry) => entry.startsWith("review-"));
@@ -968,7 +978,7 @@ describe(DocumentAnnotations, () => {
 		});
 	});
 
-	it("keeps original passages and whole-document comments in earlier versions", async () => {
+	it("distinguishes unconfirmed delivery from private comments after a revision", async () => {
 		await withReferenceStore(async (root) => {
 			const { version } = await seedReferenceVersion(root, "😀 café\n🌍 !");
 			const origin = new DocumentAnnotations(root, annotationSelection(version.ref));
@@ -983,6 +993,15 @@ describe(DocumentAnnotations, () => {
 				userComment: "A passage",
 				quote,
 			});
+			const batch = parseIdentifier("batch", "batch_11111111-1111-4111-8111-111111111111");
+			assert.ok(batch.ok);
+			const batchId = batch.value;
+			const send = { action: "send", batchId, expectedRevision: 2, annotationIds: [second.annotationId] };
+			const result = await root.run((scope) =>
+				origin.feedback(send, bindingAuthority(root, scope), observeMissingFeedback),
+			);
+			expect(result).toStrictEqual({ status: "pending" });
+
 			const { version: revised } = await seedReferenceVersion(root, "Revised");
 			const reader = new DocumentAnnotations(root, annotationSelection(revised.ref));
 			await readPage(root, reader, {});
@@ -997,6 +1016,7 @@ describe(DocumentAnnotations, () => {
 						...scope,
 						annotationId: second.annotationId,
 						comment: "A passage",
+						feedback: { batchId, status: "pending" },
 						match: { kind: "quote", anchor: quote },
 					},
 					{ ...scope, annotationId: first.annotationId, comment: "Whole page", match: { kind: "document" } },

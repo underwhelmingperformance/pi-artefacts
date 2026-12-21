@@ -679,9 +679,9 @@ describe("viewer feedback", () => {
 			match: { kind: row.kind },
 			resolvedAgainst: { artefactId: binding.artefactId, version: 2 },
 			bindingGeneration: binding.generation,
-			sentBatchId: sent.batchId,
+			feedback: sent,
 		} as const;
-		let items = [prior];
+		let items = [prior, { ...prior, annotationId: reserved, feedback: pending }];
 		const review = fixture(deliver, undefined, [], {}, (_input, authority, _targets, present) => {
 			authority.requireCurrent();
 			const page = { items };
@@ -699,17 +699,26 @@ describe("viewer feedback", () => {
 			const lost = await review.post(thread);
 			const shown = await review.post(earlier);
 			const result = await review.post(thread);
+			const unconfirmed = await review.post({ ...thread, annotationId: reserved });
 			items = [];
 			await review.post(earlier);
 			expect({
 				lost,
+				unconfirmed,
 				shown,
 				result,
 				replaced: await review.post(thread),
 				requests: review.replies.mock.calls.map(([source]) => source),
 			}).toStrictEqual({
 				lost: stale,
-				shown: { kind: "earlier", pins: [{ ...row, sent: true }] },
+				unconfirmed: stale,
+				shown: {
+					kind: "earlier",
+					pins: [
+						{ ...row, delivery: "sent" },
+						{ ...row, annotationId: reserved, delivery: "pending" },
+					],
+				},
 				result: { kind: "replies", comments: [receipt.text] },
 				replaced: stale,
 				requests: [prior],

@@ -198,9 +198,18 @@ type EarlierMatch =
 	| { readonly kind: "document" }
 	| { readonly kind: "quote"; readonly anchor: OriginalQuoteAnchor; readonly confirmed?: QuoteRange };
 
+interface AnnotationFeedback {
+	readonly batchId: BatchId;
+	readonly status: "pending" | "sent";
+}
+
+function annotationFeedback(record: { readonly batchId: BatchId; readonly entryId?: string }): AnnotationFeedback {
+	return { batchId: record.batchId, status: record.entryId === undefined ? "pending" : "sent" };
+}
+
 export interface EarlierAnnotation extends Omit<PinPlacement, "match"> {
 	readonly match: EarlierMatch;
-	readonly sentBatchId?: BatchId;
+	readonly feedback?: AnnotationFeedback;
 	readonly comment: string;
 	readonly version: number;
 }
@@ -243,7 +252,7 @@ const earlierVersionLimit = 8;
 const earlierCommentLimit = 10;
 
 type DocumentAnnotation = AnnotationSnapshot & {
-	readonly feedback?: { readonly batchId: BatchId; readonly status: "pending" | "sent" };
+	readonly feedback?: AnnotationFeedback;
 } & (
 		| { readonly kind: "document"; readonly pin?: never; readonly quote?: never }
 		| { readonly kind: "pin"; readonly pin: OriginalPinAnchor; readonly quote?: never }
@@ -338,15 +347,7 @@ export class DocumentAnnotations {
 			continuation: requested,
 		});
 		const items = page.items.map(({ annotation: saved, anchor, feedback }): DocumentAnnotation => {
-			const annotation = feedback
-				? {
-						...saved,
-						feedback: {
-							batchId: feedback.batchId,
-							status: feedback.entryId === undefined ? ("pending" as const) : ("sent" as const),
-						},
-					}
-				: saved;
+			const annotation = feedback ? { ...saved, feedback: annotationFeedback(feedback) } : saved;
 			if (!sameReference(annotation.ref, ref)) {
 				throw new ReviewConflictError("authority");
 			}
@@ -670,7 +671,7 @@ export class DocumentAnnotations {
 					bindingGeneration: this.#selection.generation,
 					comment: annotation.userComment,
 					version: ref.version,
-					...(feedback?.entryId === undefined ? {} : { sentBatchId: feedback.batchId }),
+					...(feedback ? { feedback: annotationFeedback(feedback) } : {}),
 				};
 				switch (anchor.kind) {
 					case "document": {
@@ -816,7 +817,7 @@ export class DocumentAnnotations {
 			return { id: source, ref };
 		}
 		const { annotation } = this.#issuedAnnotation(source);
-		if (!annotation.sentBatchId) {
+		if (annotation.feedback?.status !== "sent") {
 			throw new ReviewConflictError("authority");
 		}
 		return { id: annotation.annotationId, ref: { artefactId: ref.artefactId, version: annotation.version } };

@@ -145,11 +145,11 @@ function decodeRow(value: unknown, openingVersion: number, accept?: AcceptPoint)
 	if (!record(value)) {
 		return undefined;
 	}
-	const { kind, annotationId, version, comment, placement, exact, sent } = value;
+	const { kind, annotationId, version, comment, placement, exact, delivery } = value;
 	const id = parseIdentifier("annotation", annotationId);
 	if (
 		!id.ok ||
-		(sent !== undefined && sent !== true) ||
+		(delivery !== undefined && delivery !== "sent" && delivery !== "pending") ||
 		typeof version !== "number" ||
 		!Number.isSafeInteger(version) ||
 		version < 1 ||
@@ -162,14 +162,14 @@ function decodeRow(value: unknown, openingVersion: number, accept?: AcceptPoint)
 	) {
 		return undefined;
 	}
-	const summary = {
+	const summary: Omit<EarlierComment, "kind"> = {
 		annotationId: id.value,
 		version,
 		comment,
 		...(placement === undefined ? {} : { placement }),
-		...(sent ? { sent: true as const } : {}),
+		...(delivery ? { delivery } : {}),
 	};
-	const fields = Object.keys(value).length - (placement === undefined ? 0 : 1) - (sent ? 1 : 0);
+	const fields = Object.keys(value).length - (placement === undefined ? 0 : 1) - (delivery ? 1 : 0);
 	if (kind === "document" && fields === 4) {
 		return { ...summary, kind };
 	}
