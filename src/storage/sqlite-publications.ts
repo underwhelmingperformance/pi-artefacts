@@ -48,6 +48,7 @@ import {
 	copyAttachmentOwner,
 	CopyAttachmentConflictError,
 	decodeCopyAttachmentRecord,
+	DraftAlreadyPublishedError,
 } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
 import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
@@ -1332,6 +1333,13 @@ export class SqlitePublications {
 		const key = this.#key(record.operation);
 		if (this.#reviews.hasReply(key)) {
 			throw operationConflict(record);
+		}
+		if (
+			record.kind === "attach" &&
+			"source" in record.request &&
+			this.head(record.request.source.birthOwner.artefactId)
+		) {
+			throw new DraftAlreadyPublishedError();
 		}
 		if (record.kind === "publish" || record.kind === "checkout") {
 			this.#requireSource(record.kind === "publish" ? record.binding : record.expectedBinding);

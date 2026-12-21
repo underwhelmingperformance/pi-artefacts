@@ -12,8 +12,8 @@ features. Each milestone can include several independently testable commits.
 2. **Pi and verification** (complete). The extension uses Pi 1.10.0. Tests cover navigation, cancellation, permission
    prompts and tool discovery. The commit hook checks the staged files in a temporary checkout and selects local tests.
    The installed package has a separate test. The verification baseline below includes startup and publication timings.
-3. **Domain boundaries and host lifecycle** (fork behaviour unresolved). The public extension API has been removed.
-   Effect manages static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch
+3. **Domain boundaries and host lifecycle** (copying later edits remains open). The public extension API has been
+   removed. Effect manages static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch
    selection now distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input
    schemas, describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi
    records operations and recovers branch associations in separate modules. PiAppData owns application data grants and
@@ -86,9 +86,9 @@ entire session tree.
 Forks at a published version start from the selected version and leave later edits in the original session. The
 architecture also calls for a way to copy unpublished changes.
 
-Forking from before the first publication copies the current draft. A test in two disposable Pi sessions published a
-draft, edited the file again and forked from before publication. Both a live fork and a fork opened at startup received
-the later edits. The extension needs a rule for which edits a historical fork may copy.
+An unpublished artefact has no snapshot at each conversation entry. A fork copies its current draft only while the
+artefact remains unpublished. If the original has since been published, Pi warns the user and skips that draft. Recovery
+can still use a copy that the fork saved before publication.
 
 ## Verification baseline
 

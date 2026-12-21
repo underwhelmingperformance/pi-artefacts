@@ -52,6 +52,13 @@ export interface CopyAttachmentRecord extends CopyAttachmentInput {
 	readonly capture?: CaptureInventory;
 }
 
+export class DraftAlreadyPublishedError extends Error {
+	override readonly name = "DraftAlreadyPublishedError";
+	constructor(options?: Readonly<ErrorOptions>) {
+		super("The source artefact already has a published version", options);
+	}
+}
+
 export class CopyAttachmentConflictError extends Error {
 	override readonly name = "CopyAttachmentConflictError";
 	readonly kind: "operation" | "origin";

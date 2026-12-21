@@ -7,7 +7,11 @@ import { AppDataConflictError } from "../domain/app-data.ts";
 import { BindingCheckoutConflictError, decodeBindingCheckoutRecord } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError, decodeBindingCreateRecord } from "../domain/binding-create.ts";
 import { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
-import { CopyAttachmentConflictError, decodeCopyAttachmentRecord } from "../domain/copy-attachment.ts";
+import {
+	CopyAttachmentConflictError,
+	decodeCopyAttachmentRecord,
+	DraftAlreadyPublishedError,
+} from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
 import type { FileInputLimits } from "../domain/owned-files.ts";
@@ -171,6 +175,9 @@ function failure(reply: DatabaseFailure, path: string): Error {
 		}
 		case "copy-origin": {
 			return new CopyAttachmentConflictError("origin", { cause: error });
+		}
+		case "draft-already-published": {
+			return new DraftAlreadyPublishedError({ cause: error });
 		}
 		case "checkout-operation": {
 			return new BindingCheckoutConflictError("operation", { cause: error });

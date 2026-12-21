@@ -407,6 +407,74 @@ function assertGalleryToolResult(
 	expect(url === undefined || !JSON.stringify({ result, entries }).includes(url)).toBe(true);
 }
 
+function noDesktopLaunch(): DesktopHandoffDependencies {
+	return {
+		platform: "linux",
+		nodeExecutable: "/host/bin/node",
+		bootstrapPath: () => "/package/dist/node/pi/desktop-url-exec.js",
+		childProcessDebugEnabled: () => false,
+		environment: () => ({}),
+		realpath: (path) => Promise.resolve(path),
+		isDirectory: () => Promise.resolve(false),
+		isExecutableFile: () => Promise.resolve(false),
+		spawn: () => assert.fail("Unexpected viewer launch"),
+	};
+}
+
+async function historicalFork(mode: "tui" | "json" | "rpc") {
+	const diagnostics: string[] = [];
+	const host = await nativeHost({
+		mode: "json",
+		persistent: true,
+		register: (pi, _lifecycle, paths) =>
+			createStandaloneArtefacts(noDesktopLaunch(), () => paths.agentDir, {
+				writeDiagnostic: (message) => {
+					diagnostics.push(message);
+				},
+			})(pi),
+	});
+	const manager = host.runtime.session.sessionManager;
+	manager.appendMessage({ role: "user", content: "Create a draft", timestamp: 0 });
+	const client = host.active().connect("artefact-tool");
+	const drafts = await pMap(
+		["Map", "Chart"],
+		(title) =>
+			client.create({ format: "html", title, description: "", feedback: "pi" }, { operationId: newOperationId() }),
+		{ concurrency: 1 },
+	);
+	const leaf = manager.getLeafId();
+	assert.ok(leaf !== null);
+	await pMap(drafts, ({ binding }) => publishGalleryDispatch(client, binding, "First publication"), { concurrency: 1 });
+	const notices: Awaited<ReturnType<typeof observeTui>> = [];
+	const widgets: (readonly string[] | undefined)[] = [];
+	if (mode !== "json") {
+		host.runtime.setRebindSession(async (session) => {
+			await session.bindExtensions({
+				mode,
+				uiContext: {
+					...session.extensionRunner.getUIContext(),
+					notify: (message, type) => {
+						notices.push({ message, type });
+					},
+					setWidget: (_key, content) => {
+						assert.ok(typeof content !== "function");
+						widgets.push(content);
+					},
+				},
+			});
+		});
+	}
+	const published = manager.getLeafId();
+	assert.ok(published !== null);
+	await host.runtime.fork(published, { position: "at" });
+	const { session } = host.runtime;
+	const destination = session.sessionManager.getLeafId();
+	assert.ok(destination !== null);
+	await session.navigateTree(leaf);
+	await session.navigateTree(destination);
+	return { diagnostics, notices, widgets, errors: host.errors };
+}
+
 function controlledReferenceLocks() {
 	const native = new KernelLocks();
 	let failNext = false;
@@ -1545,32 +1613,32 @@ describe("native Pi authoring", () => {
 		unsubscribe();
 	});
 
+	const forkWarning =
+		"One or more artefacts were published after this point. Their drafts stayed in the original session. Fork after publication to edit a saved version.";
+
+	it.each([
+		{ mode: "tui", diagnostics: [], notices: [], widgets: [[forkWarning], undefined] },
+		{ mode: "rpc", diagnostics: [], notices: [{ message: forkWarning, type: "warning" }], widgets: [] },
+		{ mode: "json", diagnostics: [forkWarning], notices: [], widgets: [] },
+	] as const)(
+		"explains a missing draft when navigating to an earlier branch in $mode mode",
+		async ({ mode, diagnostics, notices, widgets }) => {
+			await expect(historicalFork(mode)).resolves.toStrictEqual({ diagnostics, notices, widgets, errors: [] });
+		},
+	);
+
 	it("reports a failed startup pin check without disclosing the store path", async () => {
 		const { locks, failNextAcquisition } = controlledReferenceLocks();
 		const diagnostics: string[] = [];
 		const host = await nativeHost({
 			mode: "json",
 			register: (pi, _lifecycle, paths) =>
-				createStandaloneArtefacts(
-					{
-						platform: "linux",
-						nodeExecutable: "/host/bin/node",
-						bootstrapPath: () => "/package/dist/node/pi/desktop-url-exec.js",
-						childProcessDebugEnabled: () => false,
-						environment: () => ({}),
-						realpath: (path) => Promise.resolve(path),
-						isDirectory: () => Promise.resolve(false),
-						isExecutableFile: () => Promise.resolve(false),
-						spawn: () => assert.fail("Unexpected viewer launch"),
+				createStandaloneArtefacts(noDesktopLaunch(), () => paths.agentDir, {
+					storeOptions: { locks },
+					writeDiagnostic: (message) => {
+						diagnostics.push(message);
 					},
-					() => paths.agentDir,
-					{
-						storeOptions: { locks },
-						writeDiagnostic: (message) => {
-							diagnostics.push(message);
-						},
-					},
-				)(pi),
+				})(pi),
 		});
 		const { client, version } = await publishForInspection(host);
 		await client.open({ viewer: "static", target: { kind: "version", ref: version.ref } });

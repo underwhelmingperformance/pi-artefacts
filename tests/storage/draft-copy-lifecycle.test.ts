@@ -4,17 +4,24 @@ import { runInNewContext } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
-import { CopyAttachmentConflictError, ownDraftCopyAttachment } from "../../src/domain/copy-attachment.ts";
+import type { CommittedBinding } from "../../src/domain/binding-create.ts";
+import {
+	CopyAttachmentConflictError,
+	DraftAlreadyPublishedError,
+	ownDraftCopyAttachment,
+} from "../../src/domain/copy-attachment.ts";
 import { DraftSourceChangedError } from "../../src/domain/draft.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { errorCause } from "../../src/storage/errors.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
+import { Publications } from "../../src/storage/publications.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { interruptAttachment, observeAttachments, replaceAttachment } from "./attachment-evidence.ts";
 import { draftCopyGate, draftCopyRecord, draftCopySource } from "./draft-copy-fixtures.ts";
+import { publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 function nativeFailure(kind: "foreign" | "poisoned" | "revoked"): Error {
@@ -64,6 +71,24 @@ function sourceReadBarrier(directory: string, entered: () => void, release: Prom
 	};
 }
 
+function publishSource(root: StoreRoot, original: CommittedBinding) {
+	const input = publicationInput();
+	const gate = new PublicationProtocol();
+	gate.binding = original.binding;
+	const { id, generation } = original.binding;
+	return root.run((scope) =>
+		new Publications(root, gate).publish(
+			{
+				...input,
+				origin: { ...input.origin, bindingId: id, bindingGeneration: generation },
+				request: { ...input.request, bindingId: id, expectedBindingGeneration: generation },
+				initialArtefact: original.initialArtefact,
+			},
+			scope,
+		),
+	);
+}
+
 function changingSource(entry: string) {
 	let changed = false;
 	return {
@@ -93,6 +118,87 @@ function failingFinalGate(failure: Readonly<Error>) {
 }
 
 describe("unpublished COPY lifetime and lock handoff", () => {
+	it("skips a published source before reserving a copy or reading its draft", async () => {
+		await withReferenceStore(async (root) => {
+			const { input, original } = await draftCopySource(root);
+			await publishSource(root, original);
+			await writeFile(join(original.binding.draft.directory, "index.html"), "Private edit");
+			let reads = 0;
+			const sourceIo = {
+				...nodeDraftSourceIo,
+				openRead: (path: string) => {
+					reads += 1;
+					return nodeDraftSourceIo.openRead(path);
+				},
+			};
+			const copies = new CopyAttachments(root, draftCopyGate(), { drafts: { sourceIo } });
+			await expect(root.run((scope) => copies.attachDraft(input, scope))).rejects.toBeInstanceOf(
+				DraftAlreadyPublishedError,
+			);
+			const { operation } = ownDraftCopyAttachment(input, root.identity.storageId);
+			const record = await root.run((scope) => root.publications(scope).read(operation));
+			expect({ reads, record }).toStrictEqual({ reads: 0, record: undefined });
+		});
+	});
+
+	it("discards a collection if the source publishes during the read", async () => {
+		await withReferenceStore(async (root) => {
+			const { input, original } = await draftCopySource(root);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const sourceIo = sourceReadBarrier(original.binding.draft.directory, entered.resolve, release.promise, () => {});
+			const copies = new CopyAttachments(root, draftCopyGate(), { drafts: { sourceIo } });
+			const copy = () => root.run((scope) => copies.attachDraft(input, scope));
+			const pending = copy();
+			try {
+				await Promise.race([entered.promise, pending]);
+				await publishSource(root, original);
+			} finally {
+				release.resolve();
+				await Promise.allSettled([pending]);
+			}
+			await expect(pending).rejects.toBeInstanceOf(DraftAlreadyPublishedError);
+			await expect(copy()).rejects.toBeInstanceOf(DraftAlreadyPublishedError);
+			const record = await draftCopyRecord(root, input);
+			expect({ state: record.state, capture: record.capture, drafts: await readdir(root.paths.drafts) }).toStrictEqual({
+				state: "reserved",
+				capture: undefined,
+				drafts: [original.binding.draft.id],
+			});
+			await expect(readdir(root.operationPaths(record.operation).capture)).rejects.toMatchObject({ code: "ENOENT" });
+		});
+	});
+
+	it.each(["beforeCapture", "beforeCommit"] as const)(
+		"reuses the seal after interruption at %s and publication of the source",
+		async (stage) => {
+			await withReferenceStore(async (root) => {
+				const { input, original } = await draftCopySource(root);
+				const copies = new CopyAttachments(root, draftCopyGate());
+				const copy = () => root.run((scope) => copies.attachDraft(input, scope));
+				const interrupted = interruptAttachment(root, stage);
+				await expect(copy()).rejects.toBe(interrupted);
+				const record = await draftCopyRecord(root, input);
+				await publishSource(root, original);
+				await writeFile(join(original.binding.draft.directory, "index.html"), "Private edit");
+				await expect(copy()).resolves.toStrictEqual(record.result);
+				await expect(readFile(join(record.result.binding.draft.directory, "index.html"), "utf8")).resolves.toBe(
+					"<!doctype html><title>Dirty entry</title><p>Unpublished edits</p>",
+				);
+			});
+		},
+	);
+
+	it("returns a committed copy after publication of the source", async () => {
+		await withReferenceStore(async (root) => {
+			const { input, original } = await draftCopySource(root);
+			const copies = new CopyAttachments(root, draftCopyGate());
+			const copied = await root.run((scope) => copies.attachDraft(input, scope));
+			await publishSource(root, original);
+			await expect(root.run((scope) => copies.attachDraft(input, scope))).resolves.toStrictEqual(copied);
+		});
+	});
+
 	it("does not capture or create per-operation inodes before successful reservation", async () => {
 		await withReferenceStore(async (root) => {
 			const { input } = await draftCopySource(root);

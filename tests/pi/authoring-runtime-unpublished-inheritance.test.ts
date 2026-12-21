@@ -8,13 +8,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import type { BindingSnapshot } from "../../src/api/types.ts";
-import { decodeCopyAttachmentRecord } from "../../src/domain/copy-attachment.ts";
+import { decodeCopyAttachmentRecord, DraftAlreadyPublishedError } from "../../src/domain/copy-attachment.ts";
 import { DraftSourceChangedError } from "../../src/domain/draft.ts";
 import type { PiAuthoringComposition } from "../../src/pi/authoring-runtime.ts";
 import { UNPUBLISHED_INHERITANCE_CONSUMER } from "../../src/pi/binding-inheritance.ts";
+import { AuthoringService } from "../../src/service/authoring-service.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { CaptureEvidenceError } from "../../src/storage/sealed-captures.ts";
 import type { StoreRoot } from "../../src/storage/store-root.ts";
+import { loadFixtureLibraries } from "../service/fixture-libraries.ts";
 import { attachmentEvidence } from "../storage/attachment-evidence.ts";
 import { attachmentSource } from "../storage/reference-attachment-fixtures.ts";
 import { authoringRuntimeFixture, withAttachmentHooks } from "./authoring-runtime-fixture.ts";
@@ -51,6 +53,32 @@ async function sourceFixture(options: Parameters<typeof authoringRuntimeFixture>
 	const path = manager.getSessionFile();
 	assert.ok(path !== undefined);
 	return { host, root, created, label, leaf, path };
+}
+
+async function historicalFork(mode: string, composition: PiAuthoringComposition = {}) {
+	const source = await sourceFixture({ composition });
+	const { binding } = source.created;
+	assert.ok(binding.draft);
+	await source.host
+		.active()
+		.connect("companion")
+		.publish(
+			{
+				bindingId: binding.id,
+				expectedBindingGeneration: binding.generation,
+				versionDescription: "First publication",
+				source: { kind: "draft", draftId: binding.draft.id },
+			},
+			{ operationId: newOperationId() },
+		);
+	const entry = join(binding.draft.directory, "index.html");
+	await writeFile(entry, "Private edits after publication");
+
+	const original = observePass(source.host);
+	await vi.advanceTimersByTimeAsync(0);
+	await expect(original).resolves.toBe(false);
+	const destination = await destinationFor(mode, source);
+	return { destination, entry };
 }
 
 async function inherited(host: ReadonlyDeep<Fixture>, original: ReadonlyDeep<BindingSnapshot>) {
@@ -253,6 +281,75 @@ describe("live Pi unpublished-binding inheritance", () => {
 			});
 		},
 	);
+
+	it.each(["live fork", "startup fork"])(
+		"leaves later edits in the source when a %s predates the first publication",
+		async (mode) => {
+			const { destination, entry } = await historicalFork(mode);
+			const copies = vi.spyOn(destination.service(), "attachDraft");
+			const pass = observePass(destination);
+			await vi.advanceTimersByTimeAsync(0);
+			await expect(pass).resolves.toBe(false);
+			const recovery = destination.active().connect(UNPUBLISHED_INHERITANCE_CONSUMER);
+			expect({
+				bindings: await clientBindings(destination),
+				operations: await recovery.operations(),
+				source: await readFile(entry, "utf8"),
+				errors: destination.errors,
+				diagnostics: destination.diagnostics,
+				copies: copies.mock.calls,
+				timers: vi.getTimerCount(),
+			}).toStrictEqual({
+				bindings: [],
+				operations: [],
+				source: "Private edits after publication",
+				errors: [],
+				diagnostics: [new DraftAlreadyPublishedError()],
+				copies: [],
+				timers: 0,
+			});
+		},
+	);
+
+	it("discards a delayed draft warning after leaving the fork point", async () => {
+		const failure = new Error("Defer the first copy");
+		const { destination } = await historicalFork("live fork", {
+			createService: (root, options) => {
+				const service = new AuthoringService(root, { loadLibraries: loadFixtureLibraries, ...options });
+				vi.spyOn(service, "attachDraft").mockRejectedValueOnce(failure);
+				return service;
+			},
+		});
+		const { session } = destination.runtime;
+		const [start] = session.sessionManager.getBranch();
+		assert.ok(start);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		releases.push(() => {
+			release.resolve();
+		});
+		const service = destination.service();
+		const attach = service.attachDraft.bind(service);
+		vi.spyOn(service, "attachDraft").mockImplementationOnce(async (...args) => {
+			try {
+				return await attach(...args);
+			} catch (error) {
+				entered.resolve();
+				await release.promise;
+				throw error;
+			}
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		await entered.promise;
+		await session.navigateTree(start.id);
+		const next = observeRetryDelay();
+		release.resolve();
+		await expect(next).resolves.toBe(0);
+		expect({ bindings: await clientBindings(destination), diagnostics: destination.diagnostics }).toStrictEqual({
+			bindings: [],
+			diagnostics: [failure],
+		});
+	});
 
 	it("adopts published and unpublished sources once across reload and multiple generations", async () => {
 		const { host, root, created } = await sourceFixture();

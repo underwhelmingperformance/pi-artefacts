@@ -573,6 +573,15 @@ Removal keeps the working draft, version history, shared libraries and publicati
 run `/artefacts cleanup publications` again in the same session and choose **Resume removal** for the approved attempt.
 The original size includes any files already removed.
 
+## Fork a session
+
+If the original artefact has never been published, a fork gets an independent copy of the current working draft. Pi does
+not save a snapshot of the files at each conversation entry.
+
+If the artefact has been published, fork at a point where the desired version was selected. The new session starts with
+that version. Later edits stay in the original session. If you fork from before the first publication, Pi warns you and
+leaves that artefact out of the fork. Reopening a fork keeps any draft that Pi already copied.
+
 ## Remove temporary draft copies
 
 When Pi inherits an unpublished draft, it saves a temporary copy of the files to create an independent working draft.

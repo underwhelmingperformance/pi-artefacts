@@ -4,12 +4,14 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import type { ArtefactId } from "../api/types.ts";
 import type { CommittedBinding } from "../domain/binding-create.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import {
 	copyAttachmentOwner,
 	CopyAttachmentConflictError,
 	decodeCopyAttachmentRecord,
+	DraftAlreadyPublishedError,
 	ownCopyAttachment,
 	ownDraftCopyAttachment,
 } from "../domain/copy-attachment.ts";
@@ -324,6 +326,12 @@ export class CopyAttachments {
 		});
 	}
 
+	async #requireUnpublished(artefactId: ArtefactId, scope: LockScope): Promise<void> {
+		if (await this.#root.publications(scope).head(artefactId)) {
+			throw new DraftAlreadyPublishedError();
+		}
+	}
+
 	async #captureDraft(
 		record: CopyAttachmentRecord,
 		scope: LockScope,
@@ -333,20 +341,22 @@ export class CopyAttachments {
 		if (!("source" in record.request)) {
 			throw operationConflict();
 		}
+		const { source } = record.request;
 		const captures = new SealedCaptures(this.#root, this.#root.fileLimits);
 		const inspected = await captures.inspect(record.operation, scope);
 		const capture = inspected.ok
 			? inspected.capture
 			: await Promise.try(async () => {
-					if (!fresh || record.capture || !missingCapture(inspected.error)) {
+					if (record.capture || !missingCapture(inspected.error)) {
 						throw inspected.error;
 					}
-					if (!("source" in record.request)) {
-						throw operationConflict();
+					await this.#requireUnpublished(source.birthOwner.artefactId, scope);
+					if (!fresh) {
+						throw inspected.error;
 					}
-					const { source } = record.request;
 					const drafts = new Drafts(this.#root, this.#options.drafts);
 					const files = await drafts.collect({ id: source.id, owner: source.birthOwner }, scope, source.format);
+					await this.#requireUnpublished(source.birthOwner.artefactId, scope);
 					return captures.create(record.operation, files, scope);
 				});
 		const info = sealedCaptureInfo(capture);

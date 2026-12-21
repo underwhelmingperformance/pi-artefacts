@@ -7,7 +7,7 @@ import { AppDataConflictError } from "../domain/app-data.ts";
 import { BindingCheckoutConflictError } from "../domain/binding-checkout.ts";
 import { BindingCreateConflictError } from "../domain/binding-create.ts";
 import { CaptureCleanupConflictError } from "../domain/capture-cleanup.ts";
-import { CopyAttachmentConflictError } from "../domain/copy-attachment.ts";
+import { CopyAttachmentConflictError, DraftAlreadyPublishedError } from "../domain/copy-attachment.ts";
 import { InputLimitError, InputValidationError } from "../domain/input-errors.ts";
 import { PublicationConflictError } from "../domain/publication.ts";
 import { ReferenceAttachmentConflictError } from "../domain/reference-attachment.ts";
@@ -219,6 +219,9 @@ function failed(error: Readonly<Error>): DatabaseFailure {
 	}
 	if (error instanceof CopyAttachmentConflictError) {
 		return { status: "failed", kind: `copy-${error.kind}`, error };
+	}
+	if (error instanceof DraftAlreadyPublishedError) {
+		return { status: "failed", kind: "draft-already-published", error };
 	}
 	if (error instanceof PublicationConflictError) {
 		return { status: "failed", kind: error.kind, error };

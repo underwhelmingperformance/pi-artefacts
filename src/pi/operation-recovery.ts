@@ -1,6 +1,7 @@
 import pMap from "p-map";
 
 import type { CreateOrigin } from "../domain/binding-create.ts";
+import { DraftAlreadyPublishedError } from "../domain/copy-attachment.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { AuthoringAdmissionError } from "../service/authoring-service.ts";
 import type { AuthoringContext, AuthoringService } from "../service/authoring-service.ts";
@@ -46,6 +47,7 @@ interface RecoveryHost {
 export class PiOperationRecovery {
 	readonly #host: RecoveryHost;
 	readonly #scheduler: RecoveryScheduler;
+	readonly #skippedDrafts = new Set<OperationKey["operationId"]>();
 
 	constructor(host: RecoveryHost) {
 		this.#host = host;
@@ -69,6 +71,7 @@ export class PiOperationRecovery {
 	}
 
 	async restore(branch: PiRegistryBranch, revision: number): Promise<void> {
+		this.#skippedDrafts.clear();
 		const selected = await this.#project(branch, revision);
 		try {
 			if (selected !== undefined) {
@@ -104,6 +107,9 @@ export class PiOperationRecovery {
 					return false;
 				}
 				const operation = inheritanceOperation(root.identity.storageId, branch.sessionId, source);
+				if (this.#skippedDrafts.has(operation.operationId)) {
+					return false;
+				}
 				const signal = AbortSignal.any([this.#host.lifetime, this.#host.clientSignal()]);
 				const context = this.#host.context(inheritanceConsumer(source), signal, branch);
 				let { origin } = context;
@@ -143,11 +149,22 @@ export class PiOperationRecovery {
 							));
 					return false;
 				} catch (error) {
-					if (
-						context.signal.aborted ||
-						revision !== this.#host.selection.revision ||
-						!branchExtends(branch, this.#host.branch())
-					) {
+					const current =
+						!context.signal.aborted &&
+						revision === this.#host.selection.revision &&
+						branchExtends(branch, this.#host.branch());
+					if (error instanceof DraftAlreadyPublishedError) {
+						if (!current || this.#host.transitioning()) {
+							return false;
+						}
+						const first = this.#skippedDrafts.size === 0;
+						this.#skippedDrafts.add(operation.operationId);
+						if (first) {
+							void this.#host.diagnose(error);
+						}
+						return false;
+					}
+					if (!current) {
 						throw errorCause(error);
 					}
 					void this.#host.diagnose(errorCause(error));

@@ -149,6 +149,7 @@ export type DatabaseFailure =
 				| "reference-origin"
 				| "copy-operation"
 				| "copy-origin"
+				| "draft-already-published"
 				| "cursor"
 				| "publication-cursor"
 				| "input"

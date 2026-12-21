@@ -7,6 +7,7 @@ import { debuglog } from "node:util";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { DraftAlreadyPublishedError } from "./domain/copy-attachment.ts";
 import {
 	DesktopHandoffError,
 	handoffDesktopUrl,
@@ -38,8 +39,34 @@ export function createStandaloneArtefacts(
 ) {
 	return (pi: Readonly<ExtensionAPI>) => {
 		let workspace: string | undefined = void 0;
+		let warn = writeDiagnostic;
+		let dismissWarning: (() => void) | undefined = void 0;
+		const clearWarning = () => {
+			dismissWarning?.();
+			dismissWarning = undefined;
+		};
+		pi.on("session_tree", clearWarning);
+		pi.on("turn_start", clearWarning);
+		pi.on("session_shutdown", clearWarning);
 		pi.on("session_start", (_event, ctx) => {
 			workspace = ctx.cwd;
+			warn = (message) => {
+				if (ctx.mode === "tui" && ctx.hasUI) {
+					// Pi clears chat notifications after the session_tree handlers return.
+					const key = "pi-artefacts:fork";
+					const { ui } = ctx;
+					ui.setWidget(key, [message]);
+					dismissWarning = () => {
+						ui.setWidget(key, undefined);
+					};
+					return;
+				}
+				if (ctx.hasUI) {
+					ctx.ui.notify(message, "warning");
+					return;
+				}
+				writeDiagnostic(message);
+			};
 		});
 		const approvalHost: LocalApprovalHost = {
 			open: (url, signal, requireCurrent) =>
@@ -65,6 +92,12 @@ export function createStandaloneArtefacts(
 		);
 		return registerNativePiAuthoring(pi, {
 			onDiagnostic: (error) => {
+				if (error instanceof DraftAlreadyPublishedError) {
+					warn(
+						"One or more artefacts were published after this point. Their drafts stayed in the original session. Fork after publication to edit a saved version.",
+					);
+					return;
+				}
 				if (error instanceof ViewerCleanupError) {
 					writeDiagnostic(error.message);
 				}
