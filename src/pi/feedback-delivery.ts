@@ -4,13 +4,14 @@ import type { ReadonlyDeep } from "type-fest";
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { BatchId } from "../api/types.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
+import { hidePrivateLinks } from "./artefact-terminal-text.ts";
 import { checkedPiAncestry } from "./saved-point.ts";
 
 export interface PiFeedbackMessage {
 	readonly customType: "pi-artefacts:feedback";
 	readonly content: string;
 	readonly display: true;
-	readonly details: { readonly batchId: BatchId; readonly payloadDigest: string };
+	readonly details: { readonly batchId: BatchId; readonly payloadDigest: string; readonly title: string };
 }
 
 export interface PiFeedbackTarget {
@@ -40,6 +41,22 @@ export class PiFeedbackDelivery {
 	constructor(pi: Readonly<Pick<ExtensionAPI, "sendMessage">>, ctx: FeedbackContext) {
 		this.#pi = pi;
 		this.#ctx = ctx;
+	}
+
+	get destination(): string | undefined {
+		const manager = this.#ctx.sessionManager;
+		const name = manager
+			.getSessionName()
+			?.replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ")
+			.trim();
+		if (name !== undefined && name.length > 0 && name.isWellFormed()) {
+			return hidePrivateLinks(name);
+		}
+		const timestamp = manager.getHeader()?.timestamp;
+		if (timestamp === undefined || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(timestamp)) {
+			return undefined;
+		}
+		return `Started ${timestamp.slice(0, 19).replace("T", " ")} UTC`;
 	}
 
 	/** A successful call is not a receipt. Pi can report an append failure asynchronously. */
@@ -104,7 +121,7 @@ export class PiFeedbackDelivery {
 				}
 				continue;
 			}
-			const fields = fixedDataFields(entry.details, [["batchId", "payloadDigest"]]);
+			const fields = fixedDataFields(entry.details, [["batchId", "payloadDigest", "title"]]);
 			if (
 				entryId !== undefined ||
 				entry.parentId !== leafId ||
@@ -112,7 +129,8 @@ export class PiFeedbackDelivery {
 				entry.content !== message.content ||
 				entry.display !== message.display ||
 				fields.get("batchId") !== message.details.batchId ||
-				fields.get("payloadDigest") !== message.details.payloadDigest
+				fields.get("payloadDigest") !== message.details.payloadDigest ||
+				fields.get("title") !== message.details.title
 			) {
 				throw new InputValidationError("Pi has conflicting entries for this feedback batch");
 			}

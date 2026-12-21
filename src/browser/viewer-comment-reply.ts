@@ -163,7 +163,7 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 	if (!record(value)) {
 		return undefined;
 	}
-	const { kind, reason, ticket, code, capability, revision, cursor, saved, newest, canSend } = value;
+	const { kind, reason, ticket, code, capability, revision, cursor, saved, newest, canSend, destination } = value;
 	if (kind === "error" && failure(reason)) {
 		return { kind, reason };
 	}
@@ -198,6 +198,11 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 		revision < 0 ||
 		(cursor !== undefined && !text(cursor)) ||
 		(canSend !== undefined && canSend !== true) ||
+		(destination !== undefined &&
+			(canSend !== true ||
+				!text(destination) ||
+				!destination.isWellFormed() ||
+				/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(destination))) ||
 		(saved !== undefined && saved !== true) ||
 		(newest !== undefined && newest !== true)
 	) {
@@ -216,6 +221,7 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 		...(cursor === undefined ? {} : { cursor }),
 		...(saved === true ? { saved } : {}),
 		...(canSend === true ? { canSend } : {}),
+		...(destination === undefined ? {} : { destination }),
 		...(newest === true ? { newest } : {}),
 	};
 	return Object.keys(value).length === Object.keys(page).length ? page : undefined;

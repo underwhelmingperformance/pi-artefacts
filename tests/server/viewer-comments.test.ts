@@ -238,6 +238,7 @@ function fixture(
 			: {
 					requireDelivery,
 					canSaveDrafts: true,
+					destination: "Harbour review",
 					get canSend() {
 						return recipient.canSend;
 					},
@@ -611,6 +612,7 @@ describe("viewer feedback", () => {
 				capability,
 				operation,
 				canSend: true,
+				destination: "Harbour review",
 				revision: 4,
 				comments: [
 					{ kind: "document", annotationId: first, comment: "First" },
@@ -999,6 +1001,7 @@ describe("viewer feedback", () => {
 					capability,
 					operation: nextOperation,
 					canSend: true,
+					destination: "Harbour review",
 					revision: 4,
 					comments: [{ kind: "document", annotationId: reserved, comment: "Reserved" }],
 				});

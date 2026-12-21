@@ -117,6 +117,9 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
 	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
 	await expect(dialog).toContainText("Comment 20");
+	await expect(dialog).toContainText("Private review · Version 1");
+	await expect(dialog).toContainText("Pi conversation · Harbour <review>");
+	await expect(dialog).not.toContainText("annotation_");
 	await expect(dialog).toContainText(
 		"Pi can see them when you next message it on this branch. Send does not start a reply.",
 	);
@@ -235,7 +238,8 @@ test("sends a pin while the empty editor still targets its element", async ({ pa
 	await expect(pin.locator("blockquote")).toHaveText(context);
 	await pin.getByText("Target details").press("Enter");
 	await expect(pin).toContainText("Element ID example<id>");
-	await expect(pin).toContainText(/Node ID [a-f0-9]{64}/u);
+	await expect(pin).not.toContainText(/Node ID|Comment ID|annotation_|[a-f0-9]{64}/u);
+	await expect(dialog).toContainText(/Pi conversation · Started \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC/u);
 	await expect(pin).toContainText(/Relative position x [\d.]+, y [\d.]+/u);
 	await dialog.getByRole("button", { name: "Send", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");

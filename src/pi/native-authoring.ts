@@ -31,6 +31,7 @@ import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { openViewer } from "./artefact-viewer-command.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
 import type { AppDataRemovalPresentation, PiAuthoringComposition, PiAuthoringRuntime } from "./authoring-runtime.ts";
+import { feedbackRendering } from "./feedback-rendering.ts";
 import { registerNativeReviewDraftCommand } from "./native-review-draft-command.ts";
 import { nativeViewerStart } from "./native-viewer-review.ts";
 import { nativeReviewCommands, privateReviewPresenter } from "./private-review-commands.ts";
@@ -77,7 +78,10 @@ export interface NativePiAuthoringOptions extends Omit<
 /** Compose the Pi tools, commands and authoring lifecycle for a native host. */
 export function registerNativePiAuthoring(
 	pi: Readonly<
-		Pick<ExtensionAPI, "on" | "appendEntry" | "events" | "registerCommand" | "registerTool" | "sendMessage">
+		Pick<
+			ExtensionAPI,
+			"on" | "appendEntry" | "events" | "registerCommand" | "registerTool" | "registerMessageRenderer" | "sendMessage"
+		>
 	>,
 	options: NativePiAuthoringOptions = {},
 ): ReturnType<typeof registerPiAuthoringLifecycle> {
@@ -103,6 +107,7 @@ export function registerNativePiAuthoring(
 		}
 		return runtime.admitViewerCommand(ctx);
 	};
+	pi.registerMessageRenderer("pi-artefacts:feedback", feedbackRendering);
 	registerArtefactConfigurationCommand(
 		pi,
 		settings,

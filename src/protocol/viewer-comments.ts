@@ -183,6 +183,7 @@ export type Reply =
 			readonly comments: readonly ViewerCommentRow[];
 			readonly cursor?: string;
 			readonly canSend?: true;
+			readonly destination?: string;
 			readonly saved?: true;
 			readonly newest?: true;
 	  };

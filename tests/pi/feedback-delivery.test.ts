@@ -19,7 +19,7 @@ function feedback(sessionId: string, leafId: string): PiFeedbackTarget {
 			customType: "pi-artefacts:feedback",
 			content: "Please enlarge the labels.",
 			display: true,
-			details: { batchId: batch.value, payloadDigest: "a".repeat(64) },
+			details: { batchId: batch.value, payloadDigest: "a".repeat(64), title: "Chart" },
 		},
 	};
 }
@@ -75,6 +75,13 @@ function failed(run: () => unknown) {
 }
 
 describe("feedback delivery to Pi", () => {
+	it("uses the start time for a truncated session title", () => {
+		const { manager, delivery } = fixture();
+		const started = delivery.destination;
+		manager.appendSessionInfo("Demo 🔍".slice(0, -1));
+		expect(delivery.destination).toBe(started);
+	});
+
 	it("appends a visible custom message without starting a turn and finds it after reopening the session", async () => {
 		const session = await registryFixture(true);
 		const { manager, original, errors } = session;
@@ -219,6 +226,7 @@ describe("feedback delivery to Pi", () => {
 		["content", { content: "Other text" }, {}],
 		["visibility", { display: false }, {}],
 		["digest", {}, { payloadDigest: "b".repeat(64) }],
+		["different title", {}, { title: "Another chart" }],
 		["extra metadata", {}, { extra: true }],
 		["missing batch", {}, { batchId: undefined }],
 		["missing digest", {}, { payloadDigest: undefined }],

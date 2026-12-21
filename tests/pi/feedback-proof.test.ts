@@ -48,7 +48,7 @@ async function fixture() {
 			customType: "pi-artefacts:feedback",
 			content: "Please enlarge the labels.",
 			display: true,
-			details: { batchId: selection.batchId, payloadDigest: reviewDigest("feedback") },
+			details: { batchId: selection.batchId, payloadDigest: reviewDigest("feedback"), title: "Chart" },
 		},
 	};
 	const delivery = new PiFeedbackDelivery(

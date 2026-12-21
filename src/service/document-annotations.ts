@@ -58,7 +58,7 @@ import type {
 } from "../storage/review-journals.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { deliverFeedback, feedbackRequest } from "./annotation-feedback.ts";
-import type { ObserveFeedback, FeedbackResult } from "./annotation-feedback.ts";
+import type { FeedbackObservation, FeedbackRequest, FeedbackResult } from "./annotation-feedback.ts";
 
 interface DocumentAnnotationSelection {
 	readonly canSaveDrafts: boolean;
@@ -736,15 +736,19 @@ export class DocumentAnnotations {
 		};
 	}
 
-	feedback(value: unknown, authority: AnnotationBindingAuthority, observe: ObserveFeedback): Promise<FeedbackResult> {
+	feedback(
+		value: unknown,
+		authority: AnnotationBindingAuthority,
+		observe: (record: FeedbackRecord, action: FeedbackRequest["action"], title: string) => Promise<FeedbackObservation>,
+	): Promise<FeedbackResult> {
 		const request = feedbackRequest(value);
 		const { key, generation } = this.#selection;
-		return this.#withFeedback(authority, (journal) =>
+		return this.#withFeedback(authority, (journal, title) =>
 			deliverFeedback(
 				request,
 				journal,
 				{ ...key.point, ref: key.ref, bindingId: key.bindingId, bindingGeneration: generation },
-				observe,
+				(record, action) => observe(record, action, title),
 				authority.requireCurrent,
 			),
 		);
@@ -754,9 +758,9 @@ export class DocumentAnnotations {
 		operation: OperationKey,
 		input: Pick<ReplyReceipt, "batchId" | "annotationId" | "text">,
 		authority: AnnotationBindingAuthority,
-		verify: (record: FeedbackRecord) => void,
+		verify: (record: FeedbackRecord, title: string) => void,
 	): Promise<ReplyReceipt> {
-		return this.#withFeedback(authority, async (journal) => {
+		return this.#withFeedback(authority, async (journal, title) => {
 			const record = await journal.get(input.batchId);
 			if (
 				!record ||
@@ -770,7 +774,7 @@ export class DocumentAnnotations {
 			}
 			const validate = () => {
 				authority.requireCurrent();
-				verify(record);
+				verify(record, title);
 			};
 			validate();
 			return journal.reply(
@@ -820,7 +824,7 @@ export class DocumentAnnotations {
 
 	async #withFeedback<Value extends object>(
 		{ requireCurrent, useBinding }: AnnotationBindingAuthority,
-		use: (journal: FeedbackJournal) => Promise<Value>,
+		use: (journal: FeedbackJournal, title: string) => Promise<Value>,
 		ref = this.#selection.key.ref,
 	): Promise<Value> {
 		requireCurrent();
@@ -830,12 +834,12 @@ export class DocumentAnnotations {
 				this.#retained.run(
 					journalScope,
 					async (_fence, fenceScope) => {
-						await checkedPublishedReference(this.#root, this.#selection.key.ref, fenceScope);
 						if (!sameReference(ref, this.#selection.key.ref)) {
-							await checkedPublishedReference(this.#root, ref, fenceScope);
+							await checkedPublishedReference(this.#root, this.#selection.key.ref, fenceScope);
 						}
+						const { title } = await checkedPublishedReference(this.#root, ref, fenceScope);
 						requireCurrent();
-						return use(journal);
+						return use(journal, title);
 					},
 					{ existingOnly: true },
 				),

@@ -1,9 +1,9 @@
 import type { ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { Text } from "@earendil-works/pi-tui";
 
 import { dataFields } from "../domain/input-errors.ts";
 import { interruptsPreviewCheck } from "../domain/preview-check.ts";
-import { previewTitle } from "./artefact-title.ts";
+import { comment, label, terminalDetail } from "./artefact-terminal-text.ts";
 import { isSavedSubject, requireOutputShape } from "./artefact-tool-schema.ts";
 import type { ArtefactToolOutput } from "./artefact-tool-schema.ts";
 
@@ -35,36 +35,6 @@ function field(input: unknown, key: string): unknown {
 	} catch {
 		return undefined;
 	}
-}
-
-function terminalDetail(text: string) {
-	return text.replaceAll(/(?!\p{Join_Control})[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => {
-		const hex = (character.codePointAt(0) ?? 0).toString(16);
-		return hex.length > 4 ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
-	});
-}
-
-function hidePrivateLinks(text: string) {
-	return text.replaceAll(
-		/http:\/\/127\.0\.0\.1:\d+\/(?:p|review|decision)\/[a-f0-9]{64}[^\s<>"']*/giu,
-		"[private link]",
-	);
-}
-
-function comment(text: string, expanded: boolean) {
-	const safe = hidePrivateLinks(text);
-	if (expanded) {
-		return terminalDetail(safe);
-	}
-	return truncateToWidth(terminalDetail(safe.replaceAll(/\s+/gu, " ").trim()), 48, "…");
-}
-
-function label(value: unknown, expanded: boolean) {
-	if (typeof value !== "string") {
-		return "Untitled artefact";
-	}
-	const safe = hidePrivateLinks(value);
-	return expanded ? terminalDetail(safe.replaceAll(/\s+/gu, " ").trim()) : previewTitle(safe);
 }
 
 const remedies: Record<Failure["code"], string> = {

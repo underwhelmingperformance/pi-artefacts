@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { stripVTControlCharacters } from "node:util";
+
+import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
 
 import type { SubmittedAnnotationAnchor } from "../../src/domain/annotation-resolution.ts";
 import { decodeFeedbackSelection } from "../../src/domain/feedback.ts";
@@ -7,7 +10,9 @@ import { reviewAnnotationId, reviewDigest } from "../../src/domain/review-journa
 import type { SubmittedReview } from "../../src/domain/review-journal.ts";
 import { feedbackTarget } from "../../src/pi/feedback-message.ts";
 import { allocation, binding, operation } from "../domain/storage-model-fixtures.ts";
+import { closeNativePiFixtures, fixture } from "./native-authoring-fixture.ts";
 
+const title = "Harbour report";
 const ref = { ...allocation.ref, version: 7 };
 
 function comment(userComment: string, anchor: SubmittedAnnotationAnchor): SubmittedReview {
@@ -52,6 +57,49 @@ const selection = decodeFeedbackSelection({
 });
 
 describe("feedback messages for Pi", () => {
+	afterEach(closeNativePiFixtures);
+
+	it.each([false, true])("shows the selected targets and comments in Pi (expanded %s)", async (expanded) => {
+		const { host } = await fixture();
+		initTheme("dark");
+		const { message } = feedbackTarget({ selection, annotations }, title);
+		const renderer = host.runtime.session.extensionRunner.getMessageRenderer(message.customType);
+		const component = new CustomMessageComponent({ ...message, role: "custom", timestamp: 1 }, renderer);
+		component.setExpanded(expanded);
+		expect(
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean),
+		).toStrictEqual([
+			"Feedback · Harbour report · v7",
+			"Selected text · “Example ``` # Title\\u009b\\u202e”",
+			"Remove this.",
+			"Whole artefact",
+			'Increase the contrast. Use "ink".',
+			"Element pin · Sales",
+			"Label the axis.",
+			"Message Pi on this branch to ask for a reply.",
+		]);
+	});
+
+	it("keeps unreadable feedback out of Pi’s default Markdown renderer", async () => {
+		const { host } = await fixture();
+		initTheme("dark");
+		const { message } = feedbackTarget({ selection, annotations }, title);
+		const renderer = host.runtime.session.extensionRunner.getMessageRenderer(message.customType);
+		const component = new CustomMessageComponent(
+			{ ...message, role: "custom", timestamp: 1, content: "Invalid" },
+			renderer,
+		);
+		expect(
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean),
+		).toStrictEqual(["Pi could not display this artefact feedback."]);
+	});
+
 	it("shares only the selected comments and their original targets in order, even after delivery", () => {
 		const payload = [
 			{
@@ -86,11 +134,11 @@ describe("feedback messages for Pi", () => {
 				customType: "pi-artefacts:feedback",
 				content,
 				display: true,
-				details: { batchId: selection.batchId, payloadDigest: reviewDigest(content) },
+				details: { batchId: selection.batchId, payloadDigest: reviewDigest(content), title },
 			},
 		};
-		expect(feedbackTarget({ selection, annotations })).toStrictEqual(expected);
-		expect(feedbackTarget({ selection, annotations, entryId: "receipt" })).toStrictEqual(expected);
+		expect(feedbackTarget({ selection, annotations }, title)).toStrictEqual(expected);
+		expect(feedbackTarget({ selection, annotations, entryId: "receipt" }, title)).toStrictEqual(expected);
 	});
 
 	it.each([
@@ -99,6 +147,6 @@ describe("feedback messages for Pi", () => {
 		["different order", [document, quote, pin]],
 		["different version", [quote, document, { ...pin, annotation: { ...pin.annotation, ref: allocation.ref } }]],
 	] as const)("refuses a record that disagrees with the selection (%s)", (_reason, reviews) => {
-		expect(() => feedbackTarget({ selection, annotations: reviews })).toThrow(InputValidationError);
+		expect(() => feedbackTarget({ selection, annotations: reviews }, title)).toThrow(InputValidationError);
 	});
 });

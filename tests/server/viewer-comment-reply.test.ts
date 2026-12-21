@@ -67,6 +67,18 @@ describe(decodeCommentReply, () => {
 		expect(decodeCommentReply({ kind: "replies", ...fields })).toBeUndefined();
 	});
 
+	it("accepts a destination only when this page permits sending", () => {
+		const reply = { ...page, canSend: true, destination: "Harbour report" };
+		expect(decodeCommentReply(reply, () => true)).toStrictEqual(reply);
+	});
+
+	it.each([{ destination: "Elsewhere" }, { canSend: true, destination: "" }, { canSend: true, destination: "\u202E" }])(
+		"rejects invalid destinations %#",
+		(fields) => {
+			expect(decodeCommentReply({ ...page, ...fields }, () => true)).toBeUndefined();
+		},
+	);
+
 	it.each(["pending", "sent"])("keeps the %s batch on each selected row", (status) => {
 		const comments = page.comments.map((row) => ({ ...row, feedback: { batchId, status } }));
 		const reply = { ...page, comments };

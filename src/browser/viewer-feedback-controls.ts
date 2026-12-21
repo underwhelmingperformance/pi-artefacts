@@ -55,12 +55,13 @@ function previewItem(row: ViewerCommentRow) {
 		if (row.elementId !== undefined) {
 			field("Element ID", row.elementId);
 		}
-		field("Node ID", row.point.nodeId);
 		const { x, y } = row.point.position;
 		field("Relative position", `x ${x}, y ${y}`);
 	}
-	field("Comment ID", row.annotationId);
-	item.append(comment, details);
+	item.append(comment);
+	if (row.kind !== "document") {
+		item.append(details);
+	}
 	return item;
 }
 
@@ -95,10 +96,16 @@ export function createFeedbackControls(host: FeedbackHost) {
 		}
 	}
 
-	function show(rows: readonly ViewerCommentRow[]) {
+	function show(rows: readonly ViewerCommentRow[], destination: string | undefined) {
 		heading.textContent = "Send comments to Pi?";
-		status.textContent =
-			"Send adds these comments and their targets to the paired Pi conversation. Pi can see them when you next message it on this branch. Send does not start a reply. You cannot edit or delete sent comments. Your draft stays private.";
+		const recipient = document.createElement("bdi");
+		recipient.textContent = destination ?? "Paired session";
+		status.replaceChildren(
+			"Pi conversation · ",
+			recipient,
+			document.createElement("br"),
+			"Send shares these comments and their targets. Pi can see them when you next message it on this branch. Send does not start a reply. You cannot edit or delete sent comments. Your draft stays private.",
+		);
 		list.replaceChildren(...rows.map((row) => previewItem(row)));
 		list.hidden = false;
 		list.scrollTop = 0;
@@ -160,7 +167,7 @@ export function createFeedbackControls(host: FeedbackHost) {
 		}
 		const preview = feedback.preview(page, selected);
 		if (preview) {
-			show(preview);
+			show(preview, page.destination);
 		}
 	});
 

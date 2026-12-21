@@ -58,6 +58,7 @@ interface ViewerAnnotationSession {
 	) => Promise<ReplyPage>;
 	readonly feedback: (input: unknown, authority: DraftRequestAuthority) => Promise<FeedbackResult>;
 	readonly canSend: boolean;
+	readonly destination: string | undefined;
 	readonly canSaveDrafts: boolean;
 	readonly viewerDraftSelection: {
 		readonly owner: string;
@@ -1782,12 +1783,14 @@ class PairedViewerComments {
 				}
 				return { ...row, kind };
 			});
+			const destination = session.canSend ? session.destination : undefined;
 			delivery = deliver({
 				kind: "page",
 				capability: this.#pairing.decision,
 				operation: this.#operation.id,
 				revision: page.revision,
 				...(session.canSend ? { canSend: true } : {}),
+				...(destination === undefined ? {} : { destination }),
 				comments,
 				...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
 				...(saved ? { saved: true } : {}),

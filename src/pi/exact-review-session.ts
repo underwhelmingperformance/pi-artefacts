@@ -119,6 +119,10 @@ export class ExactReviewSession {
 		return this.#authority.feedback !== undefined;
 	}
 
+	get destination(): string | undefined {
+		return this.#authority.feedback?.destination;
+	}
+
 	get canSaveDrafts(): boolean {
 		return this.#selection.canSaveDrafts;
 	}
@@ -340,8 +344,8 @@ export class ExactReviewSession {
 		const preview: { subject?: { readonly version: number; readonly text: string } } = {};
 		const receipt = await this.#root.run(
 			(scope) =>
-				annotations.answer(operation, input, this.#annotationAuthority(scope, this.signal, access), (record) => {
-					const evidence = feedbackProof(this.#proof, record, delivery, feedbackTarget(record));
+				annotations.answer(operation, input, this.#annotationAuthority(scope, this.signal, access), (record, title) => {
+					const evidence = feedbackProof(this.#proof, record, delivery, feedbackTarget(record, title));
 					const target = record.annotations.find(({ annotation }) => annotation.id === input.annotationId);
 					if (target === undefined || evidence.kind !== "confirmed" || evidence.entryId !== record.entryId) {
 						throw new ReviewConflictError("authority");
@@ -382,9 +386,9 @@ export class ExactReviewSession {
 				annotations.feedback(
 					input,
 					this.#annotationAuthority(scope, signal, access),
-					async (record, action): Promise<FeedbackObservation> => {
+					async (record, action, title): Promise<FeedbackObservation> => {
 						const coverage = action === "check-send" ? "receipt" : "branch";
-						const target = feedbackTarget(record);
+						const target = feedbackTarget(record, title);
 						const proof = await this.#authority.observe(signal, action === "check-send" ? record.selection : undefined);
 						signal.throwIfAborted();
 						const evidence = feedbackProof(proof, record, delivery, target, coverage);

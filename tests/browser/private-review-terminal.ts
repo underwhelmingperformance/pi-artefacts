@@ -83,6 +83,9 @@ async function reviewTarget(
 	const entry = documents[phase];
 	const { sessionManager } = fixture.runtime.session;
 	sessionManager.appendMessage({ role: "user", content: "Start the private review fixture", timestamp: 1 });
+	if (phase === "comments") {
+		sessionManager.appendSessionInfo("Harbour <review>");
+	}
 	const client = fixture.active().connect("browser-review-test");
 	const { binding } = await client.create(
 		{ format: "html", title: "Private review", description: "Fixture", feedback: "pi" },
