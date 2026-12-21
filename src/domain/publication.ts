@@ -240,8 +240,10 @@ export type PublicationOperation = {
 	| { readonly status: "committed"; readonly result: CommittedPublication; readonly receipt?: PublicationReceipt }
 );
 
+export const PUBLICATION_RECORD_PREFIX = "publication-";
+
 export function publicationRecordId(operation: OperationKey): string {
-	return `publication-${operationKeyDigest(operation)}`;
+	return PUBLICATION_RECORD_PREFIX + operationKeyDigest(operation);
 }
 
 function operationCore(record: StoredPublicationRecord) {

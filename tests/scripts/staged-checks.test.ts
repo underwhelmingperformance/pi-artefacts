@@ -1009,6 +1009,23 @@ describe("staged checks", () => {
 		expect(selectChecks(diff, available)).toStrictEqual(expected);
 	});
 
+	it.each(["domain", "storage"])("checks capture removal across the %s boundary", (layer) => {
+		const tests = [
+			"tests/pi/capture-cleanup-command.test.ts",
+			"tests/service/library-removal.test.ts",
+			"tests/storage/capture-cleanup.test.ts",
+			"tests/storage/publication-terminal-results.test.ts",
+			"tests/storage/sqlite-publications.test.ts",
+		];
+		expect(
+			selectChecks(`M\0src/${layer}/capture-cleanup.ts\0`, [...tests, "tests/storage/unrelated.test.ts"]),
+		).toStrictEqual({
+			tests,
+			browser: [installed],
+			packed: false,
+		});
+	});
+
 	it("checks browsing, search and usage when the library service changes", () => {
 		const tests = [
 			"tests/pi/authoring-runtime-list.test.ts",

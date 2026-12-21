@@ -19,6 +19,7 @@ import { errorCause } from "./errors.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 
 export const REFERENCE_PAGE_SIZE = 128;
+export const retainedReferenceIds = "SELECT id FROM retained_reference";
 
 export interface ReferenceReceipt {
 	readonly revision: number;

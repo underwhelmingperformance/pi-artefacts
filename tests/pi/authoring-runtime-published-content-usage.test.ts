@@ -35,6 +35,7 @@ import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts"
 import { AuthoringAdmissionError, AuthoringService } from "../../src/service/authoring-service.ts";
 import { AppDataStore } from "../../src/storage/app-data-store.ts";
 import { AtomicFileError } from "../../src/storage/atomic-errors.ts";
+import { CaptureCleanup } from "../../src/storage/capture-cleanup.ts";
 import { CopyAttachments } from "../../src/storage/copy-attachments.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
 import { LeaseClosedError, LockCancelledError, StorageIoError } from "../../src/storage/errors.ts";
@@ -355,7 +356,7 @@ describe("released Pi published content usage", () => {
 		});
 	});
 
-	it("attributes a later publication to the artefact's birth workspace and includes unassigned journal bytes globally", async () => {
+	it("attributes a later publication and its cleanup to the birth workspace and counts unassigned bytes globally", async () => {
 		const source = await fixture(undefined, undefined, "workspace-a");
 		const created = await source.create();
 		const first = await source.publish(created, "first");
@@ -366,6 +367,17 @@ describe("released Pi published content usage", () => {
 		);
 		const later = await target.publish(reference, "later", 1);
 		const laterDraft = await target.publishDraft(later, 2);
+		const { operation } = decodePublicationRecord(
+			target.receipt(later.operationId).read(),
+			undefined,
+			target.root.modelLimits,
+		);
+		const cleanup = new CaptureCleanup(target.root);
+		const removal = { ...operation, operationId: newOperationId() };
+		const plan = await cleanup.plan({ operation: removal, target: operation });
+		await expect(cleanup.apply(plan, () => plan.digest)).resolves.toStrictEqual({
+			receipt: { ...plan, deletion: "complete" },
+		});
 		const copy = await target.client.attach(
 			{ mode: "copy", ref: first.version.ref, feedback: "consumer" },
 			{ operationId: newOperationId() },
@@ -378,7 +390,7 @@ describe("released Pi published content usage", () => {
 		reservation.replace(reserved);
 		await writeFile(join(target.root.paths.operations, ".atomic-unused.tmp"), "not a canonical record");
 		const originalBytes = source.journalBytes(created, first);
-		const laterBytes = target.journalBytes(reference, later, laterDraft);
+		const laterBytes = target.journalBytes(reference, later, laterDraft) + target.receipt(removal.operationId).bytes();
 		const copyBytes = target.journalBytes(copy);
 		const unassignedBytes = target.journalBytes(notCreated);
 		const path = await seedAppData(target.root, laterDraft.binding.artefactId);

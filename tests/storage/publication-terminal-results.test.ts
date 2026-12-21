@@ -18,6 +18,8 @@ import type {
 	PublicationOperation,
 	PublicationRecord,
 } from "../../src/domain/publication.ts";
+import { operationKeyDigest } from "../../src/domain/storage-model.ts";
+import { CaptureCleanup, CaptureCleanupConflictError } from "../../src/storage/capture-cleanup.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { CaptureEvidenceError, SealedCaptures } from "../../src/storage/sealed-captures.ts";
@@ -28,6 +30,42 @@ import { nextPublication, publicationInput, PublicationProtocol } from "./public
 import { withReferenceStore } from "./retained-reference-fixtures.ts";
 
 const originScope = { sessionId: "session", consumerId: "consumer" };
+
+async function expectProtectedCapture(root: StoreRoot, { operation: target }: PublicationInput) {
+	const cleanup = new CaptureCleanup(root);
+	await expect(cleanup.candidates(originScope, 1)).resolves.toStrictEqual({ items: [] });
+	await expect(cleanup.plan({ target, operation: { ...target, operationId: newOperationId() } })).rejects.toStrictEqual(
+		new CaptureCleanupConflictError("ineligible"),
+	);
+}
+
+async function cleanConflictingCapture(
+	root: StoreRoot,
+	reservations: readonly PublicationRecord[],
+	{ operation: target }: PublicationRecord,
+) {
+	const cleanup = new CaptureCleanup(root);
+	const items = reservations
+		.toSorted((left, right) => operationKeyDigest(left.operation).localeCompare(operationKeyDigest(right.operation)))
+		.map(({ operation, result: { version } }) => ({
+			publicationOperationId: operation.operationId,
+			artefactId: version.ref.artefactId,
+			version: version.ref.version,
+			title: version.title,
+			bytes: version.files[0]?.bytes,
+			pending: false,
+			status: operation.operationId === target.operationId ? "failed" : "committed",
+		}));
+	await expect(cleanup.candidates(originScope, 2)).resolves.toStrictEqual({ items });
+	const plan = await cleanup.plan({ target, operation: { ...target, operationId: newOperationId() } });
+	await expect(cleanup.apply(plan, (proposal) => proposal.digest)).resolves.toStrictEqual({
+		receipt: { ...plan, deletion: "complete" },
+	});
+	await expect(readdir(root.operationPaths(target).capture)).resolves.toStrictEqual(["sealed.json"]);
+	await expect(cleanup.candidates(originScope, 2)).resolves.toStrictEqual({
+		items: items.filter((item) => item.status === "committed"),
+	});
+}
 
 function failedInspection(
 	record: PublicationRecord,
@@ -293,6 +331,7 @@ describe("durable terminal publication results", () => {
 			);
 			const owned = ownPublication(input, root.identity.storageId, root.modelLimits);
 			const original = await readRecord(root, owned);
+			await expectProtectedCapture(root, owned);
 			gate.active = false;
 			const publisher = new Publications(root, gate);
 			await expect(
@@ -377,7 +416,7 @@ describe("durable terminal publication results", () => {
 		});
 	});
 
-	it("persists a final concurrent head conflict and replays its failure after a newer head and restart", async () => {
+	it("replays a concurrent head conflict after capture cleanup, a newer head and restart", async () => {
 		await withReferenceStore(async (root) => {
 			const firstInput = publicationInput();
 			const secondInput = { ...firstInput, operationId: newOperationId() };
@@ -390,6 +429,7 @@ describe("durable terminal publication results", () => {
 			const observed = Promise.allSettled([first, second]);
 			try {
 				await Promise.race([captured, first, second]);
+				await expect(new CaptureCleanup(root).candidates(originScope, 2)).resolves.toStrictEqual({ items: [] });
 				const reservations = await Promise.all(
 					[firstInput, secondInput].map((input) =>
 						readRecord(root, ownPublication(input, root.identity.storageId, root.modelLimits)),
@@ -403,9 +443,11 @@ describe("durable terminal publication results", () => {
 				const expected = failedInspection(record, "conflict");
 				expect(record).toStrictEqual({ ...reservations[loser], state: "failed", failure: expected.error });
 				expect(outcomes[loser]).toStrictEqual({ status: "rejected", reason: new PublicationConflictError("head") });
+				await cleanConflictingCapture(root, reservations, record);
 				const gate = new PublicationProtocol();
 				gate.binding = winner.successorBinding;
 				await root.run((scope) => new Publications(root, gate).publish(nextPublication(firstInput, winner), scope));
+				await root.close();
 				const reopened = await StoreRoot.open(root.path);
 				try {
 					gate.active = false;
@@ -445,6 +487,7 @@ describe("durable terminal publication results", () => {
 				await expect(
 					root.run((scope) => recovered.reconcile(originScope, input.operationId, scope)),
 				).resolves.toStrictEqual(expected);
+				await expectProtectedCapture(root, owned);
 				await expect(root.run((scope) => recovered.publish(input, scope))).rejects.toStrictEqual(
 					new PublicationFailedError(expected.error),
 				);

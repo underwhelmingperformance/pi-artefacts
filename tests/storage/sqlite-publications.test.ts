@@ -1789,6 +1789,29 @@ describe("capture cleanup in SQLite", () => {
 		await expect(writer.bindingChanges(operationScope.sessionId, 2)).resolves.toStrictEqual({ items: bindings });
 	});
 
+	it("lists only finished publication captures in the requested session", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const pending = proposal();
+		const current = store.capture(store.reserve(pending), pending.version);
+		store.fail(store.reserve(proposal()), "conflict");
+		store.fail(store.reserve(proposal()), "source_changed");
+		const complete = publish(store, proposal());
+		const { version } = complete.result;
+		const expected = {
+			publicationOperationId: complete.operation.operationId,
+			artefactId: version.ref.artefactId,
+			title: version.title,
+			version: version.ref.version,
+			bytes: version.files.reduce((total, file) => total + file.bytes, 0),
+			pending: false,
+			status: "committed",
+		};
+		expect(store.cleanupCandidates(operationScope, 2)).toStrictEqual({ items: [expected] });
+		expect(store.cleanupCandidates({ ...operationScope, sessionId: "other" }, 2)).toStrictEqual({ items: [] });
+		expect(store.read(current.operation)).toStrictEqual(current);
+	});
+
 	it("pages retired captures in the exact COPY scope and excludes reservations", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);

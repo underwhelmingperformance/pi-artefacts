@@ -97,6 +97,8 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/pi/artefact-configuration-command.ts", nativeAuthoringSpecs],
 	["src/pi/artefact-viewer-command.ts", [reviewCommand]],
 	["src/pi/artefact-title.ts", [reviewCommand]],
+	["src/domain/capture-cleanup.ts", [installed]],
+	["src/storage/capture-cleanup.ts", [installed]],
 	["src/pi/capture-cleanup-command.ts", [installed]],
 	["src/pi/capture-cleanup-confirmation.ts", [installed]],
 	["src/pi/native-authoring.ts", nativeAuthoringSpecs],
@@ -224,6 +226,13 @@ const journalTests = [
 	"tests/storage/exact-review-drafts",
 	"tests/storage/sqlite-reviews",
 ];
+const cleanupTests = [
+	"tests/pi/capture-cleanup-command",
+	"tests/service/library-removal",
+	"tests/storage/capture-cleanup",
+	"tests/storage/publication-terminal-results",
+	"tests/storage/sqlite-publications",
+];
 const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	[shellBuild, previewTests],
 	["tests/pi/native-authoring-fixture.ts", nativeTests],
@@ -236,6 +245,9 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/service/app-data-service.ts", appDataTests],
 	["src/pi/app-data.ts", appDataTests],
 	["src/pi/artefact-title.ts", ["tests/pi/native-authoring", "tests/pi/capture-cleanup-command"]],
+	["src/domain/capture-cleanup.ts", cleanupTests],
+	["src/storage/capture-cleanup.ts", cleanupTests],
+	["src/service/library-removal.ts", cleanupTests],
 	["src/pi/capture-cleanup.ts", ["tests/pi/capture-cleanup-command"]],
 	["src/pi/capture-cleanup-command.ts", ["tests/pi/capture-cleanup-command"]],
 	["src/pi/capture-cleanup-confirmation.ts", ["tests/pi/capture-cleanup-command"]],

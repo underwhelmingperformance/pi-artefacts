@@ -315,12 +315,20 @@ function requiredPublishedRefs(record: StoredOperation): readonly (VersionRef | 
 	return record.kind === "publish" ? [record.binding.selectedVersion] : [];
 }
 
-async function cleanupWorkspace(root: StoreRoot, record: CaptureCleanupRecord, scope: LockScope): Promise<string> {
+async function cleanupWorkspace(
+	root: StoreRoot,
+	record: CaptureCleanupRecord,
+	scope: LockScope,
+	artefacts: ReadonlyMap<ArtefactId, CatalogueOrigin>,
+): Promise<string | undefined> {
 	const target = await root.publications(scope).read(record.target);
+	if (target?.kind === "publish" && (target.state === "committed" || target.state === "failed")) {
+		return artefacts.get(target.binding.artefactId)?.workspaceId;
+	}
 	if (!target || !isCopyAttachment(target) || target.state !== "committed") {
 		throw new StorageRecordError(
 			"catalogue operation",
-			new InputValidationError("Expected a committed COPY for cleanup"),
+			new InputValidationError("Expected a retired capture for cleanup"),
 		);
 	}
 	return target.result.initialArtefact.workspaceId;
@@ -349,7 +357,7 @@ export async function readCatalogueUsageInventory(
 			if (record.root !== root.path) {
 				throw new StorageRecordError("catalogue operation", new InputValidationError("Invalid cleanup root"));
 			}
-			consumer.operationUsage(sessionId, bytes, await cleanupWorkspace(root, record, scope));
+			consumer.operationUsage(sessionId, bytes, await cleanupWorkspace(root, record, scope, artefacts));
 			return;
 		}
 		const { artefactId } = record.kind === "publish" ? record.binding : record.result.binding;

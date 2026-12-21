@@ -11,7 +11,7 @@ import {
 	decodeCaptureCleanupRecord,
 	parseCaptureCleanupPlan,
 	parseCaptureCleanupRequest,
-	retiredDraftCopy,
+	retiredCapture,
 } from "../domain/capture-cleanup.ts";
 import type {
 	CaptureCleanupCandidate,
@@ -20,10 +20,10 @@ import type {
 	CaptureCleanupReceipt,
 	CaptureCleanupRecord,
 	CaptureCleanupRequest,
-	RetiredDraftCopy,
+	RetiredCapture,
 } from "../domain/capture-cleanup.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
-import { parsePublicationScope } from "../domain/publication.ts";
+import { parsePublicationScope, publicationRecordId } from "../domain/publication.ts";
 import type { PublicationScope } from "../domain/publication.ts";
 import { operationKeyDigest, parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
@@ -35,7 +35,6 @@ import { acquireManagedLock } from "./managed-lock.ts";
 import {
 	CaptureCleanupRecordLimitError,
 	DEFAULT_PUBLICATION_OPERATION_LIMITS,
-	isCopyAttachment,
 	parsePublicationOperationLimits,
 	PublicationNamespace,
 } from "./publication-namespace.ts";
@@ -76,7 +75,6 @@ function requirePlan(plan: CaptureCleanupPlan, record: CaptureCleanupPlan): void
 	}
 }
 
-/** Only committed draft-source COPY captures are retired by this service. The COPY journal is never rewritten. */
 export class CaptureCleanup {
 	readonly #root: StoreRoot;
 	readonly #namespace: PublicationNamespace;
@@ -133,7 +131,7 @@ export class CaptureCleanup {
 			signal,
 			async (scope) => {
 				const { copy: retired, committed } = await this.#operations(scope, async (namespaceScope) => {
-					const copy = await this.#copy(target, namespaceScope);
+					const copy = await this.#retired(target, namespaceScope);
 					const found = await this.#root.publications(namespaceScope).cleanupForTarget(target);
 					if (found) {
 						this.#requireCommittedTarget(found, copy);
@@ -238,7 +236,7 @@ export class CaptureCleanup {
 
 	async #propose(
 		request: CaptureCleanupRequest,
-		copy: RetiredDraftCopy,
+		copy: RetiredCapture,
 		scope: LockScope,
 	): Promise<CaptureCleanupProposal> {
 		const proof = await planCaptureTree(this.#root, request.target, copy.inventory, this.#treeIo, scope.signal);
@@ -267,9 +265,13 @@ export class CaptureCleanup {
 		}
 	}
 
-	async #copy(target: OperationKey, scope: LockScope): Promise<RetiredDraftCopy> {
+	async #retired(target: OperationKey, scope: LockScope): Promise<RetiredCapture> {
 		const copy = await this.#namespace.read(target, scope);
-		const retired = copy && isCopyAttachment(copy) ? retiredDraftCopy(copy) : undefined;
+		const protection =
+			copy?.kind === "publish" && copy.state === "failed"
+				? await this.#root.publications(scope).reference(publicationRecordId(target))
+				: undefined;
+		const retired = copy && retiredCapture(copy, this.#root.fileLimits, protection);
 		if (!retired) {
 			throw new CaptureCleanupConflictError("ineligible");
 		}
@@ -280,10 +282,10 @@ export class CaptureCleanup {
 		request: CaptureCleanupRequest,
 		scope: LockScope,
 		rememberCommitted?: (record: CaptureCleanupRecord) => void,
-	): Promise<{ readonly copy: RetiredDraftCopy; readonly committed?: CaptureCleanupRecord }> {
+	): Promise<{ readonly copy: RetiredCapture; readonly committed?: CaptureCleanupRecord }> {
 		const path = this.#root.paths.operations;
 		checkTreeCancellation(path, scope.signal);
-		const copy = await this.#copy(request.target, scope);
+		const copy = await this.#retired(request.target, scope);
 		const target = operationKeyDigest(request.target);
 		// Once the locked target read starts, apply can still adopt an exact receipt from its own record.
 		if (!rememberCommitted) {
@@ -309,7 +311,7 @@ export class CaptureCleanup {
 		return named ? { copy, committed: named } : { copy };
 	}
 
-	#requireCommittedTarget(record: CaptureCleanupRecord, copy: RetiredDraftCopy): void {
+	#requireCommittedTarget(record: CaptureCleanupRecord, copy: RetiredCapture): void {
 		this.#requireSize(record);
 		if (
 			record.root !== this.#root.path ||
@@ -324,7 +326,7 @@ export class CaptureCleanup {
 
 	async #finish(
 		record: CaptureCleanupRecord,
-		copy: RetiredDraftCopy,
+		copy: RetiredCapture,
 		scope: LockScope,
 		remember: (record: CaptureCleanupRecord) => void,
 		requireRecoveryAuthority?: () => void,
@@ -367,8 +369,8 @@ export class CaptureCleanup {
 				this.#root.track(
 					admission,
 					async () => {
-						// Never acquire a lock for a fresh/reserved target; a fresh COPY can acquire its own lock under operations.lock.
-						await this.#copy(target, admission);
+						// Never acquire a lock for a fresh/reserved target; a fresh operation can acquire its own lock under operations.lock.
+						await this.#retired(target, admission);
 						return this.#locked(lock, admission, use);
 					},
 					recover,

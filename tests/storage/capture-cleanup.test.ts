@@ -9,11 +9,12 @@ import pMap from "p-map";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
-import type { Scope } from "../../src/api/types.ts";
+import type { Scope, VersionRef } from "../../src/api/types.ts";
 import type { CaptureCleanupPlan } from "../../src/domain/capture-cleanup.ts";
 import { CopyAttachmentConflictError, ownCopyAttachment } from "../../src/domain/copy-attachment.ts";
 import { FILE_PATH_LIMITS } from "../../src/domain/file-path.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
+import { ownPublication } from "../../src/domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { operationKeyDigest } from "../../src/domain/storage-model.ts";
 import type { OperationKey } from "../../src/domain/storage-model.ts";
@@ -42,6 +43,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../../src/storage/publication-namespace.ts";
 import { Publications } from "../../src/storage/publications.ts";
+import { PublishedReads } from "../../src/storage/published-reads.ts";
 import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { withClosedHandle } from "../../src/storage/sealed-tree-io.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
@@ -509,6 +511,58 @@ async function seedUnrelatedCleanup(root: StoreRoot) {
 	const plan = await new CaptureCleanup(root).plan(other.candidate);
 	await completeCleanup(root, plan);
 }
+
+function readPublishedVersion(root: StoreRoot, ref: VersionRef) {
+	return root.run((scope) => new PublishedReads(root).read({ ref }, scope));
+}
+
+describe("retired publication capture cleanup", () => {
+	it("recovers a pending deletion after restart and preserves replay, versions and their shared library", async () => {
+		await withReferenceStore(async (root) => {
+			const input = publicationInput();
+			const gate = new PublicationProtocol();
+			const publisher = new Publications(root, gate);
+			const first = await root.run((scope) => publisher.publish(input, scope));
+			const { operation: target } = ownPublication(input, root.identity.storageId, root.modelLimits);
+			const { sessionId, consumerId, operationId } = target;
+			const cleanup = new CaptureCleanup(root);
+			const plan = await cleanup.plan({ target, operation: { ...target, operationId: newOperationId() } });
+			const original = await readPublishedVersion(root, first.version.ref);
+			await prepareQuarantinedReplay(root, plan);
+			await expect(cleanup.candidates({ sessionId, consumerId }, 1)).resolves.toStrictEqual({
+				items: [
+					{
+						publicationOperationId: operationId,
+						...first.version.ref,
+						title: first.version.title,
+						bytes: first.version.files[0]?.bytes,
+						status: "committed",
+						pending: true,
+					},
+				],
+			});
+			await expect(readPublishedVersion(root, first.version.ref)).resolves.toStrictEqual(original);
+			const second = await root.run((scope) => publisher.publish(nextPublication(input, first), scope));
+			const latest = await readPublishedVersion(root, second.version.ref);
+			await root.close();
+			const reopened = await StoreRoot.open(root.path);
+			try {
+				const recovery = new CaptureCleanup(reopened);
+				await expect(recovery.recover(target, () => {})).resolves.toStrictEqual({
+					receipt: { ...plan, deletion: "complete" },
+				});
+				await expect(readdir(reopened.operationPaths(target).capture)).resolves.toStrictEqual(["sealed.json"]);
+				await expect(readPublishedVersion(reopened, first.version.ref)).resolves.toStrictEqual(original);
+				await expect(readPublishedVersion(reopened, second.version.ref)).resolves.toStrictEqual(latest);
+				await expect(
+					reopened.run((scope) => new Publications(reopened, gate).publish(input, scope)),
+				).resolves.toStrictEqual(first);
+			} finally {
+				await reopened.close();
+			}
+		});
+	});
+});
 
 describe("retired COPY capture cleanup", () => {
 	it("lists a retired COPY without resuming a pending deletion", async () => {

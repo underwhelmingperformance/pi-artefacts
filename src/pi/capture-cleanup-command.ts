@@ -178,7 +178,7 @@ export async function captureCleanupCommand(
 	let title: string | undefined = undefined;
 	try {
 		const selection = requested === undefined ? await chooseCopy(ui, admission) : { copyOperationId: requested };
-		if (selection === undefined) {
+		if (selection === undefined || !("copyOperationId" in selection)) {
 			return;
 		}
 		title = "title" in selection ? `${previewTitle(selection.title)} · ${selection.artefactId.slice(-8)}` : undefined;

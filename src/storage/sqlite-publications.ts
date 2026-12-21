@@ -35,13 +35,13 @@ import {
 	captureCleanupPayloadLayout,
 	captureCleanupProofSlots,
 	decodeCaptureCleanupRecord,
-	retiredDraftCopy,
+	retiredCapture,
 } from "../domain/capture-cleanup.ts";
 import type {
 	CaptureCleanupCandidate,
 	CaptureCleanupRecord,
 	PendingCaptureCleanup,
-	RetiredDraftCopy,
+	RetiredCapture,
 } from "../domain/capture-cleanup.ts";
 import { compareCapturePaths, parseCaptureInventory } from "../domain/capture-inventory.ts";
 import {
@@ -62,9 +62,11 @@ import {
 	effectivePublicationAppData,
 	failPublication,
 	parsePublicationScope,
+	PUBLICATION_RECORD_PREFIX,
 	publicationAppDataMatchesBase,
 	publicationFields,
 	publicationFollowsHead,
+	publicationRecordId,
 	publicationRecordContinues,
 	PublicationConflictError,
 	requirePendingFilePublicationRequest,
@@ -112,7 +114,7 @@ import type { PublicationGate } from "./publications.ts";
 import { ReferenceProtectionError } from "./reference-protection.ts";
 import { SqliteAppData, appDataSchema } from "./sqlite-app-data.ts";
 import type { AppDataChange, AppDataRemoval } from "./sqlite-app-data.ts";
-import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
+import { SqliteReferences, referenceSchema, retainedReferenceIds } from "./sqlite-references.ts";
 import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
 import type { ReviewSubmissionRequest } from "./sqlite-reviews.ts";
@@ -352,7 +354,7 @@ export function parseReceiptScope(value: unknown): ReceiptScope | undefined {
 	return { sessionId };
 }
 
-function requireCleanupEvidence(record: CaptureCleanupRecord, retired: RetiredDraftCopy): void {
+function requireCleanupEvidence(record: CaptureCleanupRecord, retired: RetiredCapture): void {
 	if (
 		record.copyDigest !== retired.digest ||
 		record.captureDigest !== retired.inventory.digest ||
@@ -900,10 +902,18 @@ export class SqlitePublications {
 		return record;
 	}
 
+	#retiredCapture(record: StoredOperation) {
+		const protection =
+			record.kind === "publish" && record.state === "failed"
+				? this.#retention.reference(publicationRecordId(record.operation))
+				: undefined;
+		return retiredCapture(record, this.#limits, protection);
+	}
+
 	cleanupCandidates(scope: PublicationScope, limit: number, after?: string): Page<CaptureCleanupCandidate> {
 		const { sessionId, consumerId } = parsePublicationScope(scope);
 		requireReceiptPage(limit, after);
-		// SQLite needs the explicit exclusion of cleanup receipts to use the partial operation_status index.
+		// A conflict can precede collection. Only a publisher that finished collection retained its dependencies.
 		const rows = this.#database
 			.prepare(`
 				SELECT copy.operation_key, copy.receipt, copy.checksum,
@@ -913,12 +923,16 @@ export class SqlitePublications {
 					AND cleanup.session_id = copy.session_id AND cleanup.consumer_id = copy.consumer_id
 					AND cleanup.cleanup_target = json_extract(copy.receipt, '$.operation.operationId')
 				WHERE copy.session_id = ? AND copy.consumer_id = ? AND copy.operation_key > ?
-					AND copy.kind <> 'capture-cleanup' AND copy.status = 'committed'
-					AND copy.kind = 'attach' AND json_extract(copy.receipt, '$.request.source.kind') = 'draft'
+					AND copy.kind <> 'capture-cleanup'
+					AND ((copy.kind = 'attach' AND copy.status = 'committed'
+							AND json_extract(copy.receipt, '$.request.source.kind') = 'draft')
+						OR (copy.kind = 'publish' AND (copy.state = 'committed'
+							OR (copy.state = 'failed' AND json_extract(copy.receipt, '$.failure.code') = 'conflict'
+								AND (? || copy.operation_key) IN (${retainedReferenceIds})))))
 					AND json_extract(cleanup.receipt, '$.deletion') IS NOT 'complete'
 				ORDER BY copy.operation_key LIMIT ?
 			`)
-			.iterate(sessionId, consumerId, after ?? "", limit + 1);
+			.iterate(sessionId, consumerId, after ?? "", PUBLICATION_RECORD_PREFIX, limit + 1);
 		const items: CaptureCleanupCandidate[] = [];
 		let last: OperationKey | undefined = undefined;
 		for (const row of rows) {
@@ -927,15 +941,15 @@ export class SqlitePublications {
 			}
 			const copy = this.#checkedReceipt(row);
 			if (
-				!isCopyAttachment(copy) ||
+				(!isCopyAttachment(copy) && copy.kind !== "publish") ||
 				copy.operation.sessionId !== sessionId ||
 				copy.operation.consumerId !== consumerId
 			) {
-				return invalid("Expected a COPY in this scope");
+				return invalid("Expected a capture in this scope");
 			}
-			const retired = retiredDraftCopy(copy);
+			const retired = this.#retiredCapture(copy);
 			if (!retired) {
-				return invalid("Expected a retired draft COPY in this scope");
+				return invalid("Expected a retired capture in this scope");
 			}
 			const pending = row["cleanup_key"] !== null;
 			if (pending) {
@@ -954,12 +968,27 @@ export class SqlitePublications {
 				}
 			}
 			last = copy.operation;
+			const summary = { bytes: retired.inventory.totalBytes, pending };
+			if (isCopyAttachment(copy)) {
+				items.push({
+					...summary,
+					copyOperationId: copy.operation.operationId,
+					artefactId: copy.result.binding.artefactId,
+					title: copy.result.initialArtefact.title,
+				});
+				continue;
+			}
+			if (copy.state !== "committed" && copy.state !== "failed") {
+				return invalid("Expected a terminal publication");
+			}
+			const { version } = copy.result;
 			items.push({
-				copyOperationId: copy.operation.operationId,
-				artefactId: copy.result.binding.artefactId,
-				title: copy.result.initialArtefact.title,
-				bytes: retired.inventory.totalBytes,
-				pending,
+				...summary,
+				publicationOperationId: copy.operation.operationId,
+				artefactId: version.ref.artefactId,
+				title: version.title,
+				version: version.ref.version,
+				status: copy.state,
 			});
 		}
 		return { items };
@@ -986,10 +1015,12 @@ export class SqlitePublications {
 
 	#requireCleanupTarget(record: CaptureCleanupRecord): void {
 		const row = this.#database
-			.prepare("SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ? AND kind = 'attach'")
+			.prepare(
+				"SELECT operation_key, receipt, checksum FROM operation WHERE operation_key = ? AND kind IN ('attach', 'publish')",
+			)
 			.get(this.#key(record.target));
 		const copy = row && this.#decode(row);
-		const retired = copy && isCopyAttachment(copy) ? retiredDraftCopy(copy) : undefined;
+		const retired = copy && this.#retiredCapture(copy);
 		if (!retired) {
 			throw new CaptureCleanupConflictError("ineligible");
 		}

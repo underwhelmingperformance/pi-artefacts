@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type { ArtefactId, OperationId } from "../api/types.ts";
+import { parseCaptureInventory } from "./capture-inventory.ts";
 import type { CaptureInventory } from "./capture-inventory.ts";
 import type { CopyAttachmentRecord } from "./copy-attachment.ts";
 import { FILE_PATH_LIMITS } from "./file-path.ts";
 import { arrayValues, fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
 import type { CapturedFileInfo, FileInputLimits } from "./owned-files.ts";
+import type { DurableReference } from "./retained-reference.ts";
 import { isUnsignedFileIdentityComponent } from "./runtime-lease.ts";
 import { operationKeyDigest, parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
+import { isCopyAttachment } from "./stored-operation.ts";
+import type { StoredOperation } from "./stored-operation.ts";
 
 export class CaptureCleanupConflictError extends Error {
 	override readonly name = "CaptureCleanupConflictError";
@@ -20,12 +25,12 @@ export class CaptureCleanupConflictError extends Error {
 	}
 }
 
-export interface RetiredDraftCopy {
+export interface RetiredCapture {
 	readonly inventory: CaptureInventory;
 	readonly digest: string;
 }
 
-export function retiredDraftCopy(copy: CopyAttachmentRecord): RetiredDraftCopy | undefined {
+export function retiredDraftCopy(copy: CopyAttachmentRecord): RetiredCapture | undefined {
 	if (copy.state !== "committed" || !("source" in copy.request) || !copy.capture) {
 		return undefined;
 	}
@@ -36,13 +41,67 @@ export function retiredDraftCopy(copy: CopyAttachmentRecord): RetiredDraftCopy |
 	return { inventory: copy.capture, digest };
 }
 
-export interface CaptureCleanupCandidate {
-	readonly copyOperationId: OperationId;
+export function retiredCapture(
+	record: StoredOperation,
+	limits: FileInputLimits,
+	protection: DurableReference | undefined,
+): RetiredCapture | undefined {
+	if (isCopyAttachment(record)) {
+		return retiredDraftCopy(record);
+	}
+	if (record.kind !== "publish" || (record.state !== "committed" && record.state !== "failed")) {
+		return undefined;
+	}
+
+	const { version } = record.result;
+	if (record.state === "failed") {
+		if (record.failure.code !== "conflict" || !protection) {
+			return undefined;
+		}
+		if (
+			!isDeepStrictEqual(protection.owner, { kind: "operation", operation: record.operation }) ||
+			!isDeepStrictEqual(protection.target, {
+				kind: "pending-publication",
+				ref: version.ref,
+				inventoryDigest: version.sha256,
+				libraryBundleId: version.libraryBundleId,
+			})
+		) {
+			throw new CaptureCleanupConflictError("target");
+		}
+	}
+	const inventory = parseCaptureInventory(
+		version.files.map(({ path, bytes, sha256: hash }) => ({ path, bytes, sha256: hash })),
+		limits,
+	);
+	if (inventory.digest !== version.sha256) {
+		throw new InputValidationError("The captured files disagree with the publication.");
+	}
+	// Pi can record the publication in the conversation after cleanup approval.
+	const terminal = { ...record, registry: undefined };
+	const digest = createHash("sha256")
+		.update("pi-artefacts:retired-publication:v1\0")
+		.update(JSON.stringify(terminal))
+		.digest("hex");
+	return { inventory, digest };
+}
+
+interface CaptureSummary {
 	readonly artefactId: ArtefactId;
 	readonly title: string;
 	readonly bytes: number;
 	readonly pending: boolean;
 }
+
+export type CaptureCleanupCandidate = CaptureSummary &
+	(
+		| { readonly copyOperationId: OperationId }
+		| {
+				readonly publicationOperationId: OperationId;
+				readonly version: number;
+				readonly status: "committed" | "failed";
+		  }
+	);
 
 export interface CaptureCleanupRequest {
 	readonly operation: OperationKey;
@@ -61,7 +120,7 @@ export interface CaptureCleanupProof {
 	readonly operations: string;
 	readonly capture: string;
 	readonly seal: string;
-	// Payload identities follow the deterministic layout derived from the original COPY inventory.
+	// Payload identities follow the deterministic layout derived from the original capture inventory.
 	readonly payload: readonly string[];
 }
 
