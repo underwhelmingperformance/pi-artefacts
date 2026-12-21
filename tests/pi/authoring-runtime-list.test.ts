@@ -127,6 +127,34 @@ describe("released Pi authoring artefact catalogue", () => {
 		expect([bindings.mock.calls, host.appendCalls.length]).toStrictEqual([[], appends]);
 	});
 
+	it("shows a checked passage and newest-first history only in interactive results", async () => {
+		const { client, create, publish, summary } = await fixture();
+		const created = await create("Notes");
+		const older = await publish(created, undefined, "Notes", "<p>Older page</p>");
+		const latest = await publish(older, 1, "Notes", "<p>İzmir &amp; the <b>Solar</b> Corona</p><p hidden>Private</p>");
+		const entry = { ...summary(created, "Notes"), head: latest.version.ref, versionCount: 2 };
+		const match = { ...entry, passage: "İzmir & the Solar Corona" };
+		const search = { scope: "workspace", query: "solar  CORONA" } as const;
+		expect([
+			await client.browse(search),
+			await client.browse({ ...search, artefactId: entry.id }),
+			await client.browse({ scope: "session", query: "notes" }),
+			await client.list(search),
+		]).toStrictEqual([
+			{ kind: "listing", catalogue: { items: [match] } },
+			{ kind: "detail", artefact: match, versions: { items: [latest.version, older.version] } },
+			{ kind: "listing", catalogue: { items: [entry] } },
+			{ items: [entry] },
+		]);
+	});
+
+	it("rejects invalid gallery selections before looking up a result", async () => {
+		const { client } = await fixture();
+		await expect(client.browse({ scope: "session", query: "", versionCursor: "old" })).rejects.toBeInstanceOf(
+			InputValidationError,
+		);
+	});
+
 	it("filters closed provenance scopes and case-insensitive metadata queries without granting branch authority", async () => {
 		const { client, root, create, summary } = await fixture();
 		const created = await create("Needle");

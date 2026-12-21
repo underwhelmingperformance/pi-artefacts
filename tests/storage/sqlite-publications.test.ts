@@ -309,6 +309,45 @@ describe("publication history in SQLite", () => {
 		]).toStrictEqual([receipts[0], versions.at(-1), versions[0]]);
 	});
 
+	it("pages backwards and forwards across gaps in newest-first history", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const first = publish(store, proposal());
+		const second = publish(store, proposal(first.result.successorBinding));
+		store.fail(store.reserve(proposal(second.result.successorBinding)), "source_changed");
+		const third = publish(store, proposal(second.result.successorBinding));
+		store.reserve(proposal(third.result.successorBinding));
+		const fourth = publish(store, proposal(third.result.successorBinding));
+		const fifth = publish(store, proposal(fourth.result.successorBinding));
+
+		const query = { artefactId: binding.artefactId, limit: 2 };
+		const latest = store.versions(query, "newest");
+		assert.ok(latest.nextCursor !== undefined);
+		const middle = store.versions({ ...query, cursor: latest.nextCursor }, "newest");
+		assert.ok(middle.nextCursor !== undefined);
+		assert.ok(middle.previousCursor !== undefined);
+		const oldest = store.versions({ ...query, cursor: middle.nextCursor }, "newest");
+		assert.ok(oldest.previousCursor !== undefined);
+		expect([latest, middle, oldest]).toStrictEqual([
+			{ items: [fifth.result.version, fourth.result.version], nextCursor: latest.nextCursor },
+			{
+				items: [third.result.version, second.result.version],
+				previousCursor: middle.previousCursor,
+				nextCursor: middle.nextCursor,
+			},
+			{ items: [first.result.version], previousCursor: oldest.previousCursor },
+		]);
+		expect([
+			store.versions({ ...query, cursor: oldest.previousCursor }, "newest"),
+			store.versions({ ...query, cursor: middle.previousCursor }, "newest"),
+		]).toStrictEqual([middle, latest]);
+		const { nextCursor } = latest;
+		const { previousCursor } = oldest;
+		expect(() => store.versions({ ...query, cursor: nextCursor })).toThrow(VersionCursorError);
+		publish(store, proposal(fifth.result.successorBinding));
+		expect(() => store.versions({ ...query, cursor: previousCursor }, "newest")).toThrow(VersionCursorError);
+	});
+
 	it("keeps reservations invisible and never reuses a failed number", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);

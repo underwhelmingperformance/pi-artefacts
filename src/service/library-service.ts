@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { ArtefactId, ArtefactSummary, Page, PublishedContentUsage } from "../api/types.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
+import { publicationFields } from "../domain/publication.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { AppDataStore } from "../storage/app-data-store.ts";
 import {
@@ -14,7 +15,7 @@ import {
 	searchCatalogue,
 	readCatalogueUsageInventory,
 } from "../storage/artefact-catalogue.ts";
-import type { CatalogueOrigin } from "../storage/artefact-catalogue.ts";
+import type { CatalogueOrigin, CatalogueMatch } from "../storage/artefact-catalogue.ts";
 import { CatalogueHeadText, HEAD_TEXT_SOURCE_BYTES, HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import type { DraftOwnerCorroboration } from "../storage/draft-owner-corroboration.ts";
 import { Drafts } from "../storage/drafts.ts";
@@ -83,18 +84,33 @@ export class LibraryService {
 	}
 
 	readGallery(context: LibraryContext, input: GalleryQuery): Promise<GalleryPage> {
-		const { scope, query, cursor, ...selection } = input;
+		const fields = validateInput(() =>
+			publicationFields(input, ["scope", "query"], ["cursor", "artefactId", "versionCursor"]),
+		);
 		const { storageId } = this.#root.identity;
-		const page = new CataloguePage(storageId, context, {
-			scope,
-			query,
-			...(cursor === undefined ? {} : { cursor }),
-			limit: 20,
-		});
+		const page = new CataloguePage(
+			storageId,
+			context,
+			{
+				scope: fields.get("scope"),
+				query: fields.get("query"),
+				...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
+				limit: 20,
+			},
+			"passages",
+		);
+		const versions =
+			fields.has("artefactId") || fields.has("versionCursor")
+				? VersionPage.input({
+						artefactId: fields.get("artefactId"),
+						...(fields.has("versionCursor") ? { cursor: fields.get("versionCursor") } : {}),
+						limit: 10,
+					})
+				: undefined;
 		// The operations fence serialises publication, so the selected history shares the catalogue snapshot.
 		return this.#readCataloguePage(page, context.signal, context.signal, (catalogue, fencedScope) =>
-			readGalleryPage(selection, catalogue, (request) =>
-				this.#root.publications(fencedScope).versions(VersionPage.input(request)),
+			readGalleryPage(versions, catalogue, (request) =>
+				this.#root.publications(fencedScope).versions(request, "newest"),
 			),
 		);
 	}
@@ -103,7 +119,7 @@ export class LibraryService {
 		page: CataloguePage,
 		admission: Readonly<AbortSignal>,
 		signal: Readonly<AbortSignal>,
-		use: (catalogue: Page<ArtefactSummary>, scope: LockScope) => Value | Promise<Value>,
+		use: (catalogue: Page<CatalogueMatch>, scope: LockScope) => Value | Promise<Value>,
 	): Promise<Value> {
 		this.#access.requireAdmission(admission);
 		return this.#root.run(async (scope) => {

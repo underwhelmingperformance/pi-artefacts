@@ -85,3 +85,89 @@ nav {
 		@apply w-full;
 	}
 }
+
+.gallery {
+	@apply max-w-[56rem];
+}
+
+.gallery header {
+	@apply mb-3 flex flex-wrap items-baseline gap-x-4;
+}
+
+.gallery h1 {
+	@apply m-0 text-[1.625rem];
+}
+
+.gallery h2 {
+	@apply mb-1 mt-5 text-[1.25rem];
+}
+
+.gallery h3 {
+	@apply m-0 text-[1.0625rem];
+}
+
+.gallery p {
+	@apply my-1;
+}
+
+.gallery form label:has(input) {
+	@apply min-w-0 grow;
+}
+
+.gallery input,
+.gallery select,
+.gallery button {
+	@apply h-10 rounded-[0.5rem] px-3;
+}
+
+.gallery button {
+	@apply cursor-pointer border-view-accent bg-view-accent font-[600] text-view-surface;
+}
+
+.gallery ol {
+	@apply mt-0 list-none p-0;
+}
+
+.gallery li {
+	@apply border-t border-x-0 border-b-0 border-solid border-view-border py-3;
+}
+
+.gallery blockquote {
+	@apply mx-0 my-2 border-y-0 border-r-0 border-l-2 border-solid border-view-accent pl-3;
+}
+
+.gallery-row {
+	@apply flex flex-wrap items-center justify-between gap-2;
+}
+
+.gallery-info {
+	@apply flex flex-wrap gap-x-4;
+}
+
+.gallery-info,
+.gallery header p,
+.gallery #search-help {
+	@apply text-[0.875rem] text-view-border;
+}
+
+.gallery-info details {
+	@apply min-w-0 flex-1;
+}
+
+.gallery-info summary {
+	@apply w-fit cursor-pointer text-view-accent;
+}
+
+.gallery-info dl {
+	@apply text-[color:var(--source-fg)];
+}
+
+@media (max-width: 40rem) {
+	.gallery-info dl {
+		@apply grid-cols-1;
+	}
+
+	.gallery-info dt {
+		@apply font-[600];
+	}
+}

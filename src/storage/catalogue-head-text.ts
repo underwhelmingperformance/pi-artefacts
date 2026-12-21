@@ -32,6 +32,25 @@ export function normaliseCatalogueText(text: string): string {
 	return text.toLowerCase().replaceAll(/\s+/gu, " ").trim();
 }
 
+export function matchingPassage(text: string, match: number, length: number): string {
+	const context = 60;
+	let start = 0;
+	let end = 0;
+	let offset = 0;
+	// Lowercasing can expand a character. Search offsets are in the folded text.
+	for (const character of text) {
+		offset += character.toLowerCase().length;
+		end += character.length;
+		if (offset <= match - context) {
+			start = end;
+		}
+		if (offset >= match + length + context) {
+			break;
+		}
+	}
+	return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
+}
+
 /** Static authored text only: CSS and accessibility attributes do not determine visibility here. */
 export function extractCatalogueHeadText(data: Readonly<Uint8Array>): string {
 	if (data.byteLength > HEAD_TEXT_SOURCE_BYTES) {
@@ -127,8 +146,8 @@ export function extractCatalogueHeadText(data: Readonly<Uint8Array>): string {
 			}
 		}
 	}
-	const text = normaliseCatalogueText(pieces.join(" "));
-	if (Buffer.byteLength(text) > TEXT_BYTES) {
+	const text = pieces.join(" ").replaceAll(/\s+/gu, " ").trim();
+	if (Buffer.byteLength(text.toLowerCase()) > TEXT_BYTES) {
 		throw new HeadTextLimitError();
 	}
 	return text;

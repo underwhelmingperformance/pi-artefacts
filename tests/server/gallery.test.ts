@@ -59,6 +59,7 @@ const latestVersion: VersionInfo = {
 };
 const catalogueCursor = "checked+cursor";
 const versionCursor = "version cursor/%";
+const newerCursor = "newer cursor";
 const origin = "http://127.0.0.1:32123";
 const { host } = new URL(origin);
 const capability = "c".repeat(64);
@@ -123,13 +124,22 @@ async function fixture(first = firstSummary) {
 		read: (input) => {
 			const { scope, query, cursor } = input;
 			const catalogue = list({ scope, query, ...(cursor === undefined ? {} : { cursor }), limit: 20 });
-			return readGalleryPage(input, catalogue, (versions) => {
+			const { artefactId, versionCursor: history } = input;
+			const selection =
+				artefactId === undefined
+					? undefined
+					: {
+							artefactId,
+							limit: 10,
+							...(history === undefined ? {} : { cursor: history }),
+						};
+			return readGalleryPage(selection, catalogue, (versions) => {
 				reads.push(versions);
-				if (versions.cursor === undefined) {
+				if (versions.cursor === undefined || versions.cursor === newerCursor) {
 					return Promise.resolve({ items: [latestVersion], nextCursor: versionCursor });
 				}
 				return versions.cursor === versionCursor
-					? Promise.resolve({ items: [firstVersion] })
+					? Promise.resolve({ items: [firstVersion], previousCursor: newerCursor })
 					: Promise.reject(new VersionCursorError());
 			});
 		},
@@ -182,7 +192,9 @@ describe("trusted gallery", () => {
 		const listing = await request(`${path}?${selection.toString()}`);
 		const nextListing = await request(linkTarget(listing.body, "Next results"));
 		const detail = await request(linkTarget(nextListing.body, summary.title));
-		const nextVersions = await request(linkTarget(detail.body, "Next versions"));
+		const nextVersions = await request(linkTarget(detail.body, "Older versions"));
+		const newer = await request(linkTarget(nextVersions.body, "Newer versions"));
+		expect(newer).toStrictEqual(detail);
 		const back = await request(linkTarget(nextVersions.body, "Back to results"));
 		const wrongPage = await request(`${path}?${selection.toString()}&artefactId=${id}`);
 		const outsideScope = await request(`${path}?scope=session&artefactId=${id}`);
@@ -215,6 +227,8 @@ describe("trusted gallery", () => {
 				{ artefactId: id, limit: 10 },
 				{ scope: "global", query, cursor: catalogueCursor, limit: 20 },
 				{ artefactId: id, cursor: versionCursor, limit: 10 },
+				{ scope: "global", query, cursor: catalogueCursor, limit: 20 },
+				{ artefactId: id, cursor: newerCursor, limit: 10 },
 				{ scope: "global", query, cursor: catalogueCursor, limit: 20 },
 				{ scope: "global", query, limit: 20 },
 				{ scope: "session", query: "", limit: 20 },

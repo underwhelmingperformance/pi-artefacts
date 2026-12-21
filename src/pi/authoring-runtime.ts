@@ -42,6 +42,7 @@ import {
 } from "../service/authoring-service.ts";
 import type { AuthoringContext, AuthoringOptions } from "../service/authoring-service.ts";
 import { BindingOperationReads } from "../service/binding-operation-reads.ts";
+import type { GalleryPage, GalleryQuery } from "../service/gallery-reads.ts";
 import { PendingReconciliationScheduler } from "../service/pending-reconciliation-scheduler.ts";
 import { PreviewChecks } from "../service/preview-checks.ts";
 import type { PreviewCheckHost } from "../service/preview-checks.ts";
@@ -124,6 +125,7 @@ export interface AuthoringClient {
 		options?: CallOptions,
 		isOriginActive?: () => boolean,
 	) => AdmittedGalleryLaunch;
+	readonly browse: (input: GalleryQuery, options?: CallOptions) => Promise<GalleryPage>;
 	readonly list: (input: unknown, options?: unknown) => Promise<Page<ArtefactSummary>>;
 	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
 	readonly publishedContentUsage: (input: unknown, options?: unknown) => Promise<PublishedContentUsage>;
@@ -505,6 +507,18 @@ export class PiAuthoringRuntime {
 			}
 			return { selected, ref, current };
 		};
+		const browse = async (
+			query: GalleryQuery,
+			callerSignal?: Readonly<AbortSignal>,
+			setResponseGuard?: (active: () => boolean) => void,
+		) => {
+			const current = context(callerSignal);
+			current.requireAdmission();
+			setResponseGuard?.(current.isBranchActive);
+			const result = await service.readGallery(current, query);
+			current.requireAdmission();
+			return result;
+		};
 		const dependencies = this.#composition.staticPreview;
 		const openPreview = (
 			input: ReturnType<typeof staticOpenInput>,
@@ -587,16 +601,13 @@ export class PiAuthoringRuntime {
 						current.requireAdmission();
 						return result;
 					},
-					readGallery: async (query, setResponseGuard, viewerSignal) => {
-						// Each navigation has its own run admission, bounded by the original client and branch.
-						const current = context(viewerSignal);
-						current.requireAdmission();
-						// Dispatch can follow run completion, but the client and navigation branch must still be active.
-						setResponseGuard(current.isBranchActive);
-						const result = await service.readGallery(current, query);
-						current.requireAdmission();
-						return result;
-					},
+					openGalleryVersion: (ref, requestSignal) =>
+						requestPreview(
+							{ target: { kind: "version", ref }, viewer: "static" },
+							{ signal: requestSignal },
+							"handoff",
+						),
+					readGallery: (query, setResponseGuard, viewerSignal) => browse(query, viewerSignal, setResponseGuard),
 					requireSelection: (selected) => {
 						const current = this.#selectedBinding(selected.id);
 						if (
@@ -639,7 +650,7 @@ export class PiAuthoringRuntime {
 			};
 			return { ...admitted, requireAdmission };
 		};
-		const requestPreview = (openInput: unknown, options: unknown, mode: StaticViewerOpenMode) => {
+		const requestPreview = (openInput: unknown, options: unknown, mode: StaticViewerOpenMode): StaticViewerOpen => {
 			const input = staticOpenInput(openInput);
 			if (mode === "handoff" && input.target.kind === "gallery") {
 				throw new InputValidationError("Use admitGalleryLaunch to open a gallery");
@@ -728,6 +739,7 @@ export class PiAuthoringRuntime {
 			open: (input, options) => requestPreview(input, options, "open").receipt,
 			admitPreview: (input, options) => requestPreview(input, options, "handoff"),
 			admitGalleryLaunch,
+			browse: (query, options) => browse(query, callOptionsSignal(options)),
 			list: (input, options) =>
 				service.list({ signal, sessionId: connected.sessionId, workspaceId: this.#workspaceId }, input, options),
 			publishedContentUsage: (input, options) =>

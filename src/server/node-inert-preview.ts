@@ -11,7 +11,7 @@ import { errorCause } from "../storage/errors.ts";
 import { followedVersionOpener } from "./followed-version-opener.ts";
 import type { OpenFollowing } from "./following.ts";
 import { startGallery } from "./gallery.ts";
-import type { GalleryRead } from "./gallery.ts";
+import type { GalleryOpen, GalleryRead } from "./gallery.ts";
 import { previewResponse, startInertPreview } from "./inert-preview.ts";
 import type {
 	InertPreview,
@@ -78,6 +78,7 @@ export const listenNodeResources: LoopbackListener<ResourceResult | Promise<Reso
 				const routed = await handler({
 					method: request.method ?? "",
 					target: request.url ?? "",
+					rawHeaders: request.rawHeaders,
 					hosts,
 					get disconnectSignal() {
 						return (lifetime.disconnectSignal ??= responseDisconnectSignal(request.socket, response));
@@ -299,8 +300,15 @@ export function startNodeGallery(
 	scope: Scope,
 	read: GalleryRead,
 	isRequestActive?: () => boolean,
+	open?: GalleryOpen,
 ): Promise<StaticViewer> {
-	return startGallery(scope, { read, isRequestActive, listen: listenNodeLoopback, capability: nodePreviewCapability });
+	return startGallery(scope, {
+		read,
+		open,
+		isRequestActive,
+		listen: listenNodeLoopback,
+		capability: nodePreviewCapability,
+	});
 }
 
 function nodePreviewCapability(): string {

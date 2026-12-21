@@ -680,8 +680,11 @@ class PublicationQueries {
 		}));
 	}
 
-	versions(input: Queries["versions"]["args"][0]): Promise<Result<"versions">> {
-		return this.#send<"versions">(() => ({ query: { method: "versions", args: [VersionPage.input(input)] } }));
+	versions(
+		input: Queries["versions"]["args"][0],
+		order: Queries["versions"]["args"][1] = "oldest",
+	): Promise<Result<"versions">> {
+		return this.#send<"versions">(() => ({ query: { method: "versions", args: [VersionPage.input(input), order] } }));
 	}
 }
 

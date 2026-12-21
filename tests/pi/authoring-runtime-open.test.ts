@@ -1136,6 +1136,66 @@ describe("native static open", () => {
 		},
 	);
 
+	it("checks the gallery result again before handing off a viewer", async () => {
+		const started = barrier();
+		const resume = barrier();
+		const selections: unknown[] = [];
+		const { client, published, roots } = await fixture({
+			start: async (ref, reader, previous, selection) => {
+				selections.push(selection);
+				started.resolve();
+				await resume.promise;
+				return startNodeInertPreview(ref, reader, previous);
+			},
+		});
+		const { url } = await client.open({ target: { kind: "gallery", scope: "session" }, viewer: "static" });
+		const target = `${url}/open/${published.version.ref.artefactId}/1?scope=session&query=`;
+		const headers = { "Sec-Fetch-Site": "same-origin", Origin: new URL(url).origin };
+		const get = await fetchLoopback(target);
+		const crossOrigin = await fetch(target, { method: "POST", headers: { ...headers, "Sec-Fetch-Site": "same-site" } });
+		const wrongOrigin = await fetch(target, { method: "POST", headers: { ...headers, Origin: "https://example.org" } });
+		const missing = await fetch(`${target}absent`, { method: "POST", headers });
+		expect({
+			statuses: [get.status, crossOrigin.status, wrongOrigin.status, missing.status],
+			selections,
+		}).toStrictEqual({
+			statuses: [404, 404, 404, 409],
+			selections: [],
+		});
+
+		const pending = fetch(target, { method: "POST", headers, redirect: "manual" });
+		await expect(Promise.race([started.promise.then(() => "started"), pending])).resolves.toBe("started");
+		await client.publish(
+			{
+				bindingId: published.binding.id,
+				expectedBindingGeneration: published.binding.generation,
+				base_version: published.version.ref.version,
+				versionDescription: "Superseding publication",
+				source: {
+					kind: "files",
+					files: [{ path: "index.html", content: { kind: "utf8", text: "<p>New version</p>" } }],
+				},
+			},
+			{ operationId: newOperationId() },
+		);
+		resume.resolve();
+		const response = await pending;
+		const root = roots.at(-1);
+		assert.ok(root);
+		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
+		expect({
+			status: response.status,
+			redirect: response.headers.has("location"),
+			selections,
+			pins: pins.records,
+		}).toStrictEqual({
+			status: 409,
+			redirect: false,
+			selections: [undefined],
+			pins: [],
+		});
+	});
+
 	it("denies gallery reads before tree revocation and closes the listener when the lifecycle catches up", async () => {
 		const entered = barrier();
 		const release = barrier();
@@ -1172,7 +1232,7 @@ describe("native static open", () => {
 			before: 200,
 			during: 409,
 			active: true,
-			explanation: "The gallery is not available during a session transition. Reopen it if the session has changed.",
+			explanation: "Pi is changing sessions. Reopen the gallery when Pi is ready.",
 		});
 		release.resolve();
 		await navigation;

@@ -31,7 +31,7 @@ describe("catalogue head text derived cache", () => {
 			cache.text("store", first),
 			cache.text("store", second),
 			cache.text("other", first),
-		]).toStrictEqual(["first", "first", "second", "first"]);
+		]).toStrictEqual(["First", "First", "Second", "First"]);
 		expect(extract.mock.calls.map(([data]) => new TextDecoder().decode(data))).toStrictEqual([
 			"<p>First</p>",
 			"<p>Second</p>",
@@ -48,9 +48,9 @@ describe("catalogue head text derived cache", () => {
 		const first = snapshot("First");
 		const second = snapshot("Second");
 		expect([cache.text("store", first), cache.text("store", second), cache.text("store", first)]).toStrictEqual([
-			"first",
-			"second",
-			"first",
+			"First",
+			"Second",
+			"First",
 		]);
 		expect(extract).toHaveBeenCalledTimes(3);
 	});
@@ -64,7 +64,7 @@ describe("catalogue head text derived cache", () => {
 		expect(() => cache.text("store", { ...invalid, files: [{ ...file, data: new Uint8Array([0xff]) }] })).toThrow(
 			HeadTextEvidenceError,
 		);
-		expect(cache.text("store", invalid)).toBe("valid");
+		expect(cache.text("store", invalid)).toBe("Valid");
 		expect(() => cache.text("store", { ...invalid, truncated: true })).toThrow(HeadTextLimitError);
 		expect(extract).toHaveBeenCalledTimes(2);
 	});
@@ -78,7 +78,7 @@ describe("catalogue static head body text", () => {
 		<!-- privatecomment --><img alt="privateattribute"><svg><text>Visible SVG</text><script>privatesvg</script></svg>
 		<div aria-hidden="true">aria text</div><span style="display:none">css text</span><input value="privatevalue">`;
 		expect(extractCatalogueHeadText(new TextEncoder().encode(source))).toBe(
-			"fish & chips two words visible svg aria text css text",
+			"Fish & CHIPS two words Visible SVG aria text css text",
 		);
 	});
 
@@ -89,11 +89,11 @@ describe("catalogue static head body text", () => {
 
 	it("excludes HTML textarea values while retaining the surrounding authored text", () => {
 		const source = '<label for="notes">Notes</label><textarea id="notes">Private &amp; value</textarea><p>Help</p>';
-		expect(extractCatalogueHeadText(new TextEncoder().encode(source))).toBe("notes help");
+		expect(extractCatalogueHeadText(new TextEncoder().encode(source))).toBe("Notes Help");
 	});
 
 	it("handles malformed HTML using the HTML parser", () => {
-		expect(extractCatalogueHeadText(new TextEncoder().encode("<p>A&nbsp;<b>B<p>C &lt; D"))).toBe("a b c < d");
+		expect(extractCatalogueHeadText(new TextEncoder().encode("<p>A&nbsp;<b>B<p>C &lt; D"))).toBe("A B C < D");
 	});
 
 	it("rejects invalid UTF-8 rather than searching replacement text", () => {
@@ -102,7 +102,7 @@ describe("catalogue static head body text", () => {
 
 	it.each([
 		{ source: `<!--${"x".repeat(262_137)}-->`, expected: "" },
-		{ source: "X".repeat(262_144), expected: "x".repeat(262_144) },
+		{ source: "X".repeat(262_144), expected: "X".repeat(262_144) },
 		{ source: "<i></i>".repeat(9996), expected: "" },
 		{ source: "<div>".repeat(126), expected: "" },
 	])("accepts the exact source, node and depth boundaries %#", ({ source, expected }) => {

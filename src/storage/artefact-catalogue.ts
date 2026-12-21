@@ -18,6 +18,7 @@ import {
 	HeadTextEvidenceError,
 	HeadTextLimitError,
 	normaliseCatalogueText,
+	matchingPassage,
 } from "./catalogue-head-text.ts";
 import { DraftOwnerCorroboration } from "./draft-owner-corroboration.ts";
 import { LockCancelledError } from "./errors.ts";
@@ -40,6 +41,10 @@ export class CatalogueCursorError extends Error {
 	}
 }
 
+export interface CatalogueMatch extends ArtefactSummary {
+	readonly passage?: string;
+}
+
 /** Ephemeral metadata selection, not a second source of persisted catalogue facts. */
 export class CataloguePage {
 	readonly #context: string;
@@ -48,10 +53,17 @@ export class CataloguePage {
 	readonly #query: string;
 	readonly #limit: number;
 	readonly #cursor: { readonly generation: string; readonly after: string } | undefined;
-	readonly #items: ArtefactSummary[] = [];
+	readonly #items: CatalogueMatch[] = [];
+	readonly #includePassages: boolean;
 	#foundCursor = false;
 
-	constructor(storageId: string, origin: CatalogueOrigin, value: unknown) {
+	constructor(
+		storageId: string,
+		origin: CatalogueOrigin,
+		value: unknown,
+		presentation: "metadata" | "passages" = "metadata",
+	) {
+		this.#includePassages = presentation === "passages";
 		const input = validateInput(
 			(): {
 				readonly fields: ReadonlyMap<string, unknown>;
@@ -147,9 +159,13 @@ export class CataloguePage {
 	}
 
 	add(summary: ArtefactSummary, bodyText = ""): void {
+		if (!this.eligible(summary)) {
+			return;
+		}
+		const match = this.searchesText ? normaliseCatalogueText(bodyText).indexOf(this.#query) : -1;
 		if (
-			!this.eligible(summary) ||
-			![summary.title, summary.description, bodyText].some((text) => normaliseCatalogueText(text).includes(this.#query))
+			match < 0 &&
+			![summary.title, summary.description].some((text) => normaliseCatalogueText(text).includes(this.#query))
 		) {
 			return;
 		}
@@ -157,7 +173,11 @@ export class CataloguePage {
 			this.#foundCursor ||= summary.id === this.#cursor.after;
 			return;
 		}
-		this.#items.push(summary);
+		this.#items.push(
+			this.#includePassages && match >= 0
+				? { ...summary, passage: matchingPassage(bodyText, match, this.#query.length) }
+				: summary,
+		);
 		this.#items.sort((first, second) => {
 			if (first.id === second.id) {
 				return 0;
@@ -167,7 +187,7 @@ export class CataloguePage {
 		this.#items.splice(this.#limit + 1);
 	}
 
-	finish(generation: string): Page<ArtefactSummary> {
+	finish(generation: string): Page<CatalogueMatch> {
 		if (this.#cursor && (this.#cursor.generation !== generation || !this.#foundCursor || this.#items.length === 0)) {
 			throw new CatalogueCursorError();
 		}
@@ -188,7 +208,7 @@ export async function readCatalogue(
 	root: StoreRoot,
 	page: CataloguePage,
 	scope: LockScope,
-): Promise<Page<ArtefactSummary>> {
+): Promise<Page<CatalogueMatch>> {
 	const generation = await root.publications(scope).catalogueGeneration();
 	await readCatalogueInventory(
 		root,

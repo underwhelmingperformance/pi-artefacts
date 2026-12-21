@@ -24,7 +24,7 @@ import type { BindingSnapshot, OpenInput, OpenReceipt, Scope, VersionRef } from 
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import type { OpenFollowing, ReadFollowing } from "../server/following.ts";
-import type { GalleryRead, SetGalleryResponseGuard } from "../server/gallery.ts";
+import type { GalleryOpen, GalleryRead, SetGalleryResponseGuard } from "../server/gallery.ts";
 import { InertPreviewError } from "../server/inert-preview.ts";
 import type {
 	CheckedPublishedReader,
@@ -71,7 +71,12 @@ export interface StaticPreviewDependencies {
 		previousSource?: PreviousSource,
 		selection?: ExactReviewDraftSelection,
 	) => Promise<InertPreview>;
-	readonly startGallery?: (scope: Scope, read: GalleryRead, isRequestActive?: () => boolean) => Promise<StaticViewer>;
+	readonly startGallery?: (
+		scope: Scope,
+		read: GalleryRead,
+		isRequestActive?: () => boolean,
+		open?: GalleryOpen,
+	) => Promise<StaticViewer>;
 	readonly viewerId: () => string;
 	readonly now?: () => Date;
 	readonly reader?: (root: StoreRoot, scope: LockScope) => CheckedPublishedReader;
@@ -358,6 +363,7 @@ export class StaticPreviews {
 			readonly openFollowing: (opening: BindingSnapshot) => OpenFollowing;
 			readonly follow: (binding: BindingSnapshot, viewerSignal: Readonly<AbortSignal>) => ReadFollowing;
 			readonly readPreviousSource?: ReadPreviousSource;
+			readonly openGalleryVersion: GalleryOpen;
 			readonly readGallery: (
 				query: GalleryQuery,
 				setResponseGuard: SetGalleryResponseGuard,
@@ -548,7 +554,10 @@ export class StaticPreviews {
 					}
 					const readGallery: GalleryRead = (query, guard) => context.readGallery(query, guard, startupSignal);
 					if (!input.launch) {
-						await usePreview(() => startGallery(target.scope, readGallery), target.scope);
+						await usePreview(
+							() => startGallery(target.scope, readGallery, undefined, context.openGalleryVersion),
+							target.scope,
+						);
 						return;
 					}
 					const requireRequestAdmission = (): void => {
@@ -580,7 +589,10 @@ export class StaticPreviews {
 						requireRequestAdmission();
 						return result;
 					};
-					await usePreview(() => startGallery(target.scope, read, isRequestActive), target.scope);
+					await usePreview(
+						() => startGallery(target.scope, read, isRequestActive, context.openGalleryVersion),
+						target.scope,
+					);
 					return;
 				}
 				const bindings = target.kind === "binding" ? await context.bindings(admission) : [];

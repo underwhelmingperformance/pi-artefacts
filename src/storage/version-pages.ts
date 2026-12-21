@@ -4,6 +4,12 @@ import { InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { publicationFields } from "../domain/publication.ts";
 import { publicationListingDigest } from "./publication-pages.ts";
 
+export type VersionOrder = "oldest" | "newest";
+
+export interface VersionHistory extends Page<VersionInfo> {
+	readonly previousCursor?: string;
+}
+
 export class VersionCursorError extends Error {
 	override readonly name = "VersionCursorError";
 	constructor() {
@@ -18,7 +24,8 @@ export class VersionPage {
 		return this.request.artefactId;
 	}
 	readonly #context: string;
-	readonly #cursor: { readonly generation: string; readonly after: number } | undefined;
+	readonly #order: VersionOrder;
+	readonly #cursor: { readonly generation: string; readonly after: number; readonly newer: boolean } | undefined;
 
 	static input(value: unknown): VersionsInput & { readonly limit: number } {
 		const input = validateInput(() => {
@@ -41,18 +48,28 @@ export class VersionPage {
 		return { artefactId, limit, cursor };
 	}
 
-	constructor(storageId: string, value: unknown) {
+	constructor(storageId: string, value: unknown, order: VersionOrder = "oldest") {
+		this.#order = order;
 		const input = VersionPage.input(value);
 		this.request = input;
-		this.#context = publicationListingDigest({ kind: "versions:v1", storageId, artefactId: this.artefactId });
+		this.#context = publicationListingDigest({
+			kind: order === "newest" ? "history:v1" : "versions:v1",
+			storageId,
+			artefactId: this.artefactId,
+		});
 		if (input.cursor !== undefined) {
 			try {
 				const parsed: unknown = JSON.parse(input.cursor);
-				const fields = publicationFields(parsed, ["context", "generation", "after"]);
+				const fields = publicationFields(
+					parsed,
+					["context", "generation", "after"],
+					order === "newest" ? ["newer"] : [],
+				);
 				const generation = fields.get("generation");
 				const after = fields.get("after");
 				if (
 					fields.get("context") !== this.#context ||
+					(fields.has("newer") && fields.get("newer") !== true) ||
 					typeof generation !== "string" ||
 					!/^[a-f\d]{64}$/u.test(generation) ||
 					typeof after !== "number" ||
@@ -61,7 +78,7 @@ export class VersionPage {
 				) {
 					throw new VersionCursorError();
 				}
-				this.#cursor = { generation, after };
+				this.#cursor = { generation, after, newer: fields.has("newer") };
 			} catch {
 				throw new VersionCursorError();
 			}
@@ -71,22 +88,39 @@ export class VersionPage {
 	select(
 		generation: string,
 		contains: (version: number) => boolean,
-		fetch: (after: number, count: number) => readonly VersionInfo[],
-	): Page<VersionInfo> {
+		fetch: (anchor: number | undefined, count: number, order: VersionOrder) => readonly VersionInfo[],
+	): VersionHistory {
 		const cursor = this.#cursor;
 		if (cursor && (cursor.generation !== generation || !contains(cursor.after))) {
 			throw new VersionCursorError();
 		}
-		const remaining = fetch(cursor?.after ?? 0, this.request.limit + 1);
+		const newer = cursor?.newer === true;
+		const remaining = fetch(cursor?.after, this.request.limit + 1, newer ? "oldest" : this.#order);
 		if (cursor && remaining.length === 0) {
 			throw new VersionCursorError();
 		}
 		const items = remaining.slice(0, this.request.limit);
+		if (newer) {
+			items.reverse();
+		}
+		const [first] = items;
 		const last = items.at(-1);
+		const more = remaining.length > this.request.limit;
+		const hasPrevious = this.#order === "newest" && (newer ? more : cursor !== undefined);
 		return structuredClone({
 			items,
-			...(remaining.length > this.request.limit && last
+			...((newer || more) && last
 				? { nextCursor: JSON.stringify({ context: this.#context, generation, after: last.ref.version }) }
+				: {}),
+			...(hasPrevious && first
+				? {
+						previousCursor: JSON.stringify({
+							context: this.#context,
+							generation,
+							after: first.ref.version,
+							newer: true,
+						}),
+					}
 				: {}),
 		});
 	}

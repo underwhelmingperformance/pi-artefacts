@@ -67,6 +67,7 @@ export interface PreviewRequest {
 	readonly method: string;
 	readonly target: string;
 	readonly hosts: readonly string[];
+	readonly rawHeaders?: readonly string[];
 	readonly disconnectSignal?: Readonly<AbortSignal>;
 }
 

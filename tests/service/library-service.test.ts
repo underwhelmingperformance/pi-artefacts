@@ -7,7 +7,9 @@ import { seedReferenceVersion, withReferenceStore } from "../storage/retained-re
 describe("library service", () => {
 	it("shows version history only when the selected artefact matches the gallery search", async () => {
 		await withReferenceStore(async (root) => {
-			const { version } = await seedReferenceVersion(root, "<p>Needle</p>");
+			const prefix = "İ".repeat(64);
+			const suffix = "🌞".repeat(32);
+			const { version } = await seedReferenceVersion(root, `<p>${prefix}Needle${suffix}</p>`);
 			const { initialArtefact } = publicationInput();
 			const { artefactId } = version.ref;
 			const service = new AuthoringService(root);
@@ -20,7 +22,13 @@ describe("library service", () => {
 			expect([await detail("needle"), await detail("missing")]).toStrictEqual([
 				{
 					kind: "detail",
-					artefact: { ...initialArtefact, id: artefactId, head: version.ref, versionCount: 1 },
+					artefact: {
+						...initialArtefact,
+						id: artefactId,
+						head: version.ref,
+						versionCount: 1,
+						passage: `…${"İ".repeat(30)}Needle${"🌞".repeat(30)}…`,
+					},
 					versions: { items: [version] },
 				},
 				{ kind: "missing" },

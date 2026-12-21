@@ -1,4 +1,8 @@
-import type { ArtefactId, ArtefactSummary, Page, Scope, VersionInfo, VersionsInput } from "../api/types.ts";
+import type { ArtefactId, Page, Scope, VersionsInput } from "../api/types.ts";
+import type { CatalogueMatch } from "../storage/artefact-catalogue.ts";
+import type { VersionHistory } from "../storage/version-pages.ts";
+
+export type GalleryEntry = CatalogueMatch;
 
 export interface GalleryQuery {
 	readonly scope: Scope;
@@ -9,28 +13,23 @@ export interface GalleryQuery {
 }
 
 export type GalleryPage =
-	| { readonly kind: "listing"; readonly catalogue: Page<ArtefactSummary> }
-	| { readonly kind: "detail"; readonly artefact: ArtefactSummary; readonly versions: Page<VersionInfo> }
+	| { readonly kind: "listing"; readonly catalogue: Page<GalleryEntry> }
+	| { readonly kind: "detail"; readonly artefact: GalleryEntry; readonly versions: VersionHistory }
 	| { readonly kind: "missing" };
 
 export async function readGalleryPage(
-	input: Pick<GalleryQuery, "artefactId" | "versionCursor">,
-	catalogue: Page<ArtefactSummary>,
-	readVersions: (input: VersionsInput) => Promise<Page<VersionInfo>>,
+	input: VersionsInput | undefined,
+	catalogue: Page<GalleryEntry>,
+	readVersions: (input: VersionsInput) => Promise<VersionHistory>,
 ): Promise<GalleryPage> {
-	const { artefactId, versionCursor } = input;
-	if (artefactId === undefined) {
+	if (input === undefined) {
 		return { kind: "listing", catalogue };
 	}
 	// A detail link is a selection from the checked catalogue page, not an independent lookup by ID.
-	const artefact = catalogue.items.find(({ id }) => id === artefactId);
+	const artefact = catalogue.items.find(({ id }) => id === input.artefactId);
 	if (artefact === undefined) {
 		return { kind: "missing" };
 	}
-	const versions = await readVersions({
-		artefactId,
-		...(versionCursor === undefined ? {} : { cursor: versionCursor }),
-		limit: 10,
-	});
+	const versions = await readVersions(input);
 	return { kind: "detail", artefact, versions };
 }

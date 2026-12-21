@@ -124,6 +124,7 @@ import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
 import type { ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
+import type { VersionHistory, VersionOrder } from "./version-pages.ts";
 
 type CatalogueEntry = {
 	readonly id: ArtefactId;
@@ -2043,21 +2044,25 @@ export class SqlitePublications {
 		});
 	}
 
-	versions(input: VersionsInput): Page<VersionInfo> {
-		const page = new VersionPage(this.#storageId, input);
+	versions(input: VersionsInput, order: VersionOrder = "oldest"): VersionHistory {
+		const page = new VersionPage(this.#storageId, input, order);
 		return this.#transaction("read", () =>
 			page.select(
 				publicationListingDigest(this.head(page.artefactId)?.ref ?? {}),
 				(version) => this.version({ artefactId: page.artefactId, version }) !== undefined,
-				(after, count) =>
-					this.#database
+				(anchor, count, direction) => {
+					const newest = direction === "newest";
+					const ceiling = anchor === undefined ? Number.MAX_SAFE_INTEGER : anchor - 1;
+					const bound = newest ? ceiling : (anchor ?? 0);
+					return this.#database
 						.prepare(`
-				SELECT operation_key, receipt, checksum FROM publication
-				WHERE artefact = ? AND state = 'committed' AND version > ?
-				ORDER BY version LIMIT ?
-			`)
-						.all(page.artefactId, after, count)
-						.map((row) => committed(this.#listedPublication(row)).result.version),
+					SELECT operation_key, receipt, checksum FROM publication
+					WHERE artefact = ? AND state = 'committed' AND version ${newest ? "<=" : ">"} ?
+					ORDER BY version ${newest ? "DESC" : "ASC"} LIMIT ?
+				`)
+						.all(page.artefactId, bound, count)
+						.map((row) => committed(this.#listedPublication(row)).result.version);
+				},
 			),
 		);
 	}
