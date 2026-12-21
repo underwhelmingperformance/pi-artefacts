@@ -760,6 +760,49 @@ describe("whole-document annotations", () => {
 describe("exact-point private draft runtime", () => {
 	afterEach(closeHosts);
 
+	it.each(["once", "renewable"] as const)(
+		"accepts a complete paste in the %s pairing prompt only after Enter",
+		async (pairingMode) => {
+			const fixture = await host();
+			const terminal = captureTerminal(90, 30);
+			const mode = new InteractiveMode(fixture.runtime, {
+				terminal: terminal.terminal,
+				initialThemeSetting: "dark",
+			});
+			try {
+				await mode.init();
+				const { ui } = fixture.runtime.session.extensionRunner.createCommandContext();
+				const prompt = terminal.frame((frame) => frame.includes("Private review in browser"));
+				const confirm = vi.fn<(code: string) => boolean>(() => true);
+				const paste = (text: string) => {
+					terminal.input(`\u001B[200~${text}\u001B[201~`);
+				};
+				await withBrowserReviewDialog(
+					ui,
+					new AbortController().signal,
+					async (_signal, onPairing) => {
+						const remove = onPairing(confirm);
+						await prompt;
+						paste("01234567");
+						paste("abcd1234\r");
+						terminal.input("\r");
+						paste("abcd123");
+						terminal.input("\r");
+						terminal.input("0");
+						paste("AbCd1234");
+						expect(confirm.mock.calls).toStrictEqual([]);
+						terminal.input("\r");
+						expect(confirm.mock.calls).toStrictEqual([["abcd1234"]]);
+						remove();
+					},
+					pairingMode,
+				);
+			} finally {
+				mode.stop();
+			}
+		},
+	);
+
 	it.each([
 		{ tuiMode: "regular", firstDrain: "native" },
 		{ tuiMode: "fullscreen", firstDrain: "confirmation" },

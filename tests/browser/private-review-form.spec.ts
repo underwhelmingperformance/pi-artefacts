@@ -42,6 +42,61 @@ test("explains how to reopen a session reached through a symbolic link before pa
 	await terminal.quit();
 });
 
+test("copies only the current pairing code and unlocks the confirmed tab", async ({ page, context }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-pairing-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await page.addInitScript(() => {
+		let denied = true;
+		Object.defineProperty(navigator, "clipboard", {
+			value: {
+				writeText(value: string) {
+					if (denied) {
+						denied = false;
+						return Promise.reject(new DOMException("Clipboard unavailable", "NotAllowedError"));
+					}
+					document.documentElement.dataset["copied"] = value;
+					return Promise.resolve();
+				},
+			},
+		});
+	});
+	await openPreview(page, terminal);
+	const other = await context.newPage();
+	await other.goto(page.url());
+	await other.getByRole("button", { name: "Whole artefact" }).click();
+	await expect(other.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+	await page.getByRole("button", { name: "Whole artefact" }).click();
+	const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+	await expect(editor).toBeDisabled();
+	const copy = page.getByRole("button", { name: "Copy code" });
+	await expect(copy).toBeVisible();
+	await expect(copy).toBeFocused();
+	await copy.click();
+	await expect(page.getByText("Could not copy. Type the code in Pi.")).toBeVisible();
+	await page.keyboard.press("Enter");
+	await page.keyboard.press("Tab");
+	await expect(page.getByRole("button", { name: "Continue review" })).toBeFocused();
+	await expect(page.getByText("Code copied.")).toBeVisible();
+	const pasted = await page.locator("html").getAttribute("data-copied");
+	assert.ok(pasted !== null);
+	await expect(page.locator("#pairing-code")).toHaveText(pasted);
+	const paired = terminal.reply("paired");
+	terminal.command(pasted);
+	expect(await paired).toBe(true);
+	await other.getByRole("button", { name: "Continue review" }).click();
+	await expect(other.locator("#comment-status")).toContainText("This pairing is no longer valid.");
+	await expect(other.getByRole("textbox", { name: "Whole-artefact comment" })).toBeDisabled();
+	await expect(other.locator("#submitted-annotations")).toBeEmpty();
+	await page.getByRole("button", { name: "Continue review" }).click();
+	await expect(copy).toBeHidden();
+	await expect(editor).toBeEditable();
+	await page.getByText("Comments", { exact: true }).click();
+	await expect(page.locator("#submitted-annotations")).toContainText("Comment 20");
+	await closeReview(page);
+	await terminal.quit();
+});
+
 test("shares only confirmed comments with the paired Pi conversation", smoke, async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-send-"));
 	await using terminal = launchPi("regular", scratch.path, "comments");

@@ -185,7 +185,7 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 	if (kind === "prepared" && text(ticket)) {
 		return { kind, ticket };
 	}
-	if (kind === "pair" && text(ticket) && text(code)) {
+	if (kind === "pair" && text(ticket) && text(code) && /^[a-f0-9]{8}$/u.test(code)) {
 		return { kind, code, ticket };
 	}
 	const operation = parseIdentifier("operation", value["operation"]);

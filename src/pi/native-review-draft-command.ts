@@ -103,6 +103,16 @@ export async function withBrowserReviewDialog(
 	}
 }
 
+function pastedPairingCode(input: string): string | undefined {
+	const start = "\u001B[200~";
+	const end = "\u001B[201~";
+	if (!input.startsWith(start) || !input.endsWith(end)) {
+		return undefined;
+	}
+	const value = input.slice(start.length, -end.length);
+	return value.length === reviewPairingCodeLength && /^[a-fA-F0-9]+$/u.test(value) ? value.toLowerCase() : "";
+}
+
 async function browserReviewDialog(
 	ui: ReadonlyDeep<ExtensionUIContext>,
 	origin: Readonly<AbortSignal>,
@@ -128,7 +138,7 @@ async function browserReviewDialog(
 	const options = pairingMode === "renewable" ? { overlay: true } : undefined;
 	const dialog = ui.custom<void>((tui, _theme, _keys, done) => {
 		let code = "";
-		const instructions = "Enter the pairing code from the browser, then press Enter.";
+		const instructions = "Paste or type the browser code, then press Enter.";
 		let message = instructions;
 		let paired = false;
 		const showResult = (result: boolean | undefined) => {
@@ -200,12 +210,15 @@ async function browserReviewDialog(
 				} else if (matchesKey(input, "backspace")) {
 					code = code.slice(0, -1);
 				} else {
+					const paste = pastedPairingCode(input);
 					const character = decodePrintableKey(input) ?? input;
-					if (code.length < reviewPairingCodeLength && /^[a-fA-F0-9]$/u.test(character)) {
-						if (paired) {
-							paired = false;
-							message = instructions;
-						}
+					if (paste !== undefined) {
+						paired = false;
+						code = paste;
+						message = code === "" ? "Paste the complete eight-character code from the browser." : instructions;
+					} else if (code.length < reviewPairingCodeLength && /^[a-fA-F0-9]$/u.test(character)) {
+						paired = false;
+						message = instructions;
 						code += character.toLowerCase();
 					}
 				}

@@ -246,7 +246,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 			write: (data) => {
 				writes.push(data);
 				terminal.terminal.write(data);
-				if (data.includes("Enter the pairing code from the browser, then press Enter.")) {
+				if (data.includes("Paste or type the browser code, then press Enter.")) {
 					pairingDisplayed = false;
 				}
 				if (watchPairingEntry && data.includes("Pairing code: 1 of 8 characters entered")) {

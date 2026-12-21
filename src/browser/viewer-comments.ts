@@ -161,7 +161,7 @@ function closeRequest(
 	return ticket === undefined ? undefined : { action: "close", ticket };
 }
 
-function reviewComments() {
+function reviewComments(copy: (value: string) => Promise<void>) {
 	const review = element("#viewer-comments", HTMLElement);
 	const endpoint = data(review, "url");
 	const open = element("#open-comment", HTMLButtonElement);
@@ -169,6 +169,8 @@ function reviewComments() {
 	const pairing = element("#review-pairing", HTMLElement);
 	const pairingHelp = element("#pairing-help", HTMLElement);
 	const code = element("#pairing-code", HTMLElement);
+	const copyCode = element("#copy-code", HTMLButtonElement);
+	const copyStatus = element("#copy-status", HTMLElement);
 	const proceed = element("#continue-review", HTMLButtonElement);
 	const composer = element("#comment-composer", HTMLElement);
 	const heading = element("#comment-heading", HTMLElement);
@@ -719,6 +721,28 @@ function reviewComments() {
 		return disabled || actions.current !== undefined;
 	}
 
+	async function copyOffer() {
+		const { state } = pairingFlow;
+		if (state.kind !== "offered") {
+			return;
+		}
+		let message = "Code copied.";
+		try {
+			await copy(state.code);
+		} catch {
+			message = "Could not copy. Type the code in Pi.";
+		}
+		if (pairingFlow.state === state) {
+			copyStatus.textContent = message;
+		}
+	}
+
+	copyCode.addEventListener("click", (event) => {
+		if (event.isTrusted) {
+			void copyOffer();
+		}
+	});
+
 	function syncPairing() {
 		const { state } = pairingFlow;
 		pairing.hidden = state.kind === "inactive";
@@ -727,8 +751,10 @@ function reviewComments() {
 		const shownCode = state.kind === "offered" ? state.code : "";
 		if (code.textContent !== shownCode) {
 			code.textContent = shownCode;
+			copyStatus.textContent = "";
 		}
 		const hideInstructions = shownCode === "";
+		copyCode.hidden = hideInstructions;
 		if (pairingHelp.hidden !== hideInstructions) {
 			pairingHelp.hidden = hideInstructions;
 			if (hideInstructions) {
@@ -1067,7 +1093,7 @@ function reviewComments() {
 					return proceed;
 				}
 				notice.textContent = submission.attempt ? checkPreviousAdd : "";
-				return proceed;
+				return copyCode;
 			},
 			origin,
 		);
@@ -1529,4 +1555,4 @@ function reviewComments() {
 	review.hidden = false;
 }
 showSource();
-reviewComments();
+reviewComments((value) => navigator.clipboard.writeText(value));
