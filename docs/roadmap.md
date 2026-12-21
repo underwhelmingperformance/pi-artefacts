@@ -63,6 +63,26 @@ In a 90-column terminal, create the explanation and ask Pi to add a paragraph ab
 another session in the same workspace, select a different artefact. Search the **Workspace** for “corona” and open the
 matching revision. Browse backwards and forwards, then verify that the second session still has its original selection.
 
+#### Optional Pi session footer widget
+
+Show what the user can reopen with `/artefacts` on the current branch. Use the same published selections as **Open**.
+Show `1 artefact · v2` for a single selection or `3 artefacts` for several. Hide the widget when the list is empty or
+the branch is changing. Browsing history or opening another tab must leave the count unchanged.
+
+- In Pi Artefacts, use the existing `pi-session-footer` status contract over `pi.events`. Publish source `artefacts` on
+  `dotfiles:status:v1` with `version: 1`, the native session ID, an active flag and optional plain text. Update on
+  selection changes and answer `dotfiles:status:request:v1` only for version 1 and the current session. Publish
+  `active: false` to hide the widget. Clear the status and remove the listener on shutdown. Reuse current branch state
+  without polling or reading storage during rendering. Keep titles, private comments, file paths and viewer URLs off the
+  event bus. Pi Artefacts must work without the footer installed.
+- The existing footer can display this source in `statuses`. In a separate change to `pi-session-footer`, add
+  `artefacts` to the widget catalogue and the Rich and Workflow layouts. Let users move, style or hide it through
+  `/footer config`. Follow the Planning widget's example and exclude this source from `statuses` even when the dedicated
+  widget is hidden.
+- Test both extension load orders in an isolated Pi session. Publish twice, add a second artefact, switch to an empty
+  branch and return. Verify the count and selected version after reload and session replacement. Check that the footer
+  displays the status once, respects hiding it and ignores updates from another session.
+
 ### 16. Make private feedback optional
 
 Investigate removing the code prompt for a tab opened directly by Pi. The desktop opener reports a launch request
