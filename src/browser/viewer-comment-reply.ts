@@ -120,6 +120,7 @@ function failure(reason: unknown): reason is Failure {
 		reason === "stale" ||
 		reason === "unverified" ||
 		reason === "binding-changed" ||
+		reason === "unsafe-session-path" ||
 		reason === "attempt-unavailable"
 	);
 }

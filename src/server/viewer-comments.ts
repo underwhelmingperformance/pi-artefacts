@@ -128,6 +128,13 @@ export type RunViewerComments = (
 	use: (scope: ViewerCommentScope) => Promise<void>,
 ) => Promise<void>;
 
+export class UnsafeReviewSessionPathError extends Error {
+	override readonly name = "UnsafeReviewSessionPathError";
+	constructor(cause: Readonly<Error>) {
+		super("The session path is not canonical", { cause });
+	}
+}
+
 export interface ViewerCommentHost extends Pick<LocalApprovalHost, "monotonicNow" | "scheduleExpiry"> {
 	readonly capability: () => string;
 	readonly newOperationId: () => OperationId;
@@ -160,7 +167,9 @@ type FeedbackInput = Extract<Input, { readonly action: "send" | "check-send" }>;
 type SubmissionInput = Extract<Input, { readonly action: "add" | "edit" | "delete" }>;
 type AdmittedInput = Exclude<Input, { readonly action: "prepare" | "start" }>;
 type CloseInput = Extract<Input, { readonly action: "close" }>;
-type AdmissionResult = ViewerCommentScope | "unavailable" | "binding-changed";
+type AdmissionResult =
+	| { readonly scope: ViewerCommentScope; readonly refusal?: never }
+	| { readonly scope?: never; readonly refusal: PreviewResponse };
 type AmbiguousQuote = Extract<QuoteMatch, { readonly kind: "ambiguous" }>;
 type OriginalPreview =
 	| { readonly kind: "issued"; readonly ticket: string; readonly html: string }
@@ -261,6 +270,7 @@ const unverified = jsonReply(503, { kind: "error", reason: "unverified" });
 const authorityChecked = jsonReply(200, { kind: "checked" });
 const closed = jsonReply(200, { kind: "closed" });
 const bindingChanged = jsonReply(409, { kind: "error", reason: "binding-changed" });
+const unsafeSessionPath = jsonReply(409, { kind: "error", reason: "unsafe-session-path" });
 const attemptUnavailable = jsonReply(409, { kind: "error", reason: "attempt-unavailable" });
 
 function closeCredential(input: CloseInput): string {
@@ -486,12 +496,13 @@ class PairedViewerComments {
 				if (phase === "opening" && ticket !== undefined) {
 					phase = { cancelledBy: ticket };
 				}
-				ready.resolve(reviewConflict(reason, "binding") ? "binding-changed" : "unavailable");
+				const failure = reviewConflict(reason, "binding") ? bindingChanged : unavailable;
+				ready.resolve({ refusal: reason instanceof UnsafeReviewSessionPathError ? unsafeSessionPath : failure });
 				lifetime.abort(reason);
 			},
 			share: (scope) => {
 				phase = "shared";
-				ready.resolve(scope);
+				ready.resolve({ scope });
 			},
 			ready,
 			drained,
@@ -730,12 +741,12 @@ class PairedViewerComments {
 			return;
 		}
 		// Pending and paired tickets can only exist once admission has shared its scope.
-		const scope = admission.ready.value;
-		if (scope === undefined || typeof scope === "string" || exchange.disconnected.aborted) {
-			await exchange.respond(scope === "binding-changed" ? bindingChanged : unavailable);
+		const result = admission.ready.value;
+		if (!result?.scope || exchange.disconnected.aborted) {
+			await exchange.respond(result?.refusal ?? unavailable);
 			return;
 		}
-		await this.#handle(exchange, input, admission, scope);
+		await this.#handle(exchange, input, admission, result.scope);
 	}
 
 	#closeTab(
@@ -816,12 +827,12 @@ class PairedViewerComments {
 				}
 			}
 			admission = this.#admission ?? this.#beginAdmission();
-			const scope = await admission.ready.wait(signal);
-			if (scope === undefined || typeof scope === "string" || signal.aborted) {
-				await exchange.respond(scope === "binding-changed" ? bindingChanged : unavailable);
+			const result = await admission.ready.wait(signal);
+			if (!result?.scope || signal.aborted) {
+				await exchange.respond(result?.refusal ?? unavailable);
 				return;
 			}
-			await this.#deliverOffer(exchange, scope, admission, request);
+			await this.#deliverOffer(exchange, result.scope, admission, request);
 		} catch (error) {
 			if (!signal.aborted && admission?.signal.aborted !== true) {
 				this.stop(error);

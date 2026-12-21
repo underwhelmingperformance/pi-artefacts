@@ -42,7 +42,7 @@ type SelectedRequest = Exclude<
 	{ readonly action: "earlier" | "place" | QuoteRequest["action"] | "original" | FeedbackRequest["action"] }
 >;
 type Authority =
-	| { readonly kind: "unpaired" | "changed"; readonly page?: never; readonly older?: never }
+	| { readonly kind: "unpaired" | "blocked"; readonly page?: never; readonly older?: never }
 	| {
 			readonly kind: "paired";
 			readonly page: CommentPage;
@@ -234,7 +234,7 @@ function reviewComments() {
 		syncControls,
 		() => focusEpoch,
 		(quote) => {
-			if (actions.current || submission.attempt || authority.kind === "changed" || authority.kind === "uncertain") {
+			if (actions.current || submission.attempt || authority.kind === "blocked" || authority.kind === "uncertain") {
 				return;
 			}
 			selection = { kind: "quote", quote };
@@ -641,7 +641,7 @@ function reviewComments() {
 			original: (fields, signal) => request(endpoint, fields, signal),
 		},
 		() =>
-			actions.current?.action === "close" || authority.kind === "uncertain" || authority.kind === "changed"
+			actions.current?.action === "close" || authority.kind === "uncertain" || authority.kind === "blocked"
 				? undefined
 				: authority.page?.capability,
 		() => actions.current === undefined,
@@ -753,8 +753,8 @@ function reviewComments() {
 			(!draftState || (draftState.kind === "saving" && draftState.change.action === "discard-draft"));
 		const closing = actions.current?.action === "close";
 		syncPairing();
-		open.disabled = authority.kind === "changed" || actions.savingDraft || draftPending;
-		text.disabled = authority.page === undefined && authority.kind !== "changed" && text.value.length === 0;
+		open.disabled = authority.kind === "blocked" || actions.savingDraft || draftPending;
+		text.disabled = authority.page === undefined && authority.kind !== "blocked" && text.value.length === 0;
 		const picking = picker?.picking() === true;
 		text.readOnly = authority.kind !== "paired" || busy() || picking || pendingAdd !== undefined || draftPending;
 		const stale = authority.kind === "paired" && authority.freshness !== "current";
@@ -784,7 +784,7 @@ function reviewComments() {
 			}
 			picker.setReview(pinsSuspended ? undefined : authority.page?.capability);
 			picker.enableQuote(
-				!busy(draftPending || pinsSuspended || picking || pendingAdd !== undefined || authority.kind === "changed"),
+				!busy(draftPending || pinsSuspended || picking || pendingAdd !== undefined || authority.kind === "blocked"),
 			);
 			if (picker.button) {
 				picker.button.hidden = !picker.visible();
@@ -793,7 +793,7 @@ function reviewComments() {
 						pinsSuspended ||
 						!picker.available() ||
 						pendingAdd !== undefined ||
-						authority.kind === "changed",
+						authority.kind === "blocked",
 				);
 			}
 			for (const locate of details.querySelectorAll<HTMLButtonElement>("button[data-locate-quote]")) {
@@ -1021,9 +1021,16 @@ function reviewComments() {
 	}
 
 	function endChangedBinding(restoreFocus?: RestoreFocus) {
+		return requireReopen(
+			"The binding changed. Reopen the artefact from Pi to review the current version.",
+			restoreFocus,
+		);
+	}
+
+	function requireReopen(message: string, restoreFocus?: RestoreFocus) {
 		const { pending } = feedback;
 		clearReview(restoreFocus);
-		authority = { kind: "changed" };
+		authority = { kind: "blocked" };
 		if (pending) {
 			notice.textContent = deliveryUnknown;
 			return notice;
@@ -1032,9 +1039,7 @@ function reviewComments() {
 			composer.hidden = false;
 		}
 		notice.textContent = withReloadWarning(
-			`The binding changed. Reopen the artefact from Pi to review the current version.${
-				submission.attempt ? " A previous submission may have saved on this version." : ""
-			}`,
+			`${message}${submission.attempt ? " A previous submission may have saved on this version." : ""}`,
 		);
 		return composer.hidden === false ? text : summary;
 	}
@@ -1047,6 +1052,12 @@ function reviewComments() {
 		void act(
 			{ action: "start", ticket: state.ticket },
 			(result) => {
+				if (result?.kind === "error" && result.reason === "unsafe-session-path") {
+					composer.hidden = !submission.attempt && text.value.length === 0;
+					return requireReopen(
+						"Reopen the Pi session using an absolute path without symbolic links. Then reopen the artefact from Pi.",
+					);
+				}
 				const outcome = pairingFlow.receiveStart(result);
 				if (outcome === "expired") {
 					return endExpiredReview();
@@ -1063,7 +1074,7 @@ function reviewComments() {
 	}
 
 	function start() {
-		if (authority.kind === "changed" || actions.current) {
+		if (authority.kind === "blocked" || actions.current) {
 			return;
 		}
 		const { state } = pairingFlow;

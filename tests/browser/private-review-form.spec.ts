@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempDisposable, readFile } from "node:fs/promises";
+import { mkdir, mkdtempDisposable, readFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,6 +17,29 @@ test("reports a Pi terminal fixture exit before ready", async () => {
 	await assert.rejects(terminal.reply("ready"), {
 		message: /^Pi terminal fixture closed while awaiting ready \(code: 1; signal: none\)\n[\s\S]*ENOENT.*missing/u,
 	});
+});
+
+test("explains how to reopen a session reached through a symbolic link before pairing", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-session-alias-"));
+	const alias = join(scratch.path, "alias");
+	await mkdir(join(scratch.path, "session"));
+	await symlink("session", alias);
+	await using terminal = launchPi("regular", alias, "session-alias");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	const open = page.getByRole("button", { name: "Whole artefact", exact: true });
+	const start = page.waitForResponse((response) => isCommentAction(response.request(), "start"));
+	await open.click();
+	const response = await start;
+	expect(await response.json()).toStrictEqual({ kind: "error", reason: "unsafe-session-path" });
+	await expect(page.locator("#comment-status")).toHaveText(
+		"Reopen the Pi session using an absolute path without symbolic links. Then reopen the artefact from Pi.",
+	);
+	await expect(open).toBeDisabled();
+	await expect(page.locator("#pairing-code")).toBeEmpty();
+	await page.getByRole("button", { name: "Exact source", exact: true }).click();
+	await expect(page.getByRole("region", { name: "Exact source", exact: true })).toBeVisible();
+	await terminal.quit();
 });
 
 test("shares only confirmed comments with the paired Pi conversation", smoke, async ({ page }) => {

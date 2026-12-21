@@ -9,6 +9,7 @@ import { startInteractivePreview } from "../server/interactive-preview.ts";
 import type { LocalApprovalHost } from "../server/local-approval.ts";
 import { startNodeInertPreview, startNodeReviewableInertPreview } from "../server/node-inert-preview.ts";
 import { nodeRenderExport } from "../server/node-render-export.ts";
+import { UnsafeReviewSessionPathError } from "../server/viewer-comments.ts";
 import type { RunViewerComments } from "../server/viewer-comments.ts";
 import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import type { StaticPreviewDependencies } from "../service/static-previews.ts";
@@ -17,6 +18,7 @@ import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { currentReviewRecipient, withBrowserReviewDialog } from "./native-review-draft-command.ts";
 import { nativeReviewCommands } from "./private-review-commands.ts";
 import { ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
+import { PiSavedPointError } from "./saved-point.ts";
 
 function viewerReviewRunner(
 	ctx: ReadonlyDeep<ExtensionContext>,
@@ -25,13 +27,13 @@ function viewerReviewRunner(
 ): RunViewerComments {
 	// Bind to the opening UI without pinning the conversation point until review starts.
 	const { ui } = ctx;
-	return (signal, use) => {
+	return async (signal, use) => {
 		signal.throwIfAborted();
 		if (ctx.mode !== "tui" || !ctx.hasUI || ctx.ui !== ui) {
 			throw new ReviewSavedPointUnavailableError();
 		}
 		const current = currentReviewRecipient(ctx, ui);
-		return nativeReviewCommands(runtime).run(
+		const review = nativeReviewCommands(runtime).run(
 			ctx,
 			selection,
 			current,
@@ -67,6 +69,18 @@ function viewerReviewRunner(
 			},
 			signal,
 		);
+		try {
+			await review;
+		} catch (error) {
+			if (
+				error instanceof ReviewSavedPointUnavailableError &&
+				error.cause instanceof PiSavedPointError &&
+				error.cause.kind === "unsafe-path"
+			) {
+				throw new UnsafeReviewSessionPathError(error);
+			}
+			throw error;
+		}
 	};
 }
 

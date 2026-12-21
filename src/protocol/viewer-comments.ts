@@ -155,6 +155,7 @@ export type Failure =
 	| "stale"
 	| "unverified"
 	| "binding-changed"
+	| "unsafe-session-path"
 	| "attempt-unavailable";
 export type Reply =
 	| { readonly kind: "feedback"; readonly status: "sent" | "pending" | "released" }

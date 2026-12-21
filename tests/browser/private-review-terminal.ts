@@ -95,6 +95,7 @@ function reviewDocuments() {
 	return {
 		...geometryDocuments,
 		initial: html,
+		"session-alias": html,
 		comments: html,
 		"source-only": html.padEnd(262_145, " "),
 		"pin-layout": pinLayout,
@@ -186,7 +187,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 	assert.ok(scratch !== undefined);
 	assert.ok(isReviewPhase(phase));
 	const root = await realpath(scratch);
-	const file = join(root, "review.jsonl");
+	const file = join(phase === "session-alias" ? scratch : root, "review.jsonl");
 	const agentDir = join(root, "agent");
 	await mkdir(agentDir, { recursive: true });
 	const diagnostics: string[] = [];
