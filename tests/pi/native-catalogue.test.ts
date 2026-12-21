@@ -435,15 +435,21 @@ describe("native catalogue command in released Pi", () => {
 	);
 
 	it.each([
-		{ args: "", scope: "session", unassigned: [] },
 		{
-			args: ' {"scope":"global"}',
-			scope: "global",
-			unassigned: ["Of those, unassigned bytes without checked artefact provenance: 0"],
+			args: "",
+			scope: "This session",
+			journal: "Journal entries count in the session that ran each operation.",
+			unassigned: [],
+		},
+		{
+			args: " global",
+			scope: "All workspaces",
+			journal: "Includes journal entries without an assigned workspace.",
+			unassigned: ["Of which unassigned · 0 bytes"],
 		},
 	])(
 		"explains $scope measurements and overlapping scopes in TUI without a transcript message",
-		async ({ args, scope, unassigned }) => {
+		async ({ args, scope, journal, unassigned }) => {
 			const value = await fixture();
 			assert.ok(value.state.ui);
 			const notifications: unknown[] = [];
@@ -467,24 +473,19 @@ describe("native catalogue command in released Pi", () => {
 					{
 						type: "info",
 						message: [
-							`Artefact content usage — ${scope} origins`,
-							"Editable drafts: 0",
-							"Checked logical draft payload bytes: 0",
-							"Published versions: 0",
-							"Declared logical published payload bytes: 0",
-							"Checked logical bytes of distinct referenced library bundles: 0",
-							"Checked canonical operation journal bytes: 0",
+							`${scope} · 0 bytes of artefact content`,
+							"0 editable drafts · 0 bytes",
+							"0 published versions · 0 bytes declared",
+							"Shared libraries · 0 bytes",
+							"Application data and receipts · 0 bytes",
+							"Operation journal · 0 bytes",
 							...unassigned,
-							"Checked canonical application data bytes (including receipts): 0",
-							"Drafts and versions use creation provenance, not selection or feedback ownership.",
-							"Application data bytes use the artefact's checked birth origin, not its current binding or latest publication.",
-							"Session journal bytes use the original operation session.",
-							"Workspace journal bytes use the linked artefact's checked birth workspace.",
-							"Global journal totals include records without an assigned workspace.",
-							"Draft sizes are metadata observations; outside editors can write during or after the scan.",
-							"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
-							"Not measured: other metadata, reviews, caches, exports, temporary files or trash.",
-							"Not disk usage, a published payload verification or a deletion estimate.",
+							"Each draft counts in the session and workspace where Pi created that draft.",
+							"All versions and application data count in the artefact’s original session and workspace, even when another workspace publishes through a reference.",
+							journal,
+							"Logical sizes can change during the scan. Shared libraries can count in several scopes.",
+							"Excludes reviews, caches, exports, other metadata, temporary files and trash.",
+							"The total does not measure disk space or predict how much cleanup will free.",
 						].join("\n"),
 					},
 				],

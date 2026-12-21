@@ -698,7 +698,7 @@ export function registerArtefactConfigurationCommand(
 				const present = (result: CatalogueResult | PublishedContentUsageResult): void => {
 					const content = JSON.stringify(result, undefined, 2);
 					if (ctx.mode === "tui") {
-						ctx.ui.notify(content, result.ok ? "info" : "error");
+						ctx.ui.notify(result.ok ? content : result.error.message, result.ok ? "info" : "error");
 						return;
 					}
 					pi.sendMessage(

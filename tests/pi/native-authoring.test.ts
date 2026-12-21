@@ -776,12 +776,14 @@ describe("native Pi authoring", () => {
 			description: command.description,
 			actions: await complete("op"),
 			scopes: await complete("gallery w"),
+			usage: await complete("usage w"),
 			options: await complete("config s"),
 			unknown: await complete("open w"),
 		}).toStrictEqual({
 			description: "Find and open local artefacts",
 			actions: [{ value: "open", label: "open", description: "Open a publication on this branch" }],
 			scopes: [{ value: "gallery workspace", label: "gallery workspace", description: "Browse this workspace" }],
+			usage: [{ value: "usage workspace", label: "usage workspace", description: "Show usage for this workspace" }],
 			options: [
 				{
 					value: "config storageRoot",

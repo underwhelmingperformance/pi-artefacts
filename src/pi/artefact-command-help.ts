@@ -16,6 +16,9 @@ const actions = {
 };
 
 const argumentsByAction = {
+	"usage session": "Show usage for this session",
+	"usage workspace": "Show usage for this workspace",
+	"usage global": "Show usage for all workspaces",
 	"gallery session": "Browse this session",
 	"gallery workspace": "Browse this workspace",
 	"gallery global": "Browse all workspaces",
@@ -36,7 +39,7 @@ const artefactHelp = [
 	"Use /artefacts to reopen recent work or search this workspace.",
 	...Object.entries(actions).map(([action, description]) => `/artefacts ${action} · ${description}`),
 	"Search this workspace with /artefacts open solar corona or /artefacts list solar corona.",
-	"Choose a scope with /artefacts gallery session, workspace or global.",
+	"Choose a scope with /artefacts gallery or /artefacts usage followed by session, workspace or global.",
 	"Browsing leaves the conversation selection unchanged. Ask Pi to select a version, attach a reference or make an editable copy.",
 	"/clone creates an independent draft. For published work, choose whether to copy unpublished changes.",
 	"Save private comments before cloning, switching branches or reloading. These actions revoke viewer URLs and data permissions.",

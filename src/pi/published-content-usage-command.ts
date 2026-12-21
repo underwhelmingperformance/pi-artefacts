@@ -6,6 +6,7 @@ import { parsePublicationScope, publicationFields } from "../domain/publication.
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import type { AuthoringClient } from "./authoring-runtime.ts";
+import { contentSize } from "./content-size.ts";
 
 export type PublishedContentUsageClient = Pick<AuthoringClient, "signal" | "publishedContentUsage" | "dispose"> & {
 	readonly isOriginActive: () => boolean;
@@ -43,6 +44,50 @@ function selection(args: string): Scope {
 		}
 		return scope;
 	});
+}
+
+function terminalScope(args: string): Scope {
+	if (args === "") {
+		return "session";
+	}
+	if (args !== "session" && args !== "workspace" && args !== "global") {
+		throw new InputValidationError("Invalid artefact content usage scope");
+	}
+	return args;
+}
+
+const scopeLabels = { session: "This session", workspace: "This workspace", global: "All workspaces" };
+
+const journalNotes = {
+	session: "Journal entries count in the session that ran each operation.",
+	workspace: "Journal entries count in the artefact’s original workspace.",
+	global: "Includes journal entries without an assigned workspace.",
+};
+
+function usageSummary(value: PublishedContentUsage): string {
+	const total =
+		value.checkedDraftPayloadBytes +
+		value.declaredPayloadBytes +
+		value.checkedLibraryBundleBytes +
+		value.checkedAppDataStateBytes +
+		value.checkedOperationJournalBytes;
+	return [
+		`${scopeLabels[value.scope]} · ${contentSize(total)} of artefact content`,
+		`${value.draftCount} editable ${value.draftCount === 1 ? "draft" : "drafts"} · ${contentSize(value.checkedDraftPayloadBytes)}`,
+		`${value.versionCount} published ${value.versionCount === 1 ? "version" : "versions"} · ${contentSize(value.declaredPayloadBytes)} declared`,
+		`Shared libraries · ${contentSize(value.checkedLibraryBundleBytes)}`,
+		`Application data and receipts · ${contentSize(value.checkedAppDataStateBytes)}`,
+		`Operation journal · ${contentSize(value.checkedOperationJournalBytes)}`,
+		...(value.scope === "global"
+			? [`Of which unassigned · ${contentSize(value.unassignedOperationJournalBytes)}`]
+			: []),
+		"Each draft counts in the session and workspace where Pi created that draft.",
+		"All versions and application data count in the artefact’s original session and workspace, even when another workspace publishes through a reference.",
+		journalNotes[value.scope],
+		"Logical sizes can change during the scan. Shared libraries can count in several scopes.",
+		"Excludes reviews, caches, exports, other metadata, temporary files and trash.",
+		"The total does not measure disk space or predict how much cleanup will free.",
+	].join("\n");
 }
 
 function isUsageTotal(value: unknown): value is number {
@@ -163,7 +208,7 @@ export async function publishedContentUsageCommand(
 	let client: PublishedContentUsageClient | undefined = undefined;
 	let presenting = false;
 	try {
-		const scope = selection(args);
+		const scope = ui ? terminalScope(args) : selection(args);
 		client = resolve();
 		checkOrigin(client);
 		const result = await client.publishedContentUsage({ scope }, { signal: client.signal });
@@ -171,33 +216,7 @@ export async function publishedContentUsageCommand(
 		const value = checkedResult(result, scope);
 		presenting = true;
 		if (ui) {
-			ui.notify(
-				[
-					`${value.label} — ${value.scope} origins`,
-					`Editable drafts: ${value.draftCount}`,
-					`Checked logical draft payload bytes: ${value.checkedDraftPayloadBytes}`,
-					`Published versions: ${value.versionCount}`,
-					`Declared logical published payload bytes: ${value.declaredPayloadBytes}`,
-					`Checked logical bytes of distinct referenced library bundles: ${value.checkedLibraryBundleBytes}`,
-					`Checked canonical operation journal bytes: ${value.checkedOperationJournalBytes}`,
-					...(value.scope === "global"
-						? [
-								`Of those, unassigned bytes without checked artefact provenance: ${value.unassignedOperationJournalBytes}`,
-							]
-						: []),
-					`Checked canonical application data bytes (including receipts): ${value.checkedAppDataStateBytes}`,
-					"Drafts and versions use creation provenance, not selection or feedback ownership.",
-					"Application data bytes use the artefact's checked birth origin, not its current binding or latest publication.",
-					"Session journal bytes use the original operation session.",
-					"Workspace journal bytes use the linked artefact's checked birth workspace.",
-					"Global journal totals include records without an assigned workspace.",
-					"Draft sizes are metadata observations; outside editors can write during or after the scan.",
-					"Shared bundles can contribute to multiple scope totals; do not add those totals together.",
-					"Not measured: other metadata, reviews, caches, exports, temporary files or trash.",
-					"Not disk usage, a published payload verification or a deletion estimate.",
-				].join("\n"),
-				"info",
-			);
+			ui.notify(usageSummary(value), "info");
 			return;
 		}
 		present({ schemaVersion: 1, ok: true, action: "published-content-usage", value });
@@ -210,7 +229,12 @@ export async function publishedContentUsageCommand(
 		}
 		const result = failure(error);
 		if (ui && !result.ok) {
-			ui.notify(result.error.message, "error");
+			ui.notify(
+				result.error.code === "invalid_input"
+					? "Use /artefacts usage [session|workspace|global]."
+					: result.error.message,
+				"error",
+			);
 			return;
 		}
 		present(result);
