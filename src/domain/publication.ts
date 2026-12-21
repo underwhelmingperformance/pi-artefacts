@@ -85,6 +85,7 @@ export type DraftPublicationReservation = Omit<PublicationRecordCore, "result" |
 	);
 
 export type StoredPublicationRecord = PublicationRecord | DraftPublicationReservation;
+export type FailedPublicationRecord = Extract<StoredPublicationRecord, { readonly state: "draft-failed" | "failed" }>;
 
 export function isDraftReservation(record: StoredPublicationRecord): record is DraftPublicationReservation {
 	return record.state === "draft-reserved" || record.state === "draft-failed";
@@ -188,6 +189,20 @@ export function publicationFailureOutcome(
 				? "Publication base version does not match the artefact head"
 				: "Publication capture is missing or does not match its sealed inventory",
 	};
+}
+
+export function failPublication(
+	record: StoredPublicationRecord,
+	code: PublicationFailure["code"],
+): FailedPublicationRecord {
+	const failure = publicationFailureOutcome(record.operation, code);
+	if (record.state === "draft-reserved") {
+		return { ...record, state: "draft-failed", failure };
+	}
+	if (record.state !== "capturing" && record.state !== "reserved") {
+		throw new PublicationConflictError("operation");
+	}
+	return { ...record, state: "failed", failure };
 }
 
 function decodePublicationFailure(value: unknown, operation: OperationKey): PublicationFailure {

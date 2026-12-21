@@ -60,9 +60,9 @@ import {
 	decodePublicationRegistry,
 	decodeStoredPublicationRecord,
 	effectivePublicationAppData,
+	failPublication,
 	parsePublicationScope,
 	publicationAppDataMatchesBase,
-	publicationFailureOutcome,
 	publicationFields,
 	publicationFollowsHead,
 	publicationRecordContinues,
@@ -72,6 +72,7 @@ import {
 } from "../domain/publication.ts";
 import type {
 	DraftPublicationReservation,
+	FailedPublicationRecord,
 	InitialArtefact,
 	PublicationFailure,
 	PublicationOperation,
@@ -423,17 +424,6 @@ function requireCreation(record: StoredPublicationRecord, creation: Creation | u
 	if (metadata.sessionId !== record.origin.sessionId || (owner && metadata.workspaceId !== owner.workspaceId)) {
 		invalid("The initial artefact metadata disagrees with the publication session or draft workspace");
 	}
-}
-
-function failed(record: StoredPublicationRecord, code: PublicationFailure["code"]): StoredPublicationRecord {
-	const failure = publicationFailureOutcome(record.operation, code);
-	if (record.state === "draft-reserved") {
-		return { ...record, state: "draft-failed", failure };
-	}
-	if (record.state !== "capturing" && record.state !== "reserved") {
-		throw new PublicationConflictError("operation");
-	}
-	return { ...record, state: "failed", failure };
 }
 
 function committed(record: StoredPublicationRecord): Committed {
@@ -1248,7 +1238,7 @@ export class SqlitePublications {
 				requireCreation(record, this.#creation(record.binding));
 			}
 			this.#validate(record);
-			const outcome = publicationFollowsHead(record, head?.ref.version) ? record : failed(record, "conflict");
+			const outcome = publicationFollowsHead(record, head?.ref.version) ? record : failPublication(record, "conflict");
 			this.#insert(outcome);
 			return outcome;
 		});
@@ -1569,13 +1559,17 @@ export class SqlitePublications {
 		});
 	}
 
-	fail(reservation: StoredPublicationRecord, code: PublicationFailure["code"]): StoredPublicationRecord {
+	fail(reservation: StoredPublicationRecord, code: PublicationFailure["code"]): FailedPublicationRecord {
 		return this.#transaction("write", () => {
 			const record = this.#current(reservation);
 			if (record.state !== reservation.state) {
 				throw new PublicationConflictError("operation");
 			}
-			return this.#replace(record, failed(record, code));
+			const next = this.#replace(record, failPublication(record, code));
+			if (next.state !== "failed" && next.state !== "draft-failed") {
+				return invalid("Expected a failed publication");
+			}
+			return next;
 		});
 	}
 
@@ -1597,7 +1591,7 @@ export class SqlitePublications {
 				const head = this.head(record.binding.artefactId);
 				if (!publicationFollowsHead(record, head?.ref.version)) {
 					conflict = new PublicationConflictError("head");
-					this.#replace(record, failed(record, "conflict"));
+					this.#replace(record, failPublication(record, "conflict"));
 					return conflict;
 				}
 				if (!head) {

@@ -9,10 +9,12 @@ import {
 	decodePublicationRecord,
 	decodeStoredPublicationRecord,
 	effectivePublicationAppData,
+	failPublication,
 	ownDraftPublication,
 	decodePublicationRegistry,
 	ownPublication,
 	PublicationConflictError,
+	publicationFailureOutcome,
 	publicationRecordId,
 } from "../../src/domain/publication.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
@@ -152,6 +154,35 @@ function terminalRecord(code: "conflict" | "source_changed" = "conflict") {
 		},
 	} as const;
 }
+
+describe("publication failure transitions", () => {
+	const draft = draftReservation();
+	const file = currentRecord();
+
+	it.each([
+		{ record: draft, code: "source_changed", state: "draft-failed" },
+		{ record: file, code: "conflict", state: "failed" },
+		{ record: { ...file, state: "capturing" }, code: "source_changed", state: "failed" },
+	] as const)("fails a $record.state publication with $code", ({ record, code, state }) => {
+		const pending = decodeStoredPublicationRecord(record, record.operation, limits);
+		expect(failPublication(pending, code)).toStrictEqual({
+			...record,
+			state,
+			failure: publicationFailureOutcome(record.operation, code),
+		});
+	});
+
+	it.each([
+		{ ...draft, state: "draft-failed", failure: publicationFailureOutcome(draft.operation, "conflict") },
+		terminalRecord(),
+		{ ...file, state: "committed" },
+	])("rejects a new failure for a $state publication", (record) => {
+		const terminal = decodeStoredPublicationRecord(record, record.operation, limits);
+		expect(captureFailure(() => failPublication(terminal, "source_changed"))).toStrictEqual(
+			new PublicationConflictError("operation"),
+		);
+	});
+});
 
 describe("publication terminal outcome validation", () => {
 	it.each(["conflict", "source_changed"] as const)("retains the original %s failure DTO", (code) => {
