@@ -9,13 +9,30 @@ compatibility checks.
 
 [viewer]: #exact-version-preview
 
+## Install from a checkout
+
+Use Pi 1.10.0 and pnpm 12.11.2 with Node 24.15 or later in the 24.x series, or Node 26 or newer. From the root of the
+checkout, run
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+pi install "$PWD"
+```
+
+Pi records the directory in your personal package settings. Keep the checkout in place. Start Pi or run `/reload` in an
+existing session, then type `/artefacts config` to check the storage location. To update, repeat the first two commands
+after pulling changes and reload Pi. To unregister the extension, run `pi remove "$PWD"` from the same directory.
+
+The viewer opens in your usual browser. For screenshots, PNG and PDF, also run
+`pnpm exec playwright-core install chromium` in the checkout. These operations use a separate headless browser.
+
 ## Pi package authoring
 
-Load the package directory through Pi's package resource loader. When loading from a source checkout, install the locked
-dependencies and run `pnpm build` first. That build generates the viewer and gallery stylesheets and offline assets. The
-packed package already includes those files. The extension uses the host's public SDK and the package's production
-dependencies. `/artefacts config` displays storage settings in TUI, JSON or RPC mode; plain print mode is not supported
-by that command.
+The build generates the SQLite worker, browser scripts, stylesheets and offline assets. The packed package already
+includes those files. The extension uses the host's public SDK and the package's production dependencies.
+`/artefacts config` displays storage settings in TUI, JSON or RPC mode; plain print mode is not supported by that
+command.
 
 The explicit package skill [`artefacts-authoring`](resources/skills/artefacts-authoring/SKILL.md) covers HTML draft
 creation, local file editing, publication, inspection and recovery with the `artefact` tool. Load it with
@@ -926,7 +943,7 @@ Ask Pi to check the exact version after publishing a change. The `artefact` tool
 `{ "action": "check", "ref": { "artefactId": "...", "version": 1 } }`. An optional `scroll` sets the vertical offset in
 CSS pixels. Use a non-negative integer. The check runs the document in a fresh headless Chromium context for each
 combination of light or dark mode and desktop (1280×800) or phone (390×844) layout. Install the matching managed browser
-with `pnpm exec playwright install chromium` in this checkout. Normal viewing requires no installation.
+with `pnpm exec playwright-core install chromium` in the package directory. Normal viewing requires no installation.
 
 The report gives Pi local paths to the four screenshots, their sizes and SHA-256 digests, and the greater document
 height at each width. Pi can read these files until the session closes. The report includes at most 50 diagnostics of
