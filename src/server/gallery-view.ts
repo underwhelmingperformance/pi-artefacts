@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path";
+
 import { galleryStylesheet as compiledGalleryStylesheet } from "#gallery-stylesheet";
 
 import type { Scope, VersionInfo, VersionRef } from "../api/types.ts";
@@ -32,18 +34,18 @@ function galleryTitle(title: string): string {
 }
 
 function artefactDetails(entry: GalleryEntry): string {
+	const workspace = isAbsolute(entry.workspaceId)
+		? `<dt>Workspace</dt><dd>${escapeSource(entry.workspaceId)}</dd>`
+		: "";
 	const status = entry.head === undefined ? "Unpublished" : `Latest version ${entry.head.version}`;
 	const time =
 		entry.publishedAt === undefined
 			? ""
-			: `<time datetime="${escapeSource(entry.publishedAt)}">${escapeSource(entry.publishedAt.slice(0, 19).replace("T", " "))} UTC</time>`;
+			: `<time datetime="${escapeSource(entry.publishedAt)}">${escapeSource(entry.publishedAt.slice(0, -1).replace("T", " "))} UTC</time>`;
 	return `<p>${escapeSource(entry.description)}</p>
 <div class="gallery-info"><span>${status}</span>${time}
 <details><summary>Artefact details</summary>
-<dl><dt>Published versions</dt><dd>${entry.versionCount}</dd>
-<dt>Workspace</dt><dd>${escapeSource(entry.workspaceId)}</dd>
-<dt>Session ID</dt><dd><code>${escapeSource(entry.sessionId)}</code></dd>
-<dt>Artefact ID</dt><dd><code>${escapeSource(entry.id)}</code></dd></dl></details></div>`;
+<dl><dt>Published versions</dt><dd>${entry.versionCount}</dd>${workspace}</dl></details></div>`;
 }
 
 type OpenVersion = (ref: VersionRef) => string;
@@ -52,13 +54,13 @@ function versionMarkup(version: VersionInfo, open: OpenVersion): string {
 	const created = escapeSource(version.createdAt);
 	const number = version.ref.version;
 	const files = version.files.length;
+	const bytes = version.files.reduce((total, file) => total + BigInt(file.bytes), 0n);
 	return `<li><div class="gallery-row"><h3>Version ${number}: ${galleryTitle(version.title)}</h3>${open(version.ref)}</div>
 <p>${escapeSource(version.versionDescription)}</p>
 <div class="gallery-info"><span>${files} ${files === 1 ? "file" : "files"}</span>
 <details><summary>Version ${number} details</summary>
 <dl><dt>Published</dt><dd><time datetime="${created}">${created}</time></dd>
-<dt>Version digest</dt><dd><code>${escapeSource(version.sha256)}</code></dd>
-<dt>Library bundle</dt><dd><code>${escapeSource(version.libraryBundleId)}</code></dd></dl></details></div></li>`;
+<dt>Total file size</dt><dd>${bytes} ${bytes === 1n ? "byte" : "bytes"}</dd></dl></details></div></li>`;
 }
 
 function galleryContent(path: string, input: GalleryQuery, page: GalleryPage, open: OpenVersion): string {
@@ -117,7 +119,7 @@ export function renderGallery(path: string, input: GalleryQuery, result: Gallery
 			: galleryContent(path, input, result, open);
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Artefact gallery</title><style>${galleryStylesheet}</style></head>
 <body><main class="gallery"><header><h1>Artefact gallery</h1>
-<p>Browse version history without changing your selection in Pi.</p></header>
+<p>Versions open read-only. Browsing leaves your selection in Pi unchanged.</p></header>
 <form method="get" action="${path}">
 <label>Created in<select name="scope">${options}</select></label>
 <label>Search<input type="search" name="query" value="${escapeSource(query)}" maxlength="1024" aria-describedby="search-help"></label>

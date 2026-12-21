@@ -108,7 +108,7 @@ for (const layout of [
 			await expect(results.getByText(sessionId, { exact: true })).toBeHidden();
 			await expect(results.getByText("Latest version 2", { exact: true })).toBeVisible();
 			const publishedAt = revision.version.createdAt;
-			const time = results.getByText(`${publishedAt.slice(0, 19).replace("T", " ")} UTC`, { exact: true });
+			const time = results.getByText(`${publishedAt.slice(0, -1).replace("T", " ")} UTC`, { exact: true });
 			await expect(time).toBeVisible();
 			await expect(time).toHaveAttribute("datetime", publishedAt);
 			const details = results.getByText("Artefact details", { exact: true });
@@ -157,11 +157,18 @@ for (const layout of [
 			await expect(digest).toBeHidden();
 			await page.getByText("Artefact details", { exact: true }).focus();
 			await page.keyboard.press("Enter");
-			await expect(artefactId).toBeVisible();
-			await expect(page.getByText(sessionId, { exact: true })).toBeVisible();
+			await expect(
+				page.getByRole("region", { name: title, exact: true }).getByText("Published versions", { exact: true }),
+			).toBeVisible();
+			await expect(artefactId).toHaveCount(0);
+			await expect(page.getByText(sessionId, { exact: true })).toHaveCount(0);
 			await versions.getByText("Version 2 details", { exact: true }).click();
-			await expect(digest).toBeVisible();
-			await expect(latest.getByText(revision.version.libraryBundleId, { exact: true })).toBeVisible();
+			await expect(latest.getByText("Total file size", { exact: true })).toBeVisible();
+			await expect(
+				latest.getByText(`${Buffer.byteLength("<h1>Quokka field report updated</h1>")} bytes`, { exact: true }),
+			).toBeVisible();
+			await expect(digest).toHaveCount(0);
+			await expect(latest.getByText(revision.version.libraryBundleId, { exact: true })).toHaveCount(0);
 			await expect(page.getByRole("heading", { name: "Quokka field report" })).toHaveCount(0);
 			await expect(page.locator("script, iframe")).toHaveCount(0);
 			await expect(page.locator("body")).toHaveCSS("background-color", layout.background);

@@ -30,13 +30,14 @@ const summary: ArtefactSummary = {
 	title: '<img src=x onerror="bad()">',
 	description: "Catalogue description",
 	sessionId: "origin-session",
-	workspaceId: "origin-workspace",
+	workspaceId: "d".repeat(64),
 	head: { artefactId: id, version: 2 },
 	versionCount: 2,
 };
 const firstSummary: ArtefactSummary = {
 	...summary,
 	id: firstId,
+	workspaceId: "/work/Science & art",
 	title: "First catalogue result",
 	head: { artefactId: firstId, version: 1 },
 	versionCount: 1,
@@ -83,17 +84,20 @@ function elements(html: string, names: readonly string[]) {
 	return found;
 }
 
-function directText(element: ReadonlyDeep<DefaultTreeAdapterTypes.Element>): string {
-	return element.childNodes.map((node) => ("value" in node ? node.value : "")).join("");
+function textContent(node: ReadonlyDeep<DefaultTreeAdapterTypes.Node>): string {
+	if ("childNodes" in node) {
+		return node.childNodes.map(textContent).join("");
+	}
+	return "value" in node ? node.value : "";
 }
 
 function elementTexts(html: string, name: string): string[] {
-	return elements(html, [name]).map((element) => directText(element));
+	return elements(html, [name]).map((element) => textContent(element));
 }
 
 function linkTarget(html: string, label: string): string {
 	const target = elements(html, ["a"])
-		.find((anchor) => directText(anchor) === label)
+		.find((anchor) => textContent(anchor) === label)
 		?.attrs.find(({ name }) => name === "href")?.value;
 	assert.ok(target !== undefined, `Expected a link labelled ${label}`);
 	return target;
@@ -207,7 +211,8 @@ describe("trusted gallery", () => {
 			versionDescriptions: [detail, nextVersions].map(({ body }) =>
 				elementTexts(body, "p").filter((text) => text.endsWith("release")),
 			),
-			provenance: ["origin-session", "origin-workspace"].every((value) => detail.body.includes(value)),
+			details: [listing, nextListing, detail].map(({ body }) => elementTexts(body, "dd")),
+			fields: elementTexts(detail.body, "dt"),
 			reads,
 		}).toStrictEqual({
 			statuses: [200, 200, 200, 200, 200, 404, 404],
@@ -219,7 +224,8 @@ describe("trusted gallery", () => {
 			],
 			versionHeadings: [["Version 2: Latest title"], ["Version 1: First title"]],
 			versionDescriptions: [["Latest release"], ["First release"]],
-			provenance: true,
+			details: [["1", "/work/Science & art"], ["2"], ["2", latestVersion.createdAt, "0 bytes"]],
+			fields: ["Published versions", "Published", "Total file size"],
 			reads: [
 				{ scope: "global", query, limit: 20 },
 				{ scope: "global", query, cursor: catalogueCursor, limit: 20 },

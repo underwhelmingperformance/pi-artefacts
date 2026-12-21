@@ -1567,7 +1567,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			target: { kind: "binding", bindingId: binding.id },
 		});
 		expect(exact.lines()).toStrictEqual([
-			'Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts list {"scope":"global"} and choose Version history.',
+			"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Ask Pi to open this exact version.",
 		]);
 		const copy = await row("copy", { action: "attach", mode: "copy", ref });
 		const reference = await row("reference", { action: "attach", mode: "reference", ref });
@@ -1584,8 +1584,8 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			["Artefact  Made an editable copy of Night Sky · v1"],
 			["Artefact  Attached a reference to Night Sky · v1"],
 			["Artefact  Selected Night Sky · v1"],
-			['Artefact  Workspace · 2 artefacts · Browse with /artefacts list {"scope":"workspace"}'],
-			['Artefact  All workspaces · 2 artefacts · Browse with /artefacts list {"scope":"global"}'],
+			["Artefact  Workspace · 2 artefacts · Use /artefacts list and choose Change scope"],
+			["Artefact  All workspaces · 2 artefacts · Use /artefacts list and choose Change scope"],
 		]);
 	});
 

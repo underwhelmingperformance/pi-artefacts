@@ -800,12 +800,14 @@ describe("artefact tool display", () => {
 		{
 			kind: "version",
 			advice: versionInstruction,
+			displayed: "Check your browser setup and ask Pi to reopen this version.",
 		},
 		{
 			kind: "binding",
 			advice: bindingInstruction,
+			displayed: bindingInstruction,
 		},
-	])("offers a way to retry a failed $kind launch", ({ kind, advice }) => {
+	])("offers a way to retry a failed $kind launch", ({ kind, advice, displayed }) => {
 		initTheme("dark");
 		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
 		const component = new ToolExecutionComponent(
@@ -828,7 +830,7 @@ describe("artefact tool display", () => {
 			content: [{ type: "text", text: JSON.stringify(result) }],
 			details: { result },
 		});
-		const heading = `Artefact  Map · v1 · Read-only · Browser launch failed · ${advice}`;
+		const heading = `Artefact  Map · v1 · Read-only · Browser launch failed · ${displayed}`;
 		const lines = () =>
 			component
 				.render(140)

@@ -434,8 +434,8 @@ describe("native Pi agent application data grant", () => {
 					`Agent read permission · ${version.title} · v1 · ${publishedAt}`,
 				],
 				options: [
-					`2. Household accounts… 2026: professional · v1 · ${publishedAt}`,
-					`1. Household accounts…ture 2026: personal · v1 · ${personal.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+					`1. Household accounts… 2026: professional · v1 · ${publishedAt}`,
+					`2. Household accounts…ture 2026: personal · v1 · ${personal.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
 				],
 				notices: [
 					{

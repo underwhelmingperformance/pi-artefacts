@@ -702,6 +702,7 @@ export function registerArtefactConfigurationCommand(
 					ctx,
 					() => admitViewerCommand(ctx),
 					(next) => command.handler(next, ctx),
+					columns,
 				);
 				return;
 			}

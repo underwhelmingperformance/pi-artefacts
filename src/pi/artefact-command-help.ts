@@ -2,8 +2,8 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
 const actions = {
 	open: "Open a publication on this branch",
-	list: "Search the catalogue and browse version history",
-	gallery: "Browse the library in your browser",
+	list: "Browse artefacts created in this session",
+	gallery: "Browse this session in your browser",
 	close: "Revoke a viewer URL for all its tabs",
 	config: "Check the storage directory",
 	usage: "Show artefact storage usage",
@@ -38,7 +38,9 @@ const artefactHelp = [
 	"Use /artefacts to reopen recent work or search this workspace.",
 	...Object.entries(actions).map(([action, description]) => `/artefacts ${action} · ${description}`),
 	`/artefacts cleanup publications · ${argumentsByAction["cleanup publications"]}`,
+	"To comment, use /artefacts open without search terms and choose a publication on this branch.",
 	"Search this workspace with /artefacts open solar corona or /artefacts list solar corona.",
+	"Library in browser opens /artefacts gallery workspace. Search results and gallery versions open read-only.",
 	"Choose a scope with /artefacts gallery or /artefacts usage followed by session, workspace or global.",
 	"Browsing leaves the conversation selection unchanged. Ask Pi to select a version, attach a reference or make an editable copy.",
 	"/clone creates an independent draft. For published work, choose whether to copy unpublished changes.",

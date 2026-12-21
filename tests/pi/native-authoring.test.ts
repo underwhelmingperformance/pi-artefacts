@@ -805,12 +805,14 @@ describe("native Pi authoring", () => {
 		const prompt = {
 			title:
 				"No published artefacts on this branch.\nAsk Pi to create one, for example “Make an artefact to explain a solar eclipse”.",
-			options: ["Search workspace", "Library in browser", "Close a viewer", "Settings", "Help"],
+			options: ["Search workspace", "Library in browser · this workspace", "Close a viewer", "Settings", "Help"],
 		};
 		const [, help] = notices;
 		expect(help?.message).toMatch(
 			/\/artefacts open[\s\S]*\/artefacts list[\s\S]*\/clone[\s\S]*private[\s\S]*permissions/u,
 		);
+		expect(help?.message).toContain("/artefacts gallery · Browse this session in your browser");
+		expect(help?.message).toContain("Search results and gallery versions open read-only.");
 		expect({ prompts, notices, messages }).toStrictEqual({
 			prompts: [prompt, prompt],
 			notices: [
@@ -966,15 +968,38 @@ describe("native Pi authoring", () => {
 			{ operationId: newOperationId() },
 		);
 		await session.prompt("/artefacts open");
-		const label = `Local tracker · v1 · ${version.createdAt.slice(0, 19).replace("T", " ")} UTC`;
+		const label = `Local tracker · v1 · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC`;
 		expect({ pages, notices }).toStrictEqual({
 			pages: [
-				[`3. ${label} · Reference 2`, `2. ${label} · Reference 1`, `1. ${label} · Original`, "Search workspace"],
-				[`2. ${label} · Reference 1`, `3. ${label} · Reference 2`, `1. ${label} · Original`, "Search workspace"],
+				[`1. ${label} · Reference 2`, `2. ${label} · Reference 1`, `3. ${label} · Original`, "Search workspace"],
+				[`1. ${label} · Reference 1`, `2. ${label} · Reference 2`, `3. ${label} · Original`, "Search workspace"],
 			],
 			notices: [],
 		});
 		unsubscribe();
+	});
+
+	it("fits recent titles, precise publication times and reference labels in 90 columns", async () => {
+		const { host, ui } = await fixture({
+			columns: () => 90,
+			create: { publication: { now: () => new Date("2026-12-10T14:15:16.234Z") } },
+		});
+		const { session } = host.runtime;
+		const { client, version } = await publishForInspection(host, true, `Start ${"a".repeat(100)} end`);
+		await client.attach({ mode: "reference", ref: version.ref, feedback: "pi" }, { operationId: newOperationId() });
+		const pages: string[][] = [];
+		await observeTui(session, ui, (_heading, rows) => {
+			pages.push(rows);
+			return Promise.resolve(void 0);
+		});
+		await session.prompt("/artefacts open");
+		expect(pages).toStrictEqual([
+			[
+				`1. Start ${"a".repeat(10)}…${"a".repeat(13)} end · v1 · 2026-12-10 14:15:16.234 UTC · Reference 1`,
+				`2. Start ${"a".repeat(12)}…${"a".repeat(14)} end · v1 · 2026-12-10 14:15:16.234 UTC · Original`,
+				"Search workspace",
+			],
+		]);
 	});
 
 	it("keeps five long data choices on one row each across terminal widths", async () => {
@@ -996,22 +1021,23 @@ describe("native Pi authoring", () => {
 		await session.prompt("/artefacts data-grant");
 		expect({ pages, notices, errors: host.errors }).toStrictEqual({
 			pages: [
-				[5, 4, 3, 2, 1].map(
+				[1, 2, 3, 4, 5].map(
 					(ordinal) => `${ordinal}. 始${"界".repeat(8)}…${"e\u0301".repeat(17)}末 · v1 · 2026-12-10 14:15:16.234 UTC`,
 				),
-				[5, 4, 3, 2, 1].map((ordinal) => `${ordinal}. 始${"界".repeat(5)}…${"e\u0301".repeat(10)}末 · v1 · 2026-12-10`),
+				[1, 2, 3, 4, 5].map((ordinal) => `${ordinal}. 始${"界".repeat(5)}…${"e\u0301".repeat(10)}末 · v1 · 2026-12-10`),
 			],
 			notices: [],
 			errors: [],
 		});
 	});
 
-	it("distinguishes identical publications by creation order when the timestamps coincide", async () => {
+	it("numbers identical publications in display order across pages", async () => {
 		const { host, ui, unsubscribe } = await fixture({
+			columns: () => 50,
 			create: { publication: { now: () => new Date("2026-12-10T14:15:16.000Z") } },
 		});
 		const { session } = host.runtime;
-		await pMap(Array.from({ length: 6 }), () => publishForInspection(host), { concurrency: 1 });
+		await pMap(Array.from({ length: 6 }), () => publishForInspection(host, true, "Eclipse"), { concurrency: 1 });
 		const actions = ["Next page"];
 		const pages: string[][] = [];
 		await observeTui(session, ui, (_title, options) => {
@@ -1019,10 +1045,10 @@ describe("native Pi authoring", () => {
 			return Promise.resolve(actions.shift());
 		});
 		await session.prompt("/artefacts open");
-		const label = "Local tracker · v1 · 2026-12-10 14:15:16 UTC";
+		const label = "Eclipse · v1 · 2026-12-10 14:15:16.000 UTC";
 		expect(pages).toStrictEqual([
-			[...[6, 5, 4, 3, 2].map((number) => `${number}. ${label}`), "Next page", "Search workspace"],
-			[`1. ${label}`, "Previous page", "Search workspace"],
+			[...[1, 2, 3, 4, 5].map((number) => `${number}. ${label}`), "Next page", "Search workspace"],
+			[`6. ${label}`, "Previous page", "Search workspace"],
 		]);
 		unsubscribe();
 	});
@@ -1063,10 +1089,10 @@ describe("native Pi authoring", () => {
 		}).toStrictEqual({
 			pages: [
 				[
-					`1. Local tracker · v2 · ${latest.version.createdAt.slice(0, 19).replace("T", " ")} UTC`,
-					`2. Local tracker · v1 · ${second.version.createdAt.slice(0, 19).replace("T", " ")} UTC`,
+					`1. Local tracker · v2 · ${latest.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+					`2. Local tracker · v1 · ${second.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
 					"Search workspace",
-					"Library in browser",
+					"Library in browser · this workspace",
 					"Close a viewer",
 					"Settings",
 					"Help",
@@ -1149,17 +1175,17 @@ describe("native Pi authoring", () => {
 			return Promise.resolve(choose(options));
 		});
 		await session.prompt("/artefacts open");
-		const publishedAt = `${version.createdAt.slice(0, 19).replace("T", " ")} UTC`;
+		const publishedAt = `${version.createdAt.slice(0, -1).replace("T", " ")} UTC`;
 
 		const first = [
-			`1. Updated tracker · v2 · ${updated.version.createdAt.slice(0, 19).replace("T", " ")} UTC · Original`,
+			`1. Updated tracker · v2 · ${updated.version.createdAt.slice(0, -1).replace("T", " ")} UTC · Original`,
 			...references
 				.slice(0, 4)
-				.map((_, index) => `${6 - index}. Local tracker · v1 · ${publishedAt} · Reference ${5 - index}`),
+				.map((_, index) => `${index + 2}. Local tracker · v1 · ${publishedAt} · Reference ${5 - index}`),
 			"Next page",
 			"Search workspace",
 		];
-		const second = [`2. Local tracker · v1 · ${publishedAt} · Reference 1`, "Previous page", "Search workspace"];
+		const second = [`6. Local tracker · v1 · ${publishedAt} · Reference 1`, "Previous page", "Search workspace"];
 		expect({ pages, notices, entries: session.sessionManager.getEntries() }).toStrictEqual({
 			pages: [first, second, first, second],
 			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
@@ -1381,7 +1407,7 @@ describe("native Pi authoring", () => {
 			expect({ pages, observed, notices }).toStrictEqual({
 				pages: [
 					[
-						expect.stringMatching(new RegExp(`^1[.] Local tracker · v${version} · [0-9: -]+ UTC$`, "u")),
+						expect.stringMatching(new RegExp(`^1[.] Local tracker · v${version} · [0-9: -]+[.][0-9]{3} UTC$`, "u")),
 						"Search workspace",
 					],
 				],
@@ -2399,7 +2425,7 @@ describe("native Pi authoring", () => {
 			empty: true,
 			workspaceSelected: true,
 			live: true,
-			provenance: [true, true],
+			provenance: [false, false],
 			version: true,
 			source: false,
 			scriptOmitted: true,

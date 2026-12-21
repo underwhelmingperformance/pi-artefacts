@@ -97,7 +97,7 @@ type PickerCommand = "config" | "help" | "gallery workspace" | "close" | `list $
 type ChooseCommand = (command: PickerCommand) => Promise<void>;
 
 const pickerActions = new Map<string, PickerCommand>([
-	["Library in browser", "gallery workspace"],
+	["Library in browser · this workspace", "gallery workspace"],
 	["Close a viewer", "close"],
 	["Settings", "config"],
 	["Help", "help"],
@@ -105,19 +105,15 @@ const pickerActions = new Map<string, PickerCommand>([
 
 type PublishedEntry = Awaited<ReturnType<ViewerAdmission["published"]>>["entries"][number];
 
-function publishedLabel(entry: Readonly<PublishedEntry>, columns?: number): string {
-	const { title, version, createdAt, reference, ordinal } = entry;
+function publishedLabel(entry: Readonly<PublishedEntry>, ordinal: number, columns: number): string {
+	const { version, createdAt, reference } = entry;
 	const prefix = `${ordinal + 1}. `;
 	const suffix =
 		reference === undefined ? "" : ` · ${reference === "original" ? "Original" : `Reference ${reference}`}`;
-	if (columns === undefined) {
-		const published = createdAt.slice(0, 19).replace("T", " ");
-		return `${prefix}${previewTitle(title)} · v${version} · ${published} UTC${suffix}`;
-	}
 	const display = publicationDisplay(entry);
 	const status = ` · v${version}`;
 	const available = columns - 4 - visibleWidth(prefix + status + suffix);
-	const titleSpace = Math.min(20, Math.floor(available / 2));
+	const titleSpace = Math.min(visibleWidth(display.title), 20, Math.floor(available / 2));
 	const time =
 		[` · ${display.publishedAt}`, ` · ${createdAt.slice(0, 10)}`, ""].find(
 			(value) => visibleWidth(value) <= available - titleSpace,
@@ -129,9 +125,9 @@ function publishedOptions(
 	entries: readonly Readonly<PublishedEntry>[],
 	more: boolean,
 	offset: number,
-	columns?: number,
+	columns: number,
 ) {
-	const labels = entries.map((entry) => publishedLabel(entry, columns));
+	const labels = entries.map((entry, index) => publishedLabel(entry, offset + index, columns));
 	const choices = [...labels];
 	if (more) {
 		choices.push("Next page");
@@ -206,12 +202,13 @@ async function chooseArtefact(
 	admission: ViewerAdmission,
 	picker: boolean,
 	run: ChooseCommand,
+	columns: () => number,
 	offset = 0,
 ): Promise<void> {
 	const { signal, requireOrigin } = admission;
 	const { entries, more } = await admission.published(offset, publishedPageSize);
 	requireOrigin();
-	const { labels, choices } = publishedOptions(entries, more, offset);
+	const { labels, choices } = publishedOptions(entries, more, offset, columns());
 	choices.push("Search workspace");
 	if (picker) {
 		choices.push(...pickerActions.keys());
@@ -226,13 +223,15 @@ async function chooseArtefact(
 		return;
 	}
 	if (selected === "Next page" && more) {
-		return chooseArtefact(ui, admission, picker, run, offset + publishedPageSize);
+		return chooseArtefact(ui, admission, picker, run, columns, offset + publishedPageSize);
 	}
 	if (selected === "Previous page" && offset > 0) {
-		return chooseArtefact(ui, admission, picker, run, offset - publishedPageSize);
+		return chooseArtefact(ui, admission, picker, run, columns, offset - publishedPageSize);
 	}
 	if (selected === "Search workspace") {
-		const query = await ui.input("Search this workspace", "Title, description or page text", { signal });
+		const query = await ui.input("Search this workspace · results open read-only", "Title, description or page text", {
+			signal,
+		});
 		requireOrigin();
 		if (query !== undefined) {
 			await run(`list ${JSON.stringify({ scope: "workspace", query })}`);
@@ -295,6 +294,7 @@ export async function viewerCommand(
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
 	admit: () => ViewerAdmission,
 	run: ChooseCommand,
+	columns: () => number,
 ): Promise<void> {
 	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		throw new ViewerCommandError(`/artefacts ${action} requires the local Pi TUI.`);
@@ -323,7 +323,7 @@ export async function viewerCommand(
 			return;
 		}
 		try {
-			await chooseArtefact(ui, admission, action === "picker", run);
+			await chooseArtefact(ui, admission, action === "picker", run, columns);
 		} catch (error) {
 			admission.requireOrigin();
 			if (!(error instanceof AuthoringAdmissionError || error instanceof AuthoringCallCancelledError)) {

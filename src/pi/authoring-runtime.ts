@@ -904,11 +904,11 @@ export class PiAuthoringRuntime {
 			}
 			const position = (binding: BindingSnapshot) => recent.get(binding.generation) ?? order.size;
 			return publishedSelections(bindings)
-				.map(({ binding, ref }, ordinal) => {
+				.map(({ binding, ref }) => {
 					const reference: number | "original" | undefined = counts.has(binding.artefactId)
 						? (numbers.get(binding.id) ?? "original")
 						: undefined;
-					return { binding, ref, reference, ordinal };
+					return { binding, ref, reference };
 				})
 				.toSorted((left, right) => position(right.binding) - position(left.binding));
 		};
@@ -927,7 +927,7 @@ export class PiAuthoringRuntime {
 					requireOrigin();
 					const entries = await pMap(
 						published.slice(offset, offset + limit),
-						async ({ binding, ref, reference, ordinal }) => {
+						async ({ binding, ref, reference }) => {
 							requireOrigin();
 							const version = await root.publications(scope).version(ref);
 							if (version === undefined) {
@@ -939,7 +939,6 @@ export class PiAuthoringRuntime {
 								version: ref.version,
 								createdAt: version.createdAt,
 								reference,
-								ordinal,
 							};
 						},
 						{ concurrency: 1 },

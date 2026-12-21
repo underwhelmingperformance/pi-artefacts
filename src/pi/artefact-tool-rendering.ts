@@ -158,7 +158,16 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 				unavailable: "Browser launch unavailable",
 				"not-requested": "Browser launch not requested",
 			};
-			const next = value.launch === "opened" ? "" : ` · ${value.instruction}`;
+			let next = "";
+			if (value.launch !== "opened") {
+				next = ` · ${value.instruction}`;
+				if (value.kind === "version") {
+					next =
+						value.launch === "not-requested"
+							? " · Ask Pi to open this exact version."
+							: " · Check your browser setup and ask Pi to reopen this version.";
+				}
+			}
 			if (value.kind === "gallery") {
 				return `Read-only gallery · ${launch[value.launch]}${next}`;
 			}
@@ -218,7 +227,7 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 			const next = {
 				list:
 					requested === "workspace" || requested === "global"
-						? `Browse with /artefacts list ${JSON.stringify({ scope: requested })}`
+						? "Use /artefacts list and choose Change scope"
 						: "Browse with /artefacts list",
 				bindings:
 					action === "bindings" && value.items.some((item) => item.selectedVersion !== undefined)
