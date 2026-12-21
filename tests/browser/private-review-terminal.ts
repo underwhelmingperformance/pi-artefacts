@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { Writable } from "node:stream";
 import { inspect, stripVTControlCharacters } from "node:util";
 
 import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -15,6 +13,7 @@ import type { ExactReviewDraftSelection } from "../../src/domain/exact-review-dr
 import type { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
 import type { DesktopHandoffDependencies } from "../../src/pi/desktop-url-handoff.ts";
 import { nativeReviewCommands } from "../../src/pi/private-review-commands.ts";
+import { handoffFixture } from "../package/workflow-handoff.ts";
 import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
 import { captureTerminal } from "../pi/interactive-terminal-fixture.ts";
 import { geometryDocuments } from "./private-review-geometry.ts";
@@ -25,42 +24,6 @@ type ReviewHost = Awaited<ReturnType<typeof authoringRuntimeFixture>>;
 
 function reply(kind: string, value: string | boolean): void {
 	process.send?.({ kind, value });
-}
-
-function handoffFixture() {
-	const host: DesktopHandoffDependencies = {
-		platform: process.platform,
-		nodeExecutable: "/host/bin/node",
-		bootstrapPath: () => "/package/dist/node/pi/desktop-url-exec.js",
-		childProcessDebugEnabled: () => false,
-		environment: () => ({ PATH: "/host/bin" }),
-		realpath: (path) => Promise.resolve(path),
-		isDirectory: (path) => Promise.resolve(path === "/host/bin"),
-		isExecutableFile: (path) => Promise.resolve(path === "/host/bin/gio"),
-		spawn: () => {
-			const stdin = new Writable({
-				decodeStrings: false,
-				write(payload: string, _encoding, done) {
-					const request: unknown = JSON.parse(payload);
-					assert.ok(Array.isArray(request));
-					const parts: readonly unknown[] = request;
-					const [command, option, url] = parts;
-					const expected = process.platform === "darwin" ? ["/usr/bin/open", "-u"] : ["/host/bin/gio", "open"];
-					assert.deepEqual([command, option], expected);
-					assert.ok(typeof url === "string");
-					reply("opened", url);
-					done();
-					queueMicrotask(() => {
-						child.emit("exit", 0);
-						child.emit("close", 0);
-					});
-				},
-			});
-			const child = Object.assign(new ChildProcess(), { stdin });
-			return child;
-		},
-	};
-	return host;
 }
 
 function reviewDocuments() {
@@ -225,7 +188,9 @@ async function run(register: ReviewRegistration): Promise<void> {
 					},
 				},
 				{
-					handoff: handoffFixture(),
+					handoff: handoffFixture((url) => {
+						reply("opened", url);
+					}),
 					agentDir,
 					writeDiagnostic: (message) => {
 						diagnostics.push(message);

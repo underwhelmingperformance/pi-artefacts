@@ -1274,6 +1274,47 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		await expect(fetchViewer(url)).rejects.toBeInstanceOf(TypeError);
 	});
 
+	it.each([
+		{ launch: true, outcome: "failed" },
+		{ launch: false, outcome: "not-requested" },
+	])("releases a preview after a $outcome launch and keeps its receipt private", async ({ launch, outcome }) => {
+		const opened: string[] = [];
+		const value = await fixture({
+			staticPreview: {
+				start: async (ref, reader, previous) => {
+					const preview = await startNodeInertPreview(ref, reader, previous);
+					opened.push(preview.url);
+					return preview;
+				},
+				viewerId: () => "private-viewer-id",
+			},
+		});
+		const { first } = await publishedVersions(value);
+		const ref = { ...first.version.ref };
+		const output = await value.dispatch({
+			id: "unlaunched",
+			name: "artefact",
+			arguments: { action: "open", viewer: "static", target: { kind: "version", ref }, launch },
+		});
+		const [url] = opened;
+		assert.ok(url !== undefined);
+		const expected = success("open", {
+			ref,
+			title: first.version.title,
+			access: "read-only",
+			execution: { status: "inert" },
+			kind: "version",
+			launch: outcome,
+			instruction: 'Use /artefacts list {"scope":"global"} and choose Version history.',
+		});
+		expect(output.result).toStrictEqual({
+			content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
+			structuredContent: expected,
+			details: { schemaVersion: 1, tool: "artefact", toolCallId: "unlaunched", scope: value.scope(), result: expected },
+		});
+		await expect(fetchViewer(url)).rejects.toBeInstanceOf(TypeError);
+	});
+
 	it("gives native gallery instructions without allocating a viewer when launch is false", async () => {
 		const unexpectedOpen = vi.fn<() => never>().mockImplementation(() => {
 			throw new Error("A gallery viewer must not be opened");
@@ -1447,7 +1488,16 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 	});
 
 	it("summarises saved tool calls in Pi without exposing the preview URL or request on expansion", async () => {
-		const value = await fixture({ staticPreview: { start: startNodeInertPreview, viewerId: () => "viewer" } });
+		const replacements = new Map<string, Readonly<Call["arguments"]>>([
+			["create", { title: "Night\nSky" }],
+			["global", { scope: "global" }],
+		]);
+		const value = await fixture({
+			staticPreview: { start: startNodeInertPreview, viewerId: () => "viewer" },
+			hook: (event) => {
+				Object.assign(event.input, replacements.get(event.toolCallId));
+			},
+		});
 		const { session } = value.host.runtime;
 		const definition = session.extensionRunner.getToolDefinition("artefact");
 		assert.ok(definition);
@@ -1466,10 +1516,19 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 					.filter(Boolean);
 			const pending = lines();
 			component.updateResult(message);
+			const live = lines();
+			const path = session.sessionManager.getSessionFile();
+			assert.ok(path !== undefined);
+			const saved = SessionManager.open(path)
+				.buildSessionContext()
+				.messages.findLast((item) => item.role === "toolResult");
+			assert.ok(saved?.role === "toolResult");
+			component.updateResult(saved);
+			expect(lines()).toStrictEqual(live);
 			return { pending, lines, component };
 		}
 
-		const create = await row("create", { ...createInput, title: "Night\nSky" });
+		const create = await row("create", createInput);
 		const { binding } = await receiptFor(value, "create");
 		const request = { action: "publish", ...wirePublication(binding) };
 		const publish = await row("publish", request);
@@ -1483,20 +1542,33 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			["Artefact  Creating draft…"],
 			["Artefact  Created draft · Night Sky"],
 			["Artefact  Published Night Sky · v1 · Open with /artefacts open"],
-			["Artefact  Night Sky · v1 · Preview ready · Browser launch not requested"],
+			[
+				"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts open and choose the publication on this branch.",
+			],
 			["Artefact  Conflict · Check the current version and recent operations before retrying."],
 		]);
 		open.component.setExpanded(true);
 		expect(open.lines()).toStrictEqual([
-			"Artefact  Night Sky · v1 · Preview ready · Browser launch not requested",
-			"Scripts are off. Use /artefacts open to choose a published version on this branch.",
+			"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts open and choose the publication on this branch.",
+			"Scripts are off.",
 		]);
 		open.component.setExpanded(false);
-		expect(open.lines()).toStrictEqual(["Artefact  Night Sky · v1 · Preview ready · Browser launch not requested"]);
+		expect(open.lines()).toStrictEqual([
+			"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts open and choose the publication on this branch.",
+		]);
 		const publication = await value.host.active().connect("artefact-tool").versions({ artefactId: binding.artefactId });
 		const [source] = publication.items;
 		assert.ok(source);
 		const ref = { ...source.ref };
+		replacements.set("exact", { target: { kind: "version", ref } });
+		const exact = await row("exact", {
+			action: "open",
+			viewer: "static",
+			target: { kind: "binding", bindingId: binding.id },
+		});
+		expect(exact.lines()).toStrictEqual([
+			'Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts list {"scope":"global"} and choose Version history.',
+		]);
 		const copy = await row("copy", { action: "attach", mode: "copy", ref });
 		const reference = await row("reference", { action: "attach", mode: "reference", ref });
 		const { binding: attached } = await receiptFor(value, "reference");
@@ -1507,12 +1579,48 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			ref,
 		});
 		const catalogue = await row("catalogue", { action: "list", scope: "workspace" });
-		expect([copy.lines(), reference.lines(), checkout.lines(), catalogue.lines()]).toStrictEqual([
+		const global = await row("global", { action: "list", scope: "session" });
+		expect([copy.lines(), reference.lines(), checkout.lines(), catalogue.lines(), global.lines()]).toStrictEqual([
 			["Artefact  Made an editable copy of Night Sky · v1"],
 			["Artefact  Attached a reference to Night Sky · v1"],
 			["Artefact  Selected Night Sky · v1"],
-			["Artefact  Workspace · 2 artefacts · Browse with /artefacts list"],
+			['Artefact  Workspace · 2 artefacts · Browse with /artefacts list {"scope":"workspace"}'],
+			['Artefact  All workspaces · 2 artefacts · Browse with /artefacts list {"scope":"global"}'],
 		]);
+	});
+
+	it.each([
+		{ situation: "fails", versionTitle: () => Promise.reject(new Error("Title unavailable")) },
+		{ situation: "returns no title", versionTitle: () => Promise.resolve(void 0) },
+	])("shows the copied version when the title lookup $situation", async ({ versionTitle }) => {
+		const value = await fixture({
+			client: (client) => ({ ...client, versionTitle }),
+			hook: (event) => {
+				Object.assign(event.input, { ref: { ...second.version.ref } });
+			},
+		});
+		const { first, second } = await publishedVersions(value);
+		const args = { action: "attach", mode: "copy", ref: { ...first.version.ref } };
+		await value.dispatch({ id: "copy", name: "artefact", arguments: args });
+		const { session } = value.host.runtime;
+		const path = session.sessionManager.getSessionFile();
+		assert.ok(path !== undefined);
+		const message = SessionManager.open(path)
+			.buildSessionContext()
+			.messages.findLast((entry) => entry.role === "toolResult");
+		assert.ok(message?.role === "toolResult");
+		const definition = session.extensionRunner.getToolDefinition("artefact");
+		assert.ok(definition);
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(160, 24).terminal);
+		const component = new ToolExecutionComponent("artefact", "copy", args, {}, definition, ui, value.host.directory);
+		component.updateResult(message);
+		expect(
+			component
+				.render(160)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean),
+		).toStrictEqual(["Artefact  Made an editable copy of v2"]);
 	});
 
 	it("dispatches create and recovery through the SDK, with durable metadata and no automatic turn", async () => {
@@ -1538,6 +1646,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				tool: "artefact",
 				toolCallId: "opaque/direct|118",
 				scope: value.scope(),
+				subject: { title: createInput.title },
 				result: success("create", receipt),
 			},
 		});
@@ -1762,6 +1871,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 							tool: "artefact",
 							toolCallId: tool.toolCallId,
 							scope: value.scope(),
+							subject: { scope },
 							result: expected,
 						},
 					},
@@ -1894,7 +2004,14 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		expect(output.result).toStrictEqual({
 			content: [{ type: "text", text: JSON.stringify(expected, undefined, 2) }],
 			structuredContent: expected,
-			details: { schemaVersion: 1, tool: "artefact", toolCallId: id, scope: value.scope(), result: expected },
+			details: {
+				schemaVersion: 1,
+				tool: "artefact",
+				toolCallId: id,
+				scope: value.scope(),
+				subject: { scope: "session" },
+				result: expected,
+			},
 		});
 	});
 

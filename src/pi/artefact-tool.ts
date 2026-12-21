@@ -37,6 +37,7 @@ import {
 	AuthoringCallCancelledError,
 	AuthoringReadMissingError,
 } from "../service/authoring-service.ts";
+import type { StaticViewerOpen } from "../service/static-previews.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { AtomicFileError } from "../storage/atomic-errors.ts";
 import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
@@ -50,6 +51,8 @@ import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
 	checkGuidance,
+	isPreviewReceipt,
+	previewInstructions,
 	publicationGuidance,
 	defaultReadBytes,
 	readInstructions,
@@ -57,7 +60,7 @@ import {
 	serialiseArtefactToolOutput,
 	validateArtefactToolInput,
 } from "./artefact-tool-schema.ts";
-import type { ArtefactToolInput, ArtefactToolOutput } from "./artefact-tool-schema.ts";
+import type { ArtefactToolInput, ArtefactToolOutput, SavedSubject } from "./artefact-tool-schema.ts";
 import type { AuthoringClient, GalleryLaunchResult } from "./authoring-runtime.ts";
 import { PiFeedbackDeliveryError } from "./feedback-delivery.ts";
 import { ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
@@ -88,10 +91,7 @@ export interface ArtefactToolAdmission {
 	readonly scope: ToolOperationScope;
 }
 
-interface ToolSubject {
-	readonly version: number;
-	readonly text: string;
-}
+type ToolSubject = Extract<SavedSubject, { version: number }>;
 
 export interface ArtefactToolOptions {
 	/** The consumer supplies the client and the exact identity under which it was admitted. */
@@ -229,10 +229,9 @@ function failureOf(error: Readonly<Error>, operationId: OperationId | undefined)
 
 const success = { schemaVersion: 1, ok: true } as const;
 
-// The client can report viewer states, viewport sizes and operation kinds outside the Pi schema.
+// The client can report viewport sizes and operation kinds outside the Pi schema.
 type ClientReceipt =
 	| { readonly action: "check"; readonly value: ToolCheckReport }
-	| { readonly action: "open"; readonly value: OpenReceipt }
 	| { readonly action: "operation" | "reconcile"; readonly value: OperationReceipt }
 	| { readonly action: "operations"; readonly value: Page<OperationReceipt> };
 type ClientSuccess = ToolSuccess | (typeof success & ClientReceipt);
@@ -243,7 +242,7 @@ interface ToolDetails {
 	readonly toolCallId: string;
 	readonly scope?: ToolOperationScope;
 	readonly result: ArtefactToolOutput;
-	readonly subject?: ToolSubject;
+	readonly subject?: SavedSubject;
 }
 type ToolResult = AgentToolResult<ToolDetails> & { readonly structuredContent: ArtefactToolOutput };
 
@@ -251,7 +250,7 @@ function resultOf(
 	output: ClientSuccess | ToolFailure,
 	toolCallId: string,
 	scope?: ToolOperationScope,
-	subject?: ToolSubject,
+	subject?: SavedSubject,
 ): ToolResult {
 	const { text, value } = serialiseArtefactToolOutput(output);
 	return {
@@ -274,7 +273,7 @@ function successResult(
 	output: ClientSuccess,
 	toolCallId: string,
 	scope: ToolOperationScope,
-	subject?: ToolSubject,
+	subject?: SavedSubject,
 ): ToolResult {
 	try {
 		return resultOf(output, toolCallId, scope, subject);
@@ -295,6 +294,32 @@ function galleryOpenOutput(
 				? { kind: "gallery", launch }
 				: { kind: "gallery", launch, instruction: galleryLaunchInstruction(scope) },
 	};
+}
+
+function previewOpenOutput(
+	kind: "binding" | "version",
+	receipt: ReadonlyDeep<OpenReceipt>,
+	viewer: StaticViewerOpen["viewer"],
+): Extract<ToolSuccess, { action: "open" }> {
+	if (!isPreviewReceipt(receipt) || viewer === undefined || typeof viewer.target === "string") {
+		throw new ArtefactToolOutputError(new InputValidationError("Invalid preview receipt"));
+	}
+	const { artefactId, version, title } = viewer.target;
+	const { launch } = receipt;
+	const fields = {
+		ref: { artefactId, version },
+		title,
+		access: viewer.access,
+		execution: { status: receipt.execution.status },
+	};
+	if (launch === "opened") {
+		return { ...success, action: "open", value: { ...fields, kind, launch } };
+	}
+	const value =
+		kind === "binding"
+			? { ...fields, kind, launch, instruction: previewInstructions.binding }
+			: { ...fields, kind, launch, instruction: previewInstructions.version };
+	return { ...success, action: "open", value };
 }
 
 type ToolRead = Extract<ToolSuccess, { action: "read" }>["value"];
@@ -436,7 +461,7 @@ export function registerArtefactTool(
 			"Use publish `app_data: true` to opt in to local application data. Omission preserves the previous head setting (off on first publish); false disables access without deleting records. Opt-in does not grant access.",
 			"Use `versions` with an artefactId to page published metadata; restart without cursor if it becomes invalid or stale.",
 		],
-		description: `Create, attach or check out HTML drafts in Pi. Publish drafts or UTF-8/base64 files. ${publicationGuidance} ${checkGuidance} Use answer to reply to a comment with batchId, annotationId and text. Supply 1 to ${REVIEW_COMMENT_MAXIMUM_UNITS} UTF-16 code units of plain text. Only LF is allowed as a control character. ${readGuidance} Open the exact publication source or browse a read-only gallery with target {kind:'gallery', scope:'session'|'workspace'|'global'}. Optional launch requests use the host opener when available. Gallery results never include the URL; if not launched, follow the instructions for the local /artefacts gallery command. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.`,
+		description: `Create, attach or check out HTML drafts in Pi. Publish drafts or UTF-8/base64 files. ${publicationGuidance} ${checkGuidance} Use answer to reply to a comment with batchId, annotationId and text. Supply 1 to ${REVIEW_COMMENT_MAXIMUM_UNITS} UTF-16 code units of plain text. Only LF is allowed as a control character. ${readGuidance} Open the exact publication source or browse a read-only gallery with target {kind:'gallery', scope:'session'|'workspace'|'global'}. Optional launch requests use the host opener when available. Open results omit private viewer links. If Pi did not request a browser launch or the request failed, follow the returned instruction. List canonical artefact metadata by session, workspace or global provenance, with optional query, cursor and limit (1–100). Nonempty queries search title, description and checked static body text from the current head's index.html within work limits. Empty queries read metadata only. Listing grants no binding or feedback authority. Inspect bindings and operations, reconcile a known operation, or page published version metadata by artefactId. Use Pi file tools on the returned authoring paths. Omitted base_version asserts no published head. Reuse operation_id when retrying a mutation.`,
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",
@@ -465,30 +490,31 @@ export function registerArtefactTool(
 					const value = await options.check(ctx, request, signal);
 					return successResult({ ...success, action, value }, toolCallId, scope);
 				}
-				const { galleryScope } = recovery;
-				if (action === "open" && galleryScope !== undefined) {
-					if (!Object.hasOwn(input, "launch") || input.launch !== true) {
-						return successResult(galleryOpenOutput(galleryScope, "not-requested"), toolCallId, scope);
-					}
-					const gallery = client.admitGalleryLaunch(galleryScope, signal === undefined ? {} : { signal });
-					recovery.revokeViewer = gallery.revoke;
-					const launch = await gallery.launch();
-					const result = successResult(galleryOpenOutput(galleryScope, launch), toolCallId, scope);
-					gallery.accept(launch);
-					return result;
-				}
 				if (action === "open") {
+					const { kind } = input.target;
+					if (kind === "gallery") {
+						const galleryScope = input.target.scope;
+						if (!Object.hasOwn(input, "launch") || input.launch !== true) {
+							return successResult(galleryOpenOutput(galleryScope, "not-requested"), toolCallId, scope);
+						}
+						const gallery = client.admitGalleryLaunch(galleryScope, signal === undefined ? {} : { signal });
+						recovery.revokeViewer = gallery.revoke;
+						const launch = await gallery.launch();
+						const result = successResult(galleryOpenOutput(galleryScope, launch), toolCallId, scope);
+						gallery.accept(launch);
+						return result;
+					}
 					const { action: _action, ...request } = input;
 					const preview = client.admitPreview(request, signal === undefined ? {} : { signal });
 					recovery.revokeViewer = preview.revoke;
-					const value = await preview.receipt;
-					const { target } = preview;
-					const subject =
-						target === undefined || typeof target === "string"
-							? undefined
-							: { text: target.title, version: target.version };
-					const result = successResult({ ...success, action, value }, toolCallId, scope, subject);
-					preview.accept();
+					const receipt = await preview.receipt;
+					const output = previewOpenOutput(kind, receipt, preview.viewer);
+					const result = successResult(output, toolCallId, scope);
+					if (receipt.launch === "opened") {
+						preview.accept();
+						return result;
+					}
+					await preview.revoke();
 					return result;
 				}
 				if (
@@ -515,6 +541,12 @@ export function registerArtefactTool(
 					...(recovery.operationId === undefined ? {} : { operationId: recovery.operationId }),
 					...(signal === undefined ? {} : { signal }),
 				});
+				if (input.action === "create") {
+					return successResult(output, toolCallId, scope, { title: input.title });
+				}
+				if (input.action === "list") {
+					return successResult(output, toolCallId, scope, { scope: input.scope });
+				}
 				if (input.action === "attach" || input.action === "checkout") {
 					// A failed title lookup must not replace a committed receipt.
 					const [lookup] = await Promise.allSettled([
@@ -522,6 +554,9 @@ export function registerArtefactTool(
 					]);
 					if (lookup.status === "fulfilled" && lookup.value !== undefined) {
 						return successResult(output, toolCallId, scope, { version: input.ref.version, text: lookup.value });
+					}
+					if (input.action === "attach" && input.mode === "copy") {
+						return successResult(output, toolCallId, scope, { sourceVersion: input.ref.version });
 					}
 				}
 				return successResult(output, toolCallId, scope);

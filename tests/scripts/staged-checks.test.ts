@@ -384,10 +384,15 @@ describe("staged checks", () => {
 			diff: `M\0tests/package/${file}\0`,
 			expected: { tests: [], browser: [installed], packed: true },
 		})),
-		{
-			change: "the installed browser driver",
-			diff: "M\0tests/package/pi-workflow.mts\0",
+		...["pi-workflow.mts", "pi-workflow-extension.ts"].map((file) => ({
+			change: `the installed browser driver ${file}`,
+			diff: `M\0tests/package/${file}\0`,
 			expected: { tests: [], browser: [installed], packed: false },
+		})),
+		{
+			change: "the intercepted browser handoff",
+			diff: "M\0tests/package/workflow-handoff.ts\0",
+			expected: { tests: [], browser: [...reviewSpecs, following, installed], packed: false },
 		},
 		{
 			change: "the private review command terminal",

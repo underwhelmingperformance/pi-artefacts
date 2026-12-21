@@ -35,7 +35,7 @@ async function install(scratch: string) {
 		join(directory, "pi/interactive-terminal-fixture.ts"),
 	);
 	await Promise.all(
-		["pi-workflow.mts", "pi-host.mts"].map((file) =>
+		["pi-workflow.mts", "pi-host.mts", "pi-workflow-extension.ts", "workflow-handoff.ts"].map((file) =>
 			copyFile(new URL(`../package/${file}`, import.meta.url), join(consumer, file)),
 		),
 	);
@@ -57,10 +57,10 @@ async function install(scratch: string) {
 }
 
 async function ready(terminal: Readonly<Pick<ReturnType<typeof reviewTerminal>, "reply">>) {
-	const result = await terminal.reply("ready");
-	assert.ok(typeof result === "object" && result !== null && "url" in result && "sessionFile" in result);
+	const [url, result] = await Promise.all([terminal.reply("launched"), terminal.reply("ready")]);
+	assert.ok(typeof result === "object" && result !== null && "sessionFile" in result);
 	assert.ok("artefactId" in result && typeof result.artefactId === "string");
-	const { url, sessionFile, artefactId } = result;
+	const { sessionFile, artefactId } = result;
 	assert.ok(typeof url === "string" && typeof sessionFile === "string");
 	return { url, sessionFile, artefactId };
 }

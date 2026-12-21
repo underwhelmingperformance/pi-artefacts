@@ -1377,9 +1377,27 @@ describe("native Pi authoring", () => {
 		unsubscribe();
 	});
 
-	it("opens checked static source through the released Pi tool without an operation or registry write", async () => {
-		const { host, roots, unsubscribe } = await fixture();
+	it.each([
+		{ persistent: false, viewerAccess: "read-only", comments: false },
+		{ persistent: true, viewerAccess: "comment-controls", comments: true },
+	])("opens checked static source with $viewerAccess", async ({ persistent, viewerAccess, comments }) => {
+		const launches: string[] = [];
+		const { host, roots, ui, unsubscribe } = await fixture({
+			persistent,
+			viewerCommentTiming: { monotonicNow: () => 0, scheduleExpiry: () => () => {} },
+			composition: {
+				nativeReview: { pointIo: nodePiSavedPointIo },
+				staticPreview: {
+					viewerId: () => "private-viewer-id",
+					prepareLaunch: () => (url) => {
+						launches.push(url);
+						return { completion: Promise.resolve() };
+					},
+				},
+			},
+		});
 		const { session } = host.runtime;
+		await session.bindExtensions({ mode: "tui", uiContext: ui() });
 		const client = host.active().connect("artefact-tool");
 		const created = await client.create(
 			{ format: "html", title: "Static source", description: "Benign source", feedback: "pi" },
@@ -1415,10 +1433,10 @@ describe("native Pi authoring", () => {
 				launch: true,
 			},
 		);
-		const result = dataFields(results[0]?.structuredContent);
-		const receipt = dataFields(result.get("value"));
-		const url = receipt.get("url");
-		assert.ok(typeof url === "string");
+		const [url] = launches;
+		assert.ok(url !== undefined);
+		const transcript = JSON.stringify(session.sessionManager.getEntries());
+		expect([url, "private-viewer-id"].filter((detail) => transcript.includes(detail))).toStrictEqual([]);
 		expect(results).toStrictEqual([
 			{
 				isError: false,
@@ -1427,13 +1445,12 @@ describe("native Pi authoring", () => {
 					ok: true,
 					action: "open",
 					value: {
-						viewerId: receipt.get("viewerId"),
-						url,
-						launch: "failed",
-						execution: {
-							status: "inert",
-							reason: "Authored scripts are off until you choose Run.",
-						},
+						kind: "binding",
+						ref: published.version.ref,
+						title: published.version.title,
+						access: viewerAccess,
+						launch: "opened",
+						execution: { status: "inert" },
 					},
 				},
 			},
@@ -1447,9 +1464,10 @@ describe("native Pi authoring", () => {
 		expect({
 			status: response.status,
 			source: source.includes("Native tool source"),
+			comments: source.includes(">Comments</summary>"),
 			appends: host.appendCalls,
 			operations: await client.operations(),
-		}).toStrictEqual({ status: 200, source: true, ...before });
+		}).toStrictEqual({ status: 200, source: true, comments, ...before });
 		await host.active().close();
 		await expect(fetch(url)).rejects.toBeInstanceOf(TypeError);
 		await expect(probeRuntimeLease(lastRoot(roots).paths.leases, lastRoot(roots).leaseId)).resolves.toBe("free");
@@ -3660,24 +3678,21 @@ describe("native Pi authoring", () => {
 		{
 			kind: "version",
 			target: (ref: VersionRef) => ({ kind: "version", ref: { ...ref } }) as const,
-			toolValue: (viewerId: unknown, url: string) => ({
-				viewerId,
-				url,
+			toolValue: (ref: VersionRef) => ({
+				kind: "version",
+				ref,
+				title: "Local handoff",
+				access: "read-only",
 				launch: "opened",
-				execution: {
-					status: "inert",
-					reason: "Authored scripts are off until you choose Run.",
-				},
+				execution: { status: "inert" },
 			}),
-			persistsUrl: true,
 		},
 		{
 			kind: "gallery",
 			target: () => ({ kind: "gallery", scope: "session" }) as const,
 			toolValue: () => ({ kind: "gallery", launch: "opened" }),
-			persistsUrl: false,
 		},
-	])("hands off only an explicitly launched standalone $kind Open", async ({ target, toolValue, persistsUrl }) => {
+	])("hands off only an explicitly launched standalone $kind Open", async ({ target, toolValue }) => {
 		const calls: Parameters<DesktopHandoffDependencies["spawn"]>[] = [];
 		const requests: unknown[] = [];
 		const host = await nativeHost({
@@ -3740,7 +3755,6 @@ describe("native Pi authoring", () => {
 		assert.ok(Array.isArray(request));
 		const url: unknown = request[2];
 		assert.ok(typeof url === "string");
-		const receipt = dataFields(dataFields(outcomes[0]?.structuredContent).get("value"));
 		expect(outcomes).toStrictEqual([
 			{
 				isError: false,
@@ -3748,11 +3762,11 @@ describe("native Pi authoring", () => {
 					schemaVersion: 1,
 					ok: true,
 					action: "open",
-					value: toolValue(receipt.get("viewerId"), url),
+					value: toolValue(published.version.ref),
 				},
 			},
 		]);
-		expect(JSON.stringify(session.sessionManager.getEntries()).includes(url)).toBe(persistsUrl);
+		expect(JSON.stringify(session.sessionManager.getEntries())).not.toContain(url);
 		const response = await fetchLoopback(url);
 		await response.text();
 		expect({ calls, requests, status: response.status, errors: host.errors }).toStrictEqual({

@@ -130,13 +130,16 @@ describe(checkPreview, () => {
 		expect(attempts).toStrictEqual(["1280 light"]);
 	});
 
-	it("bounds UTF-8 messages and counts omissions across views without losing the failure status", async () => {
+	it.each([
+		{ kind: "console-warning", count: 50, omittedDiagnostics: 1 },
+		{ kind: "console-error", count: 51, omittedDiagnostics: 2 },
+	] as const)("retains the failing view after $count $kind messages", async ({ kind, count, omittedDiagnostics }) => {
 		const repeated = "é".repeat(510);
 		const capture = vi
 			.fn<Capture>()
 			.mockImplementationOnce(({ add }) => {
-				for (let index = 0; index < 51; index += 1) {
-					add("console-error", `${repeated}a\u0301xyz`);
+				for (let index = 0; index < count; index += 1) {
+					add(kind, `${repeated}a\u0301xyz`);
 				}
 				return Promise.resolve({ png, measurement: desktop });
 			})
@@ -152,13 +155,16 @@ describe(checkPreview, () => {
 			ref,
 			shots,
 			heights: [desktop, phone],
-			diagnostics: Array.from({ length: 50 }, () => ({
-				viewport: desktop,
-				scheme: "light",
-				kind: "console-error",
-				message: `${repeated}…`,
-			})),
-			omittedDiagnostics: 2,
+			diagnostics: [
+				...Array.from({ length: 49 }, () => ({
+					viewport: desktop,
+					scheme: "light",
+					kind,
+					message: `${repeated}…`,
+				})),
+				{ viewport: phone, scheme: "dark", kind: "bridge-missing", message: "Bridge unavailable" },
+			],
+			omittedDiagnostics,
 		});
 	});
 });

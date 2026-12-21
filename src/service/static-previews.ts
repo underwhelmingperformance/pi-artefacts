@@ -60,7 +60,7 @@ export type StaticViewerOpenMode = "open" | "handoff";
 
 export interface StaticViewerOpen {
 	readonly receipt: Promise<OpenReceipt>;
-	readonly target: OpenViewer["target"] | undefined;
+	readonly viewer: OpenViewer | undefined;
 	readonly accept: () => void;
 	readonly revoke: () => Promise<void>;
 }
@@ -228,6 +228,7 @@ function expectedStartupError(error: unknown): StartupError {
 
 export interface OpenViewer {
 	readonly openedAt: string;
+	readonly access: "read-only" | "comment-controls";
 	readonly target: Scope | (VersionRef & { readonly title: string });
 }
 
@@ -486,7 +487,11 @@ export class StaticPreviews {
 							// Handoffs stay pending until the consumer accepts the result under its original authority.
 							phase = {
 								requireCurrent,
-								viewer: { target: viewerTarget, openedAt: this.#now().toISOString() },
+								viewer: {
+									target: viewerTarget,
+									openedAt: this.#now().toISOString(),
+									access: preview.commentControls === true ? "comment-controls" : "read-only",
+								},
 							};
 							if (mode === "open") {
 								completeStartup(phase.viewer);
@@ -685,8 +690,8 @@ export class StaticPreviews {
 		void drain.complete(completion);
 		return {
 			receipt: ready.promise,
-			get target() {
-				return typeof phase === "object" ? phase.viewer.target : drain.viewer?.target;
+			get viewer() {
+				return typeof phase === "object" ? phase.viewer : drain.viewer;
 			},
 			accept: () => {
 				if (typeof phase === "string") {

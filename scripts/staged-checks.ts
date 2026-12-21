@@ -570,8 +570,14 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add("tests/scripts/staged-files.test.ts");
 			continue;
 		}
-		if (path === "tests/package/pi-workflow.mts") {
+		if (path === "tests/package/pi-workflow.mts" || path === "tests/package/pi-workflow-extension.ts") {
 			browser.add(installed);
+			continue;
+		}
+		if (path === "tests/package/workflow-handoff.ts") {
+			for (const spec of [...reviewSpecs, following, installed]) {
+				browser.add(spec);
+			}
 			continue;
 		}
 		if (path.startsWith("tests/package/")) {

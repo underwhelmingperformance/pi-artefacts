@@ -2,17 +2,22 @@ import assert from "node:assert/strict";
 import { on } from "node:events";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { JsonObject, ReadonlyDeep } from "type-fest";
 
 import { captureTerminal } from "../pi/interactive-terminal-fixture.ts";
-import { packedHost, toolValue } from "./pi-host.mts";
+import { scriptedHost, toolValue } from "./pi-host.mts";
 
 const [sdkUrl, directory, phase] = process.argv.slice(2);
 assert.ok(sdkUrl !== undefined && directory !== undefined);
 assert.ok(phase === "create" || phase === "reopen");
-const { sdk, factory, toolStream, cwd, agentDir } = await packedHost(sdkUrl, directory);
+const { sdk, factory, toolStream, cwd, agentDir } = await scriptedHost(
+	sdkUrl,
+	directory,
+	fileURLToPath(new URL("pi-workflow-extension.ts", import.meta.url)),
+);
 const sessions = join(directory, "sessions");
 const original = join(directory, "original");
 const header = '<!doctype html><html lang="en"><meta charset="utf-8"><title>Harbour report</title>';
@@ -207,14 +212,15 @@ try {
 		action: "open",
 		viewer: "static",
 		target: { kind: "binding", bindingId: draft.bindingId },
-		launch: false,
+		launch: true,
 	});
-	assert.ok(typeof opened === "object" && opened !== null && "url" in opened && typeof opened.url === "string");
-	assert.ok("launch" in opened && opened.launch === "not-requested");
+	assert.ok(typeof opened === "object" && opened !== null && !("url" in opened) && !("viewerId" in opened));
+	assert.ok("launch" in opened && opened.launch === "opened");
+	assert.ok("access" in opened && opened.access === "comment-controls");
 	const sessionFile = sessionManager.getSessionFile();
 	assert.ok(sessionFile !== undefined);
 	const messages: AsyncIterable<readonly unknown[]> = on(process, "message", { close: ["disconnect"] });
-	process.send?.({ kind: "ready", value: { url: opened.url, sessionFile, artefactId: binding.artefactId } });
+	process.send?.({ kind: "ready", value: { sessionFile, artefactId: binding.artefactId } });
 	let firstCharacter = false;
 	for await (const [message] of messages) {
 		if (typeof message === "string") {

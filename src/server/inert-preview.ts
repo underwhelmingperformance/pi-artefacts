@@ -154,6 +154,7 @@ type InertPreviewDependencies = PreviewReader & {
 
 export interface StaticViewer {
 	readonly url: string;
+	readonly commentControls?: boolean;
 	readonly execution: Extract<ExecutionState, { readonly status: "inert" }>;
 	readonly close: () => Promise<void>;
 }
@@ -914,6 +915,7 @@ ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite
 		return {
 			ref: { ...ref },
 			url: `${shell.origin}${shellPath}`,
+			commentControls: comments !== undefined,
 			execution: {
 				status: "inert",
 				reason:

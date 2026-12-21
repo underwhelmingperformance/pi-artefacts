@@ -62,13 +62,18 @@ export async function checkPreview(
 		async ({ viewport, scheme }) => {
 			let failed = false;
 			function add(kind: Diagnostic["kind"], message: string): void {
-				if (interruptsPreviewCheck(kind)) {
+				const interrupted = interruptsPreviewCheck(kind);
+				const firstFailure = interrupted && !incomplete;
+				if (interrupted) {
 					failed = true;
 					incomplete = true;
 				}
 				if (diagnostics.length >= RENDER_LIMITS.diagnostics) {
 					omittedDiagnostics += 1;
-					return;
+					if (!firstFailure) {
+						return;
+					}
+					diagnostics.pop();
 				}
 				diagnostics.push({ viewport, scheme, kind, message: boundedMessage(message) });
 			}

@@ -475,7 +475,7 @@ export function validateGalleryPage(value: unknown): void {
 }
 
 const openLaunch = literal("not-requested", "opened", "failed");
-const exactVersionOpenReceipt = object({
+const privatePreviewReceipt = object({
 	viewerId: label,
 	url: {
 		type: "string",
@@ -485,6 +485,25 @@ const exactVersionOpenReceipt = object({
 	launch: openLaunch,
 	execution: object({ status: literal("inert"), reason: text }),
 });
+export function isPreviewReceipt(value: unknown): value is SchemaValue<typeof privatePreviewReceipt> {
+	return matchesSchema(privatePreviewReceipt, value, true);
+}
+export const previewInstructions = {
+	binding: "Use /artefacts open and choose the publication on this branch.",
+	version: 'Use /artefacts list {"scope":"global"} and choose Version history.',
+} as const;
+const previewFields = {
+	ref,
+	title: text,
+	access: literal("read-only", "comment-controls"),
+	execution: object({ status: literal("inert") }),
+};
+const unlaunched = { ...previewFields, launch: literal("not-requested", "failed") };
+const exactVersionOpenReceipt = union(
+	object({ ...previewFields, kind: literal("version", "binding"), launch: literal("opened") }),
+	object({ ...unlaunched, kind: literal("binding"), instruction: literal(previewInstructions.binding) }),
+	object({ ...unlaunched, kind: literal("version"), instruction: literal(previewInstructions.version) }),
+);
 const galleryInstructions = catalogueScopes.map((scope) => galleryLaunchInstruction(scope));
 const galleryOpenReceipt = union(
 	object({ kind: literal("gallery"), launch: literal("opened") }),
@@ -584,6 +603,18 @@ export const artefactToolOutputSchema = {
 	),
 };
 export type ArtefactToolOutput = SchemaValue<typeof artefactToolOutputSchema>;
+
+const savedSubject = union(
+	object({ title: text }),
+	object({ scope: catalogueScope }),
+	object({ sourceVersion: versionNumber }),
+	object({ text, version: versionNumber }),
+);
+export type SavedSubject = SchemaValue<typeof savedSubject>;
+
+export function isSavedSubject(value: unknown): value is SavedSubject {
+	return matchesSchema(savedSubject, value, true);
+}
 
 function codePointLengthWithin(value: string, maximum: number, minimum = 0): boolean {
 	if (value.length <= maximum && value.length >= minimum * 2) {

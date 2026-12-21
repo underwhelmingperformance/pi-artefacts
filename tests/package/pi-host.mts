@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type {
 	AgentSession,
 	CreateAgentSessionRuntimeFactory,
+	ExtensionFactory,
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
 	createAgentSessionServices,
@@ -62,7 +63,11 @@ export function toolValue(outcome: unknown, action: string) {
 	return result.value;
 }
 
-export async function packedHost(sdkUrl: string, directory: string) {
+export function packedHost(sdkUrl: string, directory: string) {
+	return scriptedHost(sdkUrl, directory);
+}
+
+export async function scriptedHost(sdkUrl: string, directory: string, authoring?: ExtensionFactory | string) {
 	const sdk: unknown = await import(sdkUrl);
 	assert.ok(isHostSdk(sdk));
 	assert.equal(sdk.VERSION, "1.10.0");
@@ -98,10 +103,13 @@ export async function packedHost(sdkUrl: string, directory: string) {
 				{ projectTrusted: false },
 			),
 			resourceLoaderOptions: {
+				noExtensions: authoring !== undefined,
+				additionalExtensionPaths: typeof authoring === "string" ? [authoring] : [],
 				noPromptTemplates: true,
 				noThemes: true,
 				agentsFilesOverride: () => ({ agentsFiles: [] }),
 				extensionFactories: [
+					...(typeof authoring === "function" ? [authoring] : []),
 					(pi) => {
 						pi.registerProvider("packed-fixture", {
 							api: "openai-completions",
@@ -158,16 +166,18 @@ export async function packedHost(sdkUrl: string, directory: string) {
 					tools: [...extension.tools.keys()],
 					commands: [...extension.commands.keys()],
 				})),
-			[
-				{
-					path: join(packageRoot, "src/extension.ts"),
-					origin: "package",
-					baseDir: packageRoot,
-					changelogPath: join(packageRoot, "CHANGELOG.md"),
-					tools: ["artefact", "artefact_data"],
-					commands: ["artefacts", "artefacts-review"],
-				},
-			],
+			authoring === undefined
+				? [
+						{
+							path: join(packageRoot, "src/extension.ts"),
+							origin: "package",
+							baseDir: packageRoot,
+							changelogPath: join(packageRoot, "CHANGELOG.md"),
+							tools: ["artefact", "artefact_data"],
+							commands: ["artefacts", "artefacts-review"],
+						},
+					]
+				: [],
 		);
 		const model = services.modelRuntime.getModel("packed-fixture", "fixture");
 		assert.ok(model !== undefined);

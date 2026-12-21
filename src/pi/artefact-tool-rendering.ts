@@ -4,7 +4,7 @@ import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { dataFields } from "../domain/input-errors.ts";
 import { interruptsPreviewCheck } from "../domain/preview-check.ts";
 import { previewTitle } from "./artefact-title.ts";
-import { requireOutputShape } from "./artefact-tool-schema.ts";
+import { isSavedSubject, requireOutputShape } from "./artefact-tool-schema.ts";
 import type { ArtefactToolOutput } from "./artefact-tool-schema.ts";
 
 type Success = Extract<ArtefactToolOutput, { ok: true }>;
@@ -88,7 +88,7 @@ const remedies: Record<Failure["code"], string> = {
 
 const pendingUpdate = " · Conversation update pending · Ask Pi to reconcile it.";
 
-function operationSummary(operation: Operation) {
+function operationSummary(operation: Operation, expanded: boolean) {
 	const labels = { create: "Draft", attach: "Attachment", checkout: "Version selection", publish: "Publication" };
 	const action = labels[operation.kind];
 	if (operation.status === "failed") {
@@ -105,7 +105,7 @@ function operationSummary(operation: Operation) {
 	}
 	const saved =
 		operation.kind === "publish"
-			? `Published ${label(operation.receipt.version.title, false)} · v${operation.receipt.version.ref.version}`
+			? `Published ${label(operation.receipt.version.title, expanded)} · v${operation.receipt.version.ref.version}`
 			: `${action} saved`;
 	return saved + (operation.receipt.registry.status === "pending" ? pendingUpdate : " · Conversation updated");
 }
@@ -149,18 +149,11 @@ function checkSummary(report: Check, expanded: boolean) {
 	return report.status === "incomplete" ? `${heading} · Failure details unavailable. Retry the page check.` : heading;
 }
 
-function savedSubject(details: unknown) {
-	const subject = field(details, "subject");
-	const text = field(subject, "text");
-	const version = field(subject, "version");
-	return typeof text === "string" && typeof version === "number" && Number.isSafeInteger(version) && version > 0
-		? { text, version }
-		: undefined;
-}
-
-function success(output: Success, args: unknown, details: unknown, expanded: boolean): string {
+function success(output: Success, details: unknown, expanded: boolean): string {
 	const { action, value } = output;
-	const subject = savedSubject(details);
+	const rawSubject = field(details, "subject");
+	const saved = isSavedSubject(rawSubject) ? rawSubject : undefined;
+	const subject = saved !== undefined && "version" in saved ? saved : undefined;
 	const display = (text: unknown) => label(text, expanded);
 	const target = subject === undefined ? undefined : `${display(subject.text)} · v${subject.version}`;
 	switch (action) {
@@ -175,10 +168,13 @@ function success(output: Success, args: unknown, details: unknown, expanded: boo
 				return `Published ${display(value.version.title)} · v${value.version.ref.version}${access}${next}`;
 			}
 			if (action === "create") {
-				return `Created draft · ${display(field(args, "title"))}${status}`;
+				const title = saved !== undefined && "title" in saved ? ` · ${display(saved.title)}` : "";
+				return `Created draft${title}${status}`;
 			}
 			const selected = value.binding.selectedVersion;
-			const version = selected === undefined ? "the published version" : `v${selected.version}`;
+			const source =
+				selected?.version ?? (saved !== undefined && "sourceVersion" in saved ? saved.sourceVersion : undefined);
+			const version = source === undefined ? "the published version" : `v${source}`;
 			if (action === "checkout") {
 				return `Selected ${target ?? version}${status}`;
 			}
@@ -186,26 +182,26 @@ function success(output: Success, args: unknown, details: unknown, expanded: boo
 			return `${outcome} ${target ?? version}${status}`;
 		}
 		case "open": {
-			if ("kind" in value) {
-				if (value.launch === "opened") {
-					return "Read-only gallery · Browser launch requested";
-				}
-				const launch = value.launch === "not-requested" ? "Browser launch not requested" : "Browser launch unavailable";
-				return `Read-only gallery · ${launch} · ${value.instruction}`;
-			}
-			const bound = field(field(args, "target"), "kind") === "binding";
 			const launch = {
 				opened: "Browser launch requested",
-				failed: bound
-					? "Browser launch failed · Try /artefacts open."
-					: "Browser launch failed · Ask Pi to retry this exact version.",
-				"not-requested": "Preview ready · Browser launch not requested",
+				failed: "Browser launch failed",
+				unavailable: "Browser launch unavailable",
+				"not-requested": "Browser launch not requested",
 			};
-			const access = bound
-				? "Scripts are off. Use /artefacts open to choose a published version on this branch."
-				: "Scripts are off. This preview stays on the requested version.";
-			const message = `${target ?? "Preview"} · ${launch[value.launch]}`;
-			return expanded ? `${message}\n${access}` : message;
+			const next = value.launch === "opened" ? "" : ` · ${value.instruction}`;
+			if (value.kind === "gallery") {
+				return `Read-only gallery · ${launch[value.launch]}${next}`;
+			}
+			const access = value.access === "comment-controls" ? "Comment controls" : "Read-only";
+			const message = `${display(value.title)} · v${value.ref.version} · ${access} · ${launch[value.launch]}${next}`;
+			if (!expanded) {
+				return message;
+			}
+			const execution =
+				value.launch === "opened" && value.kind === "version"
+					? "Scripts are off. This preview stays on the requested version."
+					: "Scripts are off.";
+			return `${message}\n${execution}`;
 		}
 		case "check": {
 			return checkSummary(value, expanded);
@@ -239,12 +235,9 @@ function success(output: Success, args: unknown, details: unknown, expanded: boo
 		case "bindings":
 		case "operations":
 		case "versions": {
-			const requested = field(args, "scope");
+			const requested = saved !== undefined && "scope" in saved ? saved.scope : undefined;
 			const scopes = { workspace: "Workspace", global: "All workspaces", session: "Session" };
-			const scope =
-				requested === "workspace" || requested === "global" || requested === "session"
-					? scopes[requested]
-					: "Catalogue";
+			const scope = requested === undefined ? "Catalogue" : scopes[requested];
 			const headings = {
 				list: scope,
 				bindings: "This branch",
@@ -253,7 +246,10 @@ function success(output: Success, args: unknown, details: unknown, expanded: boo
 			};
 			const nouns = { list: "artefact", bindings: "artefact", operations: "operation", versions: "version" };
 			const next = {
-				list: "Browse with /artefacts list",
+				list:
+					requested === "workspace" || requested === "global"
+						? `Browse with /artefacts list ${JSON.stringify({ scope: requested })}`
+						: "Browse with /artefacts list",
 				bindings:
 					action === "bindings" && value.items.some((item) => item.selectedVersion !== undefined)
 						? "Open with /artefacts open"
@@ -270,7 +266,7 @@ function success(output: Success, args: unknown, details: unknown, expanded: boo
 			}
 			const rows = value.items.map((item) => {
 				if ("kind" in item) {
-					return operationSummary(item);
+					return operationSummary(item, expanded);
 				}
 				if ("ref" in item) {
 					return `${display(item.title)} · v${item.ref.version}`;
@@ -284,7 +280,7 @@ function success(output: Success, args: unknown, details: unknown, expanded: boo
 		}
 		case "operation":
 		case "reconcile": {
-			return operationSummary(value);
+			return operationSummary(value, expanded);
 		}
 		default: {
 			return action satisfies never;
@@ -302,7 +298,6 @@ export function toolRendering(
 	pending: (action: string) => string,
 	present: (
 		result: { readonly details: unknown; readonly text: string | undefined },
-		args: unknown,
 		expanded: boolean,
 	) => Presentation,
 ): ToolRenderers {
@@ -328,7 +323,6 @@ export function toolRendering(
 				const [part] = result.content;
 				presentation = present(
 					{ details: result.details, text: part?.type === "text" ? part.text : undefined },
-					context.args,
 					options.expanded,
 				);
 				if (context.isError && presentation.error !== true) {
@@ -349,12 +343,12 @@ export function toolRendering(
 export const artefactToolRendering = toolRendering(
 	"Artefact",
 	(action) => progress.get(action) ?? "Working",
-	({ details }, args, expanded) => {
+	({ details }, expanded) => {
 		const result = field(details, "result");
 		requireOutputShape(result);
 		if (!result.ok) {
 			return { text: remedies[result.error.code], error: true };
 		}
-		return { text: success(result, args, details, expanded) };
+		return { text: success(result, details, expanded) };
 	},
 );

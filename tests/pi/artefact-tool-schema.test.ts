@@ -105,12 +105,17 @@ const complete = {
 };
 const unavailable = { status: "unavailable", ref: version.ref, reason: "No browser installed." };
 const read = { version, files: [{ info: version.files[0], content: { kind: "utf8", text: "" } }], truncated: false };
+const viewerUrl = `http://127.0.0.1:12345/p/${"a".repeat(64)}/viewer`;
 const opened = {
-	viewerId: "viewer",
-	url: `http://127.0.0.1:12345/p/${"a".repeat(64)}/viewer`,
-	launch: "not-requested",
-	execution: { status: "inert", reason: "Escaped source only." },
+	kind: "version",
+	ref: version.ref,
+	title: "Map",
+	access: "read-only",
+	launch: "opened",
+	execution: { status: "inert" },
 };
+const versionInstruction = 'Use /artefacts list {"scope":"global"} and choose Version history.';
+const bindingInstruction = "Use /artefacts open and choose the publication on this branch.";
 const galleryOpened = { kind: "gallery", launch: "opened" };
 const galleryInstruction = "In the Pi TUI, type /artefacts gallery workspace. A browser opener must be available.";
 const versionCursor = JSON.stringify({ context: "a".repeat(64), generation: "b".repeat(64), after: 1 });
@@ -393,11 +398,12 @@ describe("artefact tool portable schemas", () => {
 		{ schemaVersion: 1, ok: true, action: "versions", value: { items: [version], nextCursor: versionCursor } },
 		{ schemaVersion: 1, ok: true, action: "publish", value: publication },
 		{ schemaVersion: 1, ok: true, action: "read", value: read },
-		...["not-requested", "opened", "failed"].map((launch) => ({
+		{ schemaVersion: 1, ok: true, action: "open", value: opened },
+		...["not-requested", "failed"].map((launch) => ({
 			schemaVersion: 1,
 			ok: true,
 			action: "open",
-			value: { ...opened, launch },
+			value: { ...opened, launch, instruction: versionInstruction },
 		})),
 		{ schemaVersion: 1, ok: true, action: "open", value: galleryOpened },
 		...["not-requested", "failed", "unavailable"].map((launch) => ({
@@ -476,19 +482,23 @@ describe("artefact tool portable schemas", () => {
 		].map((value) => ({ schemaVersion: 1, ok: true, action: "versions", value })),
 		{ schemaVersion: 1, ok: true, action: "publish", value: receipt },
 		...[
-			{ ...opened, url: "http://localhost:12345/viewer" },
+			{ ...opened, access: "granted" },
+			{ ...opened, url: viewerUrl },
+			{ ...opened, viewerId: "viewer" },
+			{ ...opened, launch: "failed" },
+			{ ...opened, launch: "not-requested", instruction: bindingInstruction },
 			{ ...opened, url: "https://example.com/viewer" },
-			{ ...opened, url: new URL("gallery", opened.url).href },
-			{ ...galleryOpened, url: new URL("gallery", opened.url).href },
+			{ ...opened, url: new URL("gallery", viewerUrl).href },
+			{ ...galleryOpened, url: new URL("gallery", viewerUrl).href },
 			{ kind: "gallery", launch: "failed" },
-			{ kind: "gallery", launch: "not-requested", instruction: new URL("gallery", opened.url).href },
+			{ kind: "gallery", launch: "not-requested", instruction: new URL("gallery", viewerUrl).href },
 			{ ...galleryOpened, instruction: galleryInstruction },
 			{ ...opened, launch: true },
 			{ ...opened, execution: { status: "locked" } },
-			{ ...opened, execution: { status: "inert" } },
+			{ ...opened, execution: { status: "inert", reason: viewerUrl } },
 			{ ...opened, operationId },
 			{ ...opened, extra: true },
-			{ url: opened.url, launch: opened.launch, execution: opened.execution },
+			{ url: viewerUrl, launch: opened.launch, execution: opened.execution },
 		].map((value) => ({ schemaVersion: 1, ok: true, action: "open", value })),
 		{ schemaVersion: 1, ok: true, action: "read", value: { ...read, truncated: "yes" } },
 		{ schemaVersion: 1, ok: true, action: "read", value: { version, files: [], truncated: true } },
@@ -651,6 +661,48 @@ describe("artefact tool portable schemas", () => {
 describe("artefact tool display", () => {
 	const pendingReceipt = { ...receipt, registry: { status: "pending", reason: "unrecorded", recordId: "internal" } };
 
+	const recovered = {
+		...operation,
+		kind: "publish",
+		receipt: { ...publication, version: { ...version, title: "A publication with a long title about 👩‍💻\u{1D173}" } },
+	};
+	const saved = String.raw`Published A publication with a long title about 👩‍💻\u{1d173} · v1 · Conversation updated`;
+
+	it.each([
+		{ action: "operation", value: recovered, lines: [`Artefact  ${saved}`] },
+		{ action: "reconcile", value: recovered, lines: [`Artefact  ${saved}`] },
+		{
+			action: "operations",
+			value: { items: [recovered] },
+			lines: ["Artefact  This session · 1 operation · Ask Pi to inspect an operation", saved],
+		},
+	])("shows the full publication title in expanded $action output", ({ action, value, lines }) => {
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
+		const component = new ToolExecutionComponent(
+			"artefact",
+			"tool",
+			{ action },
+			{},
+			artefactToolRendering,
+			ui,
+			"/fixture",
+		);
+		const result = { schemaVersion: 1, ok: true, action, value };
+		component.updateResult({
+			isError: false,
+			content: [{ type: "text", text: JSON.stringify(result) }],
+			details: { result },
+		});
+		component.setExpanded(true);
+		expect(
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean),
+		).toStrictEqual(lines);
+	});
+
 	it.each([
 		{
 			action: "reconcile",
@@ -673,8 +725,23 @@ describe("artefact tool display", () => {
 			value: { ...complete, omittedDiagnostics: 0 },
 			display: "Checks complete · v1 · 1 diagnostic · 390×844 light · Check the page script.",
 		},
-		{ action: "open", value: { ...opened, launch: "opened" }, display: "Why? · v1 · Browser launch requested" },
+		{ action: "open", value: opened, display: "Map · v1 · Read-only · Browser launch requested" },
+		{
+			action: "open",
+			value: { ...opened, kind: "binding", access: "comment-controls" },
+			display: "Map · v1 · Comment controls · Browser launch requested",
+		},
 		{ action: "open", value: galleryOpened, display: "Read-only gallery · Browser launch requested" },
+		{
+			action: "open",
+			value: { kind: "gallery", launch: "failed", instruction: galleryInstruction },
+			display: `Read-only gallery · Browser launch failed · ${galleryInstruction}`,
+		},
+		{
+			action: "open",
+			value: { kind: "gallery", launch: "unavailable", instruction: galleryInstruction },
+			display: `Read-only gallery · Browser launch unavailable · ${galleryInstruction}`,
+		},
 		{
 			action: "bindings",
 			value: { items: [binding] },
@@ -689,18 +756,23 @@ describe("artefact tool display", () => {
 			action: "check",
 			value: {
 				...partial,
-				omittedDiagnostics: 0,
+				omittedDiagnostics: 1,
 				diagnostics: [
-					{ kind: "console-warning", message: "Missing label", viewport: desktop, scheme: "light" },
+					...Array.from({ length: 49 }, () => ({
+						kind: "console-warning",
+						message: "Missing label",
+						viewport: desktop,
+						scheme: "light",
+					})),
 					{ kind: "load-timeout", message: "Timeout", viewport: mobile, scheme: "dark" },
 				],
 			},
 			display:
-				"Checks incomplete · v1 · 2 diagnostics · 390×844 dark · Page load timed out. Check page startup and retry.",
+				"Checks incomplete · v1 · 51 diagnostics · 390×844 dark · Page load timed out. Check page startup and retry.",
 		},
 	])("renders saved $action results in Pi %#", ({ action, value, display }) => {
 		initTheme("dark");
-		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
+		const ui = new TuiMainScreen(captureTerminal(160, 24).terminal);
 		const component = new ToolExecutionComponent(
 			"artefact",
 			"tool",
@@ -718,7 +790,7 @@ describe("artefact tool display", () => {
 		});
 		expect(
 			component
-				.render(140)
+				.render(160)
 				.map((line) => stripVTControlCharacters(line).trim())
 				.filter(Boolean),
 		).toStrictEqual([`Artefact  ${display}`]);
@@ -726,34 +798,37 @@ describe("artefact tool display", () => {
 
 	it.each([
 		{
-			target: { kind: "version", ref: version.ref },
-			advice: "Ask Pi to retry this exact version.",
-			access: "Scripts are off. This preview stays on the requested version.",
+			kind: "version",
+			advice: versionInstruction,
 		},
 		{
-			target: { kind: "binding", bindingId },
-			advice: "Try /artefacts open.",
-			access: "Scripts are off. Use /artefacts open to choose a published version on this branch.",
+			kind: "binding",
+			advice: bindingInstruction,
 		},
-	])("offers a way to retry a failed $target.kind launch", ({ target, advice, access }) => {
+	])("offers a way to retry a failed $kind launch", ({ kind, advice }) => {
 		initTheme("dark");
 		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
 		const component = new ToolExecutionComponent(
 			"artefact",
 			"tool",
-			{ action: "open", target },
+			{ action: "open" },
 			{},
 			artefactToolRendering,
 			ui,
 			"/fixture",
 		);
-		const result = { schemaVersion: 1, ok: true, action: "open", value: { ...opened, launch: "failed" } };
+		const result = {
+			schemaVersion: 1,
+			ok: true,
+			action: "open",
+			value: { ...opened, kind, launch: "failed", instruction: advice },
+		};
 		component.updateResult({
 			isError: false,
 			content: [{ type: "text", text: JSON.stringify(result) }],
-			details: { result, subject: { text: "Map", version: 1 } },
+			details: { result },
 		});
-		const heading = `Artefact  Map · v1 · Browser launch failed · ${advice}`;
+		const heading = `Artefact  Map · v1 · Read-only · Browser launch failed · ${advice}`;
 		const lines = () =>
 			component
 				.render(140)
@@ -761,12 +836,12 @@ describe("artefact tool display", () => {
 				.filter(Boolean);
 		expect(lines()).toStrictEqual([heading]);
 		component.setExpanded(true);
-		expect(lines()).toStrictEqual([heading, access]);
+		expect(lines()).toStrictEqual([heading, "Scripts are off."]);
 	});
 
 	it.each([
 		{ comment: "Can you fix https://example.com/logo.svg?", display: "Can you fix https://example.com/logo.svg?" },
-		{ comment: `Can you fix ${opened.url}?launch=${"f".repeat(64)}`, display: "Can you fix [private link]" },
+		{ comment: `Can you fix ${viewerUrl}?launch=${"f".repeat(64)}`, display: "Can you fix [private link]" },
 	])("keeps the comment legible and hides private links in both views %#", ({ comment, display }) => {
 		initTheme("dark");
 		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
@@ -783,7 +858,7 @@ describe("artefact tool display", () => {
 			schemaVersion: 1,
 			ok: true,
 			action: "answer",
-			value: { ...reply, text: `See ${opened.url}?launch=${"f".repeat(64)}` },
+			value: { ...reply, text: `See ${viewerUrl}?launch=${"f".repeat(64)}` },
 		};
 		component.updateResult({
 			isError: false,
