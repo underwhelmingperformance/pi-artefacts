@@ -863,6 +863,11 @@ describe("staged checks", () => {
 				tests: ["tests/server/node-inert-preview.test.ts"],
 				browser: ["tests/browser/static-export.spec.ts"],
 			},
+			{
+				path: "server/followed-version-opener",
+				tests: ["tests/server/node-inert-preview.test.ts"],
+				browser: [following],
+			},
 			{ path: "server/capture-preview", tests: [checkPreview], browser: captureSpecs },
 			{ path: "server/check-preview", tests: [checkPreview, checkImages], browser: captureSpecs },
 			{ path: "server/node-check-images", tests: [checkPreview, checkImages], browser: [managedCheck] },

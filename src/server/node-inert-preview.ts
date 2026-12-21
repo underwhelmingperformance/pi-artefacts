@@ -8,6 +8,8 @@ import type { Scope } from "../api/types.ts";
 import type { ReviewContent } from "../export/static-html.ts";
 import type { PageDataGrant } from "../service/app-data-service.ts";
 import { errorCause } from "../storage/errors.ts";
+import { followedVersionOpener } from "./followed-version-opener.ts";
+import type { OpenFollowing } from "./following.ts";
 import { startGallery } from "./gallery.ts";
 import type { GalleryRead } from "./gallery.ts";
 import { previewResponse, startInertPreview } from "./inert-preview.ts";
@@ -131,8 +133,9 @@ interface NodePreviewReader extends PreviewReader {
 	readonly renderExport?: RenderExport;
 }
 
-function viewerListener(render: RenderExport | undefined) {
+function viewerListener(render: RenderExport | undefined, open?: OpenFollowing) {
 	const state: {
+		open?: { readonly prefix: string; readonly handle: ReturnType<typeof followedVersionOpener> };
 		export?: { readonly path: string; readonly handle: ReturnType<typeof viewerExport> };
 		route?: { readonly path: string; readonly original: string; readonly comments: ViewerComments };
 		data?: { readonly path: string; readonly viewer: ViewerPageData };
@@ -140,6 +143,10 @@ function viewerListener(render: RenderExport | undefined) {
 	const listen: typeof listenNodeLoopback = async (handler) => {
 		const listener = await listenNodeLocalApproval(async (exchange) => {
 			const { route, data } = state;
+			if (state.open !== undefined && exchange.target.startsWith(state.open.prefix)) {
+				await state.open.handle(exchange, exchange.target.slice(state.open.prefix.length));
+				return;
+			}
 			if (state.export !== undefined && exchange.target === state.export.path) {
 				await state.export.handle(exchange);
 				return;
@@ -200,11 +207,26 @@ function viewerListener(render: RenderExport | undefined) {
 						state.export = { path, handle: viewerExport(origin, html, render) };
 					},
 				};
-	return { listener, state };
+	if (open === undefined) {
+		return { listener, state };
+	}
+	return {
+		listener: {
+			...listener,
+			registerOpen: (prefix: string, origin: string) => {
+				state.open = { prefix, handle: followedVersionOpener(origin, open) };
+			},
+		},
+		state,
+	};
 }
 
-function viewerCommentListener({ grantPageData, ...host }: ViewerHost, render: RenderExport | undefined) {
-	const { listener, state } = viewerListener(render);
+function viewerCommentListener(
+	{ grantPageData, ...host }: ViewerHost,
+	render: RenderExport | undefined,
+	open?: OpenFollowing,
+) {
+	const { listener, state } = viewerListener(render, open);
 	const review = {
 		...listener,
 		comments: (
@@ -247,9 +269,9 @@ export function startNodeInertPreview(
 	const dependencies = {
 		...previewReader(reader),
 		capability: nodePreviewCapability,
-		...(reader.renderExport === undefined
+		...(reader.renderExport === undefined && reader.openFollowing === undefined
 			? { listen: listenNodeLoopback }
-			: viewerListener(reader.renderExport).listener),
+			: viewerListener(reader.renderExport, reader.openFollowing).listener),
 	};
 	if (reader.readFollowing !== undefined && previousSource === undefined) {
 		return startInertPreview(ref, { ...dependencies, readFollowing: reader.readFollowing });
@@ -265,7 +287,7 @@ export function startNodeReviewableInertPreview(
 	const dependencies = {
 		...previewReader(reader),
 		capability: nodePreviewCapability,
-		...viewerCommentListener(review, reader.renderExport),
+		...viewerCommentListener(review, reader.renderExport, reader.openFollowing),
 	};
 	return startInertPreview(
 		ref,

@@ -7,7 +7,7 @@ import { expect, test } from "@playwright/test";
 import type { CheckedPublishedSnapshot } from "../../src/server/inert-preview.ts";
 import { startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
 import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
-import { closeReview, openPreview, pairPreview } from "./private-review-fixture.ts";
+import { closeReview, openPreview, pairPreview, publishLaterPreview } from "./private-review-fixture.ts";
 import { launchPi } from "./private-review-form-fixture.ts";
 
 function revision(version: number, content: string) {
@@ -39,6 +39,49 @@ async function startFollowing(opening: CheckedPublishedSnapshot) {
 		},
 	};
 }
+
+test("open the followed version with its own export and comments without replacing the original", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-follow-open-"));
+	await using terminal = launchPi("regular", scratch.path, "earlier-pins");
+	expect(typeof (await terminal.reply("ready"))).toBe("string");
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Follow", exact: true }).click();
+	const dialog = page.getByRole("dialog", { name: "Follow updates" });
+	await expect(dialog.getByRole("status")).toContainText("Following version 1");
+	await expect(dialog.getByRole("button", { name: "Open version 1", exact: true })).toBeVisible();
+	await dialog.getByRole("button", { name: "Open version 1", exact: true }).focus();
+	await publishLaterPreview(terminal, 2);
+	await expect(dialog.getByRole("status")).toContainText("Following version 2");
+	const open = dialog.getByRole("button", { name: "Open version 2", exact: true });
+	await expect(open).toBeVisible();
+	await expect(open).toBeFocused();
+	await page.route("**/follow/open/2", (route) => route.abort(), { times: 1 });
+	await open.click();
+	const failed = dialog.getByText(/Could not reach Pi/u);
+	await expect(failed).toBeVisible();
+	const opened = page.waitForEvent("popup");
+	await open.click();
+	const latest = await opened;
+	await expect(latest.getByText("Version 2", { exact: true })).toBeVisible();
+	expect(await latest.evaluate(() => window.opener === null)).toBe(true);
+	await expect(failed).toBeHidden();
+	await latest.getByText("Export", { exact: true }).click();
+	await expect(latest.getByRole("link", { name: "Download static HTML (version 2)" })).toBeVisible();
+	await latest.getByText("Export", { exact: true }).click();
+	await latest.getByRole("button", { name: "Pick element", exact: true }).click();
+	await pairPreview(latest, terminal);
+	await closeReview(latest);
+	await latest.close();
+	await dialog.getByRole("button", { name: "Keep reading version 1" }).click();
+	await expect(page.getByText("Version 1", { exact: true })).toBeVisible();
+	const again = page.getByRole("button", { name: "Open version 2" });
+	await expect(again).toBeVisible();
+	await publishLaterPreview(terminal, 3);
+	await again.click();
+	await expect(page.getByText(/Could not open version 2/u)).toBeVisible();
+	await expect(page.getByText("Version 1", { exact: true })).toBeVisible();
+	await terminal.quit();
+});
 
 test("Follow preserves a reformatted passage and the last working preview", async ({ page }) => {
 	const opening = revision(1, section(80, "Read from this passage"));
@@ -119,8 +162,15 @@ test("Escape closes Follow from a disclosure inside the preview", async ({ page 
 		await follow.click();
 		const dialog = page.getByRole("dialog", { name: "Follow updates" });
 		const disclosure = dialog.frameLocator("iframe:visible").getByText("Expand section");
-		await disclosure.click();
-		await expect(disclosure).toBeFocused();
+		const enterPreview = async () => {
+			await expect(dialog.getByRole("status")).toContainText("Following version 1");
+			await expect(dialog.getByRole("button", { name: "Return to version 1" })).toBeFocused();
+			await page.keyboard.press("Tab");
+			await expect(disclosure).toBeFocused();
+			await page.keyboard.press("Enter");
+			await expect(dialog.frameLocator("iframe:visible").getByText("Details", { exact: true })).toBeVisible();
+		};
+		await enterPreview();
 		const replay = await page.evaluateHandle(() => {
 			const pending = Promise.withResolvers<MessageEvent<unknown>>();
 			addEventListener("message", pending.resolve, { capture: true, once: true });
@@ -134,8 +184,7 @@ test("Escape closes Follow from a disclosure inside the preview", async ({ page 
 		await expect(follow).toBeFocused();
 
 		await follow.click();
-		await disclosure.click();
-		await expect(disclosure).toBeFocused();
+		await enterPreview();
 		await replay.evaluate((send) => send());
 		await expect(disclosure).toBeFocused();
 		await replay.dispose();

@@ -264,9 +264,36 @@ describe("native static open", () => {
 		await client.open({ target: { kind: "version", ref: published.version.ref }, viewer: "static" });
 		const [, exact] = previews;
 		assert.ok(exact);
-		expect(exact).toStrictEqual({ read: undefined, selection: undefined });
+		expect(exact).toStrictEqual({ read: undefined, open: undefined, selection: undefined });
 		client.dispose();
 		expect(earlier.current()).toBe(false);
+	});
+
+	it("reopens a restored version with the new selection for comments", async () => {
+		const { client, published, previews } = await followingFixture();
+		const { id: bindingId } = published.binding;
+		await client.open({ target: { kind: "binding", bindingId }, viewer: "static" });
+		const [opening] = previews;
+		assert.ok(opening?.open);
+		assert.ok(opening.read);
+		const newer = await publishVersion(client, published, "New run");
+		const restored = await client.checkout(
+			{ bindingId, expectedBindingGeneration: newer.binding.generation, ref: published.version.ref },
+			{ operationId: newOperationId() },
+		);
+		await follow(opening.read, newer.version.ref.version);
+		await client.create(
+			{ format: "html", title: "Other page", description: "Separate draft", feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const reopened = await opening.open(published.version.ref.version, new AbortController().signal);
+		await reopened.deliver(() => Promise.resolve());
+		expect(previews[1]?.selection).toStrictEqual({
+			bindingId,
+			expectedBindingGeneration: restored.binding.generation,
+			ref: published.version.ref,
+		});
+		client.dispose();
 	});
 
 	it("refuses to follow the opening binding on another branch and invalidates a prepared response", async () => {
@@ -1609,12 +1636,13 @@ describe("native static open", () => {
 async function followingFixture(locks?: KernelLockProvider) {
 	const previews: {
 		readonly read: ReadFollowing | undefined;
+		readonly open: Parameters<StaticPreviewDependencies["start"]>[1]["openFollowing"];
 		readonly selection: Parameters<StaticPreviewDependencies["start"]>[3];
 	}[] = [];
 	const host = await fixture(
 		{
 			start: (ref, reader, previous, selection) => {
-				previews.push({ read: reader.readFollowing, selection });
+				previews.push({ read: reader.readFollowing, open: reader.openFollowing, selection });
 				return startNodeInertPreview(ref, reader, previous);
 			},
 		},

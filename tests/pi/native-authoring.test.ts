@@ -29,8 +29,10 @@ import type { NativePiAuthoringOptions } from "../../src/pi/native-authoring.ts"
 import { nativeReviewCommands } from "../../src/pi/private-review-commands.ts";
 import { nodePiSavedPointIo } from "../../src/pi/saved-point-io.ts";
 import { resolveToolOperationKey } from "../../src/pi/tool-operation-identity.ts";
+import type { OpenFollowing } from "../../src/server/following.ts";
 import { InertPreviewError } from "../../src/server/inert-preview.ts";
 import { startNodeGallery, startNodeInertPreview } from "../../src/server/node-inert-preview.ts";
+import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import { ActiveUses } from "../../src/storage/active-uses.ts";
 import { LockCancelledError } from "../../src/storage/errors.ts";
 import { KernelLocks } from "../../src/storage/kernel-lock.ts";
@@ -1158,6 +1160,58 @@ describe("native Pi authoring", () => {
 			});
 			await Promise.all(launches.map((url) => expect(fetchLoopback(url)).rejects.toBeInstanceOf(TypeError)));
 			unsubscribe();
+		},
+	);
+
+	it.each([0, 1])(
+		"rechecks unrecorded publications before opening a followed version after %i more entries",
+		async (entries) => {
+			const viewers: OpenFollowing[] = [];
+			const { host, roots, unsubscribe } = await fixture({
+				persistent: true,
+				composition: {
+					staticPreview: {
+						start(ref, reader) {
+							assert.ok(reader.openFollowing);
+							viewers.push(reader.openFollowing);
+							return startNodeInertPreview(ref, reader);
+						},
+					},
+				},
+			});
+			const { session } = host.runtime;
+			session.sessionManager.appendMessage({ role: "user", content: "Open the tracker", timestamp: 1 });
+			const { binding } = await publishForInspection(host);
+			const file = session.sessionManager.getSessionFile();
+			assert.ok(file !== undefined);
+			const other = await fixture({
+				storageRoot: lastRoot(roots).path,
+				initialManager: () => SessionManager.open(file),
+			});
+			const client = host.active().connect("artefact-tool");
+			await client.open({ target: { kind: "binding", bindingId: binding.id }, viewer: "static" });
+			const [openVersion] = viewers;
+			assert.ok(openVersion);
+			for (let index = 0; index < entries; index++) {
+				session.sessionManager.appendCustomEntry("Continue the conversation", {});
+			}
+			const pending = await openVersion(1, new AbortController().signal);
+			try {
+				other.host.controls.persistentAppendFailure = new Error("Leave the publication unrecorded");
+				const { registry } = await publishGalleryDispatch(
+					other.host.active().connect("artefact-tool"),
+					binding,
+					"Next",
+				);
+				expect(registry.status).toBe("pending");
+				await expect(pending.deliver(() => Promise.resolve())).rejects.toStrictEqual(
+					new AuthoringAdmissionError("stale_runtime"),
+				);
+			} finally {
+				await pending.revoke();
+				other.unsubscribe();
+				unsubscribe();
+			}
 		},
 	);
 

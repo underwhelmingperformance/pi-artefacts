@@ -1111,6 +1111,7 @@ describe(startInertPreview, () => {
 		const scriptHash = createHash("sha256").update(script.text).digest("base64");
 		expect([shell.headers, content.headers]).toStrictEqual([
 			{
+				"Cross-Origin-Opener-Policy": "same-origin",
 				"Cache-Control": "no-store",
 				"Referrer-Policy": "no-referrer",
 				"X-Content-Type-Options": "nosniff",

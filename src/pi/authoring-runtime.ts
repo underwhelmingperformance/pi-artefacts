@@ -489,6 +489,22 @@ export class PiAuthoringRuntime {
 		const recoveryClientId = randomUUID();
 		const context = (callerSignal?: Readonly<AbortSignal>) =>
 			this.#context(consumerId, signal, connected, callerSignal);
+		const followedSelection = async (opening: BindingSnapshot, request: Readonly<AbortSignal>) => {
+			const current = context(request);
+			current.requireAdmission();
+			let selected = this.#selectedBinding(opening.id);
+			if (selected === undefined) {
+				const root = await this.#root;
+				await root.run(current.bindings, current.signal);
+				current.requireAdmission();
+				selected = this.#selectedBinding(opening.id);
+			}
+			const ref = selected?.selectedVersion;
+			if (!selected || !ref || ref.artefactId !== opening.artefactId) {
+				throw new AuthoringAdmissionError("stale_runtime");
+			}
+			return { selected, ref, current };
+		};
 		const dependencies = this.#composition.staticPreview;
 		const openPreview = (
 			input: ReturnType<typeof staticOpenInput>,
@@ -504,29 +520,48 @@ export class PiAuthoringRuntime {
 					admissionSignal: admitted.signal,
 					...(choice === undefined || !("selection" in choice)
 						? {}
-						: { withTransfer: (opener, send) => this.#transferViewer(choice, connected, opener, send) }),
+						: { withTransfer: (opener, send) => this.#transferViewer(choice, opener, send) }),
 					bindings: admitted.bindings,
 					requireAdmission: () => {
 						admitted.requireAdmission();
 						choice?.requireOrigin();
 					},
+					openFollowing: (opening) => async (version, requestSignal) => {
+						const requireOrigin = () => {
+							if (!admitted.isBranchActive() || requestSignal.aborted) {
+								throw new AuthoringAdmissionError("stale_runtime");
+							}
+						};
+						requireOrigin();
+						const { selected: selection, ref } = await followedSelection(opening, requestSignal);
+						requireOrigin();
+						if (ref.version !== version) {
+							throw new AuthoringAdmissionError("stale_runtime");
+						}
+						const selected = { selection, requireOrigin };
+						const client = this.#connect(consumerId, selected);
+						const pending = client.admitPreview(
+							{ target: { kind: "binding", bindingId: opening.id }, viewer: "static", launch: false },
+							{ signal: requestSignal },
+						);
+						const { url } = await pending.receipt;
+						return {
+							deliver: (send) =>
+								this.#transferViewer(selected, requestSignal, () => {
+									pending.accept();
+									return send(url);
+								}),
+							revoke: pending.revoke,
+						};
+					},
 					follow: (opening, viewerSignal) => async (displayedVersion, setResponseGuard, requestSignal) => {
 						if (!admitted.isBranchActive()) {
 							throw new AuthoringAdmissionError("stale_runtime");
 						}
-						const current = context(AbortSignal.any([viewerSignal, requestSignal]));
-						current.requireAdmission();
-						let selected = this.#selectedBinding(opening.id);
-						if (selected === undefined) {
-							const root = await this.#root;
-							await root.run(current.bindings, current.signal);
-							current.requireAdmission();
-							selected = this.#selectedBinding(opening.id);
-						}
-						const ref = selected?.selectedVersion;
-						if (ref === undefined || ref.artefactId !== opening.artefactId) {
-							throw new AuthoringAdmissionError("stale_runtime");
-						}
+						const { selected, ref, current } = await followedSelection(
+							opening,
+							AbortSignal.any([viewerSignal, requestSignal]),
+						);
 						const isCurrent = () =>
 							!current.signal.aborted &&
 							admitted.isBranchActive() &&
@@ -725,7 +760,6 @@ export class PiAuthoringRuntime {
 
 	async #transferViewer(
 		choice: BindingViewerChoice,
-		origin: PiRegistryBranch,
 		signal: Readonly<AbortSignal>,
 		send: () => Promise<void>,
 	): Promise<void> {
@@ -741,7 +775,8 @@ export class PiAuthoringRuntime {
 					scope,
 					(advances) => {
 						choice.requireOrigin();
-						if (advances.some((advance) => this.#available(advance, origin, origin))) {
+						const current = branchOf(this.#ctx);
+						if (advances.some((advance) => this.#available(advance, current, current))) {
 							throw new AuthoringAdmissionError("stale_runtime");
 						}
 						// Observe an early helper failure, but release the writer lock before waiting for exit.

@@ -94,7 +94,90 @@ async function replacePreview(
 	}
 }
 
-function follow(open: Readonly<Pick<HTMLButtonElement, "focus">> & { readonly dataset: Readonly<DOMStringMap> }) {
+async function openVersion(base: string, version: string, announce: (message: string) => void) {
+	const tab = window.open("about:blank", "_blank");
+	if (tab === null) {
+		announce("Allow this page to open a new tab, then try again.");
+		return;
+	}
+	try {
+		const response = await fetch(`${base}/open/${version}`, {
+			method: "POST",
+			headers: { "X-Artefact-Open": "version" },
+			redirect: "error",
+			cache: "no-store",
+		});
+		if (response.ok) {
+			const url = await response.text();
+			if (/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/p\/[0-9a-f]{64}\/viewer$/u.test(url)) {
+				tab.location.replace(url);
+				return;
+			}
+		}
+	} catch {
+		tab.close();
+		announce("Could not reach Pi. Reopen the artefact from /artefacts.");
+		return;
+	}
+	tab.close();
+	announce(`Could not open version ${version}. Check the current version in Pi.`);
+}
+
+type FollowButton = Readonly<Pick<HTMLButtonElement, "after" | "focus">> & { readonly dataset: Readonly<DOMStringMap> };
+
+function versionChoice(open: FollowButton) {
+	const original = data(open, "version");
+	const group = document.createElement("div");
+	group.className = "version-choice";
+	const label = document.createElement("span");
+	label.setAttribute("aria-live", "polite");
+	const action = document.createElement("button");
+	action.type = "button";
+	action.addEventListener("keydown", preventRepeatedActivation);
+	group.append(label, action);
+	let target: string | undefined = void 0;
+	let description = "";
+	async function launch(version: string) {
+		action.disabled = true;
+		label.textContent = description;
+		try {
+			await openVersion(data(open, "url"), version, (message) => {
+				if (target === version) {
+					label.textContent = message;
+				}
+			});
+		} finally {
+			action.disabled = false;
+		}
+	}
+	action.addEventListener("click", (event) => {
+		if (!event.isTrusted || target === undefined || action.disabled) {
+			return;
+		}
+		void launch(target);
+	});
+	return (version: string, container?: Readonly<Pick<HTMLDialogElement, "append">>) => {
+		if ((version === original && !container) || open.dataset["canOpen"] === undefined) {
+			group.remove();
+			target = undefined;
+			return;
+		}
+		target = version;
+		action.textContent = `Open version ${version}`;
+		action.title = "Open in a new tab";
+		description = container ? "" : `Reading version ${original}. Pi selected version ${version}.`;
+		label.textContent = description;
+		if (container) {
+			if (group.parentElement !== container) {
+				container.append(group);
+			}
+			return;
+		}
+		open.after(group);
+	};
+}
+
+function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>) {
 	const base = data(open, "url");
 	const rendition = data(open, "frame");
 	const dialog = document.createElement("dialog");
@@ -112,6 +195,7 @@ function follow(open: Readonly<Pick<HTMLButtonElement, "focus">> & { readonly da
 	const close = document.createElement("button");
 	close.type = "button";
 	close.textContent = `Return to version ${data(open, "version")}`;
+	const original = data(open, "version");
 	const lifetime = new AbortController();
 	const view: { current?: Display } = {};
 	type Refresh =
@@ -134,6 +218,7 @@ function follow(open: Readonly<Pick<HTMLButtonElement, "focus">> & { readonly da
 		lifetime.abort();
 		dialog.close();
 		dialog.remove();
+		offer(view.current?.version ?? original);
 		open.focus({ preventScroll: true });
 	}
 	async function update() {
@@ -160,6 +245,8 @@ function follow(open: Readonly<Pick<HTMLButtonElement, "focus">> & { readonly da
 				throw new Error("Invalid version.");
 			}
 			view.current = await replacePreview(dialog, rendition, version, current, signal);
+			offer(version, dialog);
+			close.textContent = version === original ? `Return to version ${original}` : `Keep reading version ${original}`;
 			announce(`Following version ${version} · Scripts off`);
 		} catch {
 			if (!pending.signal.aborted) {
@@ -230,11 +317,12 @@ function mountFollowing() {
 	if (!open) {
 		return;
 	}
+	const offer = versionChoice(open);
 	open.setAttribute("aria-haspopup", "dialog");
 	open.addEventListener("keydown", preventRepeatedActivation);
 	open.addEventListener("click", (event) => {
 		if (event.isTrusted) {
-			follow(open);
+			follow(open, offer);
 		}
 	});
 	open.hidden = false;

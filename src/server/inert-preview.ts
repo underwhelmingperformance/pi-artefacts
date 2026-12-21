@@ -24,7 +24,7 @@ import type { ReviewContent } from "../export/static-html.ts";
 import { RenderError } from "../render/types.ts";
 import type { RenderResult } from "../render/types.ts";
 import { FollowingPreview } from "./following-preview.ts";
-import type { ReadFollowing } from "./following.ts";
+import type { OpenFollowing, ReadFollowing } from "./following.ts";
 import { renditionReviewBridge, renditionReviewBridgeHash, renditionReviewOutline } from "./rendition-review-bridge.ts";
 import { createSourceHighlighter, escapeSource } from "./source-highlighting.ts";
 import type { SourceHighlighter } from "./source-highlighting.ts";
@@ -54,6 +54,7 @@ export type InteractivePreview = Pick<StaticViewer, "url" | "close"> &
 	Pick<RenderResult, "diagnostics" | "omittedDiagnostics"> & { readonly exportHtml?: () => string };
 
 export interface PreviewReader extends CheckedPublishedReader {
+	readonly openFollowing?: OpenFollowing;
 	readonly readFollowing?: ReadFollowing;
 	readonly startInteractivePreview?: (
 		shellOrigin: string,
@@ -112,6 +113,7 @@ type RegisterComments = (
 type InertPreviewDependencies = PreviewReader & {
 	/** A fresh, cryptographically random 256-bit lower-case hexadecimal capability per preview. */
 	readonly capability: () => string;
+	readonly registerOpen?: (path: string, origin: string) => void;
 	readonly renderedExport?: (path: string, origin: string, html: string) => void;
 	readonly pageData?: (path: string, origin: string) => void;
 } & (
@@ -759,10 +761,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			pageData === undefined
 				? ""
 				: ` <button type="button" id="run-with-data" data-endpoint="${dataPath}" hidden>Run with data</button>`;
+		const openVersion = follow === undefined ? undefined : dependencies.registerOpen;
+		openVersion?.(`${followPath}/open/`, shell.origin);
 		const followControl =
 			follow === undefined
 				? ""
-				: ` <button type="button" id="follow-artefact" data-url="${followPath}" data-frame="${renditionPath}" data-version="${ref.version}" hidden>Follow</button>`;
+				: ` <button type="button" id="follow-artefact"${openVersion ? " data-can-open" : ""} data-url="${followPath}" data-frame="${renditionPath}" data-version="${ref.version}" hidden>Follow</button>`;
 		const frameSources = `${shell.origin}${renditionPath}${interactiveUrl === undefined ? "" : ` ${interactiveUrl}`}`;
 		const modeControls = `<div id="view-mode" role="group" aria-label="View mode"${previewFirst ? " data-preview-first" : ""} hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}${pickControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
@@ -795,7 +799,7 @@ ${exportControl(ref, exportPath, download, renderPath, exportHtml === undefined 
 							`<li><a href="${selectionPath("viewer", candidate)}"${candidate === index ? ' aria-current="page"' : ""}>${escapeSource(file.info.path)}</a></li>`,
 					)
 					.join("");
-				return previewResponse(
+				const page = previewResponse(
 					200,
 					`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inert artefact preview: ${escapeSource(selected.info.path)}</title><style>${stylesheet}</style><body><main>
 ${header}
@@ -814,6 +818,7 @@ ${renditionMarkup}
 ${previousSourceControl}<p id="selection-status" role="status" aria-live="polite"></p>${sourceRetry}${sourceRecoveryList}</main><script>${script}</script>${followScript}${dataScript}</body></html>`,
 					`default-src 'none'; script-src 'sha256-${scriptHash}'${followPolicy}${dataPolicy}; style-src 'sha256-${styleHash}'; connect-src 'self'; frame-src ${frameSources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none';`,
 				);
+				return { ...page, headers: { ...page.headers, "Cross-Origin-Opener-Policy": "same-origin" } };
 			});
 		}
 		comments?.(commentsPath, shell.origin, content, earlierAvailable, renditionPath);

@@ -133,6 +133,42 @@ describe(responseDisconnectSignal, () => {
 });
 
 describe("node inert preview", () => {
+	it("opens a followed version only on an explicit same-origin request", async () => {
+		const snapshot = publishedPreviewFixture("<p>Original</p>");
+		const opened: number[] = [];
+		const viewer = await startNodeInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			readFollowing: () => Promise.resolve(snapshot),
+			openFollowing: (version) => {
+				opened.push(version);
+				throw new Error("Selection changed");
+			},
+		});
+		try {
+			const { pathname, host, origin } = new URL(viewer.url);
+			const prefix = pathname.replace(/viewer$/u, "follow/open/");
+			const requestOpen = (source: string, version: string, method: string) =>
+				observe(
+					viewer.url,
+					prefix + version,
+					["Host", host, "Origin", source, "Content-Length", "0", "X-Artefact-Open", "version"],
+					method,
+				);
+			const results = await Promise.all([
+				requestOpen(origin, "2", "GET"),
+				requestOpen("https://other.example", "2", "POST"),
+				requestOpen(origin, "02", "POST"),
+				requestOpen(origin, "2", "POST"),
+			]);
+			expect({ opened, statuses: results.map(({ status }) => status) }).toStrictEqual({
+				opened: [2],
+				statuses: [404, 404, 404, 409],
+			});
+		} finally {
+			await viewer.close();
+		}
+	});
+
 	it("serves binary resource bytes without text conversion", async () => {
 		const body = Uint8Array.of(0, 255, 128, 10);
 		const resources = await listenNodeResources(() => ({

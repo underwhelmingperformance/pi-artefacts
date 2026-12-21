@@ -147,6 +147,14 @@ button:disabled {
 	@apply col-span-full box-border h-full w-full rounded-[0.5rem] border border-solid border-divider;
 }
 
+.version-choice {
+	@apply flex flex-wrap items-center gap-2 text-[0.875rem];
+}
+
+#following-preview .version-choice {
+	@apply col-span-full row-start-3 justify-end;
+}
+
 #following-preview iframe {
 	@apply row-start-2;
 }
