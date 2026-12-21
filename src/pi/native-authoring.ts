@@ -155,12 +155,15 @@ export function registerNativePiAuthoring(
 			return runtime.grantAgentAppData(ctx, input, present);
 		},
 		options.presentAppDataGrant,
-		(ctx) => {
+		(ctx, source) => {
 			const runtime = lifecycle.current();
 			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
 				throw new AuthoringAdmissionError("stale_runtime");
 			}
-			return runtime.admitCaptureCleanup(ctx);
+			return runtime.admitCaptureCleanup(
+				ctx,
+				source === "publication" ? { consumerId: TOOL_CONSUMER, newOperationId } : undefined,
+			);
 		},
 		(ctx) => {
 			const runtime = lifecycle.current();

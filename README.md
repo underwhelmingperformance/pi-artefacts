@@ -126,12 +126,11 @@ are not measured. Shared bundles can contribute to multiple scope totals; do not
 count captures, temporary siblings or other metadata. Session scope uses each record's original operation session.
 Workspace scope uses the linked artefact's checked birth workspace, from the committed publication or creation record.
 For example, a later publication made from workspace B on an artefact born in workspace A counts for A, not B. A capture
-cleanup intent uses the birth workspace of its checked committed draft-source COPY destination, not that of the source
-draft. This does not infer the operation's original workspace. Each cleanup receipt identifies the store root and the
-committed COPY. A unique index prevents a second cleanup for the same target. Global scope reports
-`unassignedOperationJournalBytes` for records without checked artefact provenance, such as a creation reservation before
-the artefact exists. The unassigned field is zero outside global scope. Unreadable, corrupt or contradictory evidence
-fails the report; it is not treated as unassigned.
+cleanup counts towards the birth workspace of the destination artefact for a draft copy or the artefact selected for
+publication. Each cleanup receipt identifies the store root and the original operation. A unique index prevents a second
+cleanup for the same target. Global scope reports `unassignedOperationJournalBytes` for records without checked artefact
+provenance, such as a creation reservation before the artefact exists. The unassigned field is zero outside global
+scope. Unreadable, corrupt or contradictory evidence fails the report; it is not treated as unassigned.
 
 `checkedAppDataStateBytes` sums the exact logical bytes of checked canonical application data JSON, including operation
 receipts even after the last document is deleted. It counts each artefact's state once using the session and workspace
@@ -458,8 +457,8 @@ unknown partial roots remain preserved and fail closed. The original stored glob
 historical branch selection. No original caller files are needed for this sealed-work recovery, including after restart.
 Unstarted complete-file captures and genuinely unavailable library payload remain pending. Interrupted uncaptured draft
 retries fail with `source_changed`; they never recollect editable content. Library reconstruction is not implemented.
-Original pending references remain conservatively retained even after a result; retirement and cleanup are not
-implemented.
+The store keeps the original pending references after publication finishes. Removing staging files leaves those
+references and the original result intact.
 
 The native `locks/operations.lock` fence serialises admission and record replacement. For a fresh draft reservation, the
 first collector acquires the operation lock under that fence. Existing operations wait for their lock only after
@@ -545,6 +544,18 @@ Interrupted uncaptured draft retries fail closed without recollection. The publi
 branch mutation orchestration remain pending. Draft creation syncs its new files and directories. The store provides no
 whole-store power-loss guarantee. Drafts do not invoke document rendering or select a pinned library catalogue.
 
+## Remove publication staging files
+
+Run `/artefacts cleanup publications` while Pi is idle. The list shows up to four publication attempts per page in the
+current session. You can remove temporary files after a successful publication. Pi also lists failed attempts if another
+publication changed the latest version and Pi recorded that file collection finished. Pi keeps files from attempts that
+could still resume or lack a record of completed collection.
+
+Check the title, version and outcome before choosing **Delete capture**. **Keep capture** is selected by default.
+Removal keeps the working draft, version history, shared libraries and publication receipts. If Pi stops during removal,
+run `/artefacts cleanup publications` again in the same session and choose **Resume removal** for the approved attempt.
+The original size includes any files already removed.
+
 ## Remove temporary draft copies
 
 When Pi inherits an unpublished draft, it saves a temporary copy of the files to create an independent working draft.
@@ -573,7 +584,8 @@ same COPY operation ID from the originating session to resume the committed clea
 receipt was shown. A pending receipt includes the retry command. Cleanup does not remove the copied draft or append to
 the conversation.
 
-`CaptureCleanup` in `src/storage/capture-cleanup.ts` retires the retained payload of a committed draft-source COPY.
+## Cleanup requirements and recovery
+
 Cleanup requires filesystem-reported birth times for the store root and every checked entry. On Linux, the current
 backend requires glibc's `libc.so.6` with the `statx` symbol, and `statx` must report `STATX_BTIME`. On macOS, the
 filesystem must return the creation-time attribute. A supported store profile does not guarantee these prerequisites. If
@@ -582,12 +594,12 @@ the backend is unavailable or cannot prove a required birth time, cleanup fails 
 intent has already committed, the failure accompanies the receipt. Store admission does not establish that cleanup is
 available.
 
-The pending and completed receipts must each fit the configured operation record byte limit. A COPY with larger custom
-file or path budgets can succeed even if the cleanup proof would exceed that limit.
+The pending and completed receipts must each fit the configured operation record byte limit. An operation with larger
+custom file or path budgets can succeed even if the cleanup proof would exceed that limit.
 
-After confirmation, the worker checks the original COPY and commits a pending receipt in SQLite. The receipt includes
-the identities of the files and directories that the user approved for removal. Cleanup checks those identities as it
-moves and deletes the payload. A second transaction marks the receipt complete.
+After confirmation, the worker checks the original operation and commits a pending receipt in SQLite. The receipt
+includes the identities of the files and directories that the user approved for removal. Cleanup checks those identities
+as it moves and deletes the payload. A second transaction marks the receipt complete.
 
 If Pi stops before the first transaction commits, the next attempt requires fresh confirmation. After that commit,
 retrying the same target resumes the approved deletion. When applying a confirmed plan, Pi checks for an existing
@@ -790,8 +802,9 @@ ARTEFACTS_TEST_BROWSER_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacO
 Run `pnpm test:browser installed-package.spec.ts` to exercise the installed extension in a temporary Pi session. The
 test installs the tarball offline outside the checkout, forks an unpublished draft and publishes two versions. It adds a
 private comment, checks the saved conversation before and after Send, then restarts Pi. It checks the sent comment,
-exports the revision, removes the temporary copy and opens the saved file offline after Pi exits. A synthetic model
-drives the tool calls. The test opens the viewer URL directly in Chromium without using the desktop URL handler.
+exports the revision and removes the temporary draft copy and both sets of staging files. It checks the working draft
+and opens the saved file offline after Pi exits. A synthetic model drives the tool calls. The test opens the viewer URL
+directly in Chromium without using the desktop URL handler.
 
 CI runs `pnpm check` on Linux x64, Linux arm64 and macOS arm64. A separate job runs the installed workflow on Linux and
 macOS on both x64 and arm64. The macOS arm64 job runs the full browser suite and Linux x64 also runs the private review

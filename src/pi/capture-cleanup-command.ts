@@ -67,14 +67,18 @@ function hasBirthTimeFailure(error: unknown): boolean {
 	return false;
 }
 
-function failureMessage(error: unknown): string {
+function failureMessage(error: unknown, publication: boolean): string {
 	if (error instanceof CaptureCleanupConflictError && error.reason === "ineligible") {
-		return "No eligible retired draft COPY capture in this store and session.";
+		return publication
+			? "No eligible publication staging files in this store and session."
+			: "No eligible retired draft COPY capture in this store and session.";
 	}
 	if (hasBirthTimeFailure(error)) {
 		return birthTimePrerequisite;
 	}
-	return "Retired draft COPY capture cleanup could not be completed.";
+	return publication
+		? "Publication staging files could not be removed."
+		: "Retired draft COPY capture cleanup could not be completed.";
 }
 
 function escapeTerminalJsonCharacters(json: string): string {
@@ -90,6 +94,13 @@ function escapeTerminalJsonCharacters(json: string): string {
 	);
 }
 
+function versionLabel(item: CaptureCleanupCandidate): string {
+	if (!("publicationOperationId" in item)) {
+		return "";
+	}
+	return item.status === "committed" ? ` · published v${item.version}` : ` · failed attempt at v${item.version}`;
+}
+
 interface CopyPage {
 	readonly cursor: string;
 	readonly previous: CopyPage | undefined;
@@ -98,22 +109,33 @@ interface CopyPage {
 async function chooseCopy(
 	ui: Readonly<Pick<ExtensionUIContext, "select" | "notify">>,
 	admission: AdmittedCaptureCleanup,
+	publication: boolean,
 	page?: CopyPage,
 ): Promise<CaptureCleanupCandidate | undefined> {
-	const { items, nextCursor } = await admission.candidates(5, page?.cursor);
+	const { items, nextCursor } = await admission.candidates(publication ? 4 : 5, page?.cursor);
 	admission.requireOrigin();
 	if (items.length === 0) {
 		if (page !== undefined) {
-			return chooseCopy(ui, admission, page.previous);
+			return chooseCopy(ui, admission, publication, page.previous);
 		}
-		ui.notify("No temporary draft copies to remove in this session.", "info");
+		ui.notify(
+			publication
+				? "No publication staging files to remove in this session."
+				: "No temporary draft copies to remove in this session.",
+			"info",
+		);
 		return undefined;
 	}
-	const labels = items.map(({ artefactId, title, bytes, pending }, index) => {
+	const labels = items.map((item, index) => {
+		const isPublication = "publicationOperationId" in item;
+		if (publication !== isPublication) {
+			throw new CaptureCleanupCommandError("Cleanup candidate belongs to a different source.");
+		}
+		const { artefactId, title, bytes, pending } = item;
 		const prefix = `${index + 1}. ${pending ? "Resume removal" : "Review"} · `;
 		// Pi reserves four columns for padding and the selection marker on a 40-column terminal.
 		const preview = stripVTControlCharacters(truncateToWidth(previewTitle(title), 36 - prefix.length, "…"));
-		return `${prefix}${preview} · ${bytes} bytes · ${artefactId.slice(-8)}`;
+		return `${prefix}${preview}${versionLabel(item)} · ${bytes} bytes · ${artefactId.slice(-8)}`;
 	});
 	const choices = [...labels];
 	if (nextCursor !== undefined) {
@@ -123,7 +145,9 @@ async function chooseCopy(
 		choices.push("Previous page");
 	}
 	const choice = await ui.select(
-		"Review temporary draft copies · Working drafts and published versions are kept",
+		publication
+			? "Review publication staging files"
+			: "Review temporary draft copies · Working drafts and published versions are kept",
 		choices,
 		{ signal: admission.signal },
 	);
@@ -132,20 +156,38 @@ async function chooseCopy(
 		return undefined;
 	}
 	if (choice === "Next page" && nextCursor !== undefined) {
-		return chooseCopy(ui, admission, { cursor: nextCursor, previous: page });
+		return chooseCopy(ui, admission, publication, { cursor: nextCursor, previous: page });
 	}
 	if (choice === "Previous page" && page !== undefined) {
-		return chooseCopy(ui, admission, page.previous);
+		return chooseCopy(ui, admission, publication, page.previous);
 	}
 	return items[labels.indexOf(choice)];
 }
 
+function reviewCopy(title: string | undefined, publication: boolean) {
+	if (title === undefined) {
+		return { evidence: [], question: undefined };
+	}
+	if (publication) {
+		return {
+			evidence: [`Staging files for ${title}`, "Published versions, shared libraries and working drafts will be kept."],
+			question: "Remove these staging files?",
+		};
+	}
+	return {
+		evidence: [`Temporary copy of ${title}`, "The working draft and published versions will be kept."],
+		question: "Remove this temporary copy?",
+	};
+}
+
 export async function captureCleanupCommand(
-	args: string | undefined,
+	args: string | undefined | { readonly source: "publication" },
 	ctx: ReadonlyDeep<ExtensionCommandContext>,
-	admit: () => AdmittedCaptureCleanup,
+	admit: (source?: "publication") => AdmittedCaptureCleanup,
 ): Promise<void> {
-	const invocation = args === undefined ? "/artefacts cleanup" : "/artefacts cleanup capture";
+	const publication = typeof args === "object";
+	const draftInvocation = args === undefined ? "/artefacts cleanup" : "/artefacts cleanup capture";
+	const invocation = publication ? "/artefacts cleanup publications" : draftInvocation;
 	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		throw new CaptureCleanupCommandError(`${invocation} requires the native TUI.`);
 	}
@@ -159,14 +201,14 @@ export async function captureCleanupCommand(
 	}
 	let requested: OperationId | undefined = undefined;
 	try {
-		requested = args === undefined ? undefined : copySelection(args);
+		requested = typeof args === "string" ? copySelection(args) : undefined;
 	} catch {
 		ui.notify("Use /artefacts cleanup capture <JSON object with copyOperationId>.", "error");
 		return;
 	}
 	let admission: AdmittedCaptureCleanup | undefined = undefined;
 	try {
-		admission = admit();
+		admission = publication ? admit(args.source) : admit();
 	} catch (error) {
 		if (!(error instanceof AuthoringAdmissionError)) {
 			throw error;
@@ -177,31 +219,36 @@ export async function captureCleanupCommand(
 	let result: CaptureCleanupOutcome | undefined = undefined;
 	let title: string | undefined = undefined;
 	try {
-		const selection = requested === undefined ? await chooseCopy(ui, admission) : { copyOperationId: requested };
-		if (selection === undefined || !("copyOperationId" in selection)) {
+		const selection =
+			requested === undefined ? await chooseCopy(ui, admission, publication) : { copyOperationId: requested };
+		if (selection === undefined) {
 			return;
 		}
-		title = "title" in selection ? `${previewTitle(selection.title)} · ${selection.artefactId.slice(-8)}` : undefined;
-		result = await admission.run(selection.copyOperationId, async (plan) => {
+		title =
+			"title" in selection
+				? `${previewTitle(selection.title)} · ${selection.artefactId.slice(-8)}${versionLabel(selection)}`
+				: undefined;
+		const operationId =
+			"publicationOperationId" in selection ? selection.publicationOperationId : selection.copyOperationId;
+		const { evidence, question } = reviewCopy(title, publication);
+		result = await admission.run(operationId, async (plan) => {
 			const confirmed = await confirmCaptureCleanup(
 				ui,
 				[
-					...(title === undefined
-						? []
-						: [`Temporary copy of ${title}`, "The working draft and published versions will be kept."]),
+					...evidence,
 					`Store: ${escapeTerminalJsonCharacters(JSON.stringify(plan.root))} (${plan.target.storageId})`,
-					`COPY: ${plan.target.operationId}`,
+					`${publication ? "Publication" : "COPY"}: ${plan.target.operationId}`,
 					`Payload bytes: ${plan.bytes}`,
 					`Plan digest: ${plan.digest}`,
 				].join("\n"),
 				signal,
-				title === undefined ? undefined : "Remove this temporary copy?",
+				question,
 			);
 			return confirmed ? plan.digest : false;
 		});
 	} catch (error) {
 		if (isOriginActive(requireOrigin)) {
-			ui.notify(failureMessage(error), "error");
+			ui.notify(failureMessage(error, publication), "error");
 		}
 		return;
 	}
@@ -210,7 +257,9 @@ export async function captureCleanupCommand(
 	}
 	const receipt = escapeTerminalJsonCharacters(JSON.stringify(result.receipt, undefined, 2));
 	if (result.receipt.deletion === "pending") {
-		const command = `/artefacts cleanup capture ${JSON.stringify({ copyOperationId: result.receipt.target.operationId })}`;
+		const command = publication
+			? invocation
+			: `/artefacts cleanup capture ${JSON.stringify({ copyOperationId: result.receipt.target.operationId })}`;
 		const retry = `Capture deletion is pending. Retry ${command} when Pi is idle.`;
 		const prerequisite = hasBirthTimeFailure(result.failure) ? `${birthTimePrerequisite}\n` : "";
 		ui.notify(`${retry}\n${prerequisite}${receipt}`, "warning");
@@ -218,7 +267,9 @@ export async function captureCleanupCommand(
 	}
 	if (title !== undefined && result.failure === undefined) {
 		ui.notify(
-			`Removed the temporary copy of ${title} (${result.receipt.bytes} bytes). The working draft is unchanged.`,
+			publication
+				? `Removed staging files for ${title} (${result.receipt.bytes} bytes).`
+				: `Removed the temporary copy of ${title} (${result.receipt.bytes} bytes). The working draft is unchanged.`,
 			"info",
 		);
 		return;

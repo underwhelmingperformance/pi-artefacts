@@ -19,18 +19,24 @@ interface CleanupOrigin {
 export interface AdmittedCaptureCleanup extends CleanupOrigin {
 	readonly candidates: (limit: number, after?: string) => Promise<Page<CaptureCleanupCandidate>>;
 	readonly run: (
-		copyOperationId: OperationId,
+		operationId: OperationId,
 		confirm: (plan: CaptureCleanupPlan) => Promise<string | false>,
 	) => Promise<CaptureCleanupOutcome | undefined>;
+}
+
+export interface PublicationCleanupSource {
+	readonly consumerId: "artefact-tool";
+	readonly newOperationId: () => OperationId;
 }
 
 interface CaptureCleanupHost extends CleanupOrigin {
 	readonly root: Promise<StoreRoot>;
 	readonly limits: PublicationOperationLimits;
 	readonly sessionId: string;
+	readonly publication: PublicationCleanupSource | undefined;
 }
 
-function captureCleanupOperationKey(target: OperationKey): OperationKey {
+function inheritedCopyCleanupKey(target: OperationKey): OperationKey {
 	const hash = createHash("sha256")
 		.update("pi-artefacts:native-capture-cleanup-operation:v1\0")
 		.update(operationKeyDigest(target))
@@ -43,10 +49,10 @@ function captureCleanupOperationKey(target: OperationKey): OperationKey {
 }
 
 export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCleanup {
-	const { signal, requireOrigin } = host;
+	const { signal, requireOrigin, publication } = host;
 	requireOrigin();
 
-	const scope = { sessionId: host.sessionId, consumerId: UNPUBLISHED_INHERITANCE_CONSUMER };
+	const scope = { sessionId: host.sessionId, consumerId: publication?.consumerId ?? UNPUBLISHED_INHERITANCE_CONSUMER };
 	const candidates: AdmittedCaptureCleanup["candidates"] = async (limit, after) => {
 		requireOrigin();
 		const root = await host.root;
@@ -57,7 +63,7 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 		return page;
 	};
 
-	const run: AdmittedCaptureCleanup["run"] = async (copyOperationId, confirm) => {
+	const run: AdmittedCaptureCleanup["run"] = async (operationId, confirm) => {
 		requireOrigin();
 		const root = await host.root;
 		requireOrigin();
@@ -65,18 +71,13 @@ export function admitCaptureCleanup(host: CaptureCleanupHost): AdmittedCaptureCl
 		const target: OperationKey = {
 			storageId: root.identity.storageId,
 			...scope,
-			operationId: copyOperationId,
+			operationId,
 		};
 		const cleanup = new CaptureCleanup(root, { operationLimits: host.limits });
-		return removeCapture(
-			cleanup,
-			{ operation: captureCleanupOperationKey(target), target },
-			{
-				signal,
-				requireAuthority: requireOrigin,
-				confirm,
-			},
-		);
+		const operation = publication
+			? { ...target, operationId: publication.newOperationId() }
+			: inheritedCopyCleanupKey(target);
+		return removeCapture(cleanup, { operation, target }, { signal, requireAuthority: requireOrigin, confirm });
 	};
 
 	return { signal, requireOrigin, candidates, run };

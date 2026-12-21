@@ -534,13 +534,13 @@ export function registerArtefactConfigurationCommand(
 		present: AppDataGrantPresentation,
 	) => Promise<boolean>,
 	presentAppDataGrant: AppDataGrantApprovalPresenter | undefined,
-	admitCaptureCleanup: (ctx: ReadonlyDeep<ExtensionCommandContext>) => AdmittedCaptureCleanup,
+	admitCaptureCleanup: (ctx: ReadonlyDeep<ExtensionCommandContext>, source?: "publication") => AdmittedCaptureCleanup,
 	admitViewerCommand: PiAuthoringRuntime["admitViewerCommand"],
 ): void {
 	let browsing = false;
 	pi.registerCommand("artefacts", {
 		description:
-			"Choose a published artefact to view or comment on with /artefacts open (TUI only). Close a preview or gallery with /artefacts close (TUI only). Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); review temporary draft copies for removal with /artefacts cleanup (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
+			"Choose a published artefact to view or comment on with /artefacts open (TUI only). Close a preview or gallery with /artefacts close (TUI only). Open the read-only browser gallery: /artefacts gallery [session|workspace|global] (TUI only); inspect application data metadata: /artefacts data <JSON bindingId, expectedBindingGeneration, ref> (native TUI, originating binding only); back up application data: /artefacts data-backup <JSON selection, optional operationId> (native TUI, originating binding only); grant agent read access: /artefacts data-grant <JSON selection> (native TUI with browser approval, enabled originating head only); remove live application data: /artefacts data-remove <JSON selection, optional operationId> (native TUI with browser approval, originating binding only); review temporary draft copies for removal with /artefacts cleanup or review staging files with /artefacts cleanup publications (native TUI, originating session only); artefact content usage: /artefacts usage [JSON scope]; browse metadata: /artefacts list [JSON selection]; view configuration: /artefacts config; save agent storageRoot: /artefacts config storageRoot <absolute path> (reload to apply; JSON/RPC or TUI only)",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (text === "open" || text.startsWith("open ")) {
@@ -583,6 +583,10 @@ export function registerArtefactConfigurationCommand(
 					(input, present) => grantAppData(ctx, input, present),
 					presentAppDataGrant,
 				);
+				return;
+			}
+			if (text === "cleanup publications") {
+				await captureCleanupCommand({ source: "publication" }, ctx, (source) => admitCaptureCleanup(ctx, source));
 				return;
 			}
 			const captureCleanup = "cleanup capture";

@@ -119,29 +119,53 @@ async function publish(
 	return published;
 }
 
-async function cleanup(session: Readonly<Pick<AgentSession, "prompt">>, entry: string) {
-	const waitFor = (label: string) => screen.frame((frame) => frame.includes(label));
-	const first = waitFor("Review temporary draft copies");
-	const command = session.prompt("/artefacts cleanup");
+type CleanupSession = Readonly<Pick<AgentSession, "prompt">>;
+
+function waitFor(label: string) {
+	return screen.frame((frame) => frame.includes(label));
+}
+
+async function removeCopy(session: CleanupSession, source: "draft" | "publication", titles: readonly string[]) {
+	const publication = source === "publication";
+	const first = waitFor(publication ? "Review publication staging files" : "Review temporary draft copies");
+	const command = session.prompt(publication ? "/artefacts cleanup publications" : "/artefacts cleanup");
 	const expectFrame = async (shown: Promise<string>) => {
 		const result = await Promise.race([shown, command]);
-		assert.equal(typeof result, "string", "Pi closed the cleanup picker before confirmation");
+		assert.ok(typeof result === "string", "Pi closed the cleanup picker before confirmation");
+		return result;
 	};
 	await expectFrame(first);
-	const choose = async (input: string, label: string) => {
+	const choose = (input: string, label: string) => {
 		const shown = waitFor(label);
 		screen.input(input);
-		await expectFrame(shown);
+		return expectFrame(shown);
 	};
-	await choose("\r", "> Keep capture");
+	const review = await choose("\r", "> Keep capture");
+	const evidence = publication ? "Staging files for" : "Temporary copy of";
+	const title = titles.find((candidate) => review.includes(`${evidence} ${candidate}`));
+	assert.ok(title !== undefined, `Expected ${evidence} followed by one of ${titles.join(", ")}`);
 	await choose("\u001B[B", "> Delete capture");
 	await choose("\r", "> Confirm deletion");
-	const removed = waitFor("Removed the temporary copy of Harbour report");
+	const removed = waitFor(
+		publication ? `Removed staging files for ${title}` : `Removed the temporary copy of ${title}`,
+	);
 	screen.input("\r");
 	screen.input("d");
 	await Promise.all([command, removed]);
-	const empty = waitFor("No temporary draft copies to remove in this session.");
-	await Promise.all([session.prompt("/artefacts cleanup"), empty]);
+	return title;
+}
+
+async function cleanup(session: CleanupSession, entry: string, artefactId: string) {
+	const title = `Harbour report · ${artefactId.slice(-8)}`;
+	await removeCopy(session, "draft", [title]);
+	const drafts = waitFor("No temporary draft copies to remove in this session.");
+	await Promise.all([session.prompt("/artefacts cleanup"), drafts]);
+	const versions = [`${title} · published v1`, `${title} · published v2`];
+	const removePublication = () => removeCopy(session, "publication", versions);
+	const removed = [await removePublication(), await removePublication()];
+	assert.deepEqual(removed.toSorted(), versions);
+	const publications = waitFor("No publication staging files to remove in this session.");
+	await Promise.all([session.prompt("/artefacts cleanup publications"), publications]);
 	assert.equal(await readFile(entry, "utf8"), revised);
 }
 
@@ -211,7 +235,7 @@ try {
 			continue;
 		}
 		assert.ok("cleanup" in message && phase === "reopen");
-		await cleanup(runtime.session, draft.entry);
+		await cleanup(runtime.session, draft.entry, binding.artefactId);
 		process.send?.({ kind: "cleaned", value: true });
 	}
 } finally {

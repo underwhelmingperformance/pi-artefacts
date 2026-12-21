@@ -74,7 +74,7 @@ import type {
 import { branchExtends, PiBranchSelection, registryCurrent } from "./branch-selection.ts";
 import type { PiCommandOrigin } from "./branch-selection.ts";
 import { admitCaptureCleanup } from "./capture-cleanup.ts";
-import type { AdmittedCaptureCleanup } from "./capture-cleanup.ts";
+import type { AdmittedCaptureCleanup, PublicationCleanupSource } from "./capture-cleanup.ts";
 import { PiOperationRecording } from "./operation-recording.ts";
 import { PiOperationRecovery } from "./operation-recovery.ts";
 import { PiPrivateReview } from "./private-review-commands.ts";
@@ -797,6 +797,7 @@ export class PiAuthoringRuntime {
 
 	admitCaptureCleanup(
 		ctx: PiRegistryContext & ReadonlyDeep<Pick<ExtensionContext, "mode" | "hasUI" | "ui">>,
+		publication?: PublicationCleanupSource,
 	): AdmittedCaptureCleanup {
 		if (this.#lifetime.signal.aborted || !this.#selection.ready) {
 			throw new AuthoringAdmissionError("stale_runtime");
@@ -844,6 +845,7 @@ export class PiAuthoringRuntime {
 			root: this.#root,
 			limits: this.#createOptions.operationLimits ?? DEFAULT_PUBLICATION_OPERATION_LIMITS,
 			sessionId: origin.sessionId,
+			publication,
 			signal,
 			requireOrigin,
 		});

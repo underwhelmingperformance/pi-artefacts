@@ -30,6 +30,7 @@ import { KernelLocks } from "../../src/storage/kernel-lock.ts";
 import type { KernelLockProvider, LockScope } from "../../src/storage/kernel-lock.ts";
 import { isCopyAttachment } from "../../src/storage/publication-namespace.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
+import { allocation } from "../domain/storage-model-fixtures.ts";
 import { nativeCatalogueViewport } from "../harness/pi-native-catalogue-viewport.ts";
 import { nativeSelector } from "../harness/pi-native-selector.ts";
 import { createEvidence } from "../storage/binding-create-fixtures.ts";
@@ -131,7 +132,25 @@ async function fixture(store?: { readonly name?: string; readonly locks?: Kernel
 			notices.push({ message, type });
 		},
 	});
-	return { root, host, session, notices, seed, tui };
+	const confirmFirstCopy = async () => {
+		const menus: string[][] = [];
+		const confirmations: string[] = [];
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				...tui((_title, message) => {
+					confirmations.push(message);
+					return Promise.resolve(true);
+				}),
+				select: (_title, options) => {
+					menus.push([...options]);
+					return Promise.resolve(options[0]);
+				},
+			},
+		});
+		return { menus, confirmations };
+	};
+	return { root, host, session, notices, seed, tui, confirmFirstCopy };
 }
 
 function noEffect() {}
@@ -545,26 +564,12 @@ describe("native capture cleanup command", () => {
 	});
 
 	it("offers only retired copies from this session and keeps the working draft", async () => {
-		const { session, seed, notices, tui } = await fixture();
+		const { session, seed, notices, confirmFirstCopy } = await fixture();
 		const { copy, paths, copied } = await seed();
 		await seed("foreign session");
 		assert.ok(copy.capture);
 		const original = await readFile(join(copied.binding.draft.directory, copied.binding.draft.entryFile));
-		const menus: string[][] = [];
-		const confirmations: string[] = [];
-		await session.bindExtensions({
-			mode: "tui",
-			uiContext: {
-				...tui((_title, message) => {
-					confirmations.push(message);
-					return Promise.resolve(true);
-				}),
-				select: (_title, options) => {
-					menus.push([...options]);
-					return Promise.resolve(options[0]);
-				},
-			},
-		});
+		const { menus, confirmations } = await confirmFirstCopy();
 		await session.prompt("/artefacts cleanup");
 		await session.prompt("/artefacts cleanup");
 		expect(menus).toStrictEqual([
@@ -589,11 +594,155 @@ describe("native capture cleanup command", () => {
 		);
 	});
 
+	it("removes only publication staging files after another tool call uses a declined cleanup ID", async () => {
+		const { root, session, seed, host, notices, confirmFirstCopy } = await fixture();
+		const { paths } = await seed();
+		const inherited = await captureState(paths.capture);
+		session.sessionManager.appendCustomEntry("Publication anchor", {});
+		const client = host.active().connect("artefact-tool");
+		const { binding } = await client.create(
+			{ format: "html", title: "Chart", description: "", feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const operationId = newOperationId();
+		const request = {
+			bindingId: binding.id,
+			expectedBindingGeneration: binding.generation,
+			versionDescription: "First",
+			source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text: "Chart" } }] },
+		};
+		const published = await client.publish(request, { operationId });
+		const { capture } = root.operationPaths({
+			storageId: root.identity.storageId,
+			sessionId: session.sessionManager.getSessionId(),
+			consumerId: "artefact-tool",
+			operationId,
+		});
+		const { menus, confirmations } = await confirmFirstCopy();
+		const cleanup = host.active().admitCaptureCleanup(session.extensionRunner.createCommandContext(), {
+			consumerId: "artefact-tool",
+			newOperationId,
+		});
+		const declined: OperationKey[] = [];
+		await cleanup.run(operationId, (plan) => {
+			declined.push(plan.operation);
+			return Promise.resolve(false);
+		});
+		const [unused] = declined;
+		assert.ok(unused);
+		await client.create(
+			{ format: "html", title: "Another chart", description: "", feedback: "pi" },
+			{ operationId: unused.operationId },
+		);
+		await session.prompt("/artefacts cleanup publications");
+		await session.prompt("/artefacts cleanup publications");
+		const suffix = binding.artefactId.slice(-8);
+		expect({
+			menus,
+			notices,
+			staging: await sortedEntries(capture),
+			inherited: await captureState(paths.capture),
+			replay: await client.publish(request, { operationId }),
+		}).toStrictEqual({
+			menus: [[`1. Review · Chart · published v1 · 5 bytes · ${suffix}`]],
+			notices: [
+				{ message: `Removed staging files for Chart · ${suffix} · published v1 (5 bytes).`, type: "info" },
+				{ message: "No publication staging files to remove in this session.", type: "info" },
+			],
+			staging: ["sealed.json"],
+			inherited,
+			replay: published,
+		});
+		expect(confirmations.map((message) => message.split("\n"))).toStrictEqual([
+			expect.arrayContaining([
+				`Staging files for Chart · ${suffix} · published v1`,
+				"Published versions, shared libraries and working drafts will be kept.",
+				`Publication: ${operationId}`,
+			]),
+		]);
+	});
+
+	it("identifies a failed publication attempt and offers to resume removal from the same list", async () => {
+		const { session, notices, confirmFirstCopy } = await fixture();
+		const { menus, confirmations } = await confirmFirstCopy();
+		const plan = {
+			operation: { ...allocation.operation, operationId: newOperationId() },
+			target: allocation.operation,
+			root: "/store",
+			bytes: 7,
+			captureDigest: "a".repeat(64),
+			digest: "b".repeat(64),
+		};
+		const item = {
+			...allocation.ref,
+			publicationOperationId: plan.target.operationId,
+			status: "failed" as const,
+			title: "Graph",
+			bytes: plan.bytes,
+		};
+		const approvals: (string | false)[] = [];
+		const candidates = vi
+			.fn<AdmittedCaptureCleanup["candidates"]>()
+			.mockResolvedValueOnce({ items: [{ ...item, pending: false }] })
+			.mockResolvedValueOnce({ items: [{ ...item, pending: true }] });
+		const run = vi
+			.fn<AdmittedCaptureCleanup["run"]>()
+			.mockImplementationOnce(async (_id, confirm) => {
+				approvals.push(await confirm(plan));
+				return { receipt: { ...plan, deletion: "pending" } };
+			})
+			.mockResolvedValueOnce({ receipt: { ...plan, deletion: "complete" } });
+		const admission = (source?: "publication"): AdmittedCaptureCleanup => {
+			assert.equal(source, "publication");
+			return { signal: new AbortController().signal, requireOrigin: noEffect, candidates, run };
+		};
+		const ctx = session.extensionRunner.createCommandContext();
+		await captureCleanupCommand({ source: "publication" }, ctx, admission);
+		await captureCleanupCommand({ source: "publication" }, ctx, admission);
+		const label = "Graph · failed attempt at v1 · 7 bytes · 11111111";
+		const receipt = JSON.stringify({ ...plan, deletion: "pending" }, undefined, 2);
+		expect({ menus, confirmations, approvals, notices, operations: run.mock.calls.map(([id]) => id) }).toStrictEqual({
+			operations: [plan.target.operationId, plan.target.operationId],
+			menus: [[`1. Review · ${label}`], [`1. Resume removal · ${label}`]],
+			confirmations: [
+				[
+					"Staging files for Graph · 11111111 · failed attempt at v1",
+					"Published versions, shared libraries and working drafts will be kept.",
+					`Store: "/store" (${plan.target.storageId})`,
+					`Publication: ${plan.target.operationId}`,
+					"Payload bytes: 7",
+					`Plan digest: ${plan.digest}`,
+				].join("\n"),
+			],
+			approvals: [plan.digest],
+			notices: [
+				{
+					message: `Capture deletion is pending. Retry /artefacts cleanup publications when Pi is idle.\n${receipt}`,
+					type: "warning",
+				},
+				{ message: "Removed staging files for Graph · 11111111 · failed attempt at v1 (7 bytes).", type: "info" },
+			],
+		});
+	});
+
+	const draftCopy = { args: undefined, operation: { copyOperationId: newOperationId() } };
+
 	it.each([
-		{ pending: true, title: "A".repeat(35), width: 80 },
-		{ pending: false, title: "界".repeat(35), width: 64 },
-		{ pending: true, title: "界".repeat(35), width: 40 },
-	])("keeps the selected temporary copy visible at $width × 24", async ({ pending, title, width }) => {
+		{ ...draftCopy, pending: true, title: "A".repeat(35), width: 80 },
+		{ ...draftCopy, pending: false, title: "界".repeat(35), width: 64 },
+		{ ...draftCopy, pending: true, title: "界".repeat(35), width: 40 },
+		{
+			pending: true,
+			title: "界".repeat(35),
+			width: 40,
+			args: { source: "publication" as const },
+			operation: {
+				publicationOperationId: newOperationId(),
+				status: "failed" as const,
+				version: Number.MAX_SAFE_INTEGER,
+			},
+		},
+	])("shows each selection at $width × 24 ($args)", async ({ pending, title, width, args, operation }) => {
 		const { session, seed, notices, tui } = await fixture();
 		const { copied } = await seed();
 		const choices = ["Next page"];
@@ -603,7 +752,7 @@ describe("native capture cleanup command", () => {
 			uiContext: { ...tui(() => assert.fail("Unexpected confirmation")), select },
 		});
 		const ctx = session.extensionRunner.createCommandContext();
-		await captureCleanupCommand(undefined, ctx, () => ({
+		await captureCleanupCommand(args, ctx, () => ({
 			signal: new AbortController().signal,
 			requireOrigin: noEffect,
 			candidates: (limit) =>
@@ -611,7 +760,7 @@ describe("native capture cleanup command", () => {
 					nextCursor: "more",
 					items: Array.from({ length: limit }, () => ({
 						artefactId: copied.binding.artefactId,
-						copyOperationId: newOperationId(),
+						...operation,
 						title,
 						pending,
 						bytes: Number.MAX_SAFE_INTEGER,
@@ -649,6 +798,7 @@ describe("native capture cleanup command", () => {
 
 	it.each([
 		{ command: "/artefacts cleanup", args: undefined },
+		{ command: "/artefacts cleanup publications", args: { source: "publication" as const } },
 		{ command: "/artefacts cleanup capture", args: "{}" },
 	])("reports the command that needs an idle TUI for $command", async ({ command, args }) => {
 		const { session, notices, tui } = await fixture();
