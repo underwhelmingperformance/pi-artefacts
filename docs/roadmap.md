@@ -8,11 +8,11 @@ features. Each milestone can include several independently testable commits.
 ## Milestones
 
 1. **Development workflow** (complete). The contributor rules cover parallel worktrees, independent feature review and
-   signed commits. The unfinished annotation changes remain available for the viewer milestone.
+   signed commits.
 2. **Pi and verification** (complete). The extension uses Pi 1.10.0. Tests cover navigation, cancellation, permission
    prompts and tool discovery. The commit hook checks the staged files in a temporary checkout and selects local tests.
    The installed package has a separate test. The verification baseline below includes startup and publication timings.
-3. **Domain boundaries and host lifecycle** (in progress). The public extension API has been removed. Effect manages
+3. **Domain boundaries and host lifecycle** (implemented). The public extension API has been removed. Effect manages
    static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch selection now
    distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input schemas,
    describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi records
@@ -21,18 +21,18 @@ features. Each milestone can include several independently testable commits.
    for active commands to finish on shutdown. The runtime retries failed viewer shutdown after session replacement.
    Capture cleanup checks the original branch before applying an approval and recovers an existing receipt if another
    session has already completed the cleanup.
-4. **Storage, review and browser foundations** (in progress). SQLite records publication, creation, checkout,
+4. **Storage, review and browser foundations** (implemented). SQLite records publication, creation, checkout,
    attachment, retention, active use, cleanup, review drafts, annotations and application documents. Tests cover
    crashes, concurrent writers, exact retries and growing histories. The viewer and document bridge compile from
    TypeScript. In a browser test, the user opens a chart with the keyboard, annotates a data point and locates the point
    again after collapsing the chart. The example uses native HTML controls with authored scripts disabled.
 5. **Independent architecture review** (complete). Two independent reviewers assessed the combined implementation. Keep
    the single Pi extension, plain TypeScript domain models, Effect for host resource ownership, SQLite in a worker, and
-   immutable files for published content. The findings below guide the rest of the conversion.
-6. **Complete the conversion** (in progress). Move remaining operations to their owning modules. Remove superseded
-   persistence, string scripts and duplicate controls. The installed extension test on macOS covers publication, search,
-   navigation, recovery and application data permissions. The installed extension also passed the private review test on
-   Linux arm64.
+   immutable files for published content.
+6. **Complete the conversion** (implemented). The domain modules decide how to place annotations, edit private drafts,
+   send feedback and retry replies. SQLite checks the latest records and commits the decisions. Review edits and
+   recovery use the same operations. Publication checks data access against the requested base version. A failed attempt
+   cannot overwrite an earlier result. The library coordinates approval and recovery for file removal.
 7. **Use the extension** (trials complete). The four trials below cover creation, revision, opening and retries. Narrow
    previews now preserve diagram spacing and short table labels. A compact toolbar leaves most of the opening screen for
    the artefact.
@@ -52,13 +52,13 @@ features. Each milestone can include several independently testable commits.
     Pages can read and edit local documents, with revision checks for updates and deletions. Agent reads need separate
     approval. Tests cover backup, authorised deletion and conflicts. Reopening a saved session preserves the documents
     and requires fresh approval for both the page and the agent.
-12. **Library, cleanup and export**. Search and browse by origin, inspect usage and preview removals before
-    confirmation. Protect retained and active versions. Default to self-contained static HTML. Require explicit
-    activation for interactive HTML and explain the weaker isolation. Support PNG and PDF. Verify offline behaviour on
-    an isolated Linux runner.
-13. **Distribution**. Install the packed extension outside the checkout. Exercise the full author, revise, annotate,
-    send, reopen, export and cleanup workflow on macOS and Linux across x64 and arm64. Document supported environments
-    and any remaining limitations.
+12. **Library, cleanup and export** (implemented). Users can search by origin, inspect usage and approve removal of
+    temporary draft copies and publication staging files. Removal preserves working drafts and published versions.
+    Static HTML is the default. Interactive HTML requires explicit activation and explains the weaker isolation. PNG and
+    PDF are also available. Both HTML formats passed the offline tests on isolated Linux.
+13. **Distribution** (verification in progress). The installed workflow creates a draft, publishes two versions, sends a
+    comment, reopens the session, exports the revision and removes temporary files. The workflow passed on macOS arm64,
+    Linux arm64 and emulated Linux x64. CI includes an Intel Mac. That run still needs verification.
 
 ## Findings from the architecture review
 
@@ -78,10 +78,11 @@ abandoned version pins. Only the store's lock provider can establish that an own
 Application data backups stream to a private JSON file. The reader checks each document and the file checksum on retry.
 An edit during capture invalidates the remaining pages. The extension discards the partial file.
 
-The following work remains.
+Pi 1.10.0 provides no revision that covers edits across the entire session tree. A fresh private review check still
+reads the transcript to detect duplicate entry IDs on other branches.
 
-- Pi 1.10.0 provides no revision that covers edits across the entire session tree. A fresh private review check still
-  reads the transcript to detect duplicate entry IDs on other branches.
+Forks of unpublished artefacts copy the draft. Forks at a published version start from the selected version and keep
+later edits private to the original session. This differs from the broader draft inheritance in the architecture.
 
 ## Verification baseline
 
@@ -156,3 +157,8 @@ Pi, the renderer, the server, the preview service, every browser workflow and th
 95 of 267 Vitest files for **Follow** and 103 of 273 for **Run with data**. The two runs took 289 and 315 seconds
 respectively in Vitest with two workers. The full Vitest run for the screenshot dependency took 571 seconds. The runs
 overlapped with other work. The browser and installation times are separate.
+
+For a change to private draft decisions, the hook selected 16 Vitest files and the same six browser specs. Following
+shared imports had selected 173 Vitest files. The full check after the domain conversion ran 277 Vitest files in 11
+minutes 31 seconds with two workers on an arm64 Mac. The one-minute load average was 69 at the start and 30 at the end.
+The installed package test took nine seconds with a populated pnpm store.
