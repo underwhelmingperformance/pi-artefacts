@@ -115,6 +115,45 @@ for (const [cover, expected] of [
 	});
 }
 
+for (const paint of ['fill="transparent"', 'opacity="0"', 'fill-opacity="0"']) {
+	test(`dragging across a chart label through ${paint} respects changes to the paint`, async ({ page }) => {
+		const text = await indexText(
+			page,
+			`<style>@media(max-width:600px){rect{fill:white;opacity:1;fill-opacity:1}}</style><svg width="360" height="120"><text x="30" y="54" font-size="32">April</text><rect width="200" height="90" ${paint} stroke="red" stroke-width="4"/></svg>`,
+		);
+		async function dragLabel() {
+			const box = (await page.locator("text").boundingBox())!;
+			await page.mouse.move(box.x + 1, box.y + box.height / 2);
+			await page.mouse.down();
+			await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 8 });
+			await page.mouse.up();
+			return text.evaluate((index) => index.selection());
+		}
+		expect(await dragLabel()).toStrictEqual({ start: 0, end: 5, exact: "April" });
+		await page.setViewportSize({ width: 540, height: 600 });
+		await expect(page.locator("rect")).toHaveCSS("fill", "rgb(255, 255, 255)");
+		expect(await dragLabel()).toBeUndefined();
+	});
+}
+
+for (const [border, expected] of [
+	["outline", { start: 0, end: 5, exact: "April" }],
+	["across label", undefined],
+] as const) {
+	test(`only the painted stroke blocks a chart label (${border})`, async ({ page }) => {
+		const drawing = `<svg width="360" height="120" viewBox="0 0 180 60"><g transform="translate(35 10)"><text x="10" y="24">April</text>
+			<rect width="100" height="${border === "outline" ? 40 : 19}" fill="transparent" stroke="red" stroke-width="4"/></g>
+		</svg>`;
+		const text = await indexText(page, drawing);
+		expect(
+			await text.evaluate((index) => {
+				document.getSelection()!.selectAllChildren(document.querySelector("text")!);
+				return { selected: index.selection(), revealed: index.reveal({ start: 0, end: 5, exact: "April" }) };
+			}),
+		).toStrictEqual({ selected: expected, revealed: expected !== undefined });
+	});
+}
+
 test("omitting an inline control leaves the whole draft paragraph hidden", async ({ page }) => {
 	const input = publishedPreviewFixture(
 		'<style>p.draft{display:none}</style><p class="draft">Draft <input>£49</p><p>Final £29</p>',
@@ -173,17 +212,118 @@ for (const [kind, drawing, quote] of [
 	});
 }
 
-test("a quote excludes a price covered in the middle of a line", async ({ page }) => {
+for (const [layout, panel] of [
+	["on the page", ""],
+	["in a scrolled panel", "div{overflow:auto}p{padding-block:240px}"],
+] as const) {
+	test(`a quote excludes a price covered in the middle of a line ${layout}`, async ({ page }) => {
+		const text = await indexText(
+			page,
+			`<style>main{display:grid;font:20px/1 monospace}div,span{grid-column:1;grid-row:1;height:120px}p{margin:0}span{margin-left:6ch;width:5ch;background:white}${panel}</style><main><div><p>Price £5000 including postage and packing</p></div><span>£100</span></main>`,
+		);
+		expect(
+			await text.evaluate((index) => {
+				const price = document.querySelector("p")!;
+				document.getSelection()!.selectAllChildren(price);
+				const exact = price.textContent;
+				return {
+					selected: index.selection(),
+					revealed: index.reveal({ start: 0, end: exact.length, exact }),
+					scroll: price.parentElement!.scrollTop,
+				};
+			}),
+		).toStrictEqual({ selected: undefined, revealed: false, scroll: 0 });
+	});
+}
+
+for (const [cover, start, source] of [
+	[
+		"a clip path",
+		0,
+		`<style>main{font:20px/1 monospace}p{margin:0;clip-path:url(#pair)}</style><main><p>Price £5000 including postage and packing</p></main><svg width="10" height="10"><defs><clipPath id="pair"><rect width="72" height="60"/><rect x="132" width="700" height="60"/></clipPath></defs></svg>`,
+	],
+	[
+		"a stroke outside its drawing",
+		0,
+		`<style>main{display:grid;font:20px/1 monospace}p,svg{grid-column:1;grid-row:1;margin:0}svg{margin-left:6ch;width:5ch;height:1px;overflow:visible}</style><main><p>Price £5000 including postage and packing</p><svg><rect width="60" height="1" fill="none" stroke="white" stroke-width="45"/></svg></main>`,
+	],
+	[
+		"a stroke outside a vertically unclipped drawing",
+		0,
+		`<style>main{display:grid;font:20px/1 monospace}p,svg{grid-column:1;grid-row:1;margin:0}svg{margin-top:-4px;margin-left:6ch;width:5ch;height:1px;overflow:clip visible}</style><main><p>Price £5000 including postage and packing</p><svg><rect width="60" height="1" fill="none" stroke="white" stroke-width="60"/></svg></main>`,
+	],
+] as const) {
+	test(`a quote excludes a price hidden by ${cover}`, async ({ page }) => {
+		const text = await indexText(page, source);
+		expect(
+			await text.evaluate((index, offset) => {
+				const price = document.querySelector("p")!;
+				document.getSelection()!.selectAllChildren(price);
+				const exact = price.textContent;
+				return {
+					selected: index.selection(),
+					revealed: index.reveal({ start: offset, end: offset + exact.length, exact }),
+				};
+			}, start),
+		).toStrictEqual({ selected: undefined, revealed: false });
+	});
+}
+
+test("a visible accent across markup can be quoted beside an unclipped drawing", async ({ page }) => {
+	const text = await indexText(page, '<p><b>e</b>\u0301clair</p><svg overflow="visible" width="10" height="10"></svg>');
+	const quote = { start: 0, end: 7, exact: "e\u0301clair" };
+	expect(
+		await text.evaluate((index, target) => {
+			document.getSelection()!.selectAllChildren(document.querySelector("p")!);
+			return { selected: index.selection(), revealed: index.reveal(target) };
+		}, quote),
+	).toStrictEqual({ selected: quote, revealed: true });
+});
+
+for (const [gap, start, end, visible, exact, transform] of [
+	["between letters", 45, 53, true, "ABCDEF", "none"],
+	["over a letter", 32, 45, false, "ABCDEF", "none"],
+	["inside an expanded capital", 145, 155, true, "Straße", "uppercase"],
+] as const) {
+	test(`a gap in a clip path ${gap} accounts for letter spacing`, async ({ page }) => {
+		const text = await indexText(
+			page,
+			`<style>body{margin:0}p{font:20px/1.5 monospace;text-transform:${transform};letter-spacing:20px;margin:0;width:300px;clip-path:url(#gap)}</style><p>${exact}</p><svg width="0" height="0"><defs><clipPath id="gap"><rect width="${start}" height="50"/><rect x="${end}" width="500" height="50"/></clipPath></defs></svg>`,
+		);
+		const quote = { start: 0, end: exact.length, exact };
+		expect(
+			await text.evaluate((index, target) => {
+				document.getSelection()!.selectAllChildren(document.querySelector("p")!);
+				return { selected: index.selection(), revealed: index.reveal(target) };
+			}, quote),
+		).toStrictEqual({ selected: visible ? quote : undefined, revealed: visible });
+	});
+}
+
+test("a quote cannot include a letter clipped by the left edge of the page", async ({ page }) => {
 	const text = await indexText(
 		page,
-		"<style>main{display:grid}p,span{grid-column:1;grid-row:1;font:20px/1 monospace;margin:0}span{margin-left:6ch;width:5ch;background:white}</style><main><p>Price £5000 including postage and packing</p><span>£100</span></main>",
+		`<style>body{margin:0}p{font:32px/1.5 Arial;margin:0 0 0 -6px}</style><main><p>iPhone</p></main>`,
 	);
 	expect(
 		await text.evaluate((index) => {
 			document.getSelection()!.selectAllChildren(document.querySelector("p")!);
-			return index.selection();
+			return { selected: index.selection(), revealed: index.reveal({ start: 0, end: 6, exact: "iPhone" }) };
 		}),
-	).toBeUndefined();
+	).toStrictEqual({ selected: undefined, revealed: false });
+});
+
+test("letter spacing cannot expose a covered minus sign in a quotation", async ({ page }) => {
+	const text = await indexText(
+		page,
+		`<style>main{display:grid;font:20px/1 monospace}p,span{grid-area:1/1;margin:0}p{letter-spacing:20px}span{width:13px;background:white;margin-left:160px}</style><main><p>Cost -£100</p><span></span></main>`,
+	);
+	expect(
+		await text.evaluate((index) => {
+			document.getSelection()!.selectAllChildren(document.querySelector("p")!);
+			return { selected: index.selection(), revealed: index.reveal({ start: 0, end: 10, exact: "Cost -£100" }) };
+		}),
+	).toStrictEqual({ selected: undefined, revealed: false });
 });
 
 test("a child covering a parent’s text does not make the parent’s words quotable", async ({ page }) => {
