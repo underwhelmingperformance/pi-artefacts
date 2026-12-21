@@ -703,6 +703,13 @@ describe("publication history in SQLite", () => {
 		expect([first, next, disabled].map(({ result }) => result.version.appData)).toStrictEqual([true, true, false]);
 	});
 
+	it("rejects an invalid draft source on a file proposal with a storage error", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		const altered = { ...proposal(), draftSource: {} };
+		expect(() => store.reserve(altered)).toThrow(StorageRecordError);
+	});
+
 	it("reserves and captures the same canonical inventory regardless of file order", () => {
 		using database = new DatabaseSync(":memory:");
 		const store = new SqlitePublications(database, identity);

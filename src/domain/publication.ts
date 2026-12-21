@@ -100,6 +100,19 @@ export function publicationFollowsHead(
 	);
 }
 
+export function effectivePublicationAppData(
+	requested: boolean | undefined,
+	base: number | undefined,
+	head: Pick<VersionInfo, "ref" | "appData"> | undefined,
+): boolean | undefined {
+	return requested ?? (base === head?.ref.version ? head?.appData : undefined);
+}
+
+export function publicationAppDataMatchesBase(record: StoredPublicationRecord, head: VersionInfo | undefined): boolean {
+	const requested = record.draftSource?.request.appData ?? record.requestedAppData;
+	return record.result.version.appData === effectivePublicationAppData(requested, record.base_version, head);
+}
+
 /** Capture inventories, state and registry outcomes are later facts, not reservation identity. */
 export function publicationReservationProjection(
 	record: StoredPublicationRecord,

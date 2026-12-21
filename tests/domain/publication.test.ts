@@ -8,6 +8,7 @@ import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../../src/domain/owned-fi
 import {
 	decodePublicationRecord,
 	decodeStoredPublicationRecord,
+	effectivePublicationAppData,
 	ownDraftPublication,
 	decodePublicationRegistry,
 	ownPublication,
@@ -306,6 +307,27 @@ function committedFileRecordWithAppData(requestedAppData: boolean | undefined, a
 		},
 	};
 }
+
+describe("publication application data", () => {
+	const { ref } = publishedVersion();
+	const enabled = { ref, appData: true };
+	const disabled = { ref, appData: false };
+	const base = ref.version;
+
+	it.each([
+		[undefined, undefined, undefined, undefined],
+		[undefined, undefined, enabled, undefined],
+		[false, undefined, enabled, false],
+		[undefined, base + 1, enabled, undefined],
+		[undefined, base, enabled, true],
+		[undefined, base, disabled, false],
+		[undefined, base, { ref }, undefined],
+		[false, base, enabled, false],
+		[true, base, disabled, true],
+	] as const)("resolves %s for base %s against head %j", (requested, version, head, expected) => {
+		expect(effectivePublicationAppData(requested, version, head)).toBe(expected);
+	});
+});
 
 describe("committed file publication application data", () => {
 	it.each([

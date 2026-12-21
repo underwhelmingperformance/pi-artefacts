@@ -12,6 +12,7 @@ import {
 	decodePublicationRegistry,
 	ownPublication,
 	parsePublicationScope,
+	publicationAppDataMatchesBase,
 	publicationFollowsHead,
 	publicationRecordContinues,
 	publicationRecordId,
@@ -624,8 +625,7 @@ export class Publications {
 			}
 			throw conflict;
 		}
-		const requested = reservation.draftSource?.request.appData ?? reservation.requestedAppData;
-		if (reservation.result.version.appData !== (requested ?? head?.appData)) {
+		if (!publicationAppDataMatchesBase(reservation, head)) {
 			throw new StorageRecordError(
 				"pending publication",
 				new InputValidationError("Application data access disagrees with the request or its base version"),

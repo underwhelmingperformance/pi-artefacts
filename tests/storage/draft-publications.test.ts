@@ -1029,6 +1029,16 @@ describe("draft publications", () => {
 		});
 	});
 
+	it("allows a draft to enable application data when the base disabled it", async () => {
+		await withReferenceStore(async (root) => {
+			const { input, publisher } = await draftAfterAppDataPredecessor(root);
+			const request = { ...input, request: { ...input.request, appData: true } };
+			const result = await root.run((scope) => publisher.publishDraft(request, scope));
+			expect(result.version.appData).toBe(true);
+			await expect(root.run((scope) => publisher.publishDraft(request, scope))).resolves.toStrictEqual(result);
+		});
+	});
+
 	it("rejects draft inheritance before allocating when the head disagrees with its canonical commit", async () => {
 		await withReferenceStore(async (root) => {
 			const { input, publisher, predecessor, original } = await draftAfterAppDataPredecessor(root);

@@ -59,7 +59,9 @@ import {
 	committedOperation,
 	decodePublicationRegistry,
 	decodeStoredPublicationRecord,
+	effectivePublicationAppData,
 	parsePublicationScope,
+	publicationAppDataMatchesBase,
 	publicationFailureOutcome,
 	publicationFields,
 	publicationFollowsHead,
@@ -1215,7 +1217,7 @@ export class SqlitePublications {
 			const requested =
 				request.state === "draft-reserved" ? request.draftSource.request.appData : request.requestedAppData;
 			const head = this.head(artefactId);
-			const appData = requested ?? (request.base_version === head?.ref.version ? head?.appData : undefined);
+			const appData = effectivePublicationAppData(requested, request.base_version, head);
 			const previous =
 				this.#database.prepare("SELECT max(version) AS last FROM publication WHERE artefact = ?").get(artefactId)?.[
 					"last"
@@ -1601,8 +1603,7 @@ export class SqlitePublications {
 				if (!head) {
 					requireCreation(record, this.#creation(record.binding));
 				}
-				const expectedAppData = record.draftSource?.request.appData ?? record.requestedAppData ?? head?.appData;
-				if (record.result.version.appData !== expectedAppData) {
+				if (!publicationAppDataMatchesBase(record, head)) {
 					return invalid("Reserved application data access disagrees with the request or its base version");
 				}
 				if (this.#advanced(record.binding, authority)) {
@@ -1778,9 +1779,8 @@ export class SqlitePublications {
 		if (!publicationFollowsHead(record, previousRef?.version)) {
 			return invalid("The publication base disagrees with its preceding committed version");
 		}
-		const requested = record.draftSource?.request.appData ?? record.requestedAppData;
-		const inherited = previousRef && this.#committedVersion(previousRef)?.result.version.appData;
-		if (record.result.version.appData !== (requested ?? inherited)) {
+		const previous = previousRef && this.#committedVersion(previousRef)?.result.version;
+		if (!publicationAppDataMatchesBase(record, previous)) {
 			return invalid("Application data access disagrees with the request or its base version");
 		}
 		const first = previousRef ? this.#firstInOrder(ref.artefactId, "ASC") : record;
