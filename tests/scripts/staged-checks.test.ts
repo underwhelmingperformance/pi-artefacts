@@ -1105,7 +1105,37 @@ describe("staged checks", () => {
 		);
 	});
 
-	it.each(["copy-attachment", "binding-create", "reference-attachment", "publication"])(
+	it.each(["domain/copy-attachment", "storage/copy-attachments"])("checks both copy sources for %s", (module) => {
+		const tests = [
+			"tests/pi/active-branch-binding-projection.test.ts",
+			"tests/pi/artefact-tool.test.ts",
+			"tests/pi/authoring-runtime.test.ts",
+			"tests/pi/authoring-runtime-copy.test.ts",
+			"tests/pi/authoring-runtime-list.test.ts",
+			"tests/pi/authoring-runtime-publication.test.ts",
+			"tests/pi/authoring-runtime-published-content-usage.test.ts",
+			"tests/pi/authoring-runtime-read.test.ts",
+			"tests/pi/authoring-runtime-reference-refresh.test.ts",
+			"tests/pi/authoring-runtime-reference.test.ts",
+			"tests/pi/authoring-runtime-unpublished-inheritance.test.ts",
+			"tests/pi/authoring-runtime-versions.test.ts",
+			"tests/pi/capture-cleanup-command.test.ts",
+			"tests/pi/native-catalogue.test.ts",
+			"tests/service/binding-operation-reads.test.ts",
+			"tests/storage/capture-cleanup.test.ts",
+			"tests/storage/copy-attachment-recovery.test.ts",
+			"tests/storage/copy-attachments.test.ts",
+			"tests/storage/draft-copy-attachments.test.ts",
+			"tests/storage/draft-copy-recovery.test.ts",
+			"tests/storage/publication-lock-order.test.ts",
+			"tests/storage/sqlite-publications.test.ts",
+		];
+		const diff = `M\0src/${module}.ts\0`;
+		const available = [...tests, "tests/pi/authoring-runtime-open.test.ts", "tests/storage/sqlite-references.test.ts"];
+		expect(selectChecks(diff, available.toSorted())).toStrictEqual({ tests, browser: [], packed: false });
+	});
+
+	it.each(["binding-create", "reference-attachment", "publication"])(
 		"checks the %s tests when the storage module has a plural filename",
 		(module) => {
 			const tests = [`tests/storage/${module}s.test.ts`, `tests/storage/${module}-recovery.test.ts`];
