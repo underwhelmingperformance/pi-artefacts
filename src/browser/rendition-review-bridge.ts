@@ -129,25 +129,18 @@ function listen(route: FrameRoute) {
 		watch: undefined,
 		geometryFrame: undefined,
 	};
-	let selectionScheduled = false;
+	// Scrolling back to Use passage can suspend animation frames in the offscreen preview.
 	document.addEventListener("selectionchange", () => {
-		if (selectionScheduled) {
+		const { picking, spotlight, placement } = review;
+		if (picking || spotlight) {
 			return;
 		}
-		selectionScheduled = true;
-		const current = review.placement;
-		requestAnimationFrame(() => {
-			selectionScheduled = false;
-			if (review.picking || review.spotlight || current !== review.placement) {
-				return;
-			}
-			if (current?.kind === "select-quote") {
-				emit({ kind: "quote-selection", request: current.request, quote: text.selection() });
-			}
-			if (!current) {
-				parent.postMessage({ ...route, kind: "selection", quote: text.selection() }, shellOrigin);
-			}
-		});
+		if (placement?.kind === "select-quote") {
+			emit({ kind: "quote-selection", request: placement.request, quote: text.selection() });
+		}
+		if (!placement) {
+			parent.postMessage({ ...route, kind: "selection", quote: text.selection() }, shellOrigin);
+		}
 	});
 	document.addEventListener("pointerdown", () => {
 		if (!review.placement) {

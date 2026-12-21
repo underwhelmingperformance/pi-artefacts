@@ -386,6 +386,12 @@ for (const action of ["Comment on selection", "Use passage"]) {
 		}
 		await page.getByRole("button", { name: "Select passage" }).click();
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+		if (action === "Use passage") {
+			await page.evaluate(() => {
+				window.scrollTo(0, 0);
+			});
+			await expect(frame).not.toBeInViewport();
+		}
 		await frame
 			.contentFrame()
 			.locator("p")
@@ -393,12 +399,9 @@ for (const action of ["Comment on selection", "Use passage"]) {
 			.evaluate((paragraph) => {
 				document.getSelection()?.selectAllChildren(paragraph);
 			});
-		if (action === "Use passage") {
-			await page.evaluate(() => {
-				window.scrollTo(0, 0);
-			});
-		}
-		await page.getByRole("button", { name: action }).click();
+		const button = page.getByRole("button", { name: action });
+		await expect(button).toBeVisible();
+		await button.click();
 		if (action === "Comment on selection") {
 			await pairPreview(page, terminal);
 		}
