@@ -795,14 +795,20 @@ describe("exact-point private draft runtime", () => {
 	});
 
 	it.each([
-		{ interruption: "another offer", offers: [undefined, "defa0001"] },
-		{ interruption: "manual entry", offers: [] },
-	])("requires a visible comparison before Enter and cancels it on $interruption", async ({ offers }) => {
+		{ interruption: "another offer", offers: [undefined, "defa0001"], tuiMode: "regular", theme: "dark" },
+		{ interruption: "manual entry", offers: [], tuiMode: "fullscreen", theme: "light" },
+	] as const)("shows the comparison alone and cancels it on $interruption", async ({ offers, tuiMode, theme }) => {
 		const fixture = await host();
+		fixture.runtime.session.sessionManager.appendMessage({
+			role: "user",
+			content: "Artefact ".repeat(600),
+			timestamp: 1,
+		});
 		const terminal = captureTerminal(100, 45);
 		const mode = new InteractiveMode(fixture.runtime, {
 			terminal: terminal.terminal,
-			initialThemeSetting: "dark",
+			tuiMode,
+			initialThemeSetting: theme,
 		});
 		try {
 			await mode.init();
@@ -824,7 +830,13 @@ describe("exact-point private draft runtime", () => {
 					const compared = terminal.frame((frame) => frame.includes("defa0001"));
 					terminal.input(shortcut);
 					terminal.input("\r");
-					await expect(compared).resolves.toContain("Enter");
+					const comparison = await compared;
+					const rows = comparison.split("\n").map((row) => row.trim());
+					const start = rows.findIndex((row) => row.includes("defa0001"));
+					expect(rows.slice(start, start + 2)).toStrictEqual([
+						"Press Enter only if your tab shows defa0001.",
+						"If the codes differ, press Escape.",
+					]);
 					terminal.input("\u001B[13;1:2u");
 					for (const candidate of offers) {
 						onOffer(candidate);
@@ -851,11 +863,14 @@ describe("exact-point private draft runtime", () => {
 		}
 	});
 
-	it.each(["once", "renewable"] as const)(
-		"accepts a complete paste in the %s pairing prompt only after Enter",
-		async (pairingMode) => {
+	it.each([
+		{ pairingMode: "once", columns: 80, rows: 5 },
+		{ pairingMode: "renewable", columns: 90, rows: 30 },
+	] as const)(
+		"accepts a complete paste in the $pairingMode pairing prompt only after Enter",
+		async ({ pairingMode, columns, rows }) => {
 			const fixture = await host();
-			const terminal = captureTerminal(90, 30);
+			const terminal = captureTerminal(columns, rows);
 			const mode = new InteractiveMode(fixture.runtime, {
 				terminal: terminal.terminal,
 				initialThemeSetting: "dark",
@@ -863,7 +878,7 @@ describe("exact-point private draft runtime", () => {
 			try {
 				await mode.init();
 				const { ui } = fixture.runtime.session.extensionRunner.createCommandContext();
-				const prompt = terminal.frame((frame) => frame.includes("Private review in browser"));
+				const prompt = terminal.frame((frame) => frame.includes("Pairing code:"));
 				const confirm = vi.fn<(code: string) => boolean>(() => true);
 				const paste = (text: string) => {
 					terminal.input(`\u001B[200~${text}\u001B[201~`);
@@ -873,7 +888,7 @@ describe("exact-point private draft runtime", () => {
 					new AbortController().signal,
 					async (_signal, onPairing) => {
 						const remove = onPairing(confirm);
-						await prompt;
+						await expect(prompt).resolves.toContain("Esc or Ctrl+C to close");
 						paste("01234567");
 						paste("abcd1234\r");
 						terminal.input("\r");

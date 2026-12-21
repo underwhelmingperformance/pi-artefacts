@@ -4,7 +4,7 @@ import type {
 	ExtensionContext,
 	ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { decodePrintableKey, isKeyRepeat, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { decodePrintableKey, isKeyRepeat, matchesKey, Text } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { OperationId } from "../api/types.ts";
@@ -140,8 +140,9 @@ async function browserReviewDialog(
 	};
 	const mounted = Promise.withResolvers<{ done: () => void; onOffer: (code: string | undefined) => void }>();
 	// Pi's inline custom UI dismisses the active selector; viewer pairing must leave it in place.
-	const options = pairingMode === "renewable" ? { overlay: true } : undefined;
-	const dialog = ui.custom<void>((tui, _theme, _keys, done) => {
+	const options =
+		pairingMode === "renewable" ? { overlay: true, overlayOptions: { width: "100%" as const } } : undefined;
+	const dialog = ui.custom<void>((tui, theme, _keys, done) => {
 		let code = "";
 		let shortcut: PairingShortcut = pairingMode === "renewable" ? "waiting" : "manual";
 		const onOffer = (candidate: string | undefined) => {
@@ -195,20 +196,42 @@ async function browserReviewDialog(
 		mounted.resolve({ done, onOffer });
 		return {
 			render: (width) => {
-				const heading = "Private review in browser. Escape or Ctrl+C: Close";
-				const progress = paired
-					? ""
-					: `\nPairing code: ${code.length} of ${reviewPairingCodeLength} characters entered`;
-				if (typeof shortcut === "object") {
-					const prompt = (step: string) => wrapTextWithAnsi(`${heading}\n${step}\n${instructions}`, width);
-					const comparison = prompt(`Press Enter only if your tab shows ${shortcut.code}.`);
-					const lines = shortcut.comparing ? comparison : prompt("Press F8 to show the code for comparison.");
-					shortcut.displayed = Math.max(lines.length, comparison.length) <= tui.terminal.rows;
-					if (shortcut.displayed) {
+				const { rows } = tui.terminal;
+				const title = "Private review in browser";
+				const close = "Esc or Ctrl+C to close";
+				const padding = width >= 54 ? 2 : 0;
+				const gap = width - 2 * padding - title.length - close.length;
+				const heading =
+					theme.style(title, { fg: "customMessageLabel", bold: true }) +
+					(gap >= 2 ? " ".repeat(gap) : "\n") +
+					theme.fg("customMessageText", close);
+				const background = (line: string) => theme.bg("customMessageBg", line);
+				const panel = (primary: string, secondary: string) => {
+					const detail = secondary === "" ? "" : `\n${theme.fg("customMessageText", secondary)}`;
+					const lines = new Text(`${heading}\n${primary}${detail}`, padding, 0, background).render(width);
+					if (pairingMode === "once" || lines.length + 2 > rows) {
 						return lines;
 					}
+					const blank = background(" ".repeat(width));
+					return [blank, ...lines, blank];
+				};
+				if (typeof shortcut === "object") {
+					const offer = panel(
+						theme.style("Press F8 to compare the code in your browser tab.", { fg: "text", bold: true }),
+						`No F8 key? ${instructions}`,
+					);
+					const highlighted = theme.style(shortcut.code, { bold: true, inverse: true });
+					const comparison = panel(
+						theme.fg("text", `Press Enter only if your tab shows ${highlighted}.`),
+						"If the codes differ, press Escape.",
+					);
+					shortcut.displayed = Math.max(offer.length, comparison.length) <= rows;
+					if (shortcut.displayed) {
+						return shortcut.comparing ? comparison : offer;
+					}
 				}
-				return wrapTextWithAnsi(`${heading}\n${message}${progress}`, width);
+				const progress = paired ? "" : `Pairing code: ${code.length} of ${reviewPairingCodeLength} characters entered`;
+				return panel(theme.fg(paired ? "success" : "text", message), progress);
 			},
 			invalidate: () => {},
 			handleInput: (input) => {
