@@ -9,7 +9,7 @@ import { publishedPreviewFixture } from "../server/published-preview-fixture.ts"
 
 const source = `<!doctype html><html><head><title>Notebook</title>
 <script src="../libraries/pi-data.js"></script></head>
-<body><output>Loading</output><button>Save</button><script>
+<body><textarea></textarea><output>Loading</output><button>Save</button><script>
 document.querySelector("button").onclick = async () => {
 	const changes = [{amount: NaN, detail: undefined}, new Map(), Array(2), {amount: 20}];
 	const replies = await Promise.all(changes.map(value =>
@@ -104,6 +104,46 @@ test("only the approved run can read a local document", async ({ page }) => {
 		await viewer.close();
 	}
 });
+
+for (const [code, message] of [
+	[
+		"denied",
+		"Access to local data ended. Copy any unsaved work before closing. Reopen the current version in Pi and check the saved data before retrying.",
+	],
+	[
+		"unavailable",
+		"Pi could not confirm an earlier operation. Copy any unsaved work before closing. Check the saved data before retrying.",
+	],
+] as const) {
+	test(`Keeps edits visible when the next save returns ${code}`, async ({ page }) => {
+		const viewer = await start(true, (signal) =>
+			Promise.resolve({
+				signal,
+				get: () => Promise.resolve({}),
+				list: unexpected,
+				create: () => Promise.reject(code === "denied" ? new AppDataAuthorityError() : new Error("Store unavailable")),
+				update: unexpected,
+				delete: unexpected,
+				close: () => Promise.resolve(),
+			}),
+		);
+		try {
+			await page.goto(viewer.url);
+			await page.getByRole("button", { name: "Run with data" }).click();
+			const dialog = page.getByRole("dialog");
+			const app = dialog.frameLocator("iframe").frameLocator("iframe");
+			await expect(app.locator("output")).toHaveText(JSON.stringify({ ok: true, value: {} }));
+			await app.getByRole("textbox").fill("Unsaved text");
+			await app.getByRole("button", { name: "Save" }).click();
+			const invalid = { ok: false, code: "invalid" };
+			await expect(app.locator("output")).toHaveText(JSON.stringify([invalid, invalid, invalid, { ok: false, code }]));
+			await expect(dialog.getByRole("status")).toHaveText(message);
+			await expect(app.getByRole("textbox")).toHaveValue("Unsaved text");
+		} finally {
+			await viewer.close();
+		}
+	});
+}
 
 for (const enabled of [true, false]) {
 	test(

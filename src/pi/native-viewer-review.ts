@@ -128,7 +128,7 @@ export function nativeViewerStart(
 					async ({ ref: page }, cancellation, display) => {
 						const allow = "Allow for this run";
 						const choice = await ui.select(
-							`${confirmationLabel(display, page.version, ui, columns())}\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
+							`${confirmationLabel(display, page.version, ui, columns())}\nAllow this page to read, change and delete its local documents?\nClosing this run, changing branch or reloading Pi ends access. Save before publishing an update or selecting a version for this copy. Saved changes persist. The agent gets no access from this choice.`,
 							["Don’t allow", allow],
 							{ signal: cancellation, blockedKind: "permission" },
 						);

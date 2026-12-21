@@ -1,6 +1,7 @@
 import { detachedJson } from "../domain/app-data-value.ts";
 import type { PageDataRequest } from "../protocol/page-data-operation.ts";
 import { decodePageDataReply } from "../protocol/page-data.ts";
+import type { PageOperationReply } from "../protocol/page-data.ts";
 import { data, preventRepeatedActivation } from "./viewer-dom.ts";
 
 function record(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -59,30 +60,13 @@ function operation(message: unknown, token: string): Extract<PageDataRequest, { 
 	return undefined;
 }
 
-async function respond(
-	reply: Readonly<MessagePort>,
-	endpoint: string,
-	message: unknown,
-	token: string,
-	signal: Readonly<AbortSignal>,
-) {
-	const request = operation(message, token);
-	const result = request
-		? decodePageDataReply(request.action, await send(endpoint, request, signal))
-		: { ok: false, code: "invalid" };
-	if (!signal.aborted) {
-		reply.postMessage(result, []);
-	}
-	reply.close();
-}
-
 function connect(
 	frameWindow: () => WindowProxy | null,
-	endpoint: string,
-	token: string,
+	respond: (reply: Readonly<MessagePort>, message: unknown) => Promise<void>,
 	signal: Readonly<AbortSignal>,
 ) {
 	const handshake = new AbortController();
+
 	window.addEventListener(
 		"message",
 		(event) => {
@@ -114,7 +98,7 @@ function connect(
 					if (!reply || signal.aborted) {
 						return;
 					}
-					void respond(reply, endpoint, request.data, token, signal);
+					void respond(reply, request.data);
 				},
 				{ signal },
 			);
@@ -158,12 +142,12 @@ async function runWithData(button: Readonly<Pick<HTMLButtonElement, "focus">>, e
 	document.body.append(dialog);
 	dialog.showModal();
 
-	const result = await send(endpoint, { action: "grant" }, signal);
-	const value = record(result) && result["ok"] === true ? result["value"] : undefined;
+	const grant = await send(endpoint, { action: "grant" }, signal);
+	const value = record(grant) && grant["ok"] === true ? grant["value"] : undefined;
 	const token = record(value) ? value["token"] : undefined;
 	if (typeof token !== "string" || !/^[a-f0-9]{64}$/u.test(token)) {
 		status.textContent =
-			record(result) && result["code"] === "denied"
+			record(grant) && grant["code"] === "denied"
 				? "Access was not approved. Close to return to the preview."
 				: "Could not open local data. Close and try again when Pi is ready.";
 		return;
@@ -177,12 +161,36 @@ async function runWithData(button: Readonly<Pick<HTMLButtonElement, "focus">>, e
 		return;
 	}
 	signal.addEventListener("abort", revoke, { once: true });
-	status.textContent = "This page can read and change local data until you close it.";
+	status.textContent =
+		"Closing, changing branch or reloading Pi ends access. Save before publishing an update or selecting a version for this copy.";
 	const frame = document.createElement("iframe");
 	frame.title = "Interactive artefact with local data";
 	frame.setAttribute("sandbox", "allow-scripts");
 	frame.referrerPolicy = "no-referrer";
-	connect(() => frame.contentWindow, endpoint, token, signal);
+	let revoked = false;
+	const respond = async (reply: Readonly<MessagePort>, message: unknown) => {
+		const request = operation(message, token);
+		const result: PageOperationReply = request
+			? decodePageDataReply(request.action, await send(endpoint, request, signal))
+			: { ok: false, code: "invalid" };
+		if (!signal.aborted) {
+			reply.postMessage(result, []);
+		}
+		reply.close();
+		if (result.ok || signal.aborted || revoked) {
+			return;
+		}
+		if (result.code === "denied") {
+			revoked = true;
+			status.textContent =
+				"Access to local data ended. Copy any unsaved work before closing. Reopen the current version in Pi and check the saved data before retrying.";
+		}
+		if (result.code === "unavailable") {
+			status.textContent =
+				"Pi could not confirm an earlier operation. Copy any unsaved work before closing. Check the saved data before retrying.";
+		}
+	};
+	connect(() => frame.contentWindow, respond, signal);
 	frame.src = `${url}#data`;
 	dialog.append(frame);
 }

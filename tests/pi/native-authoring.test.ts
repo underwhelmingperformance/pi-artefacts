@@ -1697,7 +1697,7 @@ describe("native Pi authoring", () => {
 			cancellable: options?.signal instanceof AbortSignal,
 		}));
 		const prompt = {
-			title: `${version.title} · v${version.ref.version} · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC\nAllow this page to read, change and delete its local documents?\nAccess ends when you close the run. Changes persist. The agent gets no access from this choice.`,
+			title: `${version.title} · v${version.ref.version} · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC\nAllow this page to read, change and delete its local documents?\nClosing this run, changing branch or reloading Pi ends access. Save before publishing an update or selecting a version for this copy. Saved changes persist. The agent gets no access from this choice.`,
 			choices: ["Don’t allow", "Allow for this run"],
 			kind: "permission",
 			cancellable: true,
