@@ -330,26 +330,27 @@ export class ExactReviewSession {
 		return this.#writeDocument(access, (annotations, authority) => annotations.revise(input, authority));
 	}
 
-	answer(
-		operation: OperationKey,
-		input: Pick<ReplyReceipt, "batchId" | "annotationId" | "text">,
-	): Promise<ReplyReceipt> {
+	async answer(operation: OperationKey, input: Pick<ReplyReceipt, "batchId" | "annotationId" | "text">) {
 		const delivery = this.#authority.feedback;
 		if (!delivery) {
-			return Promise.reject(new ReviewConflictError("authority"));
+			throw new ReviewConflictError("authority");
 		}
 		const annotations = this.#selectedAnnotations();
 		const access = { signal: this.signal, requireCurrent: this.#authority.requireOrigin };
-		return this.#root.run(
+		const preview: { subject?: { readonly version: number; readonly text: string } } = {};
+		const receipt = await this.#root.run(
 			(scope) =>
 				annotations.answer(operation, input, this.#annotationAuthority(scope, this.signal, access), (record) => {
 					const evidence = feedbackProof(this.#proof, record, delivery, feedbackTarget(record));
-					if (evidence.kind !== "confirmed" || evidence.entryId !== record.entryId) {
+					const target = record.annotations.find(({ annotation }) => annotation.id === input.annotationId);
+					if (target === undefined || evidence.kind !== "confirmed" || evidence.entryId !== record.entryId) {
 						throw new ReviewConflictError("authority");
 					}
+					preview.subject = { version: record.selection.ref.version, text: target.annotation.userComment };
 				}),
 			this.signal,
 		);
+		return { ...receipt, ...preview };
 	}
 
 	async replies(

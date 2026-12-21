@@ -1,81 +1,279 @@
 import type { ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 
+import { dataFields } from "../domain/input-errors.ts";
+import { interruptsPreviewCheck } from "../domain/preview-check.ts";
 import { previewTitle } from "./artefact-title.ts";
 import { requireOutputShape } from "./artefact-tool-schema.ts";
 import type { ArtefactToolOutput } from "./artefact-tool-schema.ts";
 
+type Success = Extract<ArtefactToolOutput, { ok: true }>;
+type Failure = Extract<ArtefactToolOutput, { ok: false }>["error"];
+type Operation = Extract<Success, { action: "operation" | "reconcile" }>["value"];
+type Check = Extract<Success, { action: "check" }>["value"];
+
 const progress = new Map<string, string>([
 	["create", "Creating draft"],
+	["attach", "Attaching artefact"],
+	["checkout", "Selecting version"],
 	["publish", "Publishing"],
 	["open", "Preparing preview"],
 	["check", "Checking preview"],
 	["answer", "Sending reply"],
+	["bindings", "Listing artefacts on this branch"],
+	["list", "Listing artefacts"],
+	["versions", "Listing published versions"],
+	["operations", "Listing operations"],
+	["operation", "Checking operation"],
+	["reconcile", "Recovering operation"],
+	["read", "Reading publication"],
 ]);
 
-function pending(args: unknown) {
-	if (typeof args === "object" && args !== null && "action" in args && typeof args.action === "string") {
-		return progress.get(args.action) ?? "Working";
+function field(input: unknown, key: string): unknown {
+	try {
+		return dataFields(input).get(key);
+	} catch {
+		return undefined;
 	}
-	return "Working";
 }
 
-function title(value: unknown) {
-	return typeof value === "string" && !/https?:/iu.test(value) ? ` · ${previewTitle(value)}` : "";
+function terminalDetail(text: string) {
+	return text.replaceAll(/(?!\p{Join_Control})[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => {
+		const hex = (character.codePointAt(0) ?? 0).toString(16);
+		return hex.length > 4 ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
+	});
 }
 
-function success(output: Extract<ArtefactToolOutput, { ok: true }>, args: unknown): string {
+function hidePrivateLinks(text: string) {
+	return text.replaceAll(
+		/http:\/\/127\.0\.0\.1:\d+\/(?:p|review|decision)\/[a-f0-9]{64}[^\s<>"']*/giu,
+		"[private link]",
+	);
+}
+
+function comment(text: string, expanded: boolean) {
+	const safe = hidePrivateLinks(text);
+	if (expanded) {
+		return terminalDetail(safe);
+	}
+	return truncateToWidth(terminalDetail(safe.replaceAll(/\s+/gu, " ").trim()), 48, "…");
+}
+
+function label(value: unknown, expanded: boolean) {
+	if (typeof value !== "string") {
+		return "Untitled artefact";
+	}
+	const safe = hidePrivateLinks(value);
+	return expanded ? terminalDetail(safe.replaceAll(/\s+/gu, " ").trim()) : previewTitle(safe);
+}
+
+const remedies: Record<Failure["code"], string> = {
+	invalid_input: "Invalid request · Ask Pi to check the request and start a fresh search if needed.",
+	conflict: "Conflict · Check the current version and recent operations before retrying.",
+	source_changed: "The source changed · Review the latest draft before publishing.",
+	limit_exceeded: "Request too large · Ask Pi to reduce the request.",
+	missing: "Item not found · Browse available artefacts with /artefacts list.",
+	stale_runtime: "The session changed · Return to the original conversation and check recent operations.",
+	session_busy: "Pi is busy · Check recent operations when Pi is idle.",
+	binding_pending: "Conversation update pending · Ask Pi to reconcile the saved operation.",
+	owner_unavailable: "The original session is unavailable · Reopen it and check recent operations.",
+	browser_unavailable: "Browser unavailable · Check the browser setup and try again.",
+	cancelled: "Cancelled · Check recent operations before retrying.",
+	timeout: "Timed out · Check recent operations before retrying.",
+	io: "Storage unavailable · Check the storage location with /artefacts config.",
+	unavailable: "Result unavailable · Ask Pi to check recent operations before retrying.",
+	incompatible: "Incompatible request · Check the installed extension and storage format.",
+	ambiguous: "Outcome uncertain · Ask Pi to check recent operations before retrying.",
+};
+
+const pendingUpdate = " · Conversation update pending · Ask Pi to reconcile it.";
+
+function operationSummary(operation: Operation) {
+	const labels = { create: "Draft", attach: "Attachment", checkout: "Version selection", publish: "Publication" };
+	const action = labels[operation.kind];
+	if (operation.status === "failed") {
+		return `${action} failed · ${remedies[operation.error.code]}`;
+	}
+	if (operation.status === "pending") {
+		const next = {
+			"awaiting-branch": "Return to the original branch.",
+			"needs-confirmation": "Review the operation before continuing.",
+			capturing: "Wait for the files to be saved.",
+			recovering: "Check the operation again before retrying.",
+		};
+		return `${action} pending · ${next[operation.phase]}`;
+	}
+	const saved =
+		operation.kind === "publish"
+			? `Published ${label(operation.receipt.version.title, false)} · v${operation.receipt.version.ref.version}`
+			: `${action} saved`;
+	return saved + (operation.receipt.registry.status === "pending" ? pendingUpdate : " · Conversation updated");
+}
+
+function quantity(count: number, noun: string) {
+	return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function checkSummary(report: Check, expanded: boolean) {
+	if (report.status === "unavailable") {
+		return `Checks unavailable · v${report.ref.version} · Check the browser setup and retry.`;
+	}
+	const count = report.diagnostics.length + report.omittedDiagnostics;
+	const heading = `Checks ${report.status} · v${report.ref.version} · ${quantity(count, "diagnostic")}`;
+	const advice = {
+		"console-error": "Check the page script.",
+		"console-warning": "Review the browser warning.",
+		"blocked-load": "Use files in the artefact or its offline libraries.",
+		overflow: "Adjust the layout to fit this screen.",
+		"load-timeout": "Page load timed out. Check page startup and retry.",
+		"measurement-failed": "Check the page layout and retry.",
+		"bridge-missing": "Check the page scripts and retry.",
+	};
+	const diagnostics = report.diagnostics.map(({ viewport, scheme, kind }) => {
+		const size = viewport === undefined ? "" : `${viewport.width}×${viewport.height}`;
+		return [[size, scheme].filter(Boolean).join(" "), advice[kind]].filter(Boolean).join(" · ");
+	});
+	if (expanded) {
+		return [
+			heading,
+			...diagnostics,
+			...(report.omittedDiagnostics === 0 ? [] : [`${report.omittedDiagnostics} more omitted.`]),
+		].join("\n");
+	}
+	const index =
+		report.status === "incomplete" ? report.diagnostics.findIndex(({ kind }) => interruptsPreviewCheck(kind)) : 0;
+	const first = diagnostics[index];
+	if (first !== undefined) {
+		return `${heading} · ${first}`;
+	}
+	return report.status === "incomplete" ? `${heading} · Failure details unavailable. Retry the page check.` : heading;
+}
+
+function savedSubject(details: unknown) {
+	const subject = field(details, "subject");
+	const text = field(subject, "text");
+	const version = field(subject, "version");
+	return typeof text === "string" && typeof version === "number" && Number.isSafeInteger(version) && version > 0
+		? { text, version }
+		: undefined;
+}
+
+function success(output: Success, args: unknown, details: unknown, expanded: boolean): string {
 	const { action, value } = output;
+	const subject = savedSubject(details);
+	const display = (text: unknown) => label(text, expanded);
+	const target = subject === undefined ? undefined : `${display(subject.text)} · v${subject.version}`;
 	switch (action) {
 		case "create":
 		case "attach":
 		case "checkout":
 		case "publish": {
-			const status = value.registry.status === "pending" ? " · session update pending" : "";
+			const status = value.registry.status === "pending" ? pendingUpdate : "";
 			if (action === "publish") {
-				return `Published v${value.version.ref.version}${status}${title(value.version.title)}`;
+				const next = status || " · Open with /artefacts open";
+				const access = value.version.appData === true ? " · Document access needs approval" : "";
+				return `Published ${display(value.version.title)} · v${value.version.ref.version}${access}${next}`;
 			}
 			if (action === "create") {
-				const requested = typeof args === "object" && args !== null && "title" in args ? args.title : undefined;
-				return `Created draft${status}${title(requested)}`;
+				return `Created draft · ${display(field(args, "title"))}${status}`;
 			}
 			const selected = value.binding.selectedVersion;
-			const version = selected === undefined ? "" : ` v${selected.version}`;
-			return `${action === "attach" ? "Attached" : "Checked out"}${version}${status}`;
+			const version = selected === undefined ? "the published version" : `v${selected.version}`;
+			if (action === "checkout") {
+				return `Selected ${target ?? version}${status}`;
+			}
+			const outcome = selected === undefined ? "Made an editable copy of" : "Attached a reference to";
+			return `${outcome} ${target ?? version}${status}`;
 		}
 		case "open": {
 			if ("kind" in value) {
-				return value.launch === "opened" ? "Opened gallery" : value.instruction;
+				if (value.launch === "opened") {
+					return "Read-only gallery · Browser launch requested";
+				}
+				const launch = value.launch === "not-requested" ? "Browser launch not requested" : "Browser launch unavailable";
+				return `Read-only gallery · ${launch} · ${value.instruction}`;
 			}
-			if (value.launch === "failed") {
-				return "Could not open the browser · expand for the preview link";
-			}
-			return value.launch === "opened" ? "Opened preview" : "Preview ready";
+			const bound = field(field(args, "target"), "kind") === "binding";
+			const launch = {
+				opened: "Browser launch requested",
+				failed: bound
+					? "Browser launch failed · Try /artefacts open."
+					: "Browser launch failed · Ask Pi to retry this exact version.",
+				"not-requested": "Preview ready · Browser launch not requested",
+			};
+			const access = bound
+				? "Scripts are off. Use /artefacts open to choose a published version on this branch."
+				: "Scripts are off. This preview stays on the requested version.";
+			const message = `${target ?? "Preview"} · ${launch[value.launch]}`;
+			return expanded ? `${message}\n${access}` : message;
 		}
 		case "check": {
-			if (value.status === "unavailable") {
-				return "Preview checks unavailable";
-			}
-			const count = value.diagnostics.length + value.omittedDiagnostics;
-			return `Checks ${value.status} · ${count} ${count === 1 ? "diagnostic" : "diagnostics"}`;
+			return checkSummary(value, expanded);
 		}
 		case "answer": {
-			return "Sent reply";
+			const recipient =
+				subject === undefined ? "Sent reply" : `Replied to “${comment(subject.text, expanded)}” on v${subject.version}`;
+			const reply = comment(value.text, expanded);
+			return expanded ? `${recipient}\nReply · ${reply}` : `${recipient} · ${reply}`;
 		}
 		case "read": {
-			return `Read v${value.version.ref.version}${value.truncated ? " (partial)" : ""}${title(value.version.title)}`;
+			const heading = `Read ${display(value.version.title)} · v${value.version.ref.version}${value.truncated ? " · Partial content" : ""}`;
+			return expanded
+				? [heading, ...value.version.files.map(({ path, bytes }) => `${terminalDetail(path)} · ${bytes} bytes`)].join(
+						"\n",
+					)
+				: heading;
 		}
 		case "list":
 		case "bindings":
 		case "operations":
 		case "versions": {
-			const labels = { list: "Catalogue", bindings: "Bindings", operations: "Operations", versions: "Versions" };
+			const requested = field(args, "scope");
+			const scopes = { workspace: "Workspace", global: "All workspaces", session: "Session" };
+			const scope =
+				requested === "workspace" || requested === "global" || requested === "session"
+					? scopes[requested]
+					: "Catalogue";
+			const headings = {
+				list: scope,
+				bindings: "This branch",
+				operations: "This session",
+				versions: "Publication history",
+			};
+			const nouns = { list: "artefact", bindings: "artefact", operations: "operation", versions: "version" };
+			const next = {
+				list: "Browse with /artefacts list",
+				bindings:
+					action === "bindings" && value.items.some((item) => item.selectedVersion !== undefined)
+						? "Open with /artefacts open"
+						: "Ask Pi to publish a draft.",
+				operations: "Ask Pi to inspect an operation",
+				versions: "Ask Pi to read a version",
+			};
 			const count = value.items.length;
-			return `${labels[action]} · ${count} ${count === 1 ? "result" : "results"}${value.nextCursor === undefined ? "" : " · more available"}`;
+			const more = value.nextCursor === undefined ? "" : " · More available";
+			const actionHint = count === 0 ? "Ask Pi to check the selection" : next[action];
+			const heading = `${headings[action]} · ${quantity(count, nouns[action])}${more} · ${actionHint}`;
+			if (!expanded) {
+				return heading;
+			}
+			const rows = value.items.map((item) => {
+				if ("kind" in item) {
+					return operationSummary(item);
+				}
+				if ("ref" in item) {
+					return `${display(item.title)} · v${item.ref.version}`;
+				}
+				if ("title" in item) {
+					return `${display(item.title)} · ${item.head === undefined ? "Draft" : `v${item.head.version}`}`;
+				}
+				return item.selectedVersion === undefined ? "Draft" : `Selected v${item.selectedVersion.version}`;
+			});
+			return [heading, ...rows].join("\n");
 		}
 		case "operation":
 		case "reconcile": {
-			return `${value.kind} · ${value.status}`;
+			return operationSummary(value);
 		}
 		default: {
 			return action satisfies never;
@@ -83,53 +281,69 @@ function success(output: Extract<ArtefactToolOutput, { ok: true }>, args: unknow
 	}
 }
 
-function savedResult(details: unknown): ArtefactToolOutput | undefined {
-	if (typeof details !== "object" || details === null || !("result" in details)) {
-		return undefined;
-	}
-	try {
-		const { result } = details;
+interface Presentation {
+	readonly text: string;
+	readonly error?: boolean;
+}
+
+export function toolRendering(
+	title: string,
+	pending: (action: string) => string,
+	present: (
+		result: { readonly details: unknown; readonly text: string | undefined },
+		args: unknown,
+		expanded: boolean,
+	) => Presentation,
+): ToolRenderers {
+	return {
+		renderShell: "self",
+		renderCall(args: unknown, theme, context) {
+			if (!context.isPartial) {
+				return new Text("", 0, 0);
+			}
+			const action = field(args, "action");
+			const message = pending(typeof action === "string" ? action : "");
+			const header = theme.fg("toolTitle", theme.bold(title));
+			return new Text(`${header}  ${theme.fg("muted", `${message}…`)}`, context.outputPad, 0);
+		},
+		renderResult(result, options, theme, context) {
+			if (options.isPartial) {
+				return new Text("", 0, 0);
+			}
+			const header = theme.fg("toolTitle", theme.bold(title));
+			const unavailable = { error: true, text: "Result unavailable · Check the request before retrying." };
+			let presentation: Presentation = unavailable;
+			try {
+				const [part] = result.content;
+				presentation = present(
+					{ details: result.details, text: part?.type === "text" ? part.text : undefined },
+					context.args,
+					options.expanded,
+				);
+				if (context.isError && presentation.error !== true) {
+					presentation = unavailable;
+				}
+			} catch {
+				presentation = unavailable;
+			}
+			return new Text(
+				`${header}  ${theme.fg(presentation.error === true ? "error" : "toolOutput", presentation.text)}`,
+				context.outputPad,
+				0,
+			);
+		},
+	};
+}
+
+export const artefactToolRendering = toolRendering(
+	"Artefact",
+	(action) => progress.get(action) ?? "Working",
+	({ details }, args, expanded) => {
+		const result = field(details, "result");
 		requireOutputShape(result);
-		return result;
-	} catch {
-		return undefined;
-	}
-}
-
-function terminalDetail(text: string) {
-	return text.replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) =>
-		character === "\n" ? character : `\\u${character.codePointAt(0)?.toString(16).padStart(4, "0")}`,
-	);
-}
-
-export const artefactToolRendering: ToolRenderers = {
-	renderShell: "self",
-	renderCall(args: unknown, theme, context) {
-		const header = theme.fg("toolTitle", theme.bold("Artefact"));
-		if (context.expanded) {
-			const request = terminalDetail(JSON.stringify(args, undefined, 2) ?? "");
-			return new Text(`${header}\n${theme.fg("muted", request)}`, context.outputPad, 0);
+		if (!result.ok) {
+			return { text: remedies[result.error.code], error: true };
 		}
-		if (!context.isPartial) {
-			return new Text("", 0, 0);
-		}
-		return new Text(`${header}  ${theme.fg("muted", `${pending(args)}…`)}`, context.outputPad, 0);
+		return { text: success(result, args, details, expanded) };
 	},
-	renderResult(result, options, theme, context) {
-		if (options.expanded) {
-			const text = result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
-			return new Text(theme.fg(context.isError ? "error" : "toolOutput", terminalDetail(text)), context.outputPad, 0);
-		}
-		if (options.isPartial) {
-			return new Text("", 0, 0);
-		}
-		const output = savedResult(result.details);
-		const header = theme.fg("toolTitle", theme.bold("Artefact"));
-		if (output?.ok !== true || context.isError) {
-			const reason = output?.ok === false ? `Failed · ${output.error.code.replaceAll("_", " ")}` : "Request failed";
-			const message = context.isError || output?.ok === false ? reason : "Result unavailable";
-			return new Text(`${header}  ${theme.fg("error", message)} · expand for details`, context.outputPad, 0);
-		}
-		return new Text(`${header}  ${theme.fg("toolOutput", success(output, context.args))}`, context.outputPad, 0);
-	},
-};
+);

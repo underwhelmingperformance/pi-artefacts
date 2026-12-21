@@ -60,6 +60,7 @@ export type StaticViewerOpenMode = "open" | "handoff";
 
 export interface StaticViewerOpen {
 	readonly receipt: Promise<OpenReceipt>;
+	readonly target: OpenViewer["target"] | undefined;
 	readonly accept: () => void;
 	readonly revoke: () => Promise<void>;
 }
@@ -684,6 +685,9 @@ export class StaticPreviews {
 		void drain.complete(completion);
 		return {
 			receipt: ready.promise,
+			get target() {
+				return typeof phase === "object" ? phase.viewer.target : drain.viewer?.target;
+			},
 			accept: () => {
 				if (typeof phase === "string") {
 					throw new AuthoringAdmissionError("stale_runtime");

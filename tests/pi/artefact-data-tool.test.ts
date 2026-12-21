@@ -3,17 +3,21 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import {
 	createEventBus,
 	DefaultResourceLoader,
+	initTheme,
+	ToolExecutionComponent,
 	ExtensionRunner,
 	ModelRegistry,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ToolDefinition, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { TuiMainScreen } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
@@ -33,6 +37,7 @@ import type { KernelLockProvider } from "../../src/storage/kernel-lock.ts";
 import { Publications } from "../../src/storage/publications.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
 import { artefactToolFixture, loadSdkPublicExport } from "./artefact-tool-fixture.ts";
+import { captureTerminal } from "./interactive-terminal-fixture.ts";
 
 const cancellation = { code: "cancelled", message: "Application data read was cancelled.", retryable: true };
 const io = { code: "io", message: "Application data could not be read.", retryable: true };
@@ -71,6 +76,7 @@ function listSuccess(value: unknown) {
 async function fixture(
 	use: (
 		fixture: Readonly<{
+			readonly renderer: ToolRenderers;
 			readonly read: (caller?: Readonly<AbortSignal>, action?: "get" | "list") => ReturnType<ToolDefinition["execute"]>;
 			readonly list: (input: Readonly<Record<string, unknown>>) => ReturnType<ToolDefinition["execute"]>;
 			readonly seed: (keys: readonly string[]) => Promise<string>;
@@ -205,6 +211,7 @@ async function fixture(
 			const tool = runner.getToolDefinition("artefact_data");
 			assert.ok(tool);
 			await use({
+				renderer: tool,
 				read: (caller, action = "get") =>
 					tool.execute(
 						"read",
@@ -823,5 +830,54 @@ describe.each(["get", "list"] as const)("artefact_data %s cancellation", (action
 				});
 			});
 		},
+	);
+});
+
+describe("document tool display", () => {
+	it.each([
+		{ action: "get", keys: ["tracker"], approved: true, display: "Read 1 document" },
+		{ action: "get", keys: ["Other"], approved: true, display: "Document not found" },
+		{ action: "list", keys: ["TrackA", "TrackB"], approved: true, display: "Read 1 document · More available" },
+		{
+			action: "get",
+			keys: ["tracker"],
+			approved: false,
+			display: "Access denied · Review permissions with /artefacts data-grant.",
+		},
+	] as const)(
+		"renders saved document results without disclosing values or keys %#",
+		({ action, keys, approved, display }) =>
+			fixture(
+				async ({ renderer, read, seed }) => {
+					await seed(keys);
+					const result = await read(undefined, action);
+					initTheme("dark");
+					const ui = new TuiMainScreen(captureTerminal(120, 24).terminal);
+					const component = new ToolExecutionComponent(
+						"artefact_data",
+						"data",
+						{ action, key: "private" },
+						{},
+						renderer,
+						ui,
+						"/fixture",
+					);
+					component.updateResult({
+						isError: result.isError === true,
+						content: result.content,
+						details: result.details,
+					});
+					const lines = () =>
+						component
+							.render(120)
+							.map((line) => stripVTControlCharacters(line).trim())
+							.filter(Boolean);
+					expect(lines()).toStrictEqual([`Artefact data  ${display}`]);
+					component.setExpanded(true);
+					expect(lines()).toStrictEqual([`Artefact data  ${display}`]);
+				},
+				undefined,
+				approved,
+			),
 	);
 });

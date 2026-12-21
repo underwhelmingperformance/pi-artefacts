@@ -689,6 +689,7 @@ async function assertParitySuccess<Value>(
 	toolCallId: string,
 	input: ReadonlyDeep<Call["arguments"]> & { readonly action: string },
 	companion: () => Promise<Value>,
+	subject?: { readonly version: number; readonly text: string },
 ): Promise<Value> {
 	const observed = await value.dispatch(parityCall(mode, input, toolCallId));
 	const output = value.outputs.findLast((event) => event.toolName === "artefact");
@@ -706,7 +707,14 @@ async function assertParitySuccess<Value>(
 			result: {
 				content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
 				structuredContent: result,
-				details: { schemaVersion: 1, tool: "artefact", toolCallId: call.id, scope: value.scope(), result },
+				details: {
+					schemaVersion: 1,
+					tool: "artefact",
+					toolCallId: call.id,
+					scope: value.scope(),
+					result,
+					...(subject === undefined ? {} : { subject }),
+				},
 			},
 		},
 		call: expectedCall(mode, input, toolCallId),
@@ -1163,6 +1171,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			assert.ok(binding.ok);
 			assert.ok(reply.ok);
 			const toolCallId = "feedback-answer";
+			const subject = { version: 3, text: "Can you clarify?" };
 			const requests: unknown[] = [];
 			const value = await fixture({
 				answer: (ctx, operation, request, signal) => {
@@ -1171,6 +1180,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 						operationId: operation.operationId,
 						bindingId: binding.value,
 						replyId: reply.value,
+						subject,
 						...request,
 					});
 				},
@@ -1198,7 +1208,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				result: {
 					content: [{ type: "text", text: JSON.stringify(result, undefined, 2) }],
 					structuredContent: result,
-					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope, result },
+					details: { schemaVersion: 1, tool: "artefact", toolCallId, scope, result, subject },
 				},
 			});
 		},
@@ -1434,13 +1444,13 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		}
 	});
 
-	it("summarises saved tool calls in Pi and reveals the request and private preview URL only on expansion", async () => {
+	it("summarises saved tool calls in Pi without exposing the preview URL or request on expansion", async () => {
 		const value = await fixture({ staticPreview: { start: startNodeInertPreview, viewerId: () => "viewer" } });
 		const { session } = value.host.runtime;
 		const definition = session.extensionRunner.getToolDefinition("artefact");
 		assert.ok(definition);
 		initTheme("dark");
-		const ui = new TuiMainScreen(captureTerminal(80, 24).terminal);
+		const ui = new TuiMainScreen(captureTerminal(160, 24).terminal);
 		async function row(id: string, args: ReadonlyDeep<Call["arguments"]>) {
 			await value.dispatch({ id, name: "artefact", arguments: args });
 			const message = session.messages.findLast((item) => item.role === "toolResult");
@@ -1449,7 +1459,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			const component = new ToolExecutionComponent("artefact", id, args, {}, definition, ui, value.host.directory);
 			const lines = () =>
 				component
-					.render(80)
+					.render(160)
 					.map((line) => stripVTControlCharacters(line).trim())
 					.filter(Boolean);
 			const pending = lines();
@@ -1470,16 +1480,37 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		expect([create.pending, create.lines(), publish.lines(), open.lines(), conflict.lines()]).toStrictEqual([
 			["Artefact  Creating draft…"],
 			["Artefact  Created draft · Night Sky"],
-			["Artefact  Published v1 · Night Sky"],
-			["Artefact  Preview ready"],
-			["Artefact  Failed · conflict · expand for details"],
+			["Artefact  Published Night Sky · v1 · Open with /artefacts open"],
+			["Artefact  Night Sky · v1 · Preview ready · Browser launch not requested"],
+			["Artefact  Conflict · Check the current version and recent operations before retrying."],
 		]);
 		open.component.setExpanded(true);
-		const expanded = open.lines().join("");
-		expect(expanded).toContain(binding.id);
-		expect(expanded).toContain("http://127.0.0.1:");
+		expect(open.lines()).toStrictEqual([
+			"Artefact  Night Sky · v1 · Preview ready · Browser launch not requested",
+			"Scripts are off. Use /artefacts open to choose a published version on this branch.",
+		]);
 		open.component.setExpanded(false);
-		expect(open.lines()).toStrictEqual(["Artefact  Preview ready"]);
+		expect(open.lines()).toStrictEqual(["Artefact  Night Sky · v1 · Preview ready · Browser launch not requested"]);
+		const publication = await value.host.active().connect("artefact-tool").versions({ artefactId: binding.artefactId });
+		const [source] = publication.items;
+		assert.ok(source);
+		const ref = { ...source.ref };
+		const copy = await row("copy", { action: "attach", mode: "copy", ref });
+		const reference = await row("reference", { action: "attach", mode: "reference", ref });
+		const { binding: attached } = await receiptFor(value, "reference");
+		const checkout = await row("checkout", {
+			action: "checkout",
+			bindingId: attached.id,
+			expectedBindingGeneration: attached.generation,
+			ref,
+		});
+		const catalogue = await row("catalogue", { action: "list", scope: "workspace" });
+		expect([copy.lines(), reference.lines(), checkout.lines(), catalogue.lines()]).toStrictEqual([
+			["Artefact  Made an editable copy of Night Sky · v1"],
+			["Artefact  Attached a reference to Night Sky · v1"],
+			["Artefact  Selected Night Sky · v1"],
+			["Artefact  Workspace · 2 artefacts · Browse with /artefacts list"],
+		]);
 	});
 
 	it("dispatches create and recovery through the SDK, with durable metadata and no automatic turn", async () => {
@@ -2602,6 +2633,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				"attach-reference",
 				{ action: "attach", ...reference, operation_id: referenceId },
 				() => client.attach({ ...reference, feedback: "pi" }, { operationId: referenceId }),
+				{ version: source.first.version.ref.version, text: source.first.version.title },
 			);
 			assert.ok(receipt.binding.draft);
 			const referenceAsset = await readFile(join(receipt.binding.draft.directory, "assets/binary.bin"));
@@ -2635,6 +2667,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				"checkout",
 				{ action: "checkout", ...checkout, operation_id: checkoutId },
 				() => client.checkout(checkout, { operationId: checkoutId }),
+				{ version: source.second.version.ref.version, text: source.second.version.title },
 			);
 			assert.ok(checked.binding.draft);
 			expect({
@@ -2666,6 +2699,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				"attach-copy",
 				{ action: "attach", ...copy, operation_id: copyId },
 				() => client.attach({ ...copy, feedback: "pi" }, { operationId: copyId }),
+				{ version: source.first.version.ref.version, text: source.first.version.title },
 			);
 			assert.ok(copyReceipt.binding.draft);
 			const copyAsset = await readFile(join(copyReceipt.binding.draft.directory, "assets/binary.bin"));
@@ -2705,6 +2739,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				"attach-copy-replay",
 				{ action: "attach", ...copy, operation_id: copyId },
 				() => client.attach({ ...copy, feedback: "pi" }, { operationId: copyId }),
+				{ version: source.first.version.ref.version, text: source.first.version.title },
 			);
 			expect({
 				bindings: await client.bindings(),

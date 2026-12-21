@@ -12,6 +12,7 @@ import { AppDataAuthorityError } from "../service/app-data-service.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { LockTimeoutError } from "../storage/errors.ts";
 import { PublishedReferenceMissingError } from "../storage/retained-reference-metadata.ts";
+import { toolRendering } from "./artefact-tool-rendering.ts";
 import { id, literal, matches, object, ref, union } from "./artefact-tool-schema.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 
@@ -126,6 +127,36 @@ function failure(error: unknown): AgentToolResult {
 	return reject("io", "Application data could not be read.", true);
 }
 
+const dataRendering = toolRendering(
+	"Artefact data",
+	() => "Reading documents",
+	({ text }) => {
+		const result: unknown = JSON.parse(text ?? "");
+		validateOutput(result);
+		const fields = dataFields(result);
+		if (fields.get("ok") === false) {
+			const code = dataFields(fields.get("error")).get("code");
+			const remedies = new Map([
+				["not_authorised", "Access denied · Review permissions with /artefacts data-grant."],
+				["conflict", "Documents changed · Start a fresh list."],
+				["invalid_input", "Invalid request · Check the selected version and document key."],
+				["cancelled", "Read cancelled · Retry when ready."],
+				["timeout", "Read timed out · Retry when Pi is idle."],
+				["io", "Read failed · Check storage with /artefacts config."],
+			]);
+			return { error: true, text: remedies.get(String(code)) ?? "Read failed." };
+		}
+		const value = dataFields(fields.get("value"));
+		if (fields.get("action") === "get") {
+			return { text: value.has("document") ? "Read 1 document" : "Document not found" };
+		}
+		const count = arrayValues(value.get("items"), APP_DATA_LIMITS.pageItems).length;
+		return {
+			text: `Read ${count} document${count === 1 ? "" : "s"}${value.has("nextCursor") ? " · More available" : ""}`,
+		};
+	},
+);
+
 export function registerArtefactDataTool(
 	pi: Readonly<Pick<ExtensionAPI, "registerTool">>,
 	resolve: (
@@ -149,6 +180,7 @@ export function registerArtefactDataTool(
 		parameters,
 		outputSchema,
 		executionMode: "sequential",
+		...dataRendering,
 		prepareArguments(params) {
 			// Pi can coerce integers and drop null optional fields after preparation.
 			const fields = validateInput(() => dataFields(params));

@@ -74,12 +74,18 @@ export type ArtefactToolClient = Pick<
 	| "operation"
 	| "reconcile"
 	| "versions"
+	| "versionTitle"
 	| "list"
 >;
 
 export interface ArtefactToolAdmission {
 	readonly client: ArtefactToolClient;
 	readonly scope: ToolOperationScope;
+}
+
+interface ToolSubject {
+	readonly version: number;
+	readonly text: string;
 }
 
 export interface ArtefactToolOptions {
@@ -95,7 +101,7 @@ export interface ArtefactToolOptions {
 		operation: OperationKey,
 		input: Pick<ReplyReceipt, "batchId" | "annotationId" | "text">,
 		signal: Readonly<AbortSignal> | undefined,
-	) => Promise<ReplyReceipt>;
+	) => Promise<ReplyReceipt & { readonly subject?: ToolSubject }>;
 	readonly onDiagnostic?: (error: Readonly<Error>) => void;
 }
 
@@ -232,10 +238,16 @@ interface ToolDetails {
 	readonly toolCallId: string;
 	readonly scope?: ToolOperationScope;
 	readonly result: ArtefactToolOutput;
+	readonly subject?: ToolSubject;
 }
 type ToolResult = AgentToolResult<ToolDetails> & { readonly structuredContent: ArtefactToolOutput };
 
-function resultOf(output: ClientSuccess | ToolFailure, toolCallId: string, scope?: ToolOperationScope): ToolResult {
+function resultOf(
+	output: ClientSuccess | ToolFailure,
+	toolCallId: string,
+	scope?: ToolOperationScope,
+	subject?: ToolSubject,
+): ToolResult {
 	const { text, value } = serialiseArtefactToolOutput(output);
 	return {
 		content: [{ type: "text", text }],
@@ -244,6 +256,7 @@ function resultOf(output: ClientSuccess | ToolFailure, toolCallId: string, scope
 			schemaVersion: 1,
 			tool: "artefact",
 			toolCallId,
+			...(subject === undefined ? {} : { subject }),
 			...(scope === undefined ? {} : { scope: { ...scope } }),
 			// Pi persists details and text. A change to structuredContent must leave the persisted result intact.
 			result: structuredClone(value),
@@ -252,9 +265,14 @@ function resultOf(output: ClientSuccess | ToolFailure, toolCallId: string, scope
 	};
 }
 
-function successResult(output: ClientSuccess, toolCallId: string, scope: ToolOperationScope): ToolResult {
+function successResult(
+	output: ClientSuccess,
+	toolCallId: string,
+	scope: ToolOperationScope,
+	subject?: ToolSubject,
+): ToolResult {
 	try {
-		return resultOf(output, toolCallId, scope);
+		return resultOf(output, toolCallId, scope, subject);
 	} catch (error) {
 		throw new ArtefactToolOutputError(errorCause(error));
 	}
@@ -423,7 +441,13 @@ export function registerArtefactTool(
 					const { action: _action, ...request } = input;
 					const preview = client.admitPreview(request, signal === undefined ? {} : { signal });
 					recovery.revokeViewer = preview.revoke;
-					const result = successResult({ ...success, action, value: await preview.receipt }, toolCallId, scope);
+					const value = await preview.receipt;
+					const { target } = preview;
+					const subject =
+						target === undefined || typeof target === "string"
+							? undefined
+							: { text: target.title, version: target.version };
+					const result = successResult({ ...success, action, value }, toolCallId, scope, subject);
 					preview.accept();
 					return result;
 				}
@@ -443,14 +467,23 @@ export function registerArtefactTool(
 					recovery.operationId = operation.operationId;
 					if (action === "answer") {
 						const { batchId, annotationId, text } = input;
-						const value = await options.answer(ctx, operation, { batchId, annotationId, text }, signal);
-						return successResult({ ...success, action, value }, toolCallId, scope);
+						const { subject, ...value } = await options.answer(ctx, operation, { batchId, annotationId, text }, signal);
+						return successResult({ ...success, action, value }, toolCallId, scope, subject);
 					}
 				}
 				const output = await invokeAuthoring(client, input, {
 					...(recovery.operationId === undefined ? {} : { operationId: recovery.operationId }),
 					...(signal === undefined ? {} : { signal }),
 				});
+				if (input.action === "attach" || input.action === "checkout") {
+					// A failed title lookup must not replace a committed receipt.
+					const [lookup] = await Promise.allSettled([
+						Promise.try(() => client.versionTitle(input.ref, signal === undefined ? {} : { signal })),
+					]);
+					if (lookup.status === "fulfilled" && lookup.value !== undefined) {
+						return successResult(output, toolCallId, scope, { version: input.ref.version, text: lookup.value });
+					}
+				}
 				return successResult(output, toolCallId, scope);
 			} catch (error) {
 				if (recovery.revokeViewer !== undefined) {

@@ -28,6 +28,7 @@ import type { AppDataGet, AppDataPage } from "../domain/app-data.ts";
 import type { CreateOrigin } from "../domain/binding-create.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { parsePublicationScope } from "../domain/publication.ts";
+import { referenceRef } from "../domain/retained-reference.ts";
 import { operationKeyDigest } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import { bindingChange } from "../domain/stored-operation.ts";
@@ -127,6 +128,7 @@ export interface AuthoringClient {
 	) => AdmittedGalleryLaunch;
 	readonly browse: (input: GalleryQuery, options?: CallOptions) => Promise<GalleryPage>;
 	readonly list: (input: unknown, options?: unknown) => Promise<Page<ArtefactSummary>>;
+	readonly versionTitle: (ref: unknown, options?: CallOptions) => Promise<string | undefined>;
 	readonly versions: (input: unknown, options?: unknown) => Promise<Page<VersionInfo>>;
 	readonly publishedContentUsage: (input: unknown, options?: unknown) => Promise<PublishedContentUsage>;
 	readonly bindings: (options?: CallOptions) => Promise<readonly BindingSnapshot[]>;
@@ -763,6 +765,14 @@ export class PiAuthoringRuntime {
 					input,
 					options,
 				),
+			versionTitle: async (target, options) => {
+				const ref = referenceRef(target);
+				const caller = callOptionsSignal(options);
+				const active = caller === undefined ? signal : AbortSignal.any([signal, caller]);
+				const root = await this.#root;
+				const version = await root.run((scope) => root.publications(scope).version(ref), active);
+				return version?.title;
+			},
 			versions: (input, options) => service.versions({ signal }, input, options),
 			bindings: (options) => service.bindings(context(callOptionsSignal(options))),
 			operations: (options) => service.operations(context(callOptionsSignal(options))),

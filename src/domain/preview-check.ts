@@ -43,6 +43,10 @@ function validSize(value: number): boolean {
 	return Number.isSafeInteger(value) && value > 0;
 }
 
+export function interruptsPreviewCheck(kind: Diagnostic["kind"]): boolean {
+	return kind === "load-timeout" || kind === "bridge-missing" || kind === "measurement-failed";
+}
+
 export async function checkPreview(
 	ref: VersionRef,
 	capture: (view: PreviewView) => Promise<PreviewEvidence>,
@@ -58,7 +62,7 @@ export async function checkPreview(
 		async ({ viewport, scheme }) => {
 			let failed = false;
 			function add(kind: Diagnostic["kind"], message: string): void {
-				if (kind === "load-timeout" || kind === "bridge-missing" || kind === "measurement-failed") {
+				if (interruptsPreviewCheck(kind)) {
 					failed = true;
 					incomplete = true;
 				}

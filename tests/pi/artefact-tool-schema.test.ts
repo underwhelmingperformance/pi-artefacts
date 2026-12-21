@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { stripVTControlCharacters } from "node:util";
 
+import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { TuiMainScreen } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, expectTypeOf, it } from "vitest";
 
 import type { FileInfo, WireFileInput } from "../../src/api/types.ts";
 import { InputLimitError, InputValidationError } from "../../src/domain/input-errors.ts";
+import { artefactToolRendering } from "../../src/pi/artefact-tool-rendering.ts";
 import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
@@ -12,6 +16,7 @@ import {
 } from "../../src/pi/artefact-tool-schema.ts";
 import type { ArtefactToolInput, ArtefactToolOutput } from "../../src/pi/artefact-tool-schema.ts";
 import { loadSdkPublicExport } from "./artefact-tool-fixture.ts";
+import { captureTerminal } from "./interactive-terminal-fixture.ts";
 
 const operationId = "operation_11800000-0000-8000-8000-000000000001";
 const bindingId = "binding_11800000-0000-8000-8000-000000000001";
@@ -609,5 +614,186 @@ describe("artefact tool portable schemas", () => {
 			validateArtefactToolInput(input);
 		}).toThrow(InputValidationError);
 		expect(accessed).toBe(false);
+	});
+});
+
+describe("artefact tool display", () => {
+	const pendingReceipt = { ...receipt, registry: { status: "pending", reason: "unrecorded", recordId: "internal" } };
+
+	it.each([
+		{
+			action: "reconcile",
+			value: { ...operation, receipt: pendingReceipt },
+			display: "Draft saved · Conversation update pending · Ask Pi to reconcile it.",
+		},
+		{
+			action: "operation",
+			value: { ...operation, receipt: pendingReceipt },
+			display: "Draft saved · Conversation update pending · Ask Pi to reconcile it.",
+		},
+		{ action: "answer", value: reply, display: "Replied to “Why?” on v1 · Done. Thank you 😀" },
+		{
+			action: "check",
+			value: partial,
+			display: "Checks incomplete · v1 · 2 diagnostics · Failure details unavailable. Retry the page check.",
+		},
+		{
+			action: "check",
+			value: { ...complete, omittedDiagnostics: 0 },
+			display: "Checks complete · v1 · 1 diagnostic · 390×844 light · Check the page script.",
+		},
+		{ action: "open", value: { ...opened, launch: "opened" }, display: "Why? · v1 · Browser launch requested" },
+		{ action: "open", value: galleryOpened, display: "Read-only gallery · Browser launch requested" },
+		{
+			action: "bindings",
+			value: { items: [binding] },
+			display: "This branch · 1 artefact · Ask Pi to publish a draft.",
+		},
+		{
+			action: "bindings",
+			value: { items: [binding, { ...binding, selectedVersion: version.ref }] },
+			display: "This branch · 2 artefacts · Open with /artefacts open",
+		},
+		{
+			action: "check",
+			value: {
+				...partial,
+				omittedDiagnostics: 0,
+				diagnostics: [
+					{ kind: "console-warning", message: "Missing label", viewport: desktop, scheme: "light" },
+					{ kind: "load-timeout", message: "Timeout", viewport: mobile, scheme: "dark" },
+				],
+			},
+			display:
+				"Checks incomplete · v1 · 2 diagnostics · 390×844 dark · Page load timed out. Check page startup and retry.",
+		},
+	])("renders saved $action results in Pi %#", ({ action, value, display }) => {
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
+		const component = new ToolExecutionComponent(
+			"artefact",
+			"tool",
+			{ action },
+			{},
+			artefactToolRendering,
+			ui,
+			"/fixture",
+		);
+		const result = { schemaVersion: 1, ok: true, action, value };
+		component.updateResult({
+			isError: false,
+			content: [{ type: "text", text: JSON.stringify(result) }],
+			details: { result, subject: { text: "Why?", version: 1 } },
+		});
+		expect(
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean),
+		).toStrictEqual([`Artefact  ${display}`]);
+	});
+
+	it.each([
+		{
+			target: { kind: "version", ref: version.ref },
+			advice: "Ask Pi to retry this exact version.",
+			access: "Scripts are off. This preview stays on the requested version.",
+		},
+		{
+			target: { kind: "binding", bindingId },
+			advice: "Try /artefacts open.",
+			access: "Scripts are off. Use /artefacts open to choose a published version on this branch.",
+		},
+	])("offers a way to retry a failed $target.kind launch", ({ target, advice, access }) => {
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
+		const component = new ToolExecutionComponent(
+			"artefact",
+			"tool",
+			{ action: "open", target },
+			{},
+			artefactToolRendering,
+			ui,
+			"/fixture",
+		);
+		const result = { schemaVersion: 1, ok: true, action: "open", value: { ...opened, launch: "failed" } };
+		component.updateResult({
+			isError: false,
+			content: [{ type: "text", text: JSON.stringify(result) }],
+			details: { result, subject: { text: "Map", version: 1 } },
+		});
+		const heading = `Artefact  Map · v1 · Browser launch failed · ${advice}`;
+		const lines = () =>
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean);
+		expect(lines()).toStrictEqual([heading]);
+		component.setExpanded(true);
+		expect(lines()).toStrictEqual([heading, access]);
+	});
+
+	it.each([
+		{ comment: "Can you fix https://example.com/logo.svg?", display: "Can you fix https://example.com/logo.svg?" },
+		{ comment: `Can you fix ${opened.url}?launch=${"f".repeat(64)}`, display: "Can you fix [private link]" },
+	])("keeps the comment legible and hides private links in both views %#", ({ comment, display }) => {
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
+		const component = new ToolExecutionComponent(
+			"artefact",
+			"tool",
+			{ action: "answer" },
+			{},
+			artefactToolRendering,
+			ui,
+			"/fixture",
+		);
+		const result = {
+			schemaVersion: 1,
+			ok: true,
+			action: "answer",
+			value: { ...reply, text: `See ${opened.url}?launch=${"f".repeat(64)}` },
+		};
+		component.updateResult({
+			isError: false,
+			content: [{ type: "text", text: JSON.stringify(result) }],
+			details: { result, subject: { text: comment, version: 1 } },
+		});
+		const heading = `Artefact  Replied to “${display}” on v1`;
+		const lines = () =>
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean);
+		expect(lines()).toStrictEqual([`${heading} · See [private link]`]);
+		component.setExpanded(true);
+		expect(lines()).toStrictEqual([heading, "Reply · See [private link]"]);
+	});
+
+	it("renders saved Unicode text with joiners and supplementary controls safely", () => {
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(140, 24).terminal);
+		const component = new ToolExecutionComponent(
+			"artefact",
+			"tool",
+			{ action: "answer" },
+			{},
+			artefactToolRendering,
+			ui,
+			"/fixture",
+		);
+		const result = { schemaVersion: 1, ok: true, action: "answer", value: { ...reply, text: "Hi 👩‍💻\u{1D173}\u202E" } };
+		component.updateResult({
+			isError: false,
+			content: [{ type: "text", text: JSON.stringify(result) }],
+			details: { result, subject: { text: "Why?", version: 1 } },
+		});
+		component.setExpanded(true);
+		expect(
+			component
+				.render(140)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean),
+		).toContain(String.raw`Reply · Hi 👩‍💻\u{1d173}\u202e`);
 	});
 });
