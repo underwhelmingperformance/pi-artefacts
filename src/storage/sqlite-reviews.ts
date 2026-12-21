@@ -537,14 +537,15 @@ export class SqliteReviews {
 		if (!batch.ok) {
 			throw new StorageRecordError(scopeId, new InputValidationError("Invalid feedback batch"));
 		}
-		const selection = this.feedbackDestination(batch.value);
-		if (!selection) {
+		const record = this.#feedback(batch.value);
+		if (record?.entryId === undefined) {
 			return undefined;
 		}
+		const { selection, entryId } = record;
 		if (selection.scopeId !== scopeId || !selection.annotationIds.includes(annotationId)) {
 			throw new StorageRecordError(scopeId, new InputValidationError("Invalid feedback membership"));
 		}
-		return { annotationId, commit: reviewHash(row["commit_id"]), selection };
+		return { annotationId, commit: reviewHash(row["commit_id"]), selection, entryId };
 	}
 
 	reply(input: ReviewReply, key: string): ReplyReceipt {

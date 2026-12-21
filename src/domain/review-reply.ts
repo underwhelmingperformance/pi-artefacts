@@ -5,6 +5,7 @@ import type { AnnotationId, ReplyId, ReplyReceipt } from "../api/types.ts";
 import { decodeFeedbackSelection } from "./feedback.ts";
 import type { FeedbackSelection } from "./feedback.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
+import { referenceText } from "./retained-reference.ts";
 import { ReviewConflictError, reviewDigest, reviewHash, reviewPlainComment } from "./review-journal.ts";
 import { parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
@@ -14,17 +15,19 @@ export interface ReplyPage {
 	readonly next?: ReplyId;
 }
 
-export interface ReviewReply {
+interface ReplyDestination {
 	readonly selection: FeedbackSelection;
-	readonly operation: OperationKey;
+	readonly entryId: string;
 	readonly annotationId: AnnotationId;
+}
+
+export interface ReviewReply extends ReplyDestination {
+	readonly operation: OperationKey;
 	readonly text: string;
 }
 
-export interface ReplyThread {
-	readonly annotationId: AnnotationId;
+export interface ReplyThread extends ReplyDestination {
 	readonly commit: string;
-	readonly selection: FeedbackSelection;
 }
 
 interface PreparedReply {
@@ -41,13 +44,14 @@ interface StoredReply {
 
 export function decodeReviewReply(value: unknown): ReviewReply {
 	return validateInput(() => {
-		const fields = fixedDataFields(value, [["selection", "operation", "annotationId", "text"]]);
+		const fields = fixedDataFields(value, [["selection", "entryId", "operation", "annotationId", "text"]]);
 		const annotation = parseIdentifier("annotation", fields.get("annotationId"));
 		if (!annotation.ok) {
 			throw new InputValidationError("Invalid reply target");
 		}
 		return {
 			selection: decodeFeedbackSelection(fields.get("selection")),
+			entryId: referenceText(fields.get("entryId")),
 			operation: parseOperationKey(fields.get("operation")),
 			annotationId: annotation.value,
 			text: reviewPlainComment(fields.get("text")),
@@ -80,11 +84,12 @@ export function replyReceipt(
 
 export function prepareReviewReply(
 	thread: ReplyThread | undefined,
-	{ selection, annotationId, operation, text }: ReviewReply,
+	{ selection, entryId, annotationId, operation, text }: ReviewReply,
 	key: string,
 ): PreparedReply {
 	if (
 		!thread ||
+		thread.entryId !== entryId ||
 		thread.annotationId !== annotationId ||
 		!selection.annotationIds.includes(annotationId) ||
 		operation.sessionId !== selection.sessionId ||

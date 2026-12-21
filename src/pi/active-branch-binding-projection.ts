@@ -33,6 +33,7 @@ export interface PiBranchBindingProjection {
 	readonly sessionId: string;
 	readonly leafId: string | null;
 	readonly bindings: readonly PiProjectedBinding[];
+	readonly bindingAtEntry?: PiProjectedBinding;
 	/** Original source identities and destinations only; these are not current-session authority. */
 	readonly inheritedSources: readonly PiProjectedBinding[];
 }
@@ -104,7 +105,7 @@ export class PiActiveBranchBindingProjection {
 	project(
 		branch: PiRegistryBranch,
 		admission: LockScope,
-		selection?: BindingProjectionSelection,
+		selection?: BindingProjectionSelection & { readonly atEntryId?: string },
 	): Promise<PiBranchBindingProjection> {
 		const { sessionId, leafId } = branch;
 		const entries = branch.entries.map((entry) => ({
@@ -124,6 +125,7 @@ export class PiActiveBranchBindingProjection {
 				BindingReadCancelledError.check(scope.signal);
 				const earlier = new Set<string>();
 				const bindings = new Map<string, PiProjectedBinding>();
+				const historical: { bindingAtEntry?: PiProjectedBinding } = {};
 				const origins = new Set<BindingSnapshot["id"]>();
 				const generations = new Set<string>();
 				const drafts = new Set<string>();
@@ -210,6 +212,12 @@ export class PiActiveBranchBindingProjection {
 								throw new PiBindingProjectionError("duplicate");
 							}
 						}
+						if (selection?.atEntryId === entry.id) {
+							const selected = bindings.get(selection.bindingId);
+							if (selected?.reference.operation.sessionId === sessionId) {
+								historical.bindingAtEntry = selected;
+							}
+						}
 						earlier.add(entry.id);
 						parentId = entry.id;
 					},
@@ -222,6 +230,7 @@ export class PiActiveBranchBindingProjection {
 				const projection = structuredClone({
 					sessionId,
 					leafId,
+					...historical,
 					bindings: [...bindings.values()].filter((fact) => fact.reference.operation.sessionId === sessionId),
 					inheritedSources: [...bindings.values()].filter((fact) => fact.reference.operation.sessionId !== sessionId),
 				});

@@ -4,6 +4,7 @@ import type { BindingSnapshot } from "../api/types.ts";
 import { answerInput } from "../domain/answer-input.ts";
 import { exactReviewSelection } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftSelection } from "../domain/exact-review-draft.ts";
+import type { FeedbackSelection } from "../domain/feedback.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
 import { parseOperationKey } from "../domain/storage-model.ts";
 import type { PrivateReviewFormPresenter } from "../server/private-review-form.ts";
@@ -166,15 +167,7 @@ export class PiPrivateReview {
 		) {
 			throw new ReviewConflictError("authority");
 		}
-		const session = await this.#open(
-			root,
-			{
-				bindingId: destination.bindingId,
-				expectedBindingGeneration: destination.bindingGeneration,
-				ref: destination.ref,
-			},
-			admission,
-		);
+		const session = await this.#open(root, destination, admission);
 		return session.answer(key, checked);
 	}
 
@@ -192,7 +185,7 @@ export class PiPrivateReview {
 
 	async #open(
 		root: StoreRoot,
-		selection: ExactReviewDraftSelection,
+		selection: ExactReviewDraftSelection | FeedbackSelection,
 		admission: PiCommandOrigin,
 		isCurrentUi?: () => boolean,
 		lifetime?: Readonly<AbortSignal>,
@@ -200,15 +193,19 @@ export class PiPrivateReview {
 		const { origin, projector, requireOrigin } = admission;
 		const signal = lifetime === undefined ? admission.signal : AbortSignal.any([admission.signal, lifetime]);
 		requireOrigin();
-		const { bindingId, expectedBindingGeneration, ref } = selection;
-		const projection = await root.run((scope) => projector.project(origin, scope, { bindingId, signal }), signal);
+		const { bindingId, ref } = selection;
+		const answer = "leafId" in selection;
+		const expected = answer ? selection.bindingGeneration : selection.expectedBindingGeneration;
+		const query = { bindingId, signal, ...(answer ? { atEntryId: selection.leafId } : {}) };
+		const projection = await root.run((scope) => projector.project(origin, scope, query), signal);
 		requireOrigin();
-		const projected = projection.bindings.find((candidate) => candidate.binding.id === bindingId);
-		if (projected === undefined || projected.binding.artefactId !== ref.artefactId) {
+		const current = projection.bindings.find((candidate) => candidate.binding.id === bindingId);
+		const projected = answer ? projection.bindingAtEntry : current;
+		if (!current || !projected || projected.binding.artefactId !== ref.artefactId) {
 			throw new ReviewConflictError("authority");
 		}
-		const { binding } = projected;
-		if (binding.generation !== expectedBindingGeneration) {
+		const { binding } = current;
+		if (projected.binding.generation !== expected || projected.binding.draft?.id !== binding.draft?.id) {
 			throw new ReviewConflictError("binding");
 		}
 		const requireCurrent = (): void => {
@@ -227,10 +224,10 @@ export class PiPrivateReview {
 			root,
 			{
 				key,
-				generation: binding.generation,
+				generation: projected.binding.generation,
 				workspaceId: this.#host.workspaceId,
-				selectedVersion: binding.selectedVersion,
-				canSaveDrafts: canSelectPointDirectly(this.#host.ctx.sessionManager.getEntry(key.point.leafId)),
+				selectedVersion: projected.binding.selectedVersion,
+				canSaveDrafts: !answer && canSelectPointDirectly(this.#host.ctx.sessionManager.getEntry(key.point.leafId)),
 			},
 			{
 				signal,

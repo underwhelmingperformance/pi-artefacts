@@ -21,10 +21,10 @@ const selection = decodeFeedbackSelection({
 	annotationIds: [annotationId],
 });
 const commit = reviewDigest("submission");
-const thread = { commit, selection, annotationId };
+const thread = { commit, selection, annotationId, entryId: "delivery" };
 const other = reviewAnnotationId(reviewDigest("other"), operation.operationId);
 const text = "A reply";
-const input = { selection, annotationId, operation, text };
+const input = { selection, annotationId, operation, text, entryId: thread.entryId };
 const key = operationKeyDigest(operation);
 const previous = {
 	commit,
@@ -59,6 +59,7 @@ describe("review replies", () => {
 
 	it.each([
 		{ delivered: undefined, request: input },
+		{ delivered: { ...thread, entryId: "other" }, request: input },
 		{ delivered: { ...thread, annotationId: other }, request: { ...input, annotationId: other } },
 		{ delivered: { ...thread, annotationId: other }, request: input },
 		{ delivered: thread, request: { ...input, operation: { ...operation, sessionId: "other" } } },

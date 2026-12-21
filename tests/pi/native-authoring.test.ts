@@ -16,9 +16,10 @@ import type { DefaultTreeAdapterTypes } from "parse5";
 import type { ReadonlyDeep } from "type-fest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { newOperationId } from "../../src/api/identifiers.ts";
-import type { VersionRef } from "../../src/api/types.ts";
+import { newOperationId, parseIdentifier } from "../../src/api/identifiers.ts";
+import type { ReplyReceipt, VersionRef } from "../../src/api/types.ts";
 import { dataFields } from "../../src/domain/input-errors.ts";
+import { ReviewConflictError } from "../../src/domain/review-journal.ts";
 import { createStandaloneArtefacts } from "../../src/extension.ts";
 import { galleryCommand } from "../../src/pi/artefact-gallery-command.ts";
 import type { GalleryLaunchResult } from "../../src/pi/authoring-runtime.ts";
@@ -535,17 +536,39 @@ function viewerConfirmation(label: string) {
 	};
 }
 
+function replyOutcome(value: ReplyReceipt) {
+	return [{ isError: false, structuredContent: { schemaVersion: 1, ok: true, action: "answer", value } }];
+}
+
+function replyConflict(id: string) {
+	return [
+		{
+			isError: true,
+			structuredContent: {
+				schemaVersion: 1,
+				ok: false,
+				error: {
+					code: "conflict",
+					message: "Artefact operation conflicts with current state.",
+					retryable: false,
+					operationId: id,
+				},
+			},
+		},
+	];
+}
+
 describe("native Pi authoring", () => {
 	afterEach(closeNativePiFixtures);
 
-	it("records a Pi tool reply only on the shared comment and replays the same receipt", async () => {
+	it("records and retries replies before and after publication only on the receiving branch", async () => {
 		const { host, unsubscribe } = await fixture({
 			persistent: true,
 			composition: { nativeReview: { pointIo: nodePiSavedPointIo } },
 		});
 		const { session } = host.runtime;
 		session.sessionManager.appendMessage({ role: "user", content: "Review the tracker", timestamp: 1 });
-		const { binding, version } = await publishForInspection(host);
+		const { binding, version, client } = await publishForInspection(host);
 		const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref };
 		const openReview = () =>
 			nativeReviewCommands(host.active()).admit(session.extensionRunner.createCommandContext(), selection);
@@ -558,7 +581,9 @@ describe("native Pi authoring", () => {
 		assert.ok(annotationId);
 		const originalLeaf = session.sessionManager.getLeafId();
 		assert.ok(originalLeaf !== null);
-		const batchId = "batch_11111111-1111-4111-8111-111111111111";
+		const batch = parseIdentifier("batch", "batch_11111111-1111-4111-8111-111111111111");
+		assert.ok(batch.ok);
+		const batchId = batch.value;
 		await expect(
 			review.feedback({ action: "send", batchId, annotationIds: [annotationId], expectedRevision: 1 }, authority),
 		).resolves.toStrictEqual({ status: "sent" });
@@ -567,7 +592,7 @@ describe("native Pi authoring", () => {
 			action: "answer",
 			batchId,
 			annotationId,
-			text: "The heading now matches the title.",
+			text: "I will update the heading.",
 			operation_id: operationId,
 		};
 		const answer = (id: string, request = input) =>
@@ -584,38 +609,47 @@ describe("native Pi authoring", () => {
 				request,
 			);
 		const initial = await answer("answer-1");
-		expect(initial.map((item) => item.isError)).toStrictEqual([false]);
-		const repeated = await answer("answer-2");
+		const revised = await publishGalleryDispatch(client, binding, "Revised heading");
+		await expect(openReview()).rejects.toStrictEqual(new ReviewConflictError("binding"));
+		const update = { ...input, operation_id: newOperationId(), text: "The heading now matches the title." };
+		const followUp = await answer("answer-2", update);
+		const latest = await publishGalleryDispatch(client, revised.binding, "Revised title");
+		const repeated = await answer("retry-1");
+		const repeatedFollowUp = await answer("retry-2", update);
+		await client.checkout(
+			{ bindingId: binding.id, expectedBindingGeneration: latest.binding.generation, ref: version.ref },
+			{ operationId: newOperationId() },
+		);
+		const checkedOut = await answer("answer-checkout");
 		await session.navigateTree(originalLeaf);
 		const siblingId = newOperationId();
 		const sibling = await answer("answer-3", { ...input, operation_id: siblingId, text: "On another branch" });
-		expect(sibling).toStrictEqual([
-			{
-				isError: true,
-				structuredContent: {
-					schemaVersion: 1,
-					ok: false,
-					error: {
-						code: "conflict",
-						message: "Artefact operation conflicts with current state.",
-						retryable: false,
-						operationId: siblingId,
-					},
-				},
-			},
-		]);
+		const siblingRetry = await answer("retry-sibling", update);
+		expect({ checkedOut, sibling, siblingRetry }).toStrictEqual({
+			checkedOut: replyConflict(operationId),
+			sibling: replyConflict(siblingId),
+			siblingRetry: replyConflict(update.operation_id),
+		});
 		const reopened = await openReview();
 		const page = await reopened.replies(annotationId, undefined, 10, authority, () => {});
-		const replyId = page.items[0]?.replyId;
-		assert.ok(replyId);
-		const receipt = { replyId, bindingId: binding.id, batchId, annotationId, text: input.text, operationId };
-		const outcome = [
-			{ isError: false, structuredContent: { schemaVersion: 1, ok: true, action: "answer", value: receipt } },
-		];
-		expect({ initial, repeated, page }).toStrictEqual({
-			initial: outcome,
-			repeated: outcome,
-			page: { items: [receipt] },
+		const [last, first] = page.items;
+		assert.ok(first);
+		assert.ok(last);
+		const receipt = {
+			replyId: first.replyId,
+			bindingId: binding.id,
+			batchId,
+			annotationId,
+			text: input.text,
+			operationId,
+		};
+		const second = { ...receipt, replyId: last.replyId, operationId: update.operation_id, text: update.text };
+		expect({ initial, followUp, repeated, repeatedFollowUp, page }).toStrictEqual({
+			initial: replyOutcome(receipt),
+			followUp: replyOutcome(second),
+			repeated: replyOutcome(receipt),
+			repeatedFollowUp: replyOutcome(second),
+			page: { items: [second, receipt] },
 		});
 		unsubscribe();
 	});
@@ -664,7 +698,7 @@ describe("native Pi authoring", () => {
 		const recovery =
 			"If a draft or publication response is lost, inspect `bindings` and `operations` before repeating a mutation.";
 		const answering =
-			"Use `answer` with the batchId and annotationId from sent feedback and plain text. Reply on the receiving branch before publishing or checking out another version. Retry with the same operation_id and text before changing versions.";
+			"Use `answer` with the batchId and annotationId from sent feedback and plain text. Stay on the receiving branch. You can reply after publishing a revision. Retry with the same operation_id and text. Finish replies and retries before checkout.";
 		const hostGuidance = "Show file paths clearly when working with files";
 		session.setActiveToolsByName(["artefact"]);
 		const active = session.systemPrompt;

@@ -772,7 +772,13 @@ export class DocumentAnnotations {
 			};
 			validate();
 			return journal.reply(
-				{ operation, selection: record.selection, annotationId: input.annotationId, text: input.text },
+				{
+					operation,
+					selection: record.selection,
+					entryId: record.entryId,
+					annotationId: input.annotationId,
+					text: input.text,
+				},
 				validate,
 			);
 		});

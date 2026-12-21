@@ -189,6 +189,7 @@ function deliver(reviews: SqliteReviews, record: FeedbackRecord) {
 function replyInput(selection: FeedbackSelection, annotation: ReviewCommit): ReviewReply {
 	return {
 		selection,
+		entryId: "entry",
 		annotationId: annotation.operation.annotationId,
 		operation: { ...allocation.operation, operationId: newOperationId() },
 		text: "<b>Literal reply</b>\nSecond line",
@@ -262,6 +263,7 @@ describe("replies to sent comments", () => {
 		const privateComment = change(store.reviewHead(documents));
 		store.appendReview({ scopeId: documents, next: privateComment }, () => {});
 		for (const difference of [
+			{ entryId: "other" },
 			{ selection: { ...selection, leafId: "elsewhere" } },
 			{ selection: { ...selection, batchId: anotherBatch } },
 			{ selection: { ...selection, scopeId: draftScope } },
