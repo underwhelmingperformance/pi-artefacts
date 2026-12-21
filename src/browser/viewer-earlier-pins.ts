@@ -130,6 +130,7 @@ function earlierElements(comments: unknown, panel: unknown): EarlierElements | u
 export function createViewerEarlierPins(
 	pages: ViewerPinPages | undefined,
 	quoteControl: QuoteControl,
+	replyControl: (capability: string, row: EarlierComment) => DocumentFragment,
 	commentsElement: unknown,
 	panelElement: unknown,
 	requests: { readonly earlier: RequestEarlier; readonly original: RequestOriginal },
@@ -187,6 +188,9 @@ export function createViewerEarlierPins(
 				if (visible && row.kind === "pin" && row.point && pages) {
 					placements.push(pages.control(item, row.annotationId, row.point));
 				}
+				if (row.sent && input.capability) {
+					item.append(replyControl(input.capability, row));
+				}
 				const show = original?.control(row, admit);
 				if (show) {
 					item.append(show);
@@ -209,7 +213,7 @@ export function createViewerEarlierPins(
 				showRows();
 			}
 		}
-		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-original-pin]")) {
+		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-original-pin], [data-replies]")) {
 			control.disabled = display.disabled || placement?.picker.picking() === true;
 		}
 		for (const control of list.querySelectorAll<HTMLButtonElement>("[data-place-pin], [data-place-quote]")) {

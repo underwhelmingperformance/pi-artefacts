@@ -7,6 +7,7 @@ import { expect, test } from "@playwright/test";
 import type { Locator, Page, Request, Route } from "@playwright/test";
 import pMap from "p-map";
 
+import { exactReviewSelection } from "../../src/domain/exact-review-draft.ts";
 import {
 	closeReview,
 	isCommentAction,
@@ -15,7 +16,51 @@ import {
 	pairPreview,
 	publishLaterPreview,
 } from "./private-review-fixture.ts";
-import { addElementPin, holdFrameGeometry, launchPi, smoke } from "./private-review-form-fixture.ts";
+import { addElementPin, holdFrameGeometry, launchPi, smoke, submitComment } from "./private-review-form-fixture.ts";
+
+test("reads a reply to a sent question from the next version", smoke, async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-earlier-replies-"));
+	await using terminal = launchPi("regular", scratch.path, "earlier-pins");
+	const ready = await terminal.reply("ready");
+	assert.ok(typeof ready === "string");
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	const question = "Has the timetable changed?";
+	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(question);
+	await submitComment(page, page.getByRole("button", { name: "Add comment" }), question);
+	await page.getByText("Comments", { exact: true }).click();
+	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
+	await page.getByRole("button", { name: "Send selected" }).click();
+	await page.getByRole("button", { name: "Send", exact: true }).click();
+	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
+
+	const text = "Yes, the weekend times have changed.";
+	terminal.send({ answer: text, selection: exactReviewSelection(JSON.parse(ready)) });
+	expect(await terminal.reply("answered")).toBe(text);
+	await publishLaterPreview(terminal, 2);
+	const opened = page.waitForEvent("popup");
+	await page.getByRole("button", { name: "Open version 2" }).click();
+	const latest = await opened;
+	await latest.getByText("Comments", { exact: true }).click();
+	await pairPreview(latest, terminal);
+	const earlier = latest.locator("#earlier-pins");
+	await earlier.getByText("Earlier comments", { exact: true }).click();
+	const item = earlier.getByRole("listitem").filter({ hasText: question });
+	await expect(item).toContainText("Original version 1");
+	await expect(item).toContainText("Sent");
+	await expect(item.getByRole("button", { name: "View original" })).toBeVisible();
+	const replies = item.getByRole("button", { name: "Replies" });
+	await replies.press("Enter");
+	const thread = latest.getByRole("dialog", { name: "Replies from Pi" });
+	await expect(thread).toContainText("Original version 1");
+	await expect(thread.locator("blockquote")).toHaveText(question);
+	await expect(thread.getByRole("listitem")).toHaveText([text]);
+	await latest.keyboard.press("Escape");
+	await expect(replies).toBeFocused();
+	await closeReview(latest);
+	await terminal.quit();
+});
 
 function earlierPinPage(comment: string) {
 	return {

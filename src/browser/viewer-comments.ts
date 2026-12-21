@@ -656,6 +656,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	const earlierPins = createViewerEarlierPins(
 		pinPages,
 		quoteControl,
+		replies.control,
 		details,
 		document.querySelector("#rendition-panel"),
 		{

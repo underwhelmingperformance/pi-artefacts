@@ -5,8 +5,9 @@ import type { QuoteRange } from "../domain/review-text.ts";
 
 export const commentPageSize = 10;
 
-interface EarlierComment<Id extends string> {
-	readonly annotationId: Id;
+interface EarlierComment {
+	readonly annotationId: AnnotationId;
+	readonly sent?: true;
 	readonly comment: string;
 	readonly version: number;
 }
@@ -16,14 +17,14 @@ type EarlierQuoteMatch =
 	| { readonly kind: "ambiguous"; readonly count: number }
 	| { readonly kind: "unique" | "confirmed"; readonly range: QuoteRange & { readonly exact: string } };
 
-export type EarlierCommentSummary<Id extends string = AnnotationId> =
-	| EarlierPinSummary<Id>
-	| (EarlierComment<Id> & { readonly placement?: string } & (
+export type EarlierCommentSummary =
+	| EarlierPinSummary
+	| (EarlierComment & { readonly placement?: string } & (
 				| { readonly kind: "document" }
 				| { readonly kind: "quote"; readonly exact: string; readonly match: EarlierQuoteMatch }
 			));
 
-export type EarlierPinSummary<Id extends string = AnnotationId> = EarlierComment<Id> & { readonly kind: "pin" } & (
+export type EarlierPinSummary = EarlierComment & { readonly kind: "pin" } & (
 		| {
 				readonly point?: ElementPinPoint;
 				readonly candidates?: never;

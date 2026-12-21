@@ -50,7 +50,7 @@ import { viewerCommentBodyLimit, viewerCommentInput } from "./viewer-comment-inp
 
 interface ViewerAnnotationSession {
 	readonly replies: (
-		annotationId: AnnotationId,
+		source: AnnotationId | EarlierAnnotation,
 		before: ReplyId | undefined,
 		limit: number,
 		authority: DraftRequestAuthority,
@@ -453,6 +453,7 @@ class PairedViewerComments {
 		string,
 		{ readonly item: EarlierAnnotation; readonly matches: AmbiguousQuote | undefined }
 	>();
+	#earlierThreads: readonly EarlierAnnotation[] = [];
 	#original: OriginalPreview | undefined;
 	#earlierContinuation: { readonly view: string; readonly token: string; readonly cursor: string } | undefined;
 	#admission: ViewerCommentAdmission | undefined;
@@ -629,6 +630,7 @@ class PairedViewerComments {
 					return;
 				}
 				this.#earlierContinuation = undefined;
+				this.#earlierThreads = [];
 				this.#placements.clear();
 				this.#original = undefined;
 				confirmed.pairing = new AbortController();
@@ -1075,6 +1077,7 @@ class PairedViewerComments {
 		this.#previous = undefined;
 		this.#retired = [];
 		this.#earlierContinuation = undefined;
+		this.#earlierThreads = [];
 		this.#placements.clear();
 		this.#original = undefined;
 		// Another pairing cannot be confirmed until the former pairing's active and queued requests drain.
@@ -1202,7 +1205,7 @@ class PairedViewerComments {
 
 	#earlierSummary(pin: EarlierAnnotation, offer: boolean, quotes: QuoteMatcher): EarlierCommentSummary {
 		const { annotationId, comment, version, match } = pin;
-		const row = { annotationId, comment, version };
+		const row = { annotationId, comment, version, ...(pin.sentBatchId ? { sent: true as const } : {}) };
 		if (match.kind === "document" || match.kind === "quote") {
 			const original = (matches?: AmbiguousQuote) => (offer ? { placement: this.#offerPlacement(pin, matches) } : {});
 			if (match.kind === "document") {
@@ -1347,10 +1350,17 @@ class PairedViewerComments {
 					const pins = items.map((pin) =>
 						this.#earlierSummary(pin, canPlace || session.originalAnnotation !== undefined, quotes),
 					);
-					delivery = exchange.respond(
-						jsonReply(200, { kind: "earlier", pins, ...(token === undefined ? {} : { cursor: token }) }),
-						authority.signal,
-					);
+					delivery = exchange
+						.respond(
+							jsonReply(200, { kind: "earlier", pins, ...(token === undefined ? {} : { cursor: token }) }),
+							authority.signal,
+						)
+						.then((delivered) => {
+							if (delivered && !authority.signal.aborted) {
+								this.#earlierThreads = items.filter((item) => item.sentBatchId !== undefined);
+							}
+							return delivered;
+						});
 				},
 			);
 		} catch (error) {
@@ -1491,6 +1501,7 @@ class PairedViewerComments {
 		input: Extract<Input, { readonly action: "replies" }>,
 		batchId: BatchId,
 		authority: DraftRequestAuthority,
+		earlier?: EarlierAnnotation,
 	): Promise<void> {
 		let delivery: Promise<boolean> | undefined = undefined;
 		const { annotationId, before } = input;
@@ -1512,7 +1523,7 @@ class PairedViewerComments {
 			delivery = exchange.respond(reply, authority.signal);
 		};
 		try {
-			await session.replies(annotationId, before, commentPageSize, authority, present);
+			await session.replies(earlier ?? annotationId, before, commentPageSize, authority, present);
 		} catch (error) {
 			if (delivery === undefined) {
 				if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
@@ -1550,11 +1561,13 @@ class PairedViewerComments {
 
 		if (input.action === "replies") {
 			const feedback = page.annotations.get(input.annotationId);
-			if (feedback?.status !== "sent") {
+			const earlier = this.#earlierThreads.find((item) => item.annotationId === input.annotationId);
+			const batchId = earlier?.sentBatchId ?? (feedback?.status === "sent" ? feedback.batchId : undefined);
+			if (!batchId) {
 				await exchange.respond(stale, authority.signal);
 				return;
 			}
-			await this.#replies(exchange, session, input, feedback.batchId, authority);
+			await this.#replies(exchange, session, input, batchId, authority, earlier);
 			return;
 		}
 

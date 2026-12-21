@@ -83,6 +83,7 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 </dialog>
 <dialog id="comment-replies" aria-labelledby="reply-heading" aria-describedby="reply-status">
 <h2 id="reply-heading">Replies from Pi</h2>
+<p id="reply-version" hidden></p>
 <blockquote dir="auto" tabindex="0"></blockquote>
 <p id="reply-status" role="status" tabindex="-1"></p>
 <ol aria-label="Pi replies" tabindex="0" hidden></ol>

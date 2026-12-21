@@ -301,8 +301,16 @@ function applyPlacement(state: EarlierState, event: PlacementEvent, context: Ear
 		return { state: idle({ kind: "paged", status, batch: { ...batch, pins } }) };
 	}
 	if (event.kind === "placement" && result.kind === "placed") {
-		const { kind, annotationId, version, comment } = event.pin;
-		const updated = { kind, annotationId, version, comment, placement: result.placement, point: result.point };
+		const { kind, annotationId, version, comment, sent } = event.pin;
+		const updated = {
+			kind,
+			annotationId,
+			version,
+			comment,
+			...(sent ? { sent } : {}),
+			placement: result.placement,
+			point: result.point,
+		};
 		return replace(updated, "Pin placed on this version.");
 	}
 	if (event.kind === "quote-placement" && result.kind === "placed-quote") {

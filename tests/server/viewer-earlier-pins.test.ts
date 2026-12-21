@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 
 import { describe, expect, it } from "vitest";
 
+import { parseIdentifier } from "../../src/api/identifiers.ts";
 import {
 	decodeEarlierCapability,
 	decodeEarlierResult,
@@ -30,6 +31,12 @@ function capabilityToken(character: string) {
 	return token;
 }
 
+function annotationId(value: string) {
+	const id = parseIdentifier("annotation", value);
+	assert.ok(id.ok);
+	return id.value;
+}
+
 const capability = capabilityToken("a");
 const replacement = capabilityToken("b");
 const firstView = "1".repeat(64);
@@ -37,14 +44,14 @@ const nextView = "2".repeat(64);
 const cursor = "3".repeat(64);
 const pin = {
 	kind: "pin" as const,
-	annotationId: "annotation_189cabd2-baf7-43c7-bc26-70b9a129b814",
+	annotationId: annotationId("annotation_189cabd2-baf7-43c7-bc26-70b9a129b814"),
 	version: 2,
 	comment: "<em>Plain text</em>",
 };
 const placement = "4".repeat(64);
 const target = { nodeId: "5".repeat(64), position: { x: 0, y: 1 } };
-const offered = { ...pin, placement, candidates: [target.nodeId], position: target.position };
-const other = { ...pin, annotationId: "annotation_189cabd2-baf7-43c7-bc26-70b9a129b815" };
+const offered = { ...pin, sent: true as const, placement, candidates: [target.nodeId], position: target.position };
+const other = { ...pin, annotationId: annotationId("annotation_189cabd2-baf7-43c7-bc26-70b9a129b815") };
 const placed = { kind: "placed" as const, placement: "6".repeat(64), point: target };
 const restart = "Could not read checked history. Start again with Newest earlier comments.";
 const reading = "Reading earlier comments…";
@@ -129,7 +136,7 @@ describe(transitionEarlier, () => {
 			undefined,
 			undefined,
 			{
-				pins: [{ ...pin, point: target, placement: placed.placement }, other],
+				pins: [{ ...pin, sent: true, point: target, placement: placed.placement }, other],
 				status: "Pin placed on this version.",
 				more: true,
 				disabled: false,
@@ -478,11 +485,12 @@ describe(decodeEarlierResult, () => {
 		{ kind: "unique", range },
 		{ kind: "confirmed", range: { ...range, exact: "New text" } },
 	])("keeps earlier document comments and a $kind passage on the same page", (match) => {
-		const pins = [document, { ...quote, placement: placed.placement, match }];
+		const pins = [document, { ...quote, placement: placed.placement, match, sent: true }];
 		expect(decodeEarlierResult({ kind: "earlier", pins, cursor }, 4)).toStrictEqual({ kind: "page", pins, cursor });
 	});
 
 	it.each([
+		{ ...pin, sent: "sent" },
 		{ ...pin, kind: undefined },
 		{ ...pin, kind: "unknown" },
 		{ ...pin, exact },

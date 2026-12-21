@@ -354,7 +354,7 @@ export class ExactReviewSession {
 	}
 
 	async replies(
-		annotationId: AnnotationId,
+		source: AnnotationId | EarlierAnnotation,
 		before: ReplyId | undefined,
 		limit: number,
 		access: DraftRequestAuthority,
@@ -363,8 +363,7 @@ export class ExactReviewSession {
 		const annotations = this.#selectedAnnotations();
 		const signal = AbortSignal.any([this.signal, access.signal]);
 		const page = await this.#root.run(
-			(scope) =>
-				annotations.replies(annotationId, before, limit, this.#annotationAuthority(scope, signal, access), present),
+			(scope) => annotations.replies(source, before, limit, this.#annotationAuthority(scope, signal, access), present),
 			signal,
 		);
 		this.requireDelivery(access);

@@ -200,6 +200,7 @@ type EarlierMatch =
 
 export interface EarlierAnnotation extends Omit<PinPlacement, "match"> {
 	readonly match: EarlierMatch;
+	readonly sentBatchId?: BatchId;
 	readonly comment: string;
 	readonly version: number;
 }
@@ -661,7 +662,7 @@ export class DocumentAnnotations {
 		);
 		const found = [
 			...comments,
-			...records.map(({ id: commitId, value: { submitted } }): EarlierSource => {
+			...records.map(({ id: commitId, value: { submitted }, feedback }): EarlierSource => {
 				const { anchor, annotation } = submitted;
 				const summary = {
 					annotationId: annotation.id,
@@ -669,6 +670,7 @@ export class DocumentAnnotations {
 					bindingGeneration: this.#selection.generation,
 					comment: annotation.userComment,
 					version: ref.version,
+					...(feedback?.entryId === undefined ? {} : { sentBatchId: feedback.batchId }),
 				};
 				switch (anchor.kind) {
 					case "document": {
@@ -785,32 +787,53 @@ export class DocumentAnnotations {
 	}
 
 	replies(
-		id: AnnotationId,
+		source: AnnotationId | EarlierAnnotation,
 		before: ReplyId | undefined,
 		limit: number,
 		authority: AnnotationBindingAuthority,
 		present: (page: ReplyPage) => undefined,
 	): Promise<ReplyPage> {
-		return this.#withFeedback(authority, async (journal) => {
-			const page = await journal.replies(id, before, limit);
-			authority.requireCurrent();
-			present(page);
-			return page;
-		});
+		const { id, ref } = this.#replyTarget(source);
+		return this.#withFeedback(
+			authority,
+			async (journal) => {
+				const page = await journal.replies(id, before, limit);
+				authority.requireCurrent();
+				present(page);
+				return page;
+			},
+			ref,
+		);
+	}
+
+	#replyTarget(source: AnnotationId | EarlierAnnotation) {
+		const { ref } = this.#selection.key;
+		if (typeof source === "string") {
+			return { id: source, ref };
+		}
+		const { annotation } = this.#issuedAnnotation(source);
+		if (!annotation.sentBatchId) {
+			throw new ReviewConflictError("authority");
+		}
+		return { id: annotation.annotationId, ref: { artefactId: ref.artefactId, version: annotation.version } };
 	}
 
 	async #withFeedback<Value extends object>(
 		{ requireCurrent, useBinding }: AnnotationBindingAuthority,
 		use: (journal: FeedbackJournal) => Promise<Value>,
+		ref = this.#selection.key.ref,
 	): Promise<Value> {
 		requireCurrent();
 		let result: Value | undefined = undefined;
 		await useBinding(async (bindingScope) => {
-			result = await this.#journals.withFeedback(this.#owner, bindingScope, (journal, journalScope) =>
+			result = await this.#journals.withFeedback(this.#ownerFor(ref), bindingScope, (journal, journalScope) =>
 				this.#retained.run(
 					journalScope,
 					async (_fence, fenceScope) => {
 						await checkedPublishedReference(this.#root, this.#selection.key.ref, fenceScope);
+						if (!sameReference(ref, this.#selection.key.ref)) {
+							await checkedPublishedReference(this.#root, ref, fenceScope);
+						}
 						requireCurrent();
 						return use(journal);
 					},

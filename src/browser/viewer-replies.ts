@@ -18,6 +18,7 @@ interface ReplyHost {
 
 export function createViewerReplies(host: ReplyHost) {
 	const dialog = element("#comment-replies", HTMLDialogElement);
+	const version = element("#reply-version", HTMLElement);
 	const original = element("#comment-replies blockquote", HTMLElement);
 	const status = element("#reply-status", HTMLElement);
 	const list = element("#comment-replies ol", HTMLOListElement);
@@ -99,7 +100,11 @@ export function createViewerReplies(host: ReplyHost) {
 		get active() {
 			return dialog.open;
 		},
-		control(capability: string, row: ViewerCommentRow) {
+		control(
+			this: void,
+			capability: string,
+			row: Pick<ViewerCommentRow, "annotationId" | "comment"> & { readonly version?: number },
+		) {
 			const sent = document.createElement("span");
 			sent.className = "feedback-status";
 			sent.textContent = "Sent";
@@ -114,6 +119,8 @@ export function createViewerReplies(host: ReplyHost) {
 					return;
 				}
 				thread = { kind: "open", request: { action: "replies", capability, annotationId: row.annotationId } };
+				version.hidden = row.version === undefined;
+				version.textContent = row.version === undefined ? "" : `Original version ${row.version}`;
 				original.textContent = row.comment;
 				dialog.showModal();
 				load();

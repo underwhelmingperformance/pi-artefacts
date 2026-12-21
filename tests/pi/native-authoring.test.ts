@@ -613,7 +613,23 @@ describe("native Pi authoring", () => {
 		await expect(openReview()).rejects.toStrictEqual(new ReviewConflictError("binding"));
 		const update = { ...input, operation_id: newOperationId(), text: "The heading now matches the title." };
 		const followUp = await answer("answer-2", update);
+		const nextReview = await nativeReviewCommands(host.active()).admit(session.extensionRunner.createCommandContext(), {
+			bindingId: revised.binding.id,
+			expectedBindingGeneration: revised.binding.generation,
+			ref: revised.version.ref,
+		});
+		await nextReview.documentAnnotations({}, authority);
+		const { items } = await nextReview.earlierAnnotations({}, authority, new Map(), () => {});
+		const [original] = items;
+		assert.ok(original);
+		const history = await nextReview.replies(original, undefined, 10, authority, () => {});
+		await expect(nextReview.replies({ ...original }, undefined, 10, authority, () => {})).rejects.toStrictEqual(
+			new ReviewConflictError("authority"),
+		);
 		const latest = await publishGalleryDispatch(client, revised.binding, "Revised title");
+		await expect(nextReview.replies(original, undefined, 10, authority, () => {})).rejects.toStrictEqual(
+			new AuthoringAdmissionError("stale_runtime"),
+		);
 		const repeated = await answer("retry-1");
 		const repeatedFollowUp = await answer("retry-2", update);
 		await client.checkout(
@@ -625,11 +641,7 @@ describe("native Pi authoring", () => {
 		const siblingId = newOperationId();
 		const sibling = await answer("answer-3", { ...input, operation_id: siblingId, text: "On another branch" });
 		const siblingRetry = await answer("retry-sibling", update);
-		expect({ checkedOut, sibling, siblingRetry }).toStrictEqual({
-			checkedOut: replyConflict(operationId),
-			sibling: replyConflict(siblingId),
-			siblingRetry: replyConflict(update.operation_id),
-		});
+
 		const reopened = await openReview();
 		const page = await reopened.replies(annotationId, undefined, 10, authority, () => {});
 		const [last, first] = page.items;
@@ -644,11 +656,25 @@ describe("native Pi authoring", () => {
 			operationId,
 		};
 		const second = { ...receipt, replyId: last.replyId, operationId: update.operation_id, text: update.text };
-		expect({ initial, followUp, repeated, repeatedFollowUp, page }).toStrictEqual({
+		expect({
+			initial,
+			followUp,
+			repeated,
+			repeatedFollowUp,
+			checkedOut,
+			sibling,
+			siblingRetry,
+			history,
+			page,
+		}).toStrictEqual({
 			initial: replyOutcome(receipt),
 			followUp: replyOutcome(second),
 			repeated: replyOutcome(receipt),
 			repeatedFollowUp: replyOutcome(second),
+			checkedOut: replyConflict(operationId),
+			sibling: replyConflict(siblingId),
+			siblingRetry: replyConflict(update.operation_id),
+			history: { items: [second, receipt] },
 			page: { items: [second, receipt] },
 		});
 		unsubscribe();

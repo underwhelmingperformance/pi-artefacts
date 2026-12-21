@@ -11,8 +11,8 @@ type AcceptPoint = (point: ElementPinPoint) => boolean;
 declare const checkedCapability: unique symbol;
 export type EarlierCapability = string & { readonly [checkedCapability]: true };
 
-export type EarlierComment = EarlierCommentSummary<string>;
-export type EarlierPin = EarlierPinSummary<string>;
+export type EarlierComment = EarlierCommentSummary;
+export type EarlierPin = EarlierPinSummary;
 
 export type EarlierQuote = Extract<EarlierComment, { readonly kind: "quote" }>;
 export type EarlierAuthorityLoss = "binding-changed" | "unavailable";
@@ -145,10 +145,11 @@ function decodeRow(value: unknown, openingVersion: number, accept?: AcceptPoint)
 	if (!record(value)) {
 		return undefined;
 	}
-	const { kind, annotationId, version, comment, placement, exact } = value;
+	const { kind, annotationId, version, comment, placement, exact, sent } = value;
 	const id = parseIdentifier("annotation", annotationId);
 	if (
 		!id.ok ||
+		(sent !== undefined && sent !== true) ||
 		typeof version !== "number" ||
 		!Number.isSafeInteger(version) ||
 		version < 1 ||
@@ -161,8 +162,14 @@ function decodeRow(value: unknown, openingVersion: number, accept?: AcceptPoint)
 	) {
 		return undefined;
 	}
-	const summary = { annotationId: id.value, version, comment, ...(placement === undefined ? {} : { placement }) };
-	const fields = Object.keys(value).length - (placement === undefined ? 0 : 1);
+	const summary = {
+		annotationId: id.value,
+		version,
+		comment,
+		...(placement === undefined ? {} : { placement }),
+		...(sent ? { sent: true as const } : {}),
+	};
+	const fields = Object.keys(value).length - (placement === undefined ? 0 : 1) - (sent ? 1 : 0);
 	if (kind === "document" && fields === 4) {
 		return { ...summary, kind };
 	}

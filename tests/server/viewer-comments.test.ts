@@ -667,6 +667,56 @@ describe("viewer feedback", () => {
 		}
 	});
 
+	it("reads the original sent thread only while its earlier page is delivered", async () => {
+		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
+		const row = { kind: "document", version: 1, annotationId: delivered, comment: "Question" } as const;
+		const prior = {
+			version: row.version,
+			annotationId: row.annotationId,
+			comment: row.comment,
+			match: { kind: row.kind },
+			resolvedAgainst: { artefactId: binding.artefactId, version: 2 },
+			bindingGeneration: binding.generation,
+			sentBatchId: sent.batchId,
+		} as const;
+		let items = [prior];
+		const review = fixture(deliver, undefined, [], {}, (_input, authority, _targets, present) => {
+			authority.requireCurrent();
+			const page = { items };
+			present(page);
+			return Promise.resolve(page);
+		});
+		try {
+			await review.start();
+			assert.strictEqual(await review.confirm(), true);
+			await review.post({ action: "pair", ticket });
+			const earlier = { action: "earlier", capability, view: "1".repeat(64) };
+			review.replies.mockImplementation(replyPage({ items: [receipt] }));
+			deliver.mockResolvedValueOnce(false);
+			await review.post(earlier);
+			const lost = await review.post(thread);
+			const shown = await review.post(earlier);
+			const result = await review.post(thread);
+			items = [];
+			await review.post(earlier);
+			expect({
+				lost,
+				shown,
+				result,
+				replaced: await review.post(thread),
+				requests: review.replies.mock.calls.map(([source]) => source),
+			}).toStrictEqual({
+				lost: stale,
+				shown: { kind: "earlier", pins: [{ ...row, sent: true }] },
+				result: { kind: "replies", comments: [receipt.text] },
+				replaced: stale,
+				requests: [prior],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
 	it("changes the readable threads only when a new comment page reaches the viewer", async () => {
 		const deliver = vi.fn<Delivery>(() => Promise.resolve(true));
 		const review = feedbackReview(deliver);
