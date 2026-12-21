@@ -72,6 +72,7 @@ const renditionChecks = {
 	],
 	packed: false,
 };
+const staticChecks = { ...renditionChecks, browser: [managedExport, ...renditionChecks.browser] };
 const recoveryTests = [
 	"tests/pi/authoring-runtime-recovery-cancellation.test.ts",
 	"tests/pi/authoring-runtime-recovery-pages.test.ts",
@@ -485,10 +486,19 @@ describe("staged checks", () => {
 			diff: "M\0tests/browser/private-review-terminal.ts\0",
 			expected: { tests: [], browser: [...reviewSpecs, following], packed: false },
 		},
-		...["inline-style", "png", "rendition-targets", "static-html", "static-html-types"].map((module) => ({
+		...(
+			[
+				["inline-style", renditionChecks],
+				["png", renditionChecks],
+				["rendition-targets", renditionChecks],
+				["static-html", staticChecks],
+				["static-html-types", renditionChecks],
+				["static-presentation", staticChecks],
+			] as const
+		).map(([module, expected]) => ({
 			change: `the ${module} rendition module`,
 			diff: `M\0src/export/${module}.ts\0`,
-			expected: renditionChecks,
+			expected,
 		})),
 		{
 			change: "a chart in the rendition and private review",
@@ -499,7 +509,7 @@ describe("staged checks", () => {
 				"M\0tests/export/rendition-targets.test.ts\0",
 				"M\0tests/export/static-html.test.ts\0",
 			].join(""),
-			expected: { ...renditionChecks, browser: [...renditionChecks.browser, following] },
+			expected: { ...staticChecks, browser: [...staticChecks.browser, following] },
 		},
 		{
 			change: "an unknown export",

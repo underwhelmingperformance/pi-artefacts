@@ -835,7 +835,10 @@ describe(startInertPreview, () => {
 				"Content-Security-Policy":
 					"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:41000; sandbox;",
 			},
-			body: expected.html,
+			body: expected.html.replace(
+				"<style>",
+				"<style>:where(pre,table){overflow:auto}:where(table:not([hidden])){display:block}",
+			),
 		});
 		expect(sockets.request(0, preview.url).body).toContain("Limited source-derived preview");
 		for (const change of [

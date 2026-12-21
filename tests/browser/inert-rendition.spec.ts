@@ -76,9 +76,12 @@ ${Array.from({ length: 120 }, (_, line) => `<p>Reading row ${line}</p>`).join("\
 				const frame = frameElement.contentFrame();
 				await expect(frame.getByRole("heading", { name: "Ordinary report" })).toBeVisible();
 				await expect(frame.getByText("semantic content", { exact: true })).toBeVisible();
-				await expect(frame.locator("script, link, a, form, input, button, iframe, [onclick]")).toHaveCount(0);
+				await expect(frame.locator("script, link, a[href], form, input, button, iframe, [onclick]")).toHaveCount(0);
 				await frame.getByRole("heading", { name: "Ordinary report" }).click();
-				await frame.getByText("Read more", { exact: true }).click();
+				const anchor = frame.locator("a");
+				await expect(anchor).toHaveText("Read more");
+				expect(await anchor.evaluate((node) => node.getAttributeNames())).toStrictEqual([]);
+				await anchor.click();
 				await expect(page).toHaveURL(preview.url);
 				await expect(page).toHaveTitle("Published source · Version 1");
 				expect(context.pages()).toHaveLength(1);

@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { parseIdentifier } from "../../src/api/identifiers.ts";
 import type { ReadSnapshot } from "../../src/api/types.ts";
 import { StaticHtmlError, transformReviewRendition, transformStaticHtml } from "../../src/export/static-html.ts";
+import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
 
 const png = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
@@ -55,7 +56,7 @@ function elements(html: string): DefaultTreeAdapterTypes.Element[] {
 			result.push(node);
 		}
 		if ("childNodes" in node) {
-			pending.push(...node.childNodes);
+			pending.push(...node.childNodes.toReversed());
 		}
 	}
 	return result;
@@ -69,6 +70,52 @@ function text(node: ReadonlyDeep<DefaultTreeAdapterTypes.Node>): string {
 }
 
 describe("source-derived static HTML", () => {
+	it("reports scripts omitted from event handlers", async () => {
+		const result = await transformStaticHtml(snapshot('<body onload="start()"><main>Loading…</main></body>'));
+		expect(result.warnings).toStrictEqual(["Authored scripts and library-generated output are omitted."]);
+		expect(result.html).not.toContain("start()");
+	});
+
+	it("identifies a plain copy by title and version without warnings or internal identifiers", async () => {
+		const input = snapshot("<p>Clear skies today.</p>");
+		const result = await transformStaticHtml(input);
+		const nodes = elements(result.html);
+		expect({
+			warnings: result.warnings,
+			content: nodes.filter((node) => ["header", "article"].includes(node.tagName)).map((node) => text(node)),
+			disclosures: nodes.filter((node) => node.tagName === "details"),
+			identifiers: [input.version.ref.artefactId, input.version.sha256, input.version.libraryBundleId].filter((value) =>
+				result.html.includes(value),
+			),
+		}).toStrictEqual({
+			warnings: [],
+			content: ["Quarterly report · Version 1 · Static copy", "Clear skies today."],
+			disclosures: [],
+			identifiers: [],
+		});
+	});
+
+	it("preserves the initial state of each disclosure", async () => {
+		const result = await transformStaticHtml(
+			snapshot("<details><summary>First</summary>Closed</details><details open><summary>Next</summary>Open</details>"),
+		);
+		expect({
+			warnings: result.warnings,
+			sections: elements(result.html)
+				.filter((node) => node.tagName === "details")
+				.map((node) => ({
+					open: node.attrs.some(({ name }) => name === "open"),
+					content: text(node),
+				})),
+		}).toStrictEqual({
+			warnings: [],
+			sections: [
+				{ open: false, content: "FirstClosed" },
+				{ open: true, content: "NextOpen" },
+			],
+		});
+	});
+
 	it("preserves native meters without event handlers or form links", async () => {
 		const input =
 			snapshot(`<meter id="q2" aria-label="Q2 volume" form="report" onclick="alert(1)" min="-2" max="10" value="7.5"
@@ -83,6 +130,7 @@ describe("source-derived static HTML", () => {
 		).toStrictEqual([
 			{
 				attributes: {
+					id: "q2",
 					"aria-label": "Q2 volume",
 					min: "-2",
 					max: "10",
@@ -109,8 +157,7 @@ describe("source-derived static HTML", () => {
 		expect(
 			nodes
 				.filter((node) => ["h1", "li", "caption", "th", "td", "code"].includes(node.tagName))
-				.map((node) => [node.tagName, text(node)])
-				.toReversed(),
+				.map((node) => [node.tagName, text(node)]),
 		).toStrictEqual([
 			["h1", "Sales & growth"],
 			["li", "North"],
@@ -133,13 +180,11 @@ describe("source-derived static HTML", () => {
 			html: undefined,
 			bytes: undefined,
 			source: { ref: input.version.ref, sha256: input.version.sha256, libraryBundleId: input.version.libraryBundleId },
-			warnings: [
-				"Source-derived static document: authored scripts are not run; generated visuals and original layout may be absent.",
-			],
+			warnings: [],
 		});
 		expect({
 			bytes: result.bytes,
-			hasVersion: text(parse(result.html)).includes(`${input.version.ref.artefactId} · version 1`),
+			hasVersion: text(parse(result.html)).includes("Quarterly report · Version 1"),
 		}).toStrictEqual({ bytes: Buffer.byteLength(result.html), hasVersion: true });
 	});
 
@@ -156,10 +201,8 @@ describe("source-derived static HTML", () => {
 		expect(
 			nodes
 				.filter((node) => ["h2", "caption", "th", "td"].includes(node.tagName))
-				.map((node) => [node.tagName, text(node)])
-				.toReversed(),
+				.map((node) => [node.tagName, text(node)]),
 		).toStrictEqual([
-			["h2", "Static artefact export"],
 			["h2", "Sales summary"],
 			["caption", "Units"],
 			["th", "North"],
@@ -200,9 +243,7 @@ describe("source-derived static HTML", () => {
 		expect(
 			[list, ...list.childNodes.filter((node) => defaultTreeAdapter.isElementNode(node))].map((node) => node.attrs),
 		).toStrictEqual(attrs);
-		expect(result.warnings).toStrictEqual([
-			"Source-derived static document: authored scripts are not run; generated visuals and original layout may be absent.",
-		]);
+		expect(result.warnings).toStrictEqual([]);
 	});
 
 	it.each(["0", "-3", "0004", "-2147483648", "2147483647"])(
@@ -213,7 +254,7 @@ describe("source-derived static HTML", () => {
 			expect(
 				[list, ...list.childNodes.filter((node) => defaultTreeAdapter.isElementNode(node))].map((node) => node.attrs),
 			).toStrictEqual([[{ name: "start", value }], [{ name: "value", value }]]);
-			expect(result.warnings).toHaveLength(1);
+			expect(result.warnings).toStrictEqual([]);
 		},
 	);
 
@@ -227,10 +268,7 @@ describe("source-derived static HTML", () => {
 					.map((node) => node.attrs),
 			).toStrictEqual([[], []]);
 			const warning = "Ordered-list numbering attributes outside the supported integer subset are omitted.";
-			expect(result.warnings).toStrictEqual([
-				"Source-derived static document: authored scripts are not run; generated visuals and original layout may be absent.",
-				warning,
-			]);
+			expect(result.warnings).toStrictEqual([warning]);
 			expect(text(parse(result.html))).toContain(warning);
 		},
 	);
@@ -240,7 +278,7 @@ describe("source-derived static HTML", () => {
 		expect(elements(result.html).find((node) => node.tagName === "ol")?.attrs).toStrictEqual([
 			{ name: "reversed", value: "" },
 		]);
-		expect(result.warnings).toHaveLength(1);
+		expect(result.warnings).toStrictEqual([]);
 	});
 
 	it("keeps fallback content and visibly explains missing generated visuals and unsupported styling", async () => {
@@ -248,24 +286,182 @@ describe("source-derived static HTML", () => {
 			snapshot(`<link rel="stylesheet" href="report.css">
 			<style>p { font-family: Report; }</style><script>const report = 42;</script>
 			<canvas><p>Sales: 42 units</p></canvas><pre class="mermaid">graph TD; A --> B</pre>
-			<svg><title>Process diagram</title></svg><p style="color: blue; display: grid">Summary</p>`),
+			<svg><title>Process diagram</title></svg><p style="color: blue; background: url(remote.png)">Summary</p>`),
 		);
 		const content = text(parse(result.html));
 		expect(content).toContain("Sales: 42 units");
-		expect(content).toContain("Canvas visual omitted; authored fallback follows.");
-		expect(content).toContain("SVG visual omitted.");
+		expect(content).toContain("Canvas visual omitted.");
+		expect(content).toContain("Process diagram");
 		expect(content).toContain("graph TD; A --> B");
 		for (const warning of result.warnings) {
 			expect(content).toContain(warning);
 		}
 		expect(result.warnings).toStrictEqual([
-			"Source-derived static document: authored scripts are not run; generated visuals and original layout may be absent.",
-			"Stylesheets and fonts are omitted; only supported inline styles and export-owned styles are retained.",
+			"Some stylesheet rules could not be included. The layout may differ.",
 			"Authored scripts and library-generated output are omitted.",
-			"Canvas visuals are omitted; available authored fallback is retained.",
-			"SVG and MathML visuals are omitted.",
+			"Canvas visuals are omitted.",
 			"Unsupported inline style declarations are omitted.",
 		]);
+	});
+
+	it("preserves the language of the document and the text alternative for an omitted canvas", async () => {
+		const result = await transformStaticHtml(
+			snapshot('<html lang="fr"><body><canvas aria-label="La moitié des ventes"></canvas></body></html>'),
+		);
+		const content = elements(result.html).find((node) => node.attrs.some((attr) => attr.value === "fr"))!;
+		expect({ attributes: content.attrs, text: text(content) }).toStrictEqual({
+			attributes: [{ name: "lang", value: "fr" }],
+			text: "Canvas visual omitted. La moitié des ventes",
+		});
+	});
+
+	it("takes the page title and the export label from the same version before decoding images", async () => {
+		const initial = snapshot('<img src="pixel.png" alt="">', { "pixel.png": png });
+		const version = { ...initial.version };
+		const exporting = transformStaticHtml({ ...initial, version });
+		version.title = "Another report";
+		const result = await exporting;
+		expect(
+			elements(result.html)
+				.filter((node) => ["title", "header"].includes(node.tagName))
+				.map((node) => text(node)),
+		).toStrictEqual(["Quarterly report", "Quarterly report · Version 1 · Static copy"]);
+	});
+
+	it("omits an empty canvas without promising a text alternative", async () => {
+		const result = await transformStaticHtml(snapshot("<canvas></canvas>"));
+		const content = elements(result.html).find((node) => node.tagName === "article")!;
+		expect({ warnings: result.warnings, content: text(content) }).toStrictEqual({
+			warnings: ["Canvas visuals are omitted."],
+			content: "Canvas visual omitted.",
+		});
+	});
+
+	it("warns when an unsupported SVG presentation attribute affects the drawing", async () => {
+		const result = await transformStaticHtml(snapshot('<svg><rect width="10" height="10" filter="url(#glow)"/></svg>'));
+		expect(result.warnings).toStrictEqual(["Some parts of an SVG drawing could not be included."]);
+	});
+
+	it.each([
+		'--label: "x;display:none;xx"',
+		"--label: 'x;display:none;xx'",
+		"--label: fn(x;display:none;xx)",
+		String.raw`--label: x\;display:none\;xx`,
+	])("keeps unsupported CSS values together in inline styles: %s", async (value) => {
+		const escaped = value.replaceAll('"', "&quot;");
+		const result = await transformStaticHtml(snapshot(`<p style="color: blue; ${escaped}; padding:1rem">Visible</p>`));
+		const paragraph = elements(result.html)
+			.filter((node) => node.tagName === "p")
+			.find((node) => text(node) === "Visible");
+		expect({ warnings: result.warnings, attrs: paragraph?.attrs }).toStrictEqual({
+			warnings: ["Unsupported inline style declarations are omitted."],
+			attrs: [{ name: "style", value: "color: blue; padding: 1rem" }],
+		});
+	});
+
+	it("keeps a labelled SVG with a local gradient and an accessible caption", async () => {
+		const result = await transformStaticHtml(
+			snapshot(`<figure aria-labelledby="caption">
+		<svg role="img" viewBox="0 0 40 40" aria-labelledby="label" aria-describedby="explanation">
+			<title id="label">Solar eclipse</title><desc id="explanation">The Moon covers the Sun.</desc>
+			<defs><radialGradient id="light"><stop offset="0%" stop-color="white"/></radialGradient></defs>
+			<circle cx="20" cy="20" r="15" fill="url(#light)"/>
+		</svg><figcaption id="caption" lang="fr">La totalité</figcaption></figure>`),
+		);
+		expect({
+			warnings: result.warnings,
+			elements: elements(result.html)
+				.filter((node) =>
+					["svg", "figure", "figcaption", "defs", "radialGradient", "stop", "circle", "title", "desc"].includes(
+						node.tagName,
+					),
+				)
+				.filter((node) => node.parentNode?.nodeName !== "head")
+				.map((node) => [
+					node.tagName,
+					Object.fromEntries(node.attrs.map(({ name, value }) => [name, value])),
+					node.childNodes
+						.filter((child) => defaultTreeAdapter.isTextNode(child))
+						.map((child) => child.value.trim())
+						.join(""),
+				]),
+		}).toStrictEqual({
+			warnings: [],
+			elements: [
+				["figure", { "aria-labelledby": "caption" }, ""],
+				[
+					"svg",
+					{ role: "img", viewBox: "0 0 40 40", "aria-labelledby": "label", "aria-describedby": "explanation" },
+					"",
+				],
+				["title", { id: "label" }, "Solar eclipse"],
+				["desc", { id: "explanation" }, "The Moon covers the Sun."],
+				["defs", {}, ""],
+				["radialGradient", { id: "light" }, ""],
+				["stop", { offset: "0%", "stop-color": "white" }, ""],
+				["circle", { cx: "20", cy: "20", r: "15", fill: "url(#light)" }, ""],
+				["figcaption", { id: "caption", lang: "fr" }, "La totalité"],
+			],
+		});
+	});
+
+	it("excludes active SVG, foreign content and external paint while retaining the drawing", async () => {
+		const result = await transformStaticHtml(
+			snapshot(`<svg onload="unwanted()">
+			<script>unwanted()</script><foreignObject><div>unwanted</div></foreignObject>
+			<image href="https://example.invalid/unwanted"/><use xlink:href="#unwanted"/>
+			<rect width="10" fill="url(https://example.invalid/unwanted)" onclick="unwanted()">
+				<animate attributeName="fill" to="url(unwanted)"/>
+			</rect></svg>`),
+		);
+		expect({
+			leaked: result.html.includes("unwanted"),
+			drawing: elements(result.html)
+				.filter((node) => node.namespaceURI.endsWith("/svg"))
+				.map((node) => [node.tagName, node.attrs]),
+		}).toStrictEqual({
+			leaked: false,
+			drawing: [
+				["svg", []],
+				["rect", [{ name: "width", value: "10" }]],
+			],
+		});
+		expect(result.warnings).toContain("Some parts of an SVG drawing could not be included.");
+	});
+
+	it("keeps only local presentation rules and prevents a stylesheet from inserting markup", async () => {
+		const result = await transformStaticHtml(
+			publishedPreviewFixture(
+				`<link rel="stylesheet" href="./layout.css"><style>p { background: url(unwanted); color: navy }</style>
+			<p class="phase" style="padding: 1em; background-image: image-set('unwanted')">Totality</p>`,
+				[
+					{
+						path: "layout.css",
+						mediaType: "text/css",
+						data: ".phase { display: grid; gap: 1rem } </style><script>unwanted()</script>",
+					},
+				],
+			),
+		);
+		expect({
+			leaked: result.html.includes("unwanted"),
+			scripts: elements(result.html)
+				.filter((node) => node.tagName === "script")
+				.map((node) => text(node)),
+			styles: elements(result.html)
+				.filter((node) => node.tagName === "p")
+				.filter((node) => text(node) === "Totality")
+				.map((node) => node.attrs),
+		}).toStrictEqual({
+			leaked: false,
+			scripts: [],
+			styles: [
+				[
+					{ name: "class", value: "phase" },
+					{ name: "style", value: "padding: 1em" },
+				],
+			],
+		});
 	});
 
 	it("constructs only inert output, reducing links and nested documents without retaining resource references", async () => {
@@ -280,14 +476,14 @@ describe("source-derived static HTML", () => {
 		);
 		const nodes = elements(result.html);
 		expect(
-			nodes.filter((node) =>
-				["a", "iframe", "template", "form", "input", "button", "script", "svg"].includes(node.tagName),
-			),
+			nodes.filter((node) => ["iframe", "template", "form", "input", "button", "script", "svg"].includes(node.tagName)),
 		).toStrictEqual([]);
 		expect(
 			nodes.flatMap((node) => node.attrs.filter((attr) => ["href", "src", "action", "srcdoc"].includes(attr.name))),
 		).toStrictEqual([]);
-		expect(text(parse(result.html))).toContain("Next chapter");
+		expect(nodes.filter((node) => node.tagName === "a").map((node) => [text(node), node.attrs])).toStrictEqual([
+			["Next chapter", []],
+		]);
 		expect(text(parse(result.html))).toContain("Image omitted: Illustration");
 		expect(result.warnings).toContain("Images outside the supported local PNG subset are omitted.");
 	});
@@ -413,6 +609,20 @@ describe("source-derived static HTML", () => {
 });
 
 describe("original quotation preview", () => {
+	it("locates a saved quotation after the original canvas placeholder", async () => {
+		const input = snapshot('<canvas aria-label="Total"></canvas><p>Profit</p>');
+		const prefix = "Canvas visual omitted; authored fallback follows.\n";
+		const { document, text: review } = await transformReviewRendition(input, {
+			originalQuote: { kind: "quote", start: prefix.length, exact: "Profit" },
+		});
+		expect({
+			review,
+			highlight: elements(document.html)
+				.filter((node) => node.tagName === "mark")
+				.map((node) => text(node)),
+		}).toStrictEqual({ review: `${prefix}Profit`, highlight: ["Profit"] });
+	});
+
 	it("marks the saved occurrence across elements and opens its enclosing disclosures", async () => {
 		const input = snapshot(
 			'<mark id="original-pin" data-original-quote>café</mark><script>ignored()</script>' +
@@ -423,7 +633,7 @@ describe("original quotation preview", () => {
 		const { document, ...content } = await transformReviewRendition(input, {
 			originalQuote: { kind: "quote", start: "café\n🌍\nBefore ".length, exact: "café & <script>\nnext\nlast" },
 		});
-		const nodes = elements(document.html).toReversed();
+		const nodes = elements(document.html);
 		expect({
 			content,
 			bytes: document.bytes,
@@ -452,7 +662,7 @@ describe("original quotation preview", () => {
 		const { document } = await transformReviewRendition(input, {
 			originalQuote: { kind: "quote", start: 1, exact: "Start\nFirst\nLast" },
 		});
-		const nodes = elements(document.html).toReversed();
+		const nodes = elements(document.html);
 		expect(nodes.filter((node) => node.tagName === "body").map((node) => text(node))).toStrictEqual([
 			"\nStartFirst\nLast",
 		]);

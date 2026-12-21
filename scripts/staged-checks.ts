@@ -79,6 +79,8 @@ const browserSpecs: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/server/viewer-page-data.ts", [pageData]],
 	["src/server/interactive-preview.ts", [...interactiveSpecs, interactiveExport]],
 	["src/browser/interactive-export.ts", [interactiveExport]],
+	["src/export/static-html.ts", [managedExport]],
+	["src/export/static-presentation.ts", [managedExport]],
 	["src/export/interactive-html.ts", [interactiveExport]],
 	["src/export/interactive-modules.ts", [interactiveExport]],
 	["src/server/capture-preview.ts", captureSpecs],
@@ -626,7 +628,9 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add(path);
 			continue;
 		}
-		if (/^src\/export\/(?:inline-style|png|rendition-targets|static-html(?:-types)?)\.ts$/u.test(path)) {
+		if (
+			/^src\/export\/(?:inline-style|png|rendition-targets|static-html(?:-types)?|static-presentation)\.ts$/u.test(path)
+		) {
 			tests.add("tests/export/inline-style.test.ts");
 			tests.add("tests/export/rendition-targets.test.ts");
 			tests.add("tests/export/static-html.test.ts");

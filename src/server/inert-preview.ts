@@ -224,6 +224,7 @@ const followingBridgeHash = createHash("sha256").update(followingBridge).digest(
 const pageDataViewHash = createHash("sha256").update(pageDataView).digest("base64");
 const followingViewHash = createHash("sha256").update(followingView).digest("base64");
 const sourceScriptHash = createHash("sha256").update(sourceViewScript).digest("base64");
+const limitedRenditionStyle = ":where(pre,table){overflow:auto}:where(table:not([hidden])){display:block}";
 const reviewStylesheet = `${sourceViewStylesheet}\n${commentStylesheet}\n${viewerElementPickerStylesheet}`;
 const reviewStyleHash = createHash("sha256").update(reviewStylesheet).digest("base64");
 const reviewScriptHash = createHash("sha256").update(reviewScript).digest("base64");
@@ -779,7 +780,11 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 			const policy = renditionPolicy(shell.origin);
 			const response =
 				navigation === undefined
-					? previewResponse(200, rendition.html, `${policy} sandbox;`)
+					? previewResponse(
+							200,
+							rendition.html.replace("<style>", `<style>${limitedRenditionStyle}`),
+							`${policy} sandbox;`,
+						)
 					: previewResponse(
 							200,
 							`${rendition.html.slice(0, -"</body></html>".length)}<style>${renditionReviewOutline}</style><script data-navigation="${navigation}" data-version="${ref.version}">${renditionReviewBridge}</script></body></html>`,

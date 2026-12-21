@@ -16,11 +16,14 @@ import { REVIEW_PLACEHOLDER, RenditionTargets } from "./rendition-targets.ts";
 import type { RenditionTarget } from "./rendition-targets.ts";
 import { STATIC_HTML_LIMITS, StaticHtmlError } from "./static-html-types.ts";
 import type { StaticHtmlDocument, StaticHtmlLimits } from "./static-html-types.ts";
+import { StaticPresentation, staticShape } from "./static-presentation.ts";
 
 export { StaticHtmlError } from "./static-html-types.ts";
 
 const SEMANTIC = new Set([
 	"article",
+	"details",
+	"summary",
 	"section",
 	"header",
 	"footer",
@@ -72,12 +75,11 @@ const SEMANTIC = new Set([
 	"mark",
 ]);
 const WARNINGS = {
-	source:
-		"Source-derived static document: authored scripts are not run; generated visuals and original layout may be absent.",
-	styles: "Stylesheets and fonts are omitted; only supported inline styles and export-owned styles are retained.",
+	styles: "Some stylesheet rules could not be included. The layout may differ.",
 	script: "Authored scripts and library-generated output are omitted.",
-	canvas: "Canvas visuals are omitted; available authored fallback is retained.",
-	svg: "SVG and MathML visuals are omitted.",
+	canvas: "Canvas visuals are omitted.",
+	svg: "Some parts of an SVG drawing could not be included.",
+	math: "MathML visual omitted.",
 	imageMetadata: "PNG colour profiles and ancillary metadata are omitted.",
 	inline: "Unsupported inline style declarations are omitted.",
 	numbering: "Ordered-list numbering attributes outside the supported integer subset are omitted.",
@@ -87,10 +89,30 @@ const WARNINGS = {
 	images: "Images outside the supported local PNG subset are omitted.",
 	other: "Unsupported elements are reduced to text and supported child content.",
 } as const;
-const BASE_STYLE = `:root{color-scheme:light dark}body{font:1rem/1.6 system-ui,sans-serif;max-width:72rem;margin:auto;padding:1.5rem min(1.5rem,3%);overflow-wrap:anywhere}img{max-width:100%;height:auto}figure{margin-inline:0}table{border-collapse:collapse;display:block;overflow:auto;overflow-wrap:normal}th,td{border:1px solid;padding:.4rem min(.7rem,2vw)}pre{overflow:auto;padding:1rem min(1rem,2%);background:#8882}blockquote{border-inline-start:3px solid;padding-inline-start:1rem}aside{border:1px solid;padding:1rem;margin-block:1rem}`;
+// The browser propagates the native body background only when the computed root background
+// is transparent. Hide the native box so the authored body can paint its own narrower bounds.
+// Reserve a line above the root so the canvas gradient starts with the authored content.
+const noticeLabel = "body>header:where(:not(:has(details))),body>header :where(details:not([open])) summary";
+const STATIC_STYLE = [
+	"html:has(>body>header){--π-notice:74px;margin-top:var(--π-notice)}",
+	"body{height:var(--π-viewport,auto)}",
+	"body{visibility:hidden;margin:calc(-1 * var(--π-notice,0px)) 0 0}",
+	"body>article{visibility:visible;display:contents}",
+	"body>header{visibility:visible;box-sizing:border-box;min-height:var(--π-notice);position:relative;z-index:1;padding:1.5em min(1.5em,3%);color:CanvasText;background:Canvas}",
+	"body>header,pi-placeholder{font:medium/1.6 system-ui,sans-serif;overflow-wrap:anywhere}",
+	`${noticeLabel}{display:flex;align-items:center;gap:.25em;white-space:nowrap;overflow:hidden}`,
+	"body>header details:not([open]) summary::before{content:'▸' / ''}",
+	"body>header span{overflow:hidden;text-overflow:ellipsis}",
+	"@media(max-width:32em){body>header{padding-block:8px;align-content:center}",
+	`${noticeLabel}{font-size:small;line-height:19px;white-space:normal}`,
+	`:is(${noticeLabel}) span{flex:0 0 35%;white-space:nowrap}}`,
+	":where(pi-html,pi-body,pi-placeholder):not(:where([hidden])){display:block}",
+].join("");
+const REVIEW_STYLE =
+	":root{color-scheme:light dark}body{font:medium/1.6 system-ui,sans-serif;overflow-wrap:anywhere;max-width:72em;margin:auto;padding:1.5em min(1.5em,3%)}img{max-width:100%}figure{margin-inline:0}table{display:block;border-collapse:collapse;overflow:auto;overflow-wrap:normal}th,td{border:1px solid;padding:.4rem min(.7rem,2vw)}pre{overflow:auto;padding:1rem min(1rem,2%);background:#8882}blockquote{border-inline-start:3px solid;padding-inline-start:1rem}aside{border:1px solid;padding:1rem;margin-block:1rem}";
 const QUOTE_STYLE = "mark[data-original-quote]{background-color:Highlight;color:HighlightText;scroll-margin:2rem}";
 const STATIC_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">`;
-const SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${STATIC_POLICY}<title></title><style>${BASE_STYLE}</style></head><body></body></html>`;
+const SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${STATIC_POLICY}<title></title><style>${STATIC_STYLE}</style></head><body></body></html>`;
 
 type Element = DefaultTreeAdapterTypes.Element;
 type Node = DefaultTreeAdapterTypes.Node;
@@ -110,6 +132,18 @@ class CheckedHtmlParser extends Parser<DefaultTreeAdapterMap> {
 		}
 		super.onStartTag(token);
 	};
+}
+
+function localPath(sourceUrl: string): string | undefined {
+	// Only literal relative snapshot members are resolved; never URL or filesystem resolution.
+	if (!sourceUrl || /[:?#%\\]/u.test(sourceUrl) || sourceUrl.startsWith("/")) {
+		return undefined;
+	}
+	try {
+		return normaliseFilePath(sourceUrl);
+	} catch {
+		return undefined;
+	}
 }
 
 function isHtmlListInteger(value: string): boolean {
@@ -206,9 +240,9 @@ export async function transformStaticHtml(
 
 /** Describe losses in this document for a viewer that already identifies the preview as static. */
 export function staticHtmlOmissions(document: StaticHtmlDocument): readonly string[] {
-	return document.warnings
-		.filter((warning) => warning !== WARNINGS.source)
-		.map((warning) => (warning === WARNINGS.script ? "Visuals that depend on scripts may be missing." : warning));
+	return document.warnings.map((warning) =>
+		warning === WARNINGS.script ? "Visuals that depend on scripts may be missing." : warning,
+	);
 }
 
 export interface ReviewContent {
@@ -286,14 +320,15 @@ async function transform(
 	const input = parser.document;
 	checkTree(input, limits);
 	const quote = typeof mode === "object" && "originalQuote" in mode ? mode.originalQuote : undefined;
-	const shell = review ? SHELL.replace(STATIC_POLICY, "") : SHELL;
+	const shell = review ? SHELL.replace(STATIC_POLICY, "").replace(STATIC_STYLE, REVIEW_STYLE) : SHELL;
 	const output = parse(quote ? shell.replace("</style>", `${QUOTE_STYLE}</style>`) : shell);
 	const targets = review ? new RenditionTargets(snapshot.version.ref, input) : undefined;
 	const root = output.childNodes.find((node) => tree.isElementNode(node))!;
 	const head = root.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "head")!;
 	const body = root.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "body")!;
 	const title = head.childNodes.find((node): node is Element => tree.isElementNode(node) && node.tagName === "title")!;
-	const warnings = new Set<string>([WARNINGS.source]);
+	const warnings = new Set<string>();
+	const styles = new StaticPresentation();
 	const identity = {
 		ref: { ...snapshot.version.ref },
 		sha256: snapshot.version.sha256,
@@ -307,7 +342,7 @@ async function transform(
 			throw new StaticHtmlError("limit", "Static HTML exceeds the output byte limit");
 		}
 	}
-	const nodes: Element[] = [title, body];
+	const nodes: Element[] = [title, body, head];
 	function addText(parent: number, value: string): void {
 		reserve(value);
 		tree.insertText(nodes[parent]!, value);
@@ -316,11 +351,12 @@ async function transform(
 		parent: number,
 		name: string,
 		attrs: readonly { readonly name: string; readonly value: string }[] = [],
+		namespace: html.NS = html.NS.HTML,
 	): number {
 		reserve(name + attrs.map((attr) => attr.name + attr.value).join(""));
 		const element = tree.createElement(
 			name,
-			html.NS.HTML,
+			namespace,
 			attrs.map((attr) => ({ ...attr })),
 		);
 		tree.appendChild(nodes[parent]!, element);
@@ -335,16 +371,11 @@ async function transform(
 		addText(index, value);
 	}
 	function placeholder(parent: number, value: string): void {
-		addPlaceholderText(add(parent, "p"), value);
+		addPlaceholderText(add(parent, review ? "p" : "pi-placeholder"), value);
 	}
-	addText(0, snapshot.version.title);
-	const notice = review ? undefined : add(1, "details");
-	if (notice !== undefined) {
-		addText(add(notice, "summary"), `Static copy · Version ${identity.ref.version} · Scripts off · Export details`);
-		addText(add(notice, "h2"), "Static artefact export");
-		addText(add(notice, "p"), `${identity.ref.artefactId} · version ${identity.ref.version}`);
-		addText(add(notice, "p"), `Version SHA-256: ${identity.sha256}; library bundle: ${identity.libraryBundleId}`);
-	}
+	const versionTitle = snapshot.version.title;
+	addText(0, versionTitle);
+	const notice = review ? undefined : add(1, "header");
 	function markTarget(index: number, authoredElement: ReadonlyDeep<Element>): void {
 		const element = nodes[index]!;
 		targets?.add(element.tagName, authoredElement, (nodeId) => {
@@ -366,14 +397,8 @@ async function transform(
 	const jobs: { readonly slot: number; readonly sourceUrl: string; readonly alt: string; readonly node: Element }[] =
 		[];
 	async function localImage(sourceUrl: string): Promise<string | undefined> {
-		// Only literal relative snapshot members are resolved; never URL or filesystem resolution.
-		if (!sourceUrl || /[:?#%\\]/u.test(sourceUrl) || sourceUrl.startsWith("/")) {
-			return undefined;
-		}
-		let path = "";
-		try {
-			path = normaliseFilePath(sourceUrl);
-		} catch {
+		const path = localPath(sourceUrl);
+		if (path === undefined) {
 			return undefined;
 		}
 		if (images.has(path)) {
@@ -394,6 +419,58 @@ async function transform(
 		images.set(path, url);
 		return url;
 	}
+	let remainingCss = limits.sourceBytes;
+	const stylesheets = new Set(
+		snapshot.version.files.filter((file) => file.mediaType === "text/css").map((file) => file.path),
+	);
+	function addSheet(node: ReadonlyDeep<Element>) {
+		const attribute = (key: string) => node.attrs.find((entry) => entry.name === key)?.value;
+		const type = attribute("type")?.toLowerCase() ?? "";
+		if (type && type !== "text/css") {
+			return;
+		}
+		if (review || attribute("media") !== undefined || attribute("disabled") !== undefined) {
+			warnings.add(WARNINGS.styles);
+			return;
+		}
+		let css = "";
+		if (node.tagName === "link") {
+			const path = localPath(attribute("href") ?? "");
+			const data = path !== undefined && stylesheets.has(path) ? files.get(path) : undefined;
+			if (!data || data.byteLength > remainingCss || attribute("rel")?.toLowerCase() !== "stylesheet") {
+				warnings.add(WARNINGS.styles);
+				return;
+			}
+			remainingCss -= data.byteLength;
+			try {
+				css = new TextDecoder("utf-8", { fatal: true }).decode(data);
+			} catch {
+				warnings.add(WARNINGS.styles);
+				return;
+			}
+		} else {
+			css = node.childNodes.map((child) => ("value" in child ? child.value : "")).join("");
+		}
+		const sheet = styles.stylesheet(css);
+		if (sheet.reduced) {
+			warnings.add(WARNINGS.styles);
+		}
+		if (sheet.value) {
+			addText(add(2, "style"), sheet.value);
+		}
+	}
+	function presentation(node: ReadonlyDeep<Element>) {
+		const { attrs, reduced, pageStyle } = styles.attributes(node);
+		if (pageStyle) {
+			reserve(pageStyle);
+			const element = node.tagName === "html" ? root : body;
+			element.attrs.push({ name: "style", value: pageStyle });
+		}
+		if (reduced) {
+			warnings.add(node.namespaceURI === html.NS.SVG ? WARNINGS.svg : WARNINGS.inline);
+		}
+		return attrs;
+	}
 	const pending: { node: Node; parent: number }[] = [{ node: input, parent: content }];
 	while (pending.length > 0) {
 		const { node, parent } = pending.pop()!;
@@ -404,17 +481,35 @@ async function transform(
 		let target = parent;
 		if (tree.isElementNode(node)) {
 			const name = node.tagName;
+			if (node.attrs.some((attribute) => /^on[a-z]+$/iu.test(attribute.name))) {
+				warnings.add(WARNINGS.script);
+			}
 			const attr = (key: string): string => node.attrs.find((entry) => entry.name === key)?.value ?? "";
+			if (!review && (node.namespaceURI === html.NS.SVG || nodes[parent]!.namespaceURI === html.NS.SVG)) {
+				if (!staticShape(node)) {
+					warnings.add(WARNINGS.svg);
+					continue;
+				}
+				target = add(parent, name, presentation(node), html.NS.SVG);
+				for (const child of node.childNodes.toReversed()) {
+					pending.push({ node: child, parent: target });
+				}
+				continue;
+			}
 			if (node.namespaceURI !== html.NS.HTML) {
-				warnings.add(WARNINGS.svg);
-				placeholder(parent, node.namespaceURI === html.NS.SVG ? "SVG visual omitted." : "MathML visual omitted.");
+				warnings.add(node.namespaceURI === html.NS.SVG ? WARNINGS.svg : WARNINGS.math);
+				placeholder(parent, node.namespaceURI === html.NS.SVG ? "SVG visual omitted." : WARNINGS.math);
 				continue;
 			}
 			if (["title", "base", "meta"].includes(name)) {
 				continue;
 			}
-			if (["script", "style", "link"].includes(name)) {
-				warnings.add(name === "script" ? WARNINGS.script : WARNINGS.styles);
+			if (name === "script") {
+				warnings.add(WARNINGS.script);
+				continue;
+			}
+			if (name === "style" || name === "link") {
+				addSheet(node);
 				continue;
 			}
 			if (["iframe", "object", "embed", "template"].includes(name)) {
@@ -428,7 +523,7 @@ async function transform(
 				continue;
 			}
 			if (name === "img") {
-				const slot = add(parent, "span");
+				const slot = add(parent, review ? "span" : "pi-placeholder");
 				const alt = attr("alt");
 				jobs.push({ slot, sourceUrl: attr("src"), alt, node });
 				continue;
@@ -437,14 +532,18 @@ async function transform(
 				warnings.add(WARNINGS.script);
 				placeholder(parent, "Library-generated visual omitted; authored text follows.");
 			}
-			if (SEMANTIC.has(name) || (review && (name === "summary" || name === "details"))) {
-				const attrs: { name: string; value: string }[] = [];
-				const style = staticInlineStyle(attr("style"));
-				if (style.reduced) {
-					warnings.add(WARNINGS.inline);
-				}
-				if (style.value) {
-					attrs.push({ name: "style", value: style.value });
+			if (!review && (name === "html" || name === "body")) {
+				target = add(parent, `pi-${name}`, presentation(node));
+			} else if (SEMANTIC.has(name)) {
+				const attrs = review ? [] : presentation(node);
+				if (review) {
+					const style = staticInlineStyle(attr("style"));
+					if (style.reduced) {
+						warnings.add(WARNINGS.inline);
+					}
+					if (style.value) {
+						attrs.push({ name: "style", value: style.value });
+					}
 				}
 				for (const key of name === "td" || name === "th" ? ["colspan", "rowspan"] : []) {
 					if (/^[1-9]\d{0,2}$/u.test(attr(key))) {
@@ -453,7 +552,7 @@ async function transform(
 				}
 				if (name === "meter") {
 					for (const { name: key, value } of node.attrs) {
-						if (["min", "max", "low", "high", "optimum", "value", "aria-label"].includes(key)) {
+						if (["min", "max", "low", "high", "optimum", "value"].includes(key) || (review && key === "aria-label")) {
 							attrs.push({ name: key, value });
 						}
 					}
@@ -482,10 +581,15 @@ async function transform(
 				}
 			} else if (name === "canvas") {
 				warnings.add(WARNINGS.canvas);
-				placeholder(parent, "Canvas visual omitted; authored fallback follows.");
+				if (review) {
+					placeholder(parent, "Canvas visual omitted; authored fallback follows.");
+				} else {
+					const alternative = attr("aria-label");
+					placeholder(parent, alternative ? `Canvas visual omitted. ${alternative}` : "Canvas visual omitted.");
+				}
 			} else if (name === "a") {
 				warnings.add(WARNINGS.links);
-				target = add(parent, "span");
+				target = review ? add(parent, "span") : add(parent, "a", presentation(node));
 			} else if (name === "form") {
 				warnings.add(WARNINGS.controls);
 			} else if (!["html", "head", "body"].includes(name)) {
@@ -508,17 +612,38 @@ async function transform(
 				addPlaceholderText(slot, `Image omitted: ${alt || "no alternative text supplied"}`, alt);
 				return;
 			}
-			const image = add(slot, "img", [
+			const attrs = [
 				{ name: "src", value: url },
 				{ name: "alt", value: alt },
-			]);
-			markTarget(image, node);
+			];
+			if (review) {
+				markTarget(add(slot, "img", attrs), node);
+				return;
+			}
+			const image = nodes[slot]!;
+			image.nodeName = "img";
+			image.tagName = "img";
+			for (const attr of [...attrs, ...presentation(node)]) {
+				reserve(attr.name + attr.value);
+				image.attrs.push(attr);
+			}
 		},
 		{ concurrency: 1 },
 	);
 	if (notice !== undefined) {
-		for (const warning of warnings) {
-			addText(add(notice, "p"), warning);
+		const defaults = styles.rootDefaults();
+		if (defaults) {
+			addText(add(2, "style"), defaults);
+		}
+		const details = warnings.size === 0 ? undefined : add(notice, "details");
+		const label = details === undefined ? notice : add(details, "summary");
+		addText(add(label, "span", [{ name: "title", value: versionTitle }]), versionTitle);
+		addText(label, ` · Version ${identity.ref.version} · Static copy`);
+		if (details !== undefined) {
+			addText(label, " · Export details");
+			for (const warning of warnings) {
+				addText(add(details, "p"), warning);
+			}
 		}
 	}
 	let document = serialize(output);
