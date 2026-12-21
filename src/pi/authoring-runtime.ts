@@ -568,27 +568,42 @@ export class PiAuthoringRuntime {
 							revoke: pending.revoke,
 						};
 					},
-					follow: (opening, viewerSignal) => async (displayedVersion, setResponseGuard, requestSignal) => {
-						if (!admitted.isBranchActive()) {
-							throw new AuthoringAdmissionError("stale_runtime");
-						}
-						const { selected, ref, current } = await followedSelection(
-							opening,
-							AbortSignal.any([viewerSignal, requestSignal]),
-						);
-						const isCurrent = () =>
-							!current.signal.aborted &&
-							admitted.isBranchActive() &&
-							current.isBranchActive() &&
-							isDeepStrictEqual(this.#selectedBinding(opening.id), selected);
-						setResponseGuard(isCurrent);
-						const snapshot =
-							ref.version === displayedVersion
-								? undefined
-								: await service.read(current, { target: { kind: "version", ref } });
-						current.requireAdmission();
-						return snapshot;
-					},
+					follow: (opening, viewerSignal) => ({
+						selectedVersion: async (requestSignal) => {
+							const active = () => !viewerSignal.aborted && !requestSignal.aborted && admitted.isBranchActive();
+							if (active() && !this.#selectedBinding(opening.id)) {
+								await followedSelection(opening, AbortSignal.any([viewerSignal, requestSignal]));
+							}
+							return (): number | undefined => {
+								if (!active()) {
+									return undefined;
+								}
+								const ref = this.#selectedBinding(opening.id)?.selectedVersion;
+								return ref?.artefactId === opening.artefactId ? ref.version : undefined;
+							};
+						},
+						read: async (displayedVersion, setResponseGuard, requestSignal) => {
+							if (!admitted.isBranchActive()) {
+								throw new AuthoringAdmissionError("stale_runtime");
+							}
+							const { selected, ref, current } = await followedSelection(
+								opening,
+								AbortSignal.any([viewerSignal, requestSignal]),
+							);
+							const isCurrent = () =>
+								!current.signal.aborted &&
+								admitted.isBranchActive() &&
+								current.isBranchActive() &&
+								isDeepStrictEqual(this.#selectedBinding(opening.id), selected);
+							setResponseGuard(isCurrent);
+							const snapshot =
+								ref.version === displayedVersion
+									? undefined
+									: await service.read(current, { target: { kind: "version", ref } });
+							current.requireAdmission();
+							return snapshot;
+						},
+					}),
 					readPreviousSource: async (ref, setResponseGuard, viewerSignal) => {
 						setResponseGuard(admitted.isBranchActive);
 						if (!admitted.isBranchActive()) {
@@ -1416,7 +1431,7 @@ export class PiAuthoringRuntime {
 		) {
 			return undefined;
 		}
-		return this.#bindings(branch).find((binding) => binding.id === id);
+		return structuredClone(this.#mergedBindings(this.#availability(branch)).find((binding) => binding.id === id));
 	}
 
 	#bindings(branch: PiRegistryBranch): readonly BindingSnapshot[] {

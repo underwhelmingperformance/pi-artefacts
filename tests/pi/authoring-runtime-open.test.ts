@@ -228,12 +228,16 @@ describe("native static open", () => {
 				await run.abort();
 			}
 		});
+		const selection = await read.selectedVersion(new AbortController().signal);
+		const offered = selection();
 		const advanced = await follow(read, published.version.ref.version);
 		expect({
+			selection: offered,
 			snapshot: advanced.snapshot,
 			current: advanced.current(),
 			stale: unchanged.current(),
 		}).toStrictEqual({
+			selection: newer.version.ref.version,
 			snapshot: await client.read({ target: { kind: "version", ref: newer.version.ref } }),
 			current: true,
 			stale: false,
@@ -242,11 +246,14 @@ describe("native static open", () => {
 			{ bindingId, expectedBindingGeneration: newer.binding.generation, ref: published.version.ref },
 			{ operationId: newOperationId() },
 		);
+		const checkedOut = await read.selectedVersion(new AbortController().signal);
+		const restored = checkedOut();
 		const earlier = await follow(read, newer.version.ref.version);
 		const root = roots.at(-1);
 		assert.ok(root);
 		const pins = await root.run((scope) => new ActiveUses(root).fenced(scope, (fence) => fence.inspect()));
 		expect({
+			selection: restored,
 			snapshot: earlier.snapshot,
 			current: earlier.current(),
 			first: unchanged.current(),
@@ -254,6 +261,7 @@ describe("native static open", () => {
 			review: opening?.selection,
 			pins: pins.records.map((pin) => pin.ref),
 		}).toStrictEqual({
+			selection: published.version.ref.version,
 			snapshot: await client.read({ target: { kind: "version", ref: published.version.ref } }),
 			current: true,
 			first: false,
@@ -1714,7 +1722,7 @@ async function followingFixture(locks?: KernelLockProvider) {
 
 async function follow(read: ReadFollowing, version?: number, signal = new AbortController().signal) {
 	const response: { current?: () => boolean } = {};
-	const snapshot = await read(
+	const snapshot = await read.read(
 		version,
 		(guard) => {
 			response.current = guard;

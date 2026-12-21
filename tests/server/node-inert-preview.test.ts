@@ -138,7 +138,7 @@ describe("node inert preview", () => {
 		const opened: number[] = [];
 		const viewer = await startNodeInertPreview(snapshot.version.ref, {
 			readPublished: () => Promise.resolve(snapshot),
-			readFollowing: () => Promise.resolve(snapshot),
+			readFollowing: { selectedVersion: () => Promise.resolve(() => 1), read: () => Promise.resolve(snapshot) },
 			openFollowing: (version) => {
 				opened.push(version);
 				throw new Error("Selection changed");

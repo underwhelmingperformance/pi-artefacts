@@ -186,17 +186,44 @@ describe(startInertPreview, () => {
 		}
 	});
 
+	it("reports the selected version at dispatch without reading or replacing the rendition", async () => {
+		const snapshot = publishedPreviewFixture("<p>Read this version</p>");
+		const sockets = listeners();
+		let selected: number | undefined = 2;
+		const preview = await startInertPreview(snapshot.version.ref, {
+			readPublished: () => Promise.resolve(snapshot),
+			readFollowing: {
+				selectedVersion: () => Promise.resolve(() => selected),
+				read: () => Promise.reject(new Error("Unexpected rendition read")),
+			},
+			listen: sockets.listen,
+			capability: () => capability,
+		});
+		try {
+			const dispatch = await sockets.dispatch(0, preview.url.replace("/viewer", "/follow/selection"));
+			assert.ok(typeof dispatch === "function");
+			expect(dispatch()).toStrictEqual(previewResponse(200, "2", undefined, "text/plain; charset=utf-8"));
+			selected = undefined;
+			expect(dispatch()).toStrictEqual(previewResponse(404, "Not found"));
+		} finally {
+			await preview.close();
+		}
+	});
+
 	it("checks follow requests at dispatch and again before serving the selected rendition", async () => {
 		const snapshot = publishedPreviewFixture("<p>Read this version</p>");
 		const sockets = listeners();
 		let current = true;
 		const preview = await startInertPreview(snapshot.version.ref, {
 			readPublished: () => Promise.resolve(snapshot),
-			readFollowing: (version, guard) => {
-				guard(() => current);
-				return Promise.resolve(
-					new Map<number | undefined, CheckedPublishedSnapshot>([[undefined, snapshot]]).get(version),
-				);
+			readFollowing: {
+				selectedVersion: () => Promise.resolve(() => 1),
+				read: (version, guard) => {
+					guard(() => current);
+					return Promise.resolve(
+						new Map<number | undefined, CheckedPublishedSnapshot>([[undefined, snapshot]]).get(version),
+					);
+				},
 			},
 			listen: sockets.listen,
 			capability: () => capability,

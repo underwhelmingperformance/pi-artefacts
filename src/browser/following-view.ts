@@ -131,53 +131,160 @@ function versionChoice(open: FollowButton) {
 	group.className = "version-choice";
 	const label = document.createElement("span");
 	label.setAttribute("aria-live", "polite");
-	const action = document.createElement("button");
-	action.type = "button";
-	action.addEventListener("keydown", preventRepeatedActivation);
-	group.append(label, action);
-	let target: string | undefined = void 0;
-	let description = "";
-	async function launch(version: string) {
-		action.disabled = true;
-		label.textContent = description;
+	const failure = document.createElement("span");
+	failure.setAttribute("aria-live", "polite");
+	interface Offer {
+		readonly version: string;
+		readonly action: HTMLButtonElement;
+		readonly keep: HTMLButtonElement;
+	}
+	let displayed: Offer | undefined = void 0;
+	let dismissed: string | undefined = void 0;
+	function hide() {
+		if (group.contains(document.activeElement)) {
+			open.focus({ preventScroll: true });
+		}
+		if (failure.textContent && (group.contains(failure) || !failure.isConnected)) {
+			open.after(failure);
+		}
+		group.remove();
+		displayed = undefined;
+	}
+	async function launch(offer: Pick<Offer, "version"> & { readonly action: Pick<HTMLButtonElement, "disabled"> }) {
+		offer.action.disabled = true;
+		failure.textContent = "";
 		try {
-			await openVersion(data(open, "url"), version, (message) => {
-				if (target === version) {
-					label.textContent = message;
+			await openVersion(data(open, "url"), offer.version, (message) => {
+				failure.textContent = message;
+				if (!failure.isConnected) {
+					open.after(failure);
 				}
 			});
 		} finally {
-			action.disabled = false;
+			offer.action.disabled = false;
 		}
 	}
-	action.addEventListener("click", (event) => {
-		if (!event.isTrusted || target === undefined || action.disabled) {
+	return (version?: string, container?: Readonly<Pick<HTMLDialogElement, "append">>) => {
+		if (container || dismissed !== version) {
+			dismissed = undefined;
+		}
+		if (
+			version === undefined ||
+			(!container && (version === original || version === dismissed)) ||
+			open.dataset["canOpen"] === undefined
+		) {
+			hide();
 			return;
 		}
-		void launch(target);
-	});
-	return (version: string, container?: Readonly<Pick<HTMLDialogElement, "append">>) => {
-		if ((version === original && !container) || open.dataset["canOpen"] === undefined) {
-			group.remove();
-			target = undefined;
+		if (displayed?.version === version && group.isConnected && displayed.keep.hidden === (container !== undefined)) {
 			return;
 		}
-		target = version;
+		const focused = document.activeElement;
+		const action = document.createElement("button");
+		action.type = "button";
 		action.textContent = `Open version ${version}`;
 		action.title = "Open in a new tab";
-		description = container ? "" : `Reading version ${original}. Pi selected version ${version}.`;
-		label.textContent = description;
+		const keep = document.createElement("button");
+		keep.type = "button";
+		keep.textContent = `Keep reading version ${original}`;
+		keep.hidden = container !== undefined;
+		const offer = { version, action, keep };
+		for (const button of [action, keep]) {
+			button.addEventListener("keydown", preventRepeatedActivation);
+		}
+		action.addEventListener("click", (event) => {
+			if (event.isTrusted && displayed === offer && !action.disabled) {
+				void launch(offer);
+			}
+		});
+		keep.addEventListener("click", () => {
+			failure.textContent = "";
+			dismissed = version;
+			hide();
+		});
+		label.textContent = container ? "" : `Reading version ${original}. Pi selected version ${version}.`;
+		group.replaceChildren(label, action, keep, failure);
 		if (container) {
 			if (group.parentElement !== container) {
 				container.append(group);
 			}
-			return;
+		} else if (!group.isConnected) {
+			open.after(group);
 		}
-		open.after(group);
+		if (focused === displayed?.action) {
+			action.focus({ preventScroll: true });
+		}
+		if (focused === displayed?.keep) {
+			keep.focus({ preventScroll: true });
+		}
+		displayed = offer;
 	};
 }
 
-function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>) {
+function watchSelection(lifetime: Readonly<AbortSignal>, read: (signal: Readonly<AbortSignal>) => Promise<void>) {
+	type Refresh =
+		| { readonly kind: "paused" }
+		| { readonly kind: "waiting"; readonly timer: number }
+		| { readonly kind: "loading"; readonly request: AbortController };
+	let refresh: Refresh = { kind: "paused" };
+	function pause() {
+		if (refresh.kind === "loading") {
+			refresh.request.abort();
+			return;
+		}
+		if (refresh.kind === "waiting") {
+			clearTimeout(refresh.timer);
+		}
+		refresh = { kind: "paused" };
+	}
+	async function update() {
+		if (refresh.kind === "loading" || document.hidden || lifetime.aborted) {
+			return;
+		}
+		const pending = new AbortController();
+		refresh = { kind: "loading", request: pending };
+		const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30_000)]);
+		try {
+			await read(signal);
+		} finally {
+			refresh = { kind: "paused" };
+			if (!lifetime.aborted && !document.hidden) {
+				refresh = {
+					kind: "waiting",
+					timer: globalThis.setTimeout(() => {
+						void update();
+					}, 2000),
+				};
+			}
+		}
+	}
+	lifetime.addEventListener("abort", pause, { once: true });
+	document.addEventListener(
+		"visibilitychange",
+		() => {
+			if (document.hidden) {
+				pause();
+				return;
+			}
+			void update();
+		},
+		{ signal: lifetime },
+	);
+	void update();
+}
+
+async function selectedVersion(response: Response) {
+	if (response.status !== 200) {
+		throw new Error("Selection unavailable.");
+	}
+	const version = await response.text();
+	if (!/^[1-9][0-9]*$/u.test(version) || !Number.isSafeInteger(Number(version))) {
+		throw new Error("Invalid version.");
+	}
+	return version;
+}
+
+function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>, resume: () => void) {
 	const base = data(open, "url");
 	const rendition = data(open, "frame");
 	const dialog = document.createElement("dialog");
@@ -198,88 +305,14 @@ function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>) {
 	const original = data(open, "version");
 	const lifetime = new AbortController();
 	const view: { current?: Display } = {};
-	type Refresh =
-		| { readonly kind: "paused" }
-		| { readonly kind: "waiting"; readonly timer: number }
-		| { readonly kind: "loading"; readonly request: AbortController };
-	let refresh: Refresh = { kind: "paused" };
-	function pause() {
-		if (refresh.kind === "loading") {
-			refresh.request.abort();
-			return;
-		}
-		if (refresh.kind === "waiting") {
-			clearTimeout(refresh.timer);
-		}
-		refresh = { kind: "paused" };
-	}
 	function stop() {
-		pause();
 		lifetime.abort();
 		dialog.close();
 		dialog.remove();
 		offer(view.current?.version ?? original);
+		resume();
 		open.focus({ preventScroll: true });
 	}
-	async function update() {
-		if (refresh.kind === "loading" || document.hidden || lifetime.signal.aborted) {
-			return;
-		}
-		const pending = new AbortController();
-		refresh = { kind: "loading", request: pending };
-		const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30_000)]);
-		try {
-			const { current } = view;
-			const url = current ? `${base}/${current.version}` : base;
-			const response = await fetch(url, { cache: "no-store", redirect: "error", signal });
-			if (response.status === 204 && current) {
-				announce(`Following version ${current.version} · Scripts off`);
-				return;
-			}
-			if (response.status !== 200) {
-				throw new Error("Selection unavailable.");
-			}
-			const version = await response.text();
-			signal.throwIfAborted();
-			if (!/^[1-9][0-9]*$/u.test(version) || !Number.isSafeInteger(Number(version))) {
-				throw new Error("Invalid version.");
-			}
-			view.current = await replacePreview(dialog, rendition, version, current, signal);
-			offer(version, dialog);
-			close.textContent = version === original ? `Return to version ${original}` : `Keep reading version ${original}`;
-			announce(`Following version ${version} · Scripts off`);
-		} catch {
-			if (!pending.signal.aborted) {
-				const { current } = view;
-				announce(
-					current
-						? `Could not update. Showing version ${current.version}. Retrying…`
-						: "Could not load the preview. Retrying…",
-				);
-			}
-		} finally {
-			refresh = { kind: "paused" };
-			if (!lifetime.signal.aborted && !document.hidden) {
-				refresh = {
-					kind: "waiting",
-					timer: globalThis.setTimeout(() => {
-						void update();
-					}, 2000),
-				};
-			}
-		}
-	}
-	document.addEventListener(
-		"visibilitychange",
-		() => {
-			if (document.hidden) {
-				pause();
-				return;
-			}
-			void update();
-		},
-		{ signal: lifetime.signal },
-	);
 	window.addEventListener("pagehide", stop, { signal: lifetime.signal });
 	window.addEventListener(
 		"message",
@@ -309,7 +342,32 @@ function follow(open: FollowButton, offer: ReturnType<typeof versionChoice>) {
 	dialog.append(status, close);
 	document.body.append(dialog);
 	dialog.showModal();
-	void update();
+	watchSelection(lifetime.signal, async (signal) => {
+		try {
+			const { current } = view;
+			const url = current ? `${base}/${current.version}` : base;
+			const response = await fetch(url, { cache: "no-store", redirect: "error", signal });
+			if (response.status === 204 && current) {
+				announce(`Following version ${current.version} · Scripts off`);
+				return;
+			}
+			const version = await selectedVersion(response);
+			signal.throwIfAborted();
+			view.current = await replacePreview(dialog, rendition, version, current, signal);
+			offer(version, dialog);
+			close.textContent = version === original ? `Return to version ${original}` : `Keep reading version ${original}`;
+			announce(`Following version ${version} · Scripts off`);
+		} catch {
+			if (!lifetime.signal.aborted && !document.hidden) {
+				const { current } = view;
+				announce(
+					current
+						? `Could not update. Showing version ${current.version}. Retrying…`
+						: "Could not load the preview. Retrying…",
+				);
+			}
+		}
+	});
 }
 
 function mountFollowing() {
@@ -318,11 +376,39 @@ function mountFollowing() {
 		return;
 	}
 	const offer = versionChoice(open);
+	const observe = () => {
+		const lifetime = new AbortController();
+		if (open.dataset["canOpen"] !== undefined) {
+			watchSelection(lifetime.signal, async (signal) => {
+				try {
+					const response = await fetch(`${data(open, "url")}/selection`, {
+						cache: "no-store",
+						redirect: "error",
+						signal,
+					});
+					if (response.status === 404 && !signal.aborted) {
+						offer();
+						return;
+					}
+					const version = await selectedVersion(response);
+					signal.throwIfAborted();
+					offer(version);
+				} catch {
+					// Keep the current offer until Pi confirms a different selection.
+				}
+			});
+		}
+		return lifetime;
+	};
+	let observer = observe();
 	open.setAttribute("aria-haspopup", "dialog");
 	open.addEventListener("keydown", preventRepeatedActivation);
 	open.addEventListener("click", (event) => {
 		if (event.isTrusted) {
-			follow(open, offer);
+			observer.abort();
+			follow(open, offer, () => {
+				observer = observe();
+			});
 		}
 	});
 	open.hidden = false;

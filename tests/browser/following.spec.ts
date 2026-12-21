@@ -23,13 +23,16 @@ async function startFollowing(opening: CheckedPublishedSnapshot) {
 	let selected: CheckedPublishedSnapshot | undefined = opening;
 	const viewer = await startNodeInertPreview(opening.version.ref, {
 		readPublished: () => Promise.resolve(opening),
-		readFollowing: (displayed, guard) => {
-			const current = selected;
-			guard(() => current === selected);
-			if (!current) {
-				return Promise.reject(new Error("Missing selection"));
-			}
-			return Promise.resolve(current.version.ref.version === displayed ? undefined : current);
+		readFollowing: {
+			selectedVersion: () => Promise.resolve(() => selected?.version.ref.version),
+			read: (displayed, guard) => {
+				const current = selected;
+				guard(() => current === selected);
+				if (!current) {
+					return Promise.reject(new Error("Missing selection"));
+				}
+				return Promise.resolve(current.version.ref.version === displayed ? undefined : current);
+			},
 		},
 	});
 	return {
@@ -39,6 +42,64 @@ async function startFollowing(opening: CheckedPublishedSnapshot) {
 		},
 	};
 }
+
+test("offer the next selection without interrupting the current page", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-update-"));
+	await using terminal = launchPi("regular", scratch.path, "earlier-pins");
+	expect(typeof (await terminal.reply("ready"))).toBe("string");
+	await openPreview(page, terminal);
+	const follow = page.getByRole("button", { name: "Follow", exact: true });
+	await follow.focus();
+	await publishLaterPreview(terminal, 2);
+	const choice = page.getByRole("button", { name: "Open version 2" });
+	await expect(choice).toBeVisible();
+	await expect(follow).toBeFocused();
+	await page.getByRole("button", { name: "Keep reading version 1" }).click();
+	await expect(choice).toBeHidden();
+	await page.waitForResponse("**/follow/selection");
+	await expect(choice).toBeHidden();
+	await publishLaterPreview(terminal, 3);
+	const opened = page.waitForEvent("popup");
+	await page.getByRole("button", { name: "Open version 3" }).click();
+	const latest = await opened;
+	await expect(latest.getByText("Version 3", { exact: true })).toBeVisible();
+	await expect(page.getByText("Version 1", { exact: true })).toBeVisible();
+	await latest.close();
+	await terminal.quit();
+});
+
+test("a key held across an update cannot dismiss the replacement offer", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-choice-"));
+	await using terminal = launchPi("regular", scratch.path, "earlier-pins");
+	expect(typeof (await terminal.reply("ready"))).toBe("string");
+	let selection = { status: 200, body: "2" };
+	await page.route("**/follow/selection", (route) => route.fulfill(selection));
+	await openPreview(page, terminal);
+	const keep = page.getByRole("button", { name: "Keep reading version 1" });
+	await keep.focus();
+	await page.keyboard.down("Space");
+	selection = { status: 200, body: "3" };
+	const next = page.getByRole("button", { name: "Open version 3" });
+	await expect(next).toBeVisible();
+	await page.keyboard.up("Space");
+	await expect(keep).toBeFocused();
+	const release = Promise.withResolvers<void>();
+	await page.route("**/follow/open/3", async (route) => {
+		await release.promise;
+		await route.fulfill({ status: 409 });
+	});
+	await next.click();
+	await keep.focus();
+	selection = { status: 404, body: "" };
+	try {
+		await expect(next).toBeHidden();
+		await expect(page.getByRole("button", { name: "Follow", exact: true })).toBeFocused();
+	} finally {
+		release.resolve();
+	}
+	await expect(page.getByText(/Could not open version 3/u)).toBeVisible();
+	await terminal.quit();
+});
 
 test("open the followed version with its own export and comments without replacing the original", async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-follow-open-"));
@@ -76,8 +137,24 @@ test("open the followed version with its own export and comments without replaci
 	await expect(page.getByText("Version 1", { exact: true })).toBeVisible();
 	const again = page.getByRole("button", { name: "Open version 2" });
 	await expect(again).toBeVisible();
-	await publishLaterPreview(terminal, 3);
+	const requested = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await page.route("**/follow/open/2", async (route) => {
+		requested.resolve();
+		await release.promise;
+		await route.continue();
+	});
 	await again.click();
+	try {
+		await requested.promise;
+		const keep = page.getByRole("button", { name: "Keep reading version 1" });
+		await keep.focus();
+		await publishLaterPreview(terminal, 3);
+		await expect(page.getByRole("button", { name: "Open version 3" })).toBeVisible();
+		await expect(keep).toBeFocused();
+	} finally {
+		release.resolve();
+	}
 	await expect(page.getByText(/Could not open version 2/u)).toBeVisible();
 	await expect(page.getByText("Version 1", { exact: true })).toBeVisible();
 	await terminal.quit();

@@ -9,7 +9,7 @@ function missing() {
 }
 
 export class FollowingPreview {
-	readonly #read: ReadFollowing;
+	readonly #source: ReadFollowing;
 	readonly #unavailable: () => PreviewResponse;
 	readonly #render: Render;
 	readonly #path: string;
@@ -25,7 +25,7 @@ export class FollowingPreview {
 		path: string,
 		rendition: string,
 	) {
-		this.#read = read;
+		this.#source = read;
 		this.#unavailable = unavailable;
 		this.#render = render;
 		this.#path = path;
@@ -46,7 +46,8 @@ export class FollowingPreview {
 		if (target !== this.#path && !target.startsWith(`${this.#path}/`)) {
 			return undefined;
 		}
-		const displayed = target === this.#path ? undefined : Number(target.slice(this.#path.length + 1));
+		const selection = target === `${this.#path}/selection`;
+		const displayed = target === this.#path || selection ? undefined : Number(target.slice(this.#path.length + 1));
 		if (
 			displayed !== undefined &&
 			(!Number.isSafeInteger(displayed) || displayed < 1 || target !== `${this.#path}/${displayed}`)
@@ -62,16 +63,28 @@ export class FollowingPreview {
 		if (signal.aborted) {
 			return missing();
 		}
-		return this.#update(displayed, signal);
+		return this.#update(selection ? "selection" : displayed, signal);
 	}
 
-	async #update(displayed: number | undefined, signal: Readonly<AbortSignal>): Promise<LoopbackResponse> {
+	async #update(displayed: number | undefined | "selection", signal: Readonly<AbortSignal>): Promise<LoopbackResponse> {
 		const completion = Promise.withResolvers<void>();
 		this.#active = completion.promise;
 		const admission: { current?: () => boolean } = {};
 		const active = () => !signal.aborted && admission.current?.() === true;
 		try {
-			const snapshot = await this.#read(
+			if (displayed === "selection") {
+				const current = await this.#source.selectedVersion(signal);
+				return () => {
+					if (signal.aborted) {
+						return missing();
+					}
+					const version = current();
+					return version === undefined
+						? missing()
+						: previewResponse(200, String(version), undefined, "text/plain; charset=utf-8");
+				};
+			}
+			const snapshot = await this.#source.read(
 				displayed,
 				(guard) => {
 					admission.current = guard;
