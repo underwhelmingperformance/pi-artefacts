@@ -787,10 +787,16 @@ Chromium, or an explicitly trusted executable:
 ARTEFACTS_TEST_BROWSER_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' pnpm test:browser
 ```
 
-CI runs `pnpm check` on Linux x64 and macOS arm64, and runs the browser suite on macOS arm64. The browser step uses
-Chromium from `pnpm exec playwright install chromium`, which selects the revision for the pinned Playwright version. The
-test command never downloads a browser and fails if the browser is missing. Ordinary `pnpm check` and unit tests do not
-launch or require Chromium.
+Run `pnpm test:browser installed-package.spec.ts` to exercise the installed extension in a temporary Pi session. The
+test installs the tarball offline outside the checkout, forks an unpublished draft and publishes two versions. It adds a
+private comment, checks the saved conversation before and after Send, then restarts Pi. It checks the sent comment,
+exports the revision, removes the temporary copy and opens the saved file offline after Pi exits. A synthetic model
+drives the tool calls. The test opens the viewer URL directly in Chromium without using the desktop URL handler.
+
+CI runs `pnpm check` on Linux x64, Linux arm64 and macOS arm64. A separate job runs the installed workflow on Linux and
+macOS on both x64 and arm64. The macOS arm64 job runs the full browser suite and Linux x64 also runs the private review
+suite. CI installs the matching Chromium revision with `pnpm exec playwright install chromium`. The test command fails
+if the browser is missing.
 
 Playwright launches a temporary profile and fresh contexts, never a user's profile. The loopback fixture serves only
 fixed test documents, actual `renderDocument` output and an in-memory map of the actual 69-file `OwnedFiles` catalogue,

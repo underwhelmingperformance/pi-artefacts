@@ -32,15 +32,38 @@ jobs:
       - run: pnpm check
         env:
           VITEST_MAX_WORKERS: 3
-      - name: Install Chromium for browser tests
-        if: runner.os == 'macOS' || matrix.runner == 'ubuntu-latest'
-        run: pnpm exec playwright install chromium
-      - name: Check the viewer in Chromium
-        if: runner.os == 'macOS'
-        run: pnpm exec playwright test
-      - name: Check private review in Chromium on Linux
+
+  browser:
+    name: Browser workflows (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    steps:
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # v6.1.0
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      # v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install chromium
+      - name: Check all browser workflows
+        if: matrix.runner == 'macos-15'
+        run: pnpm test:browser
+      - name: Check private review and the installed extension
         if: matrix.runner == 'ubuntu-latest'
-        run: pnpm exec playwright test private-review-
+        run: pnpm test:browser private-review- installed-package.spec.ts
+      - name: Check the installed extension
+        if: matrix.runner == 'macos-15-intel' || matrix.runner == 'ubuntu-24.04-arm'
+        run: pnpm test:browser installed-package.spec.ts
 
   packed-package:
     name: Sandboxed package (${{ matrix.system }})
