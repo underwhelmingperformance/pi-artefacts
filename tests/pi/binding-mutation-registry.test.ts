@@ -205,17 +205,23 @@ function hasMutationReferences(fixture: Fixture) {
 }
 
 describe.each([...kinds, "publish"] as const)("pi %s historical registry evidence", (kind) => {
-	it.each([false, true])(
-		"retains a checked commit before a later malformed sibling (subscriber throws: %s)",
-		async (throws) => {
+	it.each([
+		{ throws: false, selected: "sibling" },
+		{ throws: true, selected: "sibling" },
+		{ throws: false, selected: "original" },
+	] as const)(
+		"retains a checked commit before a later malformed sibling (throws $throws, selects $selected)",
+		async ({ throws, selected }) => {
 			await withRegistryReference(kind, (fixture) => {
 				const cause = new Error("Subscriber failed after installing a malformed sibling");
 				const referenceType = customType(kind);
 				const data = { schemaVersion: 1, kind, operation: fixture.key, recordId: fixture.recordId };
 				const unsubscribe = fixture.runtime.session.subscribe(
 					onAppend(() => {
+						const original = requireValue(fixture.manager.getLeafEntry()).id;
 						fixture.manager.branch(fixture.anchor);
-						fixture.manager.appendCustomEntry(referenceType, { ...data, schemaVersion: 2 });
+						const sibling = fixture.manager.appendCustomEntry(referenceType, { ...data, schemaVersion: 2 });
+						fixture.manager.branch({ original, sibling }[selected]);
 						failAfterAbandon(throws, () => {
 							throw cause;
 						});
@@ -224,7 +230,7 @@ describe.each([...kinds, "publish"] as const)("pi %s historical registry evidenc
 				try {
 					const outcome = fixture.record();
 					const retained = requireValue(fixture.manager.getEntries().at(-2));
-					const malformed = requireValue(fixture.manager.getBranch().at(-1));
+					const malformed = requireValue(fixture.manager.getEntries().at(-1));
 					expect({ outcome, retained, malformed }).toStrictEqual({
 						outcome: {
 							registry: { status: "pending", recordId: fixture.recordId, reason: "stale-branch" },

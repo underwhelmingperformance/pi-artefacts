@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ReadonlyDeep } from "type-fest";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
@@ -118,11 +118,11 @@ const thrownFailures: readonly {
 	},
 ];
 
-function appendFailureSubscriber(fail: () => never, dispose?: () => void): Parameters<AgentSession["subscribe"]>[0] {
+function appendSubscriber(action: () => void, before?: () => void): Parameters<AgentSession["subscribe"]>[0] {
 	return (event) => {
 		if (event.type === "entry_appended") {
-			dispose?.();
-			fail();
+			before?.();
+			action();
 		}
 	};
 }
@@ -150,6 +150,19 @@ async function replaceSameSession(fixture: ReadonlyFixture, mode: string): Promi
 }
 
 describe("pi publication registry append", () => {
+	it("records a publication on the active branch without reading unrelated branches", async () => {
+		await withRegistry((fixture) => {
+			fixture.manager.appendCustomEntry("sibling");
+			fixture.manager.branch(fixture.anchor);
+			using entries = vi.spyOn(fixture.manager, "getEntries");
+			entries.mockImplementation(() => {
+				throw new Error("The full session is unavailable");
+			});
+			const outcome = fixture.record();
+			expect(outcome).toStrictEqual({ registry: recorded(fixture), observation: observation(fixture) });
+		});
+	});
+
 	it("records only a checked reference using real void append, replays exactly and flushes later", async () => {
 		await withRegistry(async (fixture) => {
 			const file = requireValue(fixture.manager.getSessionFile());
@@ -187,7 +200,7 @@ describe("pi publication registry append", () => {
 		await withRegistry((fixture) => {
 			const cause = new Error("Subscriber failed after commit");
 			const unsubscribe = fixture.runtime.session.subscribe(
-				appendFailureSubscriber(() => {
+				appendSubscriber(() => {
 					throw cause;
 				}),
 			);
@@ -212,7 +225,7 @@ describe("pi publication registry append", () => {
 			await withRegistry((fixture) => {
 				const failure = createFailure();
 				const unsubscribe = fixture.runtime.session.subscribe(
-					appendFailureSubscriber(() => {
+					appendSubscriber(() => {
 						throw failure;
 					}),
 				);
@@ -257,7 +270,7 @@ describe("pi publication registry append", () => {
 		await withRegistry((fixture) => {
 			const cause = new Error("Subscriber abandoned the committed reference");
 			const unsubscribe = fixture.runtime.session.subscribe(
-				appendFailureSubscriber(
+				appendSubscriber(
 					() => {
 						throw cause;
 					},
@@ -297,7 +310,7 @@ describe("pi publication registry append", () => {
 		await withRegistry((fixture) => {
 			const cause = new Error("Subscriber disposed the session after commit");
 			fixture.runtime.session.subscribe(
-				appendFailureSubscriber(
+				appendSubscriber(
 					() => {
 						throw cause;
 					},
@@ -317,6 +330,29 @@ describe("pi publication registry append", () => {
 			expect(combined).toBeInstanceOf(AggregateError);
 			expect(aggregateCause(combined)).toStrictEqual(new PiRegistryAttemptError("append", cause));
 		});
+	});
+
+	it("recognises a persisted append after a subscriber reloads the file and leaves the branch", async () => {
+		await withRegistry((fixture) => {
+			const parentId = fixture.manager.appendMessage({ role: "user", content: "flush", timestamp: 0 });
+			const file = requireValue(fixture.manager.getSessionFile());
+			const unsubscribe = fixture.runtime.session.subscribe(
+				appendSubscriber(() => {
+					fixture.manager.setSessionFile(file);
+					fixture.manager.branch(parentId);
+				}),
+			);
+			try {
+				const outcome = fixture.record();
+				const retained = requireValue(fixture.manager.getEntries().at(-1));
+				expect(outcome).toStrictEqual({
+					...pending(fixture, "stale-branch"),
+					observation: { sessionId: fixture.key.sessionId, entryId: retained.id, parentId },
+				});
+			} finally {
+				unsubscribe();
+			}
+		}, true);
 	});
 
 	it("reports real persistence rollback without a pre-append observation", async () => {

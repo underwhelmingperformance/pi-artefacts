@@ -2,6 +2,7 @@
 /// <reference lib="esnext.error" />
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 import type { OperationOrigin, RegistryStatus } from "../api/types.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
@@ -118,6 +119,33 @@ function recorded(recordId: string): RegistryStatus {
 	return { status: "recorded", recordId, persistence: "session-managed" };
 }
 
+function entryCount(manager: ExtensionContext["sessionManager"]): number {
+	return manager instanceof SessionManager ? manager.getEntryCount() : manager.getEntries().length;
+}
+
+function appendedEntries(
+	manager: ExtensionContext["sessionManager"],
+	parentId: string | null,
+	before: number,
+	submitted: PiRegistryReference,
+): PiRegistryBranch["entries"] {
+	const added = entryCount(manager) - before;
+	if (added <= 0) {
+		return [];
+	}
+	// Pi 1.10 stores the submitted object itself. An older sibling can contain identical serialised data.
+	const leaf = manager.getLeafEntry();
+	if (added === 1 && leaf?.type === "custom" && leaf.parentId === parentId && leaf.data === submitted) {
+		return [leaf];
+	}
+
+	// A subscriber can reload the file or append siblings and restore the leaf before appendEntry returns.
+	return manager
+		.getEntries()
+		.slice(-added)
+		.filter((entry) => entry.parentId === parentId);
+}
+
 export class PiRegistryInspection {
 	readonly #ctx: PiRegistryContext;
 	readonly #lifetime: Readonly<AbortSignal>;
@@ -224,7 +252,7 @@ export class PiRegistryAppend<Result> {
 		}
 		let branch: PiRegistryBranch | undefined = undefined;
 		let manager: ExtensionContext["sessionManager"] | undefined = undefined;
-		let previousEntryIds: ReadonlySet<string> = new Set();
+		let before: number | undefined = undefined;
 		try {
 			branch = this.#branch();
 			if (branch.sessionId !== reference.operation.sessionId || branch.sessionId !== this.#inspection.sessionId) {
@@ -244,7 +272,7 @@ export class PiRegistryAppend<Result> {
 				return { registry: pending(recordId, "stale-branch") };
 			}
 			manager = this.#ctx.sessionManager;
-			previousEntryIds = new Set(manager.getEntries().map((entry) => entry.id));
+			before = entryCount(manager);
 			const finalBranch = this.#branch(manager);
 			const finalUnsafe = this.#inspection.unsafe(origin, finalBranch);
 			if (finalUnsafe || finalBranch.leafId !== branch.leafId || finalBranch.sessionId !== branch.sessionId) {
@@ -258,20 +286,20 @@ export class PiRegistryAppend<Result> {
 		}
 
 		let appendError: PiRegistryAttemptError | undefined = undefined;
+		const submitted = structuredClone(reference);
 		try {
-			this.#pi.appendEntry(referenceType(reference), reference);
+			this.#pi.appendEntry(referenceType(reference), submitted);
 		} catch (error) {
 			appendError = new PiRegistryAttemptError("append", errorCause(error));
 		}
 		// The SDK can throw from a subscriber after committing. The void return is never an acknowledgement.
 		let observation: PiRegistryObservation | undefined = undefined;
 		try {
-			// Subscribers can abandon the new entry and restore the old leaf before append returns or throws.
 			const parentId = branch.leafId;
 			const accepted: PiRegistryBranch = {
 				sessionId: manager.getSessionId(),
 				leafId: parentId,
-				entries: manager.getEntries().filter((entry) => entry.parentId === parentId && !previousEntryIds.has(entry.id)),
+				entries: appendedEntries(manager, parentId, before, submitted),
 			};
 			observation =
 				accepted.sessionId === branch.sessionId
