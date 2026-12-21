@@ -12,6 +12,10 @@ import { nodeRenderExport } from "../../src/server/node-render-export.ts";
 import { ExportSizeError } from "../../src/server/render-export.ts";
 import { publishedPreviewFixture } from "../server/published-preview-fixture.ts";
 
+test.use({
+	trace: { mode: "retain-on-failure", snapshots: false, screenshots: false, sources: false, attachments: false },
+});
+
 const render = nodeRenderExport(tmpdir(), process.env["ARTEFACTS_TEST_BROWSER_EXECUTABLE"]);
 const red = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const html = `<!doctype html><title>Published edition</title>
