@@ -12,11 +12,11 @@ features. Each milestone can include several independently testable commits.
 2. **Pi and verification** (complete). The extension uses Pi 1.10.0. Tests cover navigation, cancellation, permission
    prompts and tool discovery. The commit hook checks the staged files in a temporary checkout and selects local tests.
    The installed package has a separate test. The verification baseline below includes startup and publication timings.
-3. **Domain boundaries and host lifecycle** (implemented). The public extension API has been removed. Effect manages
-   static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch selection now
-   distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input schemas,
-   describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi records
-   operations and recovers branch associations in separate modules. PiAppData owns application data grants and
+3. **Domain boundaries and host lifecycle** (fork behaviour unresolved). The public extension API has been removed.
+   Effect manages static viewer ownership through startup, handoff, cancellation and failed shutdown. Pi branch
+   selection now distinguishes startup, rebuilding and readiness. The authoring tool derives action types from the input
+   schemas, describes publication limits and rechecks arguments after hooks. The output schemas define result types. Pi
+   records operations and recovers branch associations in separate modules. PiAppData owns application data grants and
    approvals. PiPrivateReview checks which branch and recipient may use each review, cancels stale requests and waits
    for active commands to finish on shutdown. The runtime retries failed viewer shutdown after session replacement.
    Capture cleanup checks the original branch before applying an approval and recovers an existing receipt if another
@@ -63,13 +63,13 @@ features. Each milestone can include several independently testable commits.
 ## Findings from the architecture review
 
 TypeScript checks the result and approval type for each database request. If the worker exits, the next request reopens
-the existing database. An interrupted mutation still needs a receipt check before retry. A binding merge reads inactive
-branch references once per synchronous pass. Usage reporting scans drafts and library bundles without a limit on the
-number of either. SQLite indexes both the complete operation history and each status. Pi checks whether the active
-branch contains the corresponding references and the entries that authorised the operations. A change to the listing
-invalidates the cursor. Unrelated conversation entries leave it valid. Binding recovery skips operations already checked
-on the active branch. Pi checks up to 32 branch references per database request and continues until it has read the
-branch. The authoring tool describes the request limits and tells Pi how to request the next page.
+the existing database. An interrupted mutation still needs a receipt check before retry. Usage reporting scans drafts
+and library bundles without a limit on the number of either. SQLite indexes both the complete operation history and each
+status. Pi checks whether the active branch contains the corresponding references and the entries that authorised the
+operations. A change to the listing invalidates the cursor. Unrelated conversation entries leave it valid. Binding
+recovery skips operations already checked on the active branch. Pi checks up to 32 branch references per database
+request and continues until it has read the branch. The authoring tool describes the request limits and tells Pi how to
+request the next page.
 
 Pi users can list open viewers and close a specific URL with `/artefacts close`. Closing a tab leaves other tabs
 connected. If Pi cannot return a valid preview receipt, the extension closes the viewer. At startup Pi checks for
@@ -78,11 +78,17 @@ abandoned version pins. Only the store's lock provider can establish that an own
 Application data backups stream to a private JSON file. The reader checks each document and the file checksum on retry.
 An edit during capture invalidates the remaining pages. The extension discards the partial file.
 
-Pi 1.10.0 provides no revision that covers edits across the entire session tree. A fresh private review check still
-reads the transcript to detect duplicate entry IDs on other branches.
+Publishing and reading the current binding still walk the active branch. When Pi 1.10.0 reports that the path includes
+every entry, the extension can skip a separate search for operations on other branches. A fresh private review check
+still reads the transcript to detect duplicate entry IDs because Pi provides no revision that covers edits across the
+entire session tree.
 
-Forks of unpublished artefacts copy the draft. Forks at a published version start from the selected version and keep
-later edits private to the original session. This differs from the broader draft inheritance in the architecture.
+Forks at a published version start from the selected version and leave later edits in the original session. The
+architecture also calls for a way to copy unpublished changes.
+
+Forking from before the first publication copies the current draft. A test in two disposable Pi sessions published a
+draft, edited the file again and forked from before publication. Both a live fork and a fork opened at startup received
+the later edits. The extension needs a rule for which edits a historical fork may copy.
 
 ## Verification baseline
 
