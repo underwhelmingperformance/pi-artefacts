@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
+import type { ReadonlyDeep } from "type-fest";
+
 import { parseIdentifier } from "../api/identifiers.ts";
 import type {
 	AnnotationId,
@@ -51,11 +53,13 @@ import {
 	DraftAlreadyPublishedError,
 } from "../domain/copy-attachment.ts";
 import type { CopyAttachmentRecord } from "../domain/copy-attachment.ts";
+import { checkDraftPaths } from "../domain/draft.ts";
 import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
 import type { FeedbackSelection } from "../domain/feedback.ts";
-import { arrayValues, InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
-import { DEFAULT_FILE_INPUT_LIMITS } from "../domain/owned-files.ts";
-import type { FileInputLimits } from "../domain/owned-files.ts";
+import { FILE_PATH_LIMITS } from "../domain/file-path.ts";
+import { arrayValues, fixedDataFields, InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
+import { DEFAULT_FILE_INPUT_LIMITS, OwnedFiles } from "../domain/owned-files.ts";
+import type { CapturedFile, FileInputLimits } from "../domain/owned-files.ts";
 import {
 	committedOperation,
 	decodePublicationRegistry,
@@ -244,6 +248,12 @@ const schema = `
 		UNIQUE (successor),
 		UNIQUE (new_draft)
 	) STRICT;
+	CREATE TABLE IF NOT EXISTS reference_draft (
+		operation_key TEXT NOT NULL REFERENCES operation(operation_key),
+		path TEXT NOT NULL,
+		payload BLOB NOT NULL,
+		PRIMARY KEY (operation_key, path)
+	) STRICT;
 	CREATE VIEW IF NOT EXISTS publication AS SELECT * FROM operation WHERE kind = 'publish';
 	CREATE UNIQUE INDEX IF NOT EXISTS cleanup_by_target ON operation(session_id, consumer_id, cleanup_target)
 		WHERE kind = 'capture-cleanup';
@@ -377,6 +387,27 @@ function requireReceiptPage(limit: number, after: string | undefined): void {
 
 function invalid(message: string): never {
 	throw new StorageRecordError("SQLite publication", new InputValidationError(message));
+}
+
+function verifiedReferenceDraft(
+	input: readonly { readonly path: unknown; readonly data: unknown }[],
+	digest: string,
+	limits: FileInputLimits,
+): OwnedFiles {
+	const files = new OwnedFiles(
+		input.map(({ path, data }) => ({ path, content: { kind: "bytes", data } })),
+		limits,
+	);
+	const metadata = OwnedFiles.inventoryOf(files);
+	const inventory = parseCaptureInventory(metadata, limits);
+	if (inventory.digest !== digest || metadata.some((file, index) => file.path !== input[index]?.path)) {
+		return invalid("The working draft disagrees with its reference reservation");
+	}
+	checkDraftPaths(
+		inventory.files.map((file) => file.path),
+		"html",
+	);
+	return files;
 }
 
 export function decodePendingCleanup(value: unknown, limits: FileInputLimits): PendingCaptureCleanup {
@@ -1354,8 +1385,72 @@ export class SqlitePublications {
 		return this.#reserveBinding(decodeBindingCreateRecord(input), (record) => record.kind === "create");
 	}
 
-	reserveReference(input: ReferenceAttachmentRecord): ReferenceAttachmentRecord {
-		return this.#reserveBinding(decodeReferenceAttachmentRecord(input), isReferenceAttachment);
+	reserveReference(
+		input: ReferenceAttachmentRecord,
+		initialFiles?: ReadonlyDeep<CapturedFile[]>,
+	): ReferenceAttachmentRecord {
+		const record = decodeReferenceAttachmentRecord(input);
+		if (initialFiles === undefined) {
+			return this.#reserveBinding(record, isReferenceAttachment);
+		}
+		const digest = record.initialDraftDigest;
+		if (digest === undefined) {
+			return invalid("An ordinary reference cannot include working draft files");
+		}
+		const captured = arrayValues(initialFiles, this.#limits.files).map((file) => {
+			const fields = fixedDataFields(file, [["info", "data"]]);
+			const info = fields.get("info");
+			const path = fixedDataFields(info, [["path", "bytes", "sha256"]]).get("path");
+			return { info, path, data: fields.get("data") };
+		});
+		const files = verifiedReferenceDraft(captured, digest, this.#limits);
+		if (
+			!isDeepStrictEqual(
+				captured.map(({ info }) => info),
+				OwnedFiles.inventoryOf(files),
+			)
+		) {
+			return invalid("The working draft files disagree with their inventory");
+		}
+		return this.#reserveBinding(record, isReferenceAttachment, files);
+	}
+
+	referenceDraft(operation: OperationKey): readonly CapturedFile[] {
+		const snapshot = this.#transaction("read", () => {
+			const record = this.read(operation);
+			if (
+				!record ||
+				!isReferenceAttachment(record) ||
+				record.state !== "reserved" ||
+				record.initialDraftDigest === undefined
+			) {
+				return invalid("Expected a reserved reference with a working draft");
+			}
+			const key = this.#key(record.operation);
+			const bounded = this.#database
+				.prepare(`
+					SELECT count(*) FROM reference_draft WHERE operation_key = ?
+					HAVING count(*) BETWEEN 1 AND ? AND sum(length(payload)) <= ? AND max(length(CAST(path AS BLOB))) <= ?
+				`)
+				.get(key, this.#limits.files, this.#limits.versionBytes, FILE_PATH_LIMITS.bytes);
+			if (!bounded) {
+				return invalid("The reserved working draft is missing or exceeds its file limits");
+			}
+			const rows = this.#database
+				.prepare("SELECT path, payload FROM reference_draft WHERE operation_key = ? ORDER BY path")
+				.all(key);
+			return { rows, digest: record.initialDraftDigest };
+		});
+		try {
+			const files = verifiedReferenceDraft(
+				snapshot.rows.map((row) => ({ path: row["path"], data: row["payload"] })),
+				snapshot.digest,
+				this.#limits,
+			);
+			return OwnedFiles.filesOf(files);
+		} catch (error) {
+			throw new StorageRecordError("reserved working draft", errorCause(error));
+		}
 	}
 
 	reserveCopy(input: CopyAttachmentRecord): CopyAttachmentRecord {
@@ -1369,6 +1464,7 @@ export class SqlitePublications {
 	#reserveBinding<Reservation extends NewBinding>(
 		record: Reservation,
 		matches: (candidate: StoredOperation) => candidate is Reservation,
+		initialFiles?: OwnedFiles,
 	): Reservation {
 		return this.#transaction("write", () => {
 			if (record.state !== "reserved") {
@@ -1379,7 +1475,10 @@ export class SqlitePublications {
 				if (
 					!matches(existing) ||
 					existing.requestDigest !== record.requestDigest ||
-					workspace(existing) !== workspace(record)
+					workspace(existing) !== workspace(record) ||
+					(isReferenceAttachment(existing) &&
+						isReferenceAttachment(record) &&
+						existing.initialDraftDigest !== record.initialDraftDigest)
 				) {
 					throw bindingConflict(record, "operation");
 				}
@@ -1398,6 +1497,18 @@ export class SqlitePublications {
 				this.#requireAttachmentSource(record);
 			}
 			this.#insert(record);
+			if (isReferenceAttachment(record) && record.initialDraftDigest !== undefined) {
+				if (!initialFiles) {
+					return invalid("A new working draft reservation requires its files");
+				}
+				const key = this.#key(record.operation);
+				const insert = this.#database.prepare(
+					"INSERT INTO reference_draft(operation_key, path, payload) VALUES (?, ?, ?)",
+				);
+				for (const { info, data } of OwnedFiles.filesOf(initialFiles)) {
+					insert.run(key, info.path, data);
+				}
+			}
 			return record;
 		});
 	}
@@ -1500,6 +1611,9 @@ export class SqlitePublications {
 				throw bindingConflict(expected, "origin");
 			}
 			this.#update(record, next);
+			if (isReferenceAttachment(record) && record.initialDraftDigest !== undefined) {
+				this.#database.prepare("DELETE FROM reference_draft WHERE operation_key = ?").run(this.#key(record.operation));
+			}
 			return next;
 		});
 	}

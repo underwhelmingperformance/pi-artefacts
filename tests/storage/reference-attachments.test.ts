@@ -5,10 +5,17 @@ import { describe, expect, it, vi } from "vitest";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { BindingCreateConflictError } from "../../src/domain/binding-create.ts";
+import { parseCaptureInventory } from "../../src/domain/capture-inventory.ts";
 import { InputValidationError } from "../../src/domain/input-errors.ts";
 import { OwnedFiles } from "../../src/domain/owned-files.ts";
 import { ownPublication, PublicationConflictError } from "../../src/domain/publication.ts";
-import { attachmentOwner, ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
+import {
+	attachmentOwner,
+	decodeReferenceAttachmentRecord,
+	ownReferenceAttachment,
+	PUBLISHED_INHERITANCE_CONSUMER,
+	ReferenceAttachmentConflictError,
+} from "../../src/domain/reference-attachment.ts";
 import { BindingCreates } from "../../src/storage/binding-creates.ts";
 import { nodeDraftSourceIo } from "../../src/storage/draft-source.ts";
 import { Drafts } from "../../src/storage/drafts.ts";
@@ -16,9 +23,10 @@ import { DEFAULT_PUBLICATION_OPERATION_LIMITS, PublicationNamespace } from "../.
 import { Publications } from "../../src/storage/publications.ts";
 import { ReferenceAttachments } from "../../src/storage/reference-attachments.ts";
 import type { ReferenceAttachmentNamespace } from "../../src/storage/reference-attachments.ts";
+import { RetainedReferences } from "../../src/storage/retained-references.ts";
 import { TreeVerificationError } from "../../src/storage/sealed-tree.ts";
 import { StoreRoot } from "../../src/storage/store-root.ts";
-import { observeAttachments, interruptAttachment } from "./attachment-evidence.ts";
+import { attachmentEvidence, observeAttachments, interruptAttachment } from "./attachment-evidence.ts";
 import { createInput, CreateProtocol } from "./binding-create-fixtures.ts";
 import { nextPublication, publicationInput, PublicationProtocol } from "./publication-fixtures.ts";
 import {
@@ -93,7 +101,90 @@ function releaseFailureLocks(root: StoreRoot) {
 	};
 }
 
+function editedDraft(text: string) {
+	return new OwnedFiles([
+		{ path: "index.html", content: { kind: "utf8", text } },
+		{ path: "new.bin", content: { kind: "bytes", data: new Uint8Array([0, 255]) } },
+	]);
+}
+
 describe("reference attachments", () => {
+	it.each([
+		["wrong consumer", "other", "pi", ["index.html"]],
+		["wrong feedback", PUBLISHED_INHERITANCE_CONSUMER, "consumer", ["index.html"]],
+		["missing entry", PUBLISHED_INHERITANCE_CONSUMER, "pi", ["asset.js"]],
+		["unsupported document", PUBLISHED_INHERITANCE_CONSUMER, "pi", ["index.html", "extra.xhtml"]],
+	] as const)("rejects a draft with %s before retaining the version", async (_reason, consumerId, feedback, paths) => {
+		await withReferenceStore(async (root) => {
+			const { version } = await seedReferenceVersion(root);
+			const original = attachmentInput(version.ref, feedback);
+			const input = { ...original, origin: { ...original.origin, consumerId } };
+			const files = new OwnedFiles(paths.map((path) => ({ path, content: { kind: "utf8", text: "" } })));
+			const attachments = new ReferenceAttachments(root, new AttachmentProtocol());
+			const inspect = () => root.run((scope) => new RetainedReferences(root).run(scope, (fence) => fence.inspect()));
+			const before = await inspect();
+			await expect(root.run((scope) => attachments.attachRecord(input, scope, files))).rejects.toBeInstanceOf(
+				InputValidationError,
+			);
+			await expect(inspect()).resolves.toStrictEqual(before);
+		});
+	});
+
+	it("restores the approved draft after restart and preserves edits made before commit", async () => {
+		await withReferenceStore(async (root) => {
+			const { first } = await attachmentSource(root);
+			const original = attachmentInput(first.version.ref);
+			const input = {
+				...original,
+				origin: { ...original.origin, consumerId: PUBLISHED_INHERITANCE_CONSUMER },
+			};
+			const initial = editedDraft("unpublished changes");
+			const gate = new AttachmentProtocol();
+			const attachments = new ReferenceAttachments(root, gate);
+			const failure = interruptAttachment(root, "afterReserve");
+			await expect(root.run((scope) => attachments.attachRecord(input, scope, initial))).rejects.toBe(failure);
+
+			const { operation } = ownReferenceAttachment(input, root.identity.storageId);
+			const reserved = decodeReferenceAttachmentRecord(attachmentEvidence(root, operation), operation);
+			const entry = join(reserved.result.binding.draft.directory, "index.html");
+			await expect(
+				root.run((scope) => attachments.attachRecord(input, scope, editedDraft("later"))),
+			).rejects.toStrictEqual(new ReferenceAttachmentConflictError("operation"));
+			const reopened = await StoreRoot.open(root.path);
+			try {
+				const retry = new ReferenceAttachments(reopened, gate);
+				const interrupted = interruptAttachment(reopened, "beforeCommit");
+				await expect(reopened.run((scope) => retry.attachRecord(input, scope))).rejects.toBe(interrupted);
+				const { binding } = reserved.result;
+				const collected = await reopened.run((scope) =>
+					new Drafts(reopened).collect({ id: binding.draft.id, owner: attachmentOwner(reserved) }, scope),
+				);
+				expect({
+					files: OwnedFiles.filesOf(collected),
+					digest: reserved.initialDraftDigest,
+					selected: binding.selectedVersion,
+					base: binding.draft.sourceVersion,
+					feedback: binding.feedback,
+				}).toStrictEqual({
+					files: OwnedFiles.filesOf(initial),
+					digest: parseCaptureInventory(OwnedFiles.inventoryOf(initial)).digest,
+					selected: first.version.ref,
+					base: first.version.ref,
+					feedback: { kind: "pi", bindingId: binding.id, sessionId: input.origin.sessionId },
+				});
+				await writeFile(entry, "child edit");
+				const committed = { ...reserved, state: "committed" };
+				expect({
+					record: await reopened.run((scope) => retry.attachRecord(input, scope)),
+					replay: await reopened.run((scope) => retry.attachRecord(input, scope)),
+					entry: await readFile(entry, "utf8"),
+				}).toStrictEqual({ record: committed, replay: committed, entry: "child edit" });
+			} finally {
+				await reopened.close();
+			}
+		});
+	});
+
 	it("stores the attachment in SQLite after the supplied namespace admits it", async () => {
 		await withReferenceStore(async (root) => {
 			const source = await seedReferenceVersion(root);

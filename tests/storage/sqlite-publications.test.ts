@@ -38,7 +38,11 @@ import {
 	PublicationConflictError,
 } from "../../src/domain/publication.ts";
 import type { StoredPublicationRecord } from "../../src/domain/publication.ts";
-import { ownReferenceAttachment, ReferenceAttachmentConflictError } from "../../src/domain/reference-attachment.ts";
+import {
+	ownReferenceAttachment,
+	PUBLISHED_INHERITANCE_CONSUMER,
+	ReferenceAttachmentConflictError,
+} from "../../src/domain/reference-attachment.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity, operationKeyDigest } from "../../src/domain/storage-model.ts";
 import { PublicationFailurePersistenceError, StorageIoError } from "../../src/storage/errors.ts";
@@ -118,10 +122,14 @@ function proposal(current: BindingSnapshot = binding, base = current.selectedVer
 	} as const;
 }
 
-function referenceProposal() {
+function referenceProposal(consumerId = "consumer") {
 	const { ref } = allocation;
 	const request = { mode: "reference", feedback: "pi", ref };
-	const input = ownReferenceAttachment({ ...createInput(), request }, identity.storageId);
+	const original = createInput();
+	const input = ownReferenceAttachment(
+		{ ...original, origin: { ...original.origin, consumerId }, request },
+		identity.storageId,
+	);
 	const { result } = createProposal({
 		id: draftIdentifier("binding", `binding_${crypto.randomUUID()}`),
 		artefactId: ref.artefactId,
@@ -135,6 +143,16 @@ function referenceProposal() {
 			binding: { ...result.binding, selectedVersion: ref, draft: { ...result.binding.draft, sourceVersion: ref } },
 		},
 	} as const;
+}
+
+function inheritedDraft(text = "unsaved") {
+	const files = new OwnedFiles([
+		{ path: "index.html", content: { kind: "utf8", text } },
+		{ path: "texture.bin", content: { kind: "bytes", data: new Uint8Array([0, 255, 128]) } },
+	]);
+	const initialDraftDigest = parseCaptureInventory(files.inventory).digest;
+	const record = { ...referenceProposal(PUBLISHED_INHERITANCE_CONSUMER), initialDraftDigest };
+	return { record, files: files.readFiles() };
 }
 
 function copyProposal(source: "draft" | "published") {
@@ -1522,6 +1540,74 @@ describe("binding attachments in SQLite", () => {
 		const committed = { ...reserved, state: "committed" };
 		await expect(writer.commitReference(reserved, gate)).resolves.toStrictEqual(committed);
 		await expect(writer.commitReference(reserved, denied)).resolves.toStrictEqual(committed);
+	});
+
+	it("keeps the first working draft available to other connections until the reference commits", async () => {
+		await using resources = new AsyncDisposableStack();
+		const { writer, competitor } = await competitors(resources);
+		const { record, files } = inheritedDraft();
+		const { operation } = record;
+		const changed = inheritedDraft("later");
+		const reservation = await writer.reserveReference(record, files);
+		expect([reservation, await competitor.reserveReference(record)]).toStrictEqual([record, record]);
+		await expect(competitor.reserveReference({ ...changed.record, operation }, changed.files)).rejects.toStrictEqual(
+			new ReferenceAttachmentConflictError("operation"),
+		);
+		await expect(writer.commitReference(record, denied)).rejects.toStrictEqual(
+			new ReferenceAttachmentConflictError("origin"),
+		);
+		const copied = await competitor.referenceDraft(operation);
+		const committed = { ...record, state: "committed" };
+		const receipt = await competitor.commitReference(record, gate);
+		expect([copied, receipt, await writer.reserveReference(record, files)]).toStrictEqual([
+			files,
+			committed,
+			committed,
+		]);
+		await expect(writer.referenceDraft(operation)).rejects.toThrow(StorageRecordError);
+	});
+
+	it("refuses unauthorised, incomplete or inconsistent working drafts before reserving the reference", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		publish(store, proposal());
+		const { record, files } = inheritedDraft();
+		const ordinary = referenceProposal();
+		expect(() => store.reserveReference({ ...ordinary, initialDraftDigest: record.initialDraftDigest }, files)).toThrow(
+			StorageRecordError,
+		);
+		expect(() => store.reserveReference(ordinary, files)).toThrow(StorageRecordError);
+		expect(() => store.reserveReference(record)).toThrow(StorageRecordError);
+		expect(() => store.reserveReference(record, inheritedDraft("other").files)).toThrow(StorageRecordError);
+		expect([store.read(record.operation), store.read(ordinary.operation)]).toStrictEqual([undefined, undefined]);
+	});
+
+	it.each([
+		["altered bytes", "UPDATE reference_draft SET payload = x'00'"],
+		["non-canonical paths", "UPDATE reference_draft SET path = './' || path"],
+		["missing files", "DELETE FROM reference_draft"],
+	] as const)("refuses to recover a working draft with %s", (_fault, change) => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		publish(store, proposal());
+		const { record, files } = inheritedDraft();
+		store.reserveReference(record, files);
+		database.exec(change);
+		expect(() => store.referenceDraft(record.operation)).toThrow(StorageRecordError);
+	});
+
+	it("rolls back the working draft and its receipt together if deletion fails", () => {
+		using database = new DatabaseSync(":memory:");
+		const store = new SqlitePublications(database, identity);
+		publish(store, proposal());
+		const { record, files } = inheritedDraft();
+		store.reserveReference(record, files);
+		database.exec("CREATE TRIGGER refuse BEFORE DELETE ON reference_draft BEGIN SELECT RAISE(ABORT, 'refuse'); END");
+		expect(() => store.commitReference(record, gate)).toThrow("refuse");
+		expect([store.read(record.operation), store.referenceDraft(record.operation)]).toStrictEqual([record, files]);
+		database.exec("DROP TRIGGER refuse");
+		store.commitReference(record, gate);
+		expect(database.prepare("SELECT * FROM reference_draft").all()).toStrictEqual([]);
 	});
 
 	it("publishes from a new reference binding without adding a catalogue entry", async () => {

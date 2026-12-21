@@ -140,6 +140,7 @@ const dispatch: Dispatch = {
 	versions: (store, query) => store.versions(...query.args),
 	reserveCreate: (store, query) => store.reserveCreate(...query.args),
 	reserveReference: (store, query) => store.reserveReference(...query.args),
+	referenceDraft: (store, query) => store.referenceDraft(...query.args),
 	reserveCopy: (store, query) => store.reserveCopy(...query.args),
 	captureCopy: (store, query) => store.captureCopy(...query.args),
 	commitCreate: (store, query, port) => store.commitCreate(query.args[0], createAuthority(port)),

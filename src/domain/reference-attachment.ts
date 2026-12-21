@@ -10,6 +10,8 @@ import { StorageRecordError } from "./storage-errors.ts";
 import { decodeBindingSnapshot, operationKeyDigest, parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
 
+export const PUBLISHED_INHERITANCE_CONSUMER = "pi-artefacts:published-inheritance";
+
 export type AttachmentOrigin = Pick<OperationOrigin, "sessionId" | "consumerId" | "anchorEntryId">;
 export type ReferenceAttachmentRequest = Omit<AttachInput, "mode"> & { readonly mode: "reference" };
 
@@ -33,6 +35,7 @@ export interface ReferenceAttachmentRecord extends ReferenceAttachmentInput {
 	readonly kind: "attach";
 	readonly state: "reserved" | "committed";
 	readonly result: CommittedAttachment;
+	readonly initialDraftDigest?: string;
 }
 
 export class ReferenceAttachmentConflictError extends Error {
@@ -104,9 +107,18 @@ export function attachmentOwner(record: ReferenceAttachmentRecord): DraftOwner {
 
 export function decodeReferenceAttachmentRecord(value: unknown, expected?: OperationKey): ReferenceAttachmentRecord {
 	try {
-		const fields = fixedDataFields(value, [
+		const fields = publicationFields(
+			value,
 			["schemaVersion", "kind", "operation", "origin", "workspaceId", "request", "requestDigest", "state", "result"],
-		]);
+			["initialDraftDigest"],
+		);
+		const initialDraftDigest = fields.get("initialDraftDigest");
+		if (
+			fields.has("initialDraftDigest") &&
+			(typeof initialDraftDigest !== "string" || !/^[\da-f]{64}$/u.test(initialDraftDigest))
+		) {
+			throw new InputValidationError("Invalid working draft digest");
+		}
 		const operation = parseOperationKey(fields.get("operation"));
 		const origin = attachmentOrigin(fields.get("origin"));
 		const workspaceId = attachmentWorkspace(fields.get("workspaceId"), origin.consumerId);
@@ -122,6 +134,8 @@ export function decodeReferenceAttachmentRecord(value: unknown, expected?: Opera
 			(expected !== undefined && operationKeyDigest(operation) !== operationKeyDigest(expected)) ||
 			operation.sessionId !== origin.sessionId ||
 			operation.consumerId !== origin.consumerId ||
+			(initialDraftDigest !== undefined &&
+				(origin.consumerId !== PUBLISHED_INHERITANCE_CONSUMER || request.feedback !== "pi")) ||
 			fields.get("requestDigest") !== requestDigest ||
 			!binding.selectedVersion ||
 			!sameReference(binding.selectedVersion, request.ref) ||
@@ -141,6 +155,7 @@ export function decodeReferenceAttachmentRecord(value: unknown, expected?: Opera
 			workspaceId,
 			request,
 			requestDigest,
+			...(typeof initialDraftDigest === "string" ? { initialDraftDigest } : {}),
 			state,
 			result: {
 				binding: {

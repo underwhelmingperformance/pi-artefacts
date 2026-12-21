@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 
 import type { DraftCopyRequest } from "../domain/copy-attachment.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import { PUBLISHED_INHERITANCE_CONSUMER } from "../domain/reference-attachment.ts";
 import { parseOperationKey } from "../domain/storage-model.ts";
 import type { OperationKey } from "../domain/storage-model.ts";
 import type { PiProjectedBinding } from "./active-branch-binding-projection.ts";
 import type { PiRegistryBranch } from "./registry-append.ts";
 import { BINDING_MUTATION_REFERENCE_TYPE, readRegistryReference } from "./registry-reference.ts";
 
-export const PUBLISHED_INHERITANCE_CONSUMER = "pi-artefacts:published-inheritance";
+export { PUBLISHED_INHERITANCE_CONSUMER } from "../domain/reference-attachment.ts";
 export const UNPUBLISHED_INHERITANCE_CONSUMER = "pi-artefacts:unpublished-inheritance";
 
 export function inheritanceConsumer(source: PiProjectedBinding): string {

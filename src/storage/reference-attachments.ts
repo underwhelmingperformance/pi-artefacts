@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { draftEntry, draftIdentifier } from "../domain/draft.ts";
+import { parseCaptureInventory } from "../domain/capture-inventory.ts";
+import { checkDraftPaths, draftEntry, draftIdentifier } from "../domain/draft.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
+import { OwnedFiles } from "../domain/owned-files.ts";
 import {
 	attachmentOwner,
 	decodeReferenceAttachmentRecord,
 	ownReferenceAttachment,
+	PUBLISHED_INHERITANCE_CONSUMER,
 	ReferenceAttachmentConflictError,
 } from "../domain/reference-attachment.ts";
 import type {
@@ -58,6 +61,10 @@ interface ReferenceAttachmentRetry {
 	readonly failure: Error;
 }
 
+interface AttachmentProposal extends ReferenceAttachmentInput {
+	readonly initialDraftDigest?: string;
+}
+
 class ReferenceAttachmentRecoveryError extends AggregateError {
 	override readonly name = "ReferenceAttachmentRecoveryError";
 	constructor(primaryFailure: unknown, recoveryFailure: unknown) {
@@ -68,14 +75,12 @@ class ReferenceAttachmentRecoveryError extends AggregateError {
 	}
 }
 
-function matchesAttachment(
-	input: ReferenceAttachmentInput,
-	record: StoredOperation,
-): record is ReferenceAttachmentRecord {
+function matchesAttachment(input: AttachmentProposal, record: StoredOperation): record is ReferenceAttachmentRecord {
 	return (
 		isReferenceAttachment(record) &&
 		record.requestDigest === input.requestDigest &&
-		record.workspaceId === input.workspaceId
+		record.workspaceId === input.workspaceId &&
+		(input.initialDraftDigest === undefined || input.initialDraftDigest === record.initialDraftDigest)
 	);
 }
 
@@ -117,8 +122,8 @@ export class ReferenceAttachments {
 	}
 
 	/** Returns the first canonical committed record only after the owned native scope drains. */
-	attachRecord(value: unknown, admission: LockScope): Promise<ReferenceAttachmentRecord> {
-		const input = ownReferenceAttachment(value, this.#root.identity.storageId);
+	attachRecord(value: unknown, admission: LockScope, initialFiles?: OwnedFiles): Promise<ReferenceAttachmentRecord> {
+		const input = this.#proposal(value, initialFiles);
 		const known: { record?: ReferenceAttachmentRecord } = {};
 		const recovery: { record?: ReferenceAttachmentRecord; failure?: Error } = {};
 		const operationConflict = (): ReferenceAttachmentConflictError => {
@@ -205,7 +210,12 @@ export class ReferenceAttachments {
 						requireOrigin(input.origin);
 						await this.#namespace.admit(input.operation, scope);
 						recovery.record = await this.#reservation(input, scope);
-						const reserved = await this.#root.publications(scope).reserveReference(recovery.record);
+						const reserved = await this.#root
+							.publications(scope)
+							.reserveReference(
+								recovery.record,
+								initialFiles === undefined ? undefined : OwnedFiles.filesOf(initialFiles),
+							);
 						if (!sameReservation(recovery.record, reserved)) {
 							throw operationConflict();
 						}
@@ -240,6 +250,9 @@ export class ReferenceAttachments {
 								ref: record.request.ref,
 							},
 							scope,
+							record.initialDraftDigest === undefined
+								? undefined
+								: { operation: record.operation, digest: record.initialDraftDigest },
 						);
 						if (!isDeepStrictEqual(draft, record.result.binding.draft)) {
 							throw new StorageRecordError(
@@ -301,7 +314,23 @@ export class ReferenceAttachments {
 		});
 	}
 
-	#reservation(input: ReferenceAttachmentInput, scope: LockScope): Promise<ReferenceAttachmentRecord> {
+	#proposal(value: unknown, initialFiles?: OwnedFiles): AttachmentProposal {
+		const input = ownReferenceAttachment(value, this.#root.identity.storageId);
+		if (initialFiles === undefined) {
+			return input;
+		}
+		if (input.origin.consumerId !== PUBLISHED_INHERITANCE_CONSUMER || input.request.feedback !== "pi") {
+			throw new InputValidationError("Working draft files require published inheritance with Pi feedback");
+		}
+		const inventory = parseCaptureInventory(OwnedFiles.inventoryOf(initialFiles), this.#root.fileLimits);
+		checkDraftPaths(
+			inventory.files.map((file) => file.path),
+			"html",
+		);
+		return { ...input, initialDraftDigest: inventory.digest };
+	}
+
+	#reservation(input: AttachmentProposal, scope: LockScope): Promise<ReferenceAttachmentRecord> {
 		return new RetainedReferences(this.#root).run(scope, async (fence, referenceScope) => {
 			// Retention can survive a failed first record write; it must not become a second reservation authority.
 			await fence.retainPublished({
@@ -376,7 +405,7 @@ export class ReferenceAttachments {
 	}
 
 	async #requireRecord(
-		input: ReferenceAttachmentInput,
+		input: AttachmentProposal,
 		original: ReferenceAttachmentRecord,
 		operationConflict: () => ReferenceAttachmentConflictError,
 		scope: LockScope,
@@ -398,7 +427,7 @@ export class ReferenceAttachments {
 	}
 
 	async #recoverRecord(
-		input: ReferenceAttachmentInput,
+		input: AttachmentProposal,
 		record: ReferenceAttachmentRecord | undefined,
 		primary: unknown,
 		scope: LockScope,

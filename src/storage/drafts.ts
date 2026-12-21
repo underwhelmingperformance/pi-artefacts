@@ -3,8 +3,10 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import type { ReadonlyDeep } from "type-fest";
+
 import { parseIdentifier } from "../api/identifiers.ts";
-import type { DraftId, DraftSnapshot, Format } from "../api/types.ts";
+import type { DraftId, DraftSnapshot, Format, VersionRef } from "../api/types.ts";
 import { parseCaptureInventory } from "../domain/capture-inventory.ts";
 import {
 	checkDraftPaths,
@@ -20,9 +22,11 @@ import {
 import type { DraftOwner, DraftRecord } from "../domain/draft.ts";
 import { InputValidationError, validateInput } from "../domain/input-errors.ts";
 import { OwnedFiles } from "../domain/owned-files.ts";
+import type { CapturedFile } from "../domain/owned-files.ts";
 import { publicationFields } from "../domain/publication.ts";
 import { referenceRef, sameReference } from "../domain/retained-reference.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
+import type { OperationKey } from "../domain/storage-model.ts";
 import { hasFileErrorCode } from "./atomic-errors.ts";
 import { nodeAtomicMetadataIo } from "./atomic-file-io.ts";
 import { CheckedJsonRecordReader } from "./checked-json-record.ts";
@@ -86,6 +90,11 @@ interface NewDraft {
 	readonly format: Format;
 	readonly copiedFrom?: DraftRecord["copiedFrom"];
 	readonly captureDigest?: string;
+}
+
+interface InitialDraft {
+	readonly operation: OperationKey;
+	readonly digest: string;
 }
 
 function allocation(fields: ReadonlyMap<string, unknown>): { readonly id: DraftId; readonly owner: DraftOwner } {
@@ -187,11 +196,7 @@ export class Drafts {
 		});
 		return this.#root.track(admission, () =>
 			runIoScope(async (cloneScope) => {
-				const read = await new PublishedReads(this.#root).read({ ref: input.ref }, cloneScope);
-				const files = new OwnedFiles(
-					read.files.map(({ info, data }) => ({ path: info.path, content: { kind: "bytes", data } })),
-					this.#root.fileLimits,
-				);
+				const files = await this.#cloneFiles(input.ref, cloneScope);
 				const generation = await new RetainedReferences(this.#root).run(cloneScope, async (fence, referenceScope) => {
 					const source = await this.#root.publications(referenceScope).publishedReference(input.ref);
 					if (!source) {
@@ -225,16 +230,21 @@ export class Drafts {
 	}
 
 	/** Only a durable attachment reservation may resume its complete, owner-matching version clone. */
-	cloneVersionReserved(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
-		return this.#cloneVersionReserved(value, admission, false);
+	cloneVersionReserved(value: unknown, admission: LockScope, initialDraft?: InitialDraft): Promise<DraftSnapshot> {
+		return this.#cloneVersionReserved(value, admission, initialDraft ?? "reference");
 	}
 
 	/** A durable COPY reservation installs an unpublished generation in a new lineage. */
 	copyVersionReserved(value: unknown, admission: LockScope): Promise<DraftSnapshot> {
-		return this.#cloneVersionReserved(value, admission, true);
+		return this.#cloneVersionReserved(value, admission, "copy");
 	}
 
-	#cloneVersionReserved(value: unknown, admission: LockScope, copy: boolean): Promise<DraftSnapshot> {
+	#cloneVersionReserved(
+		value: unknown,
+		admission: LockScope,
+		mode: "reference" | "copy" | InitialDraft,
+	): Promise<DraftSnapshot> {
+		const copy = mode === "copy";
 		const input = validateInput(() => {
 			const fields = publicationFields(value, ["id", "owner", "ref"]);
 			const allocated = allocation(fields);
@@ -269,11 +279,7 @@ export class Drafts {
 					return resumed;
 				}
 				// The durable draft reference protects the source across the independently pinned content read.
-				const read = await new PublishedReads(this.#root).read({ ref: input.ref }, cloneScope);
-				const files = new OwnedFiles(
-					read.files.map(({ info, data }) => ({ path: info.path, content: { kind: "bytes", data } })),
-					this.#root.fileLimits,
-				);
+				const files = await this.#cloneFiles(typeof mode === "string" ? input.ref : mode, cloneScope);
 				checkDraftPaths(
 					OwnedFiles.inventoryOf(files).map((file) => file.path),
 					reserved.format,
@@ -284,6 +290,26 @@ export class Drafts {
 				});
 			}, admission.signal),
 		);
+	}
+
+	async #cloneFiles(source: VersionRef | InitialDraft, scope: LockScope): Promise<OwnedFiles> {
+		const own = (files: ReadonlyDeep<CapturedFile[]>) =>
+			new OwnedFiles(
+				files.map(({ info, data }) => ({ path: info.path, content: { kind: "bytes", data } })),
+				this.#root.fileLimits,
+			);
+		if (!("operation" in source)) {
+			const read = await new PublishedReads(this.#root).read({ ref: source }, scope);
+			return own(read.files);
+		}
+		const owned = own(await this.#root.publications(scope).referenceDraft(source.operation));
+		if (parseCaptureInventory(OwnedFiles.inventoryOf(owned), this.#root.fileLimits).digest !== source.digest) {
+			throw new StorageRecordError(
+				"reference attachment draft",
+				new InputValidationError("Draft files disagree with the reservation"),
+			);
+		}
+		return owned;
 	}
 
 	async #resumeVersion(

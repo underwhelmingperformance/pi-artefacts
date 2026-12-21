@@ -525,9 +525,18 @@ class PublicationQueries {
 		}));
 	}
 
-	reserveReference(input: Queries["reserveReference"]["args"][0]): Promise<Result<"reserveReference">> {
+	reserveReference(
+		input: Queries["reserveReference"]["args"][0],
+		initialFiles?: Queries["reserveReference"]["args"][1],
+	): Promise<Result<"reserveReference">> {
 		return this.#send<"reserveReference">(() => ({
-			query: { method: "reserveReference", args: [decodeReferenceAttachmentRecord(input)] },
+			query: { method: "reserveReference", args: [decodeReferenceAttachmentRecord(input), initialFiles] },
+		}));
+	}
+
+	referenceDraft(operation: Queries["referenceDraft"]["args"][0]): Promise<Result<"referenceDraft">> {
+		return this.#send<"referenceDraft">(() => ({
+			query: { method: "referenceDraft", args: [parseOperationKey(operation)] },
 		}));
 	}
 
