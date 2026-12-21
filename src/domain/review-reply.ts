@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
+
 import { parseIdentifier } from "../api/identifiers.ts";
 import type { AnnotationId, ReplyId, ReplyReceipt } from "../api/types.ts";
 import { decodeFeedbackSelection } from "./feedback.ts";
 import type { FeedbackSelection } from "./feedback.ts";
 import { fixedDataFields, InputValidationError, validateInput } from "./input-errors.ts";
-import { reviewDigest, reviewHash, reviewPlainComment } from "./review-journal.ts";
+import { ReviewConflictError, reviewDigest, reviewHash, reviewPlainComment } from "./review-journal.ts";
 import { parseOperationKey } from "./storage-model.ts";
 import type { OperationKey } from "./storage-model.ts";
 
@@ -17,6 +19,24 @@ export interface ReviewReply {
 	readonly operation: OperationKey;
 	readonly annotationId: AnnotationId;
 	readonly text: string;
+}
+
+export interface ReplyThread {
+	readonly annotationId: AnnotationId;
+	readonly commit: string;
+	readonly selection: FeedbackSelection;
+}
+
+interface PreparedReply {
+	readonly commit: string;
+	readonly receipt: ReplyReceipt;
+}
+
+interface StoredReply {
+	readonly commit: unknown;
+	readonly replyId: unknown;
+	readonly operationId: unknown;
+	readonly text: unknown;
 }
 
 export function decodeReviewReply(value: unknown): ReviewReply {
@@ -56,4 +76,39 @@ export function replyReceipt(
 		throw new InputValidationError("Invalid reply identifier");
 	}
 	return { ...receipt, replyId: reply.value };
+}
+
+export function prepareReviewReply(
+	thread: ReplyThread | undefined,
+	{ selection, annotationId, operation, text }: ReviewReply,
+	key: string,
+): PreparedReply {
+	if (
+		!thread ||
+		thread.annotationId !== annotationId ||
+		!selection.annotationIds.includes(annotationId) ||
+		operation.sessionId !== selection.sessionId ||
+		!isDeepStrictEqual(thread.selection, selection)
+	) {
+		throw new ReviewConflictError("authority");
+	}
+	return { commit: thread.commit, receipt: replyReceipt(selection, annotationId, key, operation.operationId, text) };
+}
+
+export function reviewReplyChange(
+	previous: StoredReply | undefined,
+	{ commit, receipt }: PreparedReply,
+): "insert" | "replay" {
+	if (!previous) {
+		return "insert";
+	}
+	if (
+		previous.commit !== commit ||
+		previous.replyId !== receipt.replyId ||
+		previous.operationId !== receipt.operationId ||
+		previous.text !== receipt.text
+	) {
+		throw new ReviewConflictError("operation");
+	}
+	return "replay";
 }

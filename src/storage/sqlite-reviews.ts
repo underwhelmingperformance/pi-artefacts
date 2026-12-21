@@ -19,7 +19,13 @@ import {
 	exactReviewDraftChange,
 } from "../domain/exact-review-draft.ts";
 import type { ExactReviewDraftRecord } from "../domain/exact-review-draft.ts";
-import { decodeFeedbackSelection } from "../domain/feedback.ts";
+import {
+	decodeFeedbackSelection,
+	feedbackAnnotation,
+	feedbackDelivery,
+	feedbackFreeze,
+	feedbackRelease,
+} from "../domain/feedback.ts";
 import type { FeedbackRecord, FeedbackSelection } from "../domain/feedback.ts";
 import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
 import type { PinPlacement } from "../domain/pin-placement.ts";
@@ -42,8 +48,8 @@ import type {
 	ReviewReceipt,
 	ReviewRevisionReceipt,
 } from "../domain/review-journal.ts";
-import { replyReceipt } from "../domain/review-reply.ts";
-import type { ReplyPage, ReviewReply } from "../domain/review-reply.ts";
+import { prepareReviewReply, replyReceipt, reviewReplyChange } from "../domain/review-reply.ts";
+import type { ReplyPage, ReplyThread, ReviewReply } from "../domain/review-reply.ts";
 import { quoteRange } from "../domain/review-text.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -86,11 +92,6 @@ export interface ReviewJournalPosition {
 export interface ReviewSubmissionPage {
 	readonly entries: readonly ReviewCommitEntry[];
 	readonly position?: ReviewJournalPosition;
-}
-
-interface ReplyThread {
-	readonly commit: string;
-	readonly selection: FeedbackSelection;
 }
 
 interface FeedbackStatus {
@@ -589,18 +590,10 @@ export class SqliteReviews {
 		}
 	}
 
-	#annotations(selection: FeedbackSelection, expectedBatch?: BatchId) {
-		const { scopeId, ref } = selection;
-		return selection.annotationIds.map((id) => {
-			const current = this.#current(scopeId, id);
-			if (!current?.value || current.feedback?.batchId !== expectedBatch) {
-				throw new ReviewConflictError("revision");
-			}
-			if (!sameReference(ref, current.value.ref)) {
-				throw new ReviewConflictError("authority");
-			}
-			return current.value.submitted;
-		});
+	#annotations(selection: FeedbackSelection, kind: "freeze" | "replay") {
+		return selection.annotationIds.map((id) =>
+			feedbackAnnotation(selection, kind, this.#current(selection.scopeId, id)),
+		);
 	}
 
 	feedback(scopeId: string, batchId: BatchId): FeedbackRecord | undefined {
@@ -610,7 +603,7 @@ export class SqliteReviews {
 			return undefined;
 		}
 		try {
-			return { ...record, annotations: this.#annotations(record.selection, batchId) };
+			return { ...record, annotations: this.#annotations(record.selection, "replay") };
 		} catch (error) {
 			throw new StorageRecordError(batchId, errorCause(error));
 		}
@@ -645,34 +638,30 @@ export class SqliteReviews {
 		if (selection.scopeId !== scopeId || !selection.annotationIds.includes(annotationId)) {
 			throw new StorageRecordError(scopeId, new InputValidationError("Invalid feedback membership"));
 		}
-		return { commit: reviewHash(row["commit_id"]), selection };
+		return { annotationId, commit: reviewHash(row["commit_id"]), selection };
 	}
 
-	reply({ selection, annotationId, operation, text }: ReviewReply, key: string): ReplyReceipt {
-		const thread = this.#thread(selection.scopeId, annotationId);
-		if (!thread || operation.sessionId !== selection.sessionId || !isDeepStrictEqual(thread.selection, selection)) {
-			throw new ReviewConflictError("authority");
-		}
-		const receipt = replyReceipt(selection, annotationId, key, operation.operationId, text);
-		const existing = this.#database
+	reply(input: ReviewReply, key: string): ReplyReceipt {
+		const thread = this.#thread(input.selection.scopeId, input.annotationId);
+		const next = prepareReviewReply(thread, input, key);
+		const row = this.#database
 			.prepare("SELECT commit_id, reply_id, operation_id, text FROM review_reply WHERE operation_key = ?")
 			.get(key);
-		if (existing) {
-			if (
-				existing["commit_id"] !== thread.commit ||
-				existing["reply_id"] !== receipt.replyId ||
-				existing["operation_id"] !== operation.operationId ||
-				existing["text"] !== text
-			) {
-				throw new ReviewConflictError("operation");
-			}
+		const previous = row && {
+			commit: row["commit_id"],
+			replyId: row["reply_id"],
+			operationId: row["operation_id"],
+			text: row["text"],
+		};
+		const { commit, receipt } = next;
+		if (reviewReplyChange(previous, next) === "replay") {
 			return receipt;
 		}
 		this.#database
 			.prepare(
 				"INSERT INTO review_reply(commit_id, operation_key, operation_id, reply_id, text) VALUES (?, ?, ?, ?, ?)",
 			)
-			.run(thread.commit, key, operation.operationId, receipt.replyId, text);
+			.run(commit, key, receipt.operationId, receipt.replyId, receipt.text);
 		return receipt;
 	}
 
@@ -725,42 +714,31 @@ export class SqliteReviews {
 		const selection = decodeFeedbackSelection(input);
 		const { scopeId, batchId } = selection;
 		const existing = this.#feedback(batchId);
-		if (existing) {
-			if (!isDeepStrictEqual(existing.selection, selection)) {
-				throw new ReviewConflictError("operation");
-			}
-			return { ...existing, annotations: this.#annotations(selection, batchId) };
+		const released =
+			!existing &&
+			this.#database.prepare("SELECT 1 FROM review_feedback WHERE batch_id = ? AND released = 1").get(batchId) !==
+				undefined;
+		const state = existing ?? (released ? "released" : { revision: this.#position(scopeId)?.revision });
+		const { kind, batch } = feedbackFreeze(state, selection);
+		const annotations = this.#annotations(selection, kind);
+		if (kind === "freeze") {
+			this.#database.prepare("INSERT INTO review_feedback(record) VALUES (?)").run(JSON.stringify(batch.selection));
 		}
-		if (this.#database.prepare("SELECT 1 FROM review_feedback WHERE batch_id = ? AND released = 1").get(batchId)) {
-			throw new ReviewConflictError("operation");
-		}
-		if (this.#position(scopeId)?.revision !== selection.expectedRevision) {
-			throw new ReviewConflictError("revision");
-		}
-		const annotations = this.#annotations(selection);
-		this.#database.prepare("INSERT INTO review_feedback(record) VALUES (?)").run(JSON.stringify(selection));
-		return { selection, annotations };
+		return { ...batch, annotations };
 	}
 
 	deliverFeedback(scopeId: string, batchId: BatchId, entryId: string): FeedbackRecord {
 		referenceText(entryId);
-		const frozen = this.feedback(scopeId, batchId);
-		if (!frozen || (frozen.entryId !== undefined && frozen.entryId !== entryId)) {
-			throw new ReviewConflictError("operation");
+		const { kind, record } = feedbackDelivery(this.feedback(scopeId, batchId), entryId);
+		if (kind === "deliver") {
+			this.#database.prepare("UPDATE review_feedback SET entry_id = ? WHERE batch_id = ?").run(entryId, batchId);
 		}
-		if (frozen.entryId !== undefined) {
-			return frozen;
-		}
-		this.#database.prepare("UPDATE review_feedback SET entry_id = ? WHERE batch_id = ?").run(entryId, batchId);
-		return { ...frozen, entryId };
+		return record;
 	}
 
 	releaseFeedback(scopeId: string, batchId: BatchId): void {
-		const record = this.#feedback(batchId);
-		if (record?.selection.scopeId !== reviewHash(scopeId) || record.entryId !== undefined) {
-			throw new ReviewConflictError("operation");
-		}
-		this.#database.prepare("UPDATE review_feedback SET released = 1 WHERE batch_id = ?").run(batchId);
+		const released = feedbackRelease(this.#feedback(batchId), reviewHash(scopeId));
+		this.#database.prepare("UPDATE review_feedback SET released = 1 WHERE batch_id = ?").run(released);
 	}
 
 	placements(targetScope: string, commitIds: readonly string[]): ReadonlyMap<string, SavedPlacement> {
