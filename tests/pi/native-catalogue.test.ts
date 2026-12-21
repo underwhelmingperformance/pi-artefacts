@@ -188,7 +188,10 @@ describe("native catalogue command in released Pi", () => {
 		for (const release of releases.splice(0)) {
 			release();
 		}
-		await Promise.all(fixtures.splice(0).map((host) => host.close()));
+		await using sessions = new AsyncDisposableStack();
+		for (const host of fixtures.splice(0)) {
+			sessions.defer(() => host.close());
+		}
 	});
 
 	it.each(["json", "rpc"] as const)(
