@@ -151,40 +151,54 @@ const dataHeadings = {
 
 type DataAction = keyof typeof dataHeadings;
 
-export async function chooseAppData(
+function publicationSelection(binding: BindingSnapshot | undefined) {
+	return binding?.selectedVersion === undefined
+		? undefined
+		: { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: binding.selectedVersion };
+}
+
+export function chooseAppData(
 	action: DataAction,
 	ui: ViewerUi,
 	admission: ViewerAdmission,
 	columns: () => number,
-	offset = 0,
 ): Promise<AppDataSelection | undefined> {
+	return choosePublication(dataHeadings[action], ui, admission, columns, "original");
+}
+
+export async function choosePublication(
+	heading: string,
+	ui: ViewerUi,
+	admission: ViewerAdmission,
+	columns: () => number,
+	filter?: "original",
+	offset = 0,
+): Promise<ReturnType<typeof publicationSelection>> {
 	const { signal, requireOrigin } = admission;
-	const { entries, more } = await admission.published(offset, publishedPageSize, "original");
+	const { entries, more } = await admission.published(offset, publishedPageSize, filter);
 	requireOrigin();
 	if (entries.length === 0) {
 		ui.notify(
-			"No original publications on this branch. Open the conversation where you published the artefact.",
+			filter === "original"
+				? "No original publications on this branch. Open the conversation where you published the artefact."
+				: "No published artefacts on this branch. Return to the branch with the publication or ask Pi to publish an artefact.",
 			"info",
 		);
 		return undefined;
 	}
 	const { labels, choices } = publishedOptions(entries, more, offset, columns());
-	const selected = await ui.select(dataHeadings[action], choices, { signal });
+	const selected = await ui.select(heading, choices, { signal });
 	requireOrigin();
 	if (selected === undefined) {
 		return undefined;
 	}
 	if (selected === "Next page" && more) {
-		return chooseAppData(action, ui, admission, columns, offset + publishedPageSize);
+		return choosePublication(heading, ui, admission, columns, filter, offset + publishedPageSize);
 	}
 	if (selected === "Previous page" && offset > 0) {
-		return chooseAppData(action, ui, admission, columns, offset - publishedPageSize);
+		return choosePublication(heading, ui, admission, columns, filter, offset - publishedPageSize);
 	}
-	const binding = entries[labels.indexOf(selected)]?.binding;
-	if (!binding?.selectedVersion) {
-		return undefined;
-	}
-	return { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: binding.selectedVersion };
+	return publicationSelection(entries[labels.indexOf(selected)]?.binding);
 }
 
 async function chooseArtefact(

@@ -1096,6 +1096,172 @@ describe("exact-point private draft runtime", () => {
 		},
 	);
 
+	it.each([
+		{ command: "/artefacts-review", initial: "edit", heading: "Choose an artefact to edit a private draft" },
+		{
+			command: "/artefacts-review discard",
+			initial: "discard",
+			heading: "Choose an artefact to discard a private draft",
+		},
+		{
+			command: "/artefacts-review annotate",
+			initial: "annotate",
+			heading: "Choose a version to comment on the whole artefact",
+		},
+	])(
+		"selects the exact branch reference for $command without running the page",
+		async ({ command, initial, heading }) => {
+			const present = vi.fn<PrivateReviewFormPresenter>(() => Promise.resolve());
+			const { fixture, session } = await nativeHost({ presentPrivateReviewForm: present });
+			const { selection, manager } = await publish(fixture);
+			const client = fixture.active().connect("private-draft-test");
+			const { binding } = await client.attach(
+				{ mode: "reference", ref: selection.ref, feedback: "pi" },
+				{ operationId: newOperationId() },
+			);
+			await advance(client, selection);
+			const before = structuredClone(manager.getEntries());
+			const terminal = captureTerminal(100, 45);
+			const mode = new InteractiveMode(fixture.runtime, {
+				terminal: terminal.terminal,
+				tuiMode: "regular",
+				initialThemeSetting: "dark",
+			});
+			try {
+				await mode.init();
+				const picker = terminal.frame((text) => text.includes("Draft target"));
+				const review = session.prompt(command);
+				const frame = await Promise.race([picker, review.then(unexpectedCompletion("Pi did not offer a publication"))]);
+				terminal.input("\u001B[B");
+				terminal.input("\r");
+				await review;
+				const forms = present.mock.calls.map(([request]) => ({
+					initial: request.initial,
+					selection: request.selection,
+				}));
+				expect(frame).toContain(heading);
+				expect(frame).toMatch(/Draft target · v2 .*Original[\s\S]*Draft target · v1 .*Reference 1/u);
+				expect(frame).not.toContain("Search workspace");
+				expect({ forms, entries: manager.getEntries() }).toStrictEqual({
+					forms: [
+						{
+							initial,
+							selection: {
+								bindingId: binding.id,
+								expectedBindingGeneration: binding.generation,
+								ref: selection.ref,
+							},
+						},
+					],
+					entries: before,
+				});
+			} finally {
+				mode.stop();
+			}
+		},
+	);
+
+	it.each([
+		{ change: "cancellation", choose: () => void 0 },
+		{
+			change: "a new conversation point",
+			choose: (options: readonly string[], move: () => void) => {
+				move();
+				return options[0];
+			},
+		},
+		{
+			change: "a replacement UI",
+			choose: (options: readonly string[], _move: () => void, rebind: () => void) => {
+				rebind();
+				return options[0];
+			},
+		},
+	])("abandons the private review picker after $change", async ({ choose }) => {
+		const present = vi.fn<PrivateReviewFormPresenter>(() => Promise.resolve());
+		const { fixture, session } = await nativeHost({ presentPrivateReviewForm: present });
+		const { manager } = await publish(fixture);
+		const { ui } = session.extensionRunner.createCommandContext();
+		const notify = vi.fn<typeof ui.notify>();
+		const select = vi.fn<typeof ui.select>((_title, options) =>
+			Promise.resolve(
+				choose(
+					options,
+					() => {
+						manager.appendCustomEntry("fixture:another-point");
+					},
+					() => {
+						session.extensionRunner.setUIContext(ui, "tui");
+					},
+				),
+			),
+		);
+		session.extensionRunner.setUIContext({ ...ui, select, notify }, "tui");
+		await session.prompt("/artefacts-review");
+		expect({
+			prompts: select.mock.calls.length,
+			forms: present.mock.calls,
+			notices: notify.mock.calls,
+		}).toStrictEqual({
+			prompts: 1,
+			forms: [],
+			notices: [],
+		});
+	});
+
+	it("explains how to reopen the session when the private review picker encounters a symbolic link", async () => {
+		const present = vi.fn<PrivateReviewFormPresenter>(() => Promise.resolve());
+		const { fixture, session } = await nativeHost({
+			presentPrivateReviewForm: present,
+			pointIo: {
+				...nodePiSavedPointIo,
+				inspectAtFence: (path) => ({ ...nodePiSavedPointIo.inspectAtFence(path), canonicalPath: `${path}.real` }),
+			},
+		});
+		await publish(fixture);
+		const { ui } = session.extensionRunner.createCommandContext();
+		const notify = vi.fn<typeof ui.notify>();
+		session.extensionRunner.setUIContext(
+			{ ...ui, select: (_title, options) => Promise.resolve(options[0]), notify },
+			"tui",
+		);
+		await session.prompt("/artefacts-review annotate");
+		expect({ forms: present.mock.calls, notices: notify.mock.calls }).toStrictEqual({
+			forms: [],
+			notices: [
+				[
+					"Reopen the Pi session using an absolute path without symbolic links. Then retry /artefacts-review annotate.",
+					"error",
+				],
+			],
+		});
+	});
+
+	it("explains how to choose a private review after an invalid request or on an empty branch", async () => {
+		const present = vi.fn<PrivateReviewFormPresenter>(() => Promise.resolve());
+		const { session } = await nativeHost({ presentPrivateReviewForm: present });
+		const { ui } = session.extensionRunner.createCommandContext();
+		const notify = vi.fn<typeof ui.notify>();
+		const select = vi.fn<typeof ui.select>();
+		session.extensionRunner.setUIContext({ ...ui, select, notify }, "tui");
+		await session.prompt("/artefacts-review discard {}");
+		await session.prompt("/artefacts-review annotate");
+		expect({ prompts: select.mock.calls, forms: present.mock.calls, notices: notify.mock.calls }).toStrictEqual({
+			prompts: [],
+			forms: [],
+			notices: [
+				[
+					"Use /artefacts-review, /artefacts-review discard or /artefacts-review annotate to choose a published artefact.",
+					"error",
+				],
+				[
+					"No published artefacts on this branch. Return to the branch with the publication or ask Pi to publish an artefact.",
+					"info",
+				],
+			],
+		});
+	});
+
 	it.each(["regular", "fullscreen"] as const)(
 		"reuses an exact browser Save without writing its text to Pi in %s mode",
 		async (tuiMode) => {

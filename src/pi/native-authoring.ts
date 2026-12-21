@@ -30,7 +30,7 @@ import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
 import { openViewer } from "./artefact-viewer-command.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
-import type { AppDataRemovalPresentation, PiAuthoringComposition } from "./authoring-runtime.ts";
+import type { AppDataRemovalPresentation, PiAuthoringComposition, PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { registerNativeReviewDraftCommand } from "./native-review-draft-command.ts";
 import { nativeViewerStart } from "./native-viewer-review.ts";
 import { nativeReviewCommands, privateReviewPresenter } from "./private-review-commands.ts";
@@ -96,6 +96,13 @@ export function registerNativePiAuthoring(
 	});
 	const { appDataBackup, appDataRemoval } = options.composition ?? {};
 	const columns = options.columns ?? (() => stdout.columns ?? 80);
+	const admitViewerCommand: PiAuthoringRuntime["admitViewerCommand"] = (ctx) => {
+		const runtime = lifecycle.current();
+		if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
+			throw new AuthoringAdmissionError("stale_runtime");
+		}
+		return runtime.admitViewerCommand(ctx);
+	};
 	registerArtefactConfigurationCommand(
 		pi,
 		settings,
@@ -185,13 +192,7 @@ export function registerNativePiAuthoring(
 				source === "publication" ? { consumerId: TOOL_CONSUMER, newOperationId } : undefined,
 			);
 		},
-		(ctx) => {
-			const runtime = lifecycle.current();
-			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
-				throw new AuthoringAdmissionError("stale_runtime");
-			}
-			return runtime.admitViewerCommand(ctx);
-		},
+		admitViewerCommand,
 		(ctx) => {
 			const runtime = lifecycle.current();
 			if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
@@ -306,6 +307,8 @@ export function registerNativePiAuthoring(
 		return lifecycle;
 	}
 	registerNativeReviewDraftCommand(pi, {
+		columns,
+		admitViewerCommand,
 		newOperationId,
 		present: presentPrivateReviewForm,
 		run: (ctx, input, isCurrentUi, use) => {

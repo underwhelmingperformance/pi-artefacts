@@ -19,10 +19,15 @@ import type {
 	ConfirmViewerReviewPairing,
 	ViewerReviewPairingResult,
 } from "../server/private-review-pairing.ts";
+import { choosePublication } from "./artefact-viewer-command.ts";
+import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 import type { ExactReviewSession } from "./exact-review-session.ts";
-import { canSelectPointDirectly } from "./review-saved-points.ts";
+import { canSelectPointDirectly, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
+import { PiSavedPointError } from "./saved-point.ts";
 
 interface PrivateReviewCommand {
+	readonly columns: () => number;
+	readonly admitViewerCommand: PiAuthoringRuntime["admitViewerCommand"];
 	readonly run: (
 		ctx: ReadonlyDeep<ExtensionCommandContext>,
 		selection: ExactReviewDraftSelection,
@@ -38,14 +43,28 @@ interface ReviewInvocation {
 	readonly selection: ExactReviewDraftSelection;
 }
 
-function commandSelection(args: string): ReviewInvocation {
+const reviewHeadings = {
+	edit: "Choose an artefact to edit a private draft",
+	discard: "Choose an artefact to discard a private draft",
+	annotate: "Choose a version to comment on the whole artefact",
+};
+
+function commandSelection(args: string): {
+	readonly initial: ReviewInvocation["initial"];
+	readonly selection?: ExactReviewDraftSelection;
+} {
 	if (args.length > 1024) {
 		throw new InputValidationError("Private draft selection is too long.");
 	}
 	const text = args.trim();
-	const initial = (["discard", "annotate"] as const).find((mode) => text.startsWith(`${mode} `)) ?? "edit";
+	const initial =
+		(["discard", "annotate"] as const).find((mode) => text === mode || text.startsWith(`${mode} `)) ?? "edit";
+	const selection = initial === "edit" ? text : text.slice(initial.length).trim();
+	if (selection === "") {
+		return { initial };
+	}
 	try {
-		const input: unknown = JSON.parse(initial === "edit" ? text : text.slice(initial.length + 1));
+		const input: unknown = JSON.parse(selection);
 		return { initial, selection: exactReviewSelection(input) };
 	} catch (error) {
 		throw new InputValidationError("Invalid private draft selection.", { cause: error });
@@ -364,25 +383,54 @@ async function runPrivateReview(
 	args: string,
 	dependencies: PrivateReviewCommand,
 ): Promise<void> {
-	if (ctx.mode !== "tui" || !ctx.hasUI) {
+	if (ctx.mode !== "tui" || !ctx.hasUI || ctx.signal?.aborted === true) {
 		return;
 	}
 	const { ui } = ctx;
+	if (!ctx.isIdle()) {
+		ui.notify("Pi is busy. Retry /artefacts-review when Pi is idle.", "error");
+		return;
+	}
 	const isCurrent = currentReviewRecipient(ctx, ui);
 	const { present } = dependencies;
-	let invocation: ReviewInvocation | undefined = undefined;
+	let request: ReturnType<typeof commandSelection> | undefined = undefined;
 	try {
-		invocation = commandSelection(args);
+		request = commandSelection(args);
 	} catch {
-		ui.notify("Specify the binding ID, binding generation and exact published version as JSON.", "error");
+		ui.notify(
+			"Use /artefacts-review, /artefacts-review discard or /artefacts-review annotate to choose a published artefact.",
+			"error",
+		);
 		return;
 	}
-	if (invocation.initial !== "annotate" && !canSelectPointDirectly(ctx.sessionManager.getLeafEntry())) {
-		ui.notify("Private review requires a point that Pi can select directly in its tree.", "error");
+	const { initial } = request;
+	let { selection } = request;
+	if (selection === undefined) {
+		try {
+			const admission = dependencies.admitViewerCommand(ctx);
+			selection = await choosePublication(reviewHeadings[initial], ui, admission, dependencies.columns);
+			admission.requireOrigin();
+		} catch {
+			if (isCurrent()) {
+				ui.notify("Pi could not list artefacts on this branch. Check /artefacts config and try again.", "error");
+			}
+			return;
+		}
+		if (selection === undefined) {
+			return;
+		}
+	}
+	const retry = initial === "edit" ? "/artefacts-review" : `/artefacts-review ${initial}`;
+	if (initial !== "annotate" && !canSelectPointDirectly(ctx.sessionManager.getLeafEntry())) {
+		ui.notify(
+			`Select the original conversation point in /tree and retry ${retry}. Use the all filter to see more entries.`,
+			"error",
+		);
 		return;
 	}
+	const invocation = { initial, selection };
 	try {
-		await dependencies.run(ctx, invocation.selection, isCurrent, async (session) => {
+		await dependencies.run(ctx, selection, isCurrent, async (session) => {
 			session.requireRecipient();
 			if (invocation.initial === "annotate") {
 				session.requireAnnotationSelection();
@@ -392,10 +440,20 @@ async function runPrivateReview(
 				present(browserRequest(session, invocation, operationId, { signal, onPairing })),
 			);
 		});
-	} catch {
-		if (isCurrent()) {
-			ui.notify("Private review is unavailable. Return to the original conversation point and try again.", "error");
+	} catch (error) {
+		if (!isCurrent()) {
+			return;
 		}
+		const unsafePath =
+			error instanceof ReviewSavedPointUnavailableError &&
+			error.cause instanceof PiSavedPointError &&
+			error.cause.kind === "unsafe-path";
+		ui.notify(
+			unsafePath
+				? `Reopen the Pi session using an absolute path without symbolic links. Then retry ${retry}.`
+				: "Private review is unavailable. Return to the original conversation point and try again.",
+			"error",
+		);
 	}
 }
 
@@ -405,8 +463,7 @@ export function registerNativeReviewDraftCommand(
 ): void {
 	let running = false;
 	pi.registerCommand("artefacts-review", {
-		description:
-			"Open local review: /artefacts-review [discard|annotate] <JSON bindingId, expectedBindingGeneration, ref>",
+		description: "Choose a publication for private review with /artefacts-review [discard|annotate]",
 		handler: async (args, ctx) => {
 			if (running) {
 				return;
