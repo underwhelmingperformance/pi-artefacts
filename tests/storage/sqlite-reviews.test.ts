@@ -23,6 +23,7 @@ import {
 	reviewDigest,
 } from "../../src/domain/review-journal.ts";
 import type { ReviewCommit, ReviewHead } from "../../src/domain/review-journal.ts";
+import type { SavedPlacement } from "../../src/domain/review-placement.ts";
 import type { ReviewReply } from "../../src/domain/review-reply.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { decodeStorageIdentity } from "../../src/domain/storage-model.ts";
@@ -30,7 +31,6 @@ import { STATIC_HTML_LIMITS } from "../../src/export/static-html-types.ts";
 import { ManagedDirectory } from "../../src/storage/managed-descendants.ts";
 import { PublicationConnection } from "../../src/storage/publication-connection.ts";
 import { ReviewJournals } from "../../src/storage/review-journals.ts";
-import type { SavedPlacement } from "../../src/storage/review-journals.ts";
 import { SqlitePublications } from "../../src/storage/sqlite-publications.ts";
 import { reviewSchema, SqliteReviews } from "../../src/storage/sqlite-reviews.ts";
 import { allocation, binding, identity } from "../domain/storage-model-fixtures.ts";

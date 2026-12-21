@@ -12,7 +12,6 @@ import type {
 	ReplyReceipt,
 	VersionRef,
 } from "../api/types.ts";
-import { elementPinPoint } from "../domain/annotation-resolution.ts";
 import {
 	consumeExactReviewDraft,
 	decodeExactReviewDraft,
@@ -27,8 +26,7 @@ import {
 	feedbackRelease,
 } from "../domain/feedback.ts";
 import type { FeedbackRecord, FeedbackSelection } from "../domain/feedback.ts";
-import { fixedDataFields, InputValidationError } from "../domain/input-errors.ts";
-import type { PinPlacement } from "../domain/pin-placement.ts";
+import { InputValidationError } from "../domain/input-errors.ts";
 import { referenceRef, referenceText, sameReference } from "../domain/retained-reference.ts";
 import {
 	decodeReviewCommit,
@@ -48,10 +46,10 @@ import type {
 	ReviewReceipt,
 	ReviewRevisionReceipt,
 } from "../domain/review-journal.ts";
+import { decodePlacement, placementChange, preparePlacement } from "../domain/review-placement.ts";
+import type { PlacementChange, SavedPlacement } from "../domain/review-placement.ts";
 import { prepareReviewReply, replyReceipt, reviewReplyChange } from "../domain/review-reply.ts";
 import type { ReplyPage, ReplyThread, ReviewReply } from "../domain/review-reply.ts";
-import { quoteRange } from "../domain/review-text.ts";
-import type { QuoteRange } from "../domain/review-text.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
 import { STATIC_HTML_LIMITS } from "../export/static-html-types.ts";
 import { errorCause } from "./errors.ts";
@@ -103,22 +101,6 @@ export interface ReviewCommitEntry {
 	readonly feedback?: FeedbackStatus;
 	readonly id: string;
 	readonly value: ReviewCommit;
-}
-
-export interface SavedPlacement {
-	readonly revision: number;
-	readonly match:
-		| Extract<PinPlacement["match"], { kind: "confirmed" }>
-		| { readonly kind: "quote"; readonly source: "candidate" | "manual"; readonly range: QuoteRange };
-}
-
-export interface PlacementChange {
-	readonly sourceScope: string;
-	readonly targetScope: string;
-	readonly commitId: string;
-	readonly target: VersionRef;
-	readonly expectedRevision: number;
-	readonly match: SavedPlacement["match"];
 }
 
 export const reviewSchema = `
@@ -399,30 +381,6 @@ function journalPosition(scopeId: string, row: Row): ReviewJournalPosition {
 	} catch (error) {
 		throw new StorageRecordError(scopeId, errorCause(error));
 	}
-}
-
-function placement(revision: unknown, match: unknown): SavedPlacement {
-	const fields = fixedDataFields(match, [
-		["kind", "source", "point"],
-		["kind", "source", "range"],
-	]);
-	const kind = fields.get("kind");
-	const source = fields.get("source");
-	if (
-		typeof revision !== "number" ||
-		!Number.isSafeInteger(revision) ||
-		revision < 1 ||
-		(source !== "manual" && source !== "candidate")
-	) {
-		throw new InputValidationError("Invalid confirmed placement");
-	}
-	if (kind === "confirmed") {
-		return { revision, match: { kind, source, point: elementPinPoint(fields.get("point")) } };
-	}
-	if (kind === "quote") {
-		return { revision, match: { kind, source, range: quoteRange(fields.get("range")) } };
-	}
-	throw new InputValidationError("Expected a confirmed pin or quote placement.");
 }
 
 export class SqliteReviews {
@@ -754,7 +712,7 @@ export class SqliteReviews {
 					nodeId === null
 						? { kind: "quote", source, range: { start: row["quote_start"], end: row["quote_end"] } }
 						: { kind: "confirmed", source, point: { nodeId, position: { x: row["x"], y: row["y"] } } };
-				result.set(reviewHash(row["source_commit"]), placement(row["revision"], match));
+				result.set(reviewHash(row["source_commit"]), decodePlacement(row["revision"], match));
 			} catch (error) {
 				throw new StorageRecordError(targetScope, errorCause(error));
 			}
@@ -775,22 +733,11 @@ export class SqliteReviews {
 			throw new InputValidationError("Expected an earlier review submission");
 		}
 		const { value } = decode(sourceScope, row);
-		if (!value) {
-			throw new ReviewConflictError("revision");
-		}
-		if (value.ref.artefactId !== target.artefactId || value.ref.version >= target.version) {
-			throw new InputValidationError("A placement requires a later version of the same artefact.");
-		}
-		const next = placement(expectedRevision + 1, input.match);
-		if (value.submitted.anchor.kind !== (next.match.kind === "quote" ? "quote" : "pin")) {
-			throw new InputValidationError("The placement must match the original annotation type.");
-		}
+		const original = value && { ref: value.ref, anchor: value.submitted.anchor.kind };
+		const next = preparePlacement(original, { target, expectedRevision, match: input.match });
 		const current = this.placements(targetScope, [commitId]).get(commitId);
-		if (isDeepStrictEqual(current, next)) {
+		if (placementChange(current, next) === "replay") {
 			return next;
-		}
-		if ((current?.revision ?? 0) !== expectedRevision) {
-			throw new ReviewConflictError("revision");
 		}
 		const { match } = next;
 		const coordinates: Record<string, number | string> =

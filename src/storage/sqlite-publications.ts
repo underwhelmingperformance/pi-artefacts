@@ -86,6 +86,7 @@ import type { ReferenceAttachmentRecord } from "../domain/reference-attachment.t
 import type { DurableReference } from "../domain/retained-reference.ts";
 import { referenceRef } from "../domain/retained-reference.ts";
 import { ReviewConflictError } from "../domain/review-journal.ts";
+import type { PlacementChange } from "../domain/review-placement.ts";
 import { decodeReviewReply } from "../domain/review-reply.ts";
 import type { ReviewReply } from "../domain/review-reply.ts";
 import { StorageRecordError } from "../domain/storage-errors.ts";
@@ -110,7 +111,7 @@ import type { AppDataChange, AppDataRemoval } from "./sqlite-app-data.ts";
 import { SqliteReferences, referenceSchema } from "./sqlite-references.ts";
 import type { PinRemoval } from "./sqlite-references.ts";
 import { SqliteReviews, reviewSchema } from "./sqlite-reviews.ts";
-import type { PlacementChange, ReviewChange, ReviewRevision, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
+import type { ReviewChange, ReviewRevision, ReviewSubmissionRequest } from "./sqlite-reviews.ts";
 import { VersionPage } from "./version-pages.ts";
 
 type CatalogueEntry = {

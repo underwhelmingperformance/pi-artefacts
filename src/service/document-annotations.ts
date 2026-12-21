@@ -39,6 +39,7 @@ import type {
 	SubmitReviewInput,
 } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { SavedPlacement } from "../domain/review-placement.ts";
 import type { ReplyPage } from "../domain/review-reply.ts";
 import { quoteAt, quoteRange } from "../domain/review-text.ts";
 import type { QuoteRange } from "../domain/review-text.ts";
@@ -50,7 +51,6 @@ import type { ReferenceFence } from "../storage/retained-references.ts";
 import { RetainedReferences } from "../storage/retained-references.ts";
 import { ReviewJournals } from "../storage/review-journals.ts";
 import type {
-	SavedPlacement,
 	CheckedDocumentJournal,
 	FeedbackJournal,
 	DocumentJournalSnapshot,

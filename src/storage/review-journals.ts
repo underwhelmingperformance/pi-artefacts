@@ -8,19 +8,18 @@ import { sameReference } from "../domain/retained-reference.ts";
 import { reviewDigest, reviewScope, ReviewConflictError } from "../domain/review-journal.ts";
 import type { ReviewCommit, ReviewHead, ReviewOperation, SubmittedReview } from "../domain/review-journal.ts";
 import type { ReviewOwner } from "../domain/review-owner.ts";
+import type { PlacementChange, SavedPlacement } from "../domain/review-placement.ts";
 import type { ReplyPage, ReviewReply } from "../domain/review-reply.ts";
 import type { RuntimeLeaseFileIdentity } from "../domain/runtime-lease.ts";
 import { StorageRecordError, UnsafeStoreEntryError } from "../domain/storage-errors.ts";
 import { errorCause } from "./errors.ts";
 import type { KernelLock, LockOptions, LockScope } from "./kernel-lock.ts";
 import type {
-	PlacementChange,
 	ReviewChange,
 	ReviewCommitEntry,
 	ReviewJournalPosition,
 	ReviewRevision,
 	SavedDraftSubmission,
-	SavedPlacement,
 } from "./sqlite-reviews.ts";
 import type { StoreRoot } from "./store-root.ts";
 
@@ -39,8 +38,6 @@ export type ReviewQueries = Pick<
 	| "reply"
 	| "replies"
 >;
-
-export type { SavedPlacement } from "./sqlite-reviews.ts";
 
 export interface SavePlacement extends Omit<PlacementChange, "sourceScope" | "targetScope"> {
 	readonly sourceOwner: ReviewOwner;
