@@ -56,9 +56,9 @@ features. Each milestone can include several independently testable commits.
     temporary draft copies and publication staging files. Removal preserves working drafts and published versions.
     Static HTML is the default. Interactive HTML requires explicit activation and explains the weaker isolation. PNG and
     PDF are also available. Both HTML formats passed the offline tests on isolated Linux.
-13. **Distribution** (verification in progress). The installed workflow creates a draft, publishes two versions, sends a
-    comment, reopens the session, exports the revision and removes temporary files. The workflow passed on macOS arm64,
-    Linux arm64 and emulated Linux x64. CI includes an Intel Mac. That run still needs verification.
+13. **Distribution** (complete). The installed workflow creates a draft, publishes two versions, sends a comment,
+    reopens the session, exports the revision and removes temporary files. The workflow passed on macOS arm64, Linux
+    arm64 and emulated Linux x64.
 
 ## Findings from the architecture review
 

@@ -5,7 +5,6 @@ import { join } from "node:path";
 const tooling = [
 	"PATH",
 	"CC",
-	"NM",
 	"SDKROOT",
 	"LANG",
 	"LC_ALL",

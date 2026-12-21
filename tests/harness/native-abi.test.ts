@@ -12,12 +12,12 @@ describe("native ABI reference", () => {
 		vi.unstubAllEnvs();
 	});
 
-	it("rejects incompatible platform headers, including Darwin x64 on arm64", async () => {
+	it("rejects incompatible headers for the host ABI", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "artefacts-incompatible-abi-"));
 		const headers = fileURLToPath(new URL("incompatible-native-abi", import.meta.url));
 		vi.stubEnv("C_INCLUDE_PATH", headers);
 		try {
-			await expect(nativeAbiReference(directory, process.pid)).rejects.toBeInstanceOf(Error);
+			await expect(nativeAbiReference(directory, process.pid)).rejects.toThrow("Incompatible native ABI fixture");
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}

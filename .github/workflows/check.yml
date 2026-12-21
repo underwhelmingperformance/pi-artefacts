@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -62,7 +62,7 @@ jobs:
         if: matrix.runner == 'ubuntu-latest'
         run: pnpm test:browser private-review- installed-package.spec.ts
       - name: Check the installed extension
-        if: matrix.runner == 'macos-15-intel' || matrix.runner == 'ubuntu-24.04-arm'
+        if: matrix.runner == 'ubuntu-24.04-arm'
         run: pnpm test:browser installed-package.spec.ts
 
   packed-package:
@@ -90,8 +90,7 @@ jobs:
           enable_kvm: false
       - name: Verify development tools
         run: >-
-          nix develop --ignore-environment --command bash -e -c 'node --version; pnpm --version; command -v cc; command
-          -v nm'
+          nix develop --ignore-environment --command bash -e -c 'node --version; pnpm --version; command -v cc'
       - name: Check the packed package without network access
         run: >-
           nix build .#checks.${{ matrix.system }}.packed-package --option sandbox true --no-link --print-build-logs

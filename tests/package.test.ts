@@ -96,12 +96,14 @@ describe("the package contract", () => {
 			version: nativeManifest.version,
 			license: nativeManifest.license,
 			hasInstall: Object.hasOwn(nativeManifest.scripts, "install"),
-			desktopPrebuilds: platforms.filter((platform) => /^(?:darwin|linux)-(?:arm64|x64)$/u.test(platform)).toSorted(),
+			desktopPrebuilds: platforms
+				.filter((platform) => /^(?:darwin-arm64|linux-(?:arm64|x64))$/u.test(platform))
+				.toSorted(),
 		}).toStrictEqual({
 			version: "1.5.3",
 			license: "Apache-2.0",
 			hasInstall: false,
-			desktopPrebuilds: ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"],
+			desktopPrebuilds: ["darwin-arm64", "linux-arm64", "linux-x64"],
 		});
 	});
 

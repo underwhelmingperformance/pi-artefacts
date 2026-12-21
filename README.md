@@ -11,6 +11,8 @@ compatibility checks.
 
 ## Install from a checkout
 
+Supported platforms are macOS on Apple silicon and Linux on arm64 and x64. On macOS, use an arm64 build of Node.
+
 Use Pi 1.10.0 and pnpm 12.11.2 with Node 24.15 or later in the 24.x series, or Node 26 or newer. From the root of the
 checkout, run
 
@@ -220,8 +222,7 @@ Linux environments for explicit offline and distribution checks.
 Vitest uses one shared 120-second test timeout. Individual tests use controlled clocks and readiness barriers, with no
 elapsed-time assertions or timeout overrides. Child-process fixtures register cleanup with Vitest so the harness
 terminates and drains owned processes when a test finishes. Native interface tests also require a C11 compiler (`CC`, or
-`cc`) and platform headers. macOS tests additionally require `nm` (`NM` overrides the executable) for the compile-only
-x64 ABI and symbol check. The x64 object is not executed.
+`cc`) and platform headers.
 
 The extension targets [Pi 1.10.0][pi].
 
@@ -261,8 +262,8 @@ temporary volume. Run these commands from the repository root to test the commit
 
 ### Nix
 
-The flake supplies Node and pnpm from pinned inputs, plus the C compiler and binary tools for native-interface tests.
-The Node version must match `.node-version`; pnpm must match `package.json`. Enter the development shell with:
+The flake supplies Node and pnpm from pinned inputs, plus the C compiler for native-interface tests. The Node version
+must match `.node-version`; pnpm must match `package.json`. Enter the development shell with:
 
 ```sh
 nix develop
@@ -845,10 +846,9 @@ exports the revision and removes the temporary draft copy and both sets of stagi
 and opens the saved file offline after Pi exits. A synthetic model drives the tool calls. The test opens the viewer URL
 directly in Chromium without using the desktop URL handler.
 
-CI runs `pnpm check` on Linux x64, Linux arm64 and macOS arm64. A separate job runs the installed workflow on Linux and
-macOS on both x64 and arm64. The macOS arm64 job runs the full browser suite and Linux x64 also runs the private review
-suite. CI installs the matching Chromium revision with `pnpm exec playwright install chromium`. The test command fails
-if the browser is missing.
+CI runs `pnpm check` and the installed workflow on Linux x64, Linux arm64 and macOS arm64. The macOS arm64 job runs the
+full browser suite and Linux x64 also runs the private review suite. CI installs the matching Chromium revision with
+`pnpm exec playwright install chromium`. The test command fails if the browser is missing.
 
 Playwright launches a temporary profile and fresh contexts, never a user's profile. The loopback fixture serves only
 fixed test documents, actual `renderDocument` output and an in-memory map of the actual 69-file `OwnedFiles` catalogue,

@@ -56,16 +56,7 @@ export async function nativeAbiReference(directory: string, pid: number | undefi
 	const executable = join(build.path, "native-abi-reference");
 	const source = fileURLToPath(new URL("native-abi-reference.c", import.meta.url));
 	const compiler = process.env["CC"] ?? "cc";
-	const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror"];
-	await execute(compiler, [...flags, source, "-o", executable]);
-	if (process.platform === "darwin") {
-		const object = join(build.path, "native-abi-x64.o");
-		await execute(compiler, [...flags, "-arch", "x86_64", "-c", source, "-o", object]);
-		const symbols = await execute(process.env["NM"] ?? "nm", ["-arch", "x86_64", "-u", object]);
-		if (!symbols.split(/\s+/u).includes("_statfs$INODE64")) {
-			throw new Error("Darwin x64 headers did not select statfs$INODE64");
-		}
-	}
+	await execute(compiler, ["-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", executable]);
 	return JSON.parse(await execute(executable, [directory, String(pid)]));
 }
 

@@ -15,7 +15,7 @@ export const nodeAppDataBackupRename: AppDataBackupRename = (stage, destination)
 };
 
 function loadExclusiveRename(): AppDataBackupRename {
-	if (process.platform === "darwin" && (process.arch === "arm64" || process.arch === "x64")) {
+	if (process.platform === "darwin" && process.arch === "arm64") {
 		const renameExclusive = 4;
 		const call = load("/usr/lib/libSystem.B.dylib").func("renamex_np", "int", ["str", "str", "uint"]);
 		return (stage, destination) => {

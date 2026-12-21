@@ -45,8 +45,8 @@ export class DarwinFilesystem {
 }
 
 function loadDarwinFilesystem(): DarwinFilesystem {
-	if (process.platform !== "darwin" || (process.arch !== "arm64" && process.arch !== "x64")) {
-		throw new Error("Native Darwin filesystem admission requires macOS arm64 or x64");
+	if (process.platform !== "darwin" || process.arch !== "arm64") {
+		throw new Error("Native Darwin filesystem admission requires macOS arm64");
 	}
 	const record = struct({
 		f_bsize: "uint32_t",
@@ -73,8 +73,7 @@ function loadDarwinFilesystem(): DarwinFilesystem {
 		flagsOffset: offsetof(record, "f_flags"),
 	});
 	const library = load("/usr/lib/libSystem.B.dylib");
-	const symbol = process.arch === "x64" ? "statfs$INODE64" : "statfs";
-	const call = library.func(symbol, "int", ["str", out(pointer(record))]);
+	const call = library.func("statfs", "int", ["str", out(pointer(record))]);
 	return new DarwinFilesystem(
 		new NativeIntegerCall("statfs", {
 			start: (complete, parameters) => {

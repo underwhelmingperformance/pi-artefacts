@@ -42,7 +42,7 @@ function loadBirthTime(): CaptureCleanupBirthTime {
 	if (process.platform === "linux") {
 		return loadLinuxBirthTime();
 	}
-	if (process.platform === "darwin" && (process.arch === "arm64" || process.arch === "x64")) {
+	if (process.platform === "darwin" && process.arch === "arm64") {
 		return loadDarwinBirthTime();
 	}
 	throw new TypeError("No native birth-time profile for this platform");
