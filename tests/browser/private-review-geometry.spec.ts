@@ -2483,7 +2483,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const position = await close.boundingBox();
 			assert.ok(position);
 			release.resolve();
-			await expect(editor).toBeEditable();
+			await expect(page.locator("#comment-composer")).toBeHidden();
 			await expect(select).toBeEnabled();
 			await page.mouse.click(position.x + position.width / 2, position.y + position.height / 2);
 			await expect(page.locator("#comment-status")).toHaveText("Review closed.");

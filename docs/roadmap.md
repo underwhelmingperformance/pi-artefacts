@@ -204,11 +204,8 @@ browser handoff.
   how to recover the unsaved text.
 - The terminal exposed machine instructions in a feedback receipt and the gallery exposed digests. Review normal and
   expanded output. Check workspace search, duplicate titles and browsing without a desktop opener.
-
-The final walkthrough identified two further improvements to try with readers.
-
-- At 1024 × 620, the comment editor can leave only 46 pixels for reading after **Add comment**. Try collapsing the
-  editor after a successful save. Keep **Review and send** visible and let the reader choose which notes to share.
+- The comment editor used to leave only 46 pixels for reading at 1024 × 620. After a successful save the editor closes.
+  Readers can open **Review and send** and choose which notes to share.
 - **Exit Follow** returns to the original version. **Keep reading** dismisses the offer for that revision, even if the
   reader opens and closes **Follow** again.
 

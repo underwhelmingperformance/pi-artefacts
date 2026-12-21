@@ -168,8 +168,9 @@ the viewer reports a problem with the session path, reopen the session using the
 - To quote a passage, choose **Select passage**, select text across one or more paragraphs and choose **Comment on
   selection**. Check the quotation above the editor. You can switch to source without losing the quotation.
 
-Choose **Add comment** to save the comment locally and remove the corresponding draft. **Close review** ends the
-pairing. Neither action sends feedback to Pi.
+Choose **Add comment** to save the comment locally. Once the save succeeds, the editor closes and the viewer removes the
+draft. Choose **Review and send** to open the list if it’s closed. You decide which comments to share. **Close review**
+ends the pairing without sending feedback.
 
 ### Recover a draft
 
@@ -196,8 +197,9 @@ browser kept the attempt across a reload, choose **Whole artefact** or **Comment
 
 ### Locate and edit comments
 
-Expand **Comments**. Use **Locate** to return to a pin, or **Locate text** to open any collapsed sections and highlight
-a quotation. Activate a numbered group of overlapping markers to see its comments.
+Expand **Comments** (labelled **Review and send** after saving). Use **Locate** to return to a pin, or **Locate text**
+to open any collapsed sections and highlight a quotation. Activate a numbered group of overlapping markers to see its
+comments.
 
 For an unsent comment on the selected version, choose **Edit comment** and **Save changes**, or **Delete comment** and
 confirm. Press Escape to cancel. Editing keeps the original target and leaves any separate draft untouched.

@@ -187,6 +187,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	const notice = element("#comment-status", HTMLElement);
 	const details = element("#comments", HTMLDetailsElement);
 	const summary = element("#comments > summary", HTMLElement);
+	const commentsLabel = summary.textContent;
 	const list = element("#submitted-annotations", HTMLElement);
 	const empty = element("#empty-comments", HTMLElement);
 	const newest = element("#newest-comments", HTMLButtonElement);
@@ -1040,6 +1041,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	};
 
 	function clearReview(restoreFocus: RestoreFocus = true) {
+		summary.textContent = commentsLabel;
 		if (feedback.pending) {
 			actions.cancel()?.abort();
 		}
@@ -1423,14 +1425,16 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 					if (result?.kind !== "page") {
 						return add;
 					}
-					if (!selection.point) {
-						selection = { kind: "document" };
-					}
+					selection = { kind: "document" };
 					showPage(result);
 					text.value = "";
+					composer.hidden = true;
+					if (result.canSend && !details.open) {
+						summary.textContent = "Review and send";
+					}
 					void drafts.open(result.capability, "added");
 					notice.textContent = "Comment added locally";
-					return text;
+					return summary;
 				}
 				case "expired": {
 					return endExpiredReview();
@@ -1476,6 +1480,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		refresh.focus();
 	});
 	details.addEventListener("toggle", () => {
+		summary.textContent = commentsLabel;
 		earlierPins?.syncDisclosure();
 		if (revealingMarker) {
 			revealingMarker = false;

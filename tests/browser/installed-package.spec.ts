@@ -102,7 +102,7 @@ test("the installed extension saves feedback, reopens the revision and exports i
 	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(comment);
 	await submitComment(page, page.getByRole("button", { name: "Add comment" }), comment);
 	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-	await page.getByText("Comments", { exact: true }).click();
+	await page.getByText("Review and send", { exact: true }).click();
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
 	await page.getByRole("button", { name: "Send selected" }).click();
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });

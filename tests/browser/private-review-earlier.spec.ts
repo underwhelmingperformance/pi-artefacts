@@ -30,7 +30,7 @@ test("reads a reply to a sent question from the next version", smoke, async ({ p
 	const question = "Has the timetable changed?";
 	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(question);
 	await submitComment(page, page.getByRole("button", { name: "Add comment" }), question);
-	await page.getByText("Comments", { exact: true }).click();
+	await page.getByText("Review and send", { exact: true }).click();
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
 	await page.getByRole("button", { name: "Send selected" }).click();
 	await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -404,6 +404,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				} else {
 					expect(await response.json()).toMatchObject({ kind: "page", saved: true });
 					await expect(status).toHaveText("Comment added locally");
+					await expect(page.locator("#comment-composer")).toBeHidden();
+					await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 					await expect(editor).toHaveValue("");
 				}
 				await expect(editor).toBeEditable();
@@ -543,7 +545,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				]);
 				expect(saved.status()).toBe(200);
 				expect(await saved.json()).toMatchObject({ kind: "page", saved: true });
-				await expect(editor).toBeEditable();
+				await expect(page.locator("#comment-composer")).toBeHidden();
+				await expect(comments).toBeFocused();
 				await expect(page.locator("#submitted-annotations li")).toHaveText([draft]);
 				expect(additions).toStrictEqual([draft]);
 				expect(views).toHaveLength(1);
@@ -564,7 +567,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				expect(replacement?.view).not.toBe(retired?.view);
 				current.release.resolve();
 				await expect(historyRows).toHaveText([`Original version 1${current.note}`]);
-				await expect(editor).toBeFocused();
+				await expect(comments).toBeFocused();
 				expect(failed).toStrictEqual([]);
 			});
 		} finally {
@@ -924,6 +927,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					page.waitForResponse((response) => isCommentAction(response.request(), "read")),
 					summary.click(),
 				]);
+				await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 				await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
 				await page.route("**/comments", async (route) => {
 					if (isEarlierRead(route.request())) {
@@ -1000,6 +1004,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			}),
 			page.locator("#comments > summary").click(),
 		]);
+		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
 		const pane = page.locator("#earlier-pins");
 		await pane.locator("summary").click();

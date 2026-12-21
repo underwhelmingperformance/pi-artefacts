@@ -110,6 +110,6 @@ export async function addElementPin(
 	const editor = composer.getByRole("textbox", { name: "Element comment", exact: true });
 	await editor.fill(comment);
 	await submitComment(page, composer.getByRole("button", { name: "Add comment", exact: true }), comment);
-	await expect(editor).toHaveValue("");
+	await expect(page.locator("#comment-composer")).toBeHidden();
 	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
 }

@@ -73,7 +73,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				json: { ...result, comments: reordered },
 			});
 		});
-		const summary = page.getByText("Comments", { exact: true });
+		const summary = page.locator("#comments > summary");
 		const locate = page
 			.getByRole("listitem")
 			.filter({ hasText: "Located pin" })
@@ -176,7 +176,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await editor.fill("Retain this comment's marker focus");
 		await page.getByRole("button", { name: "Add comment" }).click();
 		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-		const summary = page.getByText("Comments", { exact: true });
+		const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
+		const draft = page.getByRole("textbox", { name: "Whole-artefact comment" });
+		const summary = page.locator("#comments > summary");
 		const marker = page.getByRole("button", { name: /^Show comment on Demo report/u });
 		const root = page.locator("html");
 		const checkRead = async (
@@ -222,24 +224,26 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await expect(root).toHaveAttribute("data-message-pending", "");
 				await expect.soft(summary).toBeFocused();
 				if (moveFocus) {
-					await editor.focus();
+					await draft.focus();
 				}
 				await root.evaluate(() => dispatchEvent(new Event("release-frame-message")));
 			}
 			const expected = change === "remove-focused" ? summary : focus;
-			await expect.soft(moveFocus ? editor : expected).toBeFocused();
+			await expect.soft(moveFocus ? draft : expected).toBeFocused();
 			await entry.dispose();
 			await summary.press("Enter");
 			await expect(page.getByRole("list", { name: "Submitted annotations" })).toBeHidden();
 		};
 		await checkRead(marker);
-		await checkRead(editor);
+		await whole.click();
+		await checkRead(draft);
 		await pick.click();
 		await expect(frame.contentFrame().getByRole("heading", { name: "Demo report" })).toBeFocused();
 		await frame.contentFrame().getByRole("heading", { name: "Monthly statements" }).click();
 		await editor.fill("An unrelated pin");
 		await page.getByRole("button", { name: "Add comment" }).click();
 		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+		await whole.click();
 		await checkRead(marker, "remove");
 		await checkRead(marker, "add", true);
 		await checkRead(marker, "remove-focused");
@@ -264,7 +268,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await page.getByRole("textbox", { name: "Element comment" }).fill("Locate this annotation");
 		await page.getByRole("button", { name: "Add comment" }).click();
 		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-		const summary = page.getByText("Comments", { exact: true });
+		const summary = page.locator("#comments > summary");
 		const locate = page.getByRole("button", { name: "Locate Demo report" });
 		const marker = page.getByRole("button", { name: /^Show comment on Demo report/u });
 		const root = page.locator("html");
@@ -756,7 +760,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await editor.fill("Pin before expiry");
 			await page.getByRole("button", { name: "Add comment" }).click();
 			await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-			await expect(editor).toBeEditable();
+			await expect(page.locator("#comment-composer")).toBeHidden();
 			const requested = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			await routeNextComment(page, "read", async (route) => {
@@ -776,7 +780,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				expect(await response.json()).toStrictEqual({ kind: "error", reason });
 				await route.fulfill({ response });
 			});
-			const summary = page.getByText("Comments", { exact: true });
+			const summary = page.locator("#comments > summary");
 			const marker = page.getByRole("button", { name: /^Show comment on Harbour walking routes/u });
 			const source = page.getByRole("button", { name: "Exact source", exact: true });
 			const locate = page.getByRole("button", { name: "Locate Harbour walking routes", exact: true });

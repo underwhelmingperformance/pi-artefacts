@@ -244,7 +244,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		original.delete("capability");
 		expect([...replay]).toStrictEqual([...original]);
 		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-		await page.getByText("Comments", { exact: true }).click();
+		await page.getByText("Review and send", { exact: true }).click();
 		await expect(page.getByRole("listitem").filter({ hasText: draft })).toHaveCount(1);
 		await closeReview(page);
 		await terminal.quit();
@@ -264,7 +264,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const close = page.getByRole("button", { name: "Close review" });
 		const status = page.locator("#comment-status");
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
-		const comments = page.getByText("Comments", { exact: true });
+		const comments = page.locator("#comments > summary");
 		const interruptedText = "Keep this text when Pi cannot be reached";
 		await editor.fill(interruptedText);
 		const addResponded = Promise.withResolvers<void>();
@@ -1397,6 +1397,9 @@ for (const draft of ["empty", "saved", "reloaded"]) {
 		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
 		if (draft === "reloaded") {
 			await page.getByRole("button", { name: "Retry draft" }).click();
+		} else {
+			await expect(page.locator("#comment-composer")).toBeHidden();
+			await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		}
 		await expect(whole).toBeEditable();
 		await expect(whole).toHaveValue("");

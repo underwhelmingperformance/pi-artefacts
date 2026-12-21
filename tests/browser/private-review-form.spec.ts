@@ -210,7 +210,40 @@ test("pages through literal Pi replies to a sent comment in newest-first order",
 	await terminal.quit();
 });
 
-test("sends a pin while the empty editor still targets its element", async ({ page }) => {
+test("returns to reading after Add comment and lets the reader choose what to send", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-read-after-comment-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await page.setViewportSize({ width: 1024, height: 620 });
+	await openPreview(page, terminal);
+	const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
+	await whole.click();
+	await pairPreview(page, terminal);
+	const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+	await editor.fill("Tighten the conclusion");
+	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
+	await expect(editor).toBeEditable();
+	await page.getByRole("button", { name: "Add comment" }).press("Enter");
+	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	await expect(page.locator("#comment-composer")).toBeHidden();
+	const review = page.getByText("Review and send", { exact: true });
+	await expect(review).toBeFocused();
+	await expect(review).toBeInViewport({ ratio: 1 });
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+	await expect(frame).toBeInViewport({ ratio: 0.5 });
+	await page.keyboard.press("Enter");
+	const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
+	await expect(select).toBeEnabled();
+	await expect(select).not.toBeChecked();
+	await expect(page.getByRole("button", { name: "Send selected" })).toBeDisabled();
+	await whole.press("Enter");
+	await expect(editor).toBeFocused();
+	await expect(editor).toHaveValue("");
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("sends a pin after reopening the editor on its element", async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-send-pin-"));
 	await using terminal = launchPi("regular", scratch.path, "initial");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -220,6 +253,9 @@ test("sends a pin while the empty editor still targets its element", async ({ pa
 	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	const context = "<em>Original context</em> & details";
 	await addElementPin(page, preview, context, "Check this paragraph");
+	await page.getByRole("button", { name: "Pick element", exact: true }).click();
+	await expect(page.getByRole("status", { name: "Element picker" })).toContainText("Keyboard:");
+	await preview.getByText(context, { exact: true }).click();
 	const editor = page.getByRole("textbox", { name: "Element comment" });
 	await expect(editor).toBeEditable();
 	await expect(editor).toHaveAccessibleDescription(/Original context/u);
@@ -338,10 +374,11 @@ test("edits and deletes an unsent comment without replacing a separate draft", s
 	await draft.fill("Original");
 	await submitComment(page, page.getByRole("button", { name: "Add comment" }), "Original");
 	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 	await draft.fill("Keep my draft");
 	await Promise.all([
 		page.waitForResponse((response) => isCommentAction(response.request(), "read")),
-		page.getByText("Comments", { exact: true }).click(),
+		page.getByText("Review and send", { exact: true }).click(),
 	]);
 	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
 	await expect(row).toHaveText(["Original"]);
@@ -598,7 +635,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const body = new URLSearchParams(request.postData() ?? "");
 		expect([body.get("action"), body.get("comment"), body.has("pin")]).toStrictEqual(["add", draft, false]);
 		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-		await page.getByText("Comments", { exact: true }).click();
+		await page.getByText("Review and send", { exact: true }).click();
 		const comments = page.getByRole("list", { name: "Submitted annotations" });
 		await expect(comments.getByRole("listitem")).toHaveText([draft]);
 		await closeReview(page);
@@ -631,8 +668,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const add = page.getByRole("button", { name: "Add comment" });
 			await editor.fill("Comment 21");
 			await submitComment(page, add, "Comment 21");
-			await expect(editor).toHaveValue("");
-			await page.getByText("Comments", { exact: true }).click();
+			await expect(page.locator("#comment-composer")).toBeHidden();
+			await page.getByText("Review and send", { exact: true }).click();
 			const older = page.getByRole("button", { name: "Older comments" });
 			const items = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
 			await older.click();
@@ -1236,7 +1273,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
 		await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
 		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
-		const comments = page.getByText("Comments", { exact: true });
+		const comments = page.locator("#comments > summary");
 		const submitted = page.getByRole("list", { name: "Submitted annotations" });
 		await expect(submitted).toBeHidden();
 		const requested = Promise.withResolvers<void>();
@@ -1376,8 +1413,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const commentText = "<b>Local annotation</b> 🐿️";
 		await editor.fill(commentText);
 		await submitComment(page, add, commentText);
-		await expect(editor).toHaveValue("");
-		const comments = page.getByText("Comments", { exact: true });
+		await expect(page.locator("#comment-composer")).toBeHidden();
+		const comments = page.locator("#comments > summary");
 		const submitted = page.getByRole("list", { name: "Submitted annotations" });
 		await comments.click();
 		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
@@ -1611,7 +1648,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await editor.fill(comment);
 		await add.click();
 		await expect(status).toHaveText("Comment added locally");
-		await page.getByText("Comments", { exact: true }).click();
+		await page.locator("#comments > summary").click();
 		await expect(page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem")).toHaveText(comment);
 		await page.getByRole("button", { name: "Close review" }).click();
 		await expect(status).toHaveText("Review closed.");

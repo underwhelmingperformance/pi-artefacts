@@ -173,10 +173,10 @@ await page.locator("#draft-status").filter({ hasText: "Draft saved privately." }
 await review.show("Your draft stays private.", 35);
 await review.click(button("Add comment"), "Save the comment locally.");
 await page.locator("#comment-status").filter({ hasText: "Comment added locally" }).waitFor();
+await expect(page.locator("#comment-composer")).toBeHidden();
+await review.click(page.getByText("Review and send", { exact: true }), "Review your private comments.");
 const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
-if (!(await select.isVisible())) {
-	await review.click(page.getByText("Comments", { exact: true }), "Open Comments to choose what to send.");
-}
+await expect(select).not.toBeChecked();
 await review.click(select, "Select just the comments you want to share.");
 await review.click(button("Send selected"), "Review the selection before sending.");
 const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });

@@ -55,8 +55,8 @@ Choose **Pick element** to point at a detail, select text to quote a passage or 
 viewer shows a code, press F8 in Pi. Press Enter only if the codes match. If Pi doesn’t offer F8, copy the code from the
 browser, paste it in Pi and press Enter. Choose **Continue review** in the same browser tab.
 
-**Add comment** saves a private note. In **Comments**, tick the notes you want Pi to see, choose **Send selected** and
-confirm. Then ask Pi to reply or make a change.
+**Add comment** saves a private note and closes the editor. Choose **Review and send**, tick the notes you want Pi to
+see, choose **Send selected** and confirm. Then ask Pi to reply or make a change.
 
 [![Pin a question to a sentence, save it privately and send it to Pi.][review-preview]][review]
 
