@@ -254,6 +254,28 @@ const copyTests = [
 	"tests/storage/publication-lock-order",
 	"tests/storage/sqlite-publications",
 ];
+const referenceAttachmentTests = [
+	...copyTests,
+	"tests/pi/authoring-runtime-app-data-removal",
+	"tests/pi/authoring-runtime-checkout",
+	"tests/pi/authoring-runtime-page-data",
+	"tests/pi/authoring-runtime-private-draft",
+	"tests/pi/authoring-runtime-published-inheritance",
+	...nativeTests,
+	"tests/storage/binding-checkout",
+	"tests/storage/binding-predecessor",
+	"tests/storage/draft-clone-admission",
+	"tests/storage/reference-attachment",
+];
+const inheritanceTests = [
+	"tests/pi/authoring-runtime.test.ts",
+	"tests/pi/authoring-runtime-private-draft",
+	"tests/pi/authoring-runtime-published-inheritance",
+	"tests/pi/authoring-runtime-unpublished-inheritance",
+	"tests/pi/capture-cleanup-command",
+	"tests/pi/native-app-data-removal.test.ts",
+	"tests/pi/native-authoring.test.ts",
+];
 const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	[shellBuild, previewTests],
 	["tests/pi/native-authoring-fixture.ts", nativeTests],
@@ -270,6 +292,8 @@ const sharedModules: ReadonlyMap<string, readonly string[]> = new Map([
 	["src/storage/capture-cleanup.ts", cleanupTests],
 	["src/domain/copy-attachment.ts", copyTests],
 	["src/storage/copy-attachments.ts", copyTests],
+	["src/domain/reference-attachment.ts", referenceAttachmentTests],
+	["src/pi/binding-inheritance.ts", inheritanceTests],
 	["src/service/library-removal.ts", cleanupTests],
 	["src/pi/capture-cleanup.ts", ["tests/pi/capture-cleanup-command"]],
 	["src/pi/capture-cleanup-command.ts", ["tests/pi/capture-cleanup-command"]],

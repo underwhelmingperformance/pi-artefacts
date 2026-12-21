@@ -157,6 +157,54 @@ const placementTests = [
 	"tests/service/document-annotations.test.ts",
 	"tests/storage/sqlite-reviews.test.ts",
 ];
+const copyTests = [
+	"tests/pi/active-branch-binding-projection.test.ts",
+	"tests/pi/artefact-tool.test.ts",
+	"tests/pi/authoring-runtime.test.ts",
+	"tests/pi/authoring-runtime-copy.test.ts",
+	"tests/pi/authoring-runtime-list.test.ts",
+	"tests/pi/authoring-runtime-publication.test.ts",
+	"tests/pi/authoring-runtime-published-content-usage.test.ts",
+	"tests/pi/authoring-runtime-read.test.ts",
+	"tests/pi/authoring-runtime-reference-refresh.test.ts",
+	"tests/pi/authoring-runtime-reference.test.ts",
+	"tests/pi/authoring-runtime-unpublished-inheritance.test.ts",
+	"tests/pi/authoring-runtime-versions.test.ts",
+	"tests/pi/capture-cleanup-command.test.ts",
+	"tests/pi/native-catalogue.test.ts",
+	"tests/service/binding-operation-reads.test.ts",
+	"tests/storage/capture-cleanup.test.ts",
+	"tests/storage/copy-attachment-recovery.test.ts",
+	"tests/storage/copy-attachments.test.ts",
+	"tests/storage/draft-copy-attachments.test.ts",
+	"tests/storage/draft-copy-recovery.test.ts",
+	"tests/storage/publication-lock-order.test.ts",
+	"tests/storage/sqlite-publications.test.ts",
+];
+const referenceAttachmentTests = [
+	...copyTests,
+	"tests/pi/authoring-runtime-app-data-removal.test.ts",
+	"tests/pi/authoring-runtime-checkout.test.ts",
+	"tests/pi/authoring-runtime-page-data.test.ts",
+	"tests/pi/authoring-runtime-private-draft.test.ts",
+	"tests/pi/authoring-runtime-published-inheritance.test.ts",
+	...nativeTests,
+	"tests/storage/binding-checkout-reservations.test.ts",
+	"tests/storage/binding-checkouts.test.ts",
+	"tests/storage/binding-predecessor.test.ts",
+	"tests/storage/draft-clone-admission.test.ts",
+	"tests/storage/reference-attachment-recovery.test.ts",
+	"tests/storage/reference-attachments.test.ts",
+];
+const inheritanceTests = [
+	"tests/pi/authoring-runtime.test.ts",
+	"tests/pi/authoring-runtime-private-draft.test.ts",
+	"tests/pi/authoring-runtime-published-inheritance.test.ts",
+	"tests/pi/authoring-runtime-unpublished-inheritance.test.ts",
+	"tests/pi/capture-cleanup-command.test.ts",
+	"tests/pi/native-app-data-removal.test.ts",
+	"tests/pi/native-authoring.test.ts",
+];
 const inventory = [
 	...serviceTests,
 	"tests/server/viewer-comments.test.ts",
@@ -1105,33 +1153,18 @@ describe("staged checks", () => {
 		);
 	});
 
-	it.each(["domain/copy-attachment", "storage/copy-attachments"])("checks both copy sources for %s", (module) => {
-		const tests = [
-			"tests/pi/active-branch-binding-projection.test.ts",
-			"tests/pi/artefact-tool.test.ts",
-			"tests/pi/authoring-runtime.test.ts",
-			"tests/pi/authoring-runtime-copy.test.ts",
-			"tests/pi/authoring-runtime-list.test.ts",
-			"tests/pi/authoring-runtime-publication.test.ts",
-			"tests/pi/authoring-runtime-published-content-usage.test.ts",
-			"tests/pi/authoring-runtime-read.test.ts",
-			"tests/pi/authoring-runtime-reference-refresh.test.ts",
-			"tests/pi/authoring-runtime-reference.test.ts",
-			"tests/pi/authoring-runtime-unpublished-inheritance.test.ts",
-			"tests/pi/authoring-runtime-versions.test.ts",
-			"tests/pi/capture-cleanup-command.test.ts",
-			"tests/pi/native-catalogue.test.ts",
-			"tests/service/binding-operation-reads.test.ts",
-			"tests/storage/capture-cleanup.test.ts",
-			"tests/storage/copy-attachment-recovery.test.ts",
-			"tests/storage/copy-attachments.test.ts",
-			"tests/storage/draft-copy-attachments.test.ts",
-			"tests/storage/draft-copy-recovery.test.ts",
-			"tests/storage/publication-lock-order.test.ts",
-			"tests/storage/sqlite-publications.test.ts",
-		];
+	it.each([
+		{ module: "domain/copy-attachment", tests: copyTests },
+		{ module: "storage/copy-attachments", tests: copyTests },
+		{ module: "domain/reference-attachment", tests: referenceAttachmentTests },
+		{ module: "pi/binding-inheritance", tests: inheritanceTests },
+	])("checks the callers of $module", ({ module, tests }) => {
 		const diff = `M\0src/${module}.ts\0`;
-		const available = [...tests, "tests/pi/authoring-runtime-open.test.ts", "tests/storage/sqlite-references.test.ts"];
+		const available = [
+			...referenceAttachmentTests,
+			"tests/pi/authoring-runtime-open.test.ts",
+			"tests/storage/sqlite-references.test.ts",
+		];
 		expect(selectChecks(diff, available.toSorted())).toStrictEqual({ tests, browser: [], packed: false });
 	});
 
