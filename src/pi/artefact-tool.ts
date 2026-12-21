@@ -43,6 +43,7 @@ import { PublicationOperationMissingError } from "../storage/publication-namespa
 import { PublishedReferenceMissingError } from "../storage/retained-reference-metadata.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
 import { galleryLaunchInstruction } from "./artefact-gallery-command.ts";
+import { artefactToolRendering } from "./artefact-tool-rendering.ts";
 import {
 	artefactToolOutputSchema,
 	artefactToolParameters,
@@ -381,6 +382,7 @@ export function registerArtefactTool(
 		parameters: artefactToolParameters,
 		outputSchema: artefactToolOutputSchema,
 		executionMode: "sequential",
+		...artefactToolRendering,
 		async execute(toolCallId, params: unknown, signal, _onUpdate, ctx) {
 			const recovery: {
 				operationId?: OperationId;

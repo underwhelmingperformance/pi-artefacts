@@ -2,9 +2,16 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
-import { createCodemodeExtension, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+	createCodemodeExtension,
+	initTheme,
+	SessionManager,
+	ToolExecutionComponent,
+} from "@earendil-works/pi-coding-agent";
 import type { AgentSession, AgentSessionEvent, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { TuiMainScreen } from "@earendil-works/pi-tui";
 import type { ReadonlyDeep } from "type-fest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -65,6 +72,7 @@ import {
 } from "./authoring-read-failure-fixture.ts";
 import { committedCreateDrain } from "./authoring-runtime-fixture.ts";
 import { namespaceCloseBarrier } from "./authoring-runtime-review-fixture.ts";
+import { captureTerminal } from "./interactive-terminal-fixture.ts";
 
 type Host = Awaited<ReturnType<typeof artefactToolFixture>>;
 type Stream = Awaited<ReturnType<AgentSession["agent"]["streamFunction"]>>;
@@ -1424,6 +1432,54 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			finishClose.resolve();
 			await pending;
 		}
+	});
+
+	it("summarises saved tool calls in Pi and reveals the request and private preview URL only on expansion", async () => {
+		const value = await fixture({ staticPreview: { start: startNodeInertPreview, viewerId: () => "viewer" } });
+		const { session } = value.host.runtime;
+		const definition = session.extensionRunner.getToolDefinition("artefact");
+		assert.ok(definition);
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(80, 24).terminal);
+		async function row(id: string, args: ReadonlyDeep<Call["arguments"]>) {
+			await value.dispatch({ id, name: "artefact", arguments: args });
+			const message = session.messages.findLast((item) => item.role === "toolResult");
+			assert.ok(message?.role === "toolResult");
+			assert.equal(message.toolCallId, id);
+			const component = new ToolExecutionComponent("artefact", id, args, {}, definition, ui, value.host.directory);
+			const lines = () =>
+				component
+					.render(80)
+					.map((line) => stripVTControlCharacters(line).trim())
+					.filter(Boolean);
+			const pending = lines();
+			component.updateResult(message);
+			return { pending, lines, component };
+		}
+
+		const create = await row("create", { ...createInput, title: "Night\nSky" });
+		const { binding } = await receiptFor(value, "create");
+		const request = { action: "publish", ...wirePublication(binding) };
+		const publish = await row("publish", request);
+		const open = await row("open", {
+			action: "open",
+			viewer: "static",
+			target: { kind: "binding", bindingId: binding.id },
+		});
+		const conflict = await row("conflict", request);
+		expect([create.pending, create.lines(), publish.lines(), open.lines(), conflict.lines()]).toStrictEqual([
+			["Artefact  Creating draft…"],
+			["Artefact  Created draft · Night Sky"],
+			["Artefact  Published v1 · Night Sky"],
+			["Artefact  Preview ready"],
+			["Artefact  Failed · conflict · expand for details"],
+		]);
+		open.component.setExpanded(true);
+		const expanded = open.lines().join("");
+		expect(expanded).toContain(binding.id);
+		expect(expanded).toContain("http://127.0.0.1:");
+		open.component.setExpanded(false);
+		expect(open.lines()).toStrictEqual(["Artefact  Preview ready"]);
 	});
 
 	it("dispatches create and recovery through the SDK, with durable metadata and no automatic turn", async () => {

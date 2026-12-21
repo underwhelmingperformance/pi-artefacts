@@ -664,7 +664,7 @@ export function validateArtefactToolInput(value: unknown) {
 	});
 }
 
-function requireOutputShape(output: unknown): asserts output is ArtefactToolOutput {
+export function requireOutputShape(output: unknown): asserts output is ArtefactToolOutput {
 	if (!matchesSchema(artefactToolOutputSchema, output, true)) {
 		throw new InputValidationError("Invalid artefact tool output");
 	}
