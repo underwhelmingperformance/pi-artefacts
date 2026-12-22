@@ -731,16 +731,16 @@ describe("artefact tool display", () => {
 			value: { ...opened, kind: "binding", access: "comment-controls" },
 			display: "Map · v1 · Comment controls · Browser launch requested",
 		},
-		{ action: "open", value: galleryOpened, display: "Read-only gallery · Browser launch requested" },
+		{ action: "open", value: galleryOpened, display: "Read-only library · Browser launch requested" },
 		{
 			action: "open",
 			value: { kind: "gallery", launch: "failed", instruction: galleryInstruction },
-			display: `Read-only gallery · Browser launch failed · ${galleryInstruction}`,
+			display: `Read-only library · Browser launch failed · ${galleryInstruction}`,
 		},
 		{
 			action: "open",
 			value: { kind: "gallery", launch: "unavailable", instruction: galleryInstruction },
-			display: `Read-only gallery · Browser launch unavailable · ${galleryInstruction}`,
+			display: `Read-only library · Browser launch unavailable · ${galleryInstruction}`,
 		},
 		{
 			action: "bindings",

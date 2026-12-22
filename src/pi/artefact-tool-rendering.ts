@@ -175,7 +175,7 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 			};
 			const next = launchAdvice(value);
 			if (value.kind === "gallery") {
-				return `Read-only gallery · ${launch[value.launch]}${next}`;
+				return `Read-only library · ${launch[value.launch]}${next}`;
 			}
 			const access = value.access === "comment-controls" ? "Comment controls" : "Read-only";
 			const message = `${display(value.title)} · v${value.ref.version} · ${access} · ${launch[value.launch]}${next}`;
@@ -222,7 +222,7 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 		case "versions": {
 			const requested = saved !== undefined && "scope" in saved ? saved.scope : undefined;
 			const scopes = { workspace: "Workspace", global: "All workspaces", session: "Session" };
-			const scope = requested === undefined ? "Catalogue" : scopes[requested];
+			const scope = requested === undefined ? "Library" : scopes[requested];
 			const headings = {
 				list: scope,
 				bindings: "This branch",
@@ -254,12 +254,26 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 					return operationSummary(item, expanded);
 				}
 				if ("ref" in item) {
-					return `${display(item.title)} · v${item.ref.version}`;
+					return [display(item.title), `v${item.ref.version}`, display(item.versionDescription)]
+						.filter(Boolean)
+						.join(" · ");
 				}
 				if ("title" in item) {
-					return `${display(item.title)} · ${item.head === undefined ? "Draft" : `v${item.head.version}`}`;
+					const version = item.head === undefined ? "Draft" : `v${item.head.version}`;
+					return [display(item.title), version, display(item.description)].filter(Boolean).join(" · ");
 				}
-				return item.selectedVersion === undefined ? "Draft" : `Selected v${item.selectedVersion.version}`;
+				const selected = item.selectedVersion;
+				if (selected === undefined) {
+					return "Draft";
+				}
+				const selections = saved !== undefined && "selections" in saved ? saved.selections : [];
+				const match = selections.find(
+					({ ref }) => ref.artefactId === selected.artefactId && ref.version === selected.version,
+				);
+				const version = `Selected v${selected.version}`;
+				return match === undefined
+					? version
+					: [display(match.title), version, display(match.versionDescription)].filter(Boolean).join(" · ");
 			});
 			return [heading, ...rows].join("\n");
 		}

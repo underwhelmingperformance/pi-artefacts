@@ -112,6 +112,11 @@ interface BindingViewerChoice extends ViewerChoice {
 	readonly selection: BindingSnapshot;
 }
 
+interface BindingOverview {
+	readonly page: Page<BindingSnapshot>;
+	readonly selections: readonly Pick<VersionInfo, "ref" | "title" | "versionDescription">[];
+}
+
 export interface AuthoringClient {
 	readonly signal: Readonly<AbortSignal>;
 	readonly create: (input: unknown, options: unknown) => Promise<BindingReceipt>;
@@ -133,6 +138,7 @@ export interface AuthoringClient {
 	readonly publishedContentUsage: (input: unknown, options?: unknown) => Promise<PublishedContentUsage>;
 	readonly bindings: (options?: CallOptions) => Promise<readonly BindingSnapshot[]>;
 	readonly operations: (options?: CallOptions) => Promise<readonly OperationReceipt[]>;
+	readonly bindingOverview: (input: unknown, options?: CallOptions) => Promise<BindingOverview>;
 	readonly bindingsPage: (input?: unknown, options?: CallOptions) => Promise<Page<BindingSnapshot>>;
 	readonly operationsPage: (input?: unknown, options?: CallOptions) => Promise<Page<OperationReceipt>>;
 	readonly operation: (id: unknown, options?: CallOptions) => Promise<OperationReceipt>;
@@ -776,6 +782,39 @@ export class PiAuthoringRuntime {
 			versions: (input, options) => service.versions({ signal }, input, options),
 			bindings: (options) => service.bindings(context(callOptionsSignal(options))),
 			operations: (options) => service.operations(context(callOptionsSignal(options))),
+			bindingOverview: async (input, options) => {
+				const current = context(callOptionsSignal(options));
+				const page = await service.bindingsPage({ ...current, recoveryClientId }, input);
+				const refs = new Map(
+					publishedSelections(page.items).map(({ ref }) => [`${ref.artefactId}:${ref.version}`, ref]),
+				);
+				if (refs.size === 0) {
+					return { page, selections: [] };
+				}
+				const root = await this.#root;
+				const [lookup] = await Promise.allSettled([
+					root.run((scope) => {
+						const publications = root.publications(scope);
+						return pMap(
+							refs.values(),
+							async (ref) => {
+								current.signal.throwIfAborted();
+								try {
+									const version = await publications.version(ref);
+									return version === undefined
+										? []
+										: [{ ref, title: version.title, versionDescription: version.versionDescription }];
+								} catch {
+									return [];
+								}
+							},
+							{ concurrency: 1 },
+						);
+					}, current.signal),
+				]);
+				current.requireAdmission();
+				return { page, selections: lookup.status === "fulfilled" ? lookup.value.flat() : [] };
+			},
 			bindingsPage: (input, options) =>
 				service.bindingsPage({ ...context(callOptionsSignal(options)), recoveryClientId }, input),
 			operationsPage: (input, options) =>

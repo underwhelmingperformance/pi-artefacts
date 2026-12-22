@@ -22,6 +22,7 @@ import type {
 	OperationReceipt,
 	PublishInput,
 	ReadInput,
+	VersionInfo,
 	WirePublishInput,
 } from "../../src/api/types.ts";
 import { decodeWireFiles } from "../../src/api/wire-files.ts";
@@ -33,6 +34,8 @@ import { ReferenceLimitError } from "../../src/domain/retained-reference.ts";
 import { ReviewConflictError } from "../../src/domain/review-journal.ts";
 import { StorageRecordError } from "../../src/domain/storage-errors.ts";
 import { PiActiveBranchBindingProjection } from "../../src/pi/active-branch-binding-projection.ts";
+import { requireOutputShape } from "../../src/pi/artefact-tool-schema.ts";
+import type { SavedSubject } from "../../src/pi/artefact-tool-schema.ts";
 import { registerArtefactTool, ArtefactToolOutputError } from "../../src/pi/artefact-tool.ts";
 import type { ArtefactToolOptions } from "../../src/pi/artefact-tool.ts";
 import { registerPiAuthoringLifecycle } from "../../src/pi/authoring-runtime.ts";
@@ -297,6 +300,35 @@ async function fixture(
 		assert.ok(output);
 		return output;
 	}
+	async function row(id: string, args: ReadonlyDeep<Call["arguments"]>) {
+		const { session } = host.runtime;
+		const definition = session.extensionRunner.getToolDefinition("artefact");
+		assert.ok(definition);
+		initTheme("dark");
+		const ui = new TuiMainScreen(captureTerminal(160, 24).terminal);
+		await dispatch({ id, name: "artefact", arguments: args });
+		const message = session.messages.findLast((item) => item.role === "toolResult");
+		assert.ok(message?.role === "toolResult");
+		assert.equal(message.toolCallId, id);
+		const component = new ToolExecutionComponent("artefact", id, args, {}, definition, ui, host.directory);
+		const lines = () =>
+			component
+				.render(160)
+				.map((line) => stripVTControlCharacters(line).trim())
+				.filter(Boolean);
+		const pending = lines();
+		component.updateResult(message);
+		const live = lines();
+		const path = session.sessionManager.getSessionFile();
+		assert.ok(path !== undefined);
+		const saved = SessionManager.open(path)
+			.buildSessionContext()
+			.messages.findLast((item) => item.role === "toolResult");
+		assert.ok(saved?.role === "toolResult");
+		component.updateResult(saved);
+		expect(lines()).toStrictEqual(live);
+		return { pending, lines, component };
+	}
 	function scope() {
 		const root = host.roots.at(-1);
 		assert.ok(root);
@@ -306,7 +338,7 @@ async function fixture(
 			consumerId: "artefact-tool",
 		};
 	}
-	return { host, diagnostics, calls, outputs, dispatch, scope, parentAborted, providerCalls: () => providerCalls };
+	return { host, diagnostics, calls, outputs, dispatch, row, scope, parentAborted, providerCalls: () => providerCalls };
 }
 
 async function publishedVersions(value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>) {
@@ -646,6 +678,20 @@ function cancelledDrainOutcome(operation: ReadonlyDeep<OperationReceipt>, action
 	};
 	return success(action, action === "reconcile" ? { ...operation, receipt } : receipt);
 }
+function observeVersionRead(host: ReadonlyDeep<Host>, before: () => void) {
+	const root = host.roots.at(-1);
+	assert.ok(root);
+	const publications = root.publications.bind(root);
+	vi.spyOn(root, "publications").mockImplementation((scope) => {
+		const database = publications(scope);
+		const version = database.version.bind(database);
+		database.version = (ref) => {
+			before();
+			return version(ref);
+		};
+		return database;
+	});
+}
 function pauseCreate(root: StoreRoot, stage: "reservation" | "commit", entered: () => void, release: Promise<void>) {
 	const publications = root.publications.bind(root);
 	vi.spyOn(root, "publications").mockImplementation((scope) => {
@@ -691,7 +737,7 @@ async function assertParitySuccess<Value>(
 	toolCallId: string,
 	input: ReadonlyDeep<Call["arguments"]> & { readonly action: string },
 	companion: () => Promise<Value>,
-	subject?: { readonly version: number; readonly text: string },
+	subject?: SavedSubject,
 ): Promise<Value> {
 	const observed = await value.dispatch(parityCall(mode, input, toolCallId));
 	const output = value.outputs.findLast((event) => event.toolName === "artefact");
@@ -736,6 +782,7 @@ async function assertRecovery(
 	value: ReadonlyDeep<Awaited<ReturnType<typeof fixture>>>,
 	receipt: ReadonlyDeep<BindingReceipt>,
 	mode = "direct",
+	selected?: Pick<VersionInfo, "ref" | "title" | "versionDescription">,
 ) {
 	const client = value.host.active().connect("artefact-tool");
 	const cases = [
@@ -756,6 +803,11 @@ async function assertRecovery(
 				...(entry.action === "operation" ? { operation_id: receipt.operationId } : {}),
 			},
 			entry.companion,
+			entry.action === "bindings" && selected !== undefined
+				? {
+						selections: [{ ref: selected.ref, title: selected.title, versionDescription: selected.versionDescription }],
+					}
+				: undefined,
 		);
 		expect(referenceEntries(value.host)).toStrictEqual(references);
 	}, Promise.resolve());
@@ -1498,36 +1550,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				Object.assign(event.input, replacements.get(event.toolCallId));
 			},
 		});
-		const { session } = value.host.runtime;
-		const definition = session.extensionRunner.getToolDefinition("artefact");
-		assert.ok(definition);
-		initTheme("dark");
-		const ui = new TuiMainScreen(captureTerminal(160, 24).terminal);
-		async function row(id: string, args: ReadonlyDeep<Call["arguments"]>) {
-			await value.dispatch({ id, name: "artefact", arguments: args });
-			const message = session.messages.findLast((item) => item.role === "toolResult");
-			assert.ok(message?.role === "toolResult");
-			assert.equal(message.toolCallId, id);
-			const component = new ToolExecutionComponent("artefact", id, args, {}, definition, ui, value.host.directory);
-			const lines = () =>
-				component
-					.render(160)
-					.map((line) => stripVTControlCharacters(line).trim())
-					.filter(Boolean);
-			const pending = lines();
-			component.updateResult(message);
-			const live = lines();
-			const path = session.sessionManager.getSessionFile();
-			assert.ok(path !== undefined);
-			const saved = SessionManager.open(path)
-				.buildSessionContext()
-				.messages.findLast((item) => item.role === "toolResult");
-			assert.ok(saved?.role === "toolResult");
-			component.updateResult(saved);
-			expect(lines()).toStrictEqual(live);
-			return { pending, lines, component };
-		}
-
+		const { row } = value;
 		const create = await row("create", createInput);
 		const { binding } = await receiptFor(value, "create");
 		const request = { action: "publish", ...wirePublication(binding) };
@@ -1587,6 +1610,140 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			["Artefact  Workspace · 2 artefacts · Use /artefacts list and choose Change scope"],
 			["Artefact  All workspaces · 2 artefacts · Use /artefacts list and choose Change scope"],
 		]);
+	});
+
+	it.each([
+		{
+			lookup: "succeeds",
+			before: () => {},
+			expected: [
+				"Moonrise · Selected v3 · Added labels",
+				"Selected v4 · Blank title",
+				"Version inventory · Selected v1 · Version after 0",
+				"Version inventory · Selected v2 · Version after 1",
+			],
+		},
+		{
+			lookup: "fails",
+			before: () => {
+				throw new Error("Unavailable");
+			},
+			expected: ["Selected v1", "Selected v2", "Selected v3", "Selected v4"],
+		},
+	])("shows saved descriptions and selected versions when title lookup $lookup", async ({ before, expected }) => {
+		const value = await fixture();
+		const { row } = value;
+		const { client, first, second, artefactId } = await publishedVersions(value);
+		await client.attach(
+			{ mode: "reference", ref: first.version.ref, feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		await row("revision", {
+			action: "publish",
+			...wirePublication(second.binding),
+			base_version: 2,
+			title: "Moonrise",
+			versionDescription: "Added\nlabels",
+		});
+		const catalogue = await row("catalogue", { action: "list", scope: "workspace" });
+		const history = await row("history", { action: "versions", artefactId });
+		const versions = await client.versions({ artefactId });
+		const third = versions.items.at(-1);
+		assert.ok(third);
+		await client.attach(
+			{ mode: "reference", ref: second.version.ref, feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		const reference = await client.attach(
+			{ mode: "reference", ref: third.ref, feedback: "pi" },
+			{ operationId: newOperationId() },
+		);
+		await row("blank", {
+			action: "publish",
+			...wirePublication(reference.binding),
+			base_version: 3,
+			title: "  ",
+			versionDescription: "Blank title",
+		});
+		observeVersionRead(value.host, before);
+		const bindings = await row("bindings", { action: "bindings" });
+		catalogue.component.setExpanded(true);
+		history.component.setExpanded(true);
+		bindings.component.setExpanded(true);
+		expect({
+			catalogue: catalogue.lines(),
+			history: history.lines(),
+			bindings: bindings.lines().slice(1).toSorted(),
+		}).toStrictEqual({
+			catalogue: [
+				"Artefact  Workspace · 1 artefact · Use /artefacts list and choose Change scope",
+				"Moonrise · v3 · Published versions",
+			],
+			history: [
+				"Artefact  Publication history · 3 versions · Ask Pi to read a version",
+				"Version inventory · v1 · Version after 0",
+				"Version inventory · v2 · Version after 1",
+				"Moonrise · v3 · Added labels",
+			],
+			bindings: expected,
+		});
+	});
+
+	it.each([
+		{
+			branch: "current",
+			change: () => {},
+			expected: failure("cancelled", "Artefact operation was cancelled.", true),
+		},
+		{
+			branch: "replaced",
+			change: (manager: Readonly<Pick<SessionManager, "branch">>, anchor: string) => {
+				manager.branch(anchor);
+			},
+			expected: failure("stale_runtime", "Authoring admission is unavailable.", true),
+		},
+	])("checks the $branch branch before cancellation during a binding title lookup", async ({ change, expected }) => {
+		const nested = new AbortController();
+		const value = await fixture({ nestedSignal: nested.signal });
+		await publishedVersions(value);
+		const manager = value.host.runtime.session.sessionManager;
+		const anchor = manager.appendCustomEntry("Before title lookup", {});
+		manager.appendCustomEntry("Selected branch", {});
+		observeVersionRead(value.host, () => {
+			change(manager, anchor);
+			nested.abort(new Error("Cancelled during title lookup"));
+		});
+		const output = await value.dispatch(parityCall("nested", { action: "bindings" }, "cancel-titles"));
+		expect(output).toStrictEqual(nestedFailureOutput(value, "cancel-titles", expected));
+	});
+
+	it("keeps saved binding titles associated with the original version after a structured result edit", async () => {
+		const value = await fixture();
+		const { second } = await publishedVersions(value);
+		const { result } = await value.dispatch({ id: "titles", name: "artefact", arguments: { action: "bindings" } });
+		const output = result.structuredContent;
+		requireOutputShape(output);
+		assert.ok(output.ok);
+		assert.equal(output.action, "bindings");
+		const [binding] = output.value.items;
+		assert.ok(binding?.selectedVersion);
+		Object.assign(binding.selectedVersion, { version: 1 });
+		expect(result.details).toStrictEqual({
+			schemaVersion: 1,
+			tool: "artefact",
+			toolCallId: "titles",
+			scope: value.scope(),
+			subject: {
+				selections: [
+					{
+						ref: second.version.ref,
+						title: second.version.title,
+						versionDescription: second.version.versionDescription,
+					},
+				],
+			},
+			result: success("bindings", { items: [second.binding] }),
+		});
 	});
 
 	it.each([
@@ -2142,7 +2299,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 			assert.equal(operation.kind, "publish");
 			assert.equal(operation.status, "committed");
 			assert.deepEqual(operation.receipt, receipt);
-			await assertRecovery(value, receipt, mode);
+			await assertRecovery(value, receipt, mode, receipt.version);
 		},
 	);
 
@@ -2884,7 +3041,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				entry: "<h1>Original immutable version</h1>",
 				asset: new Uint8Array([0, 255, 1, 128]),
 			});
-			await assertRecovery(value, receipt, mode);
+			await assertRecovery(value, receipt, mode, source.first.version);
 			await writeFile(join(receipt.binding.draft.directory, source.entry), "Dirty predecessor draft");
 
 			const checkoutId = newOperationId();
@@ -2921,7 +3078,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				oldEntry: "Dirty predecessor draft",
 				entry: "<h1>New head</h1>",
 			});
-			await assertRecovery(value, checked, mode);
+			await assertRecovery(value, checked, mode, source.second.version);
 
 			const copyId = newOperationId();
 			const copy = { mode: "copy", ref: { ...source.first.version.ref } } as const;
@@ -2958,7 +3115,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 				entry: "<h1>Original immutable version</h1>",
 				asset: new Uint8Array([0, 255, 1, 128]),
 			});
-			await assertRecovery(value, copyReceipt, mode);
+			await assertRecovery(value, copyReceipt, mode, source.second.version);
 			await writeFile(join(copyReceipt.binding.draft.directory, source.entry), "Dirty copy draft");
 			const beforeReplay = {
 				bindings: await client.bindings(),

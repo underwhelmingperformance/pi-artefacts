@@ -609,6 +609,13 @@ export const artefactToolOutputSchema = {
 export type ArtefactToolOutput = SchemaValue<typeof artefactToolOutputSchema>;
 
 const savedSubject = union(
+	object({
+		selections: {
+			type: "array",
+			items: object({ ref, title: text, versionDescription: text }),
+			maxItems: RECOVERY_PAGE_LIMIT,
+		},
+	}),
 	object({ title: text }),
 	object({ scope: catalogueScope }),
 	object({ sourceVersion: versionNumber }),

@@ -52,6 +52,7 @@ import {
 	artefactToolParameters,
 	checkGuidance,
 	isPreviewReceipt,
+	isSavedSubject,
 	previewInstructions,
 	publicationGuidance,
 	defaultReadBytes,
@@ -77,7 +78,7 @@ export type ArtefactToolClient = Pick<
 	| "read"
 	| "admitPreview"
 	| "admitGalleryLaunch"
-	| "bindingsPage"
+	| "bindingOverview"
 	| "operationsPage"
 	| "operation"
 	| "reconcile"
@@ -381,7 +382,9 @@ function invalidAction(_input: never): never {
 
 async function invokeAuthoring(
 	client: Readonly<ArtefactToolClient>,
-	input: ReadonlyDeep<Exclude<ReturnType<typeof validateArtefactToolInput>, { action: "open" | "answer" | "check" }>>,
+	input: ReadonlyDeep<
+		Exclude<ReturnType<typeof validateArtefactToolInput>, { action: "open" | "answer" | "check" | "bindings" }>
+	>,
 	mutation: { readonly operationId?: OperationId; readonly signal?: Readonly<AbortSignal> },
 ): Promise<ClientSuccess> {
 	const options: CallOptions = mutation.signal === undefined ? {} : { signal: mutation.signal };
@@ -418,10 +421,6 @@ async function invokeAuthoring(
 		case "read": {
 			const { action: _action, content: _content, limitBytes: _limitBytes, ...request } = input;
 			return { ...success, action, value: encodeBoundedRead(await client.read(request, options), input) };
-		}
-		case "bindings": {
-			const { action: _action, ...request } = input;
-			return { ...success, action, value: await client.bindingsPage(request, options) };
 		}
 		case "operations": {
 			const { action: _action, ...request } = input;
@@ -485,6 +484,12 @@ export function registerArtefactTool(
 				}
 				const { scope, client } = options.resolve(ctx);
 				recovery.scope = scope;
+				if (action === "bindings") {
+					const { action: _action, ...request } = input;
+					const { page, selections } = await client.bindingOverview(request, signal === undefined ? {} : { signal });
+					const subject = selections.length > 0 && isSavedSubject({ selections }) ? { selections } : undefined;
+					return successResult({ ...success, action, value: page }, toolCallId, scope, subject);
+				}
 				if (action === "check") {
 					const { action: _action, ...request } = input;
 					const value = await options.check(ctx, request, signal);
