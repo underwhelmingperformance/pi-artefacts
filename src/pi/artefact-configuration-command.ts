@@ -852,7 +852,10 @@ export function registerArtefactConfigurationCommand(
 					present({
 						schemaVersion: 1,
 						ok: false,
-						error: { code: "session_busy", message: "A catalogue command is already open. Close it before reopening." },
+						error: {
+							code: "session_busy",
+							message: "A library command is already open. Close it before trying again.",
+						},
 					});
 					return;
 				}

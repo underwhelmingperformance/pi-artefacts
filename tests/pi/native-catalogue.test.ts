@@ -1200,7 +1200,7 @@ describe("native catalogue command in released Pi", () => {
 				const busy = {
 					schemaVersion: 1,
 					ok: false,
-					error: { code: "session_busy", message: "A catalogue command is already open. Close it before reopening." },
+					error: { code: "session_busy", message: "A library command is already open. Close it before trying again." },
 				};
 				expect(value.results).toStrictEqual([busy]);
 				const branch = session.sessionManager.getBranch();
@@ -1263,7 +1263,7 @@ describe("native catalogue command in released Pi", () => {
 			{
 				schemaVersion: 1,
 				ok: false,
-				error: { code: "session_busy", message: "A catalogue command is already open. Close it before reopening." },
+				error: { code: "session_busy", message: "A library command is already open. Close it before trying again." },
 			},
 			result([]),
 			result([]),

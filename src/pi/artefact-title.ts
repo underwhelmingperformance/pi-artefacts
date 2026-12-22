@@ -33,6 +33,33 @@ export function boundedTitle(title: string, cells: number): string {
 	return `${sliceByColumn(title, 0, left, true)}…${sliceByColumn(title, width - right, right, true)}`;
 }
 
+const accessKeys = {
+	"Can comment": "C",
+	"Read-only": "R",
+	"Multiple entries": "M",
+	"Access unknown": "?",
+};
+
+export function labelChoices(
+	access: readonly (keyof typeof accessKeys | undefined)[],
+	format: (access: readonly (string | undefined)[], compact: boolean) => string[],
+) {
+	const labels = format(access, false);
+	const published = labels.filter((_label, index) => access[index] !== undefined);
+	const choices = new Set(published.map((label) => label.replace(/^\d+\. /u, "")));
+	if (choices.size === published.length) {
+		return { labels };
+	}
+	const states = new Set(access.filter((value) => value !== undefined));
+	const [shared] = states;
+	if (states.size === 1) {
+		return { labels: format([], false), shared };
+	}
+	const keys = access.map((value) => (value === undefined ? undefined : accessKeys[value]));
+	const legend = [...states].map((value) => `${accessKeys[value]} ${value}`).join(" · ");
+	return { labels: format(keys, true), legend };
+}
+
 export function confirmationLabel(
 	publication: PublicationDisplay,
 	version: number,

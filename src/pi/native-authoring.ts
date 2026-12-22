@@ -28,7 +28,8 @@ import type { BackupFileUi } from "./artefact-configuration-command.ts";
 import { registerArtefactDataTool } from "./artefact-data-tool.ts";
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
-import { openViewer, prepareReview } from "./artefact-viewer-command.ts";
+import { commentAccess, openViewer, prepareReviews } from "./artefact-viewer-command.ts";
+import type { ViewerAdmission } from "./artefact-viewer-command.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
 import type { AppDataRemovalPresentation, PiAuthoringComposition, PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { feedbackRendering } from "./feedback-rendering.ts";
@@ -100,12 +101,21 @@ export function registerNativePiAuthoring(
 	});
 	const { appDataBackup, appDataRemoval } = options.composition ?? {};
 	const columns = options.columns ?? (() => stdout.columns ?? 80);
-	const admitViewerCommand: PiAuthoringRuntime["admitViewerCommand"] = (ctx) => {
+	const admitViewerCommand = (ctx: Parameters<PiAuthoringRuntime["admitViewerCommand"]>[0]): ViewerAdmission => {
 		const runtime = lifecycle.current();
 		if (runtime === undefined || activeStore?.sessionId !== ctx.sessionManager.getSessionId()) {
 			throw new AuthoringAdmissionError("stale_runtime");
 		}
-		return runtime.admitViewerCommand(ctx);
+		const admission = runtime.admitViewerCommand(ctx);
+		if (
+			nativeReview === undefined ||
+			options.viewerCommentTiming === undefined ||
+			staticPreview?.start !== undefined ||
+			staticPreview?.prepareLaunch === undefined
+		) {
+			return admission;
+		}
+		return { ...admission, commentAccess: (binding) => commentAccess(ctx, runtime, binding) };
 	};
 	pi.registerMessageRenderer("pi-artefacts:feedback", feedbackRendering);
 	registerArtefactConfigurationCommand(
@@ -128,7 +138,7 @@ export function registerNativePiAuthoring(
 				ctx.hasUI &&
 				ctx.isIdle() &&
 				options.composition?.staticPreview?.prepareLaunch !== undefined
-					? runtime.admitViewerCommand(ctx)
+					? admitViewerCommand(ctx)
 					: undefined;
 			const { ui } = ctx;
 			const client = runtime.connect(consumer);
@@ -140,12 +150,7 @@ export function registerNativePiAuthoring(
 				sessionId,
 				list: client.list,
 				...(viewer === undefined ? {} : { openVersion: (ref) => openViewer(ui, viewer, ref) }),
-				...(viewer !== undefined &&
-				nativeReview !== undefined &&
-				options.viewerCommentTiming !== undefined &&
-				staticPreview?.start === undefined
-					? { prepareReview: (ref) => prepareReview(ctx, viewer, runtime, client, ref) }
-					: {}),
+				...(viewer?.commentAccess === undefined ? {} : { prepareReviews: () => prepareReviews(ui, viewer, client) }),
 				admitGalleryLaunch: client.admitGalleryLaunch,
 				browse: client.browse,
 				columns,

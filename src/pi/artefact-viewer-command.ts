@@ -1,22 +1,26 @@
 import type { ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import pMap from "p-map";
 import type { ReadonlyDeep } from "type-fest";
 
 import type { BindingSnapshot, VersionRef } from "../api/types.ts";
 import type { AppDataSelection } from "../domain/app-data-selection.ts";
 import { sameReference } from "../domain/retained-reference.ts";
-import { ReviewConflictError } from "../domain/review-journal.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { ViewerCloseError } from "../service/static-previews.ts";
 import type { OpenViewer } from "../service/static-previews.ts";
+import { LockCancelledError } from "../storage/errors.ts";
 import type { CatalogueReview } from "./artefact-catalogue-command.ts";
 import { libraryScope } from "./artefact-gallery-command.ts";
-import { boundedTitle, previewTitle, publicationDisplay } from "./artefact-title.ts";
+import { boundedTitle, labelChoices, previewTitle, publicationDisplay } from "./artefact-title.ts";
 import type { AuthoringClient, PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { nativeReviewCommands } from "./private-review-commands.ts";
-import { ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
+import type { PiRegistryContext } from "./registry-append.ts";
 
-type ViewerAdmission = Readonly<ReturnType<PiAuthoringRuntime["admitViewerCommand"]>>;
+type CommentAccess = "Can comment" | "Read-only" | "Access unknown";
+export type ViewerAdmission = Readonly<ReturnType<PiAuthoringRuntime["admitViewerCommand"]>> & {
+	readonly commentAccess?: (binding: BindingSnapshot) => Promise<CommentAccess>;
+};
 type ViewerUi = Readonly<Pick<ExtensionUIContext, "select" | "notify" | "input">>;
 const pageSize = 10;
 
@@ -116,13 +120,24 @@ const pickerActions = new Map<string, PickerCommand>([
 
 type PublishedEntry = Awaited<ReturnType<ViewerAdmission["published"]>>["entries"][number];
 
-function publishedLabel(entry: Readonly<PublishedEntry>, ordinal: number, columns: number): string {
+function publishedLabel(
+	entry: Readonly<PublishedEntry>,
+	ordinal: number,
+	columns: number,
+	access?: string,
+	keyed = false,
+): string {
 	const { version, createdAt, reference } = entry;
 	const prefix = `${ordinal + 1}. `;
+	const compact = keyed || (access !== undefined && reference !== undefined && columns < 60);
+	const separator = compact ? " " : " · ";
+	const referenceLabel = compact ? "Ref" : "Reference";
 	const suffix =
-		reference === undefined ? "" : ` · ${reference === "original" ? "Original" : `Reference ${reference}`}`;
+		reference === undefined
+			? ""
+			: separator + (reference === "original" ? "Original" : `${referenceLabel} ${reference}`);
 	const display = publicationDisplay(entry);
-	const status = ` · v${version}`;
+	const status = `${separator}v${version}${access === undefined ? "" : separator + access}`;
 	const available = columns - 4 - visibleWidth(prefix + status + suffix);
 	const titleSpace = Math.min(visibleWidth(display.title), 20, Math.floor(available / 2));
 	const time =
@@ -137,8 +152,11 @@ function publishedOptions(
 	more: boolean,
 	offset: number,
 	columns: number,
+	access: readonly CommentAccess[] = [],
 ) {
-	const labels = entries.map((entry, index) => publishedLabel(entry, offset + index, columns));
+	const { labels, shared, legend } = labelChoices(access, (statuses, keyed) =>
+		entries.map((entry, index) => publishedLabel(entry, offset + index, columns, statuses[index], keyed)),
+	);
 	const choices = [...labels];
 	if (more) {
 		choices.push("Next page");
@@ -146,7 +164,7 @@ function publishedOptions(
 	if (offset > 0) {
 		choices.push("Previous page");
 	}
-	return { labels, choices };
+	return { labels, choices, shared, legend };
 }
 
 const dataHeadings = {
@@ -219,7 +237,11 @@ async function chooseArtefact(
 	const { signal, requireOrigin } = admission;
 	const { entries, more } = await admission.published(offset, publishedPageSize);
 	requireOrigin();
-	const { labels, choices } = publishedOptions(entries, more, offset, columns());
+	const access = await pMap(entries, ({ binding }) => admission.commentAccess?.(binding) ?? "Read-only", {
+		concurrency: 1,
+	});
+	requireOrigin();
+	const { labels, choices, shared, legend } = publishedOptions(entries, more, offset, columns(), access);
 	if (entries.length === 0) {
 		choices.push(insertPrompt);
 	}
@@ -227,10 +249,11 @@ async function chooseArtefact(
 	if (picker) {
 		choices.push(...pickerActions.keys());
 	}
+	const hint = legend ?? (shared === undefined ? "" : `All entries · ${shared}`);
 	const heading =
 		entries.length === 0
 			? `No published artefacts on this branch.\nAsk Pi to create one, for example “${examplePrompt}”.`
-			: "Open a recent artefact on this branch";
+			: `Selected on this branch${hint === "" ? "" : `\n${hint}`}`;
 	const selected = await ui.select(heading, choices, { signal });
 	requireOrigin();
 	if (selected === undefined) {
@@ -261,44 +284,81 @@ async function chooseArtefact(
 		await run(command);
 		return;
 	}
-	const entry = entries[labels.indexOf(selected)];
+	const index = labels.indexOf(selected);
+	const entry = entries[index];
 	if (entry === undefined) {
 		return;
 	}
-	await openViewer(ui, admission, entry.binding);
+	await openSelection(ui, admission, entry.binding, access[index]);
 }
 
-export async function prepareReview(
-	ctx: ReadonlyDeep<ExtensionCommandContext>,
-	admission: ViewerAdmission,
+export async function commentAccess(
+	ctx: PiRegistryContext,
 	runtime: Readonly<PiAuthoringRuntime>,
-	client: Readonly<Pick<AuthoringClient, "bindings">>,
-	ref: VersionRef,
-): Promise<CatalogueReview> {
-	admission.requireOrigin();
-	const bindings = await client.bindings({ signal: admission.signal });
-	admission.requireOrigin();
-	const [binding, other] = bindings.filter(
-		({ selectedVersion }) => selectedVersion !== undefined && sameReference(selectedVersion, ref),
-	);
-	if (other !== undefined) {
-		return "ambiguous";
-	}
-	if (binding === undefined) {
-		return undefined;
+	binding: BindingSnapshot,
+): Promise<CommentAccess> {
+	if (ctx.sessionManager.getSessionFile() === undefined) {
+		return "Read-only";
 	}
 	try {
 		const session = await nativeReviewCommands(runtime).admit(ctx, publicationSelection(binding));
 		session.requireAnnotationSelection();
+		return "Can comment";
 	} catch (error) {
-		if (error instanceof ReviewSavedPointUnavailableError || error instanceof ReviewConflictError) {
-			return undefined;
+		if (
+			error instanceof AuthoringAdmissionError ||
+			error instanceof AuthoringCallCancelledError ||
+			error instanceof LockCancelledError
+		) {
+			throw error;
 		}
-		throw error;
+		return "Access unknown";
 	}
+}
+
+async function openSelection(
+	ui: ViewerUi,
+	admission: ViewerAdmission,
+	binding: BindingSnapshot,
+	expected: CommentAccess | undefined,
+): Promise<void> {
 	admission.requireOrigin();
-	const { ui } = ctx;
-	return () => openViewer(ui, admission, binding);
+	if (admission.commentAccess !== undefined) {
+		const current = await admission.commentAccess(binding);
+		admission.requireOrigin();
+		if (current !== expected) {
+			ui.notify("Comment access changed. Reopen /artefacts to check this version.", "warning");
+			return;
+		}
+	}
+	return openViewer(ui, admission, binding);
+}
+
+export function prepareReviews(
+	ui: ViewerUi,
+	admission: ViewerAdmission,
+	client: Readonly<Pick<AuthoringClient, "bindings">>,
+) {
+	let page: ReturnType<AuthoringClient["bindings"]> | undefined = void 0;
+	return async (ref: VersionRef): Promise<CatalogueReview> => {
+		admission.requireOrigin();
+		page ??= client.bindings({ signal: admission.signal });
+		const bindings = await page;
+		admission.requireOrigin();
+		const [binding, other] = bindings
+			.values()
+			.filter(({ selectedVersion }) => selectedVersion !== undefined && sameReference(selectedVersion, ref))
+			.take(2);
+		if (other !== undefined) {
+			return "Multiple entries";
+		}
+		if (binding === undefined || admission.commentAccess === undefined) {
+			return "Read-only";
+		}
+		const access = await admission.commentAccess(binding);
+		admission.requireOrigin();
+		return access === "Can comment" ? () => openSelection(ui, admission, binding, access) : access;
+	};
 }
 
 export async function openViewer(

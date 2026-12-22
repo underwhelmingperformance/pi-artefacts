@@ -3,6 +3,7 @@ import { stripVTControlCharacters } from "node:util";
 
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import pMap from "p-map";
 
 import type { ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
 import { InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
@@ -16,7 +17,7 @@ import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
 import type { VersionHistory } from "../storage/version-pages.ts";
 import { hidePrivateLinks, terminalDetail } from "./artefact-terminal-text.ts";
-import { boundedTitle } from "./artefact-title.ts";
+import { boundedTitle, labelChoices } from "./artefact-title.ts";
 import { validateArtefactToolOutput, validateGalleryPage } from "./artefact-tool-schema.ts";
 import type { AuthoringClient } from "./authoring-runtime.ts";
 
@@ -24,14 +25,15 @@ class CataloguePresentationError extends Error {
 	override readonly name = "CataloguePresentationError";
 }
 
-export type CatalogueReview = (() => Promise<void>) | "ambiguous" | undefined;
+export type CatalogueReview = (() => Promise<void>) | "Multiple entries" | "Read-only" | "Access unknown";
+type ReviewLookup = (ref: VersionRef) => Promise<CatalogueReview>;
 
 export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "browse" | "dispose"> & {
 	readonly sessionId: string;
 	readonly isOriginActive: () => boolean;
 	readonly columns: () => number;
 	readonly openVersion?: (ref: VersionRef) => Promise<void>;
-	readonly prepareReview?: (ref: VersionRef) => Promise<CatalogueReview>;
+	readonly prepareReviews?: () => ReviewLookup;
 };
 type CatalogueUi = Pick<ExtensionUIContext, "select" | "input" | "notify">;
 type Selection = Pick<GalleryQuery, "scope" | "query" | "search" | "cursor">;
@@ -307,6 +309,27 @@ async function readVersionsPage(client: CatalogueClient, input: GalleryQuery): P
 	return page.versions;
 }
 
+async function reviewFor(
+	client: CatalogueClient,
+	lookup: ReviewLookup | undefined,
+	ref: VersionRef,
+): Promise<CatalogueReview> {
+	checkOrigin(client);
+	try {
+		return (await lookup?.(ref)) ?? "Read-only";
+	} catch (error) {
+		checkOrigin(client);
+		if (
+			error instanceof AuthoringAdmissionError ||
+			error instanceof AuthoringCallCancelledError ||
+			error instanceof LockCancelledError
+		) {
+			throw error;
+		}
+		return "Access unknown";
+	}
+}
+
 async function detailAction(
 	client: CatalogueClient,
 	ui: CatalogueUi,
@@ -318,23 +341,13 @@ async function detailAction(
 	let heading = title;
 	const { openVersion } = client;
 	if (ref !== undefined && openVersion !== undefined) {
-		let review: CatalogueReview = undefined;
-		try {
-			review = await client.prepareReview?.(ref);
-		} catch (error) {
-			checkOrigin(client);
-			if (
-				error instanceof AuthoringAdmissionError ||
-				error instanceof AuthoringCallCancelledError ||
-				error instanceof LockCancelledError
-			) {
-				throw error;
-			}
+		const review = await reviewFor(client, client.prepareReviews?.(), ref);
+		if (review === "Access unknown") {
 			heading = `${title}\nPi could not check comment access. You can still open v${ref.version} read-only.`;
 		}
 		checkOrigin(client);
-		if (review === "ambiguous") {
-			heading = `${title}\nMultiple entries for v${ref.version}. Choose one in /artefacts to comment.`;
+		if (review === "Multiple entries") {
+			heading = `${title}\nMultiple entries for v${ref.version}. Check comment access in /artefacts.`;
 		}
 		if (typeof review === "function") {
 			actions.set(`Open for review · v${ref.version}`, review);
@@ -485,39 +498,58 @@ function resultHint(client: CatalogueClient, page: CatalogueResults, searching: 
 		return "Choose a draft to see how to resume.";
 	}
 	if (!client.openVersion) {
-		return "Published · Version history";
+		return "Version history only · No comments";
 	}
-	if (!client.prepareReview) {
+	if (!client.prepareReviews) {
 		return "Published · Open read-only · History";
 	}
-	const actions = "Open read-only or see history. Comments require selection on this branch.";
-	return visibleWidth(actions) <= cells ? actions : "Open · History · Check review access";
+	const actions = "Open read-only, review where shown or see version history.";
+	return visibleWidth(actions) <= cells ? actions : "Open · Review where shown · History";
 }
 
-function resultLabels(
+async function resultLabels(
 	items: readonly GalleryEntry[],
 	cells: number,
-	query: string,
-	currentSession: string | undefined,
+	selection: Selection,
+	client: CatalogueClient,
 ) {
-	const rows = items.map((item, index) => {
-		const prefix = `${index + 1}. `;
-		const width = cells - visibleWidth(prefix);
-		const status = item.head ? ` · v${item.head.version}` : draftStatus(item.sessionId, currentSession, width);
-		const precise = items.some(
-			(other) =>
-				other.title === item.title &&
-				other.head?.version === item.head?.version &&
-				other.publishedAt !== item.publishedAt &&
-				other.publishedAt?.slice(0, 10) === item.publishedAt?.slice(0, 10),
-		);
-		const format = (passage?: string) =>
-			rowLabel(width, "", item.title, status, item.publishedAt, { query, passage, precise });
-		return { prefix, label: format(item.passage), format };
-	});
-	return rows.map((row) => {
-		const duplicate = rows.some((other) => other !== row && other.label === row.label);
-		return row.prefix + (duplicate ? row.format() : row.label);
+	const { query, scope } = selection;
+	const lookup = client.prepareReviews?.();
+	const access = await pMap(
+		items,
+		async ({ head }) => {
+			if (!head || !client.openVersion) {
+				return void 0;
+			}
+			const review = await reviewFor(client, lookup, head);
+			return typeof review === "function" ? "Can comment" : review;
+		},
+		{ concurrency: 1 },
+	);
+	return labelChoices(access, (statuses, compact) => {
+		const separator = compact ? " " : " · ";
+		const rows = items.map((item, index) => {
+			const prefix = `${index + 1}. `;
+			const width = cells - visibleWidth(prefix);
+			const state = statuses[index];
+			const status = item.head
+				? `${separator}v${item.head.version}${state === undefined ? "" : separator + state}`
+				: draftStatus(item.sessionId, scope === "session" ? undefined : client.sessionId, width);
+			const precise = items.some(
+				(other) =>
+					other.title === item.title &&
+					other.head?.version === item.head?.version &&
+					other.publishedAt !== item.publishedAt &&
+					other.publishedAt?.slice(0, 10) === item.publishedAt?.slice(0, 10),
+			);
+			const format = (passage?: string) =>
+				rowLabel(width, "", item.title, status, item.publishedAt, { query, passage, precise });
+			return { prefix, label: format(compact ? undefined : item.passage), format };
+		});
+		return rows.map((row) => {
+			const duplicate = rows.some((other) => other !== row && other.label === row.label);
+			return row.prefix + (duplicate ? row.format() : row.label);
+		});
 	});
 }
 
@@ -544,12 +576,7 @@ async function showResults(
 		}
 	}
 	const cells = client.columns() - selectorPadding;
-	const labels = resultLabels(
-		page.items,
-		cells,
-		selection.query,
-		selection.scope === "session" ? undefined : client.sessionId,
-	);
+	const { labels, shared, legend } = await resultLabels(page.items, cells, selection, client);
 	const origin = selection.scope === "global" ? "any workspace" : scopes[selection.scope].toLowerCase();
 	const title = [`Library · Created in ${origin}`, "See branch selections in /artefacts"];
 	const metadata = selection.search === "metadata";
@@ -560,7 +587,9 @@ async function showResults(
 	if (searching) {
 		title.push(clip(`Search · ${terminalText(selection.query)}`, cells));
 	}
-	title.push(resultHint(client, page, searching, cells));
+	title.push(
+		legend ?? (shared === undefined ? resultHint(client, page, searching, cells) : `Published · ${shared} · History`),
+	);
 	const navigation = [
 		...(page.previousCursor === undefined ? [] : ["Previous page"]),
 		...(page.nextCursor === undefined ? [] : ["Next page"]),

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { stripVTControlCharacters } from "node:util";
 
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
@@ -135,6 +136,20 @@ function otherVersionInfo(): VersionInfo {
 	const otherArtefact = parseIdentifier("artefact", "artefact_00000000-0000-4000-8000-000000000002");
 	assert.ok(otherArtefact.ok);
 	return { ...versionInfo(), ref: { artefactId: otherArtefact.value, version: 1 } };
+}
+
+function solarResult(day: string): GalleryEntry {
+	const id = parseIdentifier("artefact", `artefact_00000000-0000-4000-8000-0000000000${day}`);
+	assert.ok(id.ok);
+	return {
+		...summary(),
+		id: id.value,
+		head: { artefactId: id.value, version: 1 },
+		versionCount: 1,
+		title: "Solar eclipse",
+		publishedAt: `2026-02-${day}T04:05:01.123Z`,
+		passage: "The solar corona",
+	};
 }
 
 function publishedSummary(): ArtefactSummary {
@@ -299,13 +314,21 @@ describe("artefact catalogue command", () => {
 	it.each([
 		{
 			lookup: "unavailable",
-			access: { prepareReview: () => Promise.reject(new Error("Cannot read branch selection")) },
+			label: "The sol… eclipse · v7 · Access unknown",
+			passage: "… Solar C…",
+			access: { prepareReviews: () => () => Promise.reject(new Error("Cannot read branch selection")) },
 			heading: "Details · PgUp/PgDn to scroll\nPi could not check comment access. You can still open v7 read-only.",
 		},
-		{ lookup: "read-only", access: {}, heading: "Details · PgUp/PgDn to scroll" },
+		{
+			lookup: "read-only",
+			label: "The sola…r eclipse · v7 · Read-only",
+			passage: "…he Solar Co…",
+			access: {},
+			heading: "Details · PgUp/PgDn to scroll",
+		},
 	])(
 		"fits a full search result in 90 columns and opens it with $lookup comment access",
-		async ({ access, heading }) => {
+		async ({ access, heading, label, passage }) => {
 			const item: GalleryEntry = {
 				...publishedSummary(),
 				title: "The solar corona during a total solar eclipse",
@@ -325,7 +348,7 @@ describe("artefact catalogue command", () => {
 				undefined,
 				90,
 			);
-			const first = "1. The solar c…olar eclipse · v7 · 2026-01-02 03:04:05.012 UTC · “The Solar Corona i…”";
+			const first = `1. ${label} · 2026-01-02 03:04:05.012 UTC · “${passage}”`;
 			const ui = dialogs([first, "Open v7 read-only"]);
 			const opened: unknown[] = [];
 			await catalogueCommand(
@@ -347,11 +370,7 @@ describe("artefact catalogue command", () => {
 				opened,
 			}).toStrictEqual({
 				heading,
-				labels: [
-					first,
-					"2. The solar c…olar eclipse · v7 · 2026-01-02 03:04:05.013 UTC · “The Solar Corona i…”",
-					...actions,
-				],
+				labels: [first, `2. ${label} · 2026-01-02 03:04:05.013 UTC · “${passage}”`, ...actions],
 				notifications: [
 					{
 						type: "info",
@@ -416,6 +435,93 @@ Workspace · /projects/astronomy`,
 		]);
 	});
 
+	it.each([
+		{
+			columns: 40,
+			secondDay: "02",
+			a: "Solar eclipse",
+			b: "Solar eclipse",
+			firstLabel: "Solar eclipse · v1 · 2026-02-01",
+			secondLabel: "Solar eclipse · v1 · 2026-02-02",
+		},
+		{
+			columns: 50,
+			secondDay: "01",
+			a: "Observation at site A during the eclipse",
+			b: "Observation at site B during the eclipse",
+			firstLabel: "Observation at site A du… · v1 · 2026-02-01",
+			secondLabel: "Observation at site B du… · v1 · 2026-02-01",
+		},
+	])(
+		"keeps distinguishing titles and dates beside comment access in $columns columns",
+		async ({ columns, secondDay, a, b, firstLabel, secondLabel }) => {
+			const first = {
+				...summary(),
+				head: versionInfo().ref,
+				versionCount: 1,
+				title: a,
+				publishedAt: "2026-02-01T04:05:01.123Z",
+				passage: "The solar corona",
+			};
+			const head = otherVersionInfo().ref;
+			const items = [
+				first,
+				{ ...first, title: b, id: head.artefactId, head, publishedAt: `2026-02-${secondDay}T04:05:02.123Z` },
+			];
+			const source = client(() => Promise.resolve({ items }), undefined, columns);
+			const ui = dialogs(["Close"]);
+			await catalogueCommand(
+				'{"query":"solar"}',
+				() => ({
+					...source.value,
+					openVersion: () => Promise.resolve(),
+					prepareReviews: () => () => Promise.resolve("Read-only"),
+				}),
+				ui.value,
+			);
+			expect(ui.calls).toStrictEqual([
+				{
+					title: `${sessionTitle}\nSearch · solar\nPublished · Read-only · History`,
+					options: [`1. ${firstLabel}`, `2. ${secondLabel}`, ...actions],
+				},
+			]);
+		},
+	);
+
+	it("shows dates and mixed comment access together in Pi’s 40-column selector", async () => {
+		const items = [solarResult("01"), solarResult("02"), solarResult("03")];
+		const source = client(() => Promise.resolve({ items }), undefined, 40);
+		const ui = dialogs(["Close"]);
+		const check = vi
+			.fn<ReturnType<NonNullable<CatalogueClient["prepareReviews"]>>>()
+			.mockResolvedValueOnce("Read-only")
+			.mockResolvedValueOnce("Read-only")
+			.mockResolvedValueOnce(() => Promise.resolve());
+		await catalogueCommand(
+			'{"query":"solar"}',
+			() => ({ ...source.value, openVersion: () => Promise.resolve(), prepareReviews: () => check }),
+			ui.value,
+		);
+		const [page] = ui.calls;
+		assert.ok(page);
+		const renderer = await nativeSelector(page.title, page.options, () => {});
+		try {
+			const screen = renderer.render(40).map((line) => stripVTControlCharacters(line).trim());
+			expect(screen.slice(2, screen.indexOf("Search"))).toStrictEqual([
+				"Library · Created in this session",
+				"See branch selections in /artefacts",
+				"Search · solar",
+				"R Read-only · C Can comment",
+				"",
+				"→ 1. Solar eclipse v1 R · 2026-02-01",
+				"2. Solar eclipse v1 R · 2026-02-02",
+				"3. Solar eclipse v1 C · 2026-02-03",
+			]);
+		} finally {
+			renderer.dispose();
+		}
+	});
+
 	it("keeps distinct titles and times when two excerpts would make the rows identical", async () => {
 		const first = {
 			...summary(),
@@ -475,7 +581,7 @@ Workspace · /projects/astronomy`,
 		expect(ui.calls[0]?.options).toStrictEqual([`1. Long ti…ntation · v7 · “${excerpt}”`, ...actions]);
 	});
 
-	it("shows a match inside a long passage and checks comment access only after selection", async () => {
+	it("shows a match inside a long passage and checks comment access before selection", async () => {
 		const item: GalleryEntry = {
 			...publishedSummary(),
 			title: "Solar eclipse",
@@ -484,23 +590,25 @@ Workspace · /projects/astronomy`,
 		};
 		const source = client(() => Promise.resolve({ items: [item] }));
 		const ui = dialogs(["Close"]);
-		const prepareReview = vi.fn<NonNullable<CatalogueClient["prepareReview"]>>(() => Promise.resolve(void 0));
+		const prepareReview = vi.fn<ReturnType<NonNullable<CatalogueClient["prepareReviews"]>>>(() =>
+			Promise.resolve("Read-only"),
+		);
 		await catalogueCommand(
 			'{"scope":"workspace","query":"solar   corona"}',
-			() => ({ ...source.value, openVersion: () => Promise.resolve(), prepareReview }),
+			() => ({ ...source.value, openVersion: () => Promise.resolve(), prepareReviews: () => prepareReview }),
 			ui.value,
 		);
 		expect({ calls: ui.calls, checks: prepareReview.mock.calls }).toStrictEqual({
 			calls: [
 				{
-					title: `${workspaceTitle}\nSearch · solar   corona\nOpen read-only or see history. Comments require selection on this branch.`,
+					title: `${workspaceTitle}\nSearch · solar   corona\nOpen read-only, review where shown or see version history.`,
 					options: [
-						String.raw`1. Solar eclipse · v7 · 2026-01-02 · “…界界界界界界界Solar Corona\u001b[31m”`,
+						String.raw`1. Solar eclipse · v7 · Read-only · 2026-01-02 · “…界界Solar Corona\u001b[…”`,
 						...actions,
 					],
 				},
 			],
-			checks: [],
+			checks: [[item.head]],
 		});
 	});
 
@@ -765,7 +873,7 @@ Workspace · /projects/astronomy`,
 			const library = {
 				...source.value,
 				openVersion: () => Promise.resolve(),
-				prepareReview: () => Promise.resolve(void 0),
+				prepareReviews: () => () => Promise.resolve("Read-only" as const),
 			};
 			await catalogueCommand(JSON.stringify({ query }), () => library, {
 				select: async (title, options) => {

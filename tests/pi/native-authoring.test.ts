@@ -57,10 +57,11 @@ import {
 	publishGalleryDispatch,
 } from "./native-authoring-fixture.ts";
 
-async function searchFixture(persistent: boolean) {
+async function searchFixture(persistent: boolean, columns = 80) {
 	const launches: string[] = [];
-	const { host, ui, unsubscribe } = await fixture({
+	const { host, ui, roots, unsubscribe } = await fixture({
 		persistent,
+		columns: () => columns,
 		composition: {
 			nativeReview: { pointIo: nodePiSavedPointIo },
 			staticPreview: {
@@ -84,9 +85,9 @@ async function searchFixture(persistent: boolean) {
 			return Promise.resolve(pages.length === 1 ? options[0] : choose(options));
 		});
 		await session.prompt("/artefacts open tracker");
-		return { actions: pages[1], heading: titles[1], notice: notices.at(-1) };
+		return { results: pages[0], actions: pages[1], heading: titles[1], notice: notices.at(-1) };
 	};
-	return { host, search, unsubscribe, launches, session, client, binding, version };
+	return { host, ui, roots, search, unsubscribe, launches, session, client, binding, version };
 }
 
 async function galleryLaunchRefusalFixture(withOpener: boolean) {
@@ -1018,11 +1019,12 @@ describe("native Pi authoring", () => {
 			{ operationId: newOperationId() },
 		);
 		await session.prompt("/artefacts open");
-		const label = `Local tracker · v1 · ${version.createdAt.slice(0, -1).replace("T", " ")} UTC`;
+		const label = `Local tracker · v1 · Read-only · ${version.createdAt.slice(0, 10)}`;
+		const original = `${label} ${version.createdAt.slice(11, -1)} UTC · Original`;
 		expect({ pages, notices }).toStrictEqual({
 			pages: [
-				[`1. ${label} · Reference 2`, `2. ${label} · Reference 1`, `3. ${label} · Original`, "Search workspace"],
-				[`1. ${label} · Reference 1`, `2. ${label} · Reference 2`, `3. ${label} · Original`, "Search workspace"],
+				[`1. ${label} · Reference 2`, `2. ${label} · Reference 1`, `3. ${original}`, "Search workspace"],
+				[`1. ${label} · Reference 1`, `2. ${label} · Reference 2`, `3. ${original}`, "Search workspace"],
 			],
 			notices: [],
 		});
@@ -1045,8 +1047,8 @@ describe("native Pi authoring", () => {
 		await session.prompt("/artefacts open");
 		expect(pages).toStrictEqual([
 			[
-				`1. Start ${"a".repeat(10)}…${"a".repeat(13)} end · v1 · 2026-12-10 14:15:16.234 UTC · Reference 1`,
-				`2. Start ${"a".repeat(12)}…${"a".repeat(14)} end · v1 · 2026-12-10 14:15:16.234 UTC · Original`,
+				`1. Start ${"a".repeat(4)}…${"a".repeat(7)} end · v1 · Read-only · 2026-12-10 14:15:16.234 UTC · Reference 1`,
+				`2. Start ${"a".repeat(6)}…${"a".repeat(8)} end · v1 · Read-only · 2026-12-10 14:15:16.234 UTC · Original`,
 				"Search workspace",
 			],
 		]);
@@ -1081,24 +1083,38 @@ describe("native Pi authoring", () => {
 		});
 	});
 
-	it("numbers identical publications in display order across pages", async () => {
+	it("distinguishes same-day publications and numbers identical choices across pages", async () => {
+		let timestamp = "2026-12-10T14:15:16.000Z";
 		const { host, ui, unsubscribe } = await fixture({
 			columns: () => 50,
-			create: { publication: { now: () => new Date("2026-12-10T14:15:16.000Z") } },
+			create: { publication: { now: () => new Date(timestamp) } },
 		});
 		const { session } = host.runtime;
-		await pMap(Array.from({ length: 6 }), () => publishForInspection(host, true, "Eclipse"), { concurrency: 1 });
+		await pMap(Array.from({ length: 5 }), () => publishForInspection(host, true, "Eclipse"), { concurrency: 1 });
+		timestamp = "2026-12-10T14:15:17.000Z";
+		await publishForInspection(host, true, "Eclipse");
 		const actions = ["Next page"];
-		const pages: string[][] = [];
-		await observeTui(session, ui, (_title, options) => {
-			pages.push(options);
+		const pages: { title: string; options: string[] }[] = [];
+		await observeTui(session, ui, (title, options) => {
+			pages.push({ title, options });
 			return Promise.resolve(actions.shift());
 		});
 		await session.prompt("/artefacts open");
 		const label = "Eclipse · v1 · 2026-12-10 14:15:16.000 UTC";
 		expect(pages).toStrictEqual([
-			[...[1, 2, 3, 4, 5].map((number) => `${number}. ${label}`), "Next page", "Search workspace"],
-			[`6. ${label}`, "Previous page", "Search workspace"],
+			{
+				title: "Selected on this branch\nAll entries · Read-only",
+				options: [
+					"1. Eclipse · v1 · 2026-12-10 14:15:17.000 UTC",
+					...[2, 3, 4, 5].map((number) => `${number}. ${label}`),
+					"Next page",
+					"Search workspace",
+				],
+			},
+			{
+				title: "Selected on this branch",
+				options: ["6. Eclipse · v1 · Read-only · 2026-12-10", "Previous page", "Search workspace"],
+			},
 		]);
 		unsubscribe();
 	});
@@ -1139,8 +1155,8 @@ describe("native Pi authoring", () => {
 		}).toStrictEqual({
 			pages: [
 				[
-					`1. Local tracker · v2 · ${latest.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
-					`2. Local tracker · v1 · ${second.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+					`1. Local tracker · v2 · Read-only · ${latest.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
+					`2. Local tracker · v1 · Read-only · ${second.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
 					"Search workspace",
 					"Browse history",
 					"Library in browser · this workspace",
@@ -1192,13 +1208,72 @@ describe("native Pi authoring", () => {
 		},
 	);
 
+	it("labels comment access for two v1 results and the branch selection in 40 columns", async () => {
+		const { ui, session, version, roots, unsubscribe } = await searchFixture(true, 40);
+		const other = await fixture({ storageRoot: lastRoot(roots).path });
+		const published = await publishForInspection(other.host, undefined, "Other tracker");
+		const pages: { title: string; options: string[] }[] = [];
+		const notices = await observeTui(session, ui, (title, options) => {
+			pages.push({ title, options });
+			return Promise.resolve(void 0);
+		});
+		await session.prompt("/artefacts open");
+		await session.prompt("/artefacts open tracker");
+		const results = [
+			{ id: version.ref.artefactId, label: "Local tracker · v1 · Can comment" },
+			{ id: published.version.ref.artefactId, label: "Other tracker · v1 · Read-only" },
+		].toSorted((left, right) => left.id.localeCompare(right.id));
+		expect({ pages, notices }).toStrictEqual({
+			pages: [
+				{ title: "Selected on this branch", options: ["1. Local tracker · v1 · Can comment", "Search workspace"] },
+				{
+					title:
+						"Library · Created in this workspace\nSee branch selections in /artefacts\nSearch · tracker\nOpen · Review where shown · History",
+					options: [
+						...results.map(({ label }, index) => `${index + 1}. ${label}`),
+						"Search",
+						"Change scope",
+						"Refresh",
+						"Close",
+					],
+				},
+			],
+			notices: [],
+		});
+		unsubscribe();
+		other.unsubscribe();
+	});
+
+	it.each([
+		{ command: "/artefacts open", steps: [] },
+		{ command: "/artefacts open tracker", steps: [() => Promise.resolve()] },
+	])("rechecks comment access at launch from $command", async ({ command, steps }) => {
+		const { session, ui, launches, unsubscribe } = await searchFixture(true);
+		const file = session.sessionManager.getSessionFile();
+		assert.ok(file !== undefined);
+		const navigate = [...steps, () => writeFile(file, "")];
+		const notices = await observeTui(session, ui, async (_title, options) => {
+			const advance = navigate.shift();
+			assert.ok(advance);
+			await advance();
+			return options[0];
+		});
+		await session.prompt(command);
+		expect({ launches, notice: notices.at(-1) }).toStrictEqual({
+			launches: [],
+			notice: { message: "Comment access changed. Reopen /artefacts to check this version.", type: "warning" },
+		});
+		unsubscribe();
+	});
+
 	it("leaves the choice between two selections of the same version to the branch picker", async () => {
 		const { search, client, version, unsubscribe } = await searchFixture(true);
 		await client.attach({ mode: "reference", ref: version.ref, feedback: "pi" }, { operationId: newOperationId() });
-		const { actions, heading, notice } = await search(() => "Close");
+		const { results, actions, heading, notice } = await search(() => "Close");
+		expect(results?.[0]).toContain(" · v1 · Multiple entries");
 		expect({ actions, heading, title: notice?.message.split("\n")[0] }).toStrictEqual({
 			actions: ["Open v1 read-only", "Back", "Version history", "Close"],
-			heading: "Details · PgUp/PgDn to scroll\nMultiple entries for v1. Choose one in /artefacts to comment.",
+			heading: "Details · PgUp/PgDn to scroll\nMultiple entries for v1. Check comment access in /artefacts.",
 			title: "Local tracker · v1",
 		});
 		unsubscribe();
@@ -1321,17 +1396,21 @@ describe("native Pi authoring", () => {
 			return Promise.resolve(choose(options));
 		});
 		await session.prompt("/artefacts open");
-		const publishedAt = `${version.createdAt.slice(0, -1).replace("T", " ")} UTC`;
+		const publishedAt = version.createdAt.slice(0, 10);
 
 		const first = [
-			`1. Updated tracker · v2 · ${updated.version.createdAt.slice(0, -1).replace("T", " ")} UTC · Original`,
+			`1. Updated tracker · v2 · Can comment · ${updated.version.createdAt.slice(0, 10)} · Original`,
 			...references
 				.slice(0, 4)
-				.map((_, index) => `${index + 2}. Local tracker · v1 · ${publishedAt} · Reference ${5 - index}`),
+				.map((_, index) => `${index + 2}. Local tracker · v1 · Can comment · ${publishedAt} · Reference ${5 - index}`),
 			"Next page",
 			"Search workspace",
 		];
-		const second = [`6. Local tracker · v1 · ${publishedAt} · Reference 1`, "Previous page", "Search workspace"];
+		const second = [
+			`6. Local tracker · v1 · Can comment · ${publishedAt} · Reference 1`,
+			"Previous page",
+			"Search workspace",
+		];
 		expect({ pages, notices, entries: session.sessionManager.getEntries() }).toStrictEqual({
 			pages: [first, second, first, second],
 			notices: [{ message: "Sent to your browser · Local tracker · v1 · comment controls", type: "info" }],
@@ -1553,7 +1632,9 @@ describe("native Pi authoring", () => {
 			expect({ pages, observed, notices }).toStrictEqual({
 				pages: [
 					[
-						expect.stringMatching(new RegExp(`^1[.] Local tracker · v${version} · [0-9: -]+[.][0-9]{3} UTC$`, "u")),
+						expect.stringMatching(
+							new RegExp(`^1[.] Local tracker · v${version} · Read-only · [0-9: -]+[.][0-9]{3} UTC$`, "u"),
+						),
 						"Search workspace",
 					],
 				],
@@ -1610,10 +1691,14 @@ describe("native Pi authoring", () => {
 			initialManager: () => SessionManager.open(file),
 		});
 		other.controls.persistentAppendFailure = new Error("Leave the publication unrecorded");
+		const rows: string[][] = [];
 		const notices = await observeTui(
 			session,
 			() => session.extensionRunner.getUIContext(),
-			(_title, options) => Promise.resolve(options[0]),
+			(_title, options) => {
+				rows.push(options);
+				return Promise.resolve(options[0]);
+			},
 		);
 		const opening = session.prompt("/artefacts open");
 		try {
@@ -1626,6 +1711,10 @@ describe("native Pi authoring", () => {
 		}
 		expect({ events, notices }).toStrictEqual({ events: ["lookup"], notices: [] });
 		await session.prompt("/artefacts open");
+		expect(rows).toStrictEqual([
+			[expect.stringMatching(/^1\. Local tracker · v1 · Can comment · /u), "Search workspace"],
+			[expect.stringMatching(/^1\. Local tracker · v2 · Access unknown · /u), "Search workspace"],
+		]);
 		expect({ events, notices }).toStrictEqual({
 			events: ["lookup", "lookup", "transfer"],
 			notices: [{ message: "Sent to your browser · Local tracker · v2 · comment controls", type: "info" }],
