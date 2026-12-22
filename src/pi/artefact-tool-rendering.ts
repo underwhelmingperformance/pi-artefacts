@@ -119,6 +119,21 @@ function checkSummary(report: Check, expanded: boolean) {
 	return report.status === "incomplete" ? `${heading} · Failure details unavailable. Retry the page check.` : heading;
 }
 
+function launchAdvice(value: Extract<Success, { action: "open" }>["value"]): string {
+	if (value.launch === "opened") {
+		return "";
+	}
+	if (value.kind === "gallery") {
+		return ` · ${value.instruction}`;
+	}
+	if (value.kind === "binding") {
+		return " · Use /artefacts and choose the publication on this branch.";
+	}
+	return value.launch === "not-requested"
+		? " · Ask Pi to open this exact version."
+		: " · Check your browser setup and ask Pi to reopen this version.";
+}
+
 function success(output: Success, details: unknown, expanded: boolean): string {
 	const { action, value } = output;
 	const rawSubject = field(details, "subject");
@@ -133,7 +148,7 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 		case "publish": {
 			const status = value.registry.status === "pending" ? pendingUpdate : "";
 			if (action === "publish") {
-				const next = status || " · Open with /artefacts open";
+				const next = status || " · Open with /artefacts";
 				const access = value.version.appData === true ? " · Document access needs approval" : "";
 				return `Published ${display(value.version.title)} · v${value.version.ref.version}${access}${next}`;
 			}
@@ -158,16 +173,7 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 				unavailable: "Browser launch unavailable",
 				"not-requested": "Browser launch not requested",
 			};
-			let next = "";
-			if (value.launch !== "opened") {
-				next = ` · ${value.instruction}`;
-				if (value.kind === "version") {
-					next =
-						value.launch === "not-requested"
-							? " · Ask Pi to open this exact version."
-							: " · Check your browser setup and ask Pi to reopen this version.";
-				}
-			}
+			const next = launchAdvice(value);
 			if (value.kind === "gallery") {
 				return `Read-only gallery · ${launch[value.launch]}${next}`;
 			}
@@ -231,7 +237,7 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 						: "Browse with /artefacts list",
 				bindings:
 					action === "bindings" && value.items.some((item) => item.selectedVersion !== undefined)
-						? "Open with /artefacts open"
+						? "Open with /artefacts"
 						: "Ask Pi to publish a draft.",
 				operations: "Ask Pi to inspect an operation",
 				versions: "Ask Pi to read a version",

@@ -1,8 +1,8 @@
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
 const actions = {
-	open: "Open a publication on this branch",
-	list: "Browse artefacts created in this session",
+	open: "Open recent work or search this workspace with literal text",
+	list: "Browse history in this session",
 	gallery: "Browse this session in your browser",
 	close: "Revoke a viewer URL for all its tabs",
 	config: "Check the storage directory",
@@ -40,6 +40,7 @@ const artefactHelp = [
 	`/artefacts cleanup publications · ${argumentsByAction["cleanup publications"]}`,
 	"To comment, choose a publication on this branch or Open for review in a search result.",
 	"Search this workspace with /artefacts open solar corona or /artefacts list solar corona.",
+	"/artefacts open {example} searches for the literal text {example}. Use /artefacts list for JSON options.",
 	"Library in browser opens /artefacts gallery workspace. Search results offer review when this branch selects the same version. Gallery versions open read-only.",
 	"Choose a scope with /artefacts gallery or /artefacts usage followed by session, workspace or global.",
 	"Browsing leaves the conversation selection unchanged. Ask Pi to select a version, attach a reference or make an editable copy.",
@@ -78,7 +79,7 @@ export function commandHelp(
 		return {
 			ok: false,
 			message: interactive
-				? "Unknown action. Try /artefacts open, list, gallery, close, config or help."
+				? "Unknown action. Use /artefacts to find work or /artefacts help for commands."
 				: "Unknown action. Try /artefacts list, usage, config or help.",
 		};
 	}

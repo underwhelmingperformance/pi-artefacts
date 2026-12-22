@@ -43,11 +43,14 @@ again. Load `/skill:artefacts-authoring` for [tool examples and recovery instruc
 
 ## Find a publication
 
-Type `/artefacts` or `/artefacts open` to see recent work on this branch. Select a title here to use **Comments**,
-**Follow** or **Run with data** when available. Row numbers follow the order on screen. **Reference 1** means the first
-reference to that artefact on the branch.
+Type `/artefacts` to see recent work on this branch. The first entry is the most recent selection. Select a title here
+to use **Comments**, **Follow** or **Run with data** when available. Row numbers follow the order on screen. **Reference
+1** means the first reference to that artefact on the branch.
 
-To search the workspace, choose **Search workspace** or type a few words after `/artefacts open` or `/artefacts list`.
+Choose **Browse history** for work created in this session or **Search workspace** to find work across sessions. You can
+also type search terms after `/artefacts open`. For example, `/artefacts open {example}` searches for the literal text
+`{example}`. Use `/artefacts list` for JSON options.
+
 **Library in browser · this workspace** opens the same scope in your browser. In Pi, search results and version history
 offer **Open for review** when this branch selects the same version and Pi can verify the destination for comments. If
 several entries refer to that version, choose the entry with `/artefacts`. You can always open a fixed version
@@ -83,16 +86,16 @@ in the browser returns to the same search. Press Escape in Pi to cancel.
 
 ### Show artefacts in the Pi footer
 
-If you use `pi-session-footer`, the **Artefacts** widget shows what you can reopen with `/artefacts open` on this
-branch. For example, `1 artefact · v2` means that version 2 is selected. With several selections you see the count. The
-widget disappears on an empty branch. Browsing an older version leaves the footer unchanged.
+If you use `pi-session-footer`, the **Artefacts** widget shows what you can reopen with `/artefacts` on this branch. For
+example, `1 artefact · v2` means that version 2 is selected. With several selections you see the count. The widget
+disappears on an empty branch. Browsing an older version leaves the footer unchanged.
 
 Rich and Workflow include the widget. Use `/footer config` to add it to a custom layout, move it or hide it.
 
 ## View, run and check a version
 
-Type `/artefacts open`, then use the arrow keys and Enter to select a published artefact. Pi shows each title, version
-and publication time. A conversation branch can select a version older than the latest publication.
+Type `/artefacts`, then use the arrow keys and Enter to select a published artefact. Pi shows each title, version and
+publication time. A conversation branch can select a version older than the latest publication.
 
 Pi opens a local URL in your usual browser. Linux needs `gio open` and a desktop URL handler. Keep viewer and gallery
 URLs private. Anyone with local access to a live URL can read the content. Pi keeps the URL out of the conversation,
@@ -160,16 +163,16 @@ cannot close a page already loaded in your browser.
 
 ## Review a version and send feedback
 
-Use `/artefacts open` from the branch that selected the version. Start a comment or expand **Comments**. When the
-browser shows an eight-character code, press F8 in Pi to compare the codes. Press Enter only if the code matches the tab
-that you want to use. A shared link alone cannot grant someone access to your private notes.
+Use `/artefacts` from the branch that selected the version. Start a comment or expand **Comments**. When the browser
+shows an eight-character code, press F8 in Pi to compare the codes. Press Enter only if the code matches the tab that
+you want to use. A shared link alone cannot grant someone access to your private notes.
 
 If Pi doesn’t offer F8, choose **Copy code** in the tab, paste the code in Pi and press Enter. You can also type the
 code. Return to that tab and choose **Continue review** after either method.
 
 The path to the saved Pi session must be absolute and free of symbolic links. This includes its parent directories. If
 the viewer reports a problem with the session path, reopen the session using the real path to the file. Then type
-`/artefacts open` again. You do not need to move the artefact.
+`/artefacts` again. You do not need to move the artefact.
 
 ### Add a comment
 
@@ -339,10 +342,10 @@ access to the documents.
 
 ### Let the page use its documents
 
-In a saved Pi session, open the latest version from the original branch with `/artefacts open`. Choose **Run with data**
-and check the title and version in Pi. Pi selects **Don’t allow** by default. If you choose **Allow for this run**, the
-page can read, create, change and delete documents for this run. Save your work before closing the run, changing
-branches, selecting another version, publishing an update or reloading Pi. Any of these actions can end access.
+In a saved Pi session, open the latest version from the original branch with `/artefacts`. Choose **Run with data** and
+check the title and version in Pi. Pi selects **Don’t allow** by default. If you choose **Allow for this run**, the page
+can read, create, change and delete documents for this run. Save your work before closing the run, changing branches,
+selecting another version, publishing an update or reloading Pi. Any of these actions can end access.
 
 If a save fails, copy unsaved work before closing. Reopen the current version and check the saved document before
 retrying. Each new run needs approval. **Run** and automated screenshots have no access.

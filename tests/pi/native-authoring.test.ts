@@ -837,13 +837,27 @@ describe("native Pi authoring", () => {
 		const prompt = {
 			title:
 				"No published artefacts on this branch.\nAsk Pi to create one, for example “Make an artefact to explain a solar eclipse”.",
-			options: ["Search workspace", "Library in browser · this workspace", "Close a viewer", "Settings", "Help"],
+			options: [
+				"Insert example prompt",
+				"Search workspace",
+				"Browse history",
+				"Library in browser · this workspace",
+				"Close a viewer",
+				"Settings",
+				"Help",
+			],
 		};
 		const [, help] = notices;
 		expect(help?.message).toMatch(
 			/\/artefacts open[\s\S]*\/artefacts list[\s\S]*\/clone[\s\S]*private[\s\S]*permissions/u,
 		);
-		expect(help?.message).toContain("/artefacts gallery · Browse this session in your browser");
+		expect(help?.message.split("\n").slice(0, 4)).toStrictEqual([
+			"Use /artefacts to reopen recent work or search this workspace.",
+			"/artefacts open · Open recent work or search this workspace with literal text",
+			"/artefacts list · Browse history in this session",
+			"/artefacts gallery · Browse this session in your browser",
+		]);
+		expect(help?.message).toContain("/artefacts open {example} searches for the literal text {example}.");
 		expect(help?.message).toContain(
 			"Search results offer review when this branch selects the same version. Gallery versions open read-only.",
 		);
@@ -856,7 +870,7 @@ describe("native Pi authoring", () => {
 				},
 				{ message: help?.message, type: "info" },
 				{ message: help?.message, type: "info" },
-				{ message: "Unknown action. Try /artefacts open, list, gallery, close, config or help.", type: "error" },
+				{ message: "Unknown action. Use /artefacts to find work or /artefacts help for commands.", type: "error" },
 			],
 			messages: [],
 		});
@@ -877,7 +891,9 @@ describe("native Pi authoring", () => {
 			unknown: await complete("open w"),
 		}).toStrictEqual({
 			description: "Find and open local artefacts",
-			actions: [{ value: "open", label: "open", description: "Open a publication on this branch" }],
+			actions: [
+				{ value: "open", label: "open", description: "Open recent work or search this workspace with literal text" },
+			],
 			scopes: [{ value: "gallery workspace", label: "gallery workspace", description: "Browse this workspace" }],
 			usage: [{ value: "usage workspace", label: "usage workspace", description: "Show usage for this workspace" }],
 			options: [
@@ -1126,6 +1142,7 @@ describe("native Pi authoring", () => {
 					`1. Local tracker · v2 · ${latest.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
 					`2. Local tracker · v1 · ${second.version.createdAt.slice(0, -1).replace("T", " ")} UTC`,
 					"Search workspace",
+					"Browse history",
 					"Library in browser · this workspace",
 					"Close a viewer",
 					"Settings",
@@ -1615,18 +1632,70 @@ describe("native Pi authoring", () => {
 		});
 	});
 
-	it("reports an empty branch and rejects /artefacts open arguments locally", async () => {
+	it.each(["/artefacts", "/artefacts open"])(
+		"inserts the example prompt from %s without submitting",
+		async (command) => {
+			const { host, ui, unsubscribe } = await fixture();
+			const { session } = host.runtime;
+			const before = structuredClone(session.sessionManager.getEntries());
+			let editor = "Use short sentences. ";
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: {
+					...ui(),
+					select: (_title, options) => Promise.resolve(options.find((option) => option === "Insert example prompt")),
+					getEditorText: () => editor,
+					setEditorText: (text) => {
+						editor = text;
+					},
+					pasteToEditor: (text) => {
+						editor += text;
+					},
+				},
+			});
+			await session.prompt(command);
+			expect({ editor, entries: session.sessionManager.getEntries(), errors: host.errors }).toStrictEqual({
+				editor: "Use short sentences. Make an artefact to explain a solar eclipse",
+				entries: before,
+				errors: [],
+			});
+			unsubscribe();
+		},
+	);
+
+	it("opens this session's catalogue from Browse history on the picker", async () => {
 		const { host, ui, unsubscribe } = await fixture();
 		const { session } = host.runtime;
-		const pages: string[][] = [];
-		const notices = await observeTui(session, ui, (_title, options) => {
-			pages.push(options);
+		const titles: string[] = [];
+		const notices = await observeTui(session, ui, (title, options) => {
+			titles.push(title);
+			return Promise.resolve(options.find((option) => option === "Browse history"));
+		});
+		await session.prompt("/artefacts");
+		expect({ titles: titles.slice(1), notices }).toStrictEqual({
+			titles: ["Artefacts · This session\nNo artefacts yet."],
+			notices: [],
+		});
+		unsubscribe();
+	});
+
+	it.each([
+		{ command: '/artefacts open {"scope":"global"}', scope: "This workspace", query: '{"scope":"global"}' },
+		{ command: "/artefacts open {", scope: "This workspace", query: "{" },
+		{ command: '/artefacts list {"scope":"global","query":"{"}', scope: "All workspaces", query: "{" },
+	])("distinguishes literal text from structured queries in $command", async ({ command, scope, query }) => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const titles: string[] = [];
+		const notices = await observeTui(session, ui, (title) => {
+			titles.push(title);
 			return Promise.resolve(void 0);
 		});
-		await session.prompt("/artefacts open");
-		await session.prompt("/artefacts open {}");
-		expect(pages).toStrictEqual([["Search workspace"]]);
-		expect(notices).toStrictEqual([{ message: "Use /artefacts open to choose a published artefact.", type: "error" }]);
+		await session.prompt(command);
+		expect({ titles, notices }).toStrictEqual({
+			titles: [`Artefacts · ${scope}\nSearch · ${query}\nNo matches. Try another search.`],
+			notices: [],
+		});
 		unsubscribe();
 	});
 

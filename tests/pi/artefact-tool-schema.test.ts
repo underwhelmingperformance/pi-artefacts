@@ -750,7 +750,7 @@ describe("artefact tool display", () => {
 		{
 			action: "bindings",
 			value: { items: [binding, { ...binding, selectedVersion: version.ref }] },
-			display: "This branch · 2 artefacts · Open with /artefacts open",
+			display: "This branch · 2 artefacts · Open with /artefacts",
 		},
 		{
 			action: "check",
@@ -805,7 +805,7 @@ describe("artefact tool display", () => {
 		{
 			kind: "binding",
 			advice: bindingInstruction,
-			displayed: bindingInstruction,
+			displayed: "Use /artefacts and choose the publication on this branch.",
 		},
 	])("offers a way to retry a failed $kind launch", ({ kind, advice, displayed }) => {
 		initTheme("dark");

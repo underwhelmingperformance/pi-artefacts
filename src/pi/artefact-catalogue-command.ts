@@ -563,7 +563,8 @@ export async function catalogueCommand(
 		const result = failure(error);
 		if (ui && !result.ok) {
 			const messages = {
-				invalid_input: "Use /artefacts list followed by search terms of up to 1024 UTF-8 bytes.",
+				invalid_input:
+					"Use /artefacts open for a literal workspace search of up to 1024 UTF-8 bytes. /artefacts list accepts a JSON object with scope, query and cursor.",
 				stale_cursor: "The results changed. Search again.",
 				stale_runtime: "Pi is changing sessions. Reopen /artefacts list when Pi is ready.",
 				unavailable: "Pi could not read the library. Try again later.",

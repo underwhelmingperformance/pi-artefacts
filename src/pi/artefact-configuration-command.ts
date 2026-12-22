@@ -690,7 +690,7 @@ export function registerArtefactConfigurationCommand(
 			}
 			if ((action === "open" || action === "list") && ctx.mode === "tui" && ctx.hasUI) {
 				const query = text.slice(action.length).trim();
-				if (query !== "" && !query.startsWith("{")) {
+				if (query !== "" && (action === "open" || !query.startsWith("{"))) {
 					await command.handler(`list ${JSON.stringify({ scope: "workspace", query })}`, ctx);
 					return;
 				}

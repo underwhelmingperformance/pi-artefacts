@@ -97,11 +97,14 @@ async function chooseViewer(ui: ViewerUi, admission: ViewerAdmission, offset = 0
 }
 
 const publishedPageSize = 5;
+const examplePrompt = "Make an artefact to explain a solar eclipse";
+const insertPrompt = "Insert example prompt";
 
-type PickerCommand = "config" | "help" | "gallery workspace" | "close" | `list ${string}`;
+type PickerCommand = "config" | "help" | "gallery workspace" | "close" | "list" | `list ${string}`;
 type ChooseCommand = (command: PickerCommand) => Promise<void>;
 
 const pickerActions = new Map<string, PickerCommand>([
+	["Browse history", "list"],
 	["Library in browser · this workspace", "gallery workspace"],
 	["Close a viewer", "close"],
 	["Settings", "config"],
@@ -203,7 +206,7 @@ export async function choosePublication(
 }
 
 async function chooseArtefact(
-	ui: ViewerUi,
+	ui: ViewerUi & Pick<ExtensionUIContext, "pasteToEditor">,
 	admission: ViewerAdmission,
 	picker: boolean,
 	run: ChooseCommand,
@@ -214,17 +217,24 @@ async function chooseArtefact(
 	const { entries, more } = await admission.published(offset, publishedPageSize);
 	requireOrigin();
 	const { labels, choices } = publishedOptions(entries, more, offset, columns());
+	if (entries.length === 0) {
+		choices.push(insertPrompt);
+	}
 	choices.push("Search workspace");
 	if (picker) {
 		choices.push(...pickerActions.keys());
 	}
 	const heading =
 		entries.length === 0
-			? "No published artefacts on this branch.\nAsk Pi to create one, for example “Make an artefact to explain a solar eclipse”."
+			? `No published artefacts on this branch.\nAsk Pi to create one, for example “${examplePrompt}”.`
 			: "Open a recent artefact on this branch";
 	const selected = await ui.select(heading, choices, { signal });
 	requireOrigin();
 	if (selected === undefined) {
+		return;
+	}
+	if (selected === insertPrompt && entries.length === 0) {
+		ui.pasteToEditor(examplePrompt);
 		return;
 	}
 	if (selected === "Next page" && more) {

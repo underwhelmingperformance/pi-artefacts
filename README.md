@@ -37,8 +37,9 @@ the first two commands and reload Pi. Use a new session for the new store. Pi ca
 
 ## Create and explore
 
-Ask Pi to make an HTML artefact and publish it locally. For the eclipse example, try asking for buttons to show the
-different phases. Pi can use bundled libraries for diagrams, plots, equations and syntax highlighting.
+Ask Pi to make an HTML artefact and publish it locally. On an empty branch, type `/artefacts` and choose **Insert
+example prompt** to start. You can edit the prompt before sending it. For the eclipse example, try asking for buttons to
+show the different phases. Pi can use bundled libraries for diagrams, plots, equations and syntax highlighting.
 
 1. When Pi finishes, type `/artefacts` and select your artefact.
 2. Read the **Preview** in your usual browser or choose **Exact source** to inspect the files. Both leave scripts off.
@@ -81,8 +82,9 @@ original version and your comments.
 
 ## Find earlier work
 
-Type `/artefacts` to reopen recent work or `/artefacts open corona` to search this workspace. Use `/artefacts gallery`
-to browse this session in your browser. In Pi, choose **Open for review** on a search result or in version history to
+Type `/artefacts` to reopen recent work. Choose **Browse history** to find earlier versions or **Search workspace** to
+search across sessions. You can also type `/artefacts open corona` to search for “corona”. Use `/artefacts gallery` to
+browse this session in your browser. In Pi, choose **Open for review** on a search result or in version history to
 comment on the version selected on this branch. The browser library opens versions read-only.
 
 If you use `pi-session-footer`, the [Artefacts widget][footer] shows the selected version or the number of artefacts on
@@ -90,9 +92,9 @@ this branch.
 
 [footer]: docs/guide.md#show-artefacts-in-the-pi-footer
 
-[![Search for corona in the gallery and compare the two published versions.][gallery-preview]][gallery]
+[![Search for corona in the library and compare the two published versions.][gallery-preview]][gallery]
 
-[Watch the gallery search (MP4)][gallery] · [Search and version history][find]
+[Watch the library search (MP4)][gallery] · [Search and version history][find]
 
 [gallery-preview]: docs/demos/gallery.webp
 [gallery]: docs/demos/gallery.mp4

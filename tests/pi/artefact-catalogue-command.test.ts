@@ -191,6 +191,18 @@ describe("artefact catalogue command", () => {
 		expect(source.state).toStrictEqual({ disposed: false, inputs: [] });
 	});
 
+	it("suggests a literal workspace search after malformed list JSON in Pi", async () => {
+		const ui = dialogs([]);
+		await catalogueCommand("{", () => client().value, ui.value);
+		expect(ui.notifications).toStrictEqual([
+			{
+				message:
+					"Use /artefacts open for a literal workspace search of up to 1024 UTF-8 bytes. /artefacts list accepts a JSON object with scope, query and cursor.",
+				type: "error",
+			},
+		]);
+	});
+
 	it("reports bounded text work as unavailable with an actionable message, not an empty page", async () => {
 		const error = new HeadTextLimitError();
 		const source = client(() => Promise.reject(error));

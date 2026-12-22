@@ -1541,20 +1541,20 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		expect([create.pending, create.lines(), publish.lines(), open.lines(), conflict.lines()]).toStrictEqual([
 			["Artefact  Creating draft…"],
 			["Artefact  Created draft · Night Sky"],
-			["Artefact  Published Night Sky · v1 · Open with /artefacts open"],
+			["Artefact  Published Night Sky · v1 · Open with /artefacts"],
 			[
-				"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts open and choose the publication on this branch.",
+				"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts and choose the publication on this branch.",
 			],
 			["Artefact  Conflict · Check the current version and recent operations before retrying."],
 		]);
 		open.component.setExpanded(true);
 		expect(open.lines()).toStrictEqual([
-			"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts open and choose the publication on this branch.",
+			"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts and choose the publication on this branch.",
 			"Scripts are off.",
 		]);
 		open.component.setExpanded(false);
 		expect(open.lines()).toStrictEqual([
-			"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts open and choose the publication on this branch.",
+			"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts and choose the publication on this branch.",
 		]);
 		const publication = await value.host.active().connect("artefact-tool").versions({ artefactId: binding.artefactId });
 		const [source] = publication.items;
