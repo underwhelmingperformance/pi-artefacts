@@ -68,8 +68,12 @@ Choose **Include page text** to return to full search. If a published file is mi
 browse the list without searching page text.
 
 Select a search result to see the matching passage, if available. Open the result directly or choose **Version history**
-to browse from the newest version back. In Pi, use **Older versions** and **Newer versions** to change pages. **Back**
-returns to your results. Press Escape to cancel.
+to browse from the newest version back. Use **Previous page** and **Next page** in Pi to move between results. In the
+browser library, use **Previous results** and **Next results**. Choose **History** beside a title to compare versions.
+Expand **Artefact details** for the precise publication time in UTC.
+
+In version history, use **Older versions** and **Newer versions** to change pages. **Back** in Pi or **Back to results**
+in the browser returns to the same search. Press Escape in Pi to cancel.
 
 ### Show artefacts in the Pi footer
 

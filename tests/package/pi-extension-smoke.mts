@@ -305,7 +305,9 @@ async function exerciseDesktopHandoff(
 		await session.prompt("/artefacts gallery workspace");
 		assert.equal(galleryCapability.test(JSON.stringify(notices)), false);
 		assert.deepEqual(notices, [
-			debug ? "error: Artefact gallery handoff failed." : "info: Artefact gallery handoff succeeded.",
+			debug
+				? "error: Pi could not send the library to your browser. Use /artefacts list to browse in Pi."
+				: "info: Sent the library for this workspace to your browser.",
 		]);
 	});
 	if (!debug) {
@@ -315,7 +317,10 @@ async function exerciseDesktopHandoff(
 		const siblings = await readdir(dirname(socketPath));
 		assert.equal(siblings.includes(`${basename(socketPath)}.shell-fallback`), false);
 		assert.equal(galleryCapability.test(JSON.stringify(notices)), false);
-		assert.deepEqual(notices, ["info: Artefact gallery handoff succeeded.", "error: Artefact gallery handoff failed."]);
+		assert.deepEqual(notices, [
+			"info: Sent the library for this workspace to your browser.",
+			"error: Pi could not send the library to your browser. Use /artefacts list to browse in Pi.",
+		]);
 	}
 	assert.equal(
 		JSON.stringify(session.sessionManager.getEntries()) === before,

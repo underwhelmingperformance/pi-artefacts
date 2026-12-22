@@ -8,12 +8,13 @@ import type { ReadonlyDeep } from "type-fest";
 import { describe, expect, it } from "vitest";
 
 import { parseIdentifier } from "../../src/api/identifiers.ts";
-import type { ArtefactSummary, ListInput, Page, VersionInfo, VersionsInput } from "../../src/api/types.ts";
+import type { ArtefactSummary, ListInput, VersionInfo, VersionsInput } from "../../src/api/types.ts";
 import { startGallery } from "../../src/server/gallery.ts";
 import { previewResponse } from "../../src/server/inert-preview.ts";
 import type { LoopbackHandler, LoopbackResponse, PreviewResponse } from "../../src/server/inert-preview.ts";
 import { listenNodeLoopback } from "../../src/server/node-inert-preview.ts";
 import { readGalleryPage } from "../../src/service/gallery-reads.ts";
+import type { CatalogueResults } from "../../src/storage/artefact-catalogue.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 
@@ -106,18 +107,18 @@ function linkTarget(html: string, label: string): string {
 async function fixture(first = firstSummary) {
 	const reads: (ListInput | VersionsInput)[] = [];
 	const handlers: LoopbackHandler<Promise<LoopbackResponse>>[] = [];
-	const list = (input: ListInput): Page<ArtefactSummary> => {
+	const list = (input: ListInput): CatalogueResults => {
 		reads.push(input);
 		if (input.scope === "session") {
 			return { items: [] };
 		}
-		if (input.cursor === undefined) {
+		if (input.cursor === undefined || input.cursor === "previous") {
 			return { items: [first], nextCursor: catalogueCursor };
 		}
 		if (input.cursor !== catalogueCursor) {
 			throw new CatalogueCursorError();
 		}
-		return { items: [summary] };
+		return { items: [summary], previousCursor: "previous" };
 	};
 	const gallery = await startGallery("workspace", {
 		capability: () => capability,
@@ -182,7 +183,7 @@ describe("trusted gallery", () => {
 	it.each(["", " \t\n\u00A0"])("names the result link and detail heading for a blank title (%j)", async (title) => {
 		const { request } = await fixture({ ...firstSummary, title });
 		const listing = await request();
-		const detail = await request(linkTarget(listing.body, "Untitled artefact"));
+		const detail = await request(linkTarget(listing.body, "History"));
 		expect({ status: detail.status, headings: elementTexts(detail.body, "h2") }).toStrictEqual({
 			status: 200,
 			headings: ["Untitled artefact", "Published versions"],
@@ -195,7 +196,7 @@ describe("trusted gallery", () => {
 		const selection = new URLSearchParams({ scope: "global", query });
 		const listing = await request(`${path}?${selection.toString()}`);
 		const nextListing = await request(linkTarget(listing.body, "Next results"));
-		const detail = await request(linkTarget(nextListing.body, summary.title));
+		const detail = await request(linkTarget(nextListing.body, "History"));
 		const nextVersions = await request(linkTarget(detail.body, "Older versions"));
 		const newer = await request(linkTarget(nextVersions.body, "Newer versions"));
 		expect(newer).toStrictEqual(detail);
@@ -206,6 +207,7 @@ describe("trusted gallery", () => {
 		expect({
 			statuses: [...navigated, wrongPage, outsideScope].map(({ status }) => status),
 			activeElements: navigated.flatMap(({ body }) => elements(body, ["img", "iframe", "script"])),
+			titles: [listing, nextListing].map(({ body }) => elementTexts(body, "h3")),
 			listings: [listing, nextListing, back].map(({ body }) => elementTexts(body, "a")),
 			versionHeadings: [detail, nextVersions].map(({ body }) => elementTexts(body, "h3")),
 			versionDescriptions: [detail, nextVersions].map(({ body }) =>
@@ -217,14 +219,15 @@ describe("trusted gallery", () => {
 		}).toStrictEqual({
 			statuses: [200, 200, 200, 200, 200, 404, 404],
 			activeElements: [],
+			titles: [[firstSummary.title], [summary.title]],
 			listings: [
-				[firstSummary.title, "Next results"],
-				[summary.title, "First results"],
-				[summary.title, "First results"],
+				["History", "Next results"],
+				["History", "First results", "Previous results"],
+				["History", "First results", "Previous results"],
 			],
 			versionHeadings: [["Version 2: Latest title"], ["Version 1: First title"]],
 			versionDescriptions: [["Latest release"], ["First release"]],
-			details: [["1", "/work/Science & art"], ["2"], ["2", latestVersion.createdAt, "0 bytes"]],
+			details: [["1", "/work/Science & art"], ["2"], ["2", "2026-01-02 00:00:00.000 UTC", "0 bytes"]],
 			fields: ["Published versions", "Published", "Total file size"],
 			reads: [
 				{ scope: "global", query, limit: 20 },
@@ -239,6 +242,31 @@ describe("trusted gallery", () => {
 				{ scope: "global", query, limit: 20 },
 				{ scope: "session", query: "", limit: 20 },
 			],
+		});
+	});
+
+	it("preserves the search mode, query and scope across result and history links", async () => {
+		const { path, request } = await fixture();
+		const query = "Release + café";
+		const selection = { scope: "global", query, search: "metadata" };
+		const listing = await request(`${path}?${new URLSearchParams(selection).toString()}`);
+		const second = await request(linkTarget(listing.body, "Next results"));
+		const detail = await request(linkTarget(second.body, "History"));
+		const back = await request(linkTarget(detail.body, "Back to results"));
+		const previous = linkTarget(back.body, "Previous results");
+		expect(Object.fromEntries(new URL(previous, origin).searchParams)).toStrictEqual({
+			...selection,
+			cursor: "previous",
+		});
+		const returned = await request(previous);
+		expect({
+			status: returned.status,
+			results: elementTexts(returned.body, "h3"),
+			links: elementTexts(returned.body, "a"),
+		}).toStrictEqual({
+			status: 200,
+			results: [firstSummary.title],
+			links: ["Include page text", "History", "Next results"],
 		});
 	});
 

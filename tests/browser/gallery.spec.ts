@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 
 import { expect, test } from "@playwright/test";
+import pMap from "p-map";
 
 import { newOperationId } from "../../src/api/identifiers.ts";
 import { registerNativePiAuthoring } from "../../src/pi/native-authoring.ts";
@@ -67,18 +68,55 @@ test("retries a limited page search in the same session and keeps the results ac
 		await expect(scope).toHaveValue("session");
 		await expect(search).toHaveValue("Solar eclipse");
 		await expect(search).toHaveAccessibleDescription("Search titles and descriptions only.");
-		await expect(results.getByRole("link")).toHaveText(["Solar eclipse"]);
-		await results.getByRole("link").click();
+		await expect(results.getByRole("link")).toHaveText(["History"]);
+		await results.getByRole("link", { name: "History for Solar eclipse" }).click();
 		await expect(page.getByRole("region", { name: "Published versions" })).toBeVisible();
 		await page.getByRole("link", { name: "Back to results" }).click();
 		const [viewer] = await Promise.all([
 			page.context().waitForEvent("page"),
-			results.getByRole("button", { name: "Open version 1" }).click(),
+			results.getByRole("button", { name: "Open version 1 of Solar eclipse", exact: true }).click(),
 		]);
 		await expect(viewer.getByRole("heading", { name: "Solar eclipse", level: 1 })).toBeVisible();
 		await viewer.close();
 		await page.getByRole("link", { name: "Include page text" }).click();
 		await expect(page.getByRole("status")).toHaveText("Page text search exceeded its limit.");
+	} finally {
+		await host.close();
+	}
+});
+
+test("returns to the same results after paging through metadata matches", async ({ page }) => {
+	const { launched, host } = await galleryFixture();
+	try {
+		const { session } = host.runtime;
+		await session.bindExtensions({ mode: "tui", uiContext: session.extensionRunner.getUIContext() });
+		await session.prompt("/artefacts gallery workspace");
+		const [url] = launched;
+		assert.ok(url !== undefined);
+		const client = host.active().connect("gallery-browser-fixture");
+		const charts = Array.from({ length: 21 }, (_, index) => `Chart ${index + 1}`);
+		await pMap(
+			charts,
+			(title) =>
+				client.create(
+					{ format: "html", title, description: "Draft", feedback: "pi" },
+					{ operationId: newOperationId() },
+				),
+			{ concurrency: 1 },
+		);
+		await page.goto(`${url}?scope=session&query=Chart&search=metadata`);
+		const titles = page.getByRole("region", { name: "Results" }).getByRole("heading", { level: 3 });
+		const first = await titles.allTextContents();
+		await page.getByRole("link", { name: "Next results" }).click();
+		const last = await titles.allTextContents();
+		expect([...first, ...last].toSorted()).toStrictEqual(charts.toSorted());
+		await page.getByRole("link", { name: "Previous results" }).click();
+		await expect(titles).toHaveText(first);
+		await expect(page.getByRole("link", { name: "Previous results" })).toHaveCount(0);
+		await expect(page.getByRole("combobox", { name: "Created in" })).toHaveValue("session");
+		const search = page.getByRole("searchbox", { name: "Search" });
+		await expect(search).toHaveValue("Chart");
+		await expect(search).toHaveAccessibleDescription("Search titles and descriptions only.");
 	} finally {
 		await host.close();
 	}
@@ -101,7 +139,7 @@ for (const layout of [
 			const [url] = launched;
 			assert.ok(url !== undefined);
 			await page.goto(url);
-			await expect(page.getByRole("heading", { name: "Artefact gallery", level: 1 })).toBeVisible();
+			await expect(page.getByRole("heading", { name: "Artefact library", level: 1 })).toBeVisible();
 			const results = page.getByRole("region", { name: "Results" });
 			await expect(results.getByText("No matching artefacts.", { exact: true })).toBeVisible();
 
@@ -163,13 +201,14 @@ for (const layout of [
 
 			const resultsUrl = `${url}?scope=session&query=quokka+field+report`;
 			await expect(page).toHaveURL(resultsUrl);
-			const result = results.getByRole("link", { name: title, exact: true });
-			await expect(results.getByRole("link")).toHaveText([title]);
+			const result = results.getByRole("link", { name: `History for ${title}`, exact: true });
+			await expect(results.getByRole("heading", { level: 3 })).toHaveText([title]);
+			await expect(result).toHaveText("History");
 			const sessionId = session.sessionManager.getSessionId();
 			await expect(results.getByText(sessionId, { exact: true })).toBeHidden();
 			await expect(results.getByText("Latest version 2", { exact: true })).toBeVisible();
 			const publishedAt = revision.version.createdAt;
-			const time = results.getByText(`${publishedAt.slice(0, -1).replace("T", " ")} UTC`, { exact: true });
+			const time = results.getByText(publishedAt.slice(0, 10), { exact: true });
 			await expect(time).toBeVisible();
 			await expect(time).toHaveAttribute("datetime", publishedAt);
 			const details = results.getByText("Artefact details", { exact: true });
@@ -179,10 +218,14 @@ for (const layout of [
 				return text.getClientRects().length;
 			});
 			expect(lines).toBe(1);
+			const precise = `${publishedAt.slice(0, -1).replace("T", " ")} UTC`;
+			await expect(results.getByText(precise, { exact: true })).toBeHidden();
+			await details.click();
+			await expect(results.getByText(precise, { exact: true })).toBeVisible();
 			await expect(results.getByText("Quokka field report updated", { exact: true })).toBeVisible();
 			const before = await client.bindings();
 			const openVersion = async (version: number, heading: string, markup: string) => {
-				const open = page.getByRole("button", { name: `Open version ${version}`, exact: true });
+				const open = page.getByRole("button", { name: `Open version ${version} of ${heading}`, exact: true });
 				await expect(open).toBeVisible();
 				const [viewer] = await Promise.all([page.context().waitForEvent("page"), open.click()]);
 				await expect(viewer.getByRole("heading", { name: heading, level: 1 })).toBeVisible();
@@ -224,6 +267,7 @@ for (const layout of [
 			await expect(artefactId).toHaveCount(0);
 			await expect(page.getByText(sessionId, { exact: true })).toHaveCount(0);
 			await versions.getByText("Version 2 details", { exact: true }).click();
+			await expect(latest.getByText(precise, { exact: true })).toBeVisible();
 			await expect(latest.getByText("Total file size", { exact: true })).toBeVisible();
 			await expect(
 				latest.getByText(`${Buffer.byteLength("<h1>Quokka field report updated</h1>")} bytes`, { exact: true }),
@@ -250,7 +294,7 @@ for (const layout of [
 			await expect(submit).toBeFocused();
 			await page.keyboard.press("Enter");
 			await expect(page).toHaveURL(`${url}?scope=session&query=separate+draft`);
-			const untitled = results.getByRole("link", { name: "Untitled artefact", exact: true });
+			const untitled = results.getByRole("link", { name: "History for Untitled artefact", exact: true });
 			await expect(untitled).toBeVisible();
 			await expect(results.getByRole("button")).toHaveCount(0);
 			await page.keyboard.press("Tab");

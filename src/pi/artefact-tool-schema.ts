@@ -448,8 +448,12 @@ const galleryPage = union(
 	object({
 		kind: literal("listing"),
 		catalogue: object(
-			{ items: { type: "array", items: galleryEntry, maxItems: GALLERY_PAGE_LIMIT }, nextCursor: catalogueText },
-			["nextCursor"],
+			{
+				items: { type: "array", items: galleryEntry, maxItems: GALLERY_PAGE_LIMIT },
+				nextCursor: catalogueText,
+				previousCursor: catalogueText,
+			},
+			["nextCursor", "previousCursor"],
 		),
 	}),
 	object({

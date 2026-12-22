@@ -1,5 +1,5 @@
-import type { ArtefactId, Page, Scope, VersionsInput } from "../api/types.ts";
-import type { CatalogueMatch } from "../storage/artefact-catalogue.ts";
+import type { ArtefactId, Scope, VersionsInput } from "../api/types.ts";
+import type { CatalogueMatch, CatalogueResults } from "../storage/artefact-catalogue.ts";
 import type { VersionHistory } from "../storage/version-pages.ts";
 
 export const GALLERY_PAGE_LIMIT = 20;
@@ -21,13 +21,13 @@ export function firstGalleryPage({ scope, query, search }: GalleryQuery): Galler
 }
 
 export type GalleryPage =
-	| { readonly kind: "listing"; readonly catalogue: Page<GalleryEntry> }
+	| { readonly kind: "listing"; readonly catalogue: CatalogueResults }
 	| { readonly kind: "detail"; readonly artefact: GalleryEntry; readonly versions: VersionHistory }
 	| { readonly kind: "missing" };
 
 export async function readGalleryPage(
 	input: VersionsInput | undefined,
-	catalogue: Page<GalleryEntry>,
+	catalogue: CatalogueResults,
 	readVersions: (input: VersionsInput) => Promise<VersionHistory>,
 ): Promise<GalleryPage> {
 	if (input === undefined) {

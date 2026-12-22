@@ -28,7 +28,7 @@ export async function galleryCommand(
 		ctx.mode === "tui" && ctx.hasUI && ctx.ui === ui && ctx.signal === signal && signal?.aborted !== true;
 	const notifyFailure = (): void => {
 		if (isCommandOriginActive()) {
-			ui.notify("Artefact gallery handoff failed.", "error");
+			ui.notify("Pi could not send the library to your browser. Use /artefacts list to browse in Pi.", "error");
 		}
 	};
 	if (signal?.aborted === true) {
@@ -70,9 +70,10 @@ export async function galleryCommand(
 		return;
 	}
 	if (launch === "opened") {
-		ui.notify("Artefact gallery handoff succeeded.", "info");
+		const location = { session: "this session", workspace: "this workspace", global: "all workspaces" }[scope];
+		ui.notify(`Sent the library for ${location} to your browser.`, "info");
 	} else if (launch === "unavailable") {
-		ui.notify("Artefact gallery handoff unavailable: no browser opener is configured.", "error");
+		ui.notify("No browser opener is configured. Use /artefacts list to browse the library in Pi.", "error");
 	} else {
 		notifyFailure();
 	}

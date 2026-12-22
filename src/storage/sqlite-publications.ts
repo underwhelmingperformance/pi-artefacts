@@ -1997,17 +1997,27 @@ export class SqlitePublications {
 		return revision;
 	}
 
-	catalogue(limit: number, after?: string, anchor: "inclusive" | "exclusive" = "exclusive"): Page<CatalogueEntry> {
+	catalogue(
+		limit: number,
+		after?: string,
+		anchor: "inclusive" | "exclusive" = "exclusive",
+		direction: "forward" | "backward" = "forward",
+	): Page<CatalogueEntry> {
 		PublicationPage.input({ limit });
-		if (after !== undefined && !parseIdentifier("artefact", after).ok) {
+		if (
+			(after === undefined && direction === "backward") ||
+			(after !== undefined && !parseIdentifier("artefact", after).ok)
+		) {
 			throw new InputValidationError("Invalid catalogue continuation");
 		}
 		return this.#transaction("read", () => {
+			const comparison = direction === "backward" ? "<" : ">";
+			const order = direction === "backward" ? "DESC" : "ASC";
 			const rows = this.#database
 				.prepare(`
 				SELECT artefact, count(version) AS versions FROM operation
-				WHERE state = 'committed' AND artefact ${anchor === "inclusive" ? ">=" : ">"} ?
-				GROUP BY artefact ORDER BY artefact LIMIT ?
+				WHERE state = 'committed' AND artefact ${comparison}${anchor === "inclusive" ? "=" : ""} ?
+				GROUP BY artefact ORDER BY artefact ${order} LIMIT ?
 			`)
 				.all(after ?? "", limit + 1);
 			const items = rows.slice(0, limit).map((row) => this.#catalogueEntry(row));

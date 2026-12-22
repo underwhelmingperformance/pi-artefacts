@@ -9,6 +9,7 @@ import { InputValidationError, requireWellFormedText } from "../domain/input-err
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { firstGalleryPage } from "../service/gallery-reads.ts";
 import type { GalleryEntry, GalleryQuery, GalleryPage } from "../service/gallery-reads.ts";
+import type { CatalogueResults } from "../storage/artefact-catalogue.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
@@ -328,7 +329,7 @@ async function browseArtefactDetail(
 		: "Close";
 }
 
-async function readResults(client: CatalogueClient, selection: Selection): Promise<Page<GalleryEntry>> {
+async function readResults(client: CatalogueClient, selection: Selection): Promise<CatalogueResults> {
 	const page = await readInteractive(client, selection);
 	if (
 		page.kind !== "listing" ||
@@ -343,7 +344,7 @@ async function browse(
 	client: CatalogueClient,
 	selection: Selection,
 	ui: CatalogueUi,
-	currentPage?: Page<GalleryEntry>,
+	currentPage?: CatalogueResults,
 ): Promise<void> {
 	try {
 		await showResults(client, selection, ui, currentPage);
@@ -369,7 +370,7 @@ async function showResults(
 	client: CatalogueClient,
 	initial: Selection,
 	ui: CatalogueUi,
-	currentPage?: Page<GalleryEntry>,
+	currentPage?: CatalogueResults,
 ): Promise<void> {
 	let selection = initial;
 	let page = currentPage;
@@ -416,7 +417,10 @@ async function showResults(
 	if (page.items.length === 0) {
 		title.push(searching ? "No matches. Try another search." : "No artefacts yet.");
 	}
-	const navigation = page.nextCursor === undefined ? [] : ["Next page"];
+	const navigation = [
+		...(page.previousCursor === undefined ? [] : ["Previous page"]),
+		...(page.nextCursor === undefined ? [] : ["Next page"]),
+	];
 	if (metadata) {
 		navigation.push("Include page text");
 	}
@@ -437,6 +441,9 @@ async function showResults(
 			return browse(client, selection, ui, page);
 		}
 		return;
+	}
+	if (action === "Previous page" && page.previousCursor !== undefined) {
+		return browse(client, { ...selection, cursor: page.previousCursor }, ui);
 	}
 	if (action === "Next page" && page.nextCursor !== undefined) {
 		return browse(client, { ...selection, cursor: page.nextCursor }, ui);

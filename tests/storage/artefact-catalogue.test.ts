@@ -58,10 +58,49 @@ describe("catalogue text search", () => {
 		expect(() => new CataloguePage(storageId, origin, next, { interactive: true, search: "all" })).toThrow(
 			CatalogueCursorError,
 		);
-		const second = new CataloguePage(storageId, origin, next, metadata);
-		second.add(summary(1));
-		second.add(summary(2));
-		expect(second.finish(generation)).toStrictEqual({ items: [summary(2)] });
+	});
+
+	it.each(["metadata", "all"] as const)("pages backwards over matches in %s search", (search) => {
+		const query = { scope: "session", query: "match", limit: 2 };
+		const select = (continuation: { readonly cursor?: string } = {}) => {
+			const input = { ...query, ...continuation };
+			const selected = new CataloguePage(storageId, origin, input, { interactive: true, search });
+			for (const entry of [
+				summary(4),
+				summary(7, "Match"),
+				summary(5, "Match"),
+				summary(1, "Match"),
+				summary(8),
+				summary(3, "Match"),
+				summary(9, "Match"),
+			]) {
+				selected.add(entry);
+			}
+			return selected.finish(generation);
+		};
+		const first = select();
+		assert.ok(first.nextCursor !== undefined);
+		const middle = select({ cursor: first.nextCursor });
+		assert.ok(middle.nextCursor !== undefined);
+		assert.ok(middle.previousCursor !== undefined);
+		expect(() => new CataloguePage(storageId, origin, { ...query, cursor: middle.previousCursor })).toThrow(
+			CatalogueCursorError,
+		);
+		const last = select({ cursor: middle.nextCursor });
+		assert.ok(last.previousCursor !== undefined);
+		expect([first, middle, last]).toStrictEqual([
+			{ items: [summary(1, "Match"), summary(3, "Match")], nextCursor: first.nextCursor },
+			{
+				items: [summary(5, "Match"), summary(7, "Match")],
+				previousCursor: middle.previousCursor,
+				nextCursor: middle.nextCursor,
+			},
+			{ items: [summary(9, "Match")], previousCursor: last.previousCursor },
+		]);
+		expect([select({ cursor: last.previousCursor }), select({ cursor: middle.previousCursor })]).toStrictEqual([
+			middle,
+			first,
+		]);
 	});
 
 	it("normalises query whitespace and binds text matches to persisted generation, not cache state", () => {

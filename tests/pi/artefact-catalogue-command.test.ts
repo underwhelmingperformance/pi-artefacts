@@ -229,6 +229,34 @@ describe("artefact catalogue command", () => {
 		]);
 	});
 
+	it("keeps the query, scope and search mode when returning to the previous page", async () => {
+		const selection = { scope: "workspace", query: "Example" };
+		const retry = { ...selection, search: "metadata" };
+		const first = { items: [summary()], nextCursor: "next" };
+		const second = { items: [{ ...summary(), title: "Example 2" }], previousCursor: "previous" };
+		const source = client(
+			vi
+				.fn<CatalogueClient["list"]>()
+				.mockRejectedValueOnce(new HeadTextLimitError())
+				.mockResolvedValueOnce(first)
+				.mockResolvedValueOnce(second)
+				.mockResolvedValueOnce(first),
+		);
+		const ui = dialogs(["Search titles and descriptions", "Next page", "Previous page", "Close"]);
+		await catalogueCommand(JSON.stringify(selection), () => source.value, ui.value);
+		expect(source.state).toStrictEqual({
+			disposed: true,
+			inputs: [selection, retry, { ...retry, cursor: "next" }, { ...retry, cursor: "previous" }],
+		});
+		const options = ["1. Example · unpublished", "Next page", "Include page text", ...actions];
+		expect(ui.calls.map((call) => call.options)).toStrictEqual([
+			["Search titles and descriptions", "Close"],
+			options,
+			["1. Example 2 · unpublished", "Previous page", "Include page text", ...actions],
+			options,
+		]);
+	});
+
 	it("reports missing page evidence without offering a metadata retry", async () => {
 		const source = client(() => Promise.reject(new HeadTextEvidenceError(new Error("Missing page"))));
 		const ui = dialogs([]);

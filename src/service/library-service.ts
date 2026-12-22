@@ -15,7 +15,7 @@ import {
 	searchCatalogue,
 	readCatalogueUsageInventory,
 } from "../storage/artefact-catalogue.ts";
-import type { CatalogueOrigin, CatalogueMatch } from "../storage/artefact-catalogue.ts";
+import type { CatalogueOrigin, CatalogueResults } from "../storage/artefact-catalogue.ts";
 import { CatalogueHeadText, HEAD_TEXT_SOURCE_BYTES, HeadTextLimitError } from "../storage/catalogue-head-text.ts";
 import type { DraftOwnerCorroboration } from "../storage/draft-owner-corroboration.ts";
 import { Drafts } from "../storage/drafts.ts";
@@ -122,7 +122,7 @@ export class LibraryService {
 		page: CataloguePage,
 		admission: Readonly<AbortSignal>,
 		signal: Readonly<AbortSignal>,
-		use: (catalogue: Page<CatalogueMatch>, scope: LockScope) => Value | Promise<Value>,
+		use: (catalogue: CatalogueResults, scope: LockScope) => Value | Promise<Value>,
 	): Promise<Value> {
 		this.#access.requireAdmission(admission);
 		return this.#root.run(async (scope) => {

@@ -2111,12 +2111,20 @@ describe("publication worker", () => {
 		].toSorted((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id)));
 		const [firstRow, secondRow] = rows;
 		assert.ok(firstRow);
+		assert.ok(secondRow);
 		const page = await writer.catalogue(1);
 		expect(page).toStrictEqual({ items: [firstRow], nextCursor: firstRow.id });
 		expect([
 			await writer.catalogue(1, page.nextCursor),
 			await writer.catalogue(2, page.nextCursor, "inclusive"),
-		]).toStrictEqual([{ items: [secondRow] }, { items: rows }]);
+			await writer.catalogue(1, secondRow.id, "inclusive", "backward"),
+			await writer.catalogue(1, secondRow.id, "exclusive", "backward"),
+		]).toStrictEqual([
+			{ items: [secondRow] },
+			{ items: rows },
+			{ items: [secondRow], nextCursor: secondRow.id },
+			{ items: [firstRow] },
+		]);
 		await expect(writer.catalogue(0)).rejects.toThrow(InputValidationError);
 		await expect(writer.catalogue(1, "bad")).rejects.toThrow(InputValidationError);
 	});

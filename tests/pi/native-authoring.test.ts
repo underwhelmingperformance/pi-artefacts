@@ -2351,7 +2351,7 @@ describe("native Pi authoring", () => {
 		expect({ started, launched, notices, messages, entries: session.sessionManager.getEntries() }).toStrictEqual({
 			started: [url],
 			launched: [url],
-			notices: [{ message: "Artefact gallery handoff succeeded.", type: "info" }],
+			notices: [{ message: "Sent the library for this workspace to your browser.", type: "info" }],
 			messages: [],
 			entries,
 		});
@@ -2541,7 +2541,7 @@ describe("native Pi authoring", () => {
 				startCount: 2,
 				handedOff: true,
 				launchCount: 1,
-				notices: [retry, { message: "Artefact gallery handoff succeeded.", type: "info" }],
+				notices: [retry, { message: "Sent the library for this session to your browser.", type: "info" }],
 			});
 		} finally {
 			finishStarting.resolve();
@@ -3294,7 +3294,12 @@ describe("native Pi authoring", () => {
 		{
 			outcome: "helper failure",
 			openerAborted: false,
-			notices: [{ message: "Artefact gallery handoff failed.", type: "error" }],
+			notices: [
+				{
+					message: "Pi could not send the library to your browser. Use /artefacts list to browse in Pi.",
+					type: "error",
+				},
+			],
 			trigger: ({ finishOpener }) => {
 				finishOpener.reject(new Error("Helper refused the URL"));
 			},
@@ -3302,7 +3307,12 @@ describe("native Pi authoring", () => {
 		{
 			outcome: "handoff deadline",
 			openerAborted: true,
-			notices: [{ message: "Artefact gallery handoff failed.", type: "error" }],
+			notices: [
+				{
+					message: "Pi could not send the library to your browser. Use /artefacts list to browse in Pi.",
+					type: "error",
+				},
+			],
 			trigger: async ({ deadline }) => {
 				(await deadline)();
 			},
@@ -3406,7 +3416,7 @@ describe("native Pi authoring", () => {
 				payloadReads: 2,
 				closed: false,
 				openerAborted: false,
-				notices: [{ message: "Artefact gallery handoff succeeded.", type: "info" }],
+				notices: [{ message: "Sent the library for this session to your browser.", type: "info" }],
 			});
 		} finally {
 			startup.finishOpener.resolve();
@@ -3488,7 +3498,12 @@ describe("native Pi authoring", () => {
 				events,
 				entries: session.sessionManager.getEntries(),
 			}).toStrictEqual({
-				notices: [{ message: "Artefact gallery handoff failed.", type: "error" }],
+				notices: [
+					{
+						message: "Pi could not send the library to your browser. Use /artefacts list to browse in Pi.",
+						type: "error",
+					},
+				],
 				errors: [],
 				started: [],
 				launches: [],
@@ -3584,13 +3599,13 @@ describe("native Pi authoring", () => {
 			command: "/artefacts gallery global",
 			withOpener: false,
 			scopes: [],
-			notice: "Artefact gallery handoff unavailable: no browser opener is configured.",
+			notice: "No browser opener is configured. Use /artefacts list to browse the library in Pi.",
 		},
 		{
 			command: "/artefacts gallery",
 			withOpener: true,
 			scopes: ["session"],
-			notice: "Artefact gallery handoff failed.",
+			notice: "Pi could not send the library to your browser. Use /artefacts list to browse in Pi.",
 		},
 	])(
 		"reports a bearer-free refusal for $command (opener=$withOpener)",

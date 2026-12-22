@@ -46,6 +46,10 @@ export interface CatalogueMatch extends ArtefactSummary {
 	readonly publishedAt?: string;
 }
 
+export interface CatalogueResults extends Page<CatalogueMatch> {
+	readonly previousCursor?: string;
+}
+
 /** Ephemeral metadata selection, not a second source of persisted catalogue facts. */
 export class CataloguePage {
 	readonly #context: string;
@@ -53,7 +57,7 @@ export class CataloguePage {
 	readonly #origin: CatalogueOrigin;
 	readonly #query: string;
 	readonly #limit: number;
-	readonly #cursor: { readonly generation: string; readonly after: string } | undefined;
+	readonly #cursor: { readonly generation: string; readonly after: string; readonly backward: boolean } | undefined;
 	readonly #items: CatalogueMatch[] = [];
 	readonly #interactive: boolean;
 	readonly #searchesText: boolean;
@@ -124,18 +128,23 @@ export class CataloguePage {
 					throw new CatalogueCursorError();
 				}
 				const parsed: unknown = JSON.parse(cursor);
-				const fields = publicationFields(parsed, ["context", "generation", "after"]);
+				const fields = publicationFields(
+					parsed,
+					["context", "generation", "after"],
+					this.#interactive ? ["backward"] : [],
+				);
 				const generation = fields.get("generation");
 				const after = parseIdentifier("artefact", fields.get("after"));
 				if (
 					fields.get("context") !== this.#context ||
+					(fields.has("backward") && fields.get("backward") !== true) ||
 					typeof generation !== "string" ||
 					!/^[a-f\d]{64}$/u.test(generation) ||
 					!after.ok
 				) {
 					throw new CatalogueCursorError();
 				}
-				this.#cursor = { generation, after: after.value };
+				this.#cursor = { generation, after: after.value, backward: fields.has("backward") };
 			} catch {
 				throw new CatalogueCursorError();
 			}
@@ -157,6 +166,10 @@ export class CataloguePage {
 		return this.#cursor?.after;
 	}
 
+	get direction(): "forward" | "backward" {
+		return this.#cursor?.backward === true ? "backward" : "forward";
+	}
+
 	get full(): boolean {
 		return this.#items.length > this.#limit;
 	}
@@ -172,7 +185,7 @@ export class CataloguePage {
 		) {
 			return;
 		}
-		if (this.#cursor && summary.id <= this.#cursor.after) {
+		if (this.#cursor && (this.#cursor.backward ? summary.id >= this.#cursor.after : summary.id <= this.#cursor.after)) {
 			this.#foundCursor ||= summary.id === this.#cursor.after;
 			return;
 		}
@@ -189,33 +202,37 @@ export class CataloguePage {
 			if (first.id === second.id) {
 				return 0;
 			}
-			return first.id < second.id ? -1 : 1;
+			const ascending = first.id < second.id ? -1 : 1;
+			return this.direction === "backward" ? -ascending : ascending;
 		});
 		this.#items.splice(this.#limit + 1);
 	}
 
-	finish(generation: string): Page<CatalogueMatch> {
+	finish(generation: string): CatalogueResults {
 		if (this.#cursor && (this.#cursor.generation !== generation || !this.#foundCursor || this.#items.length === 0)) {
 			throw new CatalogueCursorError();
 		}
 		const items = this.#items.slice(0, this.#limit);
+		const backward = this.direction === "backward";
+		if (backward) {
+			items.reverse();
+		}
+		const [first] = items;
 		const last = items.at(-1);
+		const hasPrevious = this.#interactive && (backward ? this.full : this.#cursor !== undefined);
 		return structuredClone({
 			items,
-			...(this.#items.length > this.#limit && last
-				? {
-						nextCursor: JSON.stringify({ context: this.#context, generation, after: last.id }),
-					}
+			...((backward || this.full) && last
+				? { nextCursor: JSON.stringify({ context: this.#context, generation, after: last.id }) }
+				: {}),
+			...(hasPrevious && first
+				? { previousCursor: JSON.stringify({ context: this.#context, generation, after: first.id, backward: true }) }
 				: {}),
 		});
 	}
 }
 
-export async function readCatalogue(
-	root: StoreRoot,
-	page: CataloguePage,
-	scope: LockScope,
-): Promise<Page<CatalogueMatch>> {
+export async function readCatalogue(root: StoreRoot, page: CataloguePage, scope: LockScope): Promise<CatalogueResults> {
 	const generation = await root.publications(scope).catalogueGeneration();
 	await readCatalogueInventory(
 		root,
@@ -224,7 +241,7 @@ export async function readCatalogue(
 			page.add(summary, "", head?.createdAt);
 			return !page.full;
 		},
-		page.anchor,
+		page,
 	);
 	return page.finish(generation);
 }
@@ -273,12 +290,12 @@ function requireInventoryActive(root: StoreRoot, scope: LockScope): void {
 	}
 }
 
-function cataloguePages(root: StoreRoot, scope: LockScope, anchor?: string) {
+function cataloguePages(root: StoreRoot, scope: LockScope, selection?: CataloguePage) {
 	const store = root.publications(scope);
 	type Entries = readonly { summary: ArtefactSummary; head: VersionInfo | undefined }[];
 	return {
 		[Symbol.asyncIterator]: () => {
-			let cursor = anchor;
+			let cursor = selection?.anchor;
 			let inclusive = true;
 			return {
 				next: async (): Promise<IteratorResult<Entries>> => {
@@ -286,7 +303,7 @@ function cataloguePages(root: StoreRoot, scope: LockScope, anchor?: string) {
 						return { done: true, value: undefined };
 					}
 					requireInventoryActive(root, scope);
-					const page = await store.catalogue(100, cursor, inclusive ? "inclusive" : "exclusive");
+					const page = await store.catalogue(100, cursor, inclusive ? "inclusive" : "exclusive", selection?.direction);
 					cursor = page.nextCursor;
 					inclusive = false;
 					const value = page.items.map(({ id, initialArtefact, head, versionCount }) => ({
@@ -304,9 +321,9 @@ async function readCatalogueInventory(
 	root: StoreRoot,
 	scope: LockScope,
 	visit: (summary: ArtefactSummary, head?: VersionInfo) => boolean,
-	anchor?: string,
+	selection?: CataloguePage,
 ): Promise<void> {
-	for await (const items of cataloguePages(root, scope, anchor)) {
+	for await (const items of cataloguePages(root, scope, selection)) {
 		requireInventoryActive(root, scope);
 		for (const { summary, head } of items) {
 			if (!visit(summary, head)) {

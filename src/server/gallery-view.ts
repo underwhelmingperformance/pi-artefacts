@@ -37,33 +37,39 @@ function galleryTitle(title: string): string {
 	return title.trim() === "" ? "Untitled artefact" : escapeSource(title);
 }
 
+function publicationDate(stamp: string): string {
+	return `<time datetime="${escapeSource(stamp)}">${escapeSource(stamp.slice(0, 10))}</time>`;
+}
+
+function publicationTime(stamp: string): string {
+	return `<time datetime="${escapeSource(stamp)}">${escapeSource(stamp.slice(0, -1).replace("T", " "))} UTC</time>`;
+}
+
 function artefactDetails(entry: GalleryEntry): string {
 	const workspace = isAbsolute(entry.workspaceId)
 		? `<dt>Workspace</dt><dd>${escapeSource(entry.workspaceId)}</dd>`
 		: "";
 	const status = entry.head === undefined ? "Unpublished" : `Latest version ${entry.head.version}`;
-	const time =
-		entry.publishedAt === undefined
-			? ""
-			: `<time datetime="${escapeSource(entry.publishedAt)}">${escapeSource(entry.publishedAt.slice(0, -1).replace("T", " "))} UTC</time>`;
+	const date = entry.publishedAt === undefined ? "" : publicationDate(entry.publishedAt);
+	const published =
+		entry.publishedAt === undefined ? "" : `<dt>Published</dt><dd>${publicationTime(entry.publishedAt)}</dd>`;
 	return `<p>${escapeSource(entry.description)}</p>
-<div class="gallery-info"><span>${status}</span>${time}
+<div class="gallery-info"><span>${status}</span>${date}
 <details><summary>Artefact details</summary>
-<dl><dt>Published versions</dt><dd>${entry.versionCount}</dd>${workspace}</dl></details></div>`;
+<dl><dt>Published versions</dt><dd>${entry.versionCount}</dd>${published}${workspace}</dl></details></div>`;
 }
 
-type OpenVersion = (ref: VersionRef) => string;
+type OpenVersion = (ref: VersionRef, title: string) => string;
 
 function versionMarkup(version: VersionInfo, open: OpenVersion): string {
-	const created = escapeSource(version.createdAt);
 	const number = version.ref.version;
 	const files = version.files.length;
 	const bytes = version.files.reduce((total, file) => total + BigInt(file.bytes), 0n);
-	return `<li><div class="gallery-row"><h3>Version ${number}: ${galleryTitle(version.title)}</h3>${open(version.ref)}</div>
+	return `<li><div class="gallery-row"><h3>Version ${number}: ${galleryTitle(version.title)}</h3>${open(version.ref, version.title)}</div>
 <p>${escapeSource(version.versionDescription)}</p>
-<div class="gallery-info"><span>${files} ${files === 1 ? "file" : "files"}</span>
+<div class="gallery-info"><span>${files} ${files === 1 ? "file" : "files"}</span>${publicationDate(version.createdAt)}
 <details><summary>Version ${number} details</summary>
-<dl><dt>Published</dt><dd><time datetime="${created}">${created}</time></dd>
+<dl><dt>Published</dt><dd>${publicationTime(version.createdAt)}</dd>
 <dt>Total file size</dt><dd>${bytes} ${bytes === 1n ? "byte" : "bytes"}</dd></dl></details></div></li>`;
 }
 
@@ -87,19 +93,20 @@ ${versions.items.length === 0 ? "<p>No published versions.</p>" : `<ol role="lis
 <a href="${galleryLink(path, listing)}">Back to results</a>${historyLink(versions.previousCursor, "Newer versions")}${historyLink(versions.nextCursor, "Older versions")}</nav>`;
 	}
 	const { catalogue } = page;
-	const next =
-		catalogue.nextCursor === undefined
-			? ""
-			: `<a href="${galleryLink(path, { ...first, cursor: catalogue.nextCursor })}">Next results</a>`;
-	const restart = cursor === undefined ? "" : `<a href="${galleryLink(path, first)}">First results</a>`;
+	const resultsLink = (target: string | undefined, label: string) =>
+		target === undefined ? "" : `<a href="${galleryLink(path, { ...first, cursor: target })}">${label}</a>`;
+	const previous = resultsLink(catalogue.previousCursor, "Previous results");
+	const next = resultsLink(catalogue.nextCursor, "Next results");
+	const restart = previous ? `<a href="${galleryLink(path, first)}">First results</a>` : "";
 	const items = catalogue.items
 		.map((item) => {
+			const title = galleryTitle(item.title);
 			const history = galleryLink(path, { ...listing, artefactId: item.id });
 			const passage = item.passage === undefined ? "" : `<blockquote>${escapeSource(item.passage)}</blockquote>`;
-			return `<li><div class="gallery-row"><h3><a href="${history}">${galleryTitle(item.title)}</a></h3>${item.head === undefined ? "" : open(item.head)}</div>${passage}${artefactDetails(item)}</li>`;
+			return `<li><div class="gallery-row"><h3>${title}</h3><a href="${history}" aria-label="History for ${title}">History</a>${item.head === undefined ? "" : open(item.head, item.title)}</div>${passage}${artefactDetails(item)}</li>`;
 		})
 		.join("");
-	const navigation = next || restart ? `<nav aria-label="Search results pages">${restart}${next}</nav>` : "";
+	const navigation = next || restart ? `<nav aria-label="Search results pages">${restart}${previous}${next}</nav>` : "";
 	return `<section aria-labelledby="results"><h2 id="results">Results</h2>${items ? `<ol role="list">${items}</ol>` : "<p>No matching artefacts.</p>"}${navigation}</section>`;
 }
 
@@ -112,12 +119,12 @@ export type GalleryView =
 	  };
 
 export function renderGallery(path: string, input: GalleryQuery, result: GalleryView, canOpen: boolean): string {
-	const open: OpenVersion = ({ artefactId, version }) => {
+	const open: OpenVersion = ({ artefactId, version }, title) => {
 		if (!canOpen) {
 			return "";
 		}
 		const action = galleryLink(`${path}/open/${artefactId}/${version}`, input);
-		return `<form method="post" action="${action}" target="_blank" rel="noopener"><button type="submit">Open version ${version}</button></form>`;
+		return `<form method="post" action="${action}" target="_blank" rel="noopener"><button type="submit" aria-label="Open version ${version} of ${galleryTitle(title)}">Open version ${version}</button></form>`;
 	};
 	const { scope, query } = input;
 	const metadata = input.search === "metadata";
@@ -131,8 +138,8 @@ export function renderGallery(path: string, input: GalleryQuery, result: Gallery
 		"message" in result
 			? `<p role="status">${escapeSource(result.message)}</p><a href="${galleryLink(path, result.restart)}">${result.action}</a>`
 			: galleryContent(path, input, result, open);
-	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Artefact gallery</title><style>${galleryStylesheet}</style></head>
-<body><main class="gallery"><header><h1>Artefact gallery</h1>
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Artefact library</title><style>${galleryStylesheet}</style></head>
+<body><main class="gallery"><header><h1>Artefact library</h1>
 <p>Versions open read-only. Browsing leaves your selection in Pi unchanged.</p></header>
 <form method="get" action="${path}">
 <label>Created in<select name="scope">${options}</select></label>
