@@ -92,7 +92,7 @@ this branch.
 
 [footer]: docs/guide.md#show-artefacts-in-the-pi-footer
 
-[![Search for corona in the library and compare the two published versions.][gallery-preview]][gallery]
+[![Find the original eclipse diagram and check that Pi still selects version 2.][gallery-preview]][gallery]
 
 [Watch the library search (MP4)][gallery] · [Search and version history][find]
 

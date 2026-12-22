@@ -47,6 +47,14 @@ Type `/artefacts` to see recent work on this branch. The first entry is the most
 to use **Comments**, **Follow** or **Run with data** when available. Row numbers follow the order on screen. **Reference
 1** means the first reference to that artefact on the branch.
 
+**Can comment** means you can open this version for comments on the current branch. **Read-only** lets you inspect a
+version without changing the selection. When space is tight, use the key above the results to read the shorter labels.
+Pi checks access again when you open a version.
+
+Select an unpublished draft for instructions. If the draft belongs to this conversation, use `/tree` to find the branch.
+For another conversation, search all folders in `/resume` with the search term from the draft details. Check the
+conversation before continuing.
+
 Choose **Browse history** for work created in this session or **Search workspace** to find work across sessions. You can
 also type search terms after `/artefacts open`. For example, `/artefacts open {example}` searches for the literal text
 `{example}`. Use `/artefacts list` for JSON options.

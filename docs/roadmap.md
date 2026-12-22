@@ -28,13 +28,13 @@ unnecessary steps, awkward wording, hard-to-find controls and visual problems. I
 distinguish an automated run from a new reader’s experience. Repeat each journey with a new reader without the guide.
 Record requests for help and incorrect predictions.
 
-| Order | Outcome                                                  | Status                                                | Walkthrough                                                                                                         |
-| ----- | -------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| 1     | I can reliably find and reopen my work.                  | Access labels, draft origins and reader check pending | Find an older version among duplicate titles and a large publication. Say which version Pi would edit.              |
-| 2     | I can understand and use the artefact I've opened.       | Open                                                  | Create and open an explanation, try its controls and predict what the offline copy will show.                       |
-| 3     | I can point at something and ask Pi to change it.        | Quotation fixed, Ask Pi investigated                  | Save two notes, ask about one target and receive an answer without sharing the other note.                          |
-| 4     | I can compare the result with the original.              | Open                                                  | Compare the revision with the original passage and return to the question and reply.                                |
-| 5     | I understand what is private, shared, saved and deleted. | Open                                                  | Save an app document, explain access, export it, grant and revoke access, then predict what deletion leaves behind. |
+| Order | Outcome                                                  | Status                                             | Walkthrough                                                                                                         |
+| ----- | -------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 1     | I can reliably find and reopen my work.                  | Automated walkthrough passed, reader check pending | Find an older version among duplicate titles and a large publication. Say which version Pi would edit.              |
+| 2     | I can understand and use the artefact I've opened.       | Open                                               | Create and open an explanation, try its controls and predict what the offline copy will show.                       |
+| 3     | I can point at something and ask Pi to change it.        | Quotation fixed, Ask Pi investigated               | Save two notes, ask about one target and receive an answer without sharing the other note.                          |
+| 4     | I can compare the result with the original.              | Open                                               | Compare the revision with the original passage and return to the question and reply.                                |
+| 5     | I understand what is private, shared, saved and deleted. | Open                                               | Save an app document, explain access, export it, grant and revoke access, then predict what deletion leaves behind. |
 
 Use each numbered item below to track the corresponding finding. Mark an item complete only with the change and
 verification evidence beside it. Keep partial work open. The quotation correction completes work already in progress.
@@ -65,17 +65,16 @@ a result keeps my place in the library and never changes the version Pi will edi
       `4f59b8e1` and `9237b0ec`. The fixed viewer offers an exact request for a separate reference. Tests cover
       duplicate titles, version descriptions and the selected versions in expanded branch results. If Pi cannot read a
       title, the reference still shows the version. Library and history results do not imply a branch selection.
-- [ ] **1.4 Browse.** Use one collection term. Distinguish **Selected on this branch** from **Created in**. Keep the
+- [x] **1.4 Browse.** Use one collection term. Distinguish **Selected on this branch** from **Created in**. Keep the
       scope visible and stable through search and paging. Show a relevant passage and available actions in the results.
       Provide a route back to the branch, previous results in both interfaces and a way to resume unpublished work.
       **Partial** in `4936fdce` and `702ace61`. Pi shows a passage when space permits. Choosing a row checks whether the
       branch can comment on that version before offering the available actions. The tests cover scope, paging, draft
       instructions, private links in excerpts and distinguishing dates in 40 columns. Pi omits an excerpt if it makes
-      two rows look identical. **Remaining.** Label comment access on branch choices and each search result before
-      opening details. Try a reviewable v1 and an unrelated read-only v1 together and recheck access before launch. Use
-      “library” in the message when a second command cannot start. Distinguish same-title drafts from different sessions
-      with a recognisable way to find the original conversation. Avoid a redundant `/resume` step for a draft in this
-      session. Check two such drafts in a workspace search.
+      two rows look identical. The picker and library now indicate comment access before selection and check it again at
+      launch. On a narrow screen the key above mixed results preserves space for dates. The Pi selector test checks
+      three same-title results at 40 columns. For two same-title drafts in a workspace, the details distinguish this
+      session from another conversation and explain how to resume each one. See `e38c265a` and `0b506cc1`.
 - [x] **1.5 Browser library.** Label history directly. Include the title in accessible labels for repeated actions. Use
       short dates with precise UTC times in details. Report the scope that Pi sent to the browser without promising that
       the page loaded. Check duplicate titles at 390 pixels and a launch with no opener. **Verified** in `4936fdce` and
@@ -91,7 +90,11 @@ a result keeps my place in the library and never changes the version Pi will edi
 revised the first and added a large unrelated chart. At 390 × 844, the browser test repeated the title search without
 page text, chose the explanation by description, opened its history and followed v1 into a separate tab. The request for
 Pi identified the original v1. The session still selected v2. Returning to the results kept the query and scope. The
-test checked the stored selection. A reader still needs to tell us which version they expect Pi to edit.
+test checked the stored selection. The [reopening demonstration][reopening] shows the search and the selection on
+return. The reader has to go back to Pi to check what Pi will edit. A first-time reader still needs to try that step
+unaided.
+
+[reopening]: demos/gallery.mp4
 
 ### 2. Understand and use
 
@@ -107,13 +110,18 @@ page needs scripts, the preview explains how to use it and what the static copy 
       presence of a little text.
 - [ ] **2.3 Export.** Warn beside static downloads when there is no displayable static content. Open the resulting file
       offline. Explain whether interactions and saved app data are included. Show the distinction in the example.
-- [ ] **2.4 Help.** Make tasks and examples usable in an 80 × 24 terminal. Include the separate form, contextual
+- [x] **2.4 Help.** Make tasks and examples usable in an 80 × 24 terminal. Include the separate form, contextual
       completions, expanded instructions and scrolling guidance. Explain interactive requirements in unsupported modes.
-      Include examples for scoped usage and continuation in JSON and RPC help.
+      Include examples for scoped usage and continuation in JSON and RPC help. **Verified** in `d61e232c`. All six tasks
+      and their detail pages fit in the Pi terminal. Escape restored unsent text. Back returns to the first task. Both
+      JSON and RPC examples retrieved 21 drafts across two pages.
 - [ ] **2.5 Output.** Say when publication is local, describe later changes, and identify the scope of document access.
       Report how many layouts ran and how many had problems. Give safe details and the browser installation remedy. Keep
       concise file counts and expandable paths, sizes and omissions. Distinguish a saved version from a pending
-      conversation update. Explain how to check an interrupted publication before retrying.
+      conversation update. Explain how to check an interrupted publication before retrying. **Partial** in `2c6394ca`.
+      Pi shows where it published the version, what changed and when a run needs approval. The report counts distinct
+      layouts with problems and indicates when the count is incomplete. Check interrupted publication guidance in the
+      terminal.
 - [ ] **2.6 Accessibility and distribution.** Check keyboard order and focus through the preview, editor and
       confirmation with a screen reader. Test small screens and a soft keyboard. Keep developer preview status and
       document installation and upgrade requirements until an upgrade preserves access to earlier work.
