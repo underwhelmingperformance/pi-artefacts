@@ -277,56 +277,76 @@ describe("artefact catalogue command", () => {
 		expect(source.state.disposed).toBe(true);
 	});
 
-	it("fits a long title, version and publication date into a 90-column selector and shows the passage", async () => {
-		const item: GalleryEntry = {
-			...publishedSummary(),
-			title: "The solar corona during a total solar eclipse",
-			workspaceId: "/projects/astronomy",
-			publishedAt: "2026-01-02T03:04:05.012Z",
-			passage: "The Solar Corona is visible during totality.",
-		};
-		const id = otherVersionInfo().ref.artefactId;
-		const source = client(
-			() =>
-				Promise.resolve({
-					items: [item, { ...item, id, head: { artefactId: id, version: 7 }, publishedAt: "2026-01-02T03:04:05.013Z" }],
+	it.each([
+		{
+			lookup: "unavailable",
+			access: { prepareReview: () => Promise.reject(new Error("Cannot read branch selection")) },
+			heading: "Details · PgUp/PgDn to scroll\nPi could not check comment access. You can still open v7 read-only.",
+		},
+		{ lookup: "read-only", access: {}, heading: "Details · PgUp/PgDn to scroll" },
+	])(
+		"fits a full search result in 90 columns and opens it with $lookup comment access",
+		async ({ access, heading }) => {
+			const item: GalleryEntry = {
+				...publishedSummary(),
+				title: "The solar corona during a total solar eclipse",
+				workspaceId: "/projects/astronomy",
+				publishedAt: "2026-01-02T03:04:05.012Z",
+				passage: "The Solar Corona is visible during totality.",
+			};
+			const id = otherVersionInfo().ref.artefactId;
+			const source = client(
+				() =>
+					Promise.resolve({
+						items: [
+							item,
+							{ ...item, id, head: { artefactId: id, version: 7 }, publishedAt: "2026-01-02T03:04:05.013Z" },
+						],
+					}),
+				undefined,
+				90,
+			);
+			const first = "1. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.012 UTC";
+			const ui = dialogs([first, "Open v7 read-only"]);
+			const opened: unknown[] = [];
+			await catalogueCommand(
+				'{"query":"solar","scope":"global"}',
+				() => ({
+					...source.value,
+					...access,
+					openVersion: (ref) => {
+						opened.push(ref);
+						return Promise.resolve();
+					},
 				}),
-			undefined,
-			90,
-		);
-		const first = "1. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.012 UTC";
-		const ui = dialogs([first, "Open v7 read-only"]);
-		const opened: unknown[] = [];
-		await catalogueCommand(
-			'{"query":"solar","scope":"global"}',
-			() => ({
-				...source.value,
-				openVersion: (ref) => {
-					opened.push(ref);
-					return Promise.resolve();
-				},
-			}),
-			ui.value,
-		);
-		expect({ labels: ui.calls[0]?.options, notifications: ui.notifications, opened }).toStrictEqual({
-			labels: [
-				first,
-				"2. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.013 UTC",
-				...actions,
-			],
-			notifications: [
-				{
-					type: "info",
-					message: `${item.title} · v7
+				ui.value,
+			);
+			expect({
+				labels: ui.calls[0]?.options,
+				heading: ui.calls[1]?.title,
+				notifications: ui.notifications,
+				opened,
+			}).toStrictEqual({
+				heading,
+				labels: [
+					first,
+					"2. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.013 UTC",
+					...actions,
+				],
+				notifications: [
+					{
+						type: "info",
+						message: `${item.title} · v7
 Description
 “${item.passage}”
 7 published versions · 2026-01-02 03:04:05.012 UTC
 Workspace · /projects/astronomy`,
-				},
-			],
-			opened: [item.head],
-		});
-	});
+					},
+				],
+				opened: [item.head],
+			});
+		},
+	);
 
 	it("shows empty, searched and refreshed states and resets the cursor on scope/query changes", async () => {
 		const source = client();

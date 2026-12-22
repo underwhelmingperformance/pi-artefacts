@@ -28,7 +28,7 @@ import type { BackupFileUi } from "./artefact-configuration-command.ts";
 import { registerArtefactDataTool } from "./artefact-data-tool.ts";
 import { registerArtefactTool } from "./artefact-tool.ts";
 import type { ArtefactToolAdmission } from "./artefact-tool.ts";
-import { openViewer } from "./artefact-viewer-command.ts";
+import { openViewer, prepareReview } from "./artefact-viewer-command.ts";
 import { registerPiAuthoringLifecycle } from "./authoring-runtime.ts";
 import type { AppDataRemovalPresentation, PiAuthoringComposition, PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { feedbackRendering } from "./feedback-rendering.ts";
@@ -139,6 +139,12 @@ export function registerNativePiAuthoring(
 				signal: signal === undefined ? client.signal : AbortSignal.any([client.signal, signal]),
 				list: client.list,
 				...(viewer === undefined ? {} : { openVersion: (ref) => openViewer(ui, viewer, ref) }),
+				...(viewer !== undefined &&
+				nativeReview !== undefined &&
+				options.viewerCommentTiming !== undefined &&
+				staticPreview?.start === undefined
+					? { prepareReview: (ref) => prepareReview(ctx, viewer, runtime, client, ref) }
+					: {}),
 				admitGalleryLaunch: client.admitGalleryLaunch,
 				browse: client.browse,
 				columns,

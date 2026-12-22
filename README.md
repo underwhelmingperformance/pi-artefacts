@@ -82,8 +82,8 @@ original version and your comments.
 ## Find earlier work
 
 Type `/artefacts` to reopen recent work or `/artefacts open corona` to search this workspace. Use `/artefacts gallery`
-to browse this session in your browser. Search results and gallery versions open read-only. Choose a recent title with
-`/artefacts` to comment.
+to browse this session in your browser. In Pi, choose **Open for review** on a search result or in version history to
+comment on the version selected on this branch. The browser library opens versions read-only.
 
 If you use `pi-session-footer`, the [Artefacts widget][footer] shows the selected version or the number of artefacts on
 this branch.

@@ -873,7 +873,12 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: '<button type="button" id="retry-source" aria-describedby="selection-status" hidden>Retry source selection</button>';
 		const commentControl =
 			comments === undefined
-				? '<details class="viewer-access"><summary>Read-only</summary><p>For comments, use /artefacts on the original Pi branch and choose this title.</p></details>'
+				? `<details class="viewer-access"><summary>Read-only</summary>
+<p>To comment, open /artefacts on a saved Pi branch that selects v${ref.version} of this artefact. Choose that version.</p>
+<p>If the branch selects a different version, ask Pi to add a separate reference. Your working draft stays unchanged.</p>
+<details><summary>Show the exact request for Pi</summary>
+<p>Attach ${escapeSource(ref.artefactId)} v${ref.version} as a separate reference for review. Keep my working draft unchanged.</p></details>
+</details>`
 				: viewerCommentControls(content);
 		const runControl =
 			interactiveUrl === undefined

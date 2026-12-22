@@ -259,7 +259,7 @@ async function run(register: ReviewRegistration): Promise<void> {
 		if (phase === "initial") {
 			const viewerPrompt = async () => {
 				await terminal.frame((frame) => frame.includes("Private review · v1"));
-				const opened = terminal.frame((frame) => frame.includes("Sent the artefact to your browser."));
+				const opened = terminal.frame((frame) => frame.includes("Private review · v1 · comment controls"));
 				reply("choose-artefact", true);
 				await opened;
 				reply("preview-ready", true);

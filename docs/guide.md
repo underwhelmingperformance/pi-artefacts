@@ -48,8 +48,14 @@ Type `/artefacts` or `/artefacts open` to see recent work on this branch. Select
 reference to that artefact on the branch.
 
 To search the workspace, choose **Search workspace** or type a few words after `/artefacts open` or `/artefacts list`.
-**Library in browser · this workspace** opens the same scope in your browser. Search and gallery results open a fixed,
-read-only version. Browsing leaves the conversation selection unchanged.
+**Library in browser · this workspace** opens the same scope in your browser. In Pi, search results and version history
+offer **Open for review** when this branch selects the same version and Pi can verify the destination for comments. If
+several entries refer to that version, choose the entry with `/artefacts`. You can always open a fixed version
+read-only. The browser library opens this way too. Browsing leaves the conversation selection unchanged.
+
+If Pi selects v2 and you want to discuss v1, open v1 and expand **Read-only**. Choose **Show the exact request for Pi**
+and copy the request into the conversation. It identifies v1 even if two titles match. A separate reference leaves your
+working draft and unpublished changes in place. Keep the browser address private.
 
 With no arguments, `/artefacts list` in Pi and `/artefacts gallery` in your browser start with artefacts created in this
 session. **Workspace** includes artefacts created in the same working directory. **Global** includes all origins in the

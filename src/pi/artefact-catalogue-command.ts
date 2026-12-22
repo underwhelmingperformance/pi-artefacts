@@ -22,10 +22,13 @@ class CataloguePresentationError extends Error {
 	override readonly name = "CataloguePresentationError";
 }
 
+export type CatalogueReview = (() => Promise<void>) | "ambiguous" | undefined;
+
 export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "browse" | "dispose"> & {
 	readonly isOriginActive: () => boolean;
 	readonly columns: () => number;
 	readonly openVersion?: (ref: VersionRef) => Promise<void>;
+	readonly prepareReview?: (ref: VersionRef) => Promise<CatalogueReview>;
 };
 type CatalogueUi = Pick<ExtensionUIContext, "select" | "input" | "notify">;
 type Selection = Pick<GalleryQuery, "scope" | "query" | "search" | "cursor">;
@@ -231,16 +234,42 @@ async function detailAction(
 	ref: VersionRef | undefined,
 	history: boolean,
 ): Promise<DetailExit | "Version history"> {
-	const open = ref === undefined || client.openVersion === undefined ? undefined : `Open v${ref.version} read-only`;
-	const options = [...(open === undefined ? [] : [open]), "Back", ...(history ? ["Version history"] : []), "Close"];
+	const actions = new Map<string, () => Promise<void>>();
+	let heading = title;
+	const { openVersion } = client;
+	if (ref !== undefined && openVersion !== undefined) {
+		let review: CatalogueReview = undefined;
+		try {
+			review = await client.prepareReview?.(ref);
+		} catch (error) {
+			checkOrigin(client);
+			if (
+				error instanceof AuthoringAdmissionError ||
+				error instanceof AuthoringCallCancelledError ||
+				error instanceof LockCancelledError
+			) {
+				throw error;
+			}
+			heading = `${title}\nPi could not check comment access. You can still open v${ref.version} read-only.`;
+		}
+		checkOrigin(client);
+		if (review === "ambiguous") {
+			heading = `${title}\nMultiple entries for v${ref.version}. Choose one in /artefacts to comment.`;
+		}
+		if (typeof review === "function") {
+			actions.set(`Open for review · v${ref.version}`, review);
+		}
+		actions.set(`Open v${ref.version} read-only`, () => openVersion(ref));
+	}
+	const options = [...actions.keys(), "Back", ...(history ? ["Version history"] : []), "Close"];
 	checkOrigin(client);
-	const action = await ui.select(title, options, { signal: client.signal });
+	const action = await ui.select(heading, options, { signal: client.signal });
 	checkOrigin(client);
 	if (action === "Back" || (history && action === "Version history")) {
 		return action;
 	}
-	if (open !== undefined && action === open && ref !== undefined) {
-		await client.openVersion?.(ref);
+	if (action !== undefined) {
+		await actions.get(action)?.();
 	}
 	return "Close";
 }

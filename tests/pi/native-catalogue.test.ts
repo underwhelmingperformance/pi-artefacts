@@ -1273,17 +1273,33 @@ describe("native catalogue command in released Pi", () => {
 	});
 
 	it.each([
-		{ command: "/artefacts", version: 2, choices: ["Search workspace", "1. Eclipse", "Open v2 read-only"] },
-		{ command: "/artefacts open", version: 2, choices: ["Search workspace", "1. Eclipse", "Open v2 read-only"] },
-		{ command: "/artefacts list solar corona", version: 2, choices: ["1. Eclipse", "Open v2 read-only"] },
+		{
+			command: "/artefacts",
+			version: 2,
+			title: "Eclipse",
+			choices: ["Search workspace", "1. Eclipse", "Open v2 read-only"],
+		},
+		{
+			command: "/artefacts open",
+			version: 2,
+			title: "Eclipse",
+			choices: ["Search workspace", "1. Eclipse", "Open v2 read-only"],
+		},
+		{
+			command: "/artefacts list solar corona",
+			version: 2,
+			title: "Eclipse",
+			choices: ["1. Eclipse", "Open v2 read-only"],
+		},
 		{
 			command: "/artefacts open solar corona",
 			version: 1,
+			title: "Title 1",
 			choices: ["1. Eclipse", "Version history", "v1 ", "Open v1 read-only"],
 		},
 	])(
 		"opens workspace result v$version from $command without changing this conversation",
-		async ({ command, version, choices }) => {
+		async ({ command, version, title, choices }) => {
 			const source = await fixture();
 			const created = await create(source.host, "Eclipse");
 			const author = source.host.active().connect("catalogue-fixture");
@@ -1352,7 +1368,7 @@ describe("native catalogue command in released Pi", () => {
 			}).toStrictEqual({
 				remaining: [],
 				passage: true,
-				result: "Sent the artefact to your browser.",
+				result: `Sent to your browser · ${title} · v${version} · read-only`,
 				errors: [],
 			});
 			assert.ok(url !== undefined);

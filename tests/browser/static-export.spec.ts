@@ -151,7 +151,13 @@ for (const [width, mount] of [
 			const access = page.getByText("Read-only", { exact: true });
 			await expect(access).toBeVisible();
 			await access.click();
-			await expect(page.getByText(/For comments, use \/artefacts/u)).toBeVisible();
+			await expect(page.getByText(/selects v1 of this artefact/u)).toBeVisible();
+			const request = page.getByText(
+				`Attach ${snapshot.version.ref.artefactId} v1 as a separate reference for review. Keep my working draft unchanged.`,
+			);
+			await expect(request).toBeHidden();
+			await page.getByText("Show the exact request for Pi").click();
+			await expect(request).toBeVisible();
 			await access.click();
 			await expect(page.frameLocator("#rendition-viewport iframe").getByText(/Static copy/u)).toBeHidden();
 			expect(

@@ -57,6 +57,38 @@ import {
 	publishGalleryDispatch,
 } from "./native-authoring-fixture.ts";
 
+async function searchFixture(persistent: boolean) {
+	const launches: string[] = [];
+	const { host, ui, unsubscribe } = await fixture({
+		persistent,
+		composition: {
+			nativeReview: { pointIo: nodePiSavedPointIo },
+			staticPreview: {
+				prepareLaunch: () => (url) => {
+					launches.push(url);
+					return { completion: Promise.resolve() };
+				},
+			},
+		},
+		viewerCommentTiming: { monotonicNow: () => 0, scheduleExpiry: () => () => {} },
+	});
+	const { session } = host.runtime;
+	session.sessionManager.appendMessage({ role: "user", content: "Open the tracker", timestamp: 1 });
+	const { client, binding, version } = await publishForInspection(host);
+	const search = async (choose: (options: readonly string[]) => string | undefined | Promise<string | undefined>) => {
+		const pages: string[][] = [];
+		const titles: string[] = [];
+		const notices = await observeTui(session, ui, (title, options) => {
+			titles.push(title);
+			pages.push(options);
+			return Promise.resolve(pages.length === 1 ? options[0] : choose(options));
+		});
+		await session.prompt("/artefacts open tracker");
+		return { actions: pages[1], heading: titles[1], notice: notices.at(-1) };
+	};
+	return { host, search, unsubscribe, launches, session, client, binding, version };
+}
+
 async function galleryLaunchRefusalFixture(withOpener: boolean) {
 	const started: { readonly scope: string; readonly url: string }[] = [];
 	const launches: string[] = [];
@@ -812,7 +844,9 @@ describe("native Pi authoring", () => {
 			/\/artefacts open[\s\S]*\/artefacts list[\s\S]*\/clone[\s\S]*private[\s\S]*permissions/u,
 		);
 		expect(help?.message).toContain("/artefacts gallery · Browse this session in your browser");
-		expect(help?.message).toContain("Search results and gallery versions open read-only.");
+		expect(help?.message).toContain(
+			"Search results offer review when this branch selects the same version. Gallery versions open read-only.",
+		);
 		expect({ prompts, notices, messages }).toStrictEqual({
 			prompts: [prompt, prompt],
 			notices: [
@@ -1098,10 +1132,105 @@ describe("native Pi authoring", () => {
 					"Help",
 				],
 			],
-			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+			notices: [{ message: "Sent to your browser · Local tracker · v2 · read-only", type: "info" }],
 			entries: before,
 			launches: [url],
 			correctVersion: true,
+		});
+		unsubscribe();
+	});
+
+	it.each([
+		{ persistent: true, mode: "comment controls", choose: 0, comments: true, review: ["Open for review · v1"] },
+		{ persistent: true, mode: "read-only", choose: 1, comments: false, review: ["Open for review · v1"] },
+		{ persistent: false, mode: "read-only", choose: 0, comments: false, review: [] },
+	])(
+		"opens an exact search result $mode without changing the branch (persistent: $persistent)",
+		async ({ persistent, mode, choose, comments, review }) => {
+			const { host, session, search, launches, unsubscribe } = await searchFixture(persistent);
+			const before = structuredClone(session.sessionManager.getEntries());
+			const { actions, notice } = await search((choices) => choices[choose]);
+			const [url] = launches;
+			assert.ok(url !== undefined);
+			const response = await fetchLoopback(url);
+			const html = await response.text();
+			expect({
+				actions,
+				launches,
+				notice,
+				comments: html.includes(">Comments</summary>"),
+				version: html.includes(">Version 1</span>"),
+				entries: session.sessionManager.getEntries(),
+				errors: host.errors,
+			}).toStrictEqual({
+				actions: [...review, "Open v1 read-only", "Back", "Version history", "Close"],
+				launches: [url],
+				notice: { message: `Sent to your browser · Local tracker · v1 · ${mode}`, type: "info" },
+				comments,
+				version: true,
+				entries: before,
+				errors: [],
+			});
+			unsubscribe();
+		},
+	);
+
+	it("leaves the choice between two selections of the same version to the branch picker", async () => {
+		const { search, client, version, unsubscribe } = await searchFixture(true);
+		await client.attach({ mode: "reference", ref: version.ref, feedback: "pi" }, { operationId: newOperationId() });
+		const { actions, heading, notice } = await search(() => "Close");
+		expect({ actions, heading, title: notice?.message.split("\n")[0] }).toStrictEqual({
+			actions: ["Open v1 read-only", "Back", "Version history", "Close"],
+			heading: "Details · PgUp/PgDn to scroll\nMultiple entries for v1. Choose one in /artefacts to comment.",
+			title: "Local tracker · v1",
+		});
+		unsubscribe();
+	});
+
+	it("offers comments on the selected version in history and opens the newer result read-only", async () => {
+		const { search, binding, client, version, session, launches, unsubscribe } = await searchFixture(true);
+		const latest = await publishGalleryDispatch(client, binding, "Next");
+		await client.checkout(
+			{ bindingId: binding.id, expectedBindingGeneration: latest.binding.generation, ref: version.ref },
+			{ operationId: newOperationId() },
+		);
+		const before = structuredClone(session.sessionManager.getEntries());
+		const steps = ["Version history", "v1 ", "Open for review"];
+		const { actions, notice } = await search((choices) => {
+			const step = steps.shift();
+			assert.ok(step !== undefined);
+			return choices.find((choice) => choice.startsWith(step));
+		});
+		const [url] = launches;
+		assert.ok(url !== undefined);
+		const response = await fetchLoopback(url);
+		const html = await response.text();
+		expect({
+			actions,
+			notice,
+			entries: session.sessionManager.getEntries(),
+			comments: html.includes(">Comments</summary>"),
+			version: html.includes(">Version 1</span>"),
+		}).toStrictEqual({
+			actions: ["Open v2 read-only", "Back", "Version history", "Close"],
+			notice: { message: "Sent to your browser · Local tracker · v1 · comment controls", type: "info" },
+			entries: before,
+			comments: true,
+			version: true,
+		});
+		unsubscribe();
+	});
+
+	it("does not launch a replacement publication after offering review in search", async () => {
+		const { host, search, binding, client, launches, unsubscribe } = await searchFixture(true);
+		const { actions } = await search(async (choices) => {
+			await publishGalleryDispatch(client, binding, "Next");
+			return choices[0];
+		});
+		expect({ actions, launches, errors: host.errors }).toStrictEqual({
+			actions: ["Open for review · v1", "Open v1 read-only", "Back", "Version history", "Close"],
+			launches: [],
+			errors: [],
 		});
 		unsubscribe();
 	});
@@ -1188,7 +1317,7 @@ describe("native Pi authoring", () => {
 		const second = [`6. Local tracker · v1 · ${publishedAt} · Reference 1`, "Previous page", "Search workspace"];
 		expect({ pages, notices, entries: session.sessionManager.getEntries() }).toStrictEqual({
 			pages: [first, second, first, second],
-			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+			notices: [{ message: "Sent to your browser · Local tracker · v1 · comment controls", type: "info" }],
 			entries: before,
 		});
 		const [url] = launches;
@@ -1344,7 +1473,7 @@ describe("native Pi authoring", () => {
 			phase: "listing",
 			version: 2,
 			events: ["start v2", "launch"],
-			expectedNotices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+			expectedNotices: [{ message: "Sent to your browser · Local tracker · v2 · read-only", type: "info" }],
 		},
 		{ phase: "selection", version: 1, events: [], expectedNotices: [] },
 		{ phase: "startup", version: 1, events: ["start v1"], expectedNotices: [] },
@@ -1482,7 +1611,7 @@ describe("native Pi authoring", () => {
 		await session.prompt("/artefacts open");
 		expect({ events, notices }).toStrictEqual({
 			events: ["lookup", "lookup", "transfer"],
-			notices: [{ message: "Sent the artefact to your browser.", type: "info" }],
+			notices: [{ message: "Sent to your browser · Local tracker · v2 · comment controls", type: "info" }],
 		});
 	});
 

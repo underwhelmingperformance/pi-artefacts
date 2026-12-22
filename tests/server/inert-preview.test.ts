@@ -362,7 +362,7 @@ describe(startInertPreview, () => {
 				interactiveStatus: sockets.request(0, interactiveUrl).status,
 			}).toStrictEqual({
 				starts: [{ origin: "http://127.0.0.1:41000", publication: expected, libraries: readLibraries }],
-				summaries: ["Scripts off · Use Run for interaction", "Export", "Read-only"],
+				summaries: ["Scripts off · Use Run for interaction", "Export", "Read-only", "Show the exact request for Pi"],
 				run: [
 					htmlElement("button", { type: "button", id: "run-artefact", "data-url": interactiveUrl, hidden: "" }, "Run"),
 				],

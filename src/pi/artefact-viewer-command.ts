@@ -4,11 +4,16 @@ import type { ReadonlyDeep } from "type-fest";
 
 import type { BindingSnapshot, VersionRef } from "../api/types.ts";
 import type { AppDataSelection } from "../domain/app-data-selection.ts";
+import { sameReference } from "../domain/retained-reference.ts";
+import { ReviewConflictError } from "../domain/review-journal.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
 import { ViewerCloseError } from "../service/static-previews.ts";
 import type { OpenViewer } from "../service/static-previews.ts";
+import type { CatalogueReview } from "./artefact-catalogue-command.ts";
 import { boundedTitle, previewTitle, publicationDisplay } from "./artefact-title.ts";
-import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
+import type { AuthoringClient, PiAuthoringRuntime } from "./authoring-runtime.ts";
+import { nativeReviewCommands } from "./private-review-commands.ts";
+import { ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 
 type ViewerAdmission = Readonly<ReturnType<PiAuthoringRuntime["admitViewerCommand"]>>;
 type ViewerUi = Readonly<Pick<ExtensionUIContext, "select" | "notify" | "input">>;
@@ -229,7 +234,7 @@ async function chooseArtefact(
 		return chooseArtefact(ui, admission, picker, run, columns, offset - publishedPageSize);
 	}
 	if (selected === "Search workspace") {
-		const query = await ui.input("Search this workspace · results open read-only", "Title, description or page text", {
+		const query = await ui.input("Search this workspace", "Title, description or page text", {
 			signal,
 		});
 		requireOrigin();
@@ -250,6 +255,39 @@ async function chooseArtefact(
 	await openViewer(ui, admission, entry.binding);
 }
 
+export async function prepareReview(
+	ctx: ReadonlyDeep<ExtensionCommandContext>,
+	admission: ViewerAdmission,
+	runtime: Readonly<PiAuthoringRuntime>,
+	client: Readonly<Pick<AuthoringClient, "bindings">>,
+	ref: VersionRef,
+): Promise<CatalogueReview> {
+	admission.requireOrigin();
+	const bindings = await client.bindings({ signal: admission.signal });
+	admission.requireOrigin();
+	const [binding, other] = bindings.filter(
+		({ selectedVersion }) => selectedVersion !== undefined && sameReference(selectedVersion, ref),
+	);
+	if (other !== undefined) {
+		return "ambiguous";
+	}
+	if (binding === undefined) {
+		return undefined;
+	}
+	try {
+		const session = await nativeReviewCommands(runtime).admit(ctx, publicationSelection(binding));
+		session.requireAnnotationSelection();
+	} catch (error) {
+		if (error instanceof ReviewSavedPointUnavailableError || error instanceof ReviewConflictError) {
+			return undefined;
+		}
+		throw error;
+	}
+	admission.requireOrigin();
+	const { ui } = ctx;
+	return () => openViewer(ui, admission, binding);
+}
+
 export async function openViewer(
 	ui: ViewerUi,
 	admission: ViewerAdmission,
@@ -265,9 +303,15 @@ export async function openViewer(
 		let accepted = false;
 		try {
 			const receipt = await preview.receipt;
-			if (receipt.launch === "opened") {
+			const { viewer } = preview;
+			if (receipt.launch === "opened" && viewer !== undefined && typeof viewer.target !== "string") {
 				preview.accept();
 				accepted = true;
+				requireOrigin();
+				const mode = viewer.access === "comment-controls" ? "comment controls" : "read-only";
+				const { title, version } = viewer.target;
+				ui.notify(`Sent to your browser · ${previewTitle(title)} · v${version} · ${mode}`, "info");
+				return;
 			}
 		} finally {
 			if (!accepted) {
@@ -275,10 +319,6 @@ export async function openViewer(
 			}
 		}
 		requireOrigin();
-		if (accepted) {
-			ui.notify("Sent the artefact to your browser.", "info");
-			return;
-		}
 	} catch (error) {
 		if (error instanceof AuthoringAdmissionError || error instanceof AuthoringCallCancelledError) {
 			return;
