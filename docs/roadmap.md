@@ -2,11 +2,198 @@
 
 Milestones 1 to 13 delivered the [architecture] and the first implementation. The December 2026 walkthrough exposed
 problems across those milestones. For example, a reader could follow a revision to version 2, leave **Follow** and
-accidentally export version 1. Milestones 14 to 20 cover the experience of using the extension from start to finish.
+accidentally export version 1. Milestones 14 to 20 established the current user experience. The five outcomes below set
+the priorities for the next phase.
 
 [architecture]: architecture.md
 
-## Open and use artefacts
+## Acceptance criteria for the next phase
+
+The independent review of `a8d04051` on 22 December 2026 covered Pi, the viewer, both tools, the separate forms and all
+six demonstrations. The following five outcomes determine the order of delivery. The earlier milestones describe the
+baseline. The review combined observations in Pi and Chromium with source inspection of machine modes and less common
+commands. A scripted model provided responses. The walkthroughs below still need an independent reader.
+
+| Order | Outcome                                                  | Status                                                | Walkthrough                                                                                                         |
+| ----- | -------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 1     | I can reliably find and reopen my work.                  | Access labels, draft origins and reader check pending | Find an older version among duplicate titles and a large publication. Say which version Pi would edit.              |
+| 2     | I can understand and use the artefact I've opened.       | Open                                                  | Create and open an explanation, try its controls and predict what the offline copy will show.                       |
+| 3     | I can point at something and ask Pi to change it.        | Quotation fixed, Ask Pi investigated                  | Save two notes, ask about one target and receive an answer without sharing the other note.                          |
+| 4     | I can compare the result with the original.              | Open                                                  | Compare the revision with the original passage and return to the question and reply.                                |
+| 5     | I understand what is private, shared, saved and deleted. | Open                                                  | Save an app document, explain access, export it, grant and revoke access, then predict what deletion leaves behind. |
+
+Use each numbered item below to track the corresponding finding. Mark an item complete only with the change and
+verification evidence beside it. Keep partial work open. The quotation correction completes work already in progress.
+Deliver new features in the order above. At the end of each outcome run its walkthrough in an isolated Pi session and
+browser. Record unexpected window switches, lost context, requests for help and incorrect predictions. Repeat without
+the guide with a new reader. Distinguish automated checks from user observations. Finish with another independent review
+of the complete experience, commands, tool output and recordings.
+
+### 1. Find and reopen
+
+- [x] **1.1 Search.** A large or complex page must not block title and description search for other items. Retain the
+      query and scope in Pi and the browser. Identify what the search covers. Never present a partial search as complete
+      or an integrity failure as a clean miss. **Verified** in `f8d2dcae`. Both interfaces offer **Search titles and
+      descriptions** and explicitly exclude all page text in that mode. Pi and browser tests used a 270,000-character
+      CSS comment. The workspace test also put a large page outside the search scope.
+- [x] **1.2 Open.** Offer comments from the picker. From search and history require a unique reference to that version
+      on this branch and a verified destination. For several matches direct the reader to the picker. Keep fixed views
+      read-only. Check the binding again at launch. Report the title, version, mode and browser handoff in Pi.
+      **Verified** in `4f59b8e1`. Tests covered a changed selection before launch, duplicate references, a failed
+      comment lookup and v1 selected when v2 exists.
+- [x] **1.3 History.** Give a saved version an unambiguous reference for Pi without exposing the viewer URL. In a fixed
+      viewer, explain that commenting requires the same version on the active branch. Show how to work from v1 when v2
+      is selected, including what happens to unpublished edits. Browsing must never change the branch. **Verified** in
+      `4f59b8e1` and `9237b0ec`. The fixed viewer offers an exact request for a separate reference. Tests cover
+      duplicate titles, version descriptions and the selected versions in expanded branch results. If Pi cannot read a
+      title, the reference still shows the version. Library and history results do not imply a branch selection.
+- [ ] **1.4 Browse.** Use one collection term. Distinguish **Selected on this branch** from **Created in**. Keep the
+      scope visible and stable through search and paging. Show a relevant passage and available actions in the results.
+      Provide a route back to the branch, previous results in both interfaces and a way to resume unpublished work.
+      **Partial** in `4936fdce` and `702ace61`. Pi shows a passage when space permits. Choosing a row checks whether the
+      branch can comment on that version before offering the available actions. The tests cover scope, paging, draft
+      instructions, private links in excerpts and distinguishing dates in 40 columns. Pi omits an excerpt if it makes
+      two rows look identical. **Remaining.** Label comment access on branch choices and each search result before
+      opening details. Try a reviewable v1 and an unrelated read-only v1 together and recheck access before launch. Use
+      “library” in the message when a second command cannot start. Distinguish same-title drafts from different sessions
+      with a recognisable way to find the original conversation. Avoid a redundant `/resume` step for a draft in this
+      session. Check two such drafts in a workspace search.
+- [x] **1.5 Browser library.** Label history directly. Include the title in accessible labels for repeated actions. Use
+      short dates with precise UTC times in details. Report the scope that Pi sent to the browser without promising that
+      the page loaded. Check duplicate titles at 390 pixels and a launch with no opener. **Verified** in `4936fdce` and
+      the walkthrough below. Exercised light and dark layouts, a 21-item round trip and the fallback to Pi when no
+      opener is available.
+- [x] **1.6 Commands.** Make `/artefacts` the default in help, receipts and the README. Keep `open` as a shortcut.
+      Default to the latest eligible item. Offer to insert the first prompt. Keep literal searches, including an opening
+      brace, distinct from automation. Give `list` a recognisable history action. Check previous pages and cursors.
+      **Verified** in `bed69c5c`. The Pi terminal at 80 × 24 inserted the example after existing text and left the
+      conversation unchanged. Tests covered literal braces, JSON and history.
+
+**Automated walkthrough, 22 December 2026.** An isolated Pi session published two explanations called “Solar eclipse”,
+revised the first and added a large unrelated chart. At 390 × 844, the browser test repeated the title search without
+page text, chose the explanation by description, opened its history and followed v1 into a separate tab. The request for
+Pi identified the original v1. The session still selected v2. Returning to the results kept the query and scope. The
+test checked the stored selection. A reader still needs to tell us which version they expect Pi to edit.
+
+### 2. Understand and use
+
+- [ ] **2.1 Reading.** Keep the title, version and relation to this conversation visible. Separate Preview and Source
+      from actions such as Run and Comment. Group files, history and export. Keep the essential next action in Pi
+      without requiring the footer. Check a long title, dense report and similar versions in both themes.
+- [ ] **2.2 Empty Preview.** A page that builds its entire display with a script must explain the empty preview. Keep
+      scripts off by default. Offer **Run this version** where available and a specific request for a static diagram or
+      table otherwise. Report the missing fallback to Pi before it announces completion. Never infer usefulness from the
+      presence of a little text.
+- [ ] **2.3 Export.** Warn beside static downloads when there is no displayable static content. Open the resulting file
+      offline. Explain whether interactions and saved app data are included. Show the distinction in the example.
+- [ ] **2.4 Help.** Make tasks and examples usable in an 80 × 24 terminal. Include the separate form, contextual
+      completions, expanded instructions and scrolling guidance. Explain interactive requirements in unsupported modes.
+      Include examples for scoped usage and continuation in JSON and RPC help.
+- [ ] **2.5 Output.** Say when publication is local, describe later changes, and identify the scope of document access.
+      Report how many layouts ran and how many had problems. Give safe details and the browser installation remedy. Keep
+      concise file counts and expandable paths, sizes and omissions. Distinguish a saved version from a pending
+      conversation update. Explain how to check an interrupted publication before retrying.
+- [ ] **2.6 Accessibility and distribution.** Check keyboard order and focus through the preview, editor and
+      confirmation with a screen reader. Test small screens and a soft keyboard. Keep developer preview status and
+      document installation and upgrade requirements until an upgrade preserves access to earlier work.
+
+### 3. Point and ask
+
+- [x] **3.1 Quotations.** Use the native selection. Exclude structurally hidden and non-rendered text. Show the exact
+      quotation above the trusted editor so the reader can check it before saving. Reject selections that span hidden
+      words. Ask the reader to choose when several passages match. Keep version, range, grapheme and content checks.
+      Clipping, overlays and viewport position do not decide what the user can quote. Keep element picking separate.
+      **Verified** in `32b27e77`. Browser tests cover hidden text, clipped and covered passages, scrolling, Unicode, the
+      editor and ambiguous matches.
+- [ ] **3.2 Private notes.** Give Comment a choice of passage, element and whole page. Keep private notes separate.
+      Offer **Save privately** and a direct way to confirm just this comment for sharing. Start batches unchecked. For
+      both actions that share a comment, confirm the recipient, title, version, target, exact text and effect before
+      sending. Pairing alone never sends anything.
+- [ ] **3.3 Ask Pi.** Offer an explicit request for a turn, separately from adding context. Verify the active branch,
+      session, binding generation, version, pairing and selected comments again at delivery. Recheck the recipient
+      before the turn. Never resend comments or start another turn on retry or delivery checks. Exercise busy, changed
+      and interrupted sessions with the installed SDK. Have the scripted model call the `artefact` tool with
+      `action: "answer"` for the selected comment on a real turn and show what happens if no answer starts. The
+      investigation below describes the remaining decision.
+- [ ] **3.4 Compose.** Show pairing alone before the editor, then keep the quotation or element description beside the
+      draft. At 390 × 844 switch between document and draft without losing position, text or focus. Avoid changing the
+      document width while commenting. Preserve drafts across interruptions.
+- [ ] **3.5 Run.** Let the reader describe a problem privately against the running version before closing it. Explain
+      loss of unsaved state. Never capture screenshots, form fields or app data implicitly.
+- [ ] **3.6 Receipts.** Distinguish a saved private note, delivery, a reply request and an actual answer. After
+      context-only delivery give a short terminal example such as “Please answer my comment about totality.” Require
+      fresh pairing for later private access. Explain where to reread an answer, including after a revision.
+
+#### Ask Pi investigation
+
+**Decision so far.** Keep context-only delivery. A verified delivery receipt alone cannot authorise a new turn. Do not
+ship **Ask Pi** until the receiving conversation can start the request on the intended branch.
+
+An isolated experiment with Pi 1.10.0 used the installed SDK, the extension’s feedback delivery code and a scripted
+model.
+
+1. Pause an asynchronous `agent_settled` handler. Pi reports that it is idle with no pending messages.
+2. Send just the chosen comment. Reopen the session file and verify the receipt at the current point.
+3. Request a reply with a separate message using `triggerTurn: true`. Switch to a sibling branch before releasing the
+   handler.
+4. Pi records the request on the sibling branch and starts the model there. The comment stays on the intended branch.
+   Aborting in `before_agent_start` still allows Pi to record the request.
+
+The same branch switch affected `sendUserMessage`. Pi consumed a queued `nextTurn` message even though
+`hasPendingMessages()` returned false. Automatic compaction also changed the active point before the run began. These
+tests used a scripted model and did not contact a provider.
+
+The next experiment must bind the request to the exact conversation point immediately after delivery. Refer to the newly
+delivered batch without copying any comment text. Check a sibling branch, a selection changed away and back, a queued
+message, compaction and cancellation during preparation. Test replay separately. An existing delivery receipt and a
+fresh delivery can both report `sent` from `deliverFeedback`.
+
+If the SDK cannot guarantee the destination, offer a deliberate action in the receiving Pi conversation. The reader
+should be able to confirm a prepared request without writing another prompt. Distinguish failure to request a turn from
+failure to deliver comments. Never infer an answer from the return of an SDK call.
+
+### 4. Compare
+
+- [ ] **4.1 Versions.** Give the original viewer a stable History action. Explain what Follow follows. Offer one clear
+      choice between opening the changed version in another tab and staying on the current version. Include the change
+      description. Preserve reading position, private work and any running app.
+- [ ] **4.2 Targets.** Open the original version, read the original note and reply and compare the new passage.
+      Highlight candidates for ambiguous matches and require a choice. Offer manual placement for a missing or wrong
+      match. Never silently relocate feedback to a different version.
+- [ ] **4.3 Demonstration.** Record one reproducible sequence from a specific question through the actual reply request,
+      answer and revision to the original note. Keep the second private note private. Identify scripted model responses
+      and update all affected clips, captions and guide examples. **Partial.** The creation and library clips reflect
+      the new picker in `bed69c5c`. They do not demonstrate the question and answer workflow.
+
+### 5. Privacy, storage and deletion
+
+- [ ] **5.1 Separate forms.** Explain script-free use, conversation and expiry. After pairing, identify the
+      conversation, title and version on all three forms. Use the viewer’s terms for private comments. Show the target
+      and draft excerpt before discard. Keep identifiers in technical details. Confirm the actual discard, give recovery
+      guidance only after saving, and explain how a private comment can be sent. Never silently ignore a request outside
+      the terminal.
+- [ ] **5.2 Access.** Show document count, page access and agent access separately. Explain the requester, effect and
+      lifetime before switching windows. Offer export, removal and **Manage agent access** together. Keep the active
+      grant visible in Pi. Explain that revocation cannot retract earlier disclosures. Identify the artefact and version
+      in data tool receipts. Keep values out of compact output and explain what entered model context.
+- [ ] **5.3 Export and removal.** Describe the backup as a private JSON export and explain recovery limits. Keep the
+      empty result, directory and privacy notices. Show the expiry and put the count and all-version scope on the delete
+      button. Keep Cancel prominent. Distinguish browser acknowledgement from completion in Pi. Check retained copies
+      and a running notebook across publication and revocation.
+- [ ] **5.4 Viewer access.** Make `close` discoverable as revocation. Identify the mode and a matching non-secret label
+      in the tab and picker. Keep access by default and explain what remains visible in an already loaded tab.
+- [ ] **5.5 Space.** Lead usage with a concise logical breakdown and put attribution in details. Explain that the total
+      excludes temporary files eligible for cleanup. Link draft cleanup to publication staging cleanup, explain when
+      both accumulate and why removal is safe. Use consistent units and keep confirmations, empty results and
+      interrupted cleanup receipts.
+- [ ] **5.6 Configuration and lifecycle.** Identify the invalid input. Distinguish a bad path from a broken settings
+      file, show a valid absolute example and preserve the reload warning. Explain the consequences of clone,
+      navigation, reload, attaching, copying and checkout at the point of action. For attach and checkout, state what
+      happened to the draft and whether edits affect the original. Keep clone conservative and provide a route back.
+      Explain unavailable choices without requiring internal identifiers. Keep advanced references available for
+      automation.
+
+## Milestones 14 to 20
 
 The first demonstration starts with “Generate me an artefact to explain a solar eclipse”. The reader should see the
 diagram in their usual browser, move the Moon and understand totality. They can ask Pi to add the corona in the
@@ -115,8 +302,8 @@ actual opener in an isolated desktop session. An intercepted launch cannot estab
   target and primary action visible. Keep a keyboard path in Pi for annotating without running the page. Use the same
   picker and vocabulary for editing and discarding drafts.
 - Keep drafts private. Show the destination conversation, title, version and selected comments before **Send**. Explain
-  that sending adds context for the next turn. A separate **Ask Pi now** action is an option to test if people expect an
-  immediate answer. Only an explicit request may start a model turn.
+  that sending adds context for the next turn. Only an explicit request may start a model turn. See the [Ask Pi
+  investigation] for the remaining delivery checks.
 - Render the question, passage and reply in Pi. Show delivery status and how to check an uncertain send. Verify that
   retrying never duplicates feedback or redirects it after a branch change. Resolve an unusable session path before
   offering delivery and explain how to recover without losing text.
@@ -129,6 +316,8 @@ tabs that receive the same URL. A single-use credential would authorise whicheve
 tab’s code in Pi before sharing private state. In an isolated Linux desktop, Pi opened Chromium through `gio`. A second
 tab with the same URL could not read the saved draft. Reload required a new confirmation. Pasting the complete code left
 the editor disabled until the user pressed Enter.
+
+[Ask Pi investigation]: #ask-pi-investigation
 
 ### 17. Make permissions and maintenance understandable
 
@@ -197,7 +386,8 @@ browser handoff.
 
 - A chart lost its colours and SVG values when opened from Pi. Check the same publication through the current branch,
   **Follow** and the gallery. Keep supported drawings and styles consistent across all three. In the comments workflow,
-  check that hidden words stay out of a selection and **View original** keeps its target visible.
+  exclude structurally hidden words and let the reader verify the exact passage. **View original** opens the original
+  version and highlights the saved range.
 - After publication, the viewer offered the original page but no replies. Check the receiving session before sending and
   read the question and replies under **Earlier comments** on the new version.
 - A running notebook could lose permission to save after publication. Check the next save, keep the editor open and show
@@ -211,10 +401,9 @@ browser handoff.
 
 ### Delivery and verification
 
-Start with the version mismatch in milestone 14. In parallel, assign independent subagents the command picker, the
-private launch experiment and export examples. The main session coordinates interfaces, reviews changes and integrates
-small signed commits from separate worktrees with a shared pnpm store. Integrate independent fixes as soon as they are
-ready. Finish the recordings after the demonstrated workflows stabilise.
+For each outcome, assign independent work to subagents in separate worktrees with a shared pnpm store. The main session
+coordinates interfaces, reviews changes and integrates small signed commits. Finish each recording after the relevant
+workflow stabilises.
 
 Use the staged hook for each commit and the [project checks] for each complete feature. Run the affected workflows with
 disposable homes, Pi sessions, stores and browser profiles. Never use real credentials, the user's Keychain or their
