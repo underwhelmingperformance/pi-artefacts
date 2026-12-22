@@ -17,7 +17,9 @@ This document describes the target design. The [roadmap] tracks implementation. 
   drafts, including unpublished changes.
 - Review owns private drafts, annotations and placement. The original target is a document, element or text range in a
   specific version. A separate placement records the result for each subsequent version. Moving a marker never changes
-  the original evidence.
+  the original evidence. A quotation uses the browser's selection and the version's text offsets. The viewer rejects
+  ranges that include structurally hidden or unrendered words. The reader checks the exact text in the trusted editor.
+  Overlapping content and clipping do not change the range. Element picking still uses hit testing.
 - Feedback records exactly what the user chose to send and the destination at that moment. Only sent annotations appear
   in the conversation. Check delivery compares the selected batch with the live and saved session. A unique matching
   message under the original parent proves delivery even after the user chooses another child of that parent. Pi can

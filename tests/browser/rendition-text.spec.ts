@@ -93,25 +93,37 @@ for (const style of ["font-size:16px;line-height:1.1", "font-size:14px;line-heig
 	});
 }
 
-for (const [cover, expected] of [
-	["white", undefined],
-	["transparent", { start: 0, end: 23, exact: "Before secret after\nEnd" }],
+for (const [layout, source, selector, exact] of [
+	[
+		"an overlapping element",
+		'<main style="display:grid"><p style="grid-area:1/1">Original price £49</p><p style="grid-area:1/1;background:white">Current price £29</p></main>',
+		"p",
+		"Original price £49",
+	],
+	["clipped text", '<p style="width:3ch;overflow:hidden;white-space:nowrap">Price £50</p>', "p", "Price £50"],
+	[
+		"a visible descendant",
+		'<p style="visibility:collapse"><span style="visibility:visible">April</span></p>',
+		"span",
+		"April",
+	],
+	["a chart label", '<svg><text x="20" y="30">April</text><rect width="200" height="45"/></svg>', "text", "April"],
 ] as const) {
-	test(`a ${cover} overlay gives the same quotation before and after scrolling`, async ({ page }) => {
-		const text = await indexText(
-			page,
-			`<p>Before <svg width="200" height="45"><text x="20" y="30">secret</text><rect width="200" height="45" fill="${cover}"/></svg> after</p><div style="height:900px"></div><p>End</p>`,
-		);
+	test(`the quotation preserves the browser range across ${layout}`, async ({ page }) => {
+		const text = await indexText(page, source);
+		const quote = { start: 0, end: exact.length, exact };
 		expect(
-			await text.evaluate((index) => {
-				document.getSelection()!.selectAllChildren(document.body);
-				const before = index.selection();
-				window.scrollTo(0, document.documentElement.scrollHeight);
-				const top = window.scrollY;
-				const after = index.selection();
-				return { before, after, stayed: top > 0 && window.scrollY === top };
-			}),
-		).toStrictEqual({ before: expected, after: expected, stayed: true });
+			await text.evaluate(
+				(index, input) => {
+					const target = document.querySelector(input.selector)!;
+					const selection = document.getSelection()!;
+					selection.selectAllChildren(target);
+					const selected = index.selection();
+					return { selected, highlighted: index.reveal(input.quote), native: selection.toString() };
+				},
+				{ selector, quote },
+			),
+		).toStrictEqual({ selected: quote, highlighted: true, native: exact });
 	});
 }
 
@@ -136,24 +148,6 @@ for (const paint of ['fill="transparent"', 'opacity="0"', 'fill-opacity="0"']) {
 	});
 }
 
-for (const [border, expected] of [
-	["outline", { start: 0, end: 5, exact: "April" }],
-	["across label", undefined],
-] as const) {
-	test(`only the painted stroke blocks a chart label (${border})`, async ({ page }) => {
-		const drawing = `<svg width="360" height="120" viewBox="0 0 180 60"><g transform="translate(35 10)"><text x="10" y="24">April</text>
-			<rect width="100" height="${border === "outline" ? 40 : 19}" fill="transparent" stroke="red" stroke-width="4"/></g>
-		</svg>`;
-		const text = await indexText(page, drawing);
-		expect(
-			await text.evaluate((index) => {
-				document.getSelection()!.selectAllChildren(document.querySelector("text")!);
-				return { selected: index.selection(), revealed: index.reveal({ start: 0, end: 5, exact: "April" }) };
-			}),
-		).toStrictEqual({ selected: expected, revealed: expected !== undefined });
-	});
-}
-
 test("omitting an inline control leaves the whole draft paragraph hidden", async ({ page }) => {
 	const input = publishedPreviewFixture(
 		'<style>p.draft{display:none}</style><p class="draft">Draft <input>£49</p><p>Final £29</p>',
@@ -161,19 +155,6 @@ test("omitting an inline control leaves the whole draft paragraph hidden", async
 	const preview = await transformReviewRendition(input);
 	await page.setContent(preview.document.html);
 	await expect(page.locator("body")).toHaveText("Final £29", { useInnerText: true });
-});
-
-test("a quote cannot include an old price under its replacement", async ({ page }) => {
-	const text = await indexText(
-		page,
-		'<p>Before</p><div style="display:grid"><p style="grid-area:1/1">Old price £49</p><p style="grid-area:1/1;background:white">Current price £29</p></div><p>After</p>',
-	);
-	expect(
-		await text.evaluate((index) => {
-			document.getSelection()!.selectAllChildren(document.body);
-			return index.selection();
-		}),
-	).toBeUndefined();
 });
 
 test("a zero-size word between visible spans cannot be quoted", async ({ page }) => {
@@ -189,86 +170,6 @@ test("a zero-size word between visible spans cannot be quoted", async ({ page })
 	).toBeUndefined();
 });
 
-for (const [kind, drawing, quote] of [
-	[
-		"angled axis",
-		'<text x="10" y="90" transform="rotate(-30 10 90)">March 2025</text>',
-		{ start: 0, end: 10, exact: "March 2025" },
-	],
-	[
-		"partly covered",
-		'<text x="10" y="90" font-family="monospace" font-size="16">This costs £500 in the first year only.</text><rect x="110" y="65" height="35" width="50" fill="white"/>',
-		undefined,
-	],
-] as const) {
-	test(`a quote checks painted letters in ${kind} labels`, async ({ page }) => {
-		const text = await indexText(page, `<svg width="500" height="120">${drawing}</svg>`);
-		expect(
-			await text.evaluate((index) => {
-				document.getSelection()!.selectAllChildren(document.body);
-				return index.selection();
-			}),
-		).toStrictEqual(quote);
-	});
-}
-
-for (const [layout, panel] of [
-	["on the page", ""],
-	["in a scrolled panel", "div{overflow:auto}p{padding-block:240px}"],
-] as const) {
-	test(`a quote excludes a price covered in the middle of a line ${layout}`, async ({ page }) => {
-		const text = await indexText(
-			page,
-			`<style>main{display:grid;font:20px/1 monospace}div,span{grid-column:1;grid-row:1;height:120px}p{margin:0}span{margin-left:6ch;width:5ch;background:white}${panel}</style><main><div><p>Price £5000 including postage and packing</p></div><span>£100</span></main>`,
-		);
-		expect(
-			await text.evaluate((index) => {
-				const price = document.querySelector("p")!;
-				document.getSelection()!.selectAllChildren(price);
-				const exact = price.textContent;
-				return {
-					selected: index.selection(),
-					revealed: index.reveal({ start: 0, end: exact.length, exact }),
-					scroll: price.parentElement!.scrollTop,
-				};
-			}),
-		).toStrictEqual({ selected: undefined, revealed: false, scroll: 0 });
-	});
-}
-
-for (const [cover, start, source] of [
-	[
-		"a clip path",
-		0,
-		`<style>main{font:20px/1 monospace}p{margin:0;clip-path:url(#pair)}</style><main><p>Price £5000 including postage and packing</p></main><svg width="10" height="10"><defs><clipPath id="pair"><rect width="72" height="60"/><rect x="132" width="700" height="60"/></clipPath></defs></svg>`,
-	],
-	[
-		"a stroke outside its drawing",
-		0,
-		`<style>main{display:grid;font:20px/1 monospace}p,svg{grid-column:1;grid-row:1;margin:0}svg{margin-left:6ch;width:5ch;height:1px;overflow:visible}</style><main><p>Price £5000 including postage and packing</p><svg><rect width="60" height="1" fill="none" stroke="white" stroke-width="45"/></svg></main>`,
-	],
-	[
-		"a stroke outside a vertically unclipped drawing",
-		0,
-		`<style>main{display:grid;font:20px/1 monospace}p,svg{grid-column:1;grid-row:1;margin:0}svg{margin-top:-4px;margin-left:6ch;width:5ch;height:1px;overflow:clip visible}</style><main><p>Price £5000 including postage and packing</p><svg><rect width="60" height="1" fill="none" stroke="white" stroke-width="60"/></svg></main>`,
-	],
-] as const) {
-	test(`a quote excludes a price hidden by ${cover}`, async ({ page }) => {
-		const text = await indexText(page, source);
-		expect(
-			await text.evaluate((index, offset) => {
-				const price = document.querySelector("p")!;
-				document.getSelection()!.selectAllChildren(price);
-				const exact = price.textContent;
-				return {
-					selected: index.selection(),
-					revealed: index.reveal({ start: offset, end: offset + exact.length, exact }),
-				};
-			}, start),
-		).toStrictEqual({ selected: undefined, revealed: false });
-	});
-}
-
 test("a visible accent across markup can be quoted beside an unclipped drawing", async ({ page }) => {
 	const text = await indexText(page, '<p><b>e</b>\u0301clair</p><svg overflow="visible" width="10" height="10"></svg>');
 	const quote = { start: 0, end: 7, exact: "e\u0301clair" };
@@ -278,65 +179,6 @@ test("a visible accent across markup can be quoted beside an unclipped drawing",
 			return { selected: index.selection(), revealed: index.reveal(target) };
 		}, quote),
 	).toStrictEqual({ selected: quote, revealed: true });
-});
-
-for (const [gap, start, end, visible, exact, transform] of [
-	["between letters", 45, 53, true, "ABCDEF", "none"],
-	["over a letter", 32, 45, false, "ABCDEF", "none"],
-	["inside an expanded capital", 145, 155, true, "Straße", "uppercase"],
-] as const) {
-	test(`a gap in a clip path ${gap} accounts for letter spacing`, async ({ page }) => {
-		const text = await indexText(
-			page,
-			`<style>body{margin:0}p{font:20px/1.5 monospace;text-transform:${transform};letter-spacing:20px;margin:0;width:300px;clip-path:url(#gap)}</style><p>${exact}</p><svg width="0" height="0"><defs><clipPath id="gap"><rect width="${start}" height="50"/><rect x="${end}" width="500" height="50"/></clipPath></defs></svg>`,
-		);
-		const quote = { start: 0, end: exact.length, exact };
-		expect(
-			await text.evaluate((index, target) => {
-				document.getSelection()!.selectAllChildren(document.querySelector("p")!);
-				return { selected: index.selection(), revealed: index.reveal(target) };
-			}, quote),
-		).toStrictEqual({ selected: visible ? quote : undefined, revealed: visible });
-	});
-}
-
-test("a quote cannot include a letter clipped by the left edge of the page", async ({ page }) => {
-	const text = await indexText(
-		page,
-		`<style>body{margin:0}p{font:32px/1.5 Arial;margin:0 0 0 -6px}</style><main><p>iPhone</p></main>`,
-	);
-	expect(
-		await text.evaluate((index) => {
-			document.getSelection()!.selectAllChildren(document.querySelector("p")!);
-			return { selected: index.selection(), revealed: index.reveal({ start: 0, end: 6, exact: "iPhone" }) };
-		}),
-	).toStrictEqual({ selected: undefined, revealed: false });
-});
-
-test("letter spacing cannot expose a covered minus sign in a quotation", async ({ page }) => {
-	const text = await indexText(
-		page,
-		`<style>main{display:grid;font:20px/1 monospace}p,span{grid-area:1/1;margin:0}p{letter-spacing:20px}span{width:13px;background:white;margin-left:160px}</style><main><p>Cost -£100</p><span></span></main>`,
-	);
-	expect(
-		await text.evaluate((index) => {
-			document.getSelection()!.selectAllChildren(document.querySelector("p")!);
-			return { selected: index.selection(), revealed: index.reveal({ start: 0, end: 10, exact: "Cost -£100" }) };
-		}),
-	).toStrictEqual({ selected: undefined, revealed: false });
-});
-
-test("a child covering a parent’s text does not make the parent’s words quotable", async ({ page }) => {
-	const text = await indexText(
-		page,
-		'<style>.cover{display:grid;width:200px;line-height:20px}span{background:white;margin-top:-20px}</style><p>Before</p><p class="cover">Old price £49<span>Current price £29</span></p><p>After</p>',
-	);
-	expect(
-		await text.evaluate((index) => {
-			document.getSelection()!.selectAllChildren(document.body);
-			return index.selection();
-		}),
-	).toBeUndefined();
 });
 
 for (const layout of ["grid", "flex;flex-direction:column"]) {
@@ -423,25 +265,24 @@ for (const [kind, drawing] of [
 	});
 }
 
-test("a clip path keeps visible HTML quotable and excludes cropped words", async ({ page }) => {
-	const text = await indexText(
-		page,
-		'<svg width="0" height="0"><defs><clipPath id="box"><rect width="400" height="100"/></clipPath></defs></svg><div style="clip-path:url(#box);width:350px;height:250px"><p>Visible passage</p><p style="margin-top:150px">Hidden</p></div>',
-	);
-	expect(
-		await text.evaluate((index) =>
-			Array.from(document.querySelectorAll("p"), (element) => {
-				document.getSelection()!.selectAllChildren(element);
-				const quote = index.selection();
-				return quote && { quote, revealed: index.reveal(quote) };
+for (const [description, source] of [
+	["a collapsed row", '<table><tr style="visibility:collapse"><td style="visibility:visible">Gone</td></tr></table>'],
+	["a drawing collapsed to a line", '<svg><text y="25" transform="matrix(1 1 1 1 0 0)">Gone</text></svg>'],
+] as const) {
+	test(`a quote excludes text in ${description}`, async ({ page }) => {
+		const text = await indexText(page, source);
+		expect(
+			await text.evaluate((index) => {
+				document.getSelection()!.selectAllChildren(document.body);
+				return { selected: index.selection(), revealed: index.reveal({ start: 0, end: 4, exact: "Gone" }) };
 			}),
-		),
-	).toStrictEqual([{ quote: { start: 0, end: 15, exact: "Visible passage" }, revealed: true }, undefined]);
-});
+		).toStrictEqual({ selected: undefined, revealed: false });
+	});
+}
 
 test("selections cannot include hidden words and later selections keep their offsets", async ({ page }) => {
 	const hidden = [
-		'<span style="display:block;margin-left:-2000px">secret </span>',
+		'<span hidden style="display:inline">secret </span>',
 		"<span hidden>secret </span>",
 		'<span style="display:none">secret </span>',
 		'<span style="font-size:0">secret </span>',
@@ -452,14 +293,6 @@ test("selections cannot include hidden words and later selections keep their off
 		'<svg><text y="15" fill="none">secret </text></svg>',
 		'<svg><text y="15" fill-opacity="0">secret </text></svg>',
 		'<span style="opacity:0"><b>secret </b></span>',
-		'<span style="display:block;height:0;overflow:hidden">secret </span>',
-		'<span style="display:block;overflow:auto;height:40px"><span style="display:block;margin-top:-80px;height:20px">secret </span></span>',
-		'<span style="display:block;height:20px;line-height:18px;overflow:hidden"><span style="display:block;height:18px"></span>secret </span>',
-		'<span style="display:block;width:2ch;white-space:nowrap;overflow:hidden">secret </span>',
-		'<span style="display:block;width:0;overflow:hidden"><b>secret </b></span>',
-		'<span style="display:block;height:1em;overflow:clip"><span style="display:block;height:2em"></span>secret </span>',
-		'<span style="display:block;height:1em;line-height:1;width:2ch;word-break:break-all;overflow:hidden">secret </span>',
-		'<svg><defs><clipPath id="cut"><rect width="0" height="0"/></clipPath></defs><g clip-path="url(#cut)"><text y="16">secret </text></g></svg>',
 		"<svg><title>secret </title></svg>",
 		"<svg><desc>secret </desc></svg>",
 		"<svg><defs><text>secret </text></defs></svg>",

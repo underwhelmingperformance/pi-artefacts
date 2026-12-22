@@ -166,7 +166,9 @@ the viewer reports a problem with the session path, reopen the session using the
   cancels picking. If you switch modes or reload the preview frame before adding the comment, pick the element again.
   The editor keeps your text.
 - To quote a passage, choose **Select passage**, select text across one or more paragraphs and choose **Comment on
-  selection**. Check the quotation above the editor. You can switch to source without losing the quotation.
+  selection**. Check the exact quotation above the editor before saving. The browser can select text behind another
+  element or outside a clipped area. If the quotation differs from what you intended, select the passage again. You can
+  switch to source without losing the quotation.
 
 Choose **Add comment** to save the comment locally. Once the save succeeds, the editor closes and the viewer removes the
 draft. Choose **Review and send** to open the list if it’s closed. You decide which comments to share. **Close review**

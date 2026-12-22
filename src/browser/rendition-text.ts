@@ -115,169 +115,27 @@ export function paintedHit(horizontal: number, vertical: number) {
 		.find((element) => element.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
 }
 
-function elementBounds() {
-	const edges = new Set<number>();
-	const boxes: { element: Element; rect: DOMRect }[] = [];
-	let drawingOverflows = false;
-	for (const element of document.body.querySelectorAll("*")) {
-		// Strokes can extend beyond an unclipped SVG viewport.
-		if (element instanceof SVGSVGElement) {
-			const { overflowX, overflowY } = getComputedStyle(element);
-			drawingOverflows ||= overflowX === "visible" || overflowY === "visible";
-		}
-		for (const rect of element.getClientRects()) {
-			if (rect.width > 0 && rect.height > 0) {
-				edges.add(rect.left);
-				edges.add(rect.right);
-				boxes.push({ element, rect });
-			}
-		}
-	}
-	const sorted = [...edges].toSorted((first, second) => first - second);
-	return (fragment: Readonly<Pick<Range, "getBoundingClientRect" | "intersectsNode">>, clipped: boolean) => {
-		if (clipped || drawingOverflows) {
-			return sorted;
-		}
-		const box = fragment.getBoundingClientRect();
-		if (box.left < 0 || box.right > document.documentElement.clientWidth) {
-			return sorted;
-		}
-		const overlap = boxes.some(
-			({ element, rect }) =>
-				rect.top < box.bottom &&
-				box.top < rect.bottom &&
-				rect.left < box.right &&
-				box.left < rect.right &&
-				(rect.left > box.left || rect.right < box.right || !fragment.intersectsNode(element)),
-		);
-		return overlap ? sorted : [];
-	};
-}
-
-type Edges = ReturnType<typeof elementBounds>;
-type Clipping = "none" | "box" | "path";
-
-function textPoints(range: Readonly<Pick<Range, "cloneRange">>, bounds: Edges, clipping: Clipping) {
-	const fragment = range.cloneRange();
-	const { startContainer: node, startOffset, endOffset } = fragment;
-	const points = [];
-	const svg = node.parentElement instanceof SVGElement;
-	// A text transformation can expand a letter into multiple glyphs with a gap at the centre of the range.
-	const clippedText =
-		clipping === "path" && !svg && node.parentElement ? getComputedStyle(node.parentElement) : undefined;
-	if (node instanceof Text && (svg || clippedText?.textTransform === "none")) {
-		const letterSpacing = clippedText?.letterSpacing ?? "normal";
-		const spacing = letterSpacing === "normal" ? 0 : Number(letterSpacing.replace(/px$/u, ""));
-		const glyph = fragment.cloneRange();
-		let offset = startOffset;
-		for (const character of node.data.slice(startOffset, endOffset)) {
-			const start = offset;
-			offset += character.length;
-			if (!character.trim()) {
-				continue;
-			}
-			glyph.setStart(node, start);
-			glyph.setEnd(node, offset);
-			const box = glyph.getBoundingClientRect();
-			if (box.width <= 0 || box.height <= 0) {
-				if (!svg) {
-					continue;
-				}
-				return [];
-			}
-			// An HTML range includes the space after the letter.
-			const width = spacing > 0 && spacing < box.width ? box.width - spacing : box.width;
-			points.push({ column: box.left + width / 2, middle: box.top + box.height / 2 });
-		}
-		if (svg) {
-			return points;
-		}
-	}
-	const edges = bounds(fragment, clipping !== "none");
-	for (const line of fragment.getClientRects()) {
-		if (line.width <= 0 || line.height <= 0) {
-			continue;
-		}
-		const middle = line.top + line.height / 2;
-		const inset = Math.min(line.width / 2, line.height / 6);
-		points.push({ column: line.left + inset, middle }, { column: line.right - inset, middle });
-		// An overlapping element can cover just one word between its edges.
-		let { left } = line;
-		for (const edge of edges) {
-			if (edge >= line.right) {
-				break;
-			}
-			if (edge > left) {
-				points.push({ column: (left + edge) / 2, middle });
-				left = edge;
-			}
-		}
-		points.push({ column: (left + line.right) / 2, middle });
-	}
-	return points;
-}
-
-function visibleLines(range: Readonly<Pick<Range, "cloneRange">>, bounds: Edges) {
-	const node = range.cloneRange().startContainer;
-	let label = node.parentElement;
-	while (label && getComputedStyle(label).display === "contents") {
-		label = label.parentElement;
-	}
-	if (!(node instanceof Text) || !label) {
+function renderedText(node: Child) {
+	if (!visibleText(node)) {
 		return false;
 	}
-	let clipping: Clipping = "none";
-	const panels = [];
-	for (let parent: Element | null = label; parent; parent = parent.parentElement) {
-		const root = parent === document.documentElement;
-		const { overflowX, overflowY, clipPath } = getComputedStyle(parent);
-		if (clipPath !== "none") {
-			clipping = "path";
-		} else if (clipping === "none" && !root && (overflowX !== "visible" || overflowY !== "visible")) {
-			clipping = "box";
-		}
-		const across = (root || /auto|scroll/u.test(overflowX)) && parent.scrollWidth > parent.clientWidth;
-		const down = (root || /auto|scroll/u.test(overflowY)) && parent.scrollHeight > parent.clientHeight;
-		if (across || down) {
-			panels.push({ parent, root, across, down, left: parent.scrollLeft, top: parent.scrollTop });
+	if (node.parentElement instanceof SVGGraphicsElement) {
+		const matrix = node.parentElement.getScreenCTM();
+		if (!matrix || matrix.a * matrix.d === matrix.b * matrix.c) {
+			return false;
 		}
 	}
-	const points = textPoints(range, bounds, clipping);
-	if (points.length === 0) {
-		return false;
-	}
-	try {
-		for (const { column, middle } of points) {
-			let horizontal = column;
-			let vertical = middle;
-			for (const { parent, root, across, down, left, top } of panels) {
-				const panel = parent.getBoundingClientRect();
-				const xOrigin = root ? 0 : panel.left + parent.clientLeft;
-				const yOrigin = root ? 0 : panel.top + parent.clientTop;
-				const { clientWidth, clientHeight } = parent;
-				const localX = horizontal - xOrigin + left - parent.scrollLeft;
-				const localY = vertical - yOrigin + top - parent.scrollTop;
-				const deltaX = across && (localX < 0 || localX >= clientWidth) ? localX - clientWidth / 2 : 0;
-				const deltaY = down && (localY < 0 || localY >= clientHeight) ? localY - clientHeight / 2 : 0;
-				if (deltaX !== 0 || deltaY !== 0) {
-					parent.scrollBy({ left: deltaX, top: deltaY, behavior: "instant" });
-				}
-				horizontal += left - parent.scrollLeft;
-				vertical += top - parent.scrollTop;
-			}
-			const hit = paintedHit(horizontal, vertical);
-			if (hit !== label) {
-				return false;
-			}
-		}
-		return true;
-	} finally {
-		for (const { parent, left, top } of panels) {
-			if (parent.scrollLeft !== left || parent.scrollTop !== top) {
-				parent.scrollTo({ left, top, behavior: "instant" });
-			}
+	for (let parent = node.parentElement; parent instanceof Element; parent = parent.parentElement) {
+		const { visibility, display } = getComputedStyle(parent);
+		if (
+			parent.hasAttribute("hidden") ||
+			(visibility === "collapse" &&
+				/^(?:table-row|table-row-group|table-header-group|table-footer-group)$/u.test(display))
+		) {
+			return false;
 		}
 	}
+	return true;
 }
 
 function focusQuote(
@@ -334,7 +192,6 @@ export class RenditionText {
 
 	#rendered(selection: QuoteRange): boolean {
 		const fragment = new Range();
-		const bounds = elementBounds();
 		for (const { node, start, end } of this.#runs) {
 			if (start >= selection.end || end <= selection.start) {
 				continue;
@@ -344,12 +201,12 @@ export class RenditionText {
 			if (node.data.slice(from, to).trim() === "") {
 				continue;
 			}
-			if (!visibleText(node)) {
+			if (!renderedText(node)) {
 				return false;
 			}
 			fragment.setStart(node, from);
 			fragment.setEnd(node, to);
-			if (!visibleLines(fragment, bounds)) {
+			if (![...fragment.getClientRects()].some(({ width, height }) => width > 0 && height > 0)) {
 				return false;
 			}
 		}
