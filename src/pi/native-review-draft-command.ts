@@ -19,11 +19,16 @@ import type {
 	ConfirmViewerReviewPairing,
 	ViewerReviewPairingResult,
 } from "../server/private-review-pairing.ts";
+import { completeReview } from "./artefact-command-help.ts";
 import { choosePublication } from "./artefact-viewer-command.ts";
 import type { PiAuthoringRuntime } from "./authoring-runtime.ts";
 import type { ExactReviewSession } from "./exact-review-session.ts";
 import { canSelectPointDirectly, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import { PiSavedPointError } from "./saved-point.ts";
+
+class PrivateReviewCommandError extends Error {
+	override readonly name = "PrivateReviewCommandError";
+}
 
 interface PrivateReviewCommand {
 	readonly columns: () => number;
@@ -383,8 +388,13 @@ async function runPrivateReview(
 	args: string,
 	dependencies: PrivateReviewCommand,
 ): Promise<void> {
-	if (ctx.mode !== "tui" || !ctx.hasUI || ctx.signal?.aborted === true) {
+	if (ctx.signal?.aborted === true) {
 		return;
+	}
+	if (ctx.mode !== "tui" || !ctx.hasUI) {
+		throw new PrivateReviewCommandError(
+			"Open the Pi terminal and run /artefacts-review to pair the separate browser form.",
+		);
 	}
 	const { ui } = ctx;
 	if (!ctx.isIdle()) {
@@ -463,7 +473,8 @@ export function registerNativeReviewDraftCommand(
 ): void {
 	let running = false;
 	pi.registerCommand("artefacts-review", {
-		description: "Choose a publication for private review with /artefacts-review [discard|annotate]",
+		description: "Edit a private draft in a separate browser form without scripts",
+		getArgumentCompletions: completeReview,
 		handler: async (args, ctx) => {
 			if (running) {
 				return;

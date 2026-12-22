@@ -848,31 +848,81 @@ describe("native Pi authoring", () => {
 				"Help",
 			],
 		};
-		const [, help] = notices;
-		expect(help?.message).toMatch(
-			/\/artefacts open[\s\S]*\/artefacts list[\s\S]*\/clone[\s\S]*private[\s\S]*permissions/u,
-		);
-		expect(help?.message.split("\n").slice(0, 4)).toStrictEqual([
-			"Use /artefacts to reopen recent work or search this workspace.",
-			"/artefacts open · Open recent work or search this workspace with literal text",
-			"/artefacts list · Browse history in this session",
-			"/artefacts gallery · Browse this session in your browser",
-		]);
-		expect(help?.message).toContain("/artefacts open {example} searches for the literal text {example}.");
-		expect(help?.message).toContain(
-			"Search results offer review when this branch selects the same version. The browser library opens versions read-only.",
-		);
+		const help = {
+			title:
+				"Artefact help · Choose a task for instructions and examples\nPgUp/PgDn scroll the conversation in fullscreen mode.",
+			options: [
+				"Open or search for an artefact · /artefacts",
+				"Browse versions and the library · /artefacts list",
+				"Comment or use the separate form · /artefacts-review",
+				"Manage local documents and access · /artefacts data",
+				"Check storage and remove temporary files · /artefacts usage",
+				"Switch branches or copy work · /clone",
+			],
+		};
 		expect({ prompts, notices, messages }).toStrictEqual({
-			prompts: [prompt, prompt],
+			prompts: [prompt, prompt, help, help],
 			notices: [
 				{
 					message: `Artefact storage (default)\n${join(host.directory, "agent/artefacts")}\nChange with /artefacts config storageRoot <absolute path>.`,
 					type: "info",
 				},
-				{ message: help?.message, type: "info" },
-				{ message: help?.message, type: "info" },
-				{ message: "Unknown action. Use /artefacts to find work or /artefacts help for commands.", type: "error" },
+				{ message: "Unknown action. Try /artefacts open or /artefacts help.", type: "error" },
 			],
+			messages: [],
+		});
+		unsubscribe();
+	});
+
+	it.each([
+		{ topic: "open", example: /open solar corona[\s\S]*open \{example\} searches for the literal text \{example\}/u },
+		{ topic: "list", example: /opens saved versions read-only[\s\S]*gallery workspace/u },
+		{ topic: "data", example: /data-grant lets you grant or revoke agent read access/u },
+		{ topic: "usage", example: /usage workspace[\s\S]*cleanup publications/u },
+		{ topic: "clone", example: /Save private comments[\s\S]*revoke viewer URLs and data permissions[\s\S]*\/clone/u },
+	])("shows instructions for $topic directly from its help command", async ({ topic, example }) => {
+		const { host, ui, unsubscribe } = await fixture();
+		const { session } = host.runtime;
+		const pages: string[] = [];
+		await observeTui(session, ui, (title) => {
+			pages.push(title);
+			return Promise.resolve("Close help");
+		});
+		await session.prompt(`/artefacts help ${topic}`);
+		expect(pages).toStrictEqual([expect.stringMatching(example)]);
+		unsubscribe();
+	});
+
+	it("explains private review and returns to the tasks without adding a message to Pi", async () => {
+		const { host, ui, unsubscribe, messages } = await fixture();
+		const { session } = host.runtime;
+		const task = "Comment or use the separate form · /artefacts-review";
+		const choices = [task, "Back to tasks"];
+		const prompts: { title: string; options: string[] }[] = [];
+		const notices = await observeTui(session, ui, (title, options) => {
+			prompts.push({ title, options });
+			return Promise.resolve(choices.shift());
+		});
+		await session.prompt("/artefacts help");
+		await session.prompt("/artefacts help review");
+		const [menu] = prompts;
+		assert.ok(menu);
+		expect(menu.options).toContain(task);
+		const detail = {
+			title: [
+				task,
+				"Use /artefacts to open a version that allows comments on this branch.",
+				"To pair the script-free form, type the code from your browser in Pi.",
+				"/artefacts-review edits a private draft.",
+				"/artefacts-review discard asks before discarding a private draft.",
+				"/artefacts-review annotate adds a private comment on the whole page.",
+				"Only Send in the viewer shares comments. Then ask Pi to reply or revise.",
+			].join("\n"),
+			options: ["Back to tasks", "Close help"],
+		};
+		expect({ prompts, notices, messages }).toStrictEqual({
+			prompts: [menu, detail, menu, detail],
+			notices: [],
 			messages: [],
 		});
 		unsubscribe();
@@ -889,6 +939,7 @@ describe("native Pi authoring", () => {
 			scopes: await complete("gallery w"),
 			usage: await complete("usage w"),
 			options: await complete("config s"),
+			help: await complete("help re"),
 			unknown: await complete("open w"),
 		}).toStrictEqual({
 			description: "Find and open local artefacts",
@@ -904,6 +955,7 @@ describe("native Pi authoring", () => {
 					description: "Set the storage directory for the next reload",
 				},
 			],
+			help: [{ value: "help review", label: "help review", description: "Comment or use the separate form" }],
 			unknown: [],
 		});
 		unsubscribe();
@@ -934,10 +986,14 @@ describe("native Pi authoring", () => {
 		await session.prompt("/artefacts help");
 		const example = '/artefacts list {"scope":"workspace","query":"solar corona"}';
 		const message = [
-			"The interactive picker and browser commands require the Pi terminal.",
+			"The picker, browser, cleanup, data and /artefacts-review commands require the Pi terminal.",
 			"/artefacts list · List artefacts in this session",
 			`${example} · Search this workspace`,
+			"If value.nextCursor is present, keep the same scope and query.",
+			'Replace "<cursor>" including its quotes with JSON.stringify(value.nextCursor).',
+			'/artefacts list {"scope":"workspace","query":"solar corona","cursor":"<cursor>"}',
 			"/artefacts usage · Show artefact storage usage",
+			'/artefacts usage {"scope":"workspace"} · Show usage for this workspace',
 			"/artefacts config · Check the storage directory",
 			"/artefacts config storageRoot <absolute path> · Set the storage directory for the next reload",
 		].join("\n");

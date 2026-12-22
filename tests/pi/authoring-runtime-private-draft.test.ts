@@ -56,18 +56,21 @@ async function host(options: Parameters<typeof authoringRuntimeFixture>[0] = {})
 }
 
 interface NativeDraftHostOptions extends Pick<NativePiAuthoringOptions, "storeOptions"> {
+	readonly mode?: "print" | "json" | "rpc";
 	readonly presentPrivateReviewForm?: PrivateReviewFormPresenter;
 	readonly pointIo?: PiSavedPointIo;
 	readonly beforeShutdown?: () => Promise<void>;
 }
 
 async function nativeHost({
+	mode = "print",
 	pointIo = nodePiSavedPointIo,
 	beforeShutdown,
 	presentPrivateReviewForm,
 	...options
 }: NativeDraftHostOptions = {}) {
 	const fixture = await host({
+		mode,
 		register: (pi, _lifecycle, paths) => {
 			if (beforeShutdown !== undefined) {
 				pi.on("session_shutdown", beforeShutdown);
@@ -1095,6 +1098,34 @@ describe("exact-point private draft runtime", () => {
 			}
 		},
 	);
+
+	it.each(["print", "json", "rpc"] as const)(
+		"explains the separate form’s terminal requirement in %s",
+		async (mode) => {
+			const present = vi.fn<PrivateReviewFormPresenter>();
+			const { fixture, session } = await nativeHost({ mode, presentPrivateReviewForm: present });
+			await session.prompt("/artefacts-review");
+			expect({ errors: fixture.errors, forms: present.mock.calls }).toStrictEqual({
+				errors: [
+					{
+						extensionPath: "command:artefacts-review",
+						event: "command",
+						error: "Open the Pi terminal and run /artefacts-review to pair the separate browser form.",
+					},
+				],
+				forms: [],
+			});
+		},
+	);
+
+	it("completes separate review actions through Pi", async () => {
+		const { session } = await nativeHost({ presentPrivateReviewForm: vi.fn<PrivateReviewFormPresenter>() });
+		const command = session.extensionRunner.getCommand("artefacts-review");
+		assert.ok(command?.getArgumentCompletions);
+		await expect(Promise.resolve(command.getArgumentCompletions("an"))).resolves.toStrictEqual([
+			{ value: "annotate", label: "annotate", description: "Add a private comment on the whole page" },
+		]);
+	});
 
 	it.each([
 		{ command: "/artefacts-review", initial: "edit", heading: "Choose an artefact to edit a private draft" },

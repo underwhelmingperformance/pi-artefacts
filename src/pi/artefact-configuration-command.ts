@@ -25,7 +25,7 @@ import { AppDataRemovalBusyError, AppDataRemovalUncertainError } from "../storag
 import { errorCause } from "../storage/errors.ts";
 import { catalogueCommand } from "./artefact-catalogue-command.ts";
 import type { CatalogueClient, CatalogueResult } from "./artefact-catalogue-command.ts";
-import { commandHelp, completeArtefacts } from "./artefact-command-help.ts";
+import { commandHelp, completeArtefacts, showHelp } from "./artefact-command-help.ts";
 import { galleryCommand } from "./artefact-gallery-command.ts";
 import type { GalleryCommandClient } from "./artefact-gallery-command.ts";
 import { boundedTitle, confirmationLabel, displayTitle, publicationLabel } from "./artefact-title.ts";
@@ -652,7 +652,12 @@ export function registerArtefactConfigurationCommand(
 		getArgumentCompletions: completeArtefacts,
 		handler: async (args: string, ctx: ReadonlyDeep<ExtensionCommandContext>): Promise<void> => {
 			const text = args.trim();
-			const help = commandHelp(text, ctx.mode === "tui" && ctx.hasUI);
+			const interactive = ctx.mode === "tui" && ctx.hasUI;
+			if (interactive && (text === "help" || text.startsWith("help "))) {
+				await showHelp(text.slice(4).trim(), ctx);
+				return;
+			}
+			const help = commandHelp(text, interactive);
 			if (help !== undefined) {
 				const { message, ok } = help;
 				if (ctx.mode === "print" || (ctx.mode === "tui" && !ctx.hasUI)) {
