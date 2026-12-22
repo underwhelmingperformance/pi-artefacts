@@ -14,6 +14,20 @@ six demonstrations. The following five outcomes determine the order of delivery.
 baseline. The review combined observations in Pi and Chromium with source inspection of machine modes and less common
 commands. A scripted model provided responses. The walkthroughs below still need an independent reader.
 
+### The conversation to demonstrate
+
+Ask Pi for an explanation of a solar eclipse. Point at the illustration and ask why the corona disappears outside
+totality. Keep a second note private. Read Pi’s answer beside the question, ask for a change and inspect the new
+illustration alongside the original. Return to the same conversation and ask a follow-up without describing the target
+again. Reopen both versions later and find the original question and reply. At every step the reader should know which
+version Pi will edit and which words Pi has received.
+
+This uninterrupted conversation is the main acceptance test. Exercise each part with real Pi and an isolated browser.
+Record a short demonstration at the end of each outcome and review the recording and screenshots. Note any lost context,
+unnecessary steps, awkward wording, hard-to-find controls and visual problems. Identify scripted responses and
+distinguish an automated run from a new reader’s experience. Repeat each journey with a new reader without the guide.
+Record requests for help and incorrect predictions.
+
 | Order | Outcome                                                  | Status                                                | Walkthrough                                                                                                         |
 | ----- | -------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | 1     | I can reliably find and reopen my work.                  | Access labels, draft origins and reader check pending | Find an older version among duplicate titles and a large publication. Say which version Pi would edit.              |
@@ -24,12 +38,16 @@ commands. A scripted model provided responses. The walkthroughs below still need
 
 Use each numbered item below to track the corresponding finding. Mark an item complete only with the change and
 verification evidence beside it. Keep partial work open. The quotation correction completes work already in progress.
-Deliver new features in the order above. At the end of each outcome run its walkthrough in an isolated Pi session and
-browser. Record unexpected window switches, lost context, requests for help and incorrect predictions. Repeat without
-the guide with a new reader. Distinguish automated checks from user observations. Finish with another independent review
-of the complete experience, commands, tool output and recordings.
+Deliver new features in the order above. Keep deferred findings open with the reason and a way to check them. Before
+adding a new rule, describe the failure that a reader would see and decide whether the journey requires the rule. If
+successive reviews find variants of the same problem, reconsider the interaction. Check both correctness and
+proportionality. Finish with a fresh independent review against the original brief, including installation, everyday
+tasks, exceptional situations, commands, tool output, the demonstrations and the uninterrupted conversation.
 
 ### 1. Find and reopen
+
+I find the explanation among similar titles, know whether I can comment, inspect an older version and come back. Opening
+a result keeps my place in the library and never changes the version Pi will edit.
 
 - [x] **1.1 Search.** A large or complex page must not block title and description search for other items. Retain the
       query and scope in Pi and the browser. Identify what the search covers. Never present a partial search as complete
@@ -77,6 +95,9 @@ test checked the stored selection. A reader still needs to tell us which version
 
 ### 2. Understand and use
 
+I open the explanation and try moving the Moon. I know what runs, which version I am using and what I can save. When a
+page needs scripts, the preview explains how to use it and what the static copy will contain.
+
 - [ ] **2.1 Reading.** Keep the title, version and relation to this conversation visible. Separate Preview and Source
       from actions such as Run and Comment. Group files, history and export. Keep the essential next action in Pi
       without requiring the footer. Check a long title, dense report and similar versions in both themes.
@@ -99,6 +120,9 @@ test checked the stored selection. A reader still needs to tell us which version
 
 ### 3. Point and ask
 
+I point at the corona and ask Pi to explain it. I check the target, question and destination once. Only the comments
+that I select leave my private notes. I can tell whether Pi received the question and whether it has answered.
+
 - [x] **3.1 Quotations.** Use the native selection. Exclude structurally hidden and non-rendered text. Show the exact
       quotation above the trusted editor so the reader can check it before saving. Reject selections that span hidden
       words. Ask the reader to choose when several passages match. Keep version, range, grapheme and content checks.
@@ -114,7 +138,7 @@ test checked the stored selection. A reader still needs to tell us which version
       before the turn. Never resend comments or start another turn on retry or delivery checks. Exercise busy, changed
       and interrupted sessions with the installed SDK. Have the scripted model call the `artefact` tool with
       `action: "answer"` for the selected comment on a real turn and show what happens if no answer starts. The
-      investigation below describes the remaining decision.
+      investigation below describes the proposed interaction.
 - [ ] **3.4 Compose.** Show pairing alone before the editor, then keep the quotation or element description beside the
       draft. At 390 × 844 switch between document and draft without losing position, text or focus. Avoid changing the
       document width while commenting. Preserve drafts across interruptions.
@@ -126,33 +150,41 @@ test checked the stored selection. A reader still needs to tell us which version
 
 #### Ask Pi investigation
 
-**Decision so far.** Keep context-only delivery. A verified delivery receipt alone cannot authorise a new turn. Do not
-ship **Ask Pi** until the receiving conversation can start the request on the intended branch.
+**Use a direct browser request.** The reader confirms the selected comments and recipient once. Keep sending context
+without requesting a reply as a separate choice. If Pi cannot start, explain whether it already received the comments. A
+retry or delivery check must never start a second turn. An answer appears when Pi records a reply to the comment. A
+request can end without an answer.
 
-An isolated experiment with Pi 1.10.0 used the installed SDK, the extension’s feedback delivery code and a scripted
-model.
+**Evidence from Pi 1.10.0.** An isolated experiment paused an asynchronous `agent_settled` handler while Pi reported
+itself idle. After delivery, a separate `triggerTurn: true` message ran on a sibling branch if the user navigated before
+the handler finished. A plain `sendUserMessage` had the same problem. Aborting in `before_agent_start` was too late to
+keep the request out of the transcript.
 
-1. Pause an asynchronous `agent_settled` handler. Pi reports that it is idle with no pending messages.
-2. Send just the chosen comment. Reopen the session file and verify the receipt at the current point.
-3. Request a reply with a separate message using `triggerTurn: true`. Switch to a sibling branch before releasing the
-   handler.
-4. Pi records the request on the sibling branch and starts the model there. The comment stays on the intended branch.
-   Aborting in `before_agent_start` still allows Pi to record the request.
+Two prototypes used the installed SDK and a scripted model. An `input` handler could reject stale requests, but other
+extensions can transform the text before that handler runs. The preferred prototype used Pi's extension command dispatch
+through `sendUserMessage` with `expandPromptTemplates: true`. The command contained no feedback. Pi dispatched it before
+input transformations. When Pi deferred the command, the extension checked the destination at dispatch. It consumed a
+one-use request, rechecked the saved point immediately after the feedback, and started the turn without an intervening
+await. Only fresh, confirmed delivery after an explicit request may create that permission. `deliverFeedback` can report
+`sent` on replay too.
 
-The same branch switch affected `sendUserMessage`. Pi consumed a queued `nextTurn` message even though
-`hasPendingMessages()` returned false. Automatic compaction also changed the active point before the run began. These
-tests used a scripted model and did not contact a provider.
+In the experiment the model called the real `artefact` tool with `action: "answer"`. The reply was readable against the
+selected comment. The second private note never entered model input. A stale branch, cancellation before dispatch and a
+changed session point prevented startup. Duplicate dispatch started one turn. The test also covered compaction, busy Pi
+and ordinary navigation during startup. A `nextTurn` message from another extension can join the turn even when
+`hasPendingMessages()` is false. Treat this as normal Pi conversation context. Promise that the extension shares only
+the selected notes. No experiment contacted a provider. These results precede browser integration.
 
-The next experiment must bind the request to the exact conversation point immediately after delivery. Refer to the newly
-delivered batch without copying any comment text. Check a sibling branch, a selection changed away and back, a queued
-message, compaction and cancellation during preparation. Test replay separately. An existing delivery receipt and a
-fresh delivery can both report `sent` from `deliverFeedback`.
-
-If the SDK cannot guarantee the destination, offer a deliberate action in the receiving Pi conversation. The reader
-should be able to confirm a prepared request without writing another prompt. Distinguish failure to request a turn from
-failure to deliver comments. Never infer an answer from the return of an SDK call.
+**Separate upstream proposal.** An optional guard on a turn request could let Pi check the expected session and leaf
+after any deferral, at the same point where Pi reserves the turn. Return a result such as started, busy or destination
+changed. This would remove the command workaround and give the viewer a definite refusal. Keep delivery and duplicate
+protection in the extension. Do not wait for upstream work. If command dispatch is unavailable, offer a prepared request
+for confirmation in the receiving conversation.
 
 ### 4. Compare
+
+I ask for a clearer illustration, inspect the revision without losing the original, and continue from the same question.
+Both versions remain available. If the target could be in two places, I choose which one.
 
 - [ ] **4.1 Versions.** Give the original viewer a stable History action. Explain what Follow follows. Offer one clear
       choice between opening the changed version in another tab and staying on the current version. Include the change
@@ -166,6 +198,9 @@ failure to deliver comments. Never infer an answer from the return of an SDK cal
       the new picker in `bed69c5c`. They do not demonstrate the question and answer workflow.
 
 ### 5. Privacy, storage and deletion
+
+I save an observation, decide whether Pi can read it, export it and remove it. Before I agree to any of these actions, I
+can tell what changes, who gets access and what remains afterwards.
 
 - [ ] **5.1 Separate forms.** Explain script-free use, conversation and expiry. After pairing, identify the
       conversation, title and version on all three forms. Use the viewer’s terms for private comments. Show the target
