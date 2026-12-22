@@ -546,12 +546,17 @@ describe("native catalogue command in released Pi", () => {
 			},
 		]);
 		const dialog = {
-			title: "Artefacts · This session",
+			title:
+				"Library · Created in this session\nSee branch selections in /artefacts\nChoose a draft to see how to resume.",
 			options: ["1. Unpublished · unpublished", "Search", "Change scope", "Refresh", "Close"],
 		};
 		expect(selections).toStrictEqual([
 			dialog,
-			{ title: "Details · PgUp/PgDn to scroll", options: ["Back", "Close"] },
+			{
+				title:
+					"Details · PgUp/PgDn to scroll\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.",
+				options: ["Back", "Close"],
+			},
 			dialog,
 		]);
 		expect({
@@ -685,7 +690,10 @@ describe("native catalogue command in released Pi", () => {
 				branch: value.host.runtime.session.sessionManager.getBranch(),
 				errors: value.host.errors,
 			}).toStrictEqual({
-				titles: ["Artefacts · This session", "Details · PgUp/PgDn to scroll"],
+				titles: [
+					"Library · Created in this session\nSee branch selections in /artefacts\nChoose a draft to see how to resume.",
+					"Details · PgUp/PgDn to scroll\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.",
+				],
 				notifications: 1,
 				aborted: [true],
 				results: [],

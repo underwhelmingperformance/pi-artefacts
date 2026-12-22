@@ -10,6 +10,7 @@ import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service
 import { ViewerCloseError } from "../service/static-previews.ts";
 import type { OpenViewer } from "../service/static-previews.ts";
 import type { CatalogueReview } from "./artefact-catalogue-command.ts";
+import { libraryScope } from "./artefact-gallery-command.ts";
 import { boundedTitle, previewTitle, publicationDisplay } from "./artefact-title.ts";
 import type { AuthoringClient, PiAuthoringRuntime } from "./authoring-runtime.ts";
 import { nativeReviewCommands } from "./private-review-commands.ts";
@@ -25,7 +26,9 @@ class ViewerCommandError extends Error {
 
 function viewerLabel({ target, openedAt }: OpenViewer, index: number): string {
 	const description =
-		typeof target === "string" ? `Gallery (${target})` : `${previewTitle(target.title)} · v${target.version}`;
+		typeof target === "string"
+			? `Library (${libraryScope(target)})`
+			: `${previewTitle(target.title)} · v${target.version}`;
 	const opened = openedAt.slice(0, 19).replace("T", " ");
 	return `${index + 1}. ${description} · opened ${opened} UTC`;
 }

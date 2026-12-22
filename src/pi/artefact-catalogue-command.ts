@@ -2,7 +2,7 @@ import { isAbsolute } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import type { ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
 import { InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
@@ -11,10 +11,12 @@ import { firstGalleryPage } from "../service/gallery-reads.ts";
 import type { GalleryEntry, GalleryQuery, GalleryPage } from "../service/gallery-reads.ts";
 import type { CatalogueResults } from "../storage/artefact-catalogue.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
-import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
+import { HeadTextLimitError, normaliseCatalogueText } from "../storage/catalogue-head-text.ts";
 import { errorCause, LockCancelledError } from "../storage/errors.ts";
 import { VersionCursorError } from "../storage/version-pages.ts";
 import type { VersionHistory } from "../storage/version-pages.ts";
+import { hidePrivateLinks, terminalDetail } from "./artefact-terminal-text.ts";
+import { boundedTitle } from "./artefact-title.ts";
 import { validateArtefactToolOutput, validateGalleryPage } from "./artefact-tool-schema.ts";
 import type { AuthoringClient } from "./authoring-runtime.ts";
 
@@ -34,6 +36,8 @@ type CatalogueUi = Pick<ExtensionUIContext, "select" | "input" | "notify">;
 type Selection = Pick<GalleryQuery, "scope" | "query" | "search" | "cursor">;
 
 const selectorPadding = 4;
+const passagePadding = visibleWidth(" · “”");
+const minimumPassage = 6;
 const scopes: Readonly<Record<Scope, string>> = {
 	session: "This session",
 	workspace: "This workspace",
@@ -132,10 +136,7 @@ function checkOrigin(client: CatalogueClient): void {
 }
 
 function terminalText(value: string): string {
-	return Array.from(value, (character) => {
-		const code = character.codePointAt(0) ?? 0;
-		return code < 32 || (code >= 127 && code <= 159) ? `\\u${code.toString(16).padStart(4, "0")}` : character;
-	}).join("");
+	return terminalDetail(hidePrivateLinks(value));
 }
 
 function clip(text: string, cells: number): string {
@@ -151,19 +152,61 @@ function publishedTime(createdAt: string, precise = false): string {
 	return `${stamp.replace("T", " ")} UTC`;
 }
 
+function passageText(text: string, query: string, cells: number): string {
+	const width = visibleWidth(text);
+	if (width <= cells) {
+		return text;
+	}
+	const term = terminalText(normaliseCatalogueText(query));
+	const folded = text.toLowerCase();
+	const match = folded.indexOf(term);
+	if (match <= 0) {
+		return clip(text, cells);
+	}
+	const before = visibleWidth(folded.slice(0, match));
+	const context = Math.max(0, Math.floor((cells - visibleWidth(term) - 2) / 2));
+	const start = Math.min(before - context, width - cells + 1);
+	return start <= 0 ? clip(text, cells) : clip(`…${sliceByColumn(text, start, width, true)}`, cells);
+}
+
 function rowLabel(
 	cells: number,
 	prefix: string,
 	title: string,
 	status: string,
 	publishedAt?: string,
-	precise = false,
+	result?: {
+		readonly query: string;
+		readonly passage: string | undefined;
+		readonly precise: boolean;
+	},
 ): string {
 	const available = cells - visibleWidth(prefix + status);
-	const stamp = publishedAt === undefined ? "" : ` · ${publishedTime(publishedAt, precise)}`;
+	const stamp = publishedAt === undefined ? "" : ` · ${publishedTime(publishedAt)}`;
 	const date = publishedAt === undefined ? "" : ` · ${publishedAt.slice(0, 10)}`;
-	const time = [stamp, date, ""].find((value) => visibleWidth(value) <= available / 2) ?? "";
-	return prefix + clip(titleText(title), available - visibleWidth(time)) + status + time;
+	const times = result?.passage !== undefined && !result.precise ? [date] : [stamp, date];
+	if (result?.precise === true && publishedAt !== undefined) {
+		times.unshift(` · ${publishedTime(publishedAt, true)}`);
+	}
+	const name = titleText(title);
+	const passage = result?.passage === undefined ? undefined : terminalText(result.passage);
+	const minimum =
+		passage === undefined
+			? 0
+			: Math.min(visibleWidth(name), passagePadding + minimumPassage) +
+				passagePadding +
+				Math.min(visibleWidth(passage), minimumPassage);
+	const reserved = result?.precise === true ? 0 : minimum;
+	const timeBudget = Math.min(available / 2, available - reserved);
+	const time = times.find((value) => visibleWidth(value) <= timeBudget) ?? "";
+	const space = available - visibleWidth(time);
+	if (passage === undefined || result === undefined || space < minimum) {
+		return prefix + clip(name, space) + status + time;
+	}
+	const reserve = Math.min(24, Math.floor(space / 2), visibleWidth(passage) + passagePadding);
+	const label = boundedTitle(name, space - reserve);
+	const excerpt = passageText(passage, result.query, space - visibleWidth(label) - passagePadding);
+	return `${prefix}${label}${status}${time} · “${excerpt}”`;
 }
 
 function summaryText(item: GalleryEntry, scope: Scope): string {
@@ -349,7 +392,11 @@ async function browseArtefactDetail(
 ): Promise<DetailExit> {
 	checkOrigin(client);
 	ui.notify(summaryText(item, selection.scope), "info");
-	const action = await detailAction(client, ui, "Details · PgUp/PgDn to scroll", item.head, item.head !== undefined);
+	const title = "Details · PgUp/PgDn to scroll";
+	const heading = item.head
+		? title
+		: `${title}\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.`;
+	const action = await detailAction(client, ui, heading, item.head, item.head !== undefined);
 	if (action !== "Version history" || item.head === undefined) {
 		return action === "Back" ? "Back" : "Close";
 	}
@@ -395,6 +442,45 @@ async function browse(
 	}
 }
 
+function resultHint(client: CatalogueClient, page: CatalogueResults, searching: boolean, cells: number): string {
+	if (page.items.length === 0) {
+		return searching ? "No matches. Try another search." : "No artefacts yet.";
+	}
+	if (!page.items.some((item) => item.head !== undefined)) {
+		return "Choose a draft to see how to resume.";
+	}
+	if (!client.openVersion) {
+		return "Published · Version history";
+	}
+	if (!client.prepareReview) {
+		return "Published · Open read-only · History";
+	}
+	const actions = "Open read-only or see history. Comments require selection on this branch.";
+	return visibleWidth(actions) <= cells ? actions : "Open · History · Check review access";
+}
+
+function resultLabels(items: readonly GalleryEntry[], cells: number, query: string) {
+	const rows = items.map((item, index) => {
+		const prefix = `${index + 1}. `;
+		const width = cells - visibleWidth(prefix);
+		const status = item.head ? ` · v${item.head.version}` : " · unpublished";
+		const precise = items.some(
+			(other) =>
+				other.title === item.title &&
+				other.head?.version === item.head?.version &&
+				other.publishedAt !== item.publishedAt &&
+				other.publishedAt?.slice(0, 10) === item.publishedAt?.slice(0, 10),
+		);
+		const format = (passage?: string) =>
+			rowLabel(width, "", item.title, status, item.publishedAt, { query, passage, precise });
+		return { prefix, label: format(item.passage), format };
+	});
+	return rows.map((row) => {
+		const duplicate = rows.some((other) => other !== row && other.label === row.label);
+		return row.prefix + (duplicate ? row.format() : row.label);
+	});
+}
+
 async function showResults(
 	client: CatalogueClient,
 	initial: Selection,
@@ -418,23 +504,9 @@ async function showResults(
 		}
 	}
 	const cells = client.columns() - selectorPadding;
-	const labels = page.items.map((item, index) =>
-		rowLabel(
-			cells,
-			`${index + 1}. `,
-			item.title,
-			item.head ? ` · v${item.head.version}` : " · unpublished",
-			item.publishedAt,
-			page.items.some(
-				(other) =>
-					other.title === item.title &&
-					other.head?.version === item.head?.version &&
-					other.publishedAt !== item.publishedAt &&
-					other.publishedAt?.slice(0, 19) === item.publishedAt?.slice(0, 19),
-			),
-		),
-	);
-	const title = [`Artefacts · ${scopes[selection.scope]}`];
+	const labels = resultLabels(page.items, cells, selection.query);
+	const origin = selection.scope === "global" ? "any workspace" : scopes[selection.scope].toLowerCase();
+	const title = [`Library · Created in ${origin}`, "See branch selections in /artefacts"];
 	const metadata = selection.search === "metadata";
 	if (metadata) {
 		title.push("Titles and descriptions only");
@@ -443,9 +515,7 @@ async function showResults(
 	if (searching) {
 		title.push(clip(`Search · ${terminalText(selection.query)}`, cells));
 	}
-	if (page.items.length === 0) {
-		title.push(searching ? "No matches. Try another search." : "No artefacts yet.");
-	}
+	title.push(resultHint(client, page, searching, cells));
 	const navigation = [
 		...(page.previousCursor === undefined ? [] : ["Previous page"]),
 		...(page.nextCursor === undefined ? [] : ["Next page"]),

@@ -96,7 +96,13 @@ function dialogs(choices: readonly (string | undefined)[], queries: readonly (st
 }
 
 const actions = ["Search", "Change scope", "Refresh", "Close"];
-const emptyTitle = "Artefacts · This session\nNo artefacts yet.";
+const branchHint = "See branch selections in /artefacts";
+const sessionTitle = `Library · Created in this session\n${branchHint}`;
+const workspaceTitle = `Library · Created in this workspace\n${branchHint}`;
+const draftHint = "Choose a draft to see how to resume.";
+const draftDetails =
+	"Details · PgUp/PgDn to scroll\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.";
+const emptyTitle = `${sessionTitle}\nNo artefacts yet.`;
 
 function summary(): ArtefactSummary {
 	const parsed = parseIdentifier("artefact", "artefact_00000000-0000-4000-8000-000000000001");
@@ -228,7 +234,7 @@ describe("artefact catalogue command", () => {
 		await catalogueCommand(JSON.stringify(first), () => source.value, ui.value);
 		expect(source.state).toStrictEqual({ disposed: true, inputs: [first, retry, retry] });
 		const results = {
-			title: "Artefacts · This workspace\nTitles and descriptions only\nSearch · Example",
+			title: `${workspaceTitle}\nTitles and descriptions only\nSearch · Example\n${draftHint}`,
 			options: ["1. Example · unpublished", "Include page text", ...actions],
 		};
 		expect(ui.calls).toStrictEqual([
@@ -318,7 +324,7 @@ describe("artefact catalogue command", () => {
 				undefined,
 				90,
 			);
-			const first = "1. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.012 UTC";
+			const first = "1. The solar c…olar eclipse · v7 · 2026-01-02 03:04:05.012 UTC · “The Solar Corona i…”";
 			const ui = dialogs([first, "Open v7 read-only"]);
 			const opened: unknown[] = [];
 			await catalogueCommand(
@@ -342,7 +348,7 @@ describe("artefact catalogue command", () => {
 				heading,
 				labels: [
 					first,
-					"2. The solar corona during a total solar eclipse · v7 · 2026-01-02 03:04:05.013 UTC",
+					"2. The solar c…olar eclipse · v7 · 2026-01-02 03:04:05.013 UTC · “The Solar Corona i…”",
 					...actions,
 				],
 				notifications: [
@@ -360,6 +366,143 @@ Workspace · /projects/astronomy`,
 		},
 	);
 
+	it.each([
+		{ columns: 64, match: { passage: "Solar" }, suffix: " · “Solar”" },
+		{ columns: 70, match: {}, suffix: "" },
+	])("distinguishes same-day results by the second at $columns columns", async ({ columns, match, suffix }) => {
+		const first: GalleryEntry = {
+			...summary(),
+			head: versionInfo().ref,
+			versionCount: 1,
+			title: "Solar eclipse",
+			publishedAt: "2026-02-03T04:05:01.123Z",
+			...match,
+		};
+		const head = otherVersionInfo().ref;
+		const items = [first, { ...first, id: head.artefactId, head, publishedAt: "2026-02-03T04:05:02.123Z" }];
+		const source = client(() => Promise.resolve({ items }), undefined, columns);
+		const ui = dialogs(["Close"]);
+		await catalogueCommand('{"query":"solar"}', () => source.value, ui.value);
+		expect(ui.calls[0]?.options).toStrictEqual([
+			`1. Solar eclipse · v1 · 2026-02-03 04:05:01 UTC${suffix}`,
+			`2. Solar eclipse · v1 · 2026-02-03 04:05:02 UTC${suffix}`,
+			...actions,
+		]);
+	});
+
+	it.each([
+		{ title: "Sun", label: "Sun", passage: "Solar", suffix: " · “Solar”" },
+		{ title: "Solar eclipse", label: "Solar eclipse", passage: "The solar corona", suffix: "" },
+		{ title: "Solar eclipse 2026", label: "Solar eclipse …", passage: "The solar corona", suffix: "" },
+	])("keeps distinguishing dates for $title in 40 columns", async ({ title, label, passage, suffix }) => {
+		const first = {
+			...summary(),
+			head: versionInfo().ref,
+			versionCount: 1,
+			title,
+			publishedAt: "2026-02-01T04:05:01.123Z",
+			passage,
+		};
+		const head = otherVersionInfo().ref;
+		const items = [first, { ...first, id: head.artefactId, head, publishedAt: "2026-02-02T04:05:01.123Z" }];
+		const source = client(() => Promise.resolve({ items }), undefined, 40);
+		const ui = dialogs(["Close"]);
+		await catalogueCommand('{"query":"solar"}', () => source.value, ui.value);
+		expect(ui.calls[0]?.options).toStrictEqual([
+			`1. ${label} · v1 · 2026-02-01${suffix}`,
+			`2. ${label} · v1 · 2026-02-02${suffix}`,
+			...actions,
+		]);
+	});
+
+	it("keeps distinct titles and times when two excerpts would make the rows identical", async () => {
+		const first = {
+			...summary(),
+			head: versionInfo().ref,
+			versionCount: 1,
+			title: "Observation at site A during the eclipse",
+			publishedAt: "2026-01-02T03:04:00.000Z",
+			passage: "The solar corona is visible during totality.",
+		};
+		const head = otherVersionInfo().ref;
+		const second = {
+			...first,
+			id: head.artefactId,
+			head,
+			title: "Observation at site B during the eclipse",
+			publishedAt: "2026-01-02T03:04:01.000Z",
+		};
+		const source = client(() => Promise.resolve({ items: [first, second] }));
+		const ui = dialogs(["Close"]);
+		await catalogueCommand('{"query":"solar"}', () => source.value, ui.value);
+		expect(ui.calls[0]?.options).toStrictEqual([
+			"1. Observation at site A during the eclipse · v1 · 2026-01-02 03:04:00 UTC",
+			"2. Observation at site B during the eclipse · v1 · 2026-01-02 03:04:01 UTC",
+			...actions,
+		]);
+	});
+
+	it("hides private viewer links and escapes direction controls in search passages", async () => {
+		const item = {
+			...publishedSummary(),
+			title: "Solar",
+			publishedAt: "2026-02-01T04:05:01.123Z",
+			passage: `Solar\u202E http://127.0.0.1:3210/p/${"a".repeat(64)}`,
+		};
+		const source = client(() => Promise.resolve({ items: [item] }), undefined, 160);
+		const ui = dialogs(["Close"]);
+		await catalogueCommand('{"query":"solar"}', () => source.value, ui.value);
+		expect(ui.calls[0]?.options).toStrictEqual([
+			String.raw`1. Solar · v7 · 2026-02-01 · “Solar\u202e [private link]”`,
+			...actions,
+		]);
+	});
+
+	it.each([
+		{ columns: 41, excerpt: "… 你好 a…" },
+		{ columns: 42, excerpt: "…e 你好 a…" },
+	])("keeps a wide match visible ahead of an optional date at $columns columns", async ({ columns, excerpt }) => {
+		const item: GalleryEntry = {
+			...publishedSummary(),
+			title: "Long title for the presentation",
+			publishedAt: "2026-02-03T04:05:01.123Z",
+			passage: "before 你好 after",
+		};
+		const source = client(() => Promise.resolve({ items: [item] }), undefined, columns);
+		const ui = dialogs(["Close"]);
+		await catalogueCommand('{"query":"你好"}', () => source.value, ui.value);
+		expect(ui.calls[0]?.options).toStrictEqual([`1. Long ti…ntation · v7 · “${excerpt}”`, ...actions]);
+	});
+
+	it("shows a match inside a long passage and checks comment access only after selection", async () => {
+		const item: GalleryEntry = {
+			...publishedSummary(),
+			title: "Solar eclipse",
+			publishedAt: "2026-01-02T03:04:05.012Z",
+			passage: `${"界".repeat(30)}Solar Corona\u001B[31m`,
+		};
+		const source = client(() => Promise.resolve({ items: [item] }));
+		const ui = dialogs(["Close"]);
+		const prepareReview = vi.fn<NonNullable<CatalogueClient["prepareReview"]>>(() => Promise.resolve(void 0));
+		await catalogueCommand(
+			'{"scope":"workspace","query":"solar   corona"}',
+			() => ({ ...source.value, openVersion: () => Promise.resolve(), prepareReview }),
+			ui.value,
+		);
+		expect({ calls: ui.calls, checks: prepareReview.mock.calls }).toStrictEqual({
+			calls: [
+				{
+					title: `${workspaceTitle}\nSearch · solar   corona\nOpen read-only or see history. Comments require selection on this branch.`,
+					options: [
+						String.raw`1. Solar eclipse · v7 · 2026-01-02 · “…界界界界界界界Solar Corona\u001b[31m”`,
+						...actions,
+					],
+				},
+			],
+			checks: [],
+		});
+	});
+
 	it("shows empty, searched and refreshed states and resets the cursor on scope/query changes", async () => {
 		const source = client();
 		const ui = dialogs(["Search", "Change scope", "This workspace", "Refresh", "Close"], ["multi word"]);
@@ -376,7 +519,7 @@ Workspace · /projects/astronomy`,
 		expect(ui.calls).toStrictEqual([
 			{ title: emptyTitle, options: actions },
 			{
-				title: "Artefacts · This session\nSearch · multi word\nNo matches. Try another search.",
+				title: `${sessionTitle}\nSearch · multi word\nNo matches. Try another search.`,
 				options: actions,
 			},
 			{
@@ -384,11 +527,11 @@ Workspace · /projects/astronomy`,
 				options: ["This session", "This workspace", "All workspaces"],
 			},
 			{
-				title: "Artefacts · This workspace\nSearch · multi word\nNo matches. Try another search.",
+				title: `${workspaceTitle}\nSearch · multi word\nNo matches. Try another search.`,
 				options: actions,
 			},
 			{
-				title: "Artefacts · This workspace\nSearch · multi word\nNo matches. Try another search.",
+				title: `${workspaceTitle}\nSearch · multi word\nNo matches. Try another search.`,
 				options: actions,
 			},
 		]);
@@ -445,12 +588,12 @@ Workspace · /projects/astronomy`,
 		await catalogueCommand("", () => source.value, ui.value);
 		expect(ui.calls).toStrictEqual([
 			{
-				title: "Artefacts · This session",
+				title: `${sessionTitle}\n${draftHint}`,
 				options: ["1. Example · unpublished", ...actions],
 			},
-			{ title: "Details · PgUp/PgDn to scroll", options: ["Back", "Close"] },
+			{ title: draftDetails, options: ["Back", "Close"] },
 			...reopened.map(() => ({
-				title: "Artefacts · This session",
+				title: `${sessionTitle}\n${draftHint}`,
 				options: ["1. Example · unpublished", ...actions],
 			})),
 		]);
@@ -572,7 +715,12 @@ Workspace · /projects/astronomy`,
 			const heights: number[] = [];
 			const notifications: string[] = [];
 			const query = `${"界".repeat(341)}a`;
-			await catalogueCommand(JSON.stringify({ query }), () => source.value, {
+			const library = {
+				...source.value,
+				openVersion: () => Promise.resolve(),
+				prepareReview: () => Promise.resolve(void 0),
+			};
+			await catalogueCommand(JSON.stringify({ query }), () => library, {
 				select: async (title, options) => {
 					seen.push(...options.filter((option) => Number.isInteger(labelNumber(option))));
 					const renderer = await nativeSelector(title, options, (value) => {

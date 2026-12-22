@@ -11,6 +11,10 @@ export class ArtefactGalleryCommandError extends Error {
 	override readonly name = "ArtefactGalleryCommandError";
 }
 
+export function libraryScope(scope: Scope): string {
+	return { session: "this session", workspace: "this workspace", global: "all workspaces" }[scope];
+}
+
 export function galleryLaunchInstruction(scope: Scope) {
 	return `In the Pi TUI, type /artefacts gallery ${scope}. A browser opener must be available.` as const;
 }
@@ -70,8 +74,7 @@ export async function galleryCommand(
 		return;
 	}
 	if (launch === "opened") {
-		const location = { session: "this session", workspace: "this workspace", global: "all workspaces" }[scope];
-		ui.notify(`Sent the library for ${location} to your browser.`, "info");
+		ui.notify(`Sent the library for ${libraryScope(scope)} to your browser.`, "info");
 	} else if (launch === "unavailable") {
 		ui.notify("No browser opener is configured. Use /artefacts list to browse the library in Pi.", "error");
 	} else {

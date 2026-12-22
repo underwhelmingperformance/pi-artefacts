@@ -859,7 +859,7 @@ describe("native Pi authoring", () => {
 		]);
 		expect(help?.message).toContain("/artefacts open {example} searches for the literal text {example}.");
 		expect(help?.message).toContain(
-			"Search results offer review when this branch selects the same version. Gallery versions open read-only.",
+			"Search results offer review when this branch selects the same version. The browser library opens versions read-only.",
 		);
 		expect({ prompts, notices, messages }).toStrictEqual({
 			prompts: [prompt, prompt],
@@ -1673,16 +1673,16 @@ describe("native Pi authoring", () => {
 		});
 		await session.prompt("/artefacts");
 		expect({ titles: titles.slice(1), notices }).toStrictEqual({
-			titles: ["Artefacts · This session\nNo artefacts yet."],
+			titles: ["Library · Created in this session\nSee branch selections in /artefacts\nNo artefacts yet."],
 			notices: [],
 		});
 		unsubscribe();
 	});
 
 	it.each([
-		{ command: '/artefacts open {"scope":"global"}', scope: "This workspace", query: '{"scope":"global"}' },
-		{ command: "/artefacts open {", scope: "This workspace", query: "{" },
-		{ command: '/artefacts list {"scope":"global","query":"{"}', scope: "All workspaces", query: "{" },
+		{ command: '/artefacts open {"scope":"global"}', scope: "this workspace", query: '{"scope":"global"}' },
+		{ command: "/artefacts open {", scope: "this workspace", query: "{" },
+		{ command: '/artefacts list {"scope":"global","query":"{"}', scope: "any workspace", query: "{" },
 	])("distinguishes literal text from structured queries in $command", async ({ command, scope, query }) => {
 		const { host, ui, unsubscribe } = await fixture();
 		const { session } = host.runtime;
@@ -1693,7 +1693,9 @@ describe("native Pi authoring", () => {
 		});
 		await session.prompt(command);
 		expect({ titles, notices }).toStrictEqual({
-			titles: [`Artefacts · ${scope}\nSearch · ${query}\nNo matches. Try another search.`],
+			titles: [
+				`Library · Created in ${scope}\nSee branch selections in /artefacts\nSearch · ${query}\nNo matches. Try another search.`,
+			],
 			notices: [],
 		});
 		unsubscribe();
@@ -2213,7 +2215,7 @@ describe("native Pi authoring", () => {
 		});
 		const gallery = await client.open({ viewer: "static", target: { kind: "gallery", scope: "session" } });
 		const previewLabel = "1. Open viewers · v1 · opened 2026-12-10 14:15:16 UTC";
-		const galleryLabel = "Gallery (session) · opened 2026-12-10 14:15:16 UTC";
+		const galleryLabel = "Library (this session) · opened 2026-12-10 14:15:16 UTC";
 		const entries = session.sessionManager.getEntries();
 		await session.prompt("/artefacts close");
 		const root = lastRoot(roots);
@@ -2411,7 +2413,7 @@ describe("native Pi authoring", () => {
 		await session.prompt("/artefacts close");
 		const response = await fetchLoopback(url);
 		await response.text();
-		const label = "1. Gallery (global) · opened 2026-12-10 14:15:16 UTC";
+		const label = "1. Library (all workspaces) · opened 2026-12-10 14:15:16 UTC";
 		expect({ prompts, notices, status: response.status }).toStrictEqual({
 			prompts: [{ title: "Choose a viewer to close", options: [label] }, viewerConfirmation(label)],
 			notices: [],
@@ -2446,7 +2448,7 @@ describe("native Pi authoring", () => {
 			{ concurrency: 1 },
 		);
 		await session.prompt("/artefacts close");
-		const labels = galleries.map((_, index) => `${index + 1}. Gallery (session) · opened 2026-12-10 14:15:16 UTC`);
+		const labels = galleries.map((_, index) => `${index + 1}. Library (this session) · opened 2026-12-10 14:15:16 UTC`);
 		const first = [...labels.slice(0, 10), "Next page"];
 		const second = [...labels.slice(10), "Previous page"];
 		const last = galleries.at(-1);

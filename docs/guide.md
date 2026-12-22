@@ -70,16 +70,16 @@ location, so it may appear in **Global** but not **Session**. A copy belongs to 
 /artefacts gallery global
 ```
 
-Search looks for part of a title, description or static text in the latest published `index.html`. It ignores case and
-differences in spacing. It skips drafts, earlier versions, private comments and text created by scripts. If a large or
-complex page prevents a text search, choose **Search titles and descriptions**. Pi keeps the same words and scope.
-Choose **Include page text** to return to full search. If a published file is missing or damaged, clear the query to
-browse the list without searching page text.
+Search includes titles and descriptions, even for unpublished drafts. It also checks static text in the latest published
+`index.html`. It ignores case and differences in spacing. It skips unpublished files, earlier versions, private comments
+and text created by scripts. If a large or complex page prevents a text search, choose **Search titles and
+descriptions**. Pi keeps the same words and scope. Choose **Include page text** to return to full search. If a published
+file is missing or damaged, clear the query to browse the list without searching page text.
 
-Select a search result to see the matching passage, if available. Open the result directly or choose **Version history**
-to browse from the newest version back. Use **Previous page** and **Next page** in Pi to move between results. In the
-browser library, use **Previous results** and **Next results**. Choose **History** beside a title to compare versions.
-Expand **Artefact details** for the precise publication time in UTC.
+In Pi, the search results show a matching passage when space permits. Select a row to see the details. Open the result
+directly or choose **Version history** to browse from the newest version back. Use **Previous page** and **Next page**
+in Pi to move between results. In the browser library, use **Previous results** and **Next results**. Choose **History**
+beside a title to compare versions. Expand **Artefact details** for the precise publication time in UTC.
 
 In version history, use **Older versions** and **Newer versions** to change pages. **Back** in Pi or **Back to results**
 in the browser returns to the same search. Press Escape in Pi to cancel.
@@ -97,7 +97,7 @@ Rich and Workflow include the widget. Use `/footer config` to add it to a custom
 Type `/artefacts`, then use the arrow keys and Enter to select a published artefact. Pi shows each title, version and
 publication time. A conversation branch can select a version older than the latest publication.
 
-Pi opens a local URL in your usual browser. Linux needs `gio open` and a desktop URL handler. Keep viewer and gallery
+Pi opens a local URL in your usual browser. Linux needs `gio open` and a desktop URL handler. Keep viewer and library
 URLs private. Anyone with local access to a live URL can read the content. Pi keeps the URL out of the conversation,
 including when the agent asks Pi to open a viewer.
 
@@ -154,9 +154,9 @@ The report includes overflow, failed loads, console warnings and errors. Check t
 the check completed. The screenshots remain available to Pi until the session closes. The check has no access to
 comments or private documents.
 
-### Close a viewer or gallery
+### Close a viewer or library
 
-Run `/artefacts close`. Choose the title and version or the gallery scope. Pi shows when each viewer opened in UTC. Save
+Run `/artefacts close`. Choose the title and version or the library scope. Pi shows when each viewer opened in UTC. Save
 or copy unfinished comments first. Choose **Close viewer** to revoke the URL for all tabs that use it. **Keep open**
 cancels the request. Closing a browser tab or choosing **Close review** leaves the viewer available to other tabs. Pi
 cannot close a page already loaded in your browser.

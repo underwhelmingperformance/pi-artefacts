@@ -41,7 +41,7 @@ const artefactHelp = [
 	"To comment, choose a publication on this branch or Open for review in a search result.",
 	"Search this workspace with /artefacts open solar corona or /artefacts list solar corona.",
 	"/artefacts open {example} searches for the literal text {example}. Use /artefacts list for JSON options.",
-	"Library in browser opens /artefacts gallery workspace. Search results offer review when this branch selects the same version. Gallery versions open read-only.",
+	"Library in browser opens /artefacts gallery workspace. Search results offer review when this branch selects the same version. The browser library opens versions read-only.",
 	"Choose a scope with /artefacts gallery or /artefacts usage followed by session, workspace or global.",
 	"Browsing leaves the conversation selection unchanged. Ask Pi to select a version, attach a reference or make an editable copy.",
 	"/clone creates an independent draft. For published work, choose whether to copy unpublished changes.",
