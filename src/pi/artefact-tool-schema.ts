@@ -552,7 +552,7 @@ const measuredHeight = object({
 	width: literal(...CHECK_VIEWPORTS.map(({ width }) => width)),
 	height: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
 });
-const shotCount = CHECK_VIEWPORTS.length * scheme.enum.length;
+export const shotCount = CHECK_VIEWPORTS.length * scheme.enum.length;
 export const checkGuidance = `Use check with a published ref and an optional non-negative integer scroll offset in CSS pixels. Reports include up to ${shotCount} local PNG paths and ${RENDER_LIMITS.diagnostics} diagnostics of up to ${RENDER_LIMITS.diagnosticBytes} UTF-8 bytes each.`;
 function checkEvidence(status: "complete" | "incomplete") {
 	return object({

@@ -666,7 +666,7 @@ describe("artefact tool display", () => {
 		kind: "publish",
 		receipt: { ...publication, version: { ...version, title: "A publication with a long title about 👩‍💻\u{1D173}" } },
 	};
-	const saved = String.raw`Published A publication with a long title about 👩‍💻\u{1d173} · v1 · Conversation updated`;
+	const saved = String.raw`Published locally · A publication with a long title about 👩‍💻\u{1d173} · v1 · Conversation updated`;
 
 	it.each([
 		{ action: "operation", value: recovered, lines: [`Artefact  ${saved}`] },
@@ -714,16 +714,42 @@ describe("artefact tool display", () => {
 			value: { ...operation, receipt: pendingReceipt },
 			display: "Draft saved · Conversation update pending · Ask Pi to reconcile it.",
 		},
+		{
+			action: "check",
+			value: unavailable,
+			display:
+				"Checks unavailable · v1 · No browser installed. If Chromium is missing, run pnpm exec playwright-core install chromium in the extension checkout.",
+		},
+		{
+			action: "check",
+			value: { ...complete, omittedDiagnostics: 0, diagnostics: [] },
+			display: "v1 · 4 layouts checked · No issues found",
+		},
+		{
+			action: "publish",
+			value: {
+				...publication,
+				version: {
+					...version,
+					title: "Eclipse",
+					versionDescription: "Marked the corona",
+					appData: true,
+					ref: { ...version.ref, version: 2 },
+				},
+			},
+			display:
+				"Published locally · Eclipse · v2 · Marked the corona · Document access needs approval for each run · Open with /artefacts",
+		},
 		{ action: "answer", value: reply, display: "Replied to “Why?” on v1 · Done. Thank you 😀" },
 		{
 			action: "check",
 			value: partial,
-			display: "Checks incomplete · v1 · 2 diagnostics · Failure details unavailable. Retry the page check.",
+			display: "v1 · 4 layouts attempted · at least 1 with issues · Failure details unavailable. Retry the page check.",
 		},
 		{
 			action: "check",
-			value: { ...complete, omittedDiagnostics: 0 },
-			display: "Checks complete · v1 · 1 diagnostic · 390×844 light · Check the page script.",
+			value: { ...complete, omittedDiagnostics: 0, diagnostics: [diagnostic, diagnostic] },
+			display: "v1 · 4 layouts checked · 1 with issues · 390×844 light · Check the page script.",
 		},
 		{ action: "open", value: opened, display: "Map · v1 · Read-only · Browser launch requested" },
 		{
@@ -768,7 +794,7 @@ describe("artefact tool display", () => {
 				],
 			},
 			display:
-				"Checks incomplete · v1 · 51 diagnostics · 390×844 dark · Page load timed out. Check page startup and retry.",
+				"v1 · 4 layouts attempted · at least 2 with issues · 390×844 dark · Page load timed out. Check page startup and retry.",
 		},
 	])("renders saved $action results in Pi %#", ({ action, value, display }) => {
 		initTheme("dark");

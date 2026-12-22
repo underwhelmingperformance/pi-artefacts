@@ -4,7 +4,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { dataFields } from "../domain/input-errors.ts";
 import { interruptsPreviewCheck } from "../domain/preview-check.ts";
 import { comment, label, terminalDetail } from "./artefact-terminal-text.ts";
-import { isSavedSubject, requireOutputShape } from "./artefact-tool-schema.ts";
+import { isSavedSubject, requireOutputShape, shotCount } from "./artefact-tool-schema.ts";
 import type { ArtefactToolOutput } from "./artefact-tool-schema.ts";
 
 type Success = Extract<ArtefactToolOutput, { ok: true }>;
@@ -58,6 +58,18 @@ const remedies: Record<Failure["code"], string> = {
 
 const pendingUpdate = " · Conversation update pending · Ask Pi to reconcile it.";
 
+function publicationSummary(version: Extract<Success, { action: "publish" }>["value"]["version"], expanded: boolean) {
+	return [
+		"Published locally",
+		label(version.title, expanded),
+		`v${version.ref.version}`,
+		version.ref.version > 1 && label(version.versionDescription, expanded),
+		version.appData === true && "Document access needs approval for each run",
+	]
+		.filter(Boolean)
+		.join(" · ");
+}
+
 function operationSummary(operation: Operation, expanded: boolean) {
 	const labels = { create: "Draft", attach: "Attachment", checkout: "Version selection", publish: "Publication" };
 	const action = labels[operation.kind];
@@ -74,9 +86,7 @@ function operationSummary(operation: Operation, expanded: boolean) {
 		return `${action} pending · ${next[operation.phase]}`;
 	}
 	const saved =
-		operation.kind === "publish"
-			? `Published ${label(operation.receipt.version.title, expanded)} · v${operation.receipt.version.ref.version}`
-			: `${action} saved`;
+		operation.kind === "publish" ? publicationSummary(operation.receipt.version, expanded) : `${action} saved`;
 	return saved + (operation.receipt.registry.status === "pending" ? pendingUpdate : " · Conversation updated");
 }
 
@@ -86,10 +96,23 @@ function quantity(count: number, noun: string) {
 
 function checkSummary(report: Check, expanded: boolean) {
 	if (report.status === "unavailable") {
-		return `Checks unavailable · v${report.ref.version} · Check the browser setup and retry.`;
+		return `Checks unavailable · v${report.ref.version} · ${comment(report.reason, expanded)} If Chromium is missing, run pnpm exec playwright-core install chromium in the extension checkout.`;
 	}
-	const count = report.diagnostics.length + report.omittedDiagnostics;
-	const heading = `Checks ${report.status} · v${report.ref.version} · ${quantity(count, "diagnostic")}`;
+	const layouts = new Set<string>();
+	let uncertain = report.omittedDiagnostics > 0;
+	for (const { viewport, scheme } of report.diagnostics) {
+		if (viewport === undefined || scheme === undefined) {
+			uncertain = true;
+			continue;
+		}
+		layouts.add(`${viewport.width}×${viewport.height} ${scheme}`);
+	}
+	let issues = uncertain || report.status === "incomplete" ? "Issue count unavailable" : "No issues found";
+	if (layouts.size > 0) {
+		issues = `${uncertain ? "at least " : ""}${layouts.size} with issues`;
+	}
+	const verb = report.status === "complete" ? "checked" : "attempted";
+	const heading = `v${report.ref.version} · ${shotCount} layouts ${verb} · ${issues}`;
 	const advice = {
 		"console-error": "Check the page script.",
 		"console-warning": "Review the browser warning.",
@@ -149,8 +172,7 @@ function success(output: Success, details: unknown, expanded: boolean): string {
 			const status = value.registry.status === "pending" ? pendingUpdate : "";
 			if (action === "publish") {
 				const next = status || " · Open with /artefacts";
-				const access = value.version.appData === true ? " · Document access needs approval" : "";
-				return `Published ${display(value.version.title)} · v${value.version.ref.version}${access}${next}`;
+				return publicationSummary(value.version, expanded) + next;
 			}
 			if (action === "create") {
 				const title = saved !== undefined && "title" in saved ? ` · ${display(saved.title)}` : "";

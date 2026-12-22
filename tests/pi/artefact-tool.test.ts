@@ -1564,7 +1564,7 @@ describe("artefact tool registration in Pi 1.10.0", () => {
 		expect([create.pending, create.lines(), publish.lines(), open.lines(), conflict.lines()]).toStrictEqual([
 			["Artefact  Creating draft…"],
 			["Artefact  Created draft · Night Sky"],
-			["Artefact  Published Night Sky · v1 · Open with /artefacts"],
+			["Artefact  Published locally · Night Sky · v1 · Open with /artefacts"],
 			[
 				"Artefact  Night Sky · v1 · Read-only · Browser launch not requested · Use /artefacts and choose the publication on this branch.",
 			],
