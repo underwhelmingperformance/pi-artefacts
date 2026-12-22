@@ -611,6 +611,11 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			tests.add("tests/package.test.ts");
 			continue;
 		}
+		const owner = path.replace(/\/__snapshots__\/(?<suite>[^/]+\.test\.ts)\.snap$/u, "/$<suite>");
+		if (owner !== path && inventory.includes(owner)) {
+			tests.add(owner);
+			continue;
+		}
 		if (/^tests\/.*\.test\.ts$/u.test(path)) {
 			tests.add(path);
 			continue;

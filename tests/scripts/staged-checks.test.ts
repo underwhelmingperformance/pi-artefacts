@@ -432,6 +432,25 @@ describe("staged checks", () => {
 			expected: { tests: [`src/server/${module}.ts`], browser, packed: false },
 		})),
 		{
+			change: "a saved Pi library layout",
+			diff: "M\0tests/pi/__snapshots__/artefact-catalogue-command.test.ts.snap\0",
+			expected: { tests: ["tests/pi/artefact-catalogue-command.test.ts"], browser: [], packed: false },
+		},
+		{
+			change: "a snapshot without a matching test",
+			diff: "A\0tests/pi/__snapshots__/missing.test.ts.snap\0",
+			expected: { tests: "all", browser: "all", packed: true },
+		},
+		{
+			change: "a library layout and the browser gallery",
+			diff: "M\0tests/pi/__snapshots__/artefact-catalogue-command.test.ts.snap\0M\0tests/browser/gallery.spec.ts\0",
+			expected: {
+				tests: ["tests/pi/artefact-catalogue-command.test.ts"],
+				browser: ["tests/browser/gallery.spec.ts"],
+				packed: false,
+			},
+		},
+		{
 			change: "the terminal catalogue",
 			diff: "M\0src/pi/artefact-catalogue-command.ts\0",
 			expected: {
