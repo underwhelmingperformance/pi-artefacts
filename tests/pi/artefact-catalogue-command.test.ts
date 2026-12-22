@@ -50,6 +50,7 @@ function client(
 		origin,
 		value: {
 			signal: controller.signal,
+			sessionId: "session",
 			isOriginActive: () => origin.active,
 			list: (input: unknown) => {
 				state.inputs.push(input);
@@ -101,7 +102,7 @@ const sessionTitle = `Library · Created in this session\n${branchHint}`;
 const workspaceTitle = `Library · Created in this workspace\n${branchHint}`;
 const draftHint = "Choose a draft to see how to resume.";
 const draftDetails =
-	"Details · PgUp/PgDn to scroll\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.";
+	"Details · PgUp/PgDn to scroll\nThis session. Use /tree if you need to find the branch. Ask Pi to continue the draft there.";
 const emptyTitle = `${sessionTitle}\nNo artefacts yet.`;
 
 function summary(): ArtefactSummary {
@@ -235,7 +236,7 @@ describe("artefact catalogue command", () => {
 		expect(source.state).toStrictEqual({ disposed: true, inputs: [first, retry, retry] });
 		const results = {
 			title: `${workspaceTitle}\nTitles and descriptions only\nSearch · Example\n${draftHint}`,
-			options: ["1. Example · unpublished", "Include page text", ...actions],
+			options: ["1. Example · Draft · This session", "Include page text", ...actions],
 		};
 		expect(ui.calls).toStrictEqual([
 			{
@@ -266,11 +267,11 @@ describe("artefact catalogue command", () => {
 			disposed: true,
 			inputs: [selection, retry, { ...retry, cursor: "next" }, { ...retry, cursor: "previous" }],
 		});
-		const options = ["1. Example · unpublished", "Next page", "Include page text", ...actions];
+		const options = ["1. Example · Draft · This session", "Next page", "Include page text", ...actions];
 		expect(ui.calls.map((call) => call.options)).toStrictEqual([
 			["Search titles and descriptions", "Close"],
 			options,
-			["1. Example 2 · unpublished", "Previous page", "Include page text", ...actions],
+			["1. Example 2 · Draft · This session", "Previous page", "Include page text", ...actions],
 			options,
 		]);
 	});
@@ -576,6 +577,52 @@ Workspace · /projects/astronomy`,
 			["Back", "Close"],
 			["1. Example · unpublished", "Next page", ...actions],
 		]);
+	});
+
+	it.each([
+		{ columns: 80, origin: "Session started 2026-01-02 03:04:05 UTC" },
+		{ columns: 40, origin: "01-02 03:04 UTC" },
+	])("distinguishes same-title drafts in a workspace search at $columns columns", async ({ columns, origin }) => {
+		const items = [
+			summary(),
+			{ ...summary(), id: otherVersionInfo().ref.artefactId, sessionId: "019b7ca9-8c8e-7000-8000-0000cafe1234" },
+		];
+		const source = client(() => Promise.resolve({ items }), undefined, columns);
+		const here = "1. Example · Draft · This session";
+		const other = `2. Example · Draft · ${origin}`;
+		const results = {
+			title: `${workspaceTitle}\nSearch · Example\n${draftHint}`,
+			options: [here, other, ...actions],
+		};
+		const ui = dialogs([here, "Back", other, "Close"]);
+		const selection = { scope: "workspace", query: "Example" };
+		await catalogueCommand(JSON.stringify(selection), () => source.value, ui.value);
+		expect(ui.calls).toStrictEqual([
+			results,
+			{ title: draftDetails, options: ["Back", "Close"] },
+			results,
+			{
+				title:
+					"Details · PgUp/PgDn to scroll\nSession started 2026-01-02 03:04:05 UTC. In /resume, search all folders for “cafe1234”. Check the conversation before resuming. Use /tree if you need to find the branch. Ask Pi to continue the draft there.",
+				options: ["Back", "Close"],
+			},
+		]);
+		expect(source.state).toStrictEqual({ disposed: true, inputs: [selection] });
+	});
+
+	it("uses the chosen session id as the search term for a custom session", async () => {
+		const items = [
+			{ ...summary(), sessionId: "alpha-solar-eclipse" },
+			{ ...summary(), id: otherVersionInfo().ref.artefactId, sessionId: "beta-solar-eclipse" },
+		];
+		const source = client(() => Promise.resolve({ items }));
+		const ui = dialogs(["2. Example · Draft · Another session", "Close"]);
+		await catalogueCommand('{"scope":"workspace"}', () => source.value, ui.value);
+		expect(ui.calls[1]).toStrictEqual({
+			title:
+				"Details · PgUp/PgDn to scroll\nAnother session. In /resume, search all folders for “beta-solar-eclipse”. Check the conversation before resuming. Use /tree if you need to find the branch. Ask Pi to continue the draft there.",
+			options: ["Back", "Close"],
+		});
 	});
 
 	it.each([

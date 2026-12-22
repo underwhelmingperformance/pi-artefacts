@@ -554,7 +554,7 @@ describe("native catalogue command in released Pi", () => {
 			dialog,
 			{
 				title:
-					"Details · PgUp/PgDn to scroll\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.",
+					"Details · PgUp/PgDn to scroll\nThis session. Use /tree if you need to find the branch. Ask Pi to continue the draft there.",
 				options: ["Back", "Close"],
 			},
 			dialog,
@@ -692,7 +692,7 @@ describe("native catalogue command in released Pi", () => {
 			}).toStrictEqual({
 				titles: [
 					"Library · Created in this session\nSee branch selections in /artefacts\nChoose a draft to see how to resume.",
-					"Details · PgUp/PgDn to scroll\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.",
+					"Details · PgUp/PgDn to scroll\nThis session. Use /tree if you need to find the branch. Ask Pi to continue the draft there.",
 				],
 				notifications: 1,
 				aborted: [true],

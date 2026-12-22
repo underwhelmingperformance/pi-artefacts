@@ -27,6 +27,7 @@ class CataloguePresentationError extends Error {
 export type CatalogueReview = (() => Promise<void>) | "ambiguous" | undefined;
 
 export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "browse" | "dispose"> & {
+	readonly sessionId: string;
 	readonly isOriginActive: () => boolean;
 	readonly columns: () => number;
 	readonly openVersion?: (ref: VersionRef) => Promise<void>;
@@ -147,9 +148,45 @@ function titleText(title: string): string {
 	return title.trim() === "" ? "Untitled artefact" : terminalText(title);
 }
 
-function publishedTime(createdAt: string, precise = false): string {
+function utcTime(createdAt: string, precise = false): string {
 	const stamp = precise ? createdAt.replace(/(?:\.000)?Z$/u, "") : createdAt.slice(0, 19);
 	return `${stamp.replace("T", " ")} UTC`;
+}
+
+function sessionStart(sessionId: string): string | undefined {
+	const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+	if (!uuidV7.test(sessionId)) {
+		return undefined;
+	}
+	const milliseconds = Number.parseInt(sessionId.slice(0, 13).replace("-", ""), 16);
+	return utcTime(new Date(milliseconds).toISOString());
+}
+
+function draftStatus(sessionId: string, currentSession: string | undefined, width: number): string {
+	if (currentSession === undefined) {
+		return " · unpublished";
+	}
+	if (sessionId === currentSession) {
+		return " · Draft · This session";
+	}
+	const start = sessionStart(sessionId);
+	if (start === undefined) {
+		return " · Draft · Another session";
+	}
+	const full = ` · Draft · Session started ${start}`;
+	return width >= visibleWidth(full) + 12 ? full : ` · Draft · ${start.slice(5, 16)} UTC`;
+}
+
+function draftInstructions(sessionId: string, currentSession: string): string {
+	const branch = "Use /tree if you need to find the branch. Ask Pi to continue the draft there.";
+	if (sessionId === currentSession) {
+		return `This session. ${branch}`;
+	}
+	const start = sessionStart(sessionId);
+	const origin = start === undefined ? "Another session" : `Session started ${start}`;
+	const term = start === undefined ? sessionId : sessionId.slice(-8);
+	const search = /^[a-z0-9._-]+$/iu.test(term) ? ` for “${term}”` : "";
+	return `${origin}. In /resume, search all folders${search}. Check the conversation before resuming. ${branch}`;
 }
 
 function passageText(text: string, query: string, cells: number): string {
@@ -182,11 +219,11 @@ function rowLabel(
 	},
 ): string {
 	const available = cells - visibleWidth(prefix + status);
-	const stamp = publishedAt === undefined ? "" : ` · ${publishedTime(publishedAt)}`;
+	const stamp = publishedAt === undefined ? "" : ` · ${utcTime(publishedAt)}`;
 	const date = publishedAt === undefined ? "" : ` · ${publishedAt.slice(0, 10)}`;
 	const times = result?.passage !== undefined && !result.precise ? [date] : [stamp, date];
 	if (result?.precise === true && publishedAt !== undefined) {
-		times.unshift(` · ${publishedTime(publishedAt, true)}`);
+		times.unshift(` · ${utcTime(publishedAt, true)}`);
 	}
 	const name = titleText(title);
 	const passage = result?.passage === undefined ? undefined : terminalText(result.passage);
@@ -220,7 +257,7 @@ function summaryText(item: GalleryEntry, scope: Scope): string {
 	}
 	if (item.head) {
 		const count = item.versionCount;
-		const time = item.publishedAt === undefined ? "" : ` · ${publishedTime(item.publishedAt, true)}`;
+		const time = item.publishedAt === undefined ? "" : ` · ${utcTime(item.publishedAt, true)}`;
 		lines.push(`${count} published ${count === 1 ? "version" : "versions"}${time}`);
 	}
 	if (scope === "global" && isAbsolute(item.workspaceId)) {
@@ -325,7 +362,7 @@ async function showVersion(client: CatalogueClient, version: VersionInfo, ui: Ca
 		[
 			`${titleText(version.title)} · v${version.ref.version}`,
 			terminalText(version.versionDescription),
-			`${publishedTime(version.createdAt)} · ${fileCount} ${fileCount === 1 ? "file" : "files"} · ${declaredBytes} bytes`,
+			`${utcTime(version.createdAt)} · ${fileCount} ${fileCount === 1 ? "file" : "files"} · ${declaredBytes} bytes`,
 		].join("\n"),
 		"info",
 	);
@@ -393,9 +430,7 @@ async function browseArtefactDetail(
 	checkOrigin(client);
 	ui.notify(summaryText(item, selection.scope), "info");
 	const title = "Details · PgUp/PgDn to scroll";
-	const heading = item.head
-		? title
-		: `${title}\nAsk Pi to continue this draft on its branch. Use /tree to find the branch or /resume to reopen a saved session.`;
+	const heading = item.head ? title : `${title}\n${draftInstructions(item.sessionId, client.sessionId)}`;
 	const action = await detailAction(client, ui, heading, item.head, item.head !== undefined);
 	if (action !== "Version history" || item.head === undefined) {
 		return action === "Back" ? "Back" : "Close";
@@ -459,11 +494,16 @@ function resultHint(client: CatalogueClient, page: CatalogueResults, searching: 
 	return visibleWidth(actions) <= cells ? actions : "Open · History · Check review access";
 }
 
-function resultLabels(items: readonly GalleryEntry[], cells: number, query: string) {
+function resultLabels(
+	items: readonly GalleryEntry[],
+	cells: number,
+	query: string,
+	currentSession: string | undefined,
+) {
 	const rows = items.map((item, index) => {
 		const prefix = `${index + 1}. `;
 		const width = cells - visibleWidth(prefix);
-		const status = item.head ? ` · v${item.head.version}` : " · unpublished";
+		const status = item.head ? ` · v${item.head.version}` : draftStatus(item.sessionId, currentSession, width);
 		const precise = items.some(
 			(other) =>
 				other.title === item.title &&
@@ -504,7 +544,12 @@ async function showResults(
 		}
 	}
 	const cells = client.columns() - selectorPadding;
-	const labels = resultLabels(page.items, cells, selection.query);
+	const labels = resultLabels(
+		page.items,
+		cells,
+		selection.query,
+		selection.scope === "session" ? undefined : client.sessionId,
+	);
 	const origin = selection.scope === "global" ? "any workspace" : scopes[selection.scope].toLowerCase();
 	const title = [`Library · Created in ${origin}`, "See branch selections in /artefacts"];
 	const metadata = selection.search === "metadata";

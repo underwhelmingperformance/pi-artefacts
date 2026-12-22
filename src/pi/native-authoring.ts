@@ -137,6 +137,7 @@ export function registerNativePiAuthoring(
 			const { signal } = ctx;
 			return {
 				signal: signal === undefined ? client.signal : AbortSignal.any([client.signal, signal]),
+				sessionId,
 				list: client.list,
 				...(viewer === undefined ? {} : { openVersion: (ref) => openViewer(ui, viewer, ref) }),
 				...(viewer !== undefined &&
