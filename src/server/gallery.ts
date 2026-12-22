@@ -4,6 +4,7 @@ import { parseIdentifier, parseVersionRef } from "../api/identifiers.ts";
 import type { Scope, VersionRef } from "../api/types.ts";
 import { InputValidationError } from "../domain/input-errors.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
+import { firstGalleryPage } from "../service/gallery-reads.ts";
 import type { GalleryPage, GalleryQuery } from "../service/gallery-reads.ts";
 import type { StaticViewerOpen } from "../service/static-previews.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
@@ -50,7 +51,7 @@ function galleryQuery(raw: string, defaultScope: Scope): GalleryQuery | undefine
 	const params = new Map<string, string>();
 	for (const [name, value] of new URLSearchParams(raw)) {
 		if (
-			!["scope", "query", "cursor", "artefactId", "versionCursor"].includes(name) ||
+			!["scope", "query", "search", "cursor", "artefactId", "versionCursor"].includes(name) ||
 			params.has(name) ||
 			value.length > 1024
 		) {
@@ -60,12 +61,14 @@ function galleryQuery(raw: string, defaultScope: Scope): GalleryQuery | undefine
 	}
 	const scope = params.get("scope") ?? defaultScope;
 	const query = params.get("query") ?? "";
+	const search = params.get("search");
 	const cursor = params.get("cursor");
 	const versionCursor = params.get("versionCursor");
 	const id = params.get("artefactId");
 	const artefact = id === undefined ? undefined : parseIdentifier("artefact", id);
 	if (
 		(scope !== "session" && scope !== "workspace" && scope !== "global") ||
+		(search !== undefined && search !== "metadata") ||
 		artefact?.ok === false ||
 		(artefact === undefined && versionCursor !== undefined)
 	) {
@@ -74,6 +77,7 @@ function galleryQuery(raw: string, defaultScope: Scope): GalleryQuery | undefine
 	return {
 		scope,
 		query,
+		...(search === undefined ? {} : { search }),
 		...(cursor === undefined ? {} : { cursor }),
 		...(artefact === undefined ? {} : { artefactId: artefact.value }),
 		...(versionCursor === undefined ? {} : { versionCursor }),
@@ -212,7 +216,11 @@ export async function startGallery(scope: Scope, dependencies: GalleryDependenci
 				"text/html; charset=utf-8",
 			);
 		const errorPage = (status: number, message: string, restartQuery = input.query): PreviewResponse =>
-			page(status, { message, restartQuery });
+			page(status, {
+				message,
+				restart: { ...firstGalleryPage(input), query: restartQuery },
+				action: "Start search again",
+			});
 		const guards: (() => boolean)[] = [];
 		const read = () =>
 			dependencies.read(input, (guard) => {
@@ -255,10 +263,11 @@ export async function startGallery(scope: Scope, dependencies: GalleryDependenci
 					return stale();
 				}
 				if (error instanceof HeadTextLimitError) {
-					return errorPage(
-						422,
-						"An artefact is too large or complex to search. Search this session only or clear the search box.",
-					);
+					return page(422, {
+						message: "Page text search exceeded its limit.",
+						restart: { scope: input.scope, query: input.query, search: "metadata" },
+						action: "Search titles and descriptions",
+					});
 				}
 				if (error instanceof InputValidationError) {
 					return errorPage(400, "Invalid search. Use at most 1024 UTF-8 bytes.", "");

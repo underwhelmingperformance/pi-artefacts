@@ -8,6 +8,82 @@ import { authoringRuntimeFixture } from "../pi/authoring-runtime-fixture.ts";
 
 test.use({ javaScriptEnabled: false });
 
+async function galleryFixture() {
+	const launched: string[] = [];
+	const host = await authoringRuntimeFixture({
+		mode: "json",
+		register: (pi, _lifecycle, paths) =>
+			registerNativePiAuthoring(pi, {
+				getAgentDir: () => paths.agentDir,
+				composition: {
+					staticPreview: {
+						prepareLaunch: () => (url) => {
+							launched.push(url);
+							return { completion: Promise.resolve() };
+						},
+					},
+				},
+			}),
+	});
+	return { launched, host };
+}
+
+test("retries a limited page search in the same session and keeps the results accessible", async ({ page }) => {
+	const { launched, host } = await galleryFixture();
+	try {
+		const { session } = host.runtime;
+		await session.bindExtensions({ mode: "tui", uiContext: session.extensionRunner.getUIContext() });
+		await session.prompt("/artefacts gallery workspace");
+		const [url] = launched;
+		assert.ok(url !== undefined);
+		const client = host.active().connect("gallery-browser-fixture");
+		const publish = async (title: string, text: string) => {
+			const created = await client.create(
+				{ format: "html", title, description: "Chart", feedback: "pi" },
+				{ operationId: newOperationId() },
+			);
+			await client.publish(
+				{
+					bindingId: created.binding.id,
+					expectedBindingGeneration: created.binding.generation,
+					versionDescription: "First version",
+					source: { kind: "files", files: [{ path: "index.html", content: { kind: "utf8", text } }] },
+				},
+				{ operationId: newOperationId() },
+			);
+		};
+		await publish("Solar eclipse", "<p>The corona</p>");
+		await publish("Different chart", `<style>/*${"x".repeat(270_000)}*/</style>`);
+		await page.goto(url);
+		const scope = page.getByRole("combobox", { name: "Created in" });
+		const search = page.getByRole("searchbox", { name: "Search" });
+		await scope.selectOption("session");
+		await search.fill("Solar eclipse");
+		await page.getByRole("button", { name: "Search" }).click();
+		await expect(page.getByRole("status")).toHaveText("Page text search exceeded its limit.");
+		const results = page.getByRole("region", { name: "Results" });
+		await expect(results).toHaveCount(0);
+		await page.getByRole("link", { name: "Search titles and descriptions" }).click();
+		await expect(scope).toHaveValue("session");
+		await expect(search).toHaveValue("Solar eclipse");
+		await expect(search).toHaveAccessibleDescription("Search titles and descriptions only.");
+		await expect(results.getByRole("link")).toHaveText(["Solar eclipse"]);
+		await results.getByRole("link").click();
+		await expect(page.getByRole("region", { name: "Published versions" })).toBeVisible();
+		await page.getByRole("link", { name: "Back to results" }).click();
+		const [viewer] = await Promise.all([
+			page.context().waitForEvent("page"),
+			results.getByRole("button", { name: "Open version 1" }).click(),
+		]);
+		await expect(viewer.getByRole("heading", { name: "Solar eclipse", level: 1 })).toBeVisible();
+		await viewer.close();
+		await page.getByRole("link", { name: "Include page text" }).click();
+		await expect(page.getByRole("status")).toHaveText("Page text search exceeded its limit.");
+	} finally {
+		await host.close();
+	}
+});
+
 for (const layout of [
 	{ width: 1280, height: 720, colorScheme: "light", background: "rgb(255, 255, 255)" },
 	{ width: 1280, height: 720, colorScheme: "dark", background: "rgb(23, 25, 28)" },
@@ -17,22 +93,7 @@ for (const layout of [
 	test(`released Pi opens a script-free gallery at ${layout.width}px in ${layout.colorScheme}`, async ({ page }) => {
 		await page.setViewportSize({ width: layout.width, height: layout.height });
 		await page.emulateMedia({ colorScheme: layout.colorScheme });
-		const launched: string[] = [];
-		const host = await authoringRuntimeFixture({
-			mode: "json",
-			register: (pi, _lifecycle, paths) =>
-				registerNativePiAuthoring(pi, {
-					getAgentDir: () => paths.agentDir,
-					composition: {
-						staticPreview: {
-							prepareLaunch: () => (url) => {
-								launched.push(url);
-								return { completion: Promise.resolve() };
-							},
-						},
-					},
-				}),
-		});
+		const { launched, host } = await galleryFixture();
 		try {
 			const { session } = host.runtime;
 			await session.bindExtensions({ mode: "tui", uiContext: session.extensionRunner.getUIContext() });

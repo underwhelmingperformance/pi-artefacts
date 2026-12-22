@@ -409,11 +409,12 @@ describe("trusted gallery", () => {
 			request(`${path}?scope=session&scope=global`),
 			request(`${path}?query=%ff`),
 			request(`${path}?scope=invalid`),
+			request(`${path}?search=invalid`),
 			request(`${path}?query=${"x".repeat(13_000)}`),
 			request(`${path}?versionCursor=unexpected`),
 		]);
 		expect({ statuses: rejected.map(({ status }) => status), reads }).toStrictEqual({
-			statuses: [404, 404, 404, 404, 400, 400, 400, 400, 400],
+			statuses: [404, 404, 404, 404, 400, 400, 400, 400, 400, 400],
 			reads: [],
 		});
 		const query = "Release + café";
@@ -436,7 +437,7 @@ describe("trusted gallery", () => {
 			stale: 409,
 			restart: 200,
 			closed: 404,
-			policies: Array.from({ length: 12 }, () => ["no-store", "no-referrer", "nosniff"]),
+			policies: Array.from({ length: 13 }, () => ["no-store", "no-referrer", "nosniff"]),
 			reads: [
 				{ scope: "global", query, cursor: "old", limit: 20 },
 				{ scope: "global", query, limit: 20 },

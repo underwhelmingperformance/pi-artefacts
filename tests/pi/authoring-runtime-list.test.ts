@@ -149,12 +149,15 @@ describe("released Pi authoring artefact catalogue", () => {
 		]);
 	});
 
-	it("rejects invalid gallery selections before looking up a result", async () => {
-		const { client } = await fixture();
-		await expect(client.browse({ scope: "session", query: "", versionCursor: "old" })).rejects.toBeInstanceOf(
-			InputValidationError,
-		);
-	});
+	it.each([{ versionCursor: "old" }, { search: "invalid" }])(
+		"rejects invalid gallery selections before looking up a result (%j)",
+		async (fields: Readonly<Record<string, string>>) => {
+			const { client } = await fixture();
+			await expect(client.browse({ scope: "session", query: "", ...fields })).rejects.toBeInstanceOf(
+				InputValidationError,
+			);
+		},
+	);
 
 	it("filters closed provenance scopes and case-insensitive metadata queries without granting branch authority", async () => {
 		const { client, root, create, summary } = await fixture();
@@ -404,6 +407,54 @@ describe("released Pi authoring artefact catalogue", () => {
 			),
 		).resolves.toStrictEqual({ items: [] });
 		expect(reads).toBe(0);
+	});
+
+	it("can search titles and descriptions when a page in scope exceeds the text limit", async () => {
+		const { client, root, create, publish, summary } = await fixture();
+		const small = await create("Small");
+		const eclipse = await publish(small, undefined, "Solar eclipse", "<p>Body only</p>");
+		const expected = {
+			kind: "listing",
+			catalogue: {
+				items: [
+					{
+						...summary(small, "Solar eclipse"),
+						head: eclipse.version.ref,
+						publishedAt: eclipse.version.createdAt,
+						versionCount: 1,
+					},
+				],
+			},
+		};
+		const large = `<style>/*${"x".repeat(270_000)}*/</style>`;
+		const other = await fixture({ storageRoot: root.path, workspaceId: "other" });
+		await other.publish(await other.create("Other"), undefined, "Another eclipse", large);
+		const selection = { scope: "workspace", query: "ECLIPSE" } as const;
+		await expect(client.browse(selection)).resolves.toStrictEqual(expected);
+
+		const chart = await create("Chart", "Interactive data");
+		const published = await publish(chart, undefined, "Different chart", large);
+		await expect(client.browse(selection)).rejects.toBeInstanceOf(HeadTextLimitError);
+		const metadata = { ...selection, search: "metadata" } as const;
+		expect([
+			await client.browse(metadata),
+			await client.browse({ ...metadata, query: "body only" }),
+			await client.browse({ ...metadata, query: "interactive   DATA", artefactId: chart.binding.artefactId }),
+		]).toStrictEqual([
+			expected,
+			{ kind: "listing", catalogue: { items: [] } },
+			{
+				kind: "detail",
+				artefact: {
+					...summary(chart, "Different chart"),
+					description: "Interactive data",
+					head: published.version.ref,
+					publishedAt: published.version.createdAt,
+					versionCount: 1,
+				},
+				versions: { items: [published.version] },
+			},
+		]);
 	});
 
 	it("rejects oversized head HTML without returning a partial metadata match", async () => {

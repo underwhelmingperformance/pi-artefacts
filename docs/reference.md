@@ -71,10 +71,15 @@ text and collapses whitespace. It excludes scripts, styles, templates, head cont
 with `hidden`, including in SVG. CSS and `aria-hidden` do not affect this rule. Search ignores attributes, form values,
 private feedback, version descriptions, earlier versions, drafts and supporting files. It never executes scripts.
 
-An empty or whitespace-only query reads metadata only. Otherwise search reads metadata in batches of 100. It checks the
-latest publication for each artefact in scope. It verifies the files and libraries before using cached text, even if the
-title matches. A missing or corrupt file fails the search. Concurrent creation or publication invalidates the result.
-Cancellation takes effect between reads and on either side of parsing.
+An empty or whitespace-only query reads metadata only. In Pi and the browser, **Search titles and descriptions** also
+uses only metadata. This option appears when a text search exceeds its limits. Switching search modes starts again at
+the first page with the same query and scope. The tool and machine commands still search page text for non-empty
+queries.
+
+A full search reads metadata in batches of 100. It checks the latest publication for each artefact in scope. It verifies
+the files and libraries before using cached text, even if the title matches. A missing or corrupt file fails the search.
+Concurrent creation or publication invalidates the result. Cancellation takes effect between reads and on either side of
+parsing.
 
 Each input allows 256 KiB of HTML, 10,000 parser allocations, 128 levels of nesting and 256 KiB of extracted text. A
 result page allows 4 MiB. The cache keeps up to 64 entries and 2 MiB of UTF-8 keys and text. Eviction leaves cursors

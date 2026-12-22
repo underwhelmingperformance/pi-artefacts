@@ -85,8 +85,11 @@ export class LibraryService {
 
 	readGallery(context: LibraryContext, input: GalleryQuery): Promise<GalleryPage> {
 		const fields = validateInput(() =>
-			publicationFields(input, ["scope", "query"], ["cursor", "artefactId", "versionCursor"]),
+			publicationFields(input, ["scope", "query"], ["search", "cursor", "artefactId", "versionCursor"]),
 		);
+		if (fields.has("search") && fields.get("search") !== "metadata") {
+			throw new InputValidationError("Invalid gallery search mode");
+		}
 		const { storageId } = this.#root.identity;
 		const page = new CataloguePage(
 			storageId,
@@ -97,7 +100,7 @@ export class LibraryService {
 				...(fields.has("cursor") ? { cursor: fields.get("cursor") } : {}),
 				limit: GALLERY_PAGE_LIMIT,
 			},
-			"interactive",
+			{ interactive: true, search: fields.has("search") ? "metadata" : "all" },
 		);
 		const versions =
 			fields.has("artefactId") || fields.has("versionCursor")

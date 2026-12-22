@@ -11,7 +11,7 @@ import type { CatalogueClient, CatalogueResult } from "../../src/pi/artefact-cat
 import { AuthoringAdmissionError } from "../../src/service/authoring-service.ts";
 import type { GalleryEntry, GalleryQuery } from "../../src/service/gallery-reads.ts";
 import { CatalogueCursorError } from "../../src/storage/artefact-catalogue.ts";
-import { HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
+import { HeadTextEvidenceError, HeadTextLimitError } from "../../src/storage/catalogue-head-text.ts";
 import type { VersionHistory } from "../../src/storage/version-pages.ts";
 import { VersionCursorError } from "../../src/storage/version-pages.ts";
 import { nativeCatalogueViewport } from "../harness/pi-native-catalogue-viewport.ts";
@@ -200,6 +200,43 @@ describe("artefact catalogue command", () => {
 			error: { code: "unavailable", message: error.message },
 		});
 		expect(source.state).toStrictEqual({ disposed: true, inputs: [{ scope: "session", query: "body", limit: 20 }] });
+	});
+
+	it("retries a limited search from the first page with the same scope and query", async () => {
+		const selection = { scope: "workspace", query: "Example" };
+		const first = { ...selection, cursor: "previous" };
+		const retry = { ...selection, search: "metadata" };
+		const source = client(
+			vi
+				.fn<CatalogueClient["list"]>()
+				.mockRejectedValueOnce(new HeadTextLimitError())
+				.mockResolvedValue({ items: [summary()] }),
+		);
+		const ui = dialogs(["Search titles and descriptions", "Refresh", "Close"]);
+		await catalogueCommand(JSON.stringify(first), () => source.value, ui.value);
+		expect(source.state).toStrictEqual({ disposed: true, inputs: [first, retry, retry] });
+		const results = {
+			title: "Artefacts · This workspace\nTitles and descriptions only\nSearch · Example",
+			options: ["1. Example · unpublished", "Include page text", ...actions],
+		};
+		expect(ui.calls).toStrictEqual([
+			{
+				title: "Page text search exceeded its limit.\nThis workspace · Example",
+				options: ["Search titles and descriptions", "Close"],
+			},
+			results,
+			results,
+		]);
+	});
+
+	it("reports missing page evidence without offering a metadata retry", async () => {
+		const source = client(() => Promise.reject(new HeadTextEvidenceError(new Error("Missing page"))));
+		const ui = dialogs([]);
+		await catalogueCommand('{"query":"Example"}', () => source.value, ui.value);
+		expect({ calls: ui.calls, notifications: ui.notifications }).toStrictEqual({
+			calls: [],
+			notifications: [{ type: "error", message: "Pi could not read the library. Try again later." }],
+		});
 	});
 
 	it("distinguishes stale pages and disposes its client", async () => {

@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { galleryStylesheet as compiledGalleryStylesheet } from "#gallery-stylesheet";
 
 import type { Scope, VersionInfo, VersionRef } from "../api/types.ts";
+import { firstGalleryPage } from "../service/gallery-reads.ts";
 import type { GalleryEntry, GalleryPage, GalleryQuery } from "../service/gallery-reads.ts";
 import { escapeSource, sourceStylesheet } from "./source-highlighting.ts";
 
@@ -17,6 +18,9 @@ const scopes: Readonly<Record<Scope, string>> = {
 function galleryLink(path: string, input: GalleryQuery): string {
 	const { scope, query, cursor, artefactId, versionCursor } = input;
 	const params = new URLSearchParams({ scope, query });
+	if (input.search !== undefined) {
+		params.set("search", input.search);
+	}
 	if (cursor !== undefined) {
 		params.set("cursor", cursor);
 	}
@@ -64,8 +68,8 @@ function versionMarkup(version: VersionInfo, open: OpenVersion): string {
 }
 
 function galleryContent(path: string, input: GalleryQuery, page: GalleryPage, open: OpenVersion): string {
-	const { scope, query, cursor } = input;
-	const first = { scope, query };
+	const { cursor } = input;
+	const first = firstGalleryPage(input);
 	const listing = { ...first, ...(cursor === undefined ? {} : { cursor }) };
 	if (page.kind === "missing") {
 		return `<p>This artefact isn’t on this page of results.</p><a href="${galleryLink(path, listing)}">Back to results</a>`;
@@ -99,7 +103,13 @@ ${versions.items.length === 0 ? "<p>No published versions.</p>" : `<ol role="lis
 	return `<section aria-labelledby="results"><h2 id="results">Results</h2>${items ? `<ol role="list">${items}</ol>` : "<p>No matching artefacts.</p>"}${navigation}</section>`;
 }
 
-export type GalleryView = GalleryPage | { readonly message: string; readonly restartQuery: string };
+export type GalleryView =
+	| GalleryPage
+	| {
+			readonly message: string;
+			readonly restart: GalleryQuery;
+			readonly action: "Start search again" | "Search titles and descriptions";
+	  };
 
 export function renderGallery(path: string, input: GalleryQuery, result: GalleryView, canOpen: boolean): string {
 	const open: OpenVersion = ({ artefactId, version }) => {
@@ -110,12 +120,16 @@ export function renderGallery(path: string, input: GalleryQuery, result: Gallery
 		return `<form method="post" action="${action}" target="_blank" rel="noopener"><button type="submit">Open version ${version}</button></form>`;
 	};
 	const { scope, query } = input;
+	const metadata = input.search === "metadata";
+	const help = metadata
+		? `<p id="search-help">Search titles and descriptions only.</p><a href="${galleryLink(path, { scope, query })}">Include page text</a>`
+		: '<p id="search-help">Search titles, descriptions and text in the latest published version.</p>';
 	const options = Object.entries(scopes)
 		.map(([value, label]) => `<option value="${value}"${value === scope ? " selected" : ""}>${label}</option>`)
 		.join("");
 	const content =
 		"message" in result
-			? `<p role="status">${escapeSource(result.message)}</p><a href="${galleryLink(path, { scope, query: result.restartQuery })}">Start search again</a>`
+			? `<p role="status">${escapeSource(result.message)}</p><a href="${galleryLink(path, result.restart)}">${result.action}</a>`
 			: galleryContent(path, input, result, open);
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Artefact gallery</title><style>${galleryStylesheet}</style></head>
 <body><main class="gallery"><header><h1>Artefact gallery</h1>
@@ -123,7 +137,8 @@ export function renderGallery(path: string, input: GalleryQuery, result: Gallery
 <form method="get" action="${path}">
 <label>Created in<select name="scope">${options}</select></label>
 <label>Search<input type="search" name="query" value="${escapeSource(query)}" maxlength="1024" aria-describedby="search-help"></label>
+${metadata ? '<input type="hidden" name="search" value="metadata">' : ""}
 <button type="submit">Search</button></form>
-<p id="search-help">Search titles, descriptions and text in the latest published version.</p>
+${help}
 ${content}</main></body></html>`;
 }

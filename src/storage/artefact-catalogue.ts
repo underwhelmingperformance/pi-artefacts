@@ -56,15 +56,16 @@ export class CataloguePage {
 	readonly #cursor: { readonly generation: string; readonly after: string } | undefined;
 	readonly #items: CatalogueMatch[] = [];
 	readonly #interactive: boolean;
+	readonly #searchesText: boolean;
 	#foundCursor = false;
 
 	constructor(
 		storageId: string,
 		origin: CatalogueOrigin,
 		value: unknown,
-		presentation: "metadata" | "interactive" = "metadata",
+		options?: { readonly interactive: boolean; readonly search: "all" | "metadata" },
 	) {
-		this.#interactive = presentation === "interactive";
+		this.#interactive = options?.interactive ?? false;
 		const input = validateInput(
 			(): {
 				readonly fields: ReadonlyMap<string, unknown>;
@@ -102,6 +103,7 @@ export class CataloguePage {
 		this.#scope = input.scope;
 		this.#origin = input.origin;
 		this.#query = normaliseCatalogueText(input.query);
+		this.#searchesText = options?.search !== "metadata" && this.#query !== "";
 		this.#limit = input.limit;
 		const provenance = {
 			session: input.origin.sessionId,
@@ -109,7 +111,7 @@ export class CataloguePage {
 			global: "",
 		}[input.scope];
 		this.#context = publicationListingDigest({
-			kind: `catalogue:${HEAD_TEXT_POLICY}`,
+			kind: options?.search === "metadata" ? "catalogue:metadata" : `catalogue:${HEAD_TEXT_POLICY}`,
 			storageId,
 			scope: input.scope,
 			origin: provenance,
@@ -141,7 +143,7 @@ export class CataloguePage {
 	}
 
 	get searchesText(): boolean {
-		return this.#query !== "";
+		return this.#searchesText;
 	}
 
 	eligible(summary: ArtefactSummary): boolean {

@@ -62,8 +62,10 @@ location, so it may appear in **Global** but not **Session**. A copy belongs to 
 ```
 
 Search looks for part of a title, description or static text in the latest published `index.html`. It ignores case and
-differences in spacing. It skips drafts, earlier versions, private comments and text created by scripts. Clear the
-search to browse metadata if Pi reports a problem reading the files.
+differences in spacing. It skips drafts, earlier versions, private comments and text created by scripts. If a large or
+complex page prevents a text search, choose **Search titles and descriptions**. Pi keeps the same words and scope.
+Choose **Include page text** to return to full search. If a published file is missing or damaged, clear the query to
+browse the list without searching page text.
 
 Select a search result to see the matching passage, if available. Open the result directly or choose **Version history**
 to browse from the newest version back. In Pi, use **Older versions** and **Newer versions** to change pages. **Back**

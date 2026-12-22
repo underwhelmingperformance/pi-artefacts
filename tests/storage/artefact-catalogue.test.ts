@@ -46,6 +46,24 @@ function page(input: unknown, order = [3, 1, 2]) {
 }
 
 describe("catalogue text search", () => {
+	it("rejects a cursor from a different search mode", () => {
+		const input = { scope: "global", query: "title", limit: 1 };
+		const metadata = { interactive: true, search: "metadata" } as const;
+		const first = new CataloguePage(storageId, origin, input, metadata);
+		first.add(summary(1));
+		first.add(summary(2));
+		const { nextCursor } = first.finish(generation);
+		assert.ok(nextCursor !== undefined);
+		const next = { ...input, cursor: nextCursor };
+		expect(() => new CataloguePage(storageId, origin, next, { interactive: true, search: "all" })).toThrow(
+			CatalogueCursorError,
+		);
+		const second = new CataloguePage(storageId, origin, next, metadata);
+		second.add(summary(1));
+		second.add(summary(2));
+		expect(second.finish(generation)).toStrictEqual({ items: [summary(2)] });
+	});
+
 	it("normalises query whitespace and binds text matches to persisted generation, not cache state", () => {
 		const first = new CataloguePage(storageId, origin, { scope: "global", query: " BODY  text ", limit: 1 });
 		first.add(summary(1), "body text");

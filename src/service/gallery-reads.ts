@@ -10,9 +10,14 @@ export type GalleryEntry = CatalogueMatch;
 export interface GalleryQuery {
 	readonly scope: Scope;
 	readonly query: string;
+	readonly search?: "metadata";
 	readonly cursor?: string;
 	readonly artefactId?: ArtefactId;
 	readonly versionCursor?: string;
+}
+
+export function firstGalleryPage({ scope, query, search }: GalleryQuery): GalleryQuery {
+	return { scope, query, ...(search === undefined ? {} : { search }) };
 }
 
 export type GalleryPage =

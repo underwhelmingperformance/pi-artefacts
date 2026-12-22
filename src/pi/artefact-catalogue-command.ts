@@ -7,6 +7,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ArtefactSummary, Page, Scope, VersionInfo, VersionRef } from "../api/types.ts";
 import { InputValidationError, requireWellFormedText } from "../domain/input-errors.ts";
 import { AuthoringAdmissionError, AuthoringCallCancelledError } from "../service/authoring-service.ts";
+import { firstGalleryPage } from "../service/gallery-reads.ts";
 import type { GalleryEntry, GalleryQuery, GalleryPage } from "../service/gallery-reads.ts";
 import { CatalogueCursorError } from "../storage/artefact-catalogue.ts";
 import { HeadTextLimitError } from "../storage/catalogue-head-text.ts";
@@ -26,7 +27,7 @@ export type CatalogueClient = Pick<AuthoringClient, "signal" | "list" | "browse"
 	readonly openVersion?: (ref: VersionRef) => Promise<void>;
 };
 type CatalogueUi = Pick<ExtensionUIContext, "select" | "input" | "notify">;
-type Selection = Pick<GalleryQuery, "scope" | "query" | "cursor">;
+type Selection = Pick<GalleryQuery, "scope" | "query" | "search" | "cursor">;
 
 const selectorPadding = 4;
 const scopes: Readonly<Record<Scope, string>> = {
@@ -340,6 +341,32 @@ async function readResults(client: CatalogueClient, selection: Selection): Promi
 
 async function browse(
 	client: CatalogueClient,
+	selection: Selection,
+	ui: CatalogueUi,
+	currentPage?: Page<GalleryEntry>,
+): Promise<void> {
+	try {
+		await showResults(client, selection, ui, currentPage);
+	} catch (error) {
+		checkOrigin(client);
+		if (!(error instanceof HeadTextLimitError) || selection.search === "metadata") {
+			throw error;
+		}
+		const { scope, query } = selection;
+		const context = clip(`${scopes[scope]} · ${terminalText(query)}`, client.columns() - selectorPadding);
+		const retry = "Search titles and descriptions";
+		const action = await ui.select(`Page text search exceeded its limit.\n${context}`, [retry, "Close"], {
+			signal: client.signal,
+		});
+		checkOrigin(client);
+		if (action === retry) {
+			return browse(client, { scope, query, search: "metadata" }, ui);
+		}
+	}
+}
+
+async function showResults(
+	client: CatalogueClient,
 	initial: Selection,
 	ui: CatalogueUi,
 	currentPage?: Page<GalleryEntry>,
@@ -356,7 +383,7 @@ async function browse(
 				throw error;
 			}
 			ui.notify("The results changed. Showing the first page.", "warning");
-			selection = { scope: selection.scope, query: selection.query };
+			selection = firstGalleryPage(selection);
 			page = await readResults(client, selection);
 		}
 	}
@@ -378,6 +405,10 @@ async function browse(
 		),
 	);
 	const title = [`Artefacts · ${scopes[selection.scope]}`];
+	const metadata = selection.search === "metadata";
+	if (metadata) {
+		title.push("Titles and descriptions only");
+	}
 	const searching = selection.query.trim() !== "";
 	if (searching) {
 		title.push(clip(`Search · ${terminalText(selection.query)}`, cells));
@@ -386,6 +417,9 @@ async function browse(
 		title.push(searching ? "No matches. Try another search." : "No artefacts yet.");
 	}
 	const navigation = page.nextCursor === undefined ? [] : ["Next page"];
+	if (metadata) {
+		navigation.push("Include page text");
+	}
 	checkOrigin(client);
 	const action = await ui.select(
 		title.join("\n"),
@@ -406,10 +440,13 @@ async function browse(
 	}
 	if (action === "Next page" && page.nextCursor !== undefined) {
 		return browse(client, { ...selection, cursor: page.nextCursor }, ui);
-	} else if (action === "Refresh") {
+	} else if (action === "Include page text" && metadata) {
 		return browse(client, { scope: selection.scope, query: selection.query }, ui);
+	} else if (action === "Refresh") {
+		return browse(client, firstGalleryPage(selection), ui);
 	} else if (action === "Search") {
-		const query = await ui.input("Search titles, descriptions and page text", selection.query, {
+		const prompt = metadata ? "Search titles and descriptions" : "Search titles, descriptions and page text";
+		const query = await ui.input(prompt, selection.query, {
 			signal: client.signal,
 		});
 		checkOrigin(client);
@@ -424,7 +461,7 @@ async function browse(
 				ui.notify("Use up to 1024 UTF-8 bytes for your search.", "error");
 			}
 			if (searched !== undefined) {
-				return browse(client, searched, ui);
+				return browse(client, { ...firstGalleryPage(selection), ...searched }, ui);
 			}
 		}
 	} else if (action === "Change scope") {
@@ -432,7 +469,7 @@ async function browse(
 		checkOrigin(client);
 		const scope = Object.entries(scopes).find(([, label]) => label === choice)?.[0];
 		if (scope === "session" || scope === "workspace" || scope === "global") {
-			return browse(client, { scope, query: selection.query }, ui);
+			return browse(client, { ...firstGalleryPage(selection), scope }, ui);
 		}
 	}
 	return browse(client, selection, ui, page);
@@ -496,12 +533,7 @@ export async function catalogueCommand(
 				unavailable: "Pi could not read the library. Try again later.",
 				session_busy: "Close the current library view first.",
 			};
-			ui.notify(
-				error instanceof HeadTextLimitError
-					? "A page is too large to search. Clear the search or choose a narrower scope."
-					: messages[result.error.code],
-				"error",
-			);
+			ui.notify(messages[result.error.code], "error");
 			return;
 		}
 		present(result);
