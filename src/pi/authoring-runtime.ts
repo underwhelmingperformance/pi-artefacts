@@ -90,6 +90,7 @@ import {
 	PUBLICATION_REFERENCE_TYPE,
 	readRegistryReference,
 } from "./registry-reference.ts";
+import type { ReplyRequests } from "./reply-requests.ts";
 import { boundedReviewBranch, ReviewSavedPointUnavailableError } from "./review-saved-points.ts";
 import type { PiSavedPointIo } from "./saved-point-io.ts";
 import { PiSessionStatus, publishedSelections } from "./session-status.ts";
@@ -184,7 +185,7 @@ export type {
 export interface PiAuthoringComposition extends PiAppDataOptions {
 	readonly checks?: PreviewCheckHost;
 	readonly staticPreview?: StaticPreviewDependencies;
-	readonly nativeReview?: { readonly pointIo: PiSavedPointIo };
+	readonly nativeReview?: { readonly pointIo: PiSavedPointIo; readonly replies?: ReplyRequests };
 	readonly createService?: (root: StoreRoot, options: AuthoringOptions) => PiAuthoringService;
 	readonly createProjector?: (root: StoreRoot) => PiAuthoringProjector;
 }
@@ -313,7 +314,7 @@ export class PiAuthoringRuntime {
 				ctx,
 				lifetime: this.#lifetime.signal,
 				workspaceId,
-				pointIo: composition.nativeReview.pointIo,
+				...composition.nativeReview,
 			});
 		}
 		this.#checks = composition.checks === undefined ? undefined : new PreviewChecks(composition.checks);

@@ -2,12 +2,21 @@ import type { AnnotationId } from "../api/types.ts";
 import type { Reply, ViewerCommentInput, ViewerCommentRow } from "../protocol/viewer-comments.ts";
 import type { CommentPage } from "./viewer-comment-reply.ts";
 
-type Send = Extract<ViewerCommentInput, { readonly action: "send" }>;
+type Send = Extract<ViewerCommentInput, { readonly action: "send" | "ask" }>;
 type Check = Extract<ViewerCommentInput, { readonly action: "check-send" }>;
 export type FeedbackRequest = Send | Check;
 export type FeedbackReply = Extract<Reply, { readonly kind: "feedback" | "error" }>;
 
-export type FeedbackOutcome = "sent" | "confirmed" | "pending" | "released" | "unknown" | "stale" | "binding-changed";
+export type FeedbackOutcome =
+	| "sent"
+	| "started"
+	| "not-started"
+	| "confirmed"
+	| "pending"
+	| "released"
+	| "unknown"
+	| "stale"
+	| "binding-changed";
 
 type State =
 	| { readonly kind: "idle" }
@@ -49,7 +58,7 @@ export class ViewerFeedback {
 		return request;
 	}
 
-	confirm(page: CommentPage): Send | undefined {
+	confirm(page: CommentPage, action: Send["action"] = "send"): Send | undefined {
 		if (this.#state.kind !== "confirm") {
 			return undefined;
 		}
@@ -57,7 +66,7 @@ export class ViewerFeedback {
 			this.reset();
 			return undefined;
 		}
-		const { request } = this.#state;
+		const request = { ...this.#state.request, action };
 		this.#state = { kind: "waiting", request };
 		return request;
 	}
@@ -69,6 +78,9 @@ export class ViewerFeedback {
 		this.reset();
 		if (reply?.kind !== "feedback") {
 			return reply?.reason === "stale" || reply?.reason === "binding-changed" ? reply.reason : "unknown";
+		}
+		if (reply.status === "started" || reply.status === "not-started") {
+			return request.action === "ask" ? reply.status : "unknown";
 		}
 		if (request.action === "check-send" && reply.status === "sent") {
 			return "confirmed";

@@ -811,6 +811,26 @@ describe("viewer feedback", () => {
 		}
 	});
 
+	it.each(["started", "not-started"] as const)("reports a delivered Ask Pi request once (%s)", async (reply) => {
+		const review = feedbackReview();
+		const ask = { ...send, action: "ask" };
+		try {
+			await review.pair();
+			review.feedback.mockResolvedValueOnce({ status: "sent", reply });
+			expect({
+				result: await review.post(ask),
+				retry: await review.post(ask),
+				requests: review.feedback.mock.calls.map(([input]) => input),
+			}).toStrictEqual({
+				result: { kind: "feedback", status: reply },
+				retry: unavailable,
+				requests: [{ action: "ask", batchId, expectedRevision: 4, annotationIds: [second, first] }],
+			});
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
 	it.each(["sent", "pending"] as const)("reports %s after Pi advances the branch and ends pairing", async (status) => {
 		const review = feedbackReview();
 		try {

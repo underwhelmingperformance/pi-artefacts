@@ -32,9 +32,11 @@ import type { StoreRoot } from "../storage/store-root.ts";
 import type { PiFeedbackDelivery } from "./feedback-delivery.ts";
 import { feedbackTarget } from "./feedback-message.ts";
 import { feedbackProof } from "./feedback-proof.ts";
+import type { ReplyRequests } from "./reply-requests.ts";
 import type { ReviewPointProof } from "./review-saved-points.ts";
 
 interface ExactReviewAuthority {
+	readonly replies?: ReplyRequests;
 	readonly feedback?: PiFeedbackDelivery;
 	readonly signal: Readonly<AbortSignal>;
 	readonly requireOrigin: () => void;
@@ -374,14 +376,15 @@ export class ExactReviewSession {
 		return page;
 	}
 
-	feedback(input: unknown, access: DraftRequestAuthority): Promise<FeedbackResult> {
+	async feedback(input: unknown, access: DraftRequestAuthority): Promise<FeedbackResult> {
 		const delivery = this.#authority.feedback;
 		if (!delivery) {
-			return Promise.reject(new ReviewConflictError("authority"));
+			throw new ReviewConflictError("authority");
 		}
 		const annotations = this.#selectedAnnotations();
 		const signal = AbortSignal.any([this.signal, access.signal]);
-		return this.#root.run(
+
+		const result = await this.#root.run(
 			(scope) =>
 				annotations.feedback(
 					input,
@@ -427,6 +430,14 @@ export class ExactReviewSession {
 				),
 			signal,
 		);
+		if (result.status !== "ready") {
+			return result;
+		}
+		const reply = this.#authority.replies?.request(result.sessionId, result.entryId, () => {
+			access.requireCurrent();
+			result.recheck();
+		});
+		return { status: "sent", reply: reply ?? "not-started" };
 	}
 
 	async #writeDocument(

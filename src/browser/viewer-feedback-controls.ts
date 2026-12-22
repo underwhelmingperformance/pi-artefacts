@@ -74,6 +74,7 @@ export function createFeedbackControls(host: FeedbackHost) {
 	const heading = element("#send-heading", HTMLElement);
 	const status = element("#send-status", HTMLElement);
 	const list = element("#send-comments ol", HTMLOListElement);
+	const ask = element("#confirm-ask", HTMLButtonElement);
 	const confirm = element("#confirm-send", HTMLButtonElement);
 	const cancel = element("#cancel-send", HTMLButtonElement);
 	const feedback = new ViewerFeedback();
@@ -104,11 +105,12 @@ export function createFeedbackControls(host: FeedbackHost) {
 			"Pi conversation · ",
 			recipient,
 			document.createElement("br"),
-			"Send shares these comments and their targets. Pi can see them when you next message it on this branch. Send does not start a reply. You cannot edit or delete sent comments. Your draft stays private.",
+			"Ask Pi shares these comments and their targets and requests a reply now. Send for later adds them to this branch without requesting a reply. You cannot edit or delete shared comments. Other notes stay private.",
 		);
 		list.replaceChildren(...rows.map((row) => previewItem(row)));
 		list.hidden = false;
 		list.scrollTop = 0;
+		ask.hidden = false;
 		confirm.hidden = false;
 		cancel.textContent = "Cancel";
 		dialog.showModal();
@@ -119,6 +121,7 @@ export function createFeedbackControls(host: FeedbackHost) {
 		const checking = input.action === "check-send";
 		heading.textContent = checking ? "Check delivery" : "Send comments to Pi";
 		status.textContent = checking ? "Checking delivery…" : "Sending comments…";
+		ask.hidden = true;
 		confirm.hidden = true;
 		cancel.textContent = "Stop waiting";
 		if (!dialog.open) {
@@ -141,7 +144,7 @@ export function createFeedbackControls(host: FeedbackHost) {
 		dismiss();
 	});
 	cancel.addEventListener("click", dismiss);
-	confirm.addEventListener("click", (event) => {
+	function submit(event: Readonly<Pick<MouseEvent, "isTrusted" | "detail" | "currentTarget">>) {
 		const page = host.page();
 		if (
 			!event.isTrusted ||
@@ -154,11 +157,13 @@ export function createFeedbackControls(host: FeedbackHost) {
 		) {
 			return;
 		}
-		const input = feedback.confirm(page);
+		const input = feedback.confirm(page, event.currentTarget === ask ? "ask" : "send");
 		if (input) {
 			run(input);
 		}
-	});
+	}
+	confirm.addEventListener("click", submit);
+	ask.addEventListener("click", submit);
 	send.addEventListener("keydown", preventRepeat);
 	send.addEventListener("click", (event) => {
 		const page = host.page();
@@ -228,6 +233,7 @@ export function createFeedbackControls(host: FeedbackHost) {
 				input.disabled = locked;
 			}
 			send.disabled = locked || selected.size === 0;
+			ask.disabled = locked;
 			confirm.disabled = locked;
 		},
 		get active() {

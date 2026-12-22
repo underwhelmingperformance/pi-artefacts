@@ -8,6 +8,7 @@ import type { JsonObject, ReadonlyDeep } from "type-fest";
 import { scriptedHost, toolValue } from "../../tests/package/pi-host.mts";
 import { captureTerminal } from "../../tests/pi/interactive-terminal-fixture.ts";
 
+export const revisePrompt = "Add that explanation to the diagram and let me save my favourite phase.";
 export const firstReply = "Open A solar eclipse with /artefacts to try the three phases.";
 export const prompt = "Generate me an artefact to explain how a solar eclipse works.";
 
@@ -93,9 +94,9 @@ export async function startPi(home: string) {
 	let serial = 0;
 
 	async function invoke(
-		question: string,
+		question: string | (() => Promise<void>),
 		reply: string,
-		...steps: readonly ((result: unknown) => Request | Promise<Request>)[]
+		...steps: readonly ((result: unknown, messages: string) => Request | Promise<Request>)[]
 	) {
 		const results: unknown[] = [];
 		const calls: { action: string; stream: AgentSession["agent"]["streamFunction"] }[] = [];
@@ -111,13 +112,21 @@ export async function startPi(home: string) {
 				assert.ok(last);
 				return last.stream(...args);
 			}
-			const request = await makeRequest(last ? toolValue(results.at(-1), last.action) : undefined);
+			const request = await makeRequest(
+				last ? toolValue(results.at(-1), last.action) : undefined,
+				JSON.stringify(args[1].messages),
+			);
 			const stream = toolStream(`demo-${++serial}`, request, "artefact", reply);
 			calls.push({ action: request.action, stream });
 			return stream(...args);
 		};
 		try {
-			await session.prompt(question);
+			if (typeof question === "string") {
+				await session.prompt(question);
+			} else {
+				await question();
+				await session.waitForIdle();
+			}
 			assert.equal(results.length, steps.length);
 			const last = calls.at(-1);
 			assert.ok(last);
@@ -125,6 +134,17 @@ export async function startPi(home: string) {
 		} finally {
 			unsubscribe();
 		}
+	}
+
+	async function ask(submit: () => Promise<void>, question: string, privateNote: string, answer: string) {
+		await invoke(submit, answer, (_result, messages) => {
+			assert.ok(messages.includes(question));
+			assert.ok(!messages.includes(privateNote));
+			const batchId = /\bbatch_[a-f0-9-]+/u.exec(messages)?.[0];
+			const annotationId = /\bannotation_[a-f0-9-]+/u.exec(messages)?.[0];
+			assert.ok(batchId !== undefined && annotationId !== undefined);
+			return { action: "answer", batchId, annotationId, text: answer };
+		});
 	}
 
 	async function publish(html: string, image: Readonly<Buffer>, previous?: Readonly<ReturnType<typeof binding>>) {
@@ -137,11 +157,7 @@ export async function startPi(home: string) {
 		};
 		return binding(
 			await (previous
-				? invoke(
-						"Explain the corona and let me save my favourite phase locally. Publish version 2.",
-						"I added the corona and a button to remember your favourite phase.",
-						save,
-					)
+				? invoke(revisePrompt, "I added the corona and a button to remember your favourite phase.", save)
 				: invoke(prompt, firstReply, create, save)),
 		);
 	}
@@ -165,6 +181,7 @@ export async function startPi(home: string) {
 		screen,
 		picker: () => openedUrl(session.prompt("/artefacts")),
 		publishPage,
+		ask,
 		publish,
 		init: () => mode.init(),
 		drain() {

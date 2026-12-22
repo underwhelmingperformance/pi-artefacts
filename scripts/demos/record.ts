@@ -8,7 +8,7 @@ import pMap from "p-map";
 
 import { testEnvironment } from "../../tests/harness/test-profile.ts";
 import { studio } from "./recording.ts";
-import { firstReply, prompt, startPi } from "./session.ts";
+import { firstReply, prompt, revisePrompt, startPi } from "./session.ts";
 
 function configuredPath(key: string) {
 	const value = process.env[key];
@@ -90,8 +90,8 @@ function nextFrame(expected: string) {
 	};
 }
 
-async function enter(text: string) {
-	const painted = nextFrame("");
+async function enter(text: string, expected = "") {
+	const painted = nextFrame(expected);
 	for (const character of text) {
 		pi.screen.input(character);
 	}
@@ -156,52 +156,88 @@ await pMap(
 	{ concurrency: 1 },
 );
 await main.show("At totality, the Sun’s corona comes into view.", 55);
+const button = (name: string) => page.getByRole("button", { name, exact: true });
+await main.click(button("Close"), "Return to the diagram to ask a question.");
 await main.finish();
 
-const button = (name: string) => page.getByRole("button", { name, exact: true });
-await button("Close").click();
 const review = await record("review", page);
 await review.click(button("Whole artefact"), "Choose where to add a comment.");
-const pairing = page.locator("#pairing-code");
-await pairing.filter({ hasText: /^[a-f0-9]{8}$/u }).waitFor();
-const code = await pairing.textContent();
-assert.ok(code !== null);
-assert.match(code, /^[a-f0-9]{8}$/u);
-const previewImage = preview.getByRole("img", { name: "The Moon covers part of the Sun, leaving a bright crescent." });
-await expect(previewImage).toBeInViewport({ ratio: 1 });
-await review.show("Press F8 in Pi to compare the code for this tab.", 42);
-const comparison = nextFrame(`Press Enter only if your tab shows ${code}.`);
-pi.screen.input("\u001B[19~");
-await comparison();
-await review.capture({ data: pi.drain(), caption: "Press Enter in Pi only if the codes match." }, 52);
-const paired = nextFrame("Browser paired.");
-pi.screen.input("\r");
-await paired();
-await review.click(button("Continue review"), "Continue in the paired tab.");
+async function pair(camera = review, tab = page) {
+	const pairing = tab.locator("#pairing-code");
+	await pairing.filter({ hasText: /^[a-f0-9]{8}$/u }).waitFor();
+	const code = await pairing.textContent();
+	assert.ok(code !== null);
+	assert.match(code, /^[a-f0-9]{8}$/u);
+	const previewImage = tab.frameLocator("#rendition-viewport iframe").getByRole("img", {
+		name:
+			tab === page
+				? "The Moon covers part of the Sun, leaving a bright crescent."
+				: "A halo surrounds the Moon during totality.",
+	});
+	await expect(previewImage).toBeInViewport({ ratio: 1 });
+	await camera.show("Press F8 in Pi to compare the code for this tab.", 42, tab);
+	const comparison = nextFrame(`Press Enter only if your tab shows ${code}.`);
+	pi.screen.input("\u001B[19~");
+	await comparison();
+	await camera.capture({ data: pi.drain(), caption: "Press Enter in Pi only if the codes match." }, 52);
+	const paired = nextFrame("Browser paired.");
+	pi.screen.input("\r");
+	await paired();
+	await camera.click(tab.getByRole("button", { name: "Continue review", exact: true }), "Continue in the paired tab.");
+}
+await pair();
+const privateNote = "Try a lunar eclipse next.";
+const question = "What is the corona? Why can’t I usually see it?";
+const answer =
+	"The corona is the Sun’s faint outer atmosphere. At totality the Moon blocks the much brighter disc, so the corona becomes visible.";
+async function saveComment(label: string, text: string, caption: string) {
+	await page.getByRole("textbox", { name: label }).fill(text);
+	await page.locator("#draft-status").filter({ hasText: "Draft saved privately." }).waitFor();
+	await review.show(caption, 35);
+	await review.click(button("Add comment"), "Save the comment locally.");
+	await page.locator("#comment-status").filter({ hasText: "Comment added locally" }).waitFor();
+	await expect(page.locator("#comment-composer")).toBeHidden();
+}
+await saveComment("Whole-artefact comment", privateNote, "Keep an idea for later.");
 await review.click(button("Pick element"), "Choose the sentence to discuss.");
 await page.getByRole("status", { name: "Element picker" }).filter({ hasText: "Keyboard:" }).waitFor();
 await review.click(preview.getByText("The Moon passes between", { exact: false }), "Pin a comment to this sentence.");
-const editor = page.getByRole("textbox", { name: "Element comment" });
-const note = "What is the corona? Explain it here.";
-await editor.fill(note);
-await page.locator("#draft-status").filter({ hasText: "Draft saved privately." }).waitFor();
-await review.show("Your draft stays private.", 35);
-await review.click(button("Add comment"), "Save the comment locally.");
-await page.locator("#comment-status").filter({ hasText: "Comment added locally" }).waitFor();
-await expect(page.locator("#comment-composer")).toBeHidden();
-await review.click(page.getByText("Review and send", { exact: true }), "Review your private comments.");
+await saveComment("Element comment", question, "Ask about the diagram. The question is still private.");
+await review.click(page.getByText("Review and send", { exact: true }), "Open your two private comments.");
 const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
 await expect(select).not.toBeChecked();
-await review.click(select, "Select just the comments you want to share.");
-await review.click(button("Send selected"), "Review the selection before sending.");
+await expect(page.getByRole("checkbox", { name: "Select comment 2", exact: true })).not.toBeChecked();
+await review.click(select, "Select only the question about the corona.");
+await review.click(button("Share selected…"), "Review the selection before sending.");
 const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
-await dialog.getByText(note, { exact: true }).waitFor();
-await review.show("Check the original passage and your comment.");
-await review.click(dialog.getByRole("button", { name: "Send", exact: true }), "Send the selected feedback to Pi.");
-await page.locator("#comment-status").filter({ hasText: "Comments sent to Pi." }).waitFor();
-await review.show("Pi will see the comment on your next turn.", 42);
+await expect(dialog).toContainText(question);
+await expect(dialog).not.toContainText(privateNote);
+await review.show("Check the conversation, the passage and your question.", 48);
+await pi.ask(
+	async () => {
+		await review.click(dialog.getByRole("button", { name: "Ask Pi", exact: true }), "Ask Pi for a reply.");
+		await expect(page.locator("#comment-status")).toContainText("Pi started a reply");
+	},
+	question,
+	privateNote,
+	answer,
+);
+await review.show("Pi has your question. The other note stays private.", 42);
+await review.click(page.getByText("Comments", { exact: true }), "Open Comments to read the reply.");
+await pair();
+await expect(page.getByRole("list", { name: "Submitted annotations" })).toContainText(privateNote);
+await review.click(button("Replies"), "Read the reply on the original comment.");
+const thread = page.getByRole("dialog", { name: "Replies from Pi" });
+await expect(thread.locator("blockquote")).toHaveText(question);
+await expect(thread.getByRole("listitem")).toHaveText([answer]);
+await review.show("The question and Pi’s reply stay together.", 80);
+await review.click(
+	thread.getByRole("button", { name: "Close", exact: true }),
+	"Close the reply to return to the comments.",
+);
+await review.click(button("Close review"), "Close the private comments to return to Pi.");
+await expect(page.locator("#comment-status")).toHaveText("Review closed.");
 await review.finish();
-await page.goto(url);
 
 const revisions = await record("revisions", page);
 await revisions.click(button("Follow"), "Follow new publications from this conversation.");
@@ -223,6 +259,9 @@ await illustration.setViewportSize({ width: 1100, height: 530 });
 await illustration.setContent(revision);
 const halo = await illustration.locator("#sky").screenshot({ animations: "disabled" });
 await illustration.close();
+await enter(revisePrompt, revisePrompt);
+await revisions.capture({ data: pi.drain(), caption: "Ask for the change in the same conversation." }, 64);
+pi.screen.input("\u0015");
 await pi.publish(revision, halo, first);
 await following.getByText(explanation).waitFor();
 await revisions.show("Version 2 appears with the new explanation and illustration.", 58);
@@ -231,6 +270,25 @@ await revisions.click(button("Open version 2"), "Open the revision in a new tab.
 const newer = await openedRevision;
 await newer.frameLocator("#rendition-viewport iframe").getByText(explanation).waitFor();
 await revisions.show("Read version 2 while the original stays open.", 48, newer);
+await revisions.click(newer.getByText("Comments", { exact: true }), "Find the question behind this change.");
+await pair(revisions, newer);
+const earlier = newer.locator("#earlier-pins");
+await revisions.click(earlier.getByText("Earlier comments", { exact: true }), "Open comments from version 1.");
+const originalQuestion = earlier.getByRole("listitem").filter({ hasText: question });
+await expect(originalQuestion).toContainText("Original version 1");
+await expect(earlier).toContainText(privateNote);
+await revisions.click(
+	originalQuestion.getByRole("button", { name: "Replies", exact: true }),
+	"Read the original answer beside the new diagram.",
+);
+const originalThread = newer.getByRole("dialog", { name: "Replies from Pi" });
+await expect(originalThread).toContainText("Original version 1");
+await expect(originalThread.locator("blockquote")).toHaveText(question);
+await expect(originalThread.getByRole("listitem")).toHaveText([answer]);
+await revisions.show("The original question and answer are still available from version 2.", 64, newer);
+await originalThread.getByRole("button", { name: "Close", exact: true }).click();
+await newer.getByRole("button", { name: "Close review" }).click();
+await expect(newer.locator("#comment-status")).toHaveText("Review closed.");
 await newer.close();
 await revisions.click(button("Exit Follow and return to version 1"), "Exit Follow to return to the original.");
 await preview.getByRole("heading", { name: "A solar eclipse" }).waitFor();
@@ -357,6 +415,8 @@ const copy = await offline.newPage();
 await copy.goto(pathToFileURL(file).href);
 await copy.getByText(explanation).waitFor();
 const exported = await readFile(file, "utf8");
-assert.ok(!exported.includes(note));
+for (const text of [question, privateNote, answer]) {
+	assert.ok(!exported.includes(text));
+}
 await save.show("Open the saved file offline, outside Pi.", 56, copy);
 await save.finish();

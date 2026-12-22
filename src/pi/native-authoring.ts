@@ -36,6 +36,7 @@ import { feedbackRendering } from "./feedback-rendering.ts";
 import { registerNativeReviewDraftCommand } from "./native-review-draft-command.ts";
 import { nativeViewerStart } from "./native-viewer-review.ts";
 import { nativeReviewCommands, privateReviewPresenter } from "./private-review-commands.ts";
+import { ReplyRequests } from "./reply-requests.ts";
 import { nodePiSavedPointIo } from "./saved-point-io.ts";
 import { standaloneWorkspaceId } from "./standalone-workspace.ts";
 
@@ -118,8 +119,10 @@ export function registerNativePiAuthoring(
 		return { ...admission, commentAccess: (binding) => commentAccess(ctx, runtime, binding) };
 	};
 	pi.registerMessageRenderer("pi-artefacts:feedback", feedbackRendering);
+	const replies = new ReplyRequests(pi);
 	registerArtefactConfigurationCommand(
 		pi,
+		replies,
 		settings,
 		() => activeStore?.configuredPath,
 		() => lifecycle.current()?.sessionTransitioning === true,
@@ -232,7 +235,7 @@ export function registerNativePiAuthoring(
 		composition: {
 			...options.composition,
 			checks: options.composition?.checks ?? nodePreviewChecks(tmpdir()),
-			...(nativeReview === undefined ? {} : { nativeReview }),
+			...(nativeReview === undefined ? {} : { nativeReview: { ...nativeReview, replies } }),
 			appDataBackup: {
 				...appDataBackup,
 				rename: appDataBackup?.rename ?? nodeAppDataBackupRename,

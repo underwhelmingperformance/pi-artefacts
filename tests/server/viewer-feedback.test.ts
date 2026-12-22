@@ -1,6 +1,6 @@
 import { assert, describe, expect, it } from "vitest";
 
-import { decodeCommentReply } from "../../src/browser/viewer-comment-reply.ts";
+import { decodeCommentReply, decodeFeedbackReply } from "../../src/browser/viewer-comment-reply.ts";
 import { ViewerFeedback } from "../../src/browser/viewer-feedback.ts";
 
 const capability = "c".repeat(64);
@@ -61,6 +61,22 @@ describe(ViewerFeedback, () => {
 			preview: [page.comments[0], page.comments[3]],
 			send: { action: "send", capability, operation, revision: 4, annotationIds: [ids[0], ids[3]] },
 			repeat: undefined,
+		});
+	});
+
+	it.each(["started", "not-started"] as const)("reports a reply request separately from delivery (%s)", (status) => {
+		const page = fixture();
+		const feedback = new ViewerFeedback();
+		const [row] = page.comments;
+		assert.isDefined(row);
+		feedback.preview(page, new Set([row.annotationId]));
+		const request = feedback.confirm(page, "ask");
+		assert.isDefined(request);
+		const reply = decodeFeedbackReply({ kind: "feedback", status });
+		expect({ request, outcome: feedback.receive(request, reply), again: feedback.confirm(page, "ask") }).toStrictEqual({
+			request: { action: "ask", capability, operation, revision: 4, annotationIds: [row.annotationId] },
+			outcome: status,
+			again: undefined,
 		});
 	});
 

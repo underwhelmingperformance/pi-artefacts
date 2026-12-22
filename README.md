@@ -57,7 +57,11 @@ viewer shows a code, press F8 in Pi. Press Enter only if the codes match. If Pi 
 browser, paste it in Pi and press Enter. Choose **Continue review** in the same browser tab.
 
 **Add comment** saves a private note and closes the editor. Choose **Review and send**, tick the notes you want Pi to
-see, choose **Send selected** and confirm. Then ask Pi to reply or make a change.
+see and choose **Share selected…**. Check the question, target and conversation. **Ask Pi** requests a reply now. **Send
+for later** adds the comments to that conversation for your next message.
+
+Watch Pi respond in the terminal. Pair again and open **Comments** to read a saved reply beside the question. If Pi has
+published a revision, look in **Earlier comments**.
 
 [![Pin a question to a sentence, save it privately and send it to Pi.][review-preview]][review]
 

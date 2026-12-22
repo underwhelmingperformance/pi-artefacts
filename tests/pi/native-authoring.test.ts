@@ -591,8 +591,178 @@ function replyConflict(id: string) {
 	];
 }
 
+async function reloadIfRequested(session: Readonly<Pick<AgentSession, "reload">>, reload: boolean) {
+	if (reload) {
+		await session.reload();
+	}
+}
+
 describe("native Pi authoring", () => {
 	afterEach(closeNativePiFixtures);
+
+	it.each([
+		{ action: "stay", before: false, after: false, unload: false },
+		{ action: "reload before", before: true, after: false, unload: false },
+		{ action: "reload after", before: false, after: true, unload: false },
+		{ action: "unload", before: false, after: true, unload: true },
+	])("never starts a deferred request on a different branch ($action)", async ({ before, after, unload }) => {
+		let enabled = true;
+		const { host, unsubscribe } = await fixture({
+			loadAuthoring: () => enabled,
+			persistent: true,
+			composition: { nativeReview: { pointIo: nodePiSavedPointIo } },
+		});
+		const { session } = host.runtime;
+		session.sessionManager.appendMessage({ role: "user", content: "Review the tracker", timestamp: 1 });
+		const { binding, version, client } = await publishForInspection(host);
+		await session.prompt("/artefacts help");
+		const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref };
+		const openReview = () =>
+			nativeReviewCommands(host.active()).admit(session.extensionRunner.createCommandContext(), selection);
+		const authority = { signal: new AbortController().signal, requireCurrent: () => {} };
+
+		const original = session.sessionManager.getLeafId();
+		assert.ok(original !== null);
+		const sibling = session.sessionManager.appendCustomEntry("other");
+		session.sessionManager.branch(original);
+		const paused = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		host.pi().on("agent_settled", async () => {
+			paused.resolve();
+			await resume.promise;
+		});
+		let calls = 0;
+		try {
+			await invokeTool(
+				session,
+				(stream) => {
+					const previous = session.agent.streamFunction;
+					session.agent.streamFunction = (...args) => {
+						calls += 1;
+						return stream(...args);
+					};
+					return () => {
+						session.agent.streamFunction = previous;
+					};
+				},
+				"initial",
+				{ action: "bindings" },
+				"artefact",
+				async () => {
+					const previousTurn = session.prompt("List my publications");
+					try {
+						await paused.promise;
+						await expect(session.compact()).rejects.toThrow("Nothing to compact (session too small)");
+						await reloadIfRequested(session, before);
+						const review = await openReview();
+						const { annotationId } = await review.submitDocument(
+							{ operationId: newOperationId(), expectedRevision: 0, userComment: "Tell me about the title." },
+							authority,
+						);
+						assert.ok(annotationId);
+						const ask = {
+							action: "ask",
+							batchId: "batch_11111111-1111-4111-8111-111111111111",
+							expectedRevision: 1,
+							annotationIds: [annotationId],
+						};
+						await expect(review.feedback(ask, authority)).resolves.toStrictEqual({
+							status: "sent",
+							reply: "not-started",
+						});
+						await session.navigateTree(sibling);
+						enabled = !unload;
+						await reloadIfRequested(session, after);
+					} finally {
+						resume.resolve();
+						await previousTurn;
+					}
+				},
+			);
+			expect({ calls, leaf: session.sessionManager.getLeafId() }).toStrictEqual({ calls: 2, leaf: sibling });
+		} finally {
+			client.dispose();
+			unsubscribe();
+		}
+	});
+
+	it("asks Pi once about the selected comment and keeps another note private", async () => {
+		const { host, unsubscribe } = await fixture({
+			persistent: true,
+			composition: { nativeReview: { pointIo: nodePiSavedPointIo } },
+		});
+		const { session } = host.runtime;
+		session.sessionManager.appendMessage({ role: "user", content: "Review the tracker", timestamp: 1 });
+		const { binding, version, client } = await publishForInspection(host);
+		await session.prompt("/artefacts help");
+		const selection = { bindingId: binding.id, expectedBindingGeneration: binding.generation, ref: version.ref };
+		const openReview = () =>
+			nativeReviewCommands(host.active()).admit(session.extensionRunner.createCommandContext(), selection);
+		const authority = { signal: new AbortController().signal, requireCurrent: () => {} };
+		const review = await openReview();
+		const { annotationId } = await review.submitDocument(
+			{ operationId: newOperationId(), expectedRevision: 0, userComment: "Change the title." },
+			authority,
+		);
+		assert.ok(annotationId);
+
+		const privateNote = "Keep this aside until tomorrow.";
+		await review.submitDocument(
+			{ operationId: newOperationId(), expectedRevision: 1, userComment: privateNote },
+			authority,
+		);
+		const batchId = "batch_11111111-1111-4111-8111-111111111111";
+		const ask = { action: "ask", batchId, annotationIds: [annotationId], expectedRevision: 2 };
+		const text = "I will change the title.";
+		const inputs: string[] = [];
+		const done = Promise.withResolvers<void>();
+		host.pi().on("agent_settled", () => {
+			done.resolve();
+		});
+		try {
+			await invokeTool(
+				session,
+				(stream) => {
+					const previous = session.agent.streamFunction;
+					session.agent.streamFunction = (model, context, options) => {
+						inputs.push(JSON.stringify(context.messages));
+						return stream(model, context, options);
+					};
+					return () => {
+						session.agent.streamFunction = previous;
+					};
+				},
+				"direct-answer",
+				{ action: "answer", batchId, annotationId, text, operation_id: newOperationId() },
+				"artefact",
+				async () => {
+					await expect(review.feedback(ask, authority)).resolves.toStrictEqual({ status: "sent", reply: "started" });
+					await done.promise;
+				},
+			);
+			const reopened = await openReview();
+			const replies = await reopened.replies(annotationId, undefined, 10, authority, () => {});
+			expect({
+				asked: inputs[0]?.includes("Change the title."),
+				private: inputs.some((input) => input.includes(privateNote)),
+				replies: replies.items.map((item) => item.text),
+			}).toStrictEqual({ asked: true, private: false, replies: [text] });
+			await expect(reopened.feedback({ action: "check-send", batchId }, authority)).resolves.toStrictEqual({
+				status: "sent",
+			});
+			await session.prompt("/artefacts help");
+			expect(
+				session.sessionManager
+					.getBranch()
+					.filter((entry) => entry.type === "custom_message")
+					.filter((entry) => entry.customType === "pi-artefacts:ask")
+					.map((entry) => entry.type),
+			).toStrictEqual(["custom_message"]);
+		} finally {
+			client.dispose();
+			unsubscribe();
+		}
+	});
 
 	it("records and retries replies before and after publication only on the receiving branch", async () => {
 		const { host, unsubscribe } = await fixture({
@@ -916,7 +1086,7 @@ describe("native Pi authoring", () => {
 				"/artefacts-review edits a private draft.",
 				"/artefacts-review discard asks before discarding a private draft.",
 				"/artefacts-review annotate adds a private comment on the whole page.",
-				"Only Send in the viewer shares comments. Then ask Pi to reply or revise.",
+				"Ask Pi requests a reply. Send for later shares without asking for a reply.",
 			].join("\n"),
 			options: ["Back to tasks", "Close help"],
 		};

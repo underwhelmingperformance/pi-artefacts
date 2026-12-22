@@ -43,6 +43,7 @@ export async function fixture(
 			readonly agentDirectory?: (directory: string) => string;
 			readonly standalone?: boolean;
 			readonly beforeCompact?: () => Promise<void>;
+			readonly loadAuthoring?: () => boolean;
 		} = {},
 ) {
 	const {
@@ -51,6 +52,7 @@ export async function fixture(
 		columns = () => 80,
 		backupUi = { hyperlinks: () => false, copyPath: () => assert.fail("Unexpected clipboard request") },
 		beforeCompact,
+		loadAuthoring = () => true,
 		composition: { appDataBackup, appDataInspection, appDataRemoval, nativeReview, staticPreview, ...composition } = {},
 		presentAppDataRemoval,
 		presentAppDataGrant,
@@ -67,6 +69,10 @@ export async function fixture(
 		composition,
 		extensionTools: true,
 		register: (pi, lifecycle, paths) => {
+			if (!loadAuthoring()) {
+				return { current: () => assert.fail("The authoring extension is disabled") };
+			}
+
 			pi.on("session_start", (_event, ctx) => {
 				state.ui = ctx.ui;
 			});
@@ -180,6 +186,7 @@ export async function invokeTool(
 	toolCallId: string,
 	input: ReadonlyDeep<JsonObject> = nativeCreateInput,
 	toolName = "artefact",
+	start: () => Promise<void> = () => session.prompt("Exercise the native artefact tool"),
 ) {
 	const sdk = await loadSdkPublicExport("@earendil-works/pi-ai");
 	assert.ok(hasStreamFactory(sdk));
@@ -227,7 +234,7 @@ export async function invokeTool(
 		return stream;
 	});
 	try {
-		await session.prompt("Exercise the native artefact tool");
+		await start();
 		return outcomes;
 	} finally {
 		restoreStream();

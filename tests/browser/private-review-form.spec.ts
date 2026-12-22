@@ -112,7 +112,7 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	const original = await transcript();
 	const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
 	await select.check();
-	const send = page.getByRole("button", { name: "Send selected" });
+	const send = page.getByRole("button", { name: "Share selected…" });
 	await send.click();
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
 	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
@@ -121,7 +121,7 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	await expect(dialog).toContainText("Pi conversation · Harbour <review>");
 	await expect(dialog).not.toContainText("annotation_");
 	await expect(dialog).toContainText(
-		"Pi can see them when you next message it on this branch. Send does not start a reply.",
+		"Ask Pi shares these comments and their targets and requests a reply now. Send for later adds them to this branch without requesting a reply.",
 	);
 	await expect(dialog.getByText("Whole artefact", { exact: true })).toBeVisible();
 	await expect(dialog).not.toContainText("Comment 19");
@@ -129,7 +129,7 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	await expect(dialog).toBeHidden();
 	expect(await transcript()).toBe(original);
 	await send.click();
-	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	const saved = await transcript();
 	const appended = saved.slice(original.length).trim().split("\n");
@@ -167,9 +167,9 @@ test("pages through literal Pi replies to a sent comment in newest-first order",
 	await comments.click();
 	await pairPreview(page, terminal);
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
-	await page.getByRole("button", { name: "Send selected" }).click();
+	await page.getByRole("button", { name: "Share selected…" }).click();
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
-	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	await comments.click();
 	await pairPreview(page, terminal);
@@ -235,7 +235,7 @@ test("returns to reading after Add comment and lets the reader choose what to se
 	const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
 	await expect(select).toBeEnabled();
 	await expect(select).not.toBeChecked();
-	await expect(page.getByRole("button", { name: "Send selected" })).toBeDisabled();
+	await expect(page.getByRole("button", { name: "Share selected…" })).toBeDisabled();
 	await whole.press("Enter");
 	await expect(editor).toBeFocused();
 	await expect(editor).toHaveValue("");
@@ -262,7 +262,7 @@ test("sends a pin after reopening the editor on its element", async ({ page }) =
 	const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
 	await expect(select).toBeEnabled();
 	await select.check();
-	const send = page.getByRole("button", { name: "Send selected" });
+	const send = page.getByRole("button", { name: "Share selected…" });
 	await editor.fill("Keep my private draft");
 	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
 	await editor.fill("");
@@ -277,7 +277,7 @@ test("sends a pin after reopening the editor on its element", async ({ page }) =
 	await expect(pin).not.toContainText(/Node ID|Comment ID|annotation_|[a-f0-9]{64}/u);
 	await expect(dialog).toContainText(/Pi conversation · Started \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC/u);
 	await expect(pin).toContainText(/Relative position x [\d.]+, y [\d.]+/u);
-	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	await terminal.quit();
 });
@@ -302,7 +302,7 @@ test("shows the selected passage and offset before sharing a text comment", asyn
 	await page.getByRole("textbox", { name: "Text comment" }).fill("Use a more specific title");
 	await submitComment(page, page.getByRole("button", { name: "Add comment" }), "Use a more specific title");
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
-	await page.getByRole("button", { name: "Send selected" }).press("Enter");
+	await page.getByRole("button", { name: "Share selected…" }).press("Enter");
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
 	await expect(dialog.locator("blockquote")).toHaveText("report");
 	await expect(dialog.getByText("Use a more specific title", { exact: true })).toBeVisible();
@@ -340,7 +340,7 @@ test("returns missing comments to private editing and requires a new selection a
 	await expect(check).toHaveAccessibleDescription(/private again/u);
 	const other = page.getByRole("checkbox", { name: "Select comment 2", exact: true });
 	await other.check();
-	const send = page.getByRole("button", { name: "Send selected" });
+	const send = page.getByRole("button", { name: "Share selected…" });
 	await expect(send).toBeEnabled();
 	await routeNextComment(page, "check-send", (route) =>
 		route.fulfill({ json: { kind: "feedback", status: "released" } }),
@@ -358,7 +358,7 @@ test("returns missing comments to private editing and requires a new selection a
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
 	await expect(dialog).toContainText("Comment 20");
 	await expect(dialog).not.toContainText("Comment 19");
-	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	await terminal.quit();
 });

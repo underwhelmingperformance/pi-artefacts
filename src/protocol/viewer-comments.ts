@@ -123,6 +123,7 @@ export type ViewerCommentInput<
 	  } & ViewerMutation<Operation>)
 	| ({ readonly action: "delete"; readonly annotationId: AnnotationId } & ViewerMutation<Operation>)
 	| ({ readonly action: "send"; readonly annotationIds: readonly AnnotationId[] } & ViewerMutation<Operation>)
+	| ({ readonly action: "ask"; readonly annotationIds: readonly AnnotationId[] } & ViewerMutation<Operation>)
 	| {
 			readonly action: "replies";
 			readonly capability: string;
@@ -159,7 +160,7 @@ export type Failure =
 	| "unsafe-session-path"
 	| "attempt-unavailable";
 export type Reply =
-	| { readonly kind: "feedback"; readonly status: "sent" | "pending" | "released" }
+	| { readonly kind: "feedback"; readonly status: "sent" | "started" | "not-started" | "pending" | "released" }
 	| { readonly kind: "replies"; readonly comments: readonly string[]; readonly next?: ReplyId }
 	| { readonly kind: "original"; readonly ticket: string; readonly version: number }
 	| { readonly kind: "earlier"; readonly pins: readonly EarlierCommentSummary[]; readonly cursor?: string }

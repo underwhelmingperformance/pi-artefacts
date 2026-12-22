@@ -32,8 +32,8 @@ test("reads a reply to a sent question from the next version", smoke, async ({ p
 	await submitComment(page, page.getByRole("button", { name: "Add comment" }), question);
 	await page.getByText("Review and send", { exact: true }).click();
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
-	await page.getByRole("button", { name: "Send selected" }).click();
-	await page.getByRole("button", { name: "Send", exact: true }).click();
+	await page.getByRole("button", { name: "Share selected…" }).click();
+	await page.getByRole("button", { name: "Send for later", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 
 	const text = "Yes, the weekend times have changed.";

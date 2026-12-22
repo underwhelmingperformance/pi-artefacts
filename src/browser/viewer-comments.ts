@@ -131,7 +131,9 @@ async function request(endpoint: string, input: WireRequest, signal: Readonly<Ab
 			}
 			fields.set(
 				key,
-				key === "annotationIds" && input.action === "send" ? input.annotationIds.join(",") : String(value),
+				key === "annotationIds" && (input.action === "send" || input.action === "ask")
+					? input.annotationIds.join(",")
+					: String(value),
 			);
 		}
 		const response = await fetch(endpoint, {
@@ -973,7 +975,11 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		} else {
 			hideReview();
 			const messages = {
-				sent: "Comments sent to Pi. Pair again to continue reviewing.",
+				sent: "Comments sent to Pi. To request a reply, tell Pi “Please answer my comments.” Pair again to read replies.",
+				started:
+					"Comments sent. Pi started a reply in this conversation. When Pi finishes, pair again and open Comments to read replies. After a revision, look in Earlier.",
+				"not-started":
+					"Comments sent to Pi. A reply did not start. In the paired conversation, tell Pi “Please answer my comments.” You do not need to send them again.",
 				confirmed: "Pi confirmed the earlier delivery to the original branch. Pair again to continue reviewing.",
 				pending: deliveryUnknown,
 				released: releasedFeedback,

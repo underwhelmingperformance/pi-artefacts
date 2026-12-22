@@ -16,6 +16,7 @@ import type { PiCommandOrigin } from "./branch-selection.ts";
 import { ExactReviewSession } from "./exact-review-session.ts";
 import { PiFeedbackDelivery } from "./feedback-delivery.ts";
 import type { PiRegistryBranch, PiRegistryContext } from "./registry-append.ts";
+import type { ReplyRequests } from "./reply-requests.ts";
 import {
 	boundedReviewBranch,
 	canSelectPointDirectly,
@@ -60,6 +61,7 @@ export function nativeReviewCommands(runtime: Readonly<PiAuthoringRuntime>): Nat
 }
 
 interface PrivateReviewHost {
+	readonly replies?: ReplyRequests;
 	readonly pi: Readonly<Pick<ExtensionAPI, "sendMessage">>;
 	readonly ctx: PiRegistryContext;
 	readonly lifetime: Readonly<AbortSignal>;
@@ -235,7 +237,10 @@ export class PiPrivateReview {
 				...(binding.feedback.kind === "pi" &&
 				binding.feedback.sessionId === origin.sessionId &&
 				binding.feedback.bindingId === binding.id
-					? { feedback: new PiFeedbackDelivery(this.#host.pi, this.#host.ctx) }
+					? {
+							feedback: new PiFeedbackDelivery(this.#host.pi, this.#host.ctx),
+							...(this.#host.replies ? { replies: this.#host.replies } : {}),
+						}
 					: {}),
 				observe: (operationSignal, receipt) =>
 					this.#savedPoints.observe(signal, receipt ? { receipt } : projected, operationSignal),

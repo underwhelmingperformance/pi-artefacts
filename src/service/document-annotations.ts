@@ -58,7 +58,7 @@ import type {
 } from "../storage/review-journals.ts";
 import type { StoreRoot } from "../storage/store-root.ts";
 import { deliverFeedback, feedbackRequest } from "./annotation-feedback.ts";
-import type { FeedbackObservation, FeedbackRequest, FeedbackResult } from "./annotation-feedback.ts";
+import type { FeedbackObservation, FeedbackRequest, FeedbackDelivery } from "./annotation-feedback.ts";
 
 interface DocumentAnnotationSelection {
 	readonly canSaveDrafts: boolean;
@@ -741,7 +741,7 @@ export class DocumentAnnotations {
 		value: unknown,
 		authority: AnnotationBindingAuthority,
 		observe: (record: FeedbackRecord, action: FeedbackRequest["action"], title: string) => Promise<FeedbackObservation>,
-	): Promise<FeedbackResult> {
+	): Promise<FeedbackDelivery> {
 		const request = feedbackRequest(value);
 		const { key, generation } = this.#selection;
 		return this.#withFeedback(authority, (journal, title) =>

@@ -157,7 +157,7 @@ interface IssuedOperation {
 	latestRevision: number;
 	delivered?: DeliveredPage;
 	submission?: {
-		readonly input: DocumentSubmission | Extract<FeedbackRequest, { readonly action: "send" }>;
+		readonly input: DocumentSubmission | Exclude<FeedbackRequest, { readonly action: "check-send" }>;
 		outcome: "unknown" | "stale";
 	};
 }
@@ -165,7 +165,7 @@ interface IssuedOperation {
 type Input =
 	| NonNullable<ReturnType<typeof viewerCommentInput>>
 	| { readonly action: "rendition"; readonly ticket: string; readonly origin: string };
-type FeedbackInput = Extract<Input, { readonly action: "send" | "check-send" }>;
+type FeedbackInput = Extract<Input, { readonly action: "send" | "ask" | "check-send" }>;
 type SubmissionInput = Extract<Input, { readonly action: "add" | "edit" | "delete" }>;
 type AdmittedInput = Exclude<Input, { readonly action: "prepare" | "start" }>;
 type CloseInput = Extract<Input, { readonly action: "close" }>;
@@ -1100,7 +1100,12 @@ class PairedViewerComments {
 			await this.#draft(exchange, session, input, authority);
 			return;
 		}
-		if (input.action === "send" || input.action === "check-send" || input.action === "replies") {
+		if (
+			input.action === "send" ||
+			input.action === "ask" ||
+			input.action === "check-send" ||
+			input.action === "replies"
+		) {
 			await this.#feedback(exchange, session, input, authority);
 			return;
 		}
@@ -1577,7 +1582,7 @@ class PairedViewerComments {
 			await exchange.respond(stale, authority.signal);
 			return;
 		}
-		if (request.action === "send") {
+		if (request.action !== "check-send") {
 			operation.submission ??= { input: request, outcome: "unknown" };
 			if (!isDeepStrictEqual(operation.submission.input, request)) {
 				await exchange.respond(conflict, authority.signal);
@@ -1591,13 +1596,21 @@ class PairedViewerComments {
 
 		let result: FeedbackResult = { status: "pending" };
 		try {
-			result = await session.feedback(request, authority);
+			// Delivery advances Pi past the original branch point. The session checks the new receipt before a reply.
+			result = await session.feedback(request, {
+				signal: authority.signal,
+				requireCurrent: () => {
+					this.#available();
+					this.#lifetime.signal.throwIfAborted();
+					authority.signal.throwIfAborted();
+				},
+			});
 		} catch (error) {
 			if (reviewConflict(error, "binding") || reviewConflict(error, "authority")) {
 				throw error;
 			}
 			if (revisionConflict(error) || reviewConflict(error, "operation")) {
-				if (input.action === "send" && operation.submission !== undefined) {
+				if (input.action !== "check-send" && operation.submission !== undefined) {
 					operation.submission.outcome = "stale";
 				}
 				await exchange.respond(revisionConflict(error) ? stale : conflict, authority.signal);
@@ -1617,7 +1630,7 @@ class PairedViewerComments {
 		this.#lastTabClosed = true;
 		this.stop();
 		if (!exchange.disconnected.aborted) {
-			const status = result.status === "sent" ? "sent" : "pending";
+			const status = result.status === "sent" ? (result.reply ?? "sent") : "pending";
 			await Promise.try(() => exchange.respond(jsonReply(200, { kind: "feedback", status }))).catch(() => false);
 		}
 	}

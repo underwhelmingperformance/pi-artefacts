@@ -153,7 +153,14 @@ export function decodeFeedbackReply(
 	if (kind === "error" && failure(reason)) {
 		return { kind, reason };
 	}
-	if (kind === "feedback" && (status === "sent" || status === "pending" || status === "released")) {
+	if (
+		kind === "feedback" &&
+		(status === "sent" ||
+			status === "started" ||
+			status === "not-started" ||
+			status === "pending" ||
+			status === "released")
+	) {
 		return { kind, status };
 	}
 	return undefined;

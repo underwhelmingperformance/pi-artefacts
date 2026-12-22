@@ -104,11 +104,11 @@ test("the installed extension saves feedback, reopens the revision and exports i
 	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
 	await page.getByText("Review and send", { exact: true }).click();
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
-	await page.getByRole("button", { name: "Send selected" }).click();
+	await page.getByRole("button", { name: "Share selected…" }).click();
 	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
 	await expect(dialog).toContainText(comment);
 	expect(await transcript()).toBe(before);
-	await dialog.getByRole("button", { name: "Send", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	await author.quit({ stop: true });
 	const sent = await transcript();

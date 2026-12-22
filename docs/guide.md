@@ -235,12 +235,13 @@ choosing **Refresh comments**.
 
 ### Share feedback and read replies
 
-1. Select comments on the current page and choose **Send selected**.
-2. Check the session title or start time, the version and the selected comments. Choose **Send** to add the comments and
-   their targets to that conversation. Pi displays a receipt. Sending ends the pairing. Unselected comments and drafts
-   stay private.
-3. Ask Pi to respond. Sending alone does not start a model turn. Pi can reply on the receiving branch even after
-   publishing a revision. Checking out another version ends reply access for those comments.
+1. Select comments on the current page and choose **Share selected…**.
+2. Check the conversation, title, version and the comments with their targets. Choose **Ask Pi** to request a reply in
+   that conversation now or **Send for later** to share the comments without requesting a reply. Both choices end the
+   pairing. Unselected comments and drafts stay private.
+3. Look in the Pi conversation for the receipt. If Pi received the comments but could not start, type “Please answer my
+   comments” there. You do not need to share them again. A request can finish without a saved answer. Pi can still
+   answer on that branch after publishing a revision. Checking out another version ends reply access for those comments.
 4. Pair again on the current version. For a question about a previous version, expand **Earlier comments**. Choose
    **Replies** beside a sent comment to see the original version and newest replies first. Use **Older replies** to
    continue or **Newest replies** to refresh. Press Escape to return.

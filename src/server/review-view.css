@@ -105,7 +105,7 @@
 	@apply flex flex-wrap justify-end gap-2;
 }
 
-#confirm-send:enabled,
+#confirm-ask:enabled,
 #confirm-revision:enabled {
 	@apply border-accent bg-accent text-surface;
 }

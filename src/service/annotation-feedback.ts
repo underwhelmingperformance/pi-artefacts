@@ -9,9 +9,15 @@ import type { FeedbackJournal } from "../storage/review-journals.ts";
 
 type Destination = Omit<FeedbackSelection, "scopeId" | "batchId" | "expectedRevision" | "annotationIds">;
 export type FeedbackRequest =
-	| ({ readonly action: "send" } & Pick<FeedbackSelection, "batchId" | "expectedRevision" | "annotationIds">)
+	| ({ readonly action: "send" | "ask" } & Pick<FeedbackSelection, "batchId" | "expectedRevision" | "annotationIds">)
 	| { readonly action: "check-send"; readonly batchId: BatchId };
-export type FeedbackResult = { readonly status: "sent" | "pending" } | { readonly status: "released" };
+type DeliveryStatus = { readonly status: "sent" } | { readonly status: "pending" | "released" };
+export type FeedbackDelivery =
+	| DeliveryStatus
+	| { readonly status: "ready"; readonly sessionId: string; readonly entryId: string; readonly recheck: () => void };
+export type FeedbackResult =
+	| { readonly status: "sent"; readonly reply?: "started" | "not-started" }
+	| { readonly status: "released" | "pending" };
 
 export class FeedbackUncertainError extends Error {
 	override readonly name = "FeedbackUncertainError";
@@ -36,7 +42,7 @@ export function feedbackRequest(value: unknown): FeedbackRequest {
 		]);
 		const action = fields.get("action");
 		const batch = parseIdentifier("batch", fields.get("batchId"));
-		if (batch.ok && action === "send") {
+		if (batch.ok && (action === "send" || action === "ask")) {
 			return {
 				action,
 				batchId: batch.value,
@@ -55,7 +61,7 @@ function checkDestination(selection: FeedbackSelection, destination: Destination
 	if (
 		selection.sessionId !== destination.sessionId ||
 		selection.bindingId !== destination.bindingId ||
-		(action === "send" && selection.bindingGeneration !== destination.bindingGeneration) ||
+		(action !== "check-send" && selection.bindingGeneration !== destination.bindingGeneration) ||
 		!sameReference(selection.ref, destination.ref)
 	) {
 		throw new ReviewConflictError("authority");
@@ -68,11 +74,12 @@ export async function deliverFeedback(
 	destination: Destination,
 	observe: ObserveFeedback,
 	requireCurrent: () => void,
-): Promise<FeedbackResult> {
+): Promise<FeedbackDelivery> {
 	const { batchId } = request;
 	const record =
-		request.action === "send"
-			? await journal.freeze(
+		request.action === "check-send"
+			? await journal.get(batchId)
+			: await journal.freeze(
 					{
 						...destination,
 						scopeId: journal.scopeId,
@@ -81,8 +88,7 @@ export async function deliverFeedback(
 						expectedRevision: request.expectedRevision,
 					},
 					requireCurrent,
-				)
-			: await journal.get(batchId);
+				);
 	requireCurrent();
 	if (!record) {
 		throw new ReviewConflictError("operation");
@@ -111,6 +117,7 @@ export async function deliverFeedback(
 			throw new ReviewConflictError("authority");
 		}
 	}
+	const ask = request.action === "ask" && evidence.kind === "absent";
 	try {
 		if (evidence.kind === "absent") {
 			evidence.send(requireCurrent);
@@ -120,6 +127,9 @@ export async function deliverFeedback(
 			}
 		}
 		await journal.deliver(batchId, evidence.entryId, evidence.recheck);
+		if (ask) {
+			return { status: "ready", sessionId: selection.sessionId, entryId: evidence.entryId, recheck: evidence.recheck };
+		}
 		return { status: "sent" };
 	} catch (error) {
 		throw new FeedbackUncertainError(error);

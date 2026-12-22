@@ -79,7 +79,7 @@ describe("feedback messages for Pi", () => {
 			'Increase the contrast. Use "ink".',
 			"Element pin · Sales",
 			"Label the axis.",
-			"Message Pi on this branch to ask for a reply.",
+			"Open Comments in the viewer to read replies.",
 		]);
 	});
 

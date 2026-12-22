@@ -52,7 +52,7 @@ function parseSelection(value: string | undefined): readonly AnnotationId[] | un
 function parseMutation(
 	fields: ReadonlyMap<string, string>,
 	capability: string,
-	action: "add" | "edit" | "delete" | "send" | "save-draft" | "discard-draft",
+	action: "add" | "edit" | "delete" | "send" | "ask" | "save-draft" | "discard-draft",
 ): Input | undefined {
 	const operation = parseIdentifier("operation", fields.get("operation"));
 	const revision = parseRevision(fields.get("revision"));
@@ -60,7 +60,7 @@ function parseMutation(
 		return undefined;
 	}
 	const mutation = { capability, operation: operation.value, revision };
-	if (action === "send") {
+	if (action === "send" || action === "ask") {
 		const annotationIds = parseSelection(fields.get("annotationIds"));
 		return fields.size === 5 && revision > 0 && annotationIds ? { ...mutation, action, annotationIds } : undefined;
 	}
@@ -212,6 +212,7 @@ export function viewerCommentInput(body: string): Input | undefined {
 		action === "edit" ||
 		action === "delete" ||
 		action === "send" ||
+		action === "ask" ||
 		action === "save-draft" ||
 		action === "discard-draft"
 	) {

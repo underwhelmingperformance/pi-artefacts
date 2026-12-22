@@ -33,7 +33,7 @@ export const feedbackRendering: MessageRenderer = (message, { expanded, outputPa
 		for (const { target, text } of comments) {
 			lines.push(theme.fg("muted", targetLabel(target, expanded)), receiptText(text, expanded));
 		}
-		lines.push(theme.fg("dim", "Message Pi on this branch to ask for a reply."));
+		lines.push(theme.fg("dim", "Open Comments in the viewer to read replies."));
 		return new Text(lines.join("\n"), outputPad, 0);
 	} catch {
 		return new Text("Pi could not display this artefact feedback.", outputPad, 0);

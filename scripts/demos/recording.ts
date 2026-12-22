@@ -53,12 +53,12 @@ export async function studio(
 			const frame = await visiblePage.screenshot();
 			await capture({ caption, frame: `data:image/png;base64,${frame.toString("base64")}` }, frames);
 		}
-		async function click(target: Readonly<Pick<Locator, "click" | "boundingBox">>, caption: string) {
+		async function click(target: Readonly<Pick<Locator, "click" | "boundingBox" | "page">>, caption: string) {
 			await target.click({ trial: true });
 			const box = await target.boundingBox();
 			assert.ok(box);
 			const end = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-			await show(caption, 6);
+			await show(caption, 6, target.page());
 			await pMap(
 				[0, 0.04, 0.12, 0.24, 0.4, 0.56, 0.72, 0.84, 0.93, 0.98, 1],
 				async (factor) => {

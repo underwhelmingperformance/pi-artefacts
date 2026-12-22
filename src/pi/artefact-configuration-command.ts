@@ -42,6 +42,7 @@ import { captureCleanupCommand } from "./capture-cleanup-command.ts";
 import type { AdmittedCaptureCleanup } from "./capture-cleanup.ts";
 import { publishedContentUsageCommand } from "./published-content-usage-command.ts";
 import type { PublishedContentUsageClient, PublishedContentUsageResult } from "./published-content-usage-command.ts";
+import type { ReplyRequests } from "./reply-requests.ts";
 
 interface ConfigurationView {
 	readonly agentFile: string;
@@ -611,6 +612,7 @@ async function appDataGrantCommand(
 
 export function registerArtefactConfigurationCommand(
 	pi: Readonly<Pick<ExtensionAPI, "registerCommand" | "sendMessage">>,
+	replies: ReplyRequests,
 	settings: ArtefactSettings,
 	activeStorageRoot: () => string | undefined,
 	sessionTransitioning: () => boolean,
@@ -652,6 +654,7 @@ export function registerArtefactConfigurationCommand(
 		getArgumentCompletions: completeArtefacts,
 		handler: async (args: string, ctx: ReadonlyDeep<ExtensionCommandContext>): Promise<void> => {
 			const text = args.trim();
+			replies.commandStarted(ctx);
 			const interactive = ctx.mode === "tui" && ctx.hasUI;
 			if (interactive && (text === "help" || text.startsWith("help "))) {
 				await showHelp(text.slice(4).trim(), ctx);
