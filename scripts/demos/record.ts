@@ -61,6 +61,21 @@ await page.setContent(html);
 const image = await page.locator("#sky").screenshot();
 await page.setViewportSize({ width: 1280, height: 720 });
 
+{
+	await using earlier = await startPi(home);
+	await earlier.init();
+	await earlier.publishPage(
+		"A solar eclipse",
+		"Why eclipses are rare",
+		"<p>Most months, the Moon’s shadow passes above or below Earth because the Moon’s orbit is tilted.</p>",
+	);
+	await earlier.publishPage(
+		"The phases of the Moon",
+		"From new Moon to full Moon",
+		"<p>As the Moon orbits Earth, we see different amounts of its sunlit half.</p>",
+	);
+}
+
 const pi = resources.use(await startPi(home));
 await pi.init();
 const main = await record("create", page);
@@ -95,8 +110,8 @@ pi.screen.input("\u0015");
 const done = nextFrame(firstReply);
 const first = await pi.publish(html, image);
 await done();
-async function openSelection(showPicker?: () => Promise<void>) {
-	const choose = nextFrame("Open a recent artefact on this branch");
+async function openSelection(version: number, showPicker?: () => Promise<void>) {
+	const choose = nextFrame(`→ 1. A solar eclipse · v${version}`);
 	async function select() {
 		await choose();
 		await showPicker?.();
@@ -105,7 +120,7 @@ async function openSelection(showPicker?: () => Promise<void>) {
 	const [url] = await Promise.all([pi.picker(), select()]);
 	return url;
 }
-const url = await openSelection(() =>
+const url = await openSelection(1, () =>
 	main.capture({ data: pi.drain(), caption: "Type /artefacts and choose the published version." }, 48),
 );
 await page.goto(url);
@@ -225,27 +240,65 @@ await revisions.show("Your original comments stay with version 1.");
 await revisions.finish();
 
 const gallery = await record("gallery", page);
-await page.goto(await pi.gallery());
+const library = await openSelection(2, async () => {
+	await gallery.capture({ data: pi.drain(), caption: "Open /artefacts to find the original eclipse diagram." }, 44);
+	const selected = nextFrame("→ Library in browser · this workspace");
+	pi.screen.input("\u001B[B");
+	pi.screen.input("\u001B[B");
+	pi.screen.input("\u001B[B");
+	await selected();
+	await gallery.capture({ data: pi.drain(), caption: "Browse the library across conversations." }, 38);
+});
+await page.goto(library);
 const search = page.getByRole("searchbox", { name: "Search" });
-await search.waitFor();
-await gallery.show("Use /artefacts gallery to browse your publications.");
-await search.fill("corona");
-await gallery.click(button("Search"), "Search the text of the latest version.");
-const found = page.getByRole("link", { name: "History for A solar eclipse", exact: true });
-await page.getByText("This halo is the corona.", { exact: false }).waitFor();
-await gallery.click(found, "Select the result to see its history.");
-await page.getByRole("heading", { name: "Version 2: A solar eclipse" }).waitFor();
-await gallery.show("Compare publication notes without changing the conversation.", 48);
+const results = page.getByRole("region", { name: "Results" });
+const phases = results.getByRole("listitem").filter({ hasText: "From first contact to emergence" });
+await expect(results.getByRole("heading", { name: "The phases of the Moon" })).toBeInViewport();
+await gallery.show("Search for “eclipse”.", 25);
+await search.fill("eclipse");
+await gallery.click(button("Search"), "Search for “eclipse”.");
+async function checkResults() {
+	await expect(search).toHaveValue("eclipse");
+	await expect(search).toHaveAccessibleDescription(
+		"Search titles, descriptions and text in the latest published version.",
+	);
+	await expect(page.getByRole("combobox", { name: "Created in" })).toHaveValue("workspace");
+	await expect(results.getByRole("heading", { level: 3 })).toHaveText(["A solar eclipse", "A solar eclipse"]);
+	await expect(results.getByText("Why eclipses are rare")).toBeInViewport();
+	await expect(phases.getByText("From first contact to emergence")).toBeInViewport();
+}
+await checkResults();
+await gallery.show("Two titles match. Look for “From first contact to emergence”.", 52);
+await gallery.click(phases.getByRole("link", { name: "History for A solar eclipse" }), "Open its history.");
+await expect(page.getByRole("region", { name: "Published versions" }).getByRole("heading", { level: 3 })).toHaveText([
+	"Version 2: A solar eclipse",
+	"Version 1: A solar eclipse",
+]);
+const firstVersion = button("Open version 1 of A solar eclipse");
+await expect(firstVersion).toBeInViewport();
+await gallery.show("Version 1 has the diagram from before the corona update.", 46);
 const openedHistory = page.waitForEvent("popup");
-await gallery.click(button("Open version 1 of A solar eclipse"), "Reopen the original explanation.");
+await gallery.click(firstVersion, "Open version 1 in a new tab.");
 const original = await openedHistory;
-await original.frameLocator("#rendition-viewport iframe").getByRole("heading", { name: "A solar eclipse" }).waitFor();
-assert.equal(await original.frameLocator("#rendition-viewport iframe").getByText(explanation).count(), 0);
-await gallery.show("Browsing history leaves Pi’s selection unchanged.", 52, original);
+const diagram = original.frameLocator("#rendition-viewport iframe");
+await expect(original.getByText("Version 1", { exact: true })).toBeInViewport();
+await expect(original.getByText("Read-only", { exact: true })).toBeInViewport();
+await expect(
+	diagram.getByRole("img", { name: "The Moon covers part of the Sun, leaving a bright crescent." }),
+).toBeInViewport({ ratio: 1 });
+assert.equal(await diagram.getByText(explanation).count(), 0);
+await gallery.show("Version 1 shows the crescent. This tab is read-only.", 57, original);
 await original.close();
+await gallery.click(page.getByRole("link", { name: "Back to results" }), "Close the tab and return to your results.");
+await checkResults();
+await gallery.show("The library kept your search in this workspace.", 40);
+await page.goto(
+	await openSelection(2, () =>
+		gallery.capture({ data: pi.drain(), caption: "Open /artefacts again. Pi still has version 2 selected." }, 60),
+	),
+);
 await gallery.finish();
 
-await page.goto(await openSelection());
 await preview.getByText(explanation).waitFor();
 const data = await record("data", page);
 const access = button("Run with data");

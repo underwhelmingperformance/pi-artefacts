@@ -25,6 +25,17 @@ function binding(result: unknown) {
 
 type Request = ReadonlyDeep<JsonObject> & { readonly action: string };
 
+async function saveDraft(target: Readonly<ReturnType<typeof binding>>, html: string, versionDescription: string) {
+	const { directory, draftId, ...selection } = target;
+	await writeFile(join(directory, "index.html"), html);
+	return {
+		action: "publish",
+		...selection,
+		source: { kind: "draft", draftId },
+		versionDescription,
+	};
+}
+
 const create = () => ({
 	action: "create",
 	format: "html",
@@ -81,7 +92,11 @@ export async function startPi(home: string) {
 	});
 	let serial = 0;
 
-	async function invoke(question: string, ...steps: readonly ((result: unknown) => Request | Promise<Request>)[]) {
+	async function invoke(
+		question: string,
+		reply: string,
+		...steps: readonly ((result: unknown) => Request | Promise<Request>)[]
+	) {
 		const results: unknown[] = [];
 		const calls: { action: string; stream: AgentSession["agent"]["streamFunction"] }[] = [];
 		const unsubscribe = session.subscribe((event) => {
@@ -97,12 +112,7 @@ export async function startPi(home: string) {
 				return last.stream(...args);
 			}
 			const request = await makeRequest(last ? toolValue(results.at(-1), last.action) : undefined);
-			const stream = toolStream(
-				`demo-${++serial}`,
-				request,
-				"artefact",
-				question === prompt ? firstReply : "I added the corona and a button to remember your favourite phase.",
-			);
+			const stream = toolStream(`demo-${++serial}`, request, "artefact", reply);
 			calls.push({ action: request.action, stream });
 			return stream(...args);
 		};
@@ -119,21 +129,29 @@ export async function startPi(home: string) {
 
 	async function publish(html: string, image: Readonly<Buffer>, previous?: Readonly<ReturnType<typeof binding>>) {
 		const save = async (result: unknown) => {
-			const { directory, draftId, ...selection } = previous ?? binding(result);
-			await writeFile(join(directory, "index.html"), html);
-			await writeFile(join(directory, "eclipse.png"), image);
-			return {
-				action: "publish",
-				...selection,
-				source: { kind: "draft", draftId },
-				versionDescription: previous ? "Explain the corona" : "Three phases of a solar eclipse",
-				...(previous && { base_version: 1, app_data: true }),
-			};
+			const target = previous ?? binding(result);
+			await writeFile(join(target.directory, "eclipse.png"), image);
+			const description = previous ? "Explain the corona" : "Three phases of a solar eclipse";
+			const request = await saveDraft(target, html, description);
+			return previous ? { ...request, base_version: 1, app_data: true } : request;
 		};
 		return binding(
 			await (previous
-				? invoke("Explain the corona and let the page remember my preferred phase locally. Publish a revision.", save)
-				: invoke(prompt, create, save)),
+				? invoke(
+						"Explain the corona and let me save my favourite phase locally. Publish version 2.",
+						"I added the corona and a button to remember your favourite phase.",
+						save,
+					)
+				: invoke(prompt, firstReply, create, save)),
+		);
+	}
+
+	async function publishPage(title: string, description: string, html: string) {
+		await invoke(
+			`Publish “${title}” with the description “${description}”.`,
+			`I published “${title}”.`,
+			() => ({ action: "create", format: "html", title, description }),
+			(result) => saveDraft(binding(result), html, description),
 		);
 	}
 
@@ -146,7 +164,7 @@ export async function startPi(home: string) {
 	return {
 		screen,
 		picker: () => openedUrl(session.prompt("/artefacts")),
-		gallery: () => openedUrl(session.prompt("/artefacts gallery")),
+		publishPage,
 		publish,
 		init: () => mode.init(),
 		drain() {
