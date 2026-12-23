@@ -279,7 +279,7 @@ async function exerciseDesktopHandoff(
 			const html = await response.text();
 			assert.equal(response.status, 200);
 			assert.equal(html.includes(`<option value="${scope}" selected>`), true);
-			const titles = [...html.matchAll(/<h3><a href="[^"]+">(?<title>[^<]+)<\/a><\/h3>/gu)]
+			const titles = [...html.matchAll(/<h3>(?<title>[^<]+)<\/h3>/gu)]
 				.map((match) => match.groups?.["title"] ?? "")
 				.toSorted((left, right) => left.localeCompare(right));
 			assert.deepEqual(titles, scope === "session" ? [sessionTitle] : [sessionTitle, otherSessionTitle]);
