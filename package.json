@@ -55,13 +55,13 @@
 		"koffi": "3.3.7",
 		"p-map": "7.1.1",
 		"parse5": "8.1.0",
-		"playwright-core": "1.65.0"
+		"playwright-core": "1.66.1"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-coding-agent": "1.10.0",
 		"@earendil-works/pi-tui": "1.10.0",
 		"@highlightjs/cdn-assets": "11.11.2",
-		"@playwright/test": "1.65.0",
+		"@playwright/test": "1.66.1",
 		"@types/node": "24.19.2",
 		"@xterm/xterm": "6.0.0",
 		"chart.js": "4.6.1",
