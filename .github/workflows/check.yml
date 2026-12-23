@@ -1,17 +1,35 @@
-name: Check
+name: check
 
 on:
-  push:
   pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   check:
-    name: Project checks
+    name: check
+    if: always()
+    needs: [project, browser, packed-package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$JOB_RESULTS"
+
+  project:
+    name: Project checks (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +54,7 @@ jobs:
   browser:
     name: Browser workflows (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -92,5 +110,7 @@ jobs:
         run: >-
           nix develop --ignore-environment --command bash -e -c 'node --version; pnpm --version; command -v cc'
       - name: Check the packed package without network access
+        env:
+          SYSTEM: ${{ matrix.system }}
         run: >-
-          nix build .#checks.${{ matrix.system }}.packed-package --option sandbox true --no-link --print-build-logs
+          nix build ".#checks.$SYSTEM.packed-package" --option sandbox true --no-link --print-build-logs

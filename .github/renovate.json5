@@ -1,0 +1,15 @@
+{
+	$schema: "https://docs.renovatebot.com/renovate-schema.json",
+	semanticCommits: "enabled",
+	packageRules: [
+		{
+			matchPackageNames: ["@types/node"],
+			allowedVersions: "<25",
+		},
+	],
+	postUpgradeTasks: {
+		commands: ["pnpm format"],
+		fileFilters: ["**"],
+		executionMode: "branch",
+	},
+}

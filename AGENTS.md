@@ -98,4 +98,5 @@ A Pi extension for local HTML artefacts. Use the Pi SDK version pinned in `packa
 - Use British English and the term artefact consistently.
 - Describe the current project directly. Do not include a project-origin narrative.
 - Add comments only for hidden maintenance constraints. Put change rationale in commit messages.
-- Use imperative commit subjects and wrap bodies at 72 columns. Explain the problem and why the change addresses it.
+- Use Conventional Commits with an imperative summary, such as `fix(viewer): keep the selected text in view`. Wrap
+  bodies at 72 columns. Explain the problem and why the change addresses it.
