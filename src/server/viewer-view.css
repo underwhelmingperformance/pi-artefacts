@@ -162,7 +162,8 @@ button:disabled {
 }
 
 #following-preview iframe.loading {
-	@apply invisible;
+	/* Chromium can defer resize events in a hidden frame until after the page becomes visible. */
+	@apply opacity-0;
 }
 
 .preview-dialog p {

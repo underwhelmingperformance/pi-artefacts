@@ -29,8 +29,15 @@ if (!Object.is(parent, globalThis) && document.currentScript) {
 				return;
 			}
 			if ("position" in data) {
-				restorePosition(data.position);
-				reply.postMessage("ready", []);
+				const restore = () => {
+					if (innerWidth === 0 || innerHeight === 0) {
+						addEventListener("resize", restore, { once: true });
+						return;
+					}
+					restorePosition(data.position);
+					reply.postMessage("ready", []);
+				};
+				restore();
 				return;
 			}
 			reply.postMessage(capturePosition(), []);

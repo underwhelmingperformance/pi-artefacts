@@ -241,7 +241,7 @@ await review.finish();
 
 const revisions = await record("revisions", page);
 await revisions.click(button("Follow"), "Follow new publications from this conversation.");
-const following = page.getByRole("dialog", { name: "Follow updates" }).frameLocator("iframe:visible");
+const following = page.getByRole("dialog", { name: "Follow updates" }).frameLocator("iframe:not([inert])");
 await following.getByRole("heading", { name: "A solar eclipse" }).waitFor();
 await revisions.show("Version 1 stays visible while Pi works on the revision.", 48);
 const explanation = "At totality, the Sun’s faint outer atmosphere becomes visible. This halo is the corona.";

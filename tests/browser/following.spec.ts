@@ -91,7 +91,7 @@ test("review and Follow keep the static chart and report unsupported content", a
 		await limits.click();
 		await page.getByRole("button", { name: "Follow", exact: true }).click();
 		const dialog = page.getByRole("dialog");
-		await checkChart(dialog.frameLocator("iframe:visible"));
+		await checkChart(dialog.frameLocator("iframe:not([inert])"));
 		await dialog.getByText("Preview omissions").click();
 		await expect(dialog.getByText(warning, { exact: false })).toBeVisible();
 		await dialog.getByRole("button", { name: exitFollow }).click();
@@ -239,7 +239,7 @@ test("Follow preserves a reformatted passage and the last working preview", asyn
 		const follow = page.getByRole("button", { name: "Follow", exact: true });
 		await follow.click();
 		const dialog = page.getByRole("dialog");
-		const preview = dialog.frameLocator("iframe:visible");
+		const preview = dialog.frameLocator("iframe:not([inert])");
 		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
 		await preview.getByText("Expand section").click();
 		const passage = preview.getByText("Read from this passage");
@@ -283,7 +283,7 @@ for (const [kind, before, after] of [
 		try {
 			await page.goto(viewer.url);
 			await page.getByRole("button", { name: "Follow", exact: true }).click();
-			const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+			const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 			const passage = preview.getByText("Read from here", { exact: true }).first();
 			const top = await passage.evaluate((node) => {
 				node.scrollIntoView();
@@ -305,14 +305,14 @@ test("Escape closes Follow from a disclosure inside the preview", async ({ page 
 		const follow = page.getByRole("button", { name: "Follow", exact: true });
 		await follow.click();
 		const dialog = page.getByRole("dialog", { name: "Follow updates" });
-		const disclosure = dialog.frameLocator("iframe:visible").getByText("Expand section");
+		const disclosure = dialog.frameLocator("iframe:not([inert])").getByText("Expand section");
 		const enterPreview = async () => {
 			await expect(dialog.getByRole("status")).toContainText("Following version 1");
 			await expect(dialog.getByRole("button", { name: exitFollow })).toBeFocused();
 			await page.keyboard.press("Tab");
 			await expect(disclosure).toBeFocused();
 			await page.keyboard.press("Enter");
-			await expect(dialog.frameLocator("iframe:visible").getByText("Details", { exact: true })).toBeVisible();
+			await expect(dialog.frameLocator("iframe:not([inert])").getByText("Details", { exact: true })).toBeVisible();
 		};
 		await enterPreview();
 		const replay = await page.evaluateHandle(() => {
@@ -357,6 +357,49 @@ test("Escape closes Follow without cancelling the element picker", async ({ page
 	await terminal.quit();
 });
 
+test("Follow waits for layout before restoring a scrollable passage", async ({ page }) => {
+	const paragraphs = Array.from({ length: 60 }, (_, index) => `<p>Paragraph ${index}</p>`).join("");
+	const content = `<style>main { height: 100vh; overflow: auto } p { height: 40px; margin: 0 }</style><main>${paragraphs}</main>`;
+	const viewer = await startFollowing(revision(1, content));
+	try {
+		await page.addInitScript(() => {
+			if (!Object.is(parent, globalThis)) {
+				addEventListener("message", (event) => {
+					if (event.source === parent && innerHeight === 0) {
+						document.documentElement.dataset["beforeLayout"] = "";
+					}
+				});
+				return;
+			}
+			const observer = new MutationObserver(() => {
+				const next = document.querySelector('iframe[title="Preview of version 2"]');
+				if (next instanceof HTMLIFrameElement) {
+					next.style.display = "none";
+					observer.disconnect();
+				}
+			});
+			observer.observe(document, { subtree: true, childList: true });
+		});
+		await page.goto(viewer.url);
+		const dialog = page.getByRole("dialog");
+		const incoming = dialog.getByTitle("Preview of version 2");
+		await page.getByRole("button", { name: "Follow", exact: true }).click();
+		const main = dialog.frameLocator("iframe:not([inert])").locator("main");
+		await main.evaluate((node) => {
+			node.scrollTop = 600;
+		});
+		viewer.select(revision(2, content));
+		await expect(incoming.contentFrame().locator("html")).toHaveAttribute("data-before-layout", "");
+		await incoming.evaluate((node) => {
+			node.style.display = "";
+		});
+		await expect(dialog.getByRole("status")).toContainText("Following version 2");
+		expect(await main.evaluate((node) => node.scrollTop)).toBe(600);
+	} finally {
+		await viewer.close();
+	}
+});
+
 test("Follow keeps a passage in a scrollable main when text is inserted above it", async ({ page }) => {
 	const paragraphs = Array.from({ length: 60 }, (_, index) => `<p>Paragraph ${index}</p>`).join("");
 	const content = (prefix: string) =>
@@ -365,7 +408,7 @@ test("Follow keeps a passage in a scrollable main when text is inserted above it
 	try {
 		await page.goto(viewer.url);
 		await page.getByRole("button", { name: "Follow", exact: true }).click();
-		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
 		const main = preview.locator("main");
 		await main.evaluate((node) => {
@@ -397,7 +440,7 @@ test("Follow keeps a visible entry in a reverse list", async ({ page }) => {
 	try {
 		await page.goto(viewer.url);
 		await page.getByRole("button", { name: "Follow", exact: true }).click();
-		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
 		const main = preview.locator("main");
 		await main.evaluate((node) => {
@@ -422,7 +465,7 @@ test("Follow keeps the passage when scrolling moves between the page and main", 
 	try {
 		await page.goto(viewer.url);
 		await page.getByRole("button", { name: "Follow", exact: true }).click();
-		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 		const passage = preview.getByText("Paragraph 20", { exact: true });
 		await passage.evaluate((node) => {
 			node.scrollIntoView();
@@ -460,7 +503,7 @@ for (const [panel, scroller, initial, change] of [
 		try {
 			await page.goto(viewer.url);
 			await page.getByRole("button", { name: "Follow", exact: true }).click();
-			const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+			const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 			await expect(preview.getByRole("heading")).toHaveText("Edition 1");
 			await preview.locator(scroller).evaluate((node) => {
 				node.scrollTop = 800;
@@ -486,7 +529,7 @@ test("Follow keeps the visible line when a partially visible panel gets shorter"
 	try {
 		await page.goto(viewer.url);
 		await page.getByRole("button", { name: "Follow", exact: true }).click();
-		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
 		await preview.locator("main").evaluate((node) => {
 			node.scrollTop = 400;
@@ -514,7 +557,7 @@ test("Follow restores nested scroll positions when both areas show the same pass
 	try {
 		await page.goto(viewer.url);
 		await page.getByRole("button", { name: "Follow", exact: true }).click();
-		const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+		const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 		await expect(preview.getByRole("heading")).toHaveText("Edition 1");
 		const areas = preview.locator("main, section");
 		const offsets = () => areas.evaluateAll((nodes) => nodes.map((node) => node.scrollTop));
@@ -548,7 +591,7 @@ for (const [kind, style, selector] of [
 		try {
 			await page.goto(viewer.url);
 			await page.getByRole("button", { name: "Follow", exact: true }).click();
-			const preview = page.getByRole("dialog").frameLocator("iframe:visible");
+			const preview = page.getByRole("dialog").frameLocator("iframe:not([inert])");
 			await expect(preview.getByRole("heading", { level: 1 })).toHaveText("Edition 1");
 			const blocks = preview.locator(selector);
 			const offsets = () => blocks.evaluateAll((nodes) => nodes.map((node) => node.scrollLeft));
