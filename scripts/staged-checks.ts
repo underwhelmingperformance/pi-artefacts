@@ -580,7 +580,17 @@ export function selectChecks(diff: string, inventory: readonly string[]): Checks
 			}
 			continue;
 		}
-		if (path === "scripts/check-staged.ts" || path === "scripts/staged-checks.ts") {
+		if (path === "nix/checks.nix") {
+			packed = true;
+			continue;
+		}
+		if (
+			path === ".githooks/pre-commit" ||
+			path === "flake.nix" ||
+			path === "nix/check-staged.sh" ||
+			path === "scripts/check-staged.ts" ||
+			path === "scripts/staged-checks.ts"
+		) {
 			tests.add("tests/scripts/staged-checks.test.ts");
 			tests.add("tests/scripts/staged-files.test.ts");
 			continue;

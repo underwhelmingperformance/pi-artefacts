@@ -28,7 +28,14 @@ async function git(cwd: string, ...args: readonly string[]): Promise<void> {
 }
 
 describe("pre-commit", () => {
-	it("checks the staged revision of a partially staged file without changing the working copy", async () => {
+	it.each([
+		{ files: [], checks: "" },
+		{
+			files: [".github/workflows/check.yml"],
+			checks:
+				"actionlint .github/workflows/check.yml\nzizmor --offline --persona pedantic .github/workflows/check.yml\n",
+		},
+	])("checks only the staged revision with additional files $files", async ({ files, checks }) => {
 		await using directory = await mkdtempDisposable(join(tmpdir(), "staged files "));
 		const cwd = directory.path;
 		const hooks = fileURLToPath(new URL("../../.githooks", import.meta.url));
@@ -36,12 +43,23 @@ describe("pre-commit", () => {
 		assert.ok(pnpm !== undefined, "Run the hook test through the pinned pnpm executable");
 		await mkdir(join(cwd, "bin"));
 		await symlink(pnpm, join(cwd, "bin", "pnpm"));
+		const runner = fileURLToPath(new URL("../../nix/check-staged.sh", import.meta.url));
+		await symlink(runner, join(cwd, "bin", "nix"));
+		const log = join(cwd, "checks");
+		await writeFile(log, "");
+		await Promise.all(
+			["actionlint", "zizmor"].map((tool) =>
+				writeFile(join(cwd, "bin", tool), `#!/bin/sh\necho ${tool} "$@" >> "$HOME/checks"\n`, { mode: 0o755 }),
+			),
+		);
 		await git(cwd, "init", "--quiet");
 		await mkdir(join(cwd, "node_modules"));
 		await writeFile(join(cwd, "node_modules", "stale"), "obsolete");
 		await writeFile(join(cwd, "package.json"), JSON.stringify({ private: true, type: "module" }));
 		await writeFile(join(cwd, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\nimporters:\n  .: {}\n");
-		await git(cwd, "add", "package.json", "pnpm-lock.yaml");
+		await mkdir(join(cwd, ".github/workflows"), { recursive: true });
+		await writeFile(join(cwd, ".github/workflows/other.yml"), "name: existing");
+		await git(cwd, "add", "package.json", "pnpm-lock.yaml", ".github/workflows/other.yml");
 		await git(
 			cwd,
 			"-c",
@@ -59,18 +77,19 @@ describe("pre-commit", () => {
 		await writeFile(
 			join(cwd, "scripts/check-staged.ts"),
 			`import { existsSync } from "node:fs";
-			import { copyFile } from "node:fs/promises";
+			import { readFile, writeFile } from "node:fs/promises";
+			import { text } from "node:stream/consumers";
 			if (existsSync("node_modules/stale")) throw new Error("Stale dependencies");
-			await copyFile("README.md", ${JSON.stringify(result)});`,
+			await writeFile(${JSON.stringify(result)}, (await readFile("README.md", "utf8")) + await text(process.stdin));`,
 		);
+		await Promise.all(files.map((file) => writeFile(join(cwd, file), "name: check")));
 		await writeFile(prose, "staged");
-		await git(cwd, "add", "scripts/check-staged.ts", "README.md");
+		await git(cwd, "add", "scripts/check-staged.ts", "README.md", ...files);
 		await writeFile(prose, "unstaged");
 		await git(cwd, "-c", `core.hooksPath=${hooks}`, "hook", "run", "pre-commit");
 
-		await expect(Promise.all([readFile(result, "utf8"), readFile(prose, "utf8")])).resolves.toStrictEqual([
-			"staged",
-			"unstaged",
-		]);
+		await expect(
+			Promise.all([readFile(result, "utf8"), readFile(prose, "utf8"), readFile(log, "utf8")]),
+		).resolves.toStrictEqual(["stagedA\0README.md\0A\0scripts/check-staged.ts\0", "unstaged", checks]);
 	});
 });

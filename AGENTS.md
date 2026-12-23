@@ -21,18 +21,7 @@ A Pi extension for local HTML artefacts. Use the Pi SDK version pinned in `packa
 
 ## Verification
 
-- Use the staged hook for each commit. Check the index, including both paths of renames and deletions. Run the focused
-  tests for the changed modules and tests selected by explicit browser, native and packaging rules. Broaden the
-  selection for unknown inputs. A shared storage dependency alone does not require the browser or package suite.
-- Run `pnpm check` at feature completion and in CI. Exercise the affected workflows in the browser on the combined
-  feature. Run the installed package test for changes to packaging, dependencies or build outputs, including the SQLite
-  worker.
-- When rebasing verified commits, compare each replayed tree with its tested revision. Reuse a passing result when its
-  source, dependencies, test fixtures, build inputs and environment are unchanged. Run affected checks for any
-  differences, including conflict resolutions. If the impact is unclear, run the full relevant suite. Check the combined
-  feature once and verify the final tree and signatures.
-- Run `pnpm test:integration:offline` manually on an isolated Linux runner once export support is available. Check
-  offline exports before release. An offline package install tests dependency availability, not export behaviour.
+- Install the flake’s Git hooks with `nix run .#install-hooks`.
 
 ## Architecture
 

@@ -8,8 +8,4 @@ test -s "$temporary/changes" || exit 0
 
 git checkout-index --all --prefix="$temporary/project/"
 cd "$temporary/project"
-export pnpm_config_enable_global_virtual_store=true
-export pnpm_config_offline=true
-pnpm install --offline --ignore-scripts --frozen-lockfile
-export UPDATE_SNAPSHOT=none
-pnpm exec node scripts/check-staged.ts <"$temporary/changes"
+nix run --offline --no-update-lock-file .#check-staged <"$temporary/changes"

@@ -293,6 +293,20 @@ describe("staged checks", () => {
 			expected: { tests: sqliteTests, browser: ["tests/browser/gallery.spec.ts"], packed: false },
 		},
 		{
+			change: "the Git hook, flake and one of their tests",
+			diff: "M\0.githooks/pre-commit\0M\0flake.nix\0A\0nix/check-staged.sh\0M\0tests/scripts/staged-files.test.ts\0",
+			expected: {
+				tests: ["tests/scripts/staged-checks.test.ts", "tests/scripts/staged-files.test.ts"],
+				browser: [],
+				packed: false,
+			},
+		},
+		{
+			change: "the Nix package check",
+			diff: "M\0nix/checks.nix\0",
+			expected: { tests: [], browser: [], packed: true },
+		},
+		{
 			change: "the staged selector and runner",
 			diff: "M\0scripts/staged-checks.ts\0M\0scripts/check-staged.ts\0",
 			expected: {

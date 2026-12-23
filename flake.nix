@@ -19,6 +19,30 @@
 					inherit pkgs toolchain;
 				};
 		in {
+			packages = forAllSystems (system:
+				let
+					inherit (forSystem system) pkgs toolchain;
+					check-staged = pkgs.writeShellApplication {
+						name = "check-staged";
+						runtimeInputs = [ toolchain.nodejs toolchain.pnpm pkgs.actionlint pkgs.zizmor ];
+						text = builtins.readFile ./nix/check-staged.sh;
+					};
+				in {
+					inherit check-staged;
+					install-hooks = pkgs.writeShellApplication {
+						name = "install-hooks";
+						runtimeInputs = [ pkgs.git check-staged ];
+						text = ''
+							current=$(git config --get core.hooksPath || true)
+							if [[ -n "$current" && "$current" != .githooks ]]; then
+								echo "Git already uses $current. Call .githooks/pre-commit from your pre-commit hook." >&2
+								exit 1
+							fi
+							git config --local core.hooksPath .githooks
+						'';
+					};
+				});
+
 			checks = forAllSystems (system:
 				let inherit (forSystem system) pkgs toolchain;
 				in {

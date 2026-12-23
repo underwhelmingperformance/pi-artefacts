@@ -15,7 +15,7 @@ dependencies enabled for the native libraries.
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm setup:hooks
+nix run .#install-hooks
 pnpm check
 ```
 
@@ -28,17 +28,19 @@ worktrees if you need to run them concurrently. The build replaces previous outp
 
 ## Check changes
 
-`pnpm setup:hooks` sets the repository's Git hooks directory to `.githooks` for all worktrees. If you use custom hooks,
-call `.githooks/pre-commit` from your existing hook. Run `pnpm check:staged` to check the index before committing. The
-hook checks a temporary copy of the staged files. It installs the staged dependencies offline from the shared pnpm store
-with a frozen lockfile. Run `pnpm install` in each worktree first.
+`nix run .#install-hooks` sets the repository's Git hooks directory to `.githooks` for all worktrees. If you use custom
+hooks, call `.githooks/pre-commit` from your existing hook. Run `pnpm check:staged` to check the index before
+committing. The hook checks a temporary copy of the staged files. It installs the staged dependencies offline from the
+shared pnpm store with a frozen lockfile. Run `pnpm install` in each worktree first.
 
-The hook checks formatting and Markdown. For code changes it also builds the project, checks types, runs the linter and
-selects tests. Changes to the shared database worker run the SQLite suites. Storage and domain modules use matching test
-files when available. The Pi runtime, authoring service and shared reference modules also run the suites for their
-direct callers. The hook selects preview and review tests for HTML renderer changes. Vitest follows imports when no more
-specific rule applies. The hook runs changed tests and selects browser, native and package checks by path. Deletions,
-renames and unrecognised inputs run all suites.
+The flake runs actionlint and zizmor for GitHub workflow changes. Changes to the flake or the hook run the flake
+evaluation and hook tests. The hook checks formatting and Markdown for all changes. For code changes it also builds the
+project, checks types, runs the linter and selects tests. Changes to the shared database worker run the SQLite suites.
+Storage and domain modules use matching test files when available. The Pi runtime, authoring service and shared
+reference modules also run the suites for their direct callers. The hook selects preview and review tests for HTML
+renderer changes. Vitest follows imports when no more specific rule applies. The hook runs changed tests and selects
+browser, native and package checks by path. Deletions and renames in the application and unrecognised inputs run all
+suites.
 
 When a shared viewer change selects the review form, the hook runs its `@smoke` cases. These exercise picking, focus,
 drafts, history and layout. Changing a spec runs the whole file. A fixture change runs all the specs that use that
