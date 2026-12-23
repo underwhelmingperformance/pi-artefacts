@@ -952,12 +952,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					};
 					expect(await visualBounds()).toStrictEqual(unzoomed);
 					await holdClip();
-					await cdp.send("Input.synthesizePinchGesture", {
-						x: 220,
-						y: 110,
-						scaleFactor: 4,
-						relativeSpeed: 2000,
-						gestureSourceType: "touch",
+					await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 3 });
+					await cdp.send("Input.synthesizeScrollGesture", {
+						x: 20,
+						y: 20,
+						xDistance: -146,
+						yDistance: -73,
+						gestureSourceType: "mouse",
+						preventFling: true,
 					});
 					await expect(root).toHaveAttribute("data-visual-resize", "yes");
 					await expect(root).toHaveAttribute("data-visual-scroll", "yes");
@@ -1010,7 +1012,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 						xDistance: -25,
 						yDistance: 0,
 						speed: 1000,
-						gestureSourceType: "touch",
+						gestureSourceType: "mouse",
 						preventFling: true,
 					});
 					await expect(root).toHaveAttribute("data-visual-scroll", "yes");

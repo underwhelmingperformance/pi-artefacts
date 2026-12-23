@@ -1089,7 +1089,7 @@ test("reviews competing matches and manually places a missing pin without editin
 		y: 200,
 		scaleFactor: 3,
 		relativeSpeed: 2000,
-		gestureSourceType: "touch",
+		gestureSourceType: "mouse",
 	});
 	await expect.poll(() => page.evaluate(() => visualViewport?.offsetLeft)).toBeGreaterThan(point.x + point.width);
 	await expect(confirm).toBeDisabled();
